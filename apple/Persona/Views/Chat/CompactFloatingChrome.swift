@@ -1,4 +1,5 @@
 import Foundation
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 
@@ -172,6 +173,25 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
     @MainActor static func showsOfflineConnectionButton(connection: ConnectionStatus.Phase) -> Bool {
         connection != .online
     }
+
+    /// Pure gating helper for the compact floating top-bar Files shortcut: requires workspace files
+    /// capability and an effective header visibility of `.pinned` (`.more` stays in More; `.hidden` stays hidden).
+    static func showsCompactFilesShortcut(
+        hasFilesPane: Bool,
+        placements: AppleShellPlacements
+    ) -> Bool {
+        hasFilesPane && placements.effectiveHeaderVisibility(.files) == .pinned
+    }
+
+    /// Pure gating helper for the compact floating bottom-capsule Terminal shortcut: requires an Agent
+    /// chat with terminal capability and an effective header visibility of `.pinned`.
+    static func showsCompactTerminalShortcut(
+        isAgentChat: Bool,
+        canTerminal: Bool,
+        placements: AppleShellPlacements
+    ) -> Bool {
+        isAgentChat && canTerminal && placements.effectiveHeaderVisibility(.terminal) == .pinned
+    }
 }
 
 /// Posture gate and vertical alignment geometry for migrating `CompactFloatingChrome` top controls from
@@ -263,6 +283,39 @@ struct CompactFloatingFocus: ViewModifier {
     }
 }
 
+/// Observe the attach request here so submitting and consuming it do not rebuild the composer.
+/// Keeps `pendingAttachRequest` alive across the expansion settle delay so `.task(id:)` never self-cancels.
+struct CompactFloatingAttach: ViewModifier {
+    let controller: CompactFloatingController?
+    let open: () -> Void
+
+    func body(content: Content) -> some View {
+        let request = controller?.pendingAttachRequest
+        content.task(id: request) {
+            guard let controller, let request, await controller.attachAfterExpansion(request) else { return }
+            open()
+        }
+    }
+}
+
+/// Snapshot of draft and attachment presence used to keep `CompactFloatingController` synchronized across
+/// live edits and in-place conversation switches.
+nonisolated struct CompactFloatingDraftPresence: Equatable, Sendable {
+    var hasDraft: Bool
+    var hasAttachments: Bool
+
+    @MainActor static func read(for key: SessionKey, in model: AppModel) -> Self {
+        let draftEmpty = model.draftState(key).isEmpty
+        let held = model.composerAttachments(key)
+        let hasAttachments = !held.images.isEmpty
+            || !held.files.items.isEmpty
+            || !held.videos.items.isEmpty
+            || !(model.composerContexts[key]?.isEmpty ?? true)
+            || !(model.composerComments[key]?.isEmpty ?? true)
+        return Self(hasDraft: !draftEmpty, hasAttachments: hasAttachments)
+    }
+}
+
 /// Per-chat coordinator for compact floating chrome; cheap, side-effect-free `init()` (P3).
 @MainActor @Observable final class CompactFloatingController {
     // A drag updates the accumulator on every scroll sample. Only publish mode changes.
@@ -326,6 +379,17 @@ struct CompactFloatingFocus: ViewModifier {
         return !Task.isCancelled && takeFocus(id)
     }
 
+    /// Keep the attach request alive across the expansion settle delay so SwiftUI's `.task(id:)`
+    /// does not cancel itself before opening Photos or Files; consume only after the wait succeeds.
+    func attachAfterExpansion(
+        _ id: UUID,
+        wait: @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(60)) }
+    ) async -> Bool {
+        guard pendingAttachRequest == id else { return false }
+        await wait()
+        return !Task.isCancelled && takeAttach(id)
+    }
+
     func takeFocus(_ id: UUID) -> Bool {
         guard pendingFocusRequest == id else { return false }
         pendingFocusRequest = nil
@@ -344,10 +408,10 @@ struct CompactFloatingFocus: ViewModifier {
         return true
     }
 
-    func resetForConversationSwitch() {
+    func resetForConversationSwitch(hasDraft: Bool = false, hasAttachments: Bool = false) {
         state.collapseImmediately()
-        hasDraft = false
-        hasAttachments = false
+        self.hasDraft = hasDraft
+        self.hasAttachments = hasAttachments
         isDictating = false
         isAttachPresented = false
         pendingFocusRequest = nil
@@ -700,30 +764,31 @@ struct CompactFloatingBottomCluster: View {
 /// Scoped background observer that keeps `CompactFloatingController` synchronized with draft & attachment presence
 /// without subscribing outer `ChatView.body` to per-keystroke edits (P5).
 struct CompactFloatingDraftObserver: View {
+    private struct Snapshot: Equatable {
+        var key: SessionKey
+        var presence: CompactFloatingDraftPresence
+    }
+
     @Environment(AppModel.self) private var model
     let key: SessionKey
     let controller: CompactFloatingController
     let onDraftOrAttachmentSettled: () -> Void
 
     var body: some View {
-        let draftEmpty = model.draftState(key).isEmpty
-        let held = model.composerAttachments(key)
-        let hasAttachments = !held.images.isEmpty
-            || !held.files.items.isEmpty
-            || !held.videos.items.isEmpty
-            || !(model.composerContexts[key]?.isEmpty ?? true)
-            || !(model.composerComments[key]?.isEmpty ?? true)
+        let snapshot = Snapshot(key: key, presence: .read(for: key, in: model))
         Color.clear
-            .onChange(of: !draftEmpty, initial: true) { _, hasDraft in
-                if controller.hasDraft != hasDraft {
-                    controller.hasDraft = hasDraft
-                    if !hasDraft { onDraftOrAttachmentSettled() }
+            .onChange(of: snapshot, initial: true) { old, next in
+                let sameKey = old.key == next.key
+                let draftChanged = controller.hasDraft != next.presence.hasDraft
+                let attachmentsChanged = controller.hasAttachments != next.presence.hasAttachments
+                if draftChanged {
+                    controller.hasDraft = next.presence.hasDraft
                 }
-            }
-            .onChange(of: hasAttachments, initial: true) { _, attached in
-                if controller.hasAttachments != attached {
-                    controller.hasAttachments = attached
-                    if !attached { onDraftOrAttachmentSettled() }
+                if attachmentsChanged {
+                    controller.hasAttachments = next.presence.hasAttachments
+                }
+                if sameKey && ((draftChanged && !next.presence.hasDraft) || (attachmentsChanged && !next.presence.hasAttachments)) {
+                    onDraftOrAttachmentSettled()
                 }
             }
     }
