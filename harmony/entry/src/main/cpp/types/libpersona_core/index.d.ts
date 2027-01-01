@@ -43,6 +43,9 @@ export interface PersonaCoreNative {
   coreProjectNavigation(input: string): string;
   coreProjectUsageWindows(input: string): string;
   coreProjectAgentNames(input: string): string;
+  coreProjectForward(input: string): string;
+  coreProjectTimeRule(input: string): string;
+  coreProjectInputClip(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

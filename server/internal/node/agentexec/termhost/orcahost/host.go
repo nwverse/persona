@@ -34,15 +34,20 @@ import (
 type Host struct {
 	groupWrites chan struct{} // one project group writer, independent of terminal polls
 
-	c        *orcart.Client
-	local    Local
-	goos     string // "" uses runtime.GOOS; tests set "windows" or "linux" to exercise platform branches anywhere
-	mu       sync.Mutex
-	terms    map[string]orcart.Terminal    // pane key -> terminal, from the last terminal.list
-	termsAt  time.Time                     // when that list came
-	cwds     map[string]orcaCwdObservation // macOS backend pane observations
-	failedAt time.Time                     // when the last terminal.list failed (failErr), for Agents right after a failed Snapshot
-	failErr  error
+	c      *orcart.Client
+	probes ProcessProbe
+	launch LaunchLocal
+	goos   string // "" uses runtime.GOOS; tests set "windows" or "linux" to exercise platform branches anywhere
+	// test-only git hooks; nil uses localws.Git / localws.GitTimed / localws.RepoAt directly.
+	gitFn         func(context.Context, string, ...string) (string, error)
+	addWorktreeFn func(context.Context, string, ...string) (string, error)
+	repoAtFn      func(context.Context, string) (proto.WorktreePrepare, error)
+	mu            sync.Mutex
+	terms         map[string]orcart.Terminal    // pane key -> terminal, from the last terminal.list
+	termsAt       time.Time                     // when that list came
+	cwds          map[string]orcaCwdObservation // macOS backend pane observations
+	failedAt      time.Time                     // when the last terminal.list failed (failErr), for Agents right after a failed Snapshot
+	failErr       error
 	// The layouts (tabs) are costly for Orca: asked for only when the terminals or a worktree's topology changed, or
 	// every orcaLayoutMaxAge.
 	tabs     []orcart.Tab
@@ -243,7 +248,7 @@ func (h *Host) track(t orcart.Terminal) context.CancelFunc {
 	if h.made == nil {
 		h.made = map[string]orcart.Terminal{}
 	}
-	h.local.ForgetOwner(t.PaneKey())
+	h.probes.ForgetOwner(t.PaneKey())
 	h.made[t.PaneKey()] = t
 	h.clearFallbackLocked(t.PaneKey())
 	return h.invalidateLookLocked()
@@ -295,8 +300,8 @@ var (
 	_ host.EnvLauncher = (*Host)(nil)
 )
 
-func New(client *orcart.Client, local Local) *Host {
-	return &Host{c: client, local: local, groupWrites: make(chan struct{}, 1)}
+func New(client *orcart.Client, probes ProcessProbe, launch LaunchLocal) *Host {
+	return &Host{c: client, probes: probes, launch: launch, groupWrites: make(chan struct{}, 1)}
 }
 
 // Orca's pane variables in the processes of its terminals: the pane key, and the alias Claude Code does not scrub.
@@ -470,7 +475,7 @@ func (h *Host) listTerminalsCommit(ctx context.Context, opts listOpts, commit lo
 	for key := range made {
 		if !listed[key] {
 			delete(h.made, key) // gone
-			h.local.ForgetOwner(key)
+			h.probes.ForgetOwner(key)
 		}
 	}
 	for key := range h.cwds {
@@ -851,7 +856,7 @@ func (h *Host) lookFresh(ctx context.Context, strict bool) (*orcaView, error) {
 }
 
 func (h *Host) readProcesses(ctx context.Context, commit lookCommit, maxAge time.Duration) (map[string][]Process, error) {
-	if gp, ok := h.local.(interface {
+	if gp, ok := h.probes.(interface {
 		ProcessesIf(time.Duration, func(func())) (map[string][]Process, error)
 	}); ok {
 		return gp.ProcessesIf(maxAge, func(commitCache func()) {
@@ -862,7 +867,7 @@ func (h *Host) readProcesses(ctx context.Context, commit lookCommit, maxAge time
 			}
 		})
 	}
-	return h.local.Processes(maxAge)
+	return h.probes.Processes(maxAge)
 }
 
 func (h *Host) doLook(ctx context.Context, commit lookCommit, strict bool) (*orcaView, error) {
@@ -1204,7 +1209,7 @@ type orcaCwdObservation struct {
 }
 
 func (h *Host) ForegroundProcessCwd(ctx context.Context, pane, agent string, fresh bool) string {
-	procs, err := h.local.Processes(ProcessesMaxAge)
+	procs, err := h.probes.Processes(ProcessesMaxAge)
 	if err != nil {
 		return ""
 	}
@@ -1213,7 +1218,7 @@ func (h *Host) ForegroundProcessCwd(ctx context.Context, pane, agent string, fre
 		return ""
 	}
 	p := ps[0]
-	if procinfo.StartMark(p.pid) != p.birth || !h.local.Foreground(p.pid) {
+	if procinfo.StartMark(p.pid) != p.birth || !h.probes.Foreground(p.pid) {
 		return ""
 	}
 	h.mu.Lock()
@@ -1222,8 +1227,8 @@ func (h *Host) ForegroundProcessCwd(ctx context.Context, pane, agent string, fre
 	if !fresh && cached.pid == p.pid && cached.birth == p.birth && !cached.at.IsZero() && h.now().Sub(cached.at) < orcaFallbackMaxAge {
 		return cached.cwd
 	}
-	cwd := h.local.ProcessCwd(ctx, p.pid)
-	if procinfo.StartMark(p.pid) != p.birth || !h.local.Foreground(p.pid) {
+	cwd := h.probes.ProcessCwd(ctx, p.pid)
+	if procinfo.StartMark(p.pid) != p.birth || !h.probes.Foreground(p.pid) {
 		return ""
 	}
 	h.mu.Lock()

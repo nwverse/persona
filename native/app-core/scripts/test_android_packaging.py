@@ -126,6 +126,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectNavigation', 'persona_core_project_navigation',
                                'Java_persona_core_rustcore_NativeBridge_projectUsageWindows', 'persona_core_project_usage_windows',
                                'Java_persona_core_rustcore_NativeBridge_projectAgentNames', 'persona_core_project_agent_names',
+                               'Java_persona_core_rustcore_NativeBridge_projectForward', 'persona_core_project_forward',
+                               'Java_persona_core_rustcore_NativeBridge_projectTimeRule', 'persona_core_project_time_rule',
+                               'Java_persona_core_rustcore_NativeBridge_projectInputClip', 'persona_core_project_input_clip',
                                'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
                                'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')

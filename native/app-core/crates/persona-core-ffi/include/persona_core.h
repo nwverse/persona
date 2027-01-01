@@ -148,6 +148,13 @@ PersonaCoreBytes persona_core_project_navigation(const uint8_t *input, size_t le
 PersonaCoreBytes persona_core_project_usage_windows(const uint8_t *input, size_t length);
 // {kind,label?,display_name?} or {kinds}, with optional reader. JSON null is an unattributed usage row.
 PersonaCoreBytes persona_core_project_agent_names(const uint8_t *input, size_t length);
+// Off-thread host replays only. None of these three symbols ships in Android Release.
+// {operation: "budget" | "url" | "write" | "read", ...} -> limit, URL, message or {blocks, groups, rest}.
+PersonaCoreBytes persona_core_project_forward(const uint8_t *input, size_t length);
+// {at, now, calendar} -> relative form or local date. The caller supplies both RFC 3339 instants and the calendar.
+PersonaCoreBytes persona_core_project_time_rule(const uint8_t *input, size_t length);
+// {encoding: "go" | "sdk", json: string} -> bounded JSON bytes, not a quoted string. No changes to source bytes.
+PersonaCoreBytes persona_core_project_input_clip(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);
