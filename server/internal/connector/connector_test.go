@@ -43,7 +43,8 @@ func (f *fake) Describe(_ context.Context, name string, args json.RawMessage) (A
 	if string(args) == `{"bad":true}` {
 		return Action{}, "", errors.New("bad arguments")
 	}
-	return Action{Name: name, Visible: "example-org/example-repo#12 的所有参与者"}, "评论 example-org/example-repo#12", nil
+	return Action{Name: name, Visible: "example-org/example-repo#12 的所有参与者",
+		Preview: &proto.ApprovalMessagePreview{Channel: "github_comment", Operation: "comment", Body: "评论 example-org/example-repo#12"}}, "评论 example-org/example-repo#12", nil
 }
 
 func (f *fake) Do(_ context.Context, name string, args json.RawMessage) (string, error) {

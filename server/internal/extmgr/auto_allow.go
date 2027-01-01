@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,34 +30,8 @@ const (
 // when the call names one.
 func (h *Manager) autoAllowOptions(ctx context.Context, by asker, name string, args json.RawMessage, privacyReview bool, contracts ...proto.Interaction) []proto.AutoAllowOption {
 	if privacyReview || h.connectors == nil || connector.ConfirmsEach(ctx) || inSpace(h.askerCwd(by)) || !connector.OwnerCallerOf(ctx) ||
-		connector.HasRepeatedField(args) || connector.AutoAllowSensitiveArgs(args) || connector.AutoAllowKeptName(name) {
+		connector.HasRepeatedField(args) || connector.AutoAllowSensitiveArgs(args) || connector.AutoAllowKeptName(name) || !outwardwrite.AutoAllowContractAllows(ctx, h.connectors.Owner, name, args, contracts...) {
 		return nil
-	}
-	for _, ix := range contracts {
-		if ix.RequiresReview || ix.SummaryComplete ||
-			(ix.OutboundContract != "" && ix.OutboundContract != proto.OutboundContractMessage) {
-			return nil
-		}
-	}
-	if len(contracts) == 0 {
-		c := h.connectors.Owner(name)
-		if c == nil {
-			return nil
-		}
-		a, ok := connector.As[connector.Actions](c)
-		if !ok {
-			return nil
-		}
-		act, summary, err := a.Describe(ctx, name, args)
-		if err != nil {
-			return nil
-		}
-		contract, summaryComplete, requiresReview := connector.ActionOutboundReviewState(name, act, summary)
-		if requiresReview || summaryComplete ||
-			(contract != "" && contract != proto.OutboundContractMessage) ||
-			(act.Preview == nil && act.OutboundContract != "" && act.OutboundContract != proto.OutboundContractMessage) {
-			return nil
-		}
 	}
 	if cc, _ := connector.CallContextOf(ctx); cc.ConversationID == "" {
 		return nil

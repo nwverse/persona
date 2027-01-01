@@ -29,13 +29,11 @@ func DescribeApproval(ctx context.Context, client any, act connector.Action, con
 	if inv, ok := client.(invoker); ok {
 		var out struct {
 			Action struct {
-				OutboundContract string `json:"outbound_contract,omitempty"`
-				SummaryComplete  bool   `json:"summary_complete,omitempty"`
+				OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 			} `json:"action"`
-			Summary          string                        `json:"summary"`
-			Preview          *proto.ApprovalMessagePreview `json:"preview,omitempty"`
-			OutboundContract string                        `json:"outbound_contract,omitempty"`
-			SummaryComplete  bool                          `json:"summary_complete,omitempty"`
+			Summary             string                        `json:"summary"`
+			Preview             *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+			OutboundReviewState proto.OutboundReviewState     `json:"outbound_review_state,omitempty"`
 		}
 		in := struct {
 			wire.ConnectorCallParams
@@ -43,10 +41,10 @@ func DescribeApproval(ctx context.Context, client any, act connector.Action, con
 		}{wire.ConnectorCallParams{Contribution: contribution, Name: name, Args: args}, string(i18n.From(ctx))}
 		err := inv.Invoke(ctx, "actions.describe", in, &out)
 		act.Preview = out.Preview
-		if out.Action.OutboundContract != "" {
-			act.OutboundContract, act.SummaryComplete = out.Action.OutboundContract, out.Action.SummaryComplete
+		if out.Action.OutboundReviewState != "" {
+			act.OutboundReviewState = out.Action.OutboundReviewState
 		} else {
-			act.OutboundContract, act.SummaryComplete = out.OutboundContract, out.SummaryComplete
+			act.OutboundReviewState = out.OutboundReviewState
 		}
 		return act, out.Summary, err
 	}

@@ -8,9 +8,9 @@ spec/fixtures/outbound-preview/u1/README.md and enforced by the U1-V1 through U1
 docs/review/ux-invariants.md: full-body visibility before irreversible approval, no quick allow on outward or
 unseen folded/truncated/absent bodies, one canonical message_preview source, displayed/submitted/applied edit and
 revision equality, complete truncation metadata and gates, target/sender/mentions/attachments/reply visibility,
-and additive backward compatibility. Every one of the 36 required scenarios must be present.
+and additive backward compatibility. Every one of the 32 required scenarios must be present.
 
-All 36 scenarios are deterministic and every source reference is a repository file:line verified to exist.
+All 32 scenarios are deterministic and every source reference is a repository file:line verified to exist.
 """
 import copy
 import hashlib
@@ -59,13 +59,9 @@ REQUIRED_CASES = (
     "everyone_mention_ellipsis_label_blocks_no_card_and_autonomous",
     "everyone_mention_body_tag_blocks_no_card_and_autonomous",
     "crlf_bare_cr_draft_lf_normalized_digest_approves",
-    "external_operation_complete_full_card_approved",
-    "external_operation_incomplete_summary_fail_closed",
-    "external_operation_card_truncated_fail_closed",
-    "opaque_agent_proxy_requires_review_fail_closed",
 )
 
-MESSAGE_CHANNELS = (
+CHANNELS = (
     "message_send",
     "larkx_send",
     "larkx_send_dm",
@@ -75,8 +71,6 @@ MESSAGE_CHANNELS = (
     "mcp_outward",
     "larkcli",
 )
-CHANNELS = MESSAGE_CHANNELS + ("connector_operation",)
-OUTBOUND_CONTRACTS = ("message", "external_operation", "opaque_agent_proxy", "unknown")
 SURFACES = (
     "notification",
     "lockscreen",
@@ -113,7 +107,6 @@ EVENT_TYPES = (
     "autonomous_approve",
     "truncate_preview",
     "degrade_preview",
-    "truncate_summary",
 )
 SOURCE_RE = re.compile(r"^([A-Za-z0-9_./-]+):([0-9]+)$")
 SENDER_IDENTITIES = ("bot", "user")
@@ -149,8 +142,6 @@ SUMMARY_KEYS = (
     "no_card_send_allowed",
     "autonomous_allowed",
     "refusals",
-    "outbound_contract",
-    "summary_complete",
 )
 
 
@@ -242,8 +233,6 @@ class State:
         self.outbound_user_confirm = initial["outbound_user_confirm"]
         self.autonomous = initial["autonomous"]
         self.revision = initial["revision"]
-        self.outbound_contract = initial["outbound_contract"]
-        self.summary_complete = initial["summary_complete"]
         self.shown_full_body = False
         self.expanded = False
         self.confirmed_full_body = False
@@ -289,26 +278,6 @@ class State:
             errors.append("body and fold counts are out of range")
         if not isinstance(self.revision, str) or not self.revision:
             errors.append("revision must be a non-empty string")
-        if self.outbound_contract not in OUTBOUND_CONTRACTS:
-            errors.append(f"unknown outbound_contract {self.outbound_contract!r}")
-        if not isinstance(self.summary_complete, bool):
-            errors.append("summary_complete must be a boolean")
-        if self.summary_complete and self.outbound_contract != "external_operation":
-            errors.append("summary_complete is only valid on external_operation")
-        if self.summary_complete and (
-            not isinstance(self.summary_text, str) or not self.summary_text.strip()
-        ):
-            errors.append("summary_complete requires a non-blank summary")
-        if self.outbound_contract != "message" and (
-            self.preview_state != "absent" or self.has_editable_text()
-        ):
-            errors.append("non-message outbound_contract cannot carry message_preview or editable_text")
-        if self.channel in MESSAGE_CHANNELS and self.outbound_contract != "message":
-            errors.append("outward message channels must resolve to outbound_contract message")
-        if self.channel == "connector_operation" and self.outbound_contract == "message":
-            errors.append("connector_operation cannot resolve to outbound_contract message")
-        if self.outbound_contract == "opaque_agent_proxy" and self.summary_complete:
-            errors.append("opaque_agent_proxy must force summary_complete=false")
         if self.preview_state == "truncated":
             if not isinstance(self.truncation, dict):
                 errors.append("truncated preview requires truncation metadata")
@@ -345,36 +314,12 @@ class State:
     def is_outward_card(self):
         return self.outward_write or self.preview_state != "absent" or self.has_editable_text() or self.channel in CHANNELS
 
-    def complete_external_operation(self):
-        return (
-            self.outbound_contract == "external_operation"
-            and self.summary_complete
-            and isinstance(self.summary_text, str)
-            and bool(self.summary_text.strip())
-            and self.preview_state == "absent"
-            and not self.has_editable_text()
-            and self.channel not in MESSAGE_CHANNELS
-        )
-
-    def contract_fail_reason(self):
-        if self.outbound_contract == "opaque_agent_proxy":
-            return "opaque_agent_proxy"
-        if self.outbound_contract == "external_operation" and not self.complete_external_operation():
-            return "summary_incomplete"
-        if self.outbound_contract == "unknown":
-            return "outbound_contract_unknown"
-        return None
-
     def preview_source(self):
         if self.preview_state != "absent" or self.has_editable_text():
             return "canonical"
-        if self.complete_external_operation():
-            return "external_operation"
         return "summary"
 
     def canonical_text(self):
-        if self.complete_external_operation():
-            return self.summary_text
         if self.has_editable_text():
             return self.editable_text
         if isinstance(self.body_text, str) and self.body_text:
@@ -387,7 +332,7 @@ class State:
         return self.canonical_text()
 
     def body_available(self):
-        return self.preview_state != "absent" or self.has_editable_text() or self.complete_external_operation()
+        return self.preview_state != "absent" or self.has_editable_text()
 
     def has_everyone_mention(self):
         texts = [self.canonical_text(), self.displayed_text()]
@@ -422,9 +367,6 @@ class State:
 
     def quick_block_reasons(self):
         reasons = []
-        contract_reason = self.contract_fail_reason()
-        if contract_reason:
-            reasons.append(contract_reason)
         if self.preview_state == "absent":
             reasons.append("preview_absent")
         elif self.preview_state == "truncated":
@@ -451,9 +393,6 @@ class State:
 
     def direct_body_reasons(self):
         reasons = []
-        contract_reason = self.contract_fail_reason()
-        if contract_reason:
-            reasons.append(contract_reason)
         if self.preview_state == "absent":
             reasons.append("preview_absent")
         elif self.preview_state == "truncated":
@@ -541,9 +480,6 @@ class State:
         if action == "approve":
             if self.entry not in ("card", "open"):
                 return self.refuse(action, "wrong_entry")
-            contract_reason = self.contract_fail_reason()
-            if contract_reason:
-                return self.refuse(action, contract_reason)
             if not self.shown_full_body:
                 return self.refuse(action, "full_body_unseen")
             reasons = self.submission_block_reasons()
@@ -582,34 +518,17 @@ class State:
         if kind not in EVENT_TYPES:
             raise ReplayError(f"unknown event type {kind!r}")
         if kind == "view":
-            contract_reason = self.contract_fail_reason()
-            if contract_reason:
-                return self.refuse(kind, contract_reason)
-            if (
-                self.preview_state == "absent"
-                and not self.has_editable_text()
-                and not self.complete_external_operation()
-            ):
+            if self.preview_state == "absent" and not self.has_editable_text():
                 return self.refuse(kind, "preview_absent")
             self.shown_full_body = True
         elif kind == "expand":
             if self.expanded:
                 return self.refuse(kind, "already_expanded")
-            contract_reason = self.contract_fail_reason()
-            if contract_reason:
-                return self.refuse(kind, contract_reason)
-            if (
-                self.preview_state == "absent"
-                and not self.has_editable_text()
-                and not self.complete_external_operation()
-            ):
+            if self.preview_state == "absent" and not self.has_editable_text():
                 return self.refuse(kind, "preview_absent")
             self.expanded = True
             self.shown_full_body = True
         elif kind == "confirm_full_body":
-            contract_reason = self.contract_fail_reason()
-            if contract_reason:
-                return self.refuse(kind, contract_reason)
             if self.preview_state == "absent":
                 return self.refuse(kind, "preview_absent")
             if self.preview_state == "truncated":
@@ -679,15 +598,6 @@ class State:
             self.shown_full_body = False
             self.expanded = False
             self.confirmed_full_body = False
-        elif kind == "truncate_summary":
-            if self.outbound_contract != "external_operation":
-                return self.refuse(kind, "not_external_operation")
-            self.summary_complete = False
-            self.shown_full_body = False
-            self.expanded = False
-            self.confirmed_full_body = False
-            if self.is_outward_card():
-                self.requires_review = True
         elif kind == "degrade_preview":
             self.preview_state = "absent"
             self.truncation = None
@@ -733,18 +643,15 @@ class State:
             "no_card_send_allowed": (not decided) and not self.no_card_block_reasons(),
             "autonomous_allowed": (not decided) and not self.autonomous_block_reasons(),
             "refusals": copy.deepcopy(self.refusals),
-            "outbound_contract": self.outbound_contract,
-            "summary_complete": self.summary_complete,
         }
 
 
 def check_invariants(state, summary, where):
     """Check the U1-V1 through U1-V7 clauses over one summary."""
     errors = []
-    observed_keys = set(summary) - {"checkpoints"}
-    if observed_keys != set(SUMMARY_KEYS):
-        missing = sorted(set(SUMMARY_KEYS) - observed_keys)
-        extra = sorted(observed_keys - set(SUMMARY_KEYS))
+    if set(summary) != set(SUMMARY_KEYS):
+        missing = sorted(set(SUMMARY_KEYS) - set(summary))
+        extra = sorted(set(summary) - set(SUMMARY_KEYS))
         if missing:
             errors.append(f"{where}: missing summary keys {missing}")
         if extra:
@@ -765,14 +672,8 @@ def check_invariants(state, summary, where):
         and not shown
     ):
         errors.append(f"{where}: U1-V1 outward card approval without full body seen")
-    if shown and summary["preview_source"] not in ("canonical", "external_operation"):
+    if shown and summary["preview_source"] != "canonical":
         errors.append(f"{where}: U1-V3 shown body came from summary instead of canonical preview")
-    if summary["preview_source"] == "external_operation" and not state.complete_external_operation():
-        errors.append(f"{where}: U1-V3 external_operation preview source without a complete server contract")
-    if summary["summary_complete"] and (
-        summary["outbound_contract"] != "external_operation" or not state.complete_external_operation()
-    ):
-        errors.append(f"{where}: U1-V3 summary_complete requires a complete external_operation contract")
     # U1-V2: no quick allow on outward or truncated/folded/absent bodies; no offer while unsafe.
     if decision == "approve" and entry == "quick":
         if (
@@ -805,28 +706,14 @@ def check_invariants(state, summary, where):
         or not (shown or summary["confirmed_full_body"])
     ):
         errors.append(f"{where}: U1-V2 direct send offered while body unseen or non-full")
-    # U1-V3: missing message_preview without editable_text requires server requires_review; only a
-    # complete server-authenticated external_operation is exempt, while opaque_agent_proxy and unknown
-    # contracts stay fail-closed.
+    # U1-V3: missing message_preview without editable_text requires server requires_review.
     if (
         state.is_outward_card()
         and preview == "absent"
         and not state.has_editable_text()
-        and not state.complete_external_operation()
         and not summary["requires_review"]
     ):
         errors.append(f"{where}: U1-V3 outward card missing preview and editable_text without requires_review")
-    contract_fail = state.contract_fail_reason()
-    if contract_fail and state.is_outward_card() and not summary["requires_review"]:
-        errors.append(f"{where}: U1-V3 {summary['outbound_contract']} contract requires requires_review=true")
-    if decision == "approve" and summary["outbound_contract"] in ("opaque_agent_proxy", "unknown"):
-        errors.append(f"{where}: U1-V3 {summary['outbound_contract']} contract cannot approve")
-    if (
-        decision == "approve"
-        and summary["outbound_contract"] == "external_operation"
-        and not state.complete_external_operation()
-    ):
-        errors.append(f"{where}: U1-V3 incomplete external_operation cannot approve")
     # U1-V4: edit, displayed text and applied body consistency; hash binding on approval.
     if decision == "approve":
         if summary["displayed_text"] != summary["submitted_text"]:
@@ -903,7 +790,7 @@ def check_invariants(state, summary, where):
     if summary["autonomous_allowed"] and (preview != "full" or not shown or not state.autonomous):
         errors.append(f"{where}: U1-V5 autonomous approval allowed while unsafe")
     # U1-V6: target, sender, mentions, attachments and reply visibility; sender_options quick-gate.
-    body_visible = preview != "absent" or state.has_editable_text() or state.complete_external_operation()
+    body_visible = preview != "absent" or state.has_editable_text()
     expected_visible = {
         "target_visible": body_visible and state.target is not None,
         "sender_visible": body_visible
@@ -1078,7 +965,7 @@ class OutboundPreviewU1FixtureTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_all_required_scenarios_present_once(self):
-        self.assertEqual(len(REQUIRED_CASES), 36)
+        self.assertEqual(len(REQUIRED_CASES), 32)
         names = [case["name"] for case in self.document["cases"]]
         self.assertEqual(len(names), len(REQUIRED_CASES))
         self.assertEqual(sorted(names), sorted(REQUIRED_CASES))
@@ -1743,67 +1630,6 @@ class OutboundPreviewU1FixtureTests(unittest.TestCase):
             check_invariants(tampered, tampered_summary, "crlf tampered digest"),
             [],
         )
-
-
-    def test_tamper_external_operation_without_complete_summary_is_rejected(self):
-        document = self.tampered()
-        case = self.case(document, "external_operation_complete_full_card_approved")
-        case["initial"]["summary_complete"] = False
-        case["initial"]["requires_review"] = False
-        errors = validate_document(document, self.validator, self.schema, SCHEMA_PATH.name)
-        self.assertTrue(any("U1-V3" in error for error in errors), errors)
-        self.assertTrue(any("summary_incomplete" in error or "expected" in error for error in errors), errors)
-
-    def test_unknown_contract_and_opaque_proxy_fail_closed(self):
-        base = self.case(self.document, "opaque_agent_proxy_requires_review_fail_closed")
-        for contract in ("opaque_agent_proxy", "unknown"):
-            case = copy.deepcopy(base)
-            case["initial"]["outbound_contract"] = contract
-            case["initial"]["summary_complete"] = False
-            state = State(case)
-            for event in ({"type": "view"}, {"type": "quick_allow"}, {"type": "approve"}):
-                state.apply(event)
-            summary = state.summary()
-            self.assertEqual(summary["decision"], "none")
-            self.assertTrue(summary["requires_review"])
-            expected_reason = "opaque_agent_proxy" if contract == "opaque_agent_proxy" else "outbound_contract_unknown"
-            self.assertEqual(
-                [refusal["reason"] for refusal in summary["refusals"]],
-                [expected_reason, expected_reason, expected_reason],
-            )
-            self.assertEqual(check_invariants(state, summary, f"{contract} fail closed"), [])
-            state.requires_review = False
-            errors = check_invariants(state, state.summary(), f"{contract} missing review")
-            self.assertTrue(any("U1-V3" in error for error in errors), errors)
-
-    def test_truncate_summary_clears_complete_external_operation_and_review(self):
-        case = self.case(self.document, "external_operation_card_truncated_fail_closed")
-        state = State(case)
-        state.apply({"type": "view"})
-        self.assertTrue(state.shown_full_body)
-        self.assertEqual(state.summary()["preview_source"], "external_operation")
-        state.apply({"type": "truncate_summary"})
-        summary = state.summary()
-        self.assertFalse(summary["summary_complete"])
-        self.assertTrue(summary["requires_review"])
-        self.assertFalse(summary["shown_full_body"])
-        self.assertEqual(summary["preview_source"], "summary")
-        state.apply({"type": "view"})
-        state.apply({"type": "approve"})
-        final = state.summary()
-        self.assertEqual(final["decision"], "none")
-        self.assertEqual(
-            [refusal["reason"] for refusal in final["refusals"]],
-            ["summary_incomplete", "summary_incomplete"],
-        )
-        self.assertEqual(check_invariants(state, final, "truncated external operation"), [])
-
-    def test_message_contract_never_uses_summary_as_body(self):
-        case = self.case(self.document, "mail_send_body_and_attachments_preview_required")
-        self.assertEqual(case["initial"]["outbound_contract"], "message")
-        self.assertEqual(case["expected"]["preview_source"], "summary")
-        self.assertTrue(case["expected"]["requires_review"])
-        self.assertNotEqual(case["expected"]["decision"], "approve")
 
 
 if __name__ == "__main__":

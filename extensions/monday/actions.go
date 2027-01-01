@@ -61,9 +61,12 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 }
 
 const (
-	// outboundContractExternalOperation marks these monday writes as complete non-message operations
-	// whose full summary is the approval card's operation description.
-	outboundContractExternalOperation = "external_operation"
+	// outboundReviewStateExternalOperationComplete marks these monday writes as complete non-message
+	// operations whose full summary is the approval card's operation description.
+	outboundReviewStateExternalOperationComplete = "external_operation_complete"
+	// outboundReviewStateExternalOperationIncomplete marks a write whose summary redaction hid an
+	// approval-critical value, so the card must require review.
+	outboundReviewStateExternalOperationIncomplete = "external_operation_incomplete"
 )
 
 // redactionChanged reports whether inline redaction or cleaning changed the field text, meaning the
@@ -99,17 +102,19 @@ func describeActionWithToken(name string, raw json.RawMessage, token string) (ma
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
+	state := outboundReviewStateExternalOperationIncomplete
+	if summaryComplete {
+		state = outboundReviewStateExternalOperationComplete
+	}
 	action := map[string]any{
-		"name":              name,
-		"visible":           "owner",
-		"outbound_contract": outboundContractExternalOperation,
-		"summary_complete":  summaryComplete,
+		"name":                  name,
+		"visible":               "owner",
+		"outbound_review_state": state,
 	}
 	return map[string]any{
-		"action":            action,
-		"summary":           summary,
-		"outbound_contract": outboundContractExternalOperation,
-		"summary_complete":  summaryComplete,
+		"action":                action,
+		"summary":               summary,
+		"outbound_review_state": state,
 	}, nil
 }
 

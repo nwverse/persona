@@ -98,9 +98,9 @@ func autonomousApprovalEligible(ix Interaction, allowUserSender bool) bool {
 		ix.OwnerProposal || ix.DecisionClass == DecisionInPerson || ix.RequiresReview || ix.HasVoiceLintHardBlocks() {
 		return false
 	}
-	// External operations and opaque agent proxies never receive autonomous approval, even when their
-	// complete card or preview would otherwise satisfy the sender and preview checks.
-	if ix.OutboundContract == OutboundContractExternalOperation || ix.OutboundContract == OutboundContractOpaqueAgentProxy {
+	// Only a canonical message card may ever receive autonomous approval; external operations (complete or
+	// incomplete), opaque agent proxies and unknown or absent declarations stay fail-closed.
+	if ix.OutboundReviewState != "" && ix.OutboundReviewState != OutboundReviewStateMessage {
 		return false
 	}
 	if ix.IsOutwardCard() {

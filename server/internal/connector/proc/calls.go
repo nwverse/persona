@@ -195,11 +195,10 @@ func (c *Conn) DescribeWithApproval(ctx context.Context, name string, args json.
 	if out.Action.Preview == nil {
 		out.Action.Preview = out.Preview
 	}
-	// Mirror the top-level preview fallback for the additive contract declaration: an older or newer
-	// program may place it on the action or beside the summary; the action's own value wins when present.
-	if out.Action.OutboundContract == "" {
-		out.Action.OutboundContract = out.OutboundContract
-		out.Action.SummaryComplete = out.SummaryComplete
+	// Mirror the top-level preview fallback for the additive outbound review state declaration: an older
+	// or newer program may place it on the action or beside the summary; the action's own value wins.
+	if out.Action.OutboundReviewState == "" {
+		out.Action.OutboundReviewState = out.OutboundReviewState
 	}
 	if approvalProtocol == "" {
 		return out.Action, out.Summary, nil, nil

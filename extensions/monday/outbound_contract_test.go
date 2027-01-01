@@ -10,39 +10,39 @@ import (
 
 func TestDescribeActionDeclaresExternalOperationContract(t *testing.T) {
 	cases := []struct {
-		name         string
-		args         string
-		token        string
-		wantSummary  string
-		wantComplete bool
+		name        string
+		args        string
+		token       string
+		wantSummary string
+		wantState   string
 	}{
 		{
-			name:         "create item complete",
-			args:         `{"board_id":7,"name":"Keep context"}`,
-			token:        "tok123456789",
-			wantSummary:  "Create monday item in board 7\nTitle: Keep context",
-			wantComplete: true,
+			name:        "create item complete",
+			args:        `{"board_id":7,"name":"Keep context"}`,
+			token:       "tok123456789",
+			wantSummary: "Create monday item in board 7\nTitle: Keep context",
+			wantState:   outboundReviewStateExternalOperationComplete,
 		},
 		{
-			name:         "update status complete",
-			args:         `{"board_id":7,"item_id":42,"column_id":"status","label":"Done"}`,
-			token:        "tok123456789",
-			wantSummary:  "Update monday item 42 on board 7\nColumn status → Done",
-			wantComplete: true,
+			name:        "update status complete",
+			args:        `{"board_id":7,"item_id":42,"column_id":"status","label":"Done"}`,
+			token:       "tok123456789",
+			wantSummary: "Update monday item 42 on board 7\nColumn status → Done",
+			wantState:   outboundReviewStateExternalOperationComplete,
 		},
 		{
-			name:         "create item hides token in name",
-			args:         `{"board_id":7,"name":"Keep tok123456789 context"}`,
-			token:        "tok123456789",
-			wantSummary:  "Create monday item in board 7\nTitle: Keep [REDACTED] context",
-			wantComplete: false,
+			name:        "create item hides token in name",
+			args:        `{"board_id":7,"name":"Keep tok123456789 context"}`,
+			token:       "tok123456789",
+			wantSummary: "Create monday item in board 7\nTitle: Keep [REDACTED] context",
+			wantState:   outboundReviewStateExternalOperationIncomplete,
 		},
 		{
-			name:         "update status hides token in label",
-			args:         `{"board_id":7,"item_id":42,"column_id":"status","label":"Done tok123456789"}`,
-			token:        "tok123456789",
-			wantSummary:  "Update monday item 42 on board 7\nColumn status → Done [REDACTED]",
-			wantComplete: false,
+			name:        "update status hides token in label",
+			args:        `{"board_id":7,"item_id":42,"column_id":"status","label":"Done tok123456789"}`,
+			token:       "tok123456789",
+			wantSummary: "Update monday item 42 on board 7\nColumn status → Done [REDACTED]",
+			wantState:   outboundReviewStateExternalOperationIncomplete,
 		},
 	}
 	for _, tc := range cases {
@@ -67,9 +67,8 @@ func TestDescribeActionDeclaresExternalOperationContract(t *testing.T) {
 				t.Fatalf("action = %#v", res["action"])
 			}
 			for _, holder := range []map[string]any{res, action} {
-				if holder["outbound_contract"] != outboundContractExternalOperation || holder["summary_complete"] != tc.wantComplete {
-					t.Fatalf("contract=%v summary_complete=%v, want external_operation/%v",
-						holder["outbound_contract"], holder["summary_complete"], tc.wantComplete)
+				if holder["outbound_review_state"] != tc.wantState {
+					t.Fatalf("outbound_review_state=%v, want %s", holder["outbound_review_state"], tc.wantState)
 				}
 			}
 			if got := res["summary"]; got != tc.wantSummary {

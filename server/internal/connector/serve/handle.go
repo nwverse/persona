@@ -166,11 +166,11 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 				grant = nil
 			}
 			return DescribeResult{Action: act, Summary: summary, Preview: act.Preview, AutoConfirm: grant,
-				OutboundContract: act.OutboundContract, SummaryComplete: act.SummaryComplete}, err
+				OutboundReviewState: act.OutboundReviewState}, err
 		}
 		act, summary, err := a.Describe(p.context(ctx), p.Name, p.Args)
 		return DescribeResult{Action: act, Summary: summary, Preview: act.Preview,
-			OutboundContract: act.OutboundContract, SummaryComplete: act.SummaryComplete}, err
+			OutboundReviewState: act.OutboundReviewState}, err
 	case MThread:
 		th, ok := connector.As[connector.Threads](c)
 		if !ok {

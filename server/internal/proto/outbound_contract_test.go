@@ -7,87 +7,112 @@ import (
 	"time"
 )
 
-func TestNormalizeOutboundContractPriority(t *testing.T) {
+func TestNormalizeOutboundReviewStatePriority(t *testing.T) {
 	cases := []struct {
 		name            string
 		ix              Interaction
-		wantContract    string
-		wantComplete    bool
+		wantState       OutboundReviewState
 		wantRequiresRev bool
 	}{
 		{
 			name: "gated command wins over external declaration",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, GatedCommand: &GatedCommandSummary{},
-				OutboundContract: OutboundContractExternalOperation, SummaryComplete: true, Summary: "Create item"},
-			wantContract:    OutboundContractMessage,
+				OutboundReviewState: OutboundReviewStateExternalOperationComplete, Summary: "Create item"},
+			wantState:       OutboundReviewStateMessage,
 			wantRequiresRev: true,
 		},
 		{
 			name: "outward channel alone wins over external declaration",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "larkx_send",
-				OutboundContract: OutboundContractExternalOperation, SummaryComplete: true, Summary: "Send message"},
-			wantContract:    OutboundContractMessage,
+				OutboundReviewState: OutboundReviewStateExternalOperationComplete, Summary: "Send message"},
+			wantState:       OutboundReviewStateMessage,
 			wantRequiresRev: true,
 		},
 		{
 			name: "canonical preview wins over opaque declaration",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "larkx_send",
-				OutboundContract: OutboundContractOpaqueAgentProxy, SummaryComplete: true, Summary: "Run",
+				OutboundReviewState: OutboundReviewStateOpaqueAgentProxy, Summary: "Run",
 				MessagePreview: &ApprovalMessagePreview{Channel: "larkx_send", Body: "full body"}},
-			wantContract: OutboundContractMessage,
+			wantState: OutboundReviewStateMessage,
 		},
 		{
-			name: "complete external operation",
+			name: "complete external operation still requires review",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "monday_create_item",
-				OutboundContract: OutboundContractExternalOperation, SummaryComplete: true, Summary: "Create item in board 7"},
-			wantContract: OutboundContractExternalOperation,
-			wantComplete: true,
+				OutboundReviewState: OutboundReviewStateExternalOperationComplete, Summary: "Create item in board 7"},
+			wantState:       OutboundReviewStateExternalOperationComplete,
+			wantRequiresRev: true,
 		},
 		{
-			name: "blank summary clears summary_complete",
+			name: "blank summary downgrades complete external operation",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "monday_create_item",
-				OutboundContract: OutboundContractExternalOperation, SummaryComplete: true, Summary: "   "},
-			wantContract:    OutboundContractExternalOperation,
+				OutboundReviewState: OutboundReviewStateExternalOperationComplete, Summary: "   "},
+			wantState:       OutboundReviewStateExternalOperationIncomplete,
 			wantRequiresRev: true,
 		},
 		{
 			name: "incomplete external operation fails closed",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "monday_create_item",
-				OutboundContract: OutboundContractExternalOperation, SummaryComplete: false, Summary: "Create item in board 7"},
-			wantContract:    OutboundContractExternalOperation,
+				OutboundReviewState: OutboundReviewStateExternalOperationIncomplete, Summary: "Create item in board 7"},
+			wantState:       OutboundReviewStateExternalOperationIncomplete,
 			wantRequiresRev: true,
 		},
 		{
-			name: "opaque proxy forces summary_complete false",
+			name: "opaque proxy stays fail closed",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "personaphone_run_task",
-				OutboundContract: OutboundContractOpaqueAgentProxy, SummaryComplete: true, Summary: "Dispatch task"},
-			wantContract:    OutboundContractOpaqueAgentProxy,
+				OutboundReviewState: OutboundReviewStateOpaqueAgentProxy, Summary: "Dispatch task"},
+			wantState:       OutboundReviewStateOpaqueAgentProxy,
 			wantRequiresRev: true,
 		},
 		{
-			name: "unknown declaration fails closed",
+			name: "unrecognized declaration becomes unknown",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_action",
-				OutboundContract: "vendor_heuristic", SummaryComplete: true, Summary: "Vendor action"},
+				OutboundReviewState: "vendor_heuristic", Summary: "Vendor action"},
+			wantState:       OutboundReviewStateUnknown,
+			wantRequiresRev: true,
+		},
+		{
+			name: "explicit unknown declaration fails closed",
+			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_action",
+				OutboundReviewState: OutboundReviewStateUnknown, Summary: "Vendor action"},
+			wantState:       OutboundReviewStateUnknown,
 			wantRequiresRev: true,
 		},
 		{
 			name: "explicit message declaration without preview",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_send",
-				OutboundContract: OutboundContractMessage, SummaryComplete: true, Summary: "Send"},
-			wantContract:    OutboundContractMessage,
+				OutboundReviewState: OutboundReviewStateMessage, Summary: "Send"},
+			wantState:       OutboundReviewStateMessage,
 			wantRequiresRev: true,
 		},
 		{
-			name: "absent contract stays unknown",
+			name: "absent declaration on outward card keeps baseline review floor",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_action",
 				Summary: "Vendor action"},
+			wantState:       "",
 			wantRequiresRev: true,
+		},
+		{
+			name: "absent declaration with editable text stays out of review",
+			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_action",
+				Summary: "Vendor action", EditableText: "full draft"},
+			wantState: "",
 		},
 		{
 			name: "full message preview stays out of review",
 			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_send",
-				OutboundContract: OutboundContractMessage, MessagePreview: &ApprovalMessagePreview{Body: "full body"}},
-			wantContract: OutboundContractMessage,
+				OutboundReviewState: OutboundReviewStateMessage, MessagePreview: &ApprovalMessagePreview{Body: "full body"}},
+			wantState: OutboundReviewStateMessage,
+		},
+		{
+			name: "truncated message preview requires review",
+			ix: Interaction{Kind: IxPermission, OutwardWrite: true, ToolName: "vendor_send",
+				OutboundReviewState: OutboundReviewStateMessage, MessagePreview: &ApprovalMessagePreview{Body: "cut", Truncated: true}},
+			wantState:       OutboundReviewStateMessage,
+			wantRequiresRev: true,
+		},
+		{
+			name: "plain non-outward permission card keeps empty state",
+			ix:   Interaction{Kind: IxPermission, ToolName: "read_tool"},
 		},
 	}
 	for _, tc := range cases {
@@ -95,78 +120,135 @@ func TestNormalizeOutboundContractPriority(t *testing.T) {
 			ix := tc.ix
 			ix.EnforceMessagePreviewReviewFloor()
 			ix.EnforceMessagePreviewReviewFloor()
-			if ix.OutboundContract != tc.wantContract || ix.SummaryComplete != tc.wantComplete || ix.RequiresReview != tc.wantRequiresRev {
-				t.Fatalf("resolved contract=%q summary_complete=%v requires_review=%v, want %q/%v/%v",
-					ix.OutboundContract, ix.SummaryComplete, ix.RequiresReview, tc.wantContract, tc.wantComplete, tc.wantRequiresRev)
+			if ix.OutboundReviewState != tc.wantState || ix.RequiresReview != tc.wantRequiresRev {
+				t.Fatalf("resolved state=%q requires_review=%v, want %q/%v",
+					ix.OutboundReviewState, ix.RequiresReview, tc.wantState, tc.wantRequiresRev)
 			}
 		})
 	}
 }
 
-func TestOutboundContractWireRoundTripAndOmitEmpty(t *testing.T) {
+func TestOutboundReviewStateClosedDecoding(t *testing.T) {
+	for _, known := range OutboundReviewStates {
+		if !known.Valid() {
+			t.Fatalf("%q must be valid", known)
+		}
+		var got OutboundReviewState
+		raw, err := json.Marshal(known)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &got); err != nil || got != known {
+			t.Fatalf("round trip %q -> %q (%v)", known, got, err)
+		}
+	}
+	for _, raw := range []string{`"future_state"`, `"Message"`, `"message "`, `"vendor_heuristic"`} {
+		var got OutboundReviewState
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if got != OutboundReviewStateUnknown {
+			t.Fatalf("unrecognized %s decoded to %q, want unknown", raw, got)
+		}
+	}
+	var null OutboundReviewState
+	if err := json.Unmarshal([]byte("null"), &null); err != nil || null != OutboundReviewStateUnknown {
+		t.Fatalf("null decoded to %q (%v), want unknown", null, err)
+	}
+	var empty OutboundReviewState
+	if err := json.Unmarshal([]byte(`""`), &empty); err != nil || empty != "" {
+		t.Fatalf("empty decoded to %q (%v), want empty", empty, err)
+	}
+	var bad OutboundReviewState
+	if err := json.Unmarshal([]byte(`123`), &bad); err == nil {
+		t.Fatalf("non-string decoded to %q, want error", bad)
+	}
+	encoded, err := json.Marshal(OutboundReviewState("future_state"))
+	if err != nil || string(encoded) != `"unknown"` {
+		t.Fatalf("marshal unrecognized = %s (%v), want \"unknown\"", encoded, err)
+	}
+	if got := ParseOutboundReviewState("future_state"); got != OutboundReviewStateUnknown {
+		t.Fatalf("ParseOutboundReviewState = %q", got)
+	}
+	if got := ParseOutboundReviewState(""); got != "" {
+		t.Fatalf("ParseOutboundReviewState(empty) = %q", got)
+	}
+	if got := ParseOutboundReviewState("external_operation_complete"); got != OutboundReviewStateExternalOperationComplete {
+		t.Fatalf("ParseOutboundReviewState(known) = %q", got)
+	}
+}
+
+func TestOutboundReviewStateWireRoundTripAndOmitEmpty(t *testing.T) {
 	ix := Interaction{
-		ID: "ix_contract", Kind: IxPermission, OutwardWrite: true, ToolName: "monday_create_item",
-		OutboundContract: OutboundContractExternalOperation, SummaryComplete: true,
-		Summary: "Create monday item in board 7\nTitle: Keep context",
+		ID: "ix_state", Kind: IxPermission, OutwardWrite: true, ToolName: "monday_create_item",
+		OutboundReviewState: OutboundReviewStateExternalOperationComplete,
+		Summary:             "Create monday item in board 7\nTitle: Keep context",
 	}
 	raw, err := json.Marshal(ix)
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, want := range []string{`"outbound_contract":"external_operation"`, `"summary_complete":true`} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("contract JSON missing %s: %s", want, text)
-		}
+	if !strings.Contains(text, `"outbound_review_state":"external_operation_complete"`) {
+		t.Fatalf("state JSON missing: %s", text)
 	}
 	var got Interaction
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.OutboundContract != OutboundContractExternalOperation || !got.SummaryComplete {
-		t.Fatalf("round trip contract = %q/%v", got.OutboundContract, got.SummaryComplete)
+	if got.OutboundReviewState != OutboundReviewStateExternalOperationComplete {
+		t.Fatalf("round trip state = %q", got.OutboundReviewState)
 	}
 
 	legacyRaw, err := json.Marshal(Interaction{ID: "ix_legacy", Kind: IxPermission})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(legacyRaw), "outbound_contract") || strings.Contains(string(legacyRaw), "summary_complete") {
-		t.Fatalf("zero interaction must omit additive contract fields: %s", legacyRaw)
+	if strings.Contains(string(legacyRaw), "outbound_review_state") {
+		t.Fatalf("zero interaction must omit additive state field: %s", legacyRaw)
 	}
 	var legacy Interaction
 	if err := json.Unmarshal([]byte(`{"id":"ix_old","kind":"permission","requires_review":true}`), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if legacy.OutboundContract != "" || legacy.SummaryComplete || !legacy.RequiresReview {
+	if legacy.OutboundReviewState != "" || !legacy.RequiresReview {
 		t.Fatalf("legacy decode = %+v", legacy)
+	}
+	var future Interaction
+	if err := json.Unmarshal([]byte(`{"id":"ix_future","kind":"permission","outbound_review_state":"future_state"}`), &future); err != nil {
+		t.Fatal(err)
+	}
+	if future.OutboundReviewState != OutboundReviewStateUnknown {
+		t.Fatalf("future wire state decoded to %q, want unknown", future.OutboundReviewState)
 	}
 }
 
-func TestAutonomousApprovalRejectsExternalOperationAndOpaqueProxy(t *testing.T) {
+func TestAutonomousApprovalRejectsNonMessageReviewStates(t *testing.T) {
 	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 	yes := true
 	res := Resolution{Allow: &yes, AnsweredBy: AnsweredByAssistant, Reason: "autonomous"}
-	for _, contract := range []string{OutboundContractExternalOperation, OutboundContractOpaqueAgentProxy} {
+	for _, state := range []OutboundReviewState{
+		OutboundReviewStateExternalOperationComplete, OutboundReviewStateExternalOperationIncomplete,
+		OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown,
+	} {
 		for _, preview := range []*ApprovalMessagePreview{
 			nil,
 			{Channel: "mail_send", Operation: "send", Body: "full body"},
 		} {
 			ix := Interaction{
-				Kind:             IxPermission,
-				OutwardWrite:     true,
-				ToolName:         "monday_create_item",
-				Summary:          "Create monday item in board 7",
-				OutboundContract: contract,
-				SummaryComplete:  contract == OutboundContractExternalOperation,
-				MessagePreview:   preview,
-				ExpiresAt:        now.Add(time.Minute),
+				Kind:                IxPermission,
+				OutwardWrite:        true,
+				ToolName:            "monday_create_item",
+				Summary:             "Create monday item in board 7",
+				OutboundReviewState: state,
+				MessagePreview:      preview,
+				ExpiresAt:           now.Add(time.Minute),
 			}
 			if AutonomousApprovalEligible(ix) {
-				t.Fatalf("contract %q preview=%v must never be autonomously eligible", contract, preview != nil)
+				t.Fatalf("state %q preview=%v must never be autonomously eligible", state, preview != nil)
 			}
 			if AutonomousAllowed(ix, res, now) {
-				t.Fatalf("contract %q preview=%v must never be autonomously allowed", contract, preview != nil)
+				t.Fatalf("state %q preview=%v must never be autonomously allowed", state, preview != nil)
 			}
 		}
 	}

@@ -16,15 +16,14 @@ func TestDescribeActionDeclaresOutboundContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		name         string
-		args         map[string]any
-		wantContract string
-		wantComplete bool
+		name      string
+		args      map[string]any
+		wantState string
 	}{
-		{"personaphone_run_task", map[string]any{"goal": "Open weather", "request_id": "11111111-2222-4333-8444-555555555555"}, outboundContractOpaqueAgentProxy, false},
-		{"personaphone_answer", map[string]any{"task_id": "hp_test1", "text": "Continue"}, outboundContractOpaqueAgentProxy, false},
-		{"personaphone_steer_task", map[string]any{"task_id": "hp_test1", "text": "Only today"}, outboundContractOpaqueAgentProxy, false},
-		{"personaphone_cancel_task", map[string]any{"task_id": "hp_test1"}, outboundContractExternalOperation, true},
+		{"personaphone_run_task", map[string]any{"goal": "Open weather", "request_id": "11111111-2222-4333-8444-555555555555"}, outboundReviewStateOpaqueAgentProxy},
+		{"personaphone_answer", map[string]any{"task_id": "hp_test1", "text": "Continue"}, outboundReviewStateOpaqueAgentProxy},
+		{"personaphone_steer_task", map[string]any{"task_id": "hp_test1", "text": "Only today"}, outboundReviewStateOpaqueAgentProxy},
+		{"personaphone_cancel_task", map[string]any{"task_id": "hp_test1"}, outboundReviewStateExternalOperationComplete},
 	}
 	for _, tc := range cases {
 		res, err := a.connector(context.Background(), "actions.describe", mustJSON(map[string]any{
@@ -44,20 +43,16 @@ func TestDescribeActionDeclaresOutboundContracts(t *testing.T) {
 		}
 		var decoded struct {
 			Action struct {
-				OutboundContract string `json:"outbound_contract"`
-				SummaryComplete  bool   `json:"summary_complete"`
+				OutboundReviewState string `json:"outbound_review_state"`
 			} `json:"action"`
-			OutboundContract string `json:"outbound_contract"`
-			SummaryComplete  bool   `json:"summary_complete"`
+			OutboundReviewState string `json:"outbound_review_state"`
 		}
 		if err := json.Unmarshal(raw, &decoded); err != nil {
 			t.Fatal(err)
 		}
-		if decoded.Action.OutboundContract != tc.wantContract || decoded.Action.SummaryComplete != tc.wantComplete ||
-			decoded.OutboundContract != tc.wantContract || decoded.SummaryComplete != tc.wantComplete {
-			t.Fatalf("%s contract action=%q/%v top=%q/%v, want %q/%v",
-				tc.name, decoded.Action.OutboundContract, decoded.Action.SummaryComplete,
-				decoded.OutboundContract, decoded.SummaryComplete, tc.wantContract, tc.wantComplete)
+		if decoded.Action.OutboundReviewState != tc.wantState || decoded.OutboundReviewState != tc.wantState {
+			t.Fatalf("%s state action=%q top=%q, want %q",
+				tc.name, decoded.Action.OutboundReviewState, decoded.OutboundReviewState, tc.wantState)
 		}
 	}
 }

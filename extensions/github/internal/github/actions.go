@@ -97,7 +97,15 @@ func (c *Connector) Describe(ctx context.Context, name string, args json.RawMess
 	if _, err := c.Get(ctx, fmt.Sprintf("/repos/%s/issues/%d", a.Repo, a.Number), &it); err == nil && it.Title != "" {
 		where += "「" + it.Title + "」"
 	}
-	act := connector.Action{Name: name, Visible: a.Repo + " 仓库能看到的所有人（公开仓库是所有人）", Format: connector.FormatMarkdown}
+	act := connector.Action{Name: name, Visible: a.Repo + " 仓库能看到的所有人（公开仓库是所有人）", Format: connector.FormatMarkdown,
+		OutboundReviewState: "message"}
+	if a.Body != "" {
+		op := "review"
+		if name == "github_comment" {
+			op = "comment"
+		}
+		act.Preview = &connector.ApprovalMessagePreview{Channel: name, Operation: op, TargetName: a.ref(), Body: a.Body, OriginalRunes: len([]rune(a.Body))}
+	}
 	var head string
 	switch {
 	case name == "github_comment":

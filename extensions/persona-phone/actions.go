@@ -146,22 +146,22 @@ func (a *app) resolveActionTaskDevice(ctx context.Context, st appConfig, rawDevi
 }
 
 const (
-	// outboundContractExternalOperation marks deterministic complete operations whose full summary
+	// outboundReviewStateExternalOperationComplete marks deterministic complete operations whose full summary
 	// describes exactly what runs (cancelling a named task on a named device).
-	outboundContractExternalOperation = "external_operation"
-	// outboundContractOpaqueAgentProxy marks actions that hand instructions to an opaque phone agent:
+	outboundReviewStateExternalOperationComplete = "external_operation_complete"
+	// outboundReviewStateOpaqueAgentProxy marks actions that hand instructions to an opaque phone agent:
 	// dispatching a task, steering it, and answering its open question all continue agent-driven phone
 	// actions whose effects cannot be summarized on the card.
-	outboundContractOpaqueAgentProxy = "opaque_agent_proxy"
+	outboundReviewStateOpaqueAgentProxy = "opaque_agent_proxy"
 )
 
 func (a *app) describeAction(ctx context.Context, name string, raw json.RawMessage) (map[string]any, error) {
 	st := a.snapshot()
 	var summary string
-	contract, summaryComplete := "", false
+	state := ""
 	switch name {
 	case "personaphone_run_task":
-		contract = outboundContractOpaqueAgentProxy
+		state = outboundReviewStateOpaqueAgentProxy
 		var in runTaskArgs
 		if err := decode(raw, &in); err != nil {
 			return nil, err
@@ -191,7 +191,7 @@ func (a *app) describeAction(ctx context.Context, name string, raw json.RawMessa
 		summary = b.String()
 
 	case "personaphone_answer":
-		contract = outboundContractOpaqueAgentProxy
+		state = outboundReviewStateOpaqueAgentProxy
 		var in taskTextArgs
 		if err := decode(raw, &in); err != nil {
 			return nil, err
@@ -211,7 +211,7 @@ func (a *app) describeAction(ctx context.Context, name string, raw json.RawMessa
 		summary = fmt.Sprintf("[%s] Answer open question for task %s:\n\n%s", dev.confirmLabel(), id, text)
 
 	case "personaphone_steer_task":
-		contract = outboundContractOpaqueAgentProxy
+		state = outboundReviewStateOpaqueAgentProxy
 		var in taskTextArgs
 		if err := decode(raw, &in); err != nil {
 			return nil, err
@@ -234,7 +234,7 @@ func (a *app) describeAction(ctx context.Context, name string, raw json.RawMessa
 		summary = fmt.Sprintf("[%s] Send follow-up instruction to running task %s:\n\n%s", dev.confirmLabel(), id, text)
 
 	case "personaphone_cancel_task":
-		contract, summaryComplete = outboundContractExternalOperation, true
+		state = outboundReviewStateExternalOperationComplete
 		var in cancelTaskArgs
 		if err := decode(raw, &in); err != nil {
 			return nil, err
@@ -254,16 +254,14 @@ func (a *app) describeAction(ctx context.Context, name string, raw json.RawMessa
 	}
 	summary += "\n\n" + approvalWindowNotice
 	action := map[string]any{
-		"name":              name,
-		"visible":           "owner",
-		"outbound_contract": contract,
-		"summary_complete":  summaryComplete,
+		"name":                  name,
+		"visible":               "owner",
+		"outbound_review_state": state,
 	}
 	return map[string]any{
-		"action":            action,
-		"summary":           summary,
-		"outbound_contract": contract,
-		"summary_complete":  summaryComplete,
+		"action":                action,
+		"summary":               summary,
+		"outbound_review_state": state,
 	}, nil
 }
 

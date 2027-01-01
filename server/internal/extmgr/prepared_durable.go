@@ -35,10 +35,9 @@ type extConnectorDurableMeta struct {
 	AutoAllowOptions []proto.AutoAllowOption `json:"auto_allow_options,omitempty"`
 	// Preview is the canonical outbound message preview the card showed, kept for autonomous replay checks.
 	Preview *proto.ApprovalMessagePreview `json:"preview,omitempty"`
-	// OutboundContract and SummaryComplete preserve the server-resolved contract across restart replay so
-	// external operations and opaque agent proxies never become autonomously eligible.
-	OutboundContract string `json:"outbound_contract,omitempty"`
-	SummaryComplete  bool   `json:"summary_complete,omitempty"`
+	// OutboundReviewState preserves the server-resolved state across restart replay so non-message states
+	// never become autonomously eligible.
+	OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 	// The original call's connector context and owner mark (connector_call_origin.go), restored for actions.do.
 	connectorCallOriginMeta
 }
@@ -86,8 +85,7 @@ func buildConnectorDurable(
 		ApprovedPayloadHash:     prep.ApprovedPayloadHash(),
 		AutoAllowOptions:        ix.AutoAllowOptions,
 		Preview:                 ix.MessagePreview,
-		OutboundContract:        ix.OutboundContract,
-		SummaryComplete:         ix.SummaryComplete,
+		OutboundReviewState:     ix.OutboundReviewState,
 		connectorCallOriginMeta: origin.meta(),
 	})
 	if err != nil {
@@ -173,20 +171,19 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	by := asker{machine: d.MachineID(), session: d.SessionID()}
 	inPrivacySpace := inSpace(h.askerCwd(by))
 	ix := proto.Interaction{
-		ID:               d.InteractionID(),
-		MachineID:        d.MachineID(),
-		SessionID:        d.SessionID(),
-		Kind:             proto.IxPermission,
-		ToolName:         d.ToolName(),
-		ToolInput:        d.CanonicalArgs(),
-		DecisionClass:    d.DecisionClass(),
-		OutwardWrite:     d.DecisionClass() == proto.DecisionOutward,
-		Private:          d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
-		MessagePreview:   meta.Preview,
-		OutboundContract: meta.OutboundContract,
-		SummaryComplete:  meta.SummaryComplete,
+		ID:                  d.InteractionID(),
+		MachineID:           d.MachineID(),
+		SessionID:           d.SessionID(),
+		Kind:                proto.IxPermission,
+		ToolName:            d.ToolName(),
+		ToolInput:           d.CanonicalArgs(),
+		DecisionClass:       d.DecisionClass(),
+		OutwardWrite:        d.DecisionClass() == proto.DecisionOutward,
+		Private:             d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
+		MessagePreview:      meta.Preview,
+		OutboundReviewState: meta.OutboundReviewState,
 	}
-	ix.NormalizeOutboundContract()
+	ix.NormalizeOutboundReviewState()
 	autonomousReplay := !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now())
 	if autonomousReplay && (meta.OwnerOnly || (h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())) || meta.PrivacyReview || meta.ConfirmEach || d.Private() || inPrivacySpace || !proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)

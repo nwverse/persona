@@ -614,8 +614,7 @@ type PreparedAction struct {
 	action              string
 	summary             string
 	preview             *proto.ApprovalMessagePreview
-	outboundContract    string
-	summaryComplete     bool
+	outboundReviewState proto.OutboundReviewState
 	cardTruncated       bool
 	format              string
 	input               json.RawMessage
@@ -642,12 +641,10 @@ func (p *PreparedAction) Summary() string { return p.summary }
 // Preview returns the optional canonical outbound message preview prepared by the connector.
 func (p *PreparedAction) Preview() *proto.ApprovalMessagePreview { return p.preview }
 
-// OutboundContract returns the connector's declared outbound contract before server resolution.
-func (p *PreparedAction) OutboundContract() string { return p.outboundContract }
-
-// SummaryComplete reports whether the connector declared its summary complete and the server card cap did
-// not truncate it. The caller still resolves the final contract against gated commands, channels and previews.
-func (p *PreparedAction) SummaryComplete() bool { return p.summaryComplete }
+// OutboundReviewState returns the server-resolved outbound review state of the prepared card.
+func (p *PreparedAction) OutboundReviewState() proto.OutboundReviewState {
+	return p.outboundReviewState
+}
 
 // CardTruncated reports whether the server card cap cut the prepared summary.
 func (p *PreparedAction) CardTruncated() bool { return p.cardTruncated }
@@ -952,8 +949,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 			action:              name,
 			summary:             plan.summary,
 			preview:             plan.preview,
-			outboundContract:    plan.outboundContract,
-			summaryComplete:     plan.summaryComplete,
+			outboundReviewState: plan.outboundReviewState,
 			cardTruncated:       plan.cardTruncated,
 			format:              plan.format,
 			input:               frozenInput,

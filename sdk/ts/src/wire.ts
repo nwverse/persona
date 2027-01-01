@@ -7332,17 +7332,10 @@ export interface ConnectorAction {
   /** Optional canonical outbound message preview for the approval card. */
   preview?: ApprovalMessagePreview;
   /**
-   * Optional additive declaration of what the write authorizes: message, external_operation or opaque_agent_proxy.
-   * The server authenticates the declaration and resolves the final outbound_contract; absent or unknown values fail
-   * closed.
+   * Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+   * resolves the final state; absent or unrecognized values decode as unknown and fail closed.
    */
-  outbound_contract?: string;
-  /**
-   * Optional additive declaration that summary fully describes an external_operation without hiding or truncating
-   * approval-critical fields. Honored only for external_operation and cleared when the server card cap truncates the
-   * summary.
-   */
-  summary_complete?: boolean;
+  outbound_review_state?: OutboundReviewState;
 }
 
 /**
@@ -7360,17 +7353,35 @@ export interface ConnectorDescribeResult {
    */
   auto_confirm?: ConnectorAutoConfirm;
   /**
-   * Optional additive declaration of what the write authorizes: message, external_operation or opaque_agent_proxy.
-   * The server authenticates the declaration and resolves the final outbound_contract; absent or unknown values fail
-   * closed.
+   * Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+   * resolves the final state; absent or unrecognized values decode as unknown and fail closed.
    */
-  outbound_contract?: string;
-  /**
-   * Optional additive declaration that summary fully describes an external_operation without hiding or truncating
-   * approval-critical fields. Honored only for external_operation and cleared when the server card cap truncates the
-   * summary.
-   */
-  summary_complete?: boolean;
+  outbound_review_state?: OutboundReviewState;
+}
+
+/**
+ * The outbound review state of a connector write. message means the body must come from the canonical message
+ * preview; external_operation_complete means a complete non-message operation whose untruncated summary describes it;
+ * external_operation_incomplete means the summary omits or truncates approval-critical details; opaque_agent_proxy
+ * wraps an opaque agent or proxy; unknown is any absent or unrecognized declaration. Every non-message state fails
+ * closed.
+ */
+export type OutboundReviewState = "message" | "external_operation_complete" | "external_operation_incomplete" | "opaque_agent_proxy" | "unknown";
+export const OUTBOUND_REVIEW_STATES: readonly OutboundReviewState[] = ["message", "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown"];
+
+/** A OutboundReviewState this app does not know, kept as it came. */
+export interface UnknownOutboundReviewState {
+  unknown: string;
+}
+
+/** A raw OutboundReviewState: one this app knows, or UnknownOutboundReviewState with the raw value. */
+export function parseOutboundReviewState(raw: string): OutboundReviewState | UnknownOutboundReviewState {
+  const known = OUTBOUND_REVIEW_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownOutboundReviewState = { unknown: raw };
+  return unknown;
 }
 
 /**

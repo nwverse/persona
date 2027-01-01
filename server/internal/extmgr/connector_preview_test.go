@@ -11,6 +11,7 @@ import (
 
 type previewConnector struct {
 	preview *proto.ApprovalMessagePreview
+	state   proto.OutboundReviewState
 }
 
 func (*previewConnector) ID() string   { return "prevext" }
@@ -25,7 +26,7 @@ func (*previewConnector) Actions() []proto.Tool {
 	return []proto.Tool{{Name: "prevext_send"}}
 }
 func (c *previewConnector) Describe(_ context.Context, name string, _ json.RawMessage) (connector.Action, string, error) {
-	return connector.Action{Name: name, Preview: c.preview}, "Send preview", nil
+	return connector.Action{Name: name, Preview: c.preview, OutboundReviewState: c.state}, "Send preview", nil
 }
 func (*previewConnector) Do(context.Context, string, json.RawMessage) (string, error) {
 	return "sent", nil
@@ -55,15 +56,30 @@ func TestConnectorCardCarriesMessagePreviewAndReviewFloor(t *testing.T) {
 	if got.MessagePreview == nil || got.MessagePreview.Body != "hello" || got.MessagePreview.TargetName != "Release chat" {
 		t.Fatalf("card preview = %+v", got.MessagePreview)
 	}
-	if got.RequiresReview {
-		t.Fatal("full preview without editable text must not require review")
+	if got.RequiresReview || got.OutboundReviewState != proto.OutboundReviewStateMessage || len(got.AutoAllowOptions) == 0 {
+		t.Fatalf("full preview card state=%q review=%v auto_allow=%d", got.OutboundReviewState, got.RequiresReview, len(got.AutoAllowOptions))
 	}
-
-	c.preview = nil
-	if res := h.callConnector(ownerCtx, asker{machine: "box", session: "conv-preview"}, "prevext_send", json.RawMessage(`{"text":"hello"}`)); res.IsError {
-		t.Fatalf("callConnector without preview failed: %+v", res)
-	}
-	if !got.RequiresReview {
-		t.Fatal("outward card with absent preview and no editable text must require review")
+	for _, tc := range []struct {
+		name    string
+		preview *proto.ApprovalMessagePreview
+		state   proto.OutboundReviewState
+		want    proto.OutboundReviewState
+	}{
+		{"external operation complete requires review", nil, proto.OutboundReviewStateExternalOperationComplete, proto.OutboundReviewStateExternalOperationComplete},
+		{"external operation incomplete requires review", nil, proto.OutboundReviewStateExternalOperationIncomplete, proto.OutboundReviewStateExternalOperationIncomplete},
+		{"opaque proxy requires review", nil, proto.OutboundReviewStateOpaqueAgentProxy, proto.OutboundReviewStateOpaqueAgentProxy},
+		{"legacy absent declaration fails closed", nil, "", proto.OutboundReviewStateUnknown},
+		{"truncated message preview requires review", &proto.ApprovalMessagePreview{Channel: "larkx_send", Body: "cut", Truncated: true}, "", proto.OutboundReviewStateMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.preview, c.state = tc.preview, tc.state
+			if res := h.callConnector(ownerCtx, asker{machine: "box", session: "conv-preview"}, "prevext_send", json.RawMessage(`{"text":"hello"}`)); res.IsError {
+				t.Fatalf("callConnector failed: %+v", res)
+			}
+			if got.OutboundReviewState != tc.want || !got.RequiresReview || len(got.AutoAllowOptions) != 0 {
+				t.Fatalf("card state=%q requires_review=%v auto_allow=%d, want %q review=true auto_allow=0",
+					got.OutboundReviewState, got.RequiresReview, len(got.AutoAllowOptions), tc.want)
+			}
+		})
 	}
 }

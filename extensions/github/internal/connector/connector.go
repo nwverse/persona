@@ -75,6 +75,19 @@ type Action struct {
 	// Format is how the approval card draws Describe's text; the comment/review
 	// bodies are Markdown and the hub renders them as such.
 	Format string `json:"format,omitempty"`
+	// Preview is the canonical outbound message preview (the hub's proto.ApprovalMessagePreview).
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
+	// OutboundReviewState declares that these writes are outward messages whose body is the canonical preview.
+	OutboundReviewState string `json:"outbound_review_state,omitempty"`
+}
+
+// ApprovalMessagePreview is the canonical preview of an outward message the approval card shows.
+type ApprovalMessagePreview struct {
+	Channel       string `json:"channel,omitempty"`
+	Operation     string `json:"operation,omitempty"`
+	TargetName    string `json:"target_name,omitempty"`
+	Body          string `json:"body,omitempty"`
+	OriginalRunes int    `json:"original_runes,omitempty"`
 }
 
 // FormatMarkdown is the card format the hub renders as Markdown.

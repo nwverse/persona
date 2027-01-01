@@ -9,9 +9,9 @@ import (
 func TestSanitizeAskInteractionClearsReviewFlag(t *testing.T) {
 	got := SanitizeAskInteraction(proto.Interaction{
 		Kind: proto.IxPermission, RequiresReview: true,
-		OutboundContract: proto.OutboundContractExternalOperation, SummaryComplete: true,
+		OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete,
 	}, false, "", "")
-	if got.RequiresReview || got.OutboundContract != "" || got.SummaryComplete {
+	if got.RequiresReview || got.OutboundReviewState != "" {
 		t.Fatalf("node-supplied review/contract fields survived: %+v", got)
 	}
 }

@@ -129,7 +129,20 @@ func (*chatGitHub) Actions() []proto.Tool {
 	return []proto.Tool{{Name: "github_comment"}, {Name: "github_review"}}
 }
 func (c *chatGitHub) Describe(_ context.Context, name string, args json.RawMessage) (connector.Action, string, error) {
-	return connector.Action{Name: name, Visible: "everyone who can see the repository", Format: c.format}, name + " " + string(args), nil
+	act := connector.Action{Name: name, Visible: "everyone who can see the repository", Format: c.format}
+	var fields struct {
+		Body string `json:"body"`
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(args, &fields)
+	body := fields.Body
+	if body == "" {
+		body = fields.Text
+	}
+	if body != "" {
+		act.Preview = &proto.ApprovalMessagePreview{Channel: name, Operation: "comment", Body: body}
+	}
+	return act, name + " " + string(args), nil
 }
 func (c *chatGitHub) Do(_ context.Context, name string, args json.RawMessage) (string, error) {
 	c.mu.Lock()
@@ -805,7 +818,8 @@ func (*chatClub) Actions() []proto.Tool {
 	}
 }
 func (*chatClub) Describe(_ context.Context, name string, args json.RawMessage) (connector.Action, string, error) {
-	return connector.Action{Name: name, Visible: "Personal Agent"}, name + " " + string(args), nil
+	return connector.Action{Name: name, Visible: "Personal Agent",
+		Preview: &proto.ApprovalMessagePreview{Channel: "club", Operation: "send", Body: "full body"}}, name + " " + string(args), nil
 }
 func (c *chatClub) Do(_ context.Context, name string, args json.RawMessage) (string, error) {
 	c.mu.Lock()

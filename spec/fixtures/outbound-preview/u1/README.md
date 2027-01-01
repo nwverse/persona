@@ -18,7 +18,7 @@ in Android test sources so `FixtureReferences` records the `outbound-preview` fi
 | File | Purpose |
 | --- | --- |
 | `schema.json` | JSON Schema (draft 2020-12 subset used by `scripts/test/test_extension_schema.py`) for `cases.json`. |
-| `cases.json` | `{"version": 1, "cases": [...]}` with the 36 required scenarios. |
+| `cases.json` | `{"version": 1, "cases": [...]}` with the 32 required scenarios. |
 | `scripts/test/test_outbound_preview_u1_fixtures.py` | Pure Python standard-library validator: schema check, independent contract replay, invariant checks, verified `source` and `known_differences` shape, and negative tamper self-tests. |
 
 ## Contract clauses
@@ -42,26 +42,19 @@ The fixture reference model enforces the seven U1 visibility clauses from
   full-body confirmation dialog (`confirm_full_body` sets `confirmed_full_body=true`). The model also
   refuses quick Allow on any outward write and requires a canonical full preview with no
   `requires_review` and no `sender_options` for a non-outward quick Allow offer.
-- `U1-V3` Single Preview Source of Truth and trusted outbound contract: for `message` cards the server
-  canonical additive `message_preview` (`proto.ApprovalMessagePreview`) is the single source of truth
-  for the body; `summary` is title and context only and is never treated as the body. `has_editable_text()`
-  is true only for a string with non-whitespace content, so `""` and whitespace-only `editable_text`
-  count as absent. Optional `body_text` supplies the real canonical body text in place of the
-  deterministic placeholder. `preview_source` is `canonical` when `preview_state` is `full` or
-  `truncated`, or `has_editable_text()` is true; `external_operation` when the server-authenticated
-  `outbound_contract=external_operation` is complete (`summary_complete=true`, non-blank untruncated
-  summary, no message preview and no editable draft); it is `summary` otherwise. Only that complete
-  server-authenticated `external_operation` may be approved on the full card from its operation
-  summary (`view` then `approve`), and `summary_complete` must be `false` for every other contract.
-  `opaque_agent_proxy` forces `summary_complete=false`, keeps `requires_review=true` and fails closed,
-  as do incomplete external operations and `unknown` contracts. `truncate_summary` models the server
-  card cap cutting the summary: it clears `summary_complete`, invalidates the shown review and
-  restores `requires_review=true`. A missing `message_preview` without non-blank `editable_text` on
-  any other outward card (`is_outward_card()`) requires server `requires_review=true`;
+- `U1-V3` Single Preview Source of Truth: the server canonical additive `message_preview`
+  (`proto.ApprovalMessagePreview`) is the single source of truth for the body; `summary` is title and
+  context only and is never treated as the body. `has_editable_text()` is true only for a string with
+  non-whitespace content, so `""` and whitespace-only `editable_text` count as absent. Optional
+  `body_text` supplies the real canonical body text in place of the deterministic placeholder.
+  `preview_source` is `canonical` only when `preview_state` is `full` or `truncated`, or
+  `has_editable_text()` is true; it is `summary` when `preview_state` is `absent` and editable text is
+  absent, independent of `shown_full_body`. A missing `message_preview` without non-blank
+  `editable_text` on an outward card (`is_outward_card()`) requires server `requires_review=true`;
   `degrade_preview` enforces that floor. `requires_review=true` is a fail-closed review floor, not a
-  substitute for a canonical body: when `preview_state` is `absent` and editable text is absent and the
-  card is not a complete `external_operation`, `view`, `expand`, quick Allow and approve all refuse
-  fail-closed and the body is never shown or approved.
+  substitute for a canonical body: when `preview_state` is `absent` and editable text is absent,
+  `view`, `expand`, quick Allow and approve all refuse fail-closed and the body is never shown or
+  approved.
 - `U1-V4` Edit and Revision Consistency: the displayed edited text equals the submitted `edited_text`
   equals the applied body (`displayed_text == submitted_text == applied_body`). `draft_sha256` binds
   the original draft `canonical_text()` and `approved_text_sha256` binds the final displayed text
@@ -92,18 +85,16 @@ The fixture reference model enforces the seven U1 visibility clauses from
 
 ## Case shape
 
-- `name`: stable snake_case scenario id; all 36 names are required.
+- `name`: stable snake_case scenario id; all 32 names are required.
 - `description`: what contract rule the case pins.
 - `contract`: non-empty list of the U1 clause names above.
-- `initial`: `channel` (the eight outward message channels or `connector_operation`),
-  `surface`, `client` (`server`, `web`, `apple`, `android`, `harmony`, `legacy`),
+- `initial`: `channel`, `surface`, `client` (`server`, `web`, `apple`, `android`, `harmony`, `legacy`),
   `entry` (`card`, `quick`, `direct`, `open`), `outward_write`, `requires_review`, `body_runes`,
   `body_lines`, `fold_lines`, `preview_state` (`absent`, `full`, `truncated`), `truncation`
   (`{reason, original_runes}` or null), `editable_text`, optional `body_text` (string or null),
   `summary`, `target` (`{name, id, kind}` or null), `mentions`, `sender_options`, `default_sender`,
   `attachments`, `reply_preview`,
-  `outbound_user_confirm` (`on` or `off`), `autonomous`, `revision`, `outbound_contract` (`message`,
-  `external_operation`, `opaque_agent_proxy` or `unknown`) and `summary_complete`.
+  `outbound_user_confirm` (`on` or `off`), `autonomous` and `revision`.
 - `events`: ordered operations applied to the reference model; an event may carry a `checkpoint` name.
 - `expected`: the exact final summary fields (`shown_full_body`, `expanded`, `confirmed_full_body`,
   `decision`, `decision_entry`, `send_mode`, `decisions_recorded`, `displayed_text`,
@@ -111,8 +102,7 @@ The fixture reference model enforces the seven U1 visibility clauses from
   `submitted_revision`, `applied_revision`, `preview_state`, `preview_source`, `requires_review`,
   `truncation`, `truncation_notice`, `target_visible`, `sender_visible`, `mentions_visible`,
   `attachments_visible`, `reply_visible`, `quick_allow_offered`, `direct_send_offered`,
-  `no_card_send_allowed`, `autonomous_allowed`, `refusals`, `outbound_contract` and
-  `summary_complete`).
+  `no_card_send_allowed`, `autonomous_allowed` and `refusals`).
 - `source`: verified repository `path:line` references for the scenario's motivating code.
 - `known_differences`: explicit baseline client/server drift marks (`client`, `decision`, `why`,
   `source`, `replace`).
@@ -139,13 +129,12 @@ bodies.
 | `deny` | Deny once; a second decision is refused (`already_decided`). |
 | `truncate_preview {reason}` | Server refresh truncates the body with explicit metadata and clears shown/confirmed state. |
 | `degrade_preview` | Server refresh drops `message_preview` to summary-only and enforces `requires_review=true` when `is_outward_card()` is true without non-blank `editable_text`. |
-| `truncate_summary` | Server card cap cuts an external operation's summary: clears `summary_complete`, resets shown/confirmed state and sets `requires_review=true`; the next view and approval fail closed with `summary_incomplete`. |
 
 The model checks every U1-V1 through U1-V7 invariant after every event and on the final and expected
 summaries. Every decision action requires a submitted matching revision; every approval records at
 most one decision.
 
-## The 36 scenarios
+## The 32 scenarios
 
 | Scenario | Contract | Expected outcome |
 | --- | --- | --- |
@@ -181,15 +170,11 @@ most one decision.
 | `everyone_mention_ellipsis_label_blocks_no_card_and_autonomous` | U1-V2, U1-V3, U1-V6 | An ellipsis-truncated mention label blocks no-card send and autonomous approval. |
 | `everyone_mention_body_tag_blocks_no_card_and_autonomous` | U1-V2, U1-V3, U1-V6 | A raw `<at ... all ...>` tag in the canonical body blocks no-card send and autonomous approval. |
 | `crlf_bare_cr_draft_lf_normalized_digest_approves` | U1-V1, U1-V3, U1-V4 | A draft with CRLF and bare CR line endings submits LF-normalized `draft_sha256` and `approved_text_sha256` digests and approves with `hash_bound=true`. |
-| `external_operation_complete_full_card_approved` | U1-V1, U1-V3, U1-V4 | A server-authenticated complete `external_operation` (`summary_complete=true`) shows its full operation summary and approves on the full card with `preview_source=external_operation`. |
-| `external_operation_incomplete_summary_fail_closed` | U1-V2, U1-V3, U1-V7 | An `external_operation` with `summary_complete=false` keeps `requires_review=true` and refuses view, expand, quick Allow and approve (`summary_incomplete`). |
-| `external_operation_card_truncated_fail_closed` | U1-V2, U1-V3, U1-V7 | The server card cap clears `summary_complete`, invalidates the shown review and makes view, quick Allow and approve fail closed. |
-| `opaque_agent_proxy_requires_review_fail_closed` | U1-V2, U1-V3, U1-V7 | An `opaque_agent_proxy` forces `summary_complete=false` and `requires_review=true`, refusing view, expand, quick Allow and approve. |
 
 ## Known differences
 
 Each `known_differences` entry marks today's baseline drift for one client (`server`, `web`, `apple`,
-`android` or `harmony`). The corpus carries 9 marks across 9 of the 36 scenarios (server 2, apple 2,
+`android` or `harmony`). The corpus carries 9 marks across 9 of the 32 scenarios (server 2, apple 2,
 harmony 5); later U1 PRs burn these marks down to zero as the unified server preview and client
 adoption land:
 
@@ -200,7 +185,7 @@ adoption land:
   `expected` and every replacement must differ from the expected value; the validator rejects a
   vacuous mark.
 
-All 36 scenarios have verified `source` `path:line` references (118 scenario references and 12
+All 32 scenarios have verified `source` `path:line` references (103 scenario references and 12
 known-difference references); the validator rejects any reference to a missing file or an out-of-range line.
 
 ## Verification
@@ -209,7 +194,7 @@ known-difference references); the validator rejects any reference to a missing f
 python3 -B scripts/test/test_outbound_preview_u1_fixtures.py -v
 ```
 
-The validator checks `cases.json` against `schema.json`, requires exactly the 36 scenario names,
+The validator checks `cases.json` against `schema.json`, requires exactly the 32 scenario names,
 replays every event sequence through the independent reference model, checks every U1-V1 through
 U1-V7 invariant at every event and on the final and expected summaries, compares every expected field,
 checks `known_differences` shape and non-vacuous replacements, verifies every source `path:line`
@@ -222,6 +207,3 @@ decision. A dedicated test proves that a missing preview with no editable text a
 Dedicated unit tests cover blank and whitespace-only `editable_text`, the outward-card predicate,
 the two digest fields with missing and stale digests plus CRLF and bare-CR line-ending normalization,
 and every production everyone-mention form across both `no_card_send` and `autonomous_approve`.
-Additional unit tests cover unknown and opaque contracts failing closed with `requires_review=true`,
-tampered `summary_complete` on an external operation rejected under `U1-V3`, `truncate_summary`
-clearing the complete review, and message cards never using `summary` as the body.

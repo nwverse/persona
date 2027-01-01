@@ -44,9 +44,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -65,7 +63,7 @@
       "source": [
         "web/src/views/chat/PermissionCard.tsx:453",
         "web/src/views/chat/PermissionCard.tsx:494",
-        "server/internal/proto/interaction.go:590",
+        "server/internal/proto/interaction.go:519",
         "server/internal/assistant/outboundvoice/compose_card.go:946"
       ],
       "known_differences": [
@@ -111,9 +109,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -149,9 +145,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -211,9 +205,7 @@
             "action": "approve",
             "reason": "full_body_unseen"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -249,9 +241,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r2"
       },
       "events": [
         {
@@ -275,7 +265,7 @@
       "source": [
         "server/internal/assistant/outboundvoice/gate.go:351",
         "server/internal/assistant/outboundvoice/gate.go:378",
-        "server/internal/proto/interaction.go:890",
+        "server/internal/proto/interaction.go:811",
         "server/internal/assistant/outboundvoice/compose_card.go:991"
       ],
       "known_differences": [],
@@ -309,9 +299,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -347,9 +335,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -398,9 +384,7 @@
             "action": "quick_allow",
             "reason": "requires_review"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -446,9 +430,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -500,9 +482,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -541,9 +521,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -593,9 +571,7 @@
             "action": "quick_allow",
             "reason": "preview_truncated"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -630,9 +606,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -682,9 +656,7 @@
             "action": "quick_allow",
             "reason": "preview_truncated"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -723,9 +695,7 @@
         },
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -776,9 +746,7 @@
             "action": "quick_allow",
             "reason": "preview_truncated"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -826,9 +794,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -841,7 +807,7 @@
       "source": [
         "extensions/larkx/src/larkx_persona/connector.py:5126",
         "server/internal/assistant/autonomy/sender_guard.go:20",
-        "server/internal/proto/interaction.go:623"
+        "server/internal/proto/interaction.go:552"
       ],
       "known_differences": [],
       "expected": {
@@ -879,9 +845,7 @@
             "action": "quick_allow",
             "reason": "sender_options"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -922,9 +886,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -987,9 +949,7 @@
             "action": "approve",
             "reason": "full_body_unseen"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -1028,9 +988,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1099,9 +1057,7 @@
             "action": "quick_allow",
             "reason": "preview_truncated"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -1138,9 +1094,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1197,9 +1151,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -1237,9 +1189,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1303,9 +1253,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -1345,9 +1293,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1366,7 +1312,7 @@
       "source": [
         "server/internal/node/larkgate/larkgate_message_preview.go:35",
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
-        "server/internal/node/larkgate.go:463"
+        "server/internal/node/larkgate.go:462"
       ],
       "known_differences": [
         {
@@ -1412,9 +1358,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -1450,9 +1394,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1461,8 +1403,8 @@
       ],
       "source": [
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
-        "server/internal/node/larkgate.go:383",
-        "server/internal/node/larkgate.go:463"
+        "server/internal/node/larkgate.go:382",
+        "server/internal/node/larkgate.go:462"
       ],
       "known_differences": [],
       "expected": {
@@ -1500,9 +1442,7 @@
             "action": "quick_allow",
             "reason": "preview_absent"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -1539,9 +1479,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1551,7 +1489,7 @@
       "source": [
         "server/internal/node/larkgate/larkgate_message_preview.go:41",
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
-        "server/internal/node/larkgate.go:383"
+        "server/internal/node/larkgate.go:382"
       ],
       "known_differences": [],
       "expected": {
@@ -1589,9 +1527,7 @@
             "action": "quick_allow",
             "reason": "preview_absent"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -1637,9 +1573,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1703,9 +1637,7 @@
             "action": "quick_allow",
             "reason": "preview_truncated"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -1742,9 +1674,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1801,9 +1731,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -1839,9 +1767,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1889,9 +1815,7 @@
             "action": "quick_allow",
             "reason": "outward"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -1928,9 +1852,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -1992,9 +1914,7 @@
             "action": "approve",
             "reason": "full_body_unseen"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2031,9 +1951,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2105,9 +2023,7 @@
             "action": "direct_send",
             "reason": "full_body_unseen"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2144,9 +2060,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2211,9 +2125,7 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
     },
     {
@@ -2250,9 +2162,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2323,9 +2233,7 @@
             "action": "quick_allow",
             "reason": "outward"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2366,9 +2274,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "off",
         "autonomous": true,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2451,9 +2357,7 @@
             "action": "autonomous_approve",
             "reason": "preview_truncated"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2490,9 +2394,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2510,7 +2412,7 @@
       ],
       "source": [
         "docs/review/ux-invariants.md:53",
-        "server/internal/proto/interaction.go:618",
+        "server/internal/proto/interaction.go:547",
         "web/src/views/chat/PermissionCard.tsx:124",
         "server/internal/assistant/outboundvoice/gate.go:383"
       ],
@@ -2562,9 +2464,7 @@
             "action": "approve",
             "reason": "full_body_unseen"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2601,9 +2501,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2618,7 +2516,7 @@
       ],
       "source": [
         "docs/review/ux-invariants.md:53",
-        "server/internal/proto/interaction.go:618",
+        "server/internal/proto/interaction.go:547",
         "web/src/views/chat/PermissionCard.tsx:124",
         "server/internal/assistant/outboundvoice/gate.go:383"
       ],
@@ -2662,9 +2560,7 @@
             "action": "approve",
             "reason": "full_body_unseen"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2700,9 +2596,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2717,9 +2611,9 @@
       ],
       "source": [
         "docs/review/ux-invariants.md:53",
-        "server/internal/proto/interaction.go:269",
+        "server/internal/proto/interaction.go:249",
         "server/internal/assistant/autonomy/sender_guard.go:249",
-        "server/internal/proto/interaction.go:631"
+        "server/internal/proto/interaction.go:560"
       ],
       "known_differences": [],
       "expected": {
@@ -2761,9 +2655,7 @@
             "action": "view",
             "reason": "preview_absent"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2799,9 +2691,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r2"
       },
       "events": [
         {
@@ -2844,7 +2734,7 @@
       "source": [
         "server/internal/assistant/outboundvoice/gate.go:378",
         "server/internal/assistant/outboundvoice/gate.go:387",
-        "server/internal/proto/interaction.go:900",
+        "server/internal/proto/interaction.go:821",
         "web/src/views/chat/PermissionCard.tsx:122",
         "web/src/views/chat/PermissionCard.tsx:126"
       ],
@@ -2888,9 +2778,7 @@
             "action": "approve",
             "reason": "approved_hash_missing"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -2931,9 +2819,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "off",
         "autonomous": true,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -2953,9 +2839,9 @@
         }
       ],
       "source": [
-        "server/internal/proto/interaction.go:286",
-        "server/internal/proto/interaction.go:315",
-        "server/internal/proto/interaction.go:324"
+        "server/internal/proto/interaction.go:266",
+        "server/internal/proto/interaction.go:295",
+        "server/internal/proto/interaction.go:304"
       ],
       "known_differences": [],
       "expected": {
@@ -2997,9 +2883,7 @@
             "action": "autonomous_approve",
             "reason": "mentions_everyone"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -3038,9 +2922,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "off",
         "autonomous": true,
-        "revision": "r1",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r1"
       },
       "events": [
         {
@@ -3061,7 +2943,7 @@
       ],
       "source": [
         "server/internal/assistant/autonomy/sender_guard.go:274",
-        "server/internal/proto/interaction.go:327"
+        "server/internal/proto/interaction.go:307"
       ],
       "known_differences": [],
       "expected": {
@@ -3103,9 +2985,7 @@
             "action": "autonomous_approve",
             "reason": "mentions_everyone"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -3145,9 +3025,7 @@
         "outbound_user_confirm": "off",
         "autonomous": true,
         "revision": "r1",
-        "body_text": "<at user_id=\"all\">Everyone</at>",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "body_text": "<at user_id=\"all\">Everyone</at>"
       },
       "events": [
         {
@@ -3167,9 +3045,9 @@
         }
       ],
       "source": [
-        "server/internal/proto/interaction.go:286",
+        "server/internal/proto/interaction.go:266",
         "server/internal/assistant/autonomy/sender_guard.go:274",
-        "server/internal/proto/interaction.go:318"
+        "server/internal/proto/interaction.go:298"
       ],
       "known_differences": [],
       "expected": {
@@ -3211,9 +3089,7 @@
             "action": "autonomous_approve",
             "reason": "mentions_everyone"
           }
-        ],
-        "outbound_contract": "message",
-        "summary_complete": false
+        ]
       }
     },
     {
@@ -3250,9 +3126,7 @@
         "reply_preview": null,
         "outbound_user_confirm": "on",
         "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "message",
-        "summary_complete": false
+        "revision": "r2"
       },
       "events": [
         {
@@ -3304,489 +3178,8 @@
         "direct_send_offered": false,
         "no_card_send_allowed": false,
         "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "message",
-        "summary_complete": false
+        "refusals": []
       }
-    },
-    {
-      "name": "external_operation_complete_full_card_approved",
-      "description": "A server-authenticated complete external_operation (summary_complete=true) shows its full operation summary on the card and approves it on the full card; message-preview rules still do not treat summary as a message body.",
-      "contract": [
-        "U1-V1",
-        "U1-V3",
-        "U1-V4"
-      ],
-      "initial": {
-        "channel": "connector_operation",
-        "surface": "feed_message",
-        "client": "web",
-        "entry": "card",
-        "outward_write": true,
-        "requires_review": false,
-        "body_runes": 49,
-        "body_lines": 1,
-        "fold_lines": 4,
-        "preview_state": "absent",
-        "truncation": null,
-        "editable_text": null,
-        "summary": "Create monday item in board 7\nTitle: Keep context",
-        "target": null,
-        "mentions": [],
-        "sender_options": [],
-        "default_sender": null,
-        "attachments": [],
-        "reply_preview": null,
-        "outbound_user_confirm": "on",
-        "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "external_operation",
-        "summary_complete": true
-      },
-      "events": [
-        {
-          "type": "view",
-          "checkpoint": "complete_viewed"
-        },
-        {
-          "type": "submit",
-          "revision": "r2",
-          "draft_sha256": "de092ea4b59552a18eab0d73ae9b1bb69a8b931ba2ba2f468373fa3b48eead66",
-          "approved_text_sha256": "de092ea4b59552a18eab0d73ae9b1bb69a8b931ba2ba2f468373fa3b48eead66"
-        },
-        {
-          "type": "approve"
-        }
-      ],
-      "expected": {
-        "shown_full_body": true,
-        "expanded": false,
-        "confirmed_full_body": false,
-        "decision": "approve",
-        "decision_entry": "card",
-        "send_mode": "card",
-        "decisions_recorded": 1,
-        "displayed_text": "Create monday item in board 7\nTitle: Keep context",
-        "submitted_text": "Create monday item in board 7\nTitle: Keep context",
-        "applied_body": "Create monday item in board 7\nTitle: Keep context",
-        "applied_text_source": "original",
-        "hash_bound": true,
-        "revision": "r2",
-        "submitted_revision": "r2",
-        "applied_revision": "r2",
-        "preview_state": "absent",
-        "preview_source": "external_operation",
-        "requires_review": false,
-        "truncation": null,
-        "truncation_notice": false,
-        "target_visible": false,
-        "sender_visible": false,
-        "mentions_visible": false,
-        "attachments_visible": false,
-        "reply_visible": false,
-        "quick_allow_offered": false,
-        "direct_send_offered": false,
-        "no_card_send_allowed": false,
-        "autonomous_allowed": false,
-        "refusals": [],
-        "outbound_contract": "external_operation",
-        "summary_complete": true,
-        "checkpoints": {
-          "complete_viewed": {
-            "shown_full_body": true,
-            "expanded": false,
-            "confirmed_full_body": false,
-            "decision": "none",
-            "decision_entry": "none",
-            "send_mode": "none",
-            "decisions_recorded": 0,
-            "displayed_text": "Create monday item in board 7\nTitle: Keep context",
-            "submitted_text": null,
-            "applied_body": null,
-            "applied_text_source": "none",
-            "hash_bound": null,
-            "revision": "r2",
-            "submitted_revision": null,
-            "applied_revision": null,
-            "preview_state": "absent",
-            "preview_source": "external_operation",
-            "requires_review": false,
-            "truncation": null,
-            "truncation_notice": false,
-            "target_visible": false,
-            "sender_visible": false,
-            "mentions_visible": false,
-            "attachments_visible": false,
-            "reply_visible": false,
-            "quick_allow_offered": false,
-            "direct_send_offered": false,
-            "no_card_send_allowed": false,
-            "autonomous_allowed": false,
-            "refusals": [],
-            "outbound_contract": "external_operation",
-            "summary_complete": true
-          }
-        }
-      },
-      "source": [
-        "server/internal/proto/interaction.go:252",
-        "server/internal/proto/interaction.go:339",
-        "server/internal/proto/interaction.go:368",
-        "server/internal/connector/gate.go:457",
-        "extensions/monday/actions.go:66"
-      ]
-    },
-    {
-      "name": "external_operation_incomplete_summary_fail_closed",
-      "description": "An external_operation whose summary_complete is false stays fail-closed: requires_review=true and view, expand, quick Allow and approve are refused.",
-      "contract": [
-        "U1-V2",
-        "U1-V3",
-        "U1-V7"
-      ],
-      "initial": {
-        "channel": "connector_operation",
-        "surface": "feed_message",
-        "client": "web",
-        "entry": "card",
-        "outward_write": true,
-        "requires_review": true,
-        "body_runes": 49,
-        "body_lines": 1,
-        "fold_lines": 4,
-        "preview_state": "absent",
-        "truncation": null,
-        "editable_text": null,
-        "summary": "Create monday item in board 7\nTitle: Keep context",
-        "target": null,
-        "mentions": [],
-        "sender_options": [],
-        "default_sender": null,
-        "attachments": [],
-        "reply_preview": null,
-        "outbound_user_confirm": "on",
-        "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "external_operation",
-        "summary_complete": false
-      },
-      "events": [
-        {
-          "type": "view"
-        },
-        {
-          "type": "expand"
-        },
-        {
-          "type": "quick_allow"
-        },
-        {
-          "type": "approve"
-        }
-      ],
-      "expected": {
-        "shown_full_body": false,
-        "expanded": false,
-        "confirmed_full_body": false,
-        "decision": "none",
-        "decision_entry": "none",
-        "send_mode": "none",
-        "decisions_recorded": 0,
-        "displayed_text": "body:connector_operation:49",
-        "submitted_text": null,
-        "applied_body": null,
-        "applied_text_source": "none",
-        "hash_bound": null,
-        "revision": "r2",
-        "submitted_revision": null,
-        "applied_revision": null,
-        "preview_state": "absent",
-        "preview_source": "summary",
-        "requires_review": true,
-        "truncation": null,
-        "truncation_notice": false,
-        "target_visible": false,
-        "sender_visible": false,
-        "mentions_visible": false,
-        "attachments_visible": false,
-        "reply_visible": false,
-        "quick_allow_offered": false,
-        "direct_send_offered": false,
-        "no_card_send_allowed": false,
-        "autonomous_allowed": false,
-        "refusals": [
-          {
-            "action": "view",
-            "reason": "summary_incomplete"
-          },
-          {
-            "action": "expand",
-            "reason": "summary_incomplete"
-          },
-          {
-            "action": "quick_allow",
-            "reason": "summary_incomplete"
-          },
-          {
-            "action": "approve",
-            "reason": "summary_incomplete"
-          }
-        ],
-        "outbound_contract": "external_operation",
-        "summary_complete": false
-      },
-      "source": [
-        "server/internal/proto/interaction.go:339",
-        "server/internal/proto/interaction.go:368",
-        "server/internal/connector/gate.go:457",
-        "extensions/monday/actions.go:66"
-      ]
-    },
-    {
-      "name": "external_operation_card_truncated_fail_closed",
-      "description": "When the server card cap cuts the summary (summary_complete flips to false), the previous complete review is invalidated, requires_review becomes true and approval fails closed.",
-      "contract": [
-        "U1-V2",
-        "U1-V3",
-        "U1-V7"
-      ],
-      "initial": {
-        "channel": "connector_operation",
-        "surface": "feed_message",
-        "client": "web",
-        "entry": "card",
-        "outward_write": true,
-        "requires_review": false,
-        "body_runes": 49,
-        "body_lines": 1,
-        "fold_lines": 4,
-        "preview_state": "absent",
-        "truncation": null,
-        "editable_text": null,
-        "summary": "Create monday item in board 7\nTitle: Keep context",
-        "target": null,
-        "mentions": [],
-        "sender_options": [],
-        "default_sender": null,
-        "attachments": [],
-        "reply_preview": null,
-        "outbound_user_confirm": "on",
-        "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "external_operation",
-        "summary_complete": true
-      },
-      "events": [
-        {
-          "type": "view",
-          "checkpoint": "complete_viewed"
-        },
-        {
-          "type": "truncate_summary"
-        },
-        {
-          "type": "view"
-        },
-        {
-          "type": "quick_allow"
-        },
-        {
-          "type": "approve"
-        }
-      ],
-      "expected": {
-        "shown_full_body": false,
-        "expanded": false,
-        "confirmed_full_body": false,
-        "decision": "none",
-        "decision_entry": "none",
-        "send_mode": "none",
-        "decisions_recorded": 0,
-        "displayed_text": "body:connector_operation:49",
-        "submitted_text": null,
-        "applied_body": null,
-        "applied_text_source": "none",
-        "hash_bound": null,
-        "revision": "r2",
-        "submitted_revision": null,
-        "applied_revision": null,
-        "preview_state": "absent",
-        "preview_source": "summary",
-        "requires_review": true,
-        "truncation": null,
-        "truncation_notice": false,
-        "target_visible": false,
-        "sender_visible": false,
-        "mentions_visible": false,
-        "attachments_visible": false,
-        "reply_visible": false,
-        "quick_allow_offered": false,
-        "direct_send_offered": false,
-        "no_card_send_allowed": false,
-        "autonomous_allowed": false,
-        "refusals": [
-          {
-            "action": "view",
-            "reason": "summary_incomplete"
-          },
-          {
-            "action": "quick_allow",
-            "reason": "summary_incomplete"
-          },
-          {
-            "action": "approve",
-            "reason": "summary_incomplete"
-          }
-        ],
-        "outbound_contract": "external_operation",
-        "summary_complete": false,
-        "checkpoints": {
-          "complete_viewed": {
-            "shown_full_body": true,
-            "expanded": false,
-            "confirmed_full_body": false,
-            "decision": "none",
-            "decision_entry": "none",
-            "send_mode": "none",
-            "decisions_recorded": 0,
-            "displayed_text": "Create monday item in board 7\nTitle: Keep context",
-            "submitted_text": null,
-            "applied_body": null,
-            "applied_text_source": "none",
-            "hash_bound": null,
-            "revision": "r2",
-            "submitted_revision": null,
-            "applied_revision": null,
-            "preview_state": "absent",
-            "preview_source": "external_operation",
-            "requires_review": false,
-            "truncation": null,
-            "truncation_notice": false,
-            "target_visible": false,
-            "sender_visible": false,
-            "mentions_visible": false,
-            "attachments_visible": false,
-            "reply_visible": false,
-            "quick_allow_offered": false,
-            "direct_send_offered": false,
-            "no_card_send_allowed": false,
-            "autonomous_allowed": false,
-            "refusals": [],
-            "outbound_contract": "external_operation",
-            "summary_complete": true
-          }
-        }
-      },
-      "source": [
-        "server/internal/proto/interaction.go:368",
-        "server/internal/connector/gate.go:457"
-      ]
-    },
-    {
-      "name": "opaque_agent_proxy_requires_review_fail_closed",
-      "description": "An opaque_agent_proxy declaration forces summary_complete=false and requires_review=true; the card never offers quick Allow and view, expand, quick Allow and approve fail closed.",
-      "contract": [
-        "U1-V2",
-        "U1-V3",
-        "U1-V7"
-      ],
-      "initial": {
-        "channel": "connector_operation",
-        "surface": "feed_message",
-        "client": "web",
-        "entry": "card",
-        "outward_write": true,
-        "requires_review": true,
-        "body_runes": 400,
-        "body_lines": 1,
-        "fold_lines": 4,
-        "preview_state": "absent",
-        "truncation": null,
-        "editable_text": null,
-        "summary": "[Pixel] Dispatch Persona Phone task:\n\nOpen settings",
-        "target": null,
-        "mentions": [],
-        "sender_options": [],
-        "default_sender": null,
-        "attachments": [],
-        "reply_preview": null,
-        "outbound_user_confirm": "on",
-        "autonomous": false,
-        "revision": "r2",
-        "outbound_contract": "opaque_agent_proxy",
-        "summary_complete": false
-      },
-      "events": [
-        {
-          "type": "view"
-        },
-        {
-          "type": "expand"
-        },
-        {
-          "type": "quick_allow"
-        },
-        {
-          "type": "approve"
-        }
-      ],
-      "expected": {
-        "shown_full_body": false,
-        "expanded": false,
-        "confirmed_full_body": false,
-        "decision": "none",
-        "decision_entry": "none",
-        "send_mode": "none",
-        "decisions_recorded": 0,
-        "displayed_text": "body:connector_operation:400",
-        "submitted_text": null,
-        "applied_body": null,
-        "applied_text_source": "none",
-        "hash_bound": null,
-        "revision": "r2",
-        "submitted_revision": null,
-        "applied_revision": null,
-        "preview_state": "absent",
-        "preview_source": "summary",
-        "requires_review": true,
-        "truncation": null,
-        "truncation_notice": false,
-        "target_visible": false,
-        "sender_visible": false,
-        "mentions_visible": false,
-        "attachments_visible": false,
-        "reply_visible": false,
-        "quick_allow_offered": false,
-        "direct_send_offered": false,
-        "no_card_send_allowed": false,
-        "autonomous_allowed": false,
-        "refusals": [
-          {
-            "action": "view",
-            "reason": "opaque_agent_proxy"
-          },
-          {
-            "action": "expand",
-            "reason": "opaque_agent_proxy"
-          },
-          {
-            "action": "quick_allow",
-            "reason": "opaque_agent_proxy"
-          },
-          {
-            "action": "approve",
-            "reason": "opaque_agent_proxy"
-          }
-        ],
-        "outbound_contract": "opaque_agent_proxy",
-        "summary_complete": false
-      },
-      "source": [
-        "server/internal/proto/interaction.go:252",
-        "server/internal/proto/interaction.go:368",
-        "extensions/persona-phone/actions.go:155",
-        "extensions/persona-phone/actions.go:158"
-      ]
     }
   ]
 }
