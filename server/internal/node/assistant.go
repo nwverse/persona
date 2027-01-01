@@ -111,7 +111,7 @@ func (n *Node) detachReaped(p *nodeassistant.Process) (owner *Node, wasSpare boo
 		owner.processes.TakeSpare()
 	}
 	if current {
-		p.KeepLaunch(&owner.policy)                // a crash keeps it too (launchWritePolicy)
+		p.KeepLaunch(owner.commands.Policy())      // a crash keeps it too (launchWritePolicy)
 		if !p.Stopped() || !p.CacheWarmTripped() { // a retry that recycles its tripped proxy is already taking over this turn
 			recovery = owner.recoveries().Of(id)
 		}

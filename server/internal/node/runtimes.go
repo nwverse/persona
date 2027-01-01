@@ -379,10 +379,10 @@ func (plainRuntime) limitTurn(ctx context.Context, _ *Node, _ *runtimeowner.Conn
 
 // remoteAgent: the runtime runs assistant conversations remotely without local filesystem access (caps.assistant && caps.remote_agent).
 
-// isRemoteRuntimeSession reports whether session carries the remote-assistant confirm-writes posture, using durable
+// RemoteSession reports whether session carries the remote-assistant confirm-writes posture, using durable
 // session state, gate proxy marks, and registry records (including ambiguous ownership and startup state load) so
 // disconnects or ownership changes never clear the boundary.
-func (n *Node) isRemoteRuntimeSession(session string) bool {
+func (n *Node) RemoteSession(session string) bool {
 	if n == nil || session == "" {
 		return false
 	}
@@ -390,7 +390,7 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 	if parent, _, ok := runtimeowner.SplitRuntimeChild(session); ok {
 		id = parent
 	}
-	if gp := n.gateOwner().Existing(); gp.RemoteSession(id) || (id != session && gp.RemoteSession(session)) {
+	if gp := n.commands.Proxies().Existing(); gp.RemoteSession(id) || (id != session && gp.RemoteSession(session)) {
 		return true
 	}
 	if n.state != nil {

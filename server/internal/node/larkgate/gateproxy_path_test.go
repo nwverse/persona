@@ -1,6 +1,4 @@
-//go:build !node_shard || node_extgate
-
-package node
+package larkgate
 
 import (
 	"bufio"
@@ -40,16 +38,8 @@ func sendRawHTTP(t *testing.T, baseURL, method, rawTarget string) int {
 }
 
 func TestGateProxyRejectsTraversalAndAmbiguousPaths(t *testing.T) {
-	api := newFakeAPI(t)
-	n, _, _ := ledgerNode(t, api.URL)
-	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].PathPrefix = "/agent/v1" })
-	n.editPolicy(func(c *proto.AssistantLark) {
-		c.Gates[0].Rules = []proto.LarkRule{
-			{Method: http.MethodGet, Path: "/secrets/**", Action: "deny"},
-			{Method: http.MethodGet, Path: "**", Action: "allow"},
-		}
-	})
-	base, release, err := openGate(n, "ex", "session-1")
+	r := newProxyRig(t, proto.LarkRule{Method: http.MethodGet, Path: "/secrets/**", Action: "deny"}, proto.LarkRule{Method: http.MethodGet, Path: "**", Action: "allow"})
+	base, release, err := r.OpenIn("ex", "session-1", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +79,7 @@ func TestGateProxyRejectsTraversalAndAmbiguousPaths(t *testing.T) {
 			}
 		})
 	}
-	if got := api.requests(); len(got) != 0 {
+	if got := r.reached(); len(got) != 0 {
 		t.Fatalf("malformed/traversal paths reached upstream: %+v", got)
 	}
 
@@ -104,7 +94,7 @@ func TestGateProxyRejectsTraversalAndAmbiguousPaths(t *testing.T) {
 			t.Fatalf("legitimate GET %s = %d, want 200 OK", gp, code)
 		}
 	}
-	if got := api.requests(); len(got) != len(goodPaths) {
+	if got := r.reached(); len(got) != len(goodPaths) {
 		t.Fatalf("upstream received %d legitimate requests, want %d", len(got), len(goodPaths))
 	}
 }

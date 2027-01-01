@@ -904,7 +904,7 @@ its attention reason as in #7900. Sessions with no tmux pane keep the plugin and
 
 ### Owner input through the Persona plugin
 
-`integrations/claude-code-plugin/` (its `README.md` is the contract), `server/internal/node/ccplugin.go`, `server/internal/devices/owner_input.go`.
+`integrations/claude-code-plugin/` (its `README.md` is the contract), `server/internal/node/agentexec/claude/ccplugin/delivery.go`, `server/internal/devices/owner_input.go`.
 The inbox can never carry the owner's go-ahead: Claude Code tells the model a peer message is not the user's and cannot
 grant consent, so "yes, merge it" from the phone was refused (#5965). Claude Code's plugin API has a supported way in:
 `$.prompt.submit({ text, asUser: true })` submits text as the person's own words, without the "The <plugin> plugin sent a
@@ -1371,7 +1371,7 @@ Therefore this global group:
 - **Not treated as Persona hooks by hub**: node `hook.event` includes `report_only: true`; hub does not add session to hooked / hasHooks. Otherwise screen cards wait 1.5 seconds for a hook card that will never arrive. `hook_event` broadcasts still refresh session run state (`../protocol/protocol.md`), and Stop `stop_sig` remains deduplicated.
 - **Still drive turn counting**: these are the only signals for user-started sessions; `UserPromptSubmit` / Stop enter node turn counters. State rules: `../protocol/agent-states.md` (“Hook turn signals”).
 
-**`settings.json` write rules** (`node/globalhooks_shim.go`):
+**`settings.json` write rules** (`node/agentexec/claude/ccplugin/globalhooks.go`):
 
 - Add / remove only **marked entries**: command ends in `hook --persona-global`, unlike other tools. User hooks sharing a matcher group remain; remove only ours.
 - Idempotent: desired content already present → **no file write**, backup, or formatting change. Changed Persona binary path replaces old entries without duplication.

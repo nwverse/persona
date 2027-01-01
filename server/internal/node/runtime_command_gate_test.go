@@ -214,7 +214,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
@@ -646,7 +646,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 	t.Run("hub disconnect while waiting on Lark card returns node_gone", func(t *testing.T) {
 		n2, hub2 := runtimeNode(t)
-		t.Cleanup(func() { n2.gates().Close() })
+		t.Cleanup(func() { n2.commandLink().Proxy().Close() })
 		assistantHub(hub2)
 		cwd2 := prepareRuntimeAssistantEnvironment(t, n2, true)
 		hello2 := assistantRuntimeHello()
@@ -755,7 +755,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 	t.Run("space session after node restart still confirms writes even when per-call cwd is outside space", func(t *testing.T) {
 		n2, hub2 := runtimeNode(t)
-		t.Cleanup(func() { n2.gates().Close() })
+		t.Cleanup(func() { n2.commandLink().Proxy().Close() })
 		assistantHub(hub2)
 		prepareRuntimeAssistantEnvironment(t, n2, true)
 		healthDir := filepath.Join(n2.home, ".persona", "health")
@@ -771,7 +771,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		}})
 		waitFor(t, "space session listed", func() bool { _, _, ok := n2.runtimes.RowOf(spaceSid); return ok })
 		n2.noteModes(spaceSid, proto.ModeBypass, "")
-		gp := n2.gates()
+		gp := n2.commandLink().Proxy()
 		if gp.SpaceSession(spaceSid) {
 			t.Fatal("the proxy knows of the space already: it knows none right after a personad restart")
 		}
@@ -887,7 +887,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 	t.Run("direct HTTP proxy rewrites body, preserves mentions and large ints, enforces one-use, and reports ledger", func(t *testing.T) {
 		api := newFakeAPI(t)
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().Close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 
@@ -1229,7 +1229,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 
 	t.Run("relayed gate forwards rewritten body and records ledger", func(t *testing.T) {
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().Close() })
+		t.Cleanup(func() { n.commandLink().Proxy().Close() })
 		assistantHub(hub)
 		cwd := prepareRuntimeAssistantEnvironment(t, n, false)
 
@@ -1346,7 +1346,7 @@ func TestRuntimeAssistantLarkPendingAndDenyPropagation(t *testing.T) {
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()

@@ -1086,7 +1086,7 @@ func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 			n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude", Origin: tc.origin}))
 			n.mu.Unlock()
 			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
-			decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: sid, Cwd: t.TempDir(), ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want {
 				t.Fatalf("decision=%q reason=%q err=%v, want %q", decision, reason, err, tc.want)

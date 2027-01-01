@@ -148,7 +148,7 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 			err = sessionexec.Uncertain(errors.New("消息已经打进电脑上的 tmux，但会话记录里没有看到它：先在电脑上看一眼再决定要不要重发。"))
 		}
 		if err == nil {
-			owner.as, owner.reason = deliveredUserInput, "" // typed and confirmed in the outside Claude's tmux pane (#5965)
+			owner.as, owner.reason = peer.DeliveredUserInput, "" // typed and confirmed in the outside Claude's tmux pane (#5965)
 		}
 	}
 	if hasHandoff && err == nil {
@@ -492,3 +492,47 @@ var (
 	imageChip    = lazyre.New(`\[Image #\d+\]`)
 	attachedNote = lazyre.New(`(?s)<attached_images>.*?</attached_images>`)
 )
+
+// withOwnerRoute adds how the owner's message went (delivered_as, relay_reason) to a send's coded error, as a send that
+// went says them in its answer: a message the inbox read and the session did not take still says why it went through
+// the inbox (an outdated plugin, none), so the app can say what would have delivered it. Other errors are as they are.
+func withOwnerRoute(err error, owner *ownerDelivery) error {
+	var re *rpc.Error
+	if owner == nil || owner.as == "" || !errors.As(err, &re) || re.Code == "" {
+		return err
+	}
+	data := map[string]any{}
+	if len(re.Data) > 0 && json.Unmarshal(re.Data, &data) != nil {
+		return err
+	}
+	data["delivered_as"] = owner.as
+	if owner.reason != "" {
+		data["relay_reason"] = owner.reason
+	}
+	b, merr := json.Marshal(data)
+	if merr != nil {
+		return err
+	}
+	out := *re
+	out.Data = b
+	return &out
+}
+
+// ownerDelivery is where the send says how the owner's message went in (a tmux pane, the plugin or the inbox), for
+// session.send's answer.
+type ownerDelivery struct{ as, reason string }
+
+type ownerDeliveryKey struct{}
+
+// withOwnerDelivery marks a send as the owner's own message (owner_input): an outside Claude's tmux pane takes it as
+// terminal input; without a pane, sendOutside may hand it to the plugin.
+func withOwnerDelivery(ctx context.Context) (context.Context, *ownerDelivery) {
+	d := new(ownerDelivery)
+	return context.WithValue(ctx, ownerDeliveryKey{}, d), d
+}
+
+// ownerDeliveryOf is the send's ownerDelivery, nil for a message that is not the owner's own.
+func ownerDeliveryOf(ctx context.Context) *ownerDelivery {
+	d, _ := ctx.Value(ownerDeliveryKey{}).(*ownerDelivery)
+	return d
+}
