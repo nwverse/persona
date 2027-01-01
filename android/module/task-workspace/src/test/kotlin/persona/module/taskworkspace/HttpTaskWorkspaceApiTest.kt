@@ -553,6 +553,37 @@ class HttpTaskWorkspaceApiTest {
     }
 
     @Test
+    fun getOkrPageIdsAllowDotsAndSlashesAsQueryValues() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"items":[{"id":"n_9","direction_id":"dir_1","kr_id":"kr/review.1","text":"ok"}],"next_cursor":null}""",
+            ),
+        )
+        val notes = api.getOkrNotesPage(
+            directionId = "dir_1",
+            krId = "kr/review.1",
+            cursor = null,
+            limit = null,
+        )
+        val notesUrl = requireNotNull(server.takeRequest().requestUrl)
+        assertEquals("kr/review.1", notesUrl.queryParameter("kr_id"))
+        assertEquals(listOf("n_9"), notes.items.map { it.id })
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"items":[{"id":"p_9","direction_id":"dir_1","metric_id":"m.rollout/2","value":0}],"next_cursor":null}""",
+            ),
+        )
+        val points = api.getOkrPointsPage(
+            directionId = "dir_1",
+            metricId = "m.rollout/2",
+        )
+        val pointsUrl = requireNotNull(server.takeRequest().requestUrl)
+        assertEquals("m.rollout/2", pointsUrl.queryParameter("metric_id"))
+        assertEquals(0.0, points.items.single().value, 0.0)
+    }
+
+    @Test
     fun getOkrOverviewUsesOverviewPathAndDecodesItems() = runTest {
         server.enqueue(
             MockResponse().setBody(

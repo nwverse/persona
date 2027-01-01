@@ -158,6 +158,16 @@ class HttpTaskWorkspaceApi(
         return clean
     }
 
+    /**
+     * KR/metric ids travel as query parameters (URL-encoded), so unlike path segments they may
+     * contain characters such as `/` or `.`. The server owns the shared id character bounds.
+     */
+    private fun cleanQueryId(id: String, label: String): String {
+        val clean = id.trim()
+        require(clean.isNotEmpty()) { "Invalid $label" }
+        return clean
+    }
+
     private fun workspaceUrl(vararg segments: String): HttpUrl.Builder =
         base.newBuilder()
             .addPathSegments(MODULE_PREFIX)
@@ -363,7 +373,7 @@ class HttpTaskWorkspaceApi(
         manager: String?,
     ): OkrNotePageWire {
         val cleanDirectionId = cleanSegment(directionId, "direction id")
-        val cleanKrId = cleanSegment(krId, "kr id")
+        val cleanKrId = cleanQueryId(krId, "kr id")
         val url = workspaceUrl("directions", cleanDirectionId, "okr").apply {
             addQueryParameter("kr_id", cleanKrId)
             cursor?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("cursor", it) }
@@ -381,7 +391,7 @@ class HttpTaskWorkspaceApi(
         manager: String?,
     ): OkrPointPageWire {
         val cleanDirectionId = cleanSegment(directionId, "direction id")
-        val cleanMetricId = cleanSegment(metricId, "metric id")
+        val cleanMetricId = cleanQueryId(metricId, "metric id")
         val url = workspaceUrl("directions", cleanDirectionId, "okr").apply {
             addQueryParameter("metric_id", cleanMetricId)
             cursor?.trim()?.takeIf { it.isNotEmpty() }?.let { addQueryParameter("cursor", it) }
