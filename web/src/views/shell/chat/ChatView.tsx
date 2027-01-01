@@ -1378,9 +1378,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // A follow-up that joined the running turn opens its own segment, so its tools can sit in an earlier one.
   const toolPending = useMemo(() => foregroundToolPending(segs), [segs]);
   const foregroundThinking = activeForeground?.steps.some((step) => step.kind === "thinking");
-  // Current-turn evidence only: a completed answer (and its preceding thinking) is history, even without a boundary.
+  // A completed answer can leave a historical segment's thinking steps in place. Only thinking without an answer is a
+  // live foreground turn when there is no boundary; boundary-based work is already covered by foregroundTurnActive.
+  const liveReplyPreview = Boolean(replyPreview) && !streamEnded;
   const currentTurnActivity = Boolean(
-    replyPreview || outgoing > 0 || toolPending || (foregroundThinking && !activeForeground?.answer),
+    liveReplyPreview || outgoing > 0 || toolPending || (foregroundThinking && !activeForeground?.answer),
   );
   const pickupState = pickupStateForWait(state, session?.background_working, currentTurnActivity);
   const waitInput = activeForeground?.input;

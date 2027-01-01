@@ -54,6 +54,7 @@ const transcriptState = vi.hoisted(() => ({
   error: "",
   hasMore: false,
   streaming: "",
+  streamEnded: false,
   loadingEarlier: false,
 }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcriptState }));
@@ -294,6 +295,7 @@ describe("ChatView inline runtime status", () => {
       ["idle", false],
       ["thinking", true],
       ["outputting", true],
+      ["stream-ended", false],
       ["tool", true],
       ["sent", true],
       ["history-answer", false],
@@ -302,7 +304,8 @@ describe("ChatView inline runtime status", () => {
 
     for (const waitKind of ["task", "command"] as const) {
       for (const [activity, foreground] of activities) {
-        transcriptState.streaming = activity === "outputting" ? "Writing" : "";
+        transcriptState.streamEnded = activity === "stream-ended";
+        transcriptState.streaming = ["outputting", "stream-ended"].includes(activity) ? "Writing" : "";
         transcriptState.items = [userItem];
         setOutbox(key, []);
         if (activity === "thinking") transcriptState.items.push(thinkingItem);
@@ -356,6 +359,7 @@ describe("ChatView inline runtime status", () => {
     setOutbox(key, []);
     transcriptState.items = [];
     transcriptState.streaming = "";
+    transcriptState.streamEnded = false;
   });
 
   it("omits the PersistentAssistantStatus banner underneath the header unless a section or rotation notice exists", async () => {
