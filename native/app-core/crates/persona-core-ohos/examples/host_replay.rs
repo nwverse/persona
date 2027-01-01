@@ -3,9 +3,9 @@
 //! `core_config`, `core_create`, `core_dispatch`, `core_flush`, `core_drain` and `core_close` do, with a `Host` that
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
-//! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, session search,
-//! Inbox, side fold, Needs You, answer/display, stream chunks, task indexes and turns. None loads the NAPI library or proves its glue (argument conversion,
-//! thread-safe functions), which only a device build links.
+//! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
+//! session search, Inbox, side fold, Needs You, answer/display, stream chunks, task indexes and turns. None loads the NAPI
+//! library or proves its glue (argument conversion, thread-safe functions), which only a device build links.
 //!
 //! # Framing
 //!
@@ -419,6 +419,12 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             let input = serde_json::from_value(input.clone()).map_err(|_| "triage: invalid input")?;
             let projection = persona_core::triage::project(&input).map_err(|e| format!("triage: {e}"))?;
             serde_json::to_string(&projection).map_err(|e| format!("triage: {e}"))
+        }
+        "sidebar_chats" => {
+            let snapshot = serde_json::from_value(input.clone()).map_err(|_| "sidebar_chats: invalid snapshot")?;
+            let sections =
+                persona_core::sidebar_chats::project(&snapshot).map_err(|e| format!("sidebar_chats: {e}"))?;
+            serde_json::to_string(&sections).map_err(|e| e.to_string())
         }
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;

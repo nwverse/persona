@@ -52,6 +52,7 @@ SIGNATURES = {
     "coreProjectNeedsYou": [("input", "string")],
     "coreProjectEntries": [("input", "string")],
     "coreProjectTriage": [("input", "string")],
+    "coreProjectSidebarChats": [("input", "string")],
     "coreProjectSessionSearch": [("input", "string")],
     "coreProjectInbox": [("input", "string")],
     "coreProjectSideFold": [("input", "string")],
