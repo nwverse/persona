@@ -604,6 +604,9 @@ internal class ParallelLintAnalysisAction(
                     )
                 }
                 val results = futures.map { it.get() }
+                val timingSummary = results.sortedBy { it.shardIndex }
+                    .joinToString(", ") { "s${it.shardIndex}=${"%.1f".format(it.elapsedMs / 1000.0)}s" }
+                logger.lifecycle("Parallel Lint shards completed ({}): {}", analysisTask.path, timingSummary)
                 for (res in results) {
                     if (res.exitCode != 0) {
                         AndroidLintWorkAction.maybeThrowException(
@@ -637,6 +640,7 @@ internal class ParallelLintAnalysisAction(
         val exitCode: Int,
         val outDir: File,
         val output: String,
+        val elapsedMs: Long,
     )
 
     private fun runShardProcess(
@@ -711,12 +715,14 @@ internal class ParallelLintAnalysisAction(
             addAll(shardArgs)
         }
 
+        val startNs = System.nanoTime()
         val proc = ProcessBuilder(cmd)
             .redirectErrorStream(true)
             .start()
         val output = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         val exitCode = proc.waitFor()
-        return ShardResult(shardIndex, exitCode, shardOutDir, output)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        return ShardResult(shardIndex, exitCode, shardOutDir, output, elapsedMs)
     }
 
     private fun runFallback(task: Task) {
