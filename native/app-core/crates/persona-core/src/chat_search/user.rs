@@ -118,47 +118,12 @@ fn origin(item: &Message, raw: &str) -> Origin {
     }
 }
 
-/// Only the first leading message-source record matters. Match Go's case-insensitive field names
-/// and reject wrong types on known metadata, rather than treating a malformed paste as a sender.
 fn source_metadata(body: &str) -> Option<injected::Source> {
-    let mut kind = None;
-    let mut owner = false;
-    let mut bound = false;
-    let mut subscribed = false;
-    injected::fields(body, |key, value| {
-        if value.is_null() {
-            return Some(());
-        }
-        match key {
-            "kind" => kind = Some(value.as_str()?.to_owned()),
-            "author" => owner = value.as_str()? == "user",
-            "relay_id" => bound = !value.as_str()?.is_empty(),
-            "owner_subscribed" => subscribed = value.as_bool()?,
-            "owner_quoted" => {
-                value.as_bool()?;
-            }
-            "turn_model"
-            | "conversation_id"
-            | "title"
-            | "push"
-            | "schedule_run_id"
-            | "reaction_id"
-            | "task_result_turn_id"
-            | "origin" => {
-                value.as_str()?;
-            }
-            _ => (),
-        }
-        Some(())
-    })?;
-    if owner {
-        return None;
-    }
-    match kind.as_deref()? {
-        "" => None,
+    let source = crate::projection_input::message_source(body)?;
+    match source.kind.as_str() {
         "extension" => Some(injected::Source::Extension),
-        "supervision" if bound => Some(injected::Source::BoundSupervision),
-        "notice" if subscribed => Some(injected::Source::SubscribedNotice),
+        "supervision" if source.bound => Some(injected::Source::BoundSupervision),
+        "notice" if source.owner_subscribed => Some(injected::Source::SubscribedNotice),
         _ => Some(injected::Source::Other),
     }
 }

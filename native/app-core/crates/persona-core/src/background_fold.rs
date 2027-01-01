@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::projection_input::{Record, Time};
+use text::Prompt;
 use tools::Call;
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +102,8 @@ struct Item {
     role: Role,
     kind: Kind,
     source: Option<Record<Source>>,
+    client_msg_id: Option<String>,
+    from: Option<String>,
     injected: Option<Record<Injection>>,
     text: Option<String>,
     is_error: Option<bool>,
@@ -150,46 +153,57 @@ impl Item {
             && self.task.is_none()
     }
 
-    fn owner_input(&self) -> bool {
-        self.source
-            .as_ref()
-            .is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true))
-            || self.injected.as_ref().and_then(|i| i.level.as_deref()) == Some("user")
-            || crate::turns::protects_user(self.text())
-    }
-
-    // FormalReplies marks automated stretches even when the source alone cannot authorize folding.
-    fn automated(&self) -> bool {
-        !self.owner_input()
-            && (self.injected.is_some() || self.source.as_ref().is_some_and(|s| s.kind != Origin::Unknown))
-    }
-
-    fn origin(&self) -> Result<Origin, Lock> {
-        let injected = self.injected.as_deref();
-        let state = injected.and_then(|i| i.state.as_deref());
+    // FormalReplies marks automated stretches even when the source cannot authorize folding.
+    // Resolve the opening once so the two decisions see the same legacy injection and owner level.
+    fn provenance(&self) -> (Result<Origin, Lock>, bool) {
         let text = self.text().trim();
-        let leading = &text[..text.len() - crate::turns::leading_context_stripped(text).len()];
-        // A historical relay can carry the owner's quote only in its leading context blocks.
-        if !self.automated() || leading.contains("kind=\"owner-request\"") {
-            return Err(Lock::OwnerContent);
+        let body = crate::turns::leading_context_stripped(text);
+        let leading = &text[..text.len() - body.len()];
+        let mut source = self.source.as_deref();
+        let persisted;
+        if let Some(raw) = crate::turns::leading_context_body(text, text::source_attributes) {
+            let Some(meta) = crate::projection_input::message_source(raw) else {
+                return (Err(Lock::OwnerContent), false);
+            };
+            // An ordinary app or peer message may just be quoting a source block. A structured
+            // source always wins; only old unbound text rows need the persisted source fallback.
+            if source.is_none()
+                && self.kind == Kind::Text
+                && self.client_msg_id.as_deref().unwrap_or_default().is_empty()
+                && self.from.as_deref().unwrap_or_default().is_empty()
+            {
+                persisted = Source {
+                    kind: Origin::deserialize(Value::String(meta.kind)).unwrap_or(Origin::Unknown),
+                    title: meta.title,
+                    owner_quoted: Some(meta.owner_quoted),
+                    owner_subscribed: Some(meta.owner_subscribed),
+                };
+                source = Some(&persisted);
+            }
         }
-        let origin = match self.source.as_deref() {
+        if source.is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true)) {
+            return (Err(Lock::OwnerContent), false);
+        }
+        let prompt = self.prompt(body);
+        let automated =
+            prompt != Some(Prompt::User) && (prompt.is_some() || source.is_some_and(|s| s.kind != Origin::Unknown));
+        // A historical relay can carry the owner's quote only in its leading context blocks.
+        if !automated || leading.contains("kind=\"owner-request\"") {
+            return (Err(Lock::OwnerContent), automated);
+        }
+        let origin = match source {
             Some(source) => source.kind,
-            None => match (injected.and_then(|i| i.kind.as_deref()), state) {
-                (Some("system"), Some("supervise")) => Origin::Supervision,
-                (Some("followup"), _) => Origin::Followup,
-                _ => return Err(Lock::OwnerContent),
+            None => match prompt {
+                Some(Prompt::Supervision) => Origin::Supervision,
+                Some(Prompt::Followup | Prompt::Continuation) => Origin::Followup,
+                _ => return (Err(Lock::OwnerContent), automated),
             },
         };
-        match origin {
-            Origin::Followup if matches!(state, Some("limit_continue" | "limit_fallback" | "wake")) => {
-                Err(Lock::OwnerContent)
-            }
+        let fold = match origin {
+            Origin::Followup if prompt == Some(Prompt::Continuation) => Err(Lock::OwnerContent),
             Origin::Followup
-                if injected.is_none()
-                    && self
-                        .source
-                        .as_ref()
+                if prompt.is_none()
+                    && source
                         .and_then(|s| s.title.as_deref())
                         .is_none_or(|s| s.trim().is_empty()) =>
             {
@@ -197,7 +211,8 @@ impl Item {
             }
             Origin::Reaction | Origin::Notice | Origin::Extension | Origin::Unknown => Err(Lock::Unknown),
             _ => Ok(origin),
-        }
+        };
+        (fold, automated)
     }
 
     fn tool_id(&self) -> Result<&ToolId, &'static str> {
@@ -239,7 +254,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     if !first.opening() || first.queued == Some(true) || items.len() > 10_000 {
         return Err("expected one bounded round");
     }
-    let origin = first.origin();
+    let (origin, automated) = first.provenance();
     let mut facts = Evidence::default();
     if let Err(reason) = origin {
         facts.block(reason);
@@ -297,8 +312,8 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
             _ => (),
         }
     }
-    if calls.values().any(Option::is_some) {
-        facts.block(Lock::Unknown);
+    for call in calls.values().flatten() {
+        call.unpaired(&mut facts);
     }
     let silent = facts
         .clean_finish
@@ -317,7 +332,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
     // FormalReplies marks a closing answer before considering the last failure. A pre-existing
     // promotion is never removed, including on a non-automated input.
-    let mark = visible.or(failure).filter(|_| first.automated()).max(promoted);
+    let mark = visible.or(failure).filter(|_| automated).max(promoted);
     Ok(Projection {
         folds: facts.lock.is_none(),
         lock: facts.lock,

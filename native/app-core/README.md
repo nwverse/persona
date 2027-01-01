@@ -304,13 +304,15 @@ It returns `{folds, lock?, marked?}`: the default and all-classes fold decision,
 the ID marked on a display copy for older readers. No case name, expected result, clock, preferences or live
 state enters the call. The [shared cases](../../spec/fixtures/background-fold/README.md) cover patrols, scheduled
 runs, conversation relays and supervision. It does not split pages, classify feed cards or replace the hub's
-live verdict. Unknown origins and incomplete calls stay visible; invalid identities, mixed rounds and ambiguous
-tool pairings reject the request rather than borrowing another call's result.
+live verdict. A legacy opening without `injected` can carry a user-level supervision digest, a resume after a
+usage limit or a wake in its text. These stay visible. Quoting a marker alone does not establish provenance.
+Unknown origins and incomplete calls stay visible; invalid identities, mixed rounds and ambiguous tool pairings
+reject the request rather than borrowing another call's result.
 
 A closing answer takes precedence over the last failure for marking. Later work clears progress prose, not a
-failure. A receipt can close prose quietly, but only a clean supervision finish can suppress subsequent runtime
-noise. A refusal or interruption still counts. A lock need not imply a mark: Web needs the hub's page lock to
-keep a run cut off mid-command outside the group.
+failure. Every `schedule_run_quiet` call needs a valid receipt to suppress the closing answer. Only a clean
+supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A lock need
+not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
 
 The bounded tests cross four sources, prior errors, tool outcomes and final items, then vary silent receipts,
 tool failures and resumed work. Run `PERSONA_BACKGROUND_FOLD_TRACE=1 cargo test --locked -p persona-core --test background_fold_projection -- --nocapture --test-threads=1`

@@ -126,6 +126,14 @@ impl<'a> Call<'a> {
         facts.promoted_or_failed |= matches!(self.name, "ask_user" | "notify_user" | "urgent_call");
     }
 
+    pub(super) fn unpaired(&self, facts: &mut Evidence) {
+        facts.block(Lock::Unknown);
+        // All quiet calls need a successful receipt, even when another one already closed.
+        if self.name == "schedule_run_quiet" {
+            facts.quiet_schedule = Some(false);
+        }
+    }
+
     pub(super) fn settle(&self, result: &Item, index: usize, facts: &mut Evidence) {
         let failed = result.is_error == Some(true);
         let incomplete = self.incomplete || result.incomplete();

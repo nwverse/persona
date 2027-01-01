@@ -328,6 +328,138 @@ fn receipts_can_close_prose_but_unrelated_tools_cannot_silence_a_failure() {
 }
 
 #[test]
+fn unpaired_quiet_calls_cannot_retire_a_closing_answer() {
+    let paired = [
+        call("a", "schedule_run_quiet", json!({})),
+        result("a", r#"{"quiet":true}"#, false),
+    ];
+    for name in ["schedule_run_quiet", "persona_tool_call"] {
+        let open = call("b", name, json!({"name":"schedule_run_quiet", "arguments":{}}));
+        for at in 1..=3 {
+            let mut body = vec![answer("Finished.", false), paired[0].clone(), paired[1].clone()];
+            body.insert(at, open.clone());
+            check(&round("scheduled_task", body), verdict(Some(OWNER), Some(2)));
+        }
+    }
+    // An unrelated open command locks the round, but does not invalidate the quiet receipt.
+    let mut body = vec![call("b", "read_file", json!({})), answer("Finished.", false)];
+    body.extend(paired);
+    check(&round("scheduled_task", body), verdict(Some(UNKNOWN), None));
+}
+
+#[test]
+fn legacy_supervision_uses_the_first_level_of_a_complete_template() {
+    // i18n-ignore: exact historical supervision heading and provenance marker.
+    let header = "📋 督办：你派出去的任务有 1 个要你处理\n这是 Persona 的督办消息\n";
+    let user = r#"<persona-supervision level="user" />"#;
+    let info = r#"<persona-supervision level="info" />"#;
+    for (text, owner) in [
+        (format!("{header}{user}\t\r\n{info}"), true),
+        (
+            format!("<persona-context kind=\"note\">Note</persona-context>\n{header}{user}"),
+            true,
+        ),
+        (format!("{header}{info}\n{user}"), false),
+        (format!("{header}Quoted: {user}"), false),
+        (format!("Ordinary text\n{user}"), false),
+    ] {
+        for failure in [false, true] {
+            let body = if failure { vec![answer(NOISE, true)] } else { vec![] };
+            let mut input = round("supervision", body);
+            input["items"][0]["text"] = json!(text);
+            let routine = verdict(failure.then_some(FAILURE), failure.then_some(2));
+            check(&input, routine.clone()); // Explicit injection metadata wins over the text.
+            input["items"][0].as_object_mut().unwrap().remove("injected");
+            check(&input, if owner { verdict(Some(OWNER), None) } else { routine });
+        }
+    }
+}
+
+#[test]
+fn only_unbound_legacy_text_inherits_a_leading_source() {
+    for (attr, identity, automated) in [
+        ("kind", None, true),
+        ("otherkind", None, false),
+        ("kind", Some("from"), false),
+        ("kind", Some("client_msg_id"), false),
+    ] {
+        let mut input = round("followup", vec![answer(NOISE, true)]);
+        let first = &mut input["items"][0];
+        first.as_object_mut().unwrap().remove("source");
+        first["text"] = json!(format!(
+            r#"<persona-context {attr}="message-source">{{"kind":"supervision"}}</persona-context>Check."#
+        ));
+        if let Some(key) = identity {
+            first[key] = json!("ordinary");
+        }
+        check(
+            &input,
+            if automated {
+                verdict(Some(FAILURE), Some(2))
+            } else {
+                verdict(Some(OWNER), None)
+            },
+        );
+    }
+}
+
+#[test]
+fn a_legacy_prompt_cannot_override_a_persisted_owner_boundary() {
+    // i18n-ignore: this scheduled run is a valid legacy prompt only without owner protection.
+    let run = "⏰ Check（定时任务）\nContinue.";
+    for source in [
+        json!({"kind":"conversation", "owner_quoted":true}),
+        json!({"kind":"supervision", "owner_subscribed":true}),
+        json!({"kind":"supervision", "owner_quoted":"bad"}),
+        json!({"author":"user"}),
+    ] {
+        for failure in [false, true] {
+            let body = if failure { vec![answer(NOISE, true)] } else { vec![] };
+            let mut input = round("followup", body);
+            input["items"][0].as_object_mut().unwrap().remove("source");
+            input["items"][0]["text"] = json!(format!(
+                "<persona-context kind=\"message-source\">{source}</persona-context>\n{run}"
+            ));
+            check(&input, verdict(Some(OWNER), None));
+        }
+    }
+}
+
+#[test]
+fn legacy_continuations_protect_the_round_but_keep_automated_failure_marks() {
+    // i18n-ignore: exact wire templates from prompts.ParseInjected, including older wake-ups.
+    for head in [
+        "<persona-limit-continue />",
+        "<persona-limit-fallback />",
+        r#"<persona-wake>{"title":"Ready"}</persona-wake>"#,
+        r#"<persona-wake>{"title":""}</persona-wake>"#,
+        "⏰（Persona 叫你接着做）订阅的用量额度已经重置了",
+        "⏰（Persona 叫醒你，第 1 次）你上一轮停下时说在等「Ready」",
+    ] {
+        for failure in [false, true] {
+            let body = if failure { vec![answer(NOISE, true)] } else { vec![] };
+            let mut input = round("followup", body);
+            input["items"][0]["text"] = json!(format!("{head}\nContinue."));
+            let expected = verdict(Some(OWNER), failure.then_some(2));
+            check(&input, expected.clone());
+            input["items"][0].as_object_mut().unwrap().remove("source");
+            check(&input, expected);
+        }
+    }
+    for text in [
+        "<persona-limit-continue />",
+        "<persona-limit-fallback />\n  ",
+        "<persona-wake>{\"title\": \"Ready\"}</persona-wake>\nBody",
+        "<persona-wake>{\"title\":\"A\",\"title\":\"B\"}</persona-wake>\nBody",
+        "<persona-wake>{\"title\":\"a&b\"}</persona-wake>\nBody",
+    ] {
+        let mut input = round("followup", vec![]);
+        input["items"][0]["text"] = json!(text);
+        check(&input, verdict(None, None));
+    }
+}
+
+#[test]
 fn owner_provenance_and_incomplete_actions_stay_visible() {
     let work = vec![
         call("a", "mcp__persona__task_review", json!({"verdict":"accepted"})),
