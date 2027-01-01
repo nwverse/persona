@@ -19,7 +19,7 @@ import (
 )
 
 // The root's Service as the schedule tests that moved here from the root's schedule_test.go,
-// schedule_execution_test.go, schedule_until_test.go, schedule_grant_test.go, schedule_state_api_test.go and
+// schedule_execution_test.go, schedule_until_test.go, schedule_rounds_test.go, schedule_state_api_test.go and
 // writer_lease_cas_drain_test.go (#7891) reach it, beyond what hostST (host_st_test.go) answers: the schedule Host
 // methods their runs and saves ask that hostST leaves to the nil Host, the schedule's tasks the models read, the
 // grant's route, and the launcher presets of the hub's apps. Each answer is the root's, for what these tests set up;
@@ -46,7 +46,6 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 		}
 		return f.appCall(ctx, app, method, params)
 	})
-	c.ScheduleGrantRoutes() // the root's New serves the grant's route beside the tasks' (ScheduleRoutes)
 	return c
 }
 

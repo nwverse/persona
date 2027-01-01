@@ -24,12 +24,14 @@ func TestMacClipboard(t *testing.T) {
 	pbcopyPath, pbpastePath, installOS = copyBin, pasteBin, "darwin"
 	t.Cleanup(func() { pbcopyPath, pbpastePath, installOS = oldCopy, oldPaste, oldOS })
 
-	if _, err := macClipboard(context.Background(), json.RawMessage(`{"set": "从手机来的 · ok"}`)); err != nil {
-		t.Fatal(err)
-	}
-	got, err := macClipboard(context.Background(), json.RawMessage(`{}`))
-	if err != nil || got.(map[string]any)["text"] != "从手机来的 · ok" {
-		t.Fatalf("%v %v", got, err)
+	for _, tc := range []struct{ params, want string }{
+		{`{"set": "从手机来的 · ok"}`, `{"ok":true}`}, {`{}`, `{"text":"从手机来的 · ok"}`},
+		{`{"set": ""}`, `{"ok":true}`}, {`{}`, `{"text":""}`},
+	} {
+		got, err := macClipboard(context.Background(), json.RawMessage(tc.params))
+		if raw, merr := json.Marshal(got); err != nil || merr != nil || string(raw) != tc.want {
+			t.Fatalf("%s: got %s (%v, %v), want %s", tc.params, raw, err, merr, tc.want)
+		}
 	}
 	installOS = "linux"
 	if _, err := macClipboard(context.Background(), json.RawMessage(`{}`)); err == nil {
@@ -89,9 +91,7 @@ func TestMacClipboardTruncatesAtRuneBoundary(t *testing.T) {
 		tests = append(tests, testCase{r.name + " starts at cap", ascii + r.text + "tail", ascii})
 	}
 
-	tail := func(s string) string {
-		return s[max(0, len(s)-12):]
-	}
+	tail := func(s string) string { return s[max(0, len(s)-12):] }
 	for _, k := range tests {
 		t.Run(k.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -107,15 +107,14 @@ func TestMacClipboardTruncatesAtRuneBoundary(t *testing.T) {
 			t.Cleanup(func() { pbpastePath, installOS = oldPaste, oldOS })
 
 			result, err := macClipboard(context.Background(), json.RawMessage(`{}`))
-			if err != nil {
-				t.Fatal(err)
+			if err != nil || result.Text == nil {
+				t.Fatalf("%+v %v", result, err)
 			}
-			text := result.(map[string]any)["text"].(string)
+			text := *result.Text
 			if !utf8.ValidString(text) {
 				t.Errorf("truncated text is invalid UTF-8; final bytes: % x", []byte(tail(text)))
 			}
-
-			// callBuiltin JSON-marshals this map. Check what the client receives too.
+			// callBuiltin JSON-marshals this result. Check what the client receives too.
 			wire, err := json.Marshal(result)
 			if err != nil {
 				t.Fatal(err)
@@ -173,7 +172,7 @@ func TestMacClipboardRealRoundTrip(t *testing.T) {
 		t.Fatalf("the Mac's clipboard has %q (%v)", seen, err)
 	}
 	got, err := macClipboard(context.Background(), json.RawMessage(`{}`))
-	if err != nil || got.(map[string]any)["text"] != text {
-		t.Fatalf("%q %v", got, err)
+	if err != nil || got.Text == nil || *got.Text != text {
+		t.Fatalf("%+v %v", got, err)
 	}
 }

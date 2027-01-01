@@ -93,7 +93,7 @@ func TestRetiredImportMatchesCompiled(t *testing.T) {
 			seed["modules"] = sw
 		}
 		var want, cacheWant string
-		defaults, rows := drawRetiredDefaults(rt)
+		defaults, rows, expect := drawRetiredDefaults(rt)
 		var staged map[string]bool
 		var referenceInserted bool
 		for _, compiled := range []bool{true, false} {
@@ -170,6 +170,7 @@ func TestRetiredImportMatchesCompiled(t *testing.T) {
 			for _, row := range rows {
 				mustImport(t, d.PutExtension(ctx, row))
 			}
+			staged = expect
 			if !compiled {
 				// The same old database gives Core either no receipt or a disabled
 				// producer. Its receipt-only declarations must leave every slot alone.
@@ -196,11 +197,6 @@ func TestRetiredImportMatchesCompiled(t *testing.T) {
 					}
 				}
 				mustImport(t, r.Load(ctx))
-				staged = map[string]bool{}
-				for _, id := range retiredDefaults {
-					p := r.SnapshotExact(id)
-					staged[id] = p != nil && p.Record.Enabled
-				}
 			}
 			for start := range restarts + 1 {
 				r := importRegistry(t, d, dir)
@@ -273,7 +269,7 @@ func resetImport(t *testing.T, d *db.DB) {
 // Before v0.18 the old modules had only the saved switch. The first three
 // defaults got rows in v0.18, history in v0.19. Starting in v0.27 the default
 // lives in memory until the owner edits it, while earlier rows survive.
-func drawRetiredDefaults(rt *rapid.T) (map[string]any, []extension.Record) {
+func drawRetiredDefaults(rt *rapid.T) (map[string]any, []extension.Record, map[string]bool) {
 	version := rapid.IntRange(10, 28).Draw(rt, "release")
 	seed := map[string]any{"extension_sandbox": map[string]bool{"seeded": true}}
 	if version >= 19 {
@@ -281,16 +277,19 @@ func drawRetiredDefaults(rt *rapid.T) (map[string]any, []extension.Record) {
 	}
 	var rows []extension.Record
 	var sw db.ModuleSwitch
-	if rapid.Bool().Draw(rt, "parent off") {
+	parentOff := rapid.Bool().Draw(rt, "parent off")
+	if parentOff {
 		sw.Disabled = append(sw.Disabled, "knowledge-ui")
 	}
+	removed := map[string]bool{}
+	choice := map[string]string{}
 	for _, id := range retiredDefaults {
 		if version == 10 && (id == "second-opinion" || id == "web-publishing") {
 			continue
 		}
-		choice := rapid.SampledFrom([]string{"default", "on", "off"}).Draw(rt, id)
+		choice[id] = rapid.SampledFrom([]string{"default", "on", "off"}).Draw(rt, id)
 		if version < 18 || version == 18 && id == "knowledge-history" {
-			switch choice {
+			switch choice[id] {
 			case "on":
 				sw.Enabled = append(sw.Enabled, id)
 			case "off":
@@ -302,16 +301,39 @@ func drawRetiredDefaults(rt *rapid.T) (map[string]any, []extension.Record) {
 		sw.Disabled = append(sw.Disabled, id)
 		if version >= 27 && rapid.Bool().Draw(rt, id+" removed") {
 			seed["migrations.builtin_stop_shell."+id] = true
+			removed[id] = true
 			continue
 		}
-		if version >= 27 && choice == "default" {
+		if version >= 27 && choice[id] == "default" {
 			continue
 		}
 		manifest, _ := extension.RetiredBuiltinManifest(id)
 		row := retiredMarketRow(id, manifest)
-		row.Source, row.Origin, row.Enabled = extension.SourceBuiltin, "", choice != "off"
+		row.Source, row.Origin, row.Enabled = extension.SourceBuiltin, "", choice[id] != "off"
 		rows = append(rows, row)
 	}
 	seed[db.ModulesSettingKey] = sw
-	return seed, rows
+	// The post-removal state the upgrade contract keeps. The receipt-era
+	// disabled entries are obsolete producer fences (the backfill ignores its
+	// own id once the default-on receipt exists); before v0.18 a disabled
+	// choice is the owner's. A durable stop shell and a disabled parent
+	// withhold the slot even when an enabled row was staged.
+	expect := map[string]bool{}
+	for _, id := range retiredDefaults {
+		receipt := version >= 18 && !(version == 18 && id == "knowledge-history")
+		hasRow := slices.ContainsFunc(rows, func(r extension.Record) bool { return r.ID == id })
+		switch {
+		case removed[id]:
+			expect[id] = false
+		case parentOff && id == "knowledge-history":
+			expect[id] = false
+		case hasRow:
+			expect[id] = choice[id] != "off"
+		case choice[id] == "off" && !receipt:
+			expect[id] = false
+		default:
+			expect[id] = true
+		}
+	}
+	return seed, rows, expect
 }

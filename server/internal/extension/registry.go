@@ -718,6 +718,12 @@ func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension 
 func (r *Registry) fromRow(row Record) *Extension {
 	row.clearBaseline()
 	row.NewInstallation = false
+	// memoryOnlyBuiltin is process-local state for a rowless compiled built-in. A
+	// persisted row (including the successor a handoff plan just committed) can never
+	// be the memory-only shell, so the flag must not leak from a yielded predecessor
+	// into an installed package; the next switch write would otherwise take the
+	// first-insert path against an existing row and fail the identity guard.
+	row.memoryOnlyBuiltin = false
 	row.Reconnect = nil
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil

@@ -20,6 +20,10 @@ afterEach(() => { meanwhile.before = undefined; rmSync(dir, { recursive: true, f
 const write = (path: string) => {
   mkdirSync(join(dir, path, ".."), { recursive: true });
   writeFileSync(join(dir, path), "x");
+  // Read last an hour before the change, whatever the disk noted when it made the file: on some CI hosts that time is
+  // later than the change, and the file counts as read.
+  const now = Date.now() / 1000;
+  utimesSync(join(dir, path), now - 3600, now);
 };
 
 it("reads each file nobody has read since it was written, in every folder", () => {

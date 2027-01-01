@@ -99,7 +99,7 @@ func TestExternalReviewConfirmTodoNeverSendsReply(t *testing.T) {
 				}
 				got := storedReview(t, st, it.ID)
 				g := got.Suggestion
-				if g == nil || g.Kind != assistant.SuggestTodo || g.Owner == nil || g.Owner.SessionID != "work" || g.Conversation != nil || g.SourceOf != it.ExternalAsked {
+				if g == nil || g.Kind != record.SuggestTodo || g.Owner == nil || g.Owner.SessionID != "work" || g.Conversation != nil || g.SourceOf != it.ExternalAsked {
 					t.Fatalf("invalid task provenance: %+v", g)
 				}
 				if legacy {

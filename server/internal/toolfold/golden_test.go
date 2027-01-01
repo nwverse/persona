@@ -56,7 +56,6 @@ type legacyFacts struct {
 	leader      bool
 	pageRoutine bool
 	guide       bool
-	cleanRound  bool
 	taskKernel  bool
 }
 
@@ -66,8 +65,7 @@ func referenceLegacyMarks(names []string, f legacyFacts) (deferMark, guideMark [
 	deferMark = make([]bool, len(names))
 	guideMark = make([]bool, len(names))
 	for i, name := range names {
-		workGuide := f.guide && (slices.Contains(WorkGuideTools, name) || (f.taskKernel && slices.Contains(TaskKernelToolNames, name))) &&
-			!(f.cleanRound && (name == "task_plan" || GrantSafeTools[name]))
+		workGuide := f.guide && (slices.Contains(WorkGuideTools, name) || (f.taskKernel && slices.Contains(TaskKernelToolNames, name)))
 		eager := slices.Contains(LegacyCoreTools, name) || (f.leader && slices.Contains(LegacyLeaderCoreTools, name)) ||
 			(f.pageRoutine && name == PageToolName)
 		if name == SettingsToolName {
@@ -136,18 +134,16 @@ func TestDecideLegacyGoldenAllBranches(t *testing.T) {
 		"agent no deferral":         {deferring: false},
 		"workGuide on":              {deferring: true, guide: true},
 		"workGuide taskKernel":      {deferring: true, guide: true, taskKernel: true},
-		"cleanRound grant":          {deferring: true, guide: true, cleanRound: true},
-		"cleanRound without guide":  {deferring: true, cleanRound: true},
 		"leader pageRoutine kernel guide clean": {
 			deferring: true, leader: true, pageRoutine: true, taskKernel: true,
-			guide: true, cleanRound: true,
+			guide: true,
 		},
 	}
 	for branch, f := range branches {
 		t.Run(branch, func(t *testing.T) {
 			in := NewInput(SceneMain, names,
 				WithDeferring(f.deferring), WithLeader(f.leader), WithPageRoutine(f.pageRoutine),
-				WithGuide(f.guide), WithCleanRound(f.cleanRound), WithTaskKernel(f.taskKernel))
+				WithGuide(f.guide), WithTaskKernel(f.taskKernel))
 			plan := Decide(in)
 			if plan.Fold() {
 				t.Fatal("legacy mode must report Fold=false")
@@ -199,7 +195,7 @@ func TestLegacyBranchKeyNames(t *testing.T) {
 	decide := func(f legacyFacts) Plan {
 		return Decide(NewInput(SceneMain, names,
 			WithDeferring(f.deferring), WithLeader(f.leader), WithPageRoutine(f.pageRoutine),
-			WithGuide(f.guide), WithCleanRound(f.cleanRound), WithTaskKernel(f.taskKernel)))
+			WithGuide(f.guide), WithTaskKernel(f.taskKernel)))
 	}
 	mark := func(p Plan, name string) (defer_, guide bool) {
 		i := slices.Index(names, name)
@@ -272,15 +268,5 @@ func TestLegacyBranchKeyNames(t *testing.T) {
 	}
 	if _, g := mark(p, "inbox_move"); g {
 		t.Error("workGuide: inbox_move must not be WorkGuideTool")
-	}
-	p = decide(legacyFacts{deferring: true, guide: true, cleanRound: true})
-	if _, g := mark(p, "task_plan"); g {
-		t.Error("cleanRound: task_plan must lose the WorkGuideTool flag")
-	}
-	if _, g := mark(p, "notify_user"); g {
-		t.Error("cleanRound: grantSafe notify_user must lose the WorkGuideTool flag")
-	}
-	if _, g := mark(p, "todo_get"); !g {
-		t.Error("cleanRound: non-grant todo_get keeps the WorkGuideTool flag")
 	}
 }

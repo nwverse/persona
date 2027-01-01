@@ -31,7 +31,7 @@
   "hint_memory": "关于我、长期记忆、自动整理策略与方向说明",
   "hint_knowledge": "主题整理、聊天与文档抓取规则及保留策略",
   "hint_automation": "AI 分身、会话跟进、定时任务、盯事与任务派发",
-  "hint_safety": "默认权限、审批确认、外发策略与长期授权",
+  "hint_safety": "权限预设、工作区、个人敏感域、凭据、外发规则与长期授权",
   "hint_background_ai": "后台 Agent、会话跟进、记忆与审查等自动能力的开关、模型和用量",
   "hint_models": "供应商连接、运行引擎、执行渠道与用途分配",
   "hint_agents": "打开偏好、列表显示、CLI 引擎、隐藏目录与命名会话",
@@ -465,5 +465,6 @@
   "usage_confirm": "确认清空",
   "usage_cleared": "已清空",
   "usage_failed": "无法更新，请重新查看当前设置。",
-  "usage_retry": "重试"
+  "usage_retry": "重试",
+  "copy_permission_boundary_note": "这里只会复制上方五项可移植偏好，不会复制权限等级、审批规则、密钥或本机路径。"
 }

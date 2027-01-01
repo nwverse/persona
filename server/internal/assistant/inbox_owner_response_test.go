@@ -162,10 +162,10 @@ func TestOwnerReplyPromisingWorkKeepsTheItemOpen(t *testing.T) {
 	h.Service.inbox.Hold()
 	g, open := record.CurrentSuggestion(it), it.Open()
 	h.Service.inbox.Release()
-	if !open || g == nil || g.Kind != SuggestTodo || g.Text != "明天把初稿发给 Alice" {
+	if !open || g == nil || g.Kind != record.SuggestTodo || g.Text != "明天把初稿发给 Alice" {
 		t.Fatalf("open %v, suggestion %+v", open, g)
 	}
-	if e := lastChain(h, it); e.Kind != ChainHandling || e.Text != "助手建议加一个待办" {
+	if e := lastChain(h, it); e.Kind != record.ChainHandling || e.Text != "助手建议加一个待办" {
 		t.Fatalf("chain %+v", e)
 	}
 	if in := m.asked(); len(in) != 1 || !strings.Contains(in[0], "我：明天发你") {
@@ -187,7 +187,7 @@ func TestOwnerReplyPromisingWorkKeepsTheItemOpen(t *testing.T) {
 	h.Service.inbox.Hold()
 	g, open = record.CurrentSuggestion(it), it.Open()
 	h.Service.inbox.Release()
-	if !open || g == nil || g.Kind != SuggestTodo || len(m.asked()) != 1 {
+	if !open || g == nil || g.Kind != record.SuggestTodo || len(m.asked()) != 1 {
 		t.Fatalf("the same reply again filed or re-asked a committed item: open %v, suggestion %+v, asks %d", open, g,
 			len(m.asked()))
 	}
@@ -238,7 +238,7 @@ func TestOwnerResponseMovedWhileJudgedIsAskedAgainNextPass(t *testing.T) {
 	h.Service.inbox.Hold()
 	g, open := record.CurrentSuggestion(it), it.Open()
 	h.Service.inbox.Release()
-	if in := m.asked(); len(in) != 2 || !strings.Contains(in[1], "最晚后天") || !open || g == nil || g.Kind != SuggestTodo {
+	if in := m.asked(); len(in) != 2 || !strings.Contains(in[1], "最晚后天") || !open || g == nil || g.Kind != record.SuggestTodo {
 		t.Fatalf("not judged again on the next pass: asks %q, open %v, suggestion %+v", in, open, g)
 	}
 }
@@ -476,14 +476,14 @@ func TestOwnerReplyWithReplyDraftJudgesAndClearsDraft(t *testing.T) {
 		h.Service.inbox.Hold()
 		open, doneBy, sug, draft := it.Open(), it.DoneBy, record.CurrentSuggestion(it), it.Agent.Draft
 		h.Service.inbox.Release()
-		if open || doneBy != doneByManager || sug != nil || draft != "" {
+		if open || doneBy != record.DoneByManager || sug != nil || draft != "" {
 			t.Fatalf("open=%v doneBy=%q sug=%+v draft=%q", open, doneBy, sug, draft)
 		}
 		wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(record.InboxNote{Name: prompts.NoteClosed, Text: "read"}, h.Service.owner(context.Background())))
 		if sent := h.f.sentToAgents(); len(sent) != 1 || sent[0] != wantPrompt {
 			t.Fatalf("tellSoon NoteClosed deliveries=%q, want [%q]", sent, wantPrompt)
 		}
-		if e := lastChain(h, it); e.Kind != record.ChainDone || e.By != doneByManager {
+		if e := lastChain(h, it); e.Kind != record.ChainDone || e.By != record.DoneByManager {
 			t.Fatalf("chain %+v", e)
 		}
 	})
@@ -535,7 +535,7 @@ func TestOwnerReplyWithReplyDraftCommittedReplacesWithTodoIdempotently(t *testin
 			}
 			instr := it.ReplyInstruction
 			h.Service.inbox.Release()
-			if !open || g == nil || g.Kind != SuggestTodo || g.Text != "明天把初稿发给 Alice" || g.Version <= prevVer {
+			if !open || g == nil || g.Kind != record.SuggestTodo || g.Text != "明天把初稿发给 Alice" || g.Version <= prevVer {
 				t.Fatalf("open=%v sug=%+v prevVer=%d", open, g, prevVer)
 			}
 			if draft != "" || instr != nil {
@@ -551,7 +551,7 @@ func TestOwnerReplyWithReplyDraftCommittedReplacesWithTodoIdempotently(t *testin
 			h.Service.inbox.Hold()
 			g2, open2 := record.CurrentSuggestion(it), it.Open()
 			h.Service.inbox.Release()
-			if !open2 || g2 == nil || g2.Kind != SuggestTodo || g2.Version != g.Version || len(m.asked()) != 1 {
+			if !open2 || g2 == nil || g2.Kind != record.SuggestTodo || g2.Version != g.Version || len(m.asked()) != 1 {
 				t.Fatalf("repeat changed committed todo: open=%v sug=%+v asks=%d", open2, g2, len(m.asked()))
 			}
 
@@ -655,7 +655,7 @@ func TestOwnerResponseProtectsSuggestTodoAndNonReplySuggestions(t *testing.T) {
 		h, lark, m, it, at := ownerHub(t, `{"state":"committed","reason":"答应","todo":"新待办"}`)
 		h.Service.inbox.Hold()
 		it.SuggestSeq = 1
-		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：已有跟进待办"}
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "示例：已有跟进待办"}
 		h.Service.inbox.Release()
 
 		lark.things = []connector.InboxThing{replied(at, "明天发你", "2")}
@@ -665,7 +665,7 @@ func TestOwnerResponseProtectsSuggestTodoAndNonReplySuggestions(t *testing.T) {
 		h.Service.inbox.Hold()
 		open, sug := it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !open || sug == nil || sug.Kind != SuggestTodo || sug.Text != "示例：已有跟进待办" || sug.Version != 1 {
+		if !open || sug == nil || sug.Kind != record.SuggestTodo || sug.Text != "示例：已有跟进待办" || sug.Version != 1 {
 			t.Fatalf("existing SuggestTodo mutated/cleared on reply: open=%v sug=%+v", open, sug)
 		}
 		if len(m.asked()) != 0 {
@@ -678,7 +678,7 @@ func TestOwnerResponseProtectsSuggestTodoAndNonReplySuggestions(t *testing.T) {
 		h.Service.inbox.Hold()
 		open, sug = it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !open || sug == nil || sug.Kind != SuggestTodo || sug.Text != "示例：已有跟进待办" || len(m.asked()) != 0 {
+		if !open || sug == nil || sug.Kind != record.SuggestTodo || sug.Text != "示例：已有跟进待办" || len(m.asked()) != 0 {
 			t.Fatalf("existing SuggestTodo mutated/cleared on reaction: open=%v sug=%+v asks=%d", open, sug, len(m.asked()))
 		}
 	})
@@ -711,9 +711,9 @@ func TestOwnerResponseProtectsSuggestTodoAndNonReplySuggestions(t *testing.T) {
 		name string
 		sug  *record.InboxSuggestion
 	}{
-		{"SuggestAgent", &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "示例：启动助手"}},
-		{"SuggestHandoff", &record.InboxSuggestion{Version: 1, Kind: SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}},
-		{"SuggestConclusion", &record.InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "示例：无需处理"}},
+		{"SuggestAgent", &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "示例：启动助手"}},
+		{"SuggestHandoff", &record.InboxSuggestion{Version: 1, Kind: record.SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}},
+		{"SuggestConclusion", &record.InboxSuggestion{Version: 1, Kind: record.SuggestConclusion, Text: "示例：无需处理"}},
 		{"SuggestReply handback", &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Handback: true, Text: "示例：请确认方向"}},
 	} {
 		t.Run("DoneReplied and reaction protect "+tc.name, func(t *testing.T) {
@@ -1073,7 +1073,7 @@ func TestOwnerResponseOnDemandDraftRejectedHistoryAndTombstones(t *testing.T) {
 		it.ReplyReviewed = false
 		h.Service.inbox.Release()
 
-		if g == nil || g.Kind != SuggestTodo || len(m.asked()) != 1 {
+		if g == nil || g.Kind != record.SuggestTodo || len(m.asked()) != 1 {
 			t.Fatalf("expected committed SuggestTodo, got sug=%+v asks=%d", g, len(m.asked()))
 		}
 		if rejectedLast != generated || !slices.Contains(rejectedAll, generated) {
@@ -1167,7 +1167,7 @@ func TestMigratedLarkOwnerResponseAndSettleThingDraftCleanup(t *testing.T) {
 		h.Service.inbox.Hold()
 		openAfterJudge, g := it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !openAfterJudge || g == nil || g.Kind != SuggestTodo || g.Version != 3 || len(m.asked()) != 1 {
+		if !openAfterJudge || g == nil || g.Kind != record.SuggestTodo || g.Version != 3 || len(m.asked()) != 1 {
 			t.Fatalf("expected committed SuggestTodo v3, got open=%v sug=%+v asks=%d", openAfterJudge, g, len(m.asked()))
 		}
 
@@ -1183,7 +1183,7 @@ func TestMigratedLarkOwnerResponseAndSettleThingDraftCleanup(t *testing.T) {
 		h.Service.inbox.Hold()
 		openStill, gStill := it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !openStill || gStill == nil || gStill.Kind != SuggestTodo || gStill.Version != 3 || len(m.asked()) != 1 {
+		if !openStill || gStill == nil || gStill.Kind != record.SuggestTodo || gStill.Version != 3 || len(m.asked()) != 1 {
 			t.Fatalf("applyMigrated filed past waiting SuggestTodo: open=%v sug=%+v asks=%d", openStill, gStill, len(m.asked()))
 		}
 	})
@@ -1424,7 +1424,7 @@ func TestOwnerResponseNegativeGuardsWithReplyDraft(t *testing.T) {
 		h.Service.inbox.Hold()
 		open, sug = it.Open(), record.CurrentSuggestion(it)
 		h.Service.inbox.Release()
-		if !open || sug == nil || sug.Kind != SuggestTodo || sug.Version != 3 || len(m.asked()) != 2 {
+		if !open || sug == nil || sug.Kind != record.SuggestTodo || sug.Version != 3 || len(m.asked()) != 2 {
 			t.Fatalf("retry after save recovery failed: open=%v sug=%+v asks=%d", open, sug, len(m.asked()))
 		}
 	})

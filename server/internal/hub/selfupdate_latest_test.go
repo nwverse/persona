@@ -37,7 +37,7 @@ func TestDevelopmentPreviewAndLatestTarget(t *testing.T) {
 		var resolveErr error
 		var resume chan struct{}
 		resolves := 0
-		u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, op string, input map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+		u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, op string, input map[string]any, result any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 			switch op {
 			case "resolve":
 				resolves++

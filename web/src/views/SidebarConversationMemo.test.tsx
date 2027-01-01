@@ -4,6 +4,7 @@
 // the conversation as it is now.
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
+import { loadPages } from "../lib/lazy-page";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -88,7 +89,7 @@ const hubPush = (msg: Record<string, unknown>) => {
   act(() => flushPushes());
 };
 
-beforeAll(() => Promise.all([loadSidebarParts(), import("./ConversationRowMenu")]), 60_000);
+beforeAll(() => Promise.all([loadPages(), loadSidebarParts(), import("./ConversationRowMenu")]), 60_000);
 
 beforeEach(() => {
   localStorage.clear();

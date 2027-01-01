@@ -340,7 +340,7 @@ func TestExternalInboxDigestNewWorkAndChatter(t *testing.T) {
 			ask = it
 		}
 	}
-	if ask == nil || ask.NowKey() != NowConfirmTodo {
+	if ask == nil || ask.NowKey() != record.NowConfirmTodo {
 		f.Service.inbox.Release()
 		t.Fatal("new work did not produce an Inbox confirmation")
 	}

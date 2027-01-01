@@ -638,7 +638,7 @@ func TestInboxTerminalDetachedAndDisabledRetireTransientWakes(t *testing.T) {
 				st.seedInboxItem(t, map[string]any{
 					"id": "lark:f1:failed", "source": "lark", "kind": "dm", "title": "Failed",
 					"updated_at": now, "arrived_at": now,
-					"handling": map[string]any{"owner": "ai", "state": assistant.HandlingFailed, "machine_id": "box", "session_id": "s-retire"},
+					"handling": map[string]any{"owner": "ai", "state": record.HandlingFailed, "machine_id": "box", "session_id": "s-retire"},
 					"agent":    map[string]any{"state": assistant.AgentFailed, "machine_id": "box", "session_id": "s-retire"},
 				})
 			},
