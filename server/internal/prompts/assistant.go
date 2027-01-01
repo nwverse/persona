@@ -580,7 +580,7 @@ func RenderSnapshotWorkflow(w SnapshotWorkflow) string {
 // AssistantContext is the hub's answer to assistant.context: the snapshot, for the main conversation with a line
 // saying so first (assistant/context). Node puts what changed of it at the start of each message (TurnContext).
 type AssistantContext struct {
-	ScheduledWorkPlan bool // Inline instructions for a granted scheduled round when the manager uses persona-work.
+	ScheduledWorkPlan bool // Inline instructions for a trusted scheduled round when persona-work is enabled.
 	ModelLed          bool
 	Autonomous        bool
 	Main              bool

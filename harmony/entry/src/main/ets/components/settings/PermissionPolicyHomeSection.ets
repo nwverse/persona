@@ -90,7 +90,7 @@ export struct PermissionPolicyHomeSection {
     Menu() {
       ForEach(Wire.has(this.form.data,'agent_card_supervision') ? SUPERVISION_SCOPES : ['main_only','off'], (scope:string) => {
         MenuItem({content:tr(supervisionScopeKey(scope))}).selectIcon(true).selected(this.supervisionScope===scope)
-          .onClick(()=>{ this.setSupervisionScope(scope); }).id('settings.supervision_scope.'+scope)
+          .onClick(()=>{ this.setSupervisionScope(scope); }).id('settings.permission_policy.supervision_scope.'+scope)
       }, (scope:string)=>scope)
     }
   }
@@ -853,7 +853,7 @@ export struct PermissionPolicyHomeSection {
                 }.width('100%').padding(0).backgroundColor(Color.Transparent)
                   .enabled(!this.form.savingAgentPermissions && this.model.connected && !Wire.bool(this.form.data,'read_only'))
                   .accessibilityText(tr('perm_settings_supervision_row') + ' · ' + tr(supervisionScopeKey(this.supervisionScope)))
-                  .bindMenu(this.supervisionMenu).id('settings.supervision_scope')
+                  .bindMenu(this.supervisionMenu).id('settings.permission_policy.supervision_scope')
                 if (this.form.agentPermissionsNotice) {
                   Text(tr(this.form.agentPermissionsNotice))
                     .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))

@@ -13,7 +13,7 @@ import (
 // (imessageport). A build without it, or a hub that switched it off (modules.go), answers as a computer without Messages does.
 func localConnector(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	if serve := imessageport.Serve(nodeModules()); serve != nil {
-		return serve(ctx, method, params)
+		return serve(imessageport.WithPrivacy(ctx, nodePrivacyValues().via, nodePrivacyValues().program), method, params)
 	}
 	if method == "connector.list" {
 		return map[string]any{"connectors": []any{}}, nil
