@@ -32,6 +32,7 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -1093,8 +1094,8 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	_, _ = hubPipe(t, n), 0
 	hook := func(id string) {
-		in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
-		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane})
+		in, _ := json.Marshal(hookwire.Input{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
+		_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane}, nil, nil)
 	}
 	if hook(sidA); boundTo(n, pane) != "" {
 		t.Error("an Orca pane bound on a herdr machine")
@@ -1106,10 +1107,10 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	receipt := func() bool { st, _ := recordtest.Get(n.state, sidA); return st.OrcaTerminal != nil }
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: pane, OrcaTerminal: &recordwire.OrcaTerminal{}})
 	token := bindReadonlyReport(t, n, pane, sidA)
-	if hook(sidA); !receipt() || !n.readonlyReports.Make().Has(token) {
+	if hook(sidA); !receipt() || !n.reportGrants.Make().Has(token) {
 		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
 	}
-	if hook(sidB); receipt() || n.readonlyReports.Make().Has(token) {
+	if hook(sidB); receipt() || n.reportGrants.Make().Has(token) {
 		t.Error("another session's hook left the pane's old grant or terminal receipt")
 	}
 }

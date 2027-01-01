@@ -88,7 +88,9 @@ func (h *rotationHost) say(n int) {
 		proto.Item{ID: fmt.Sprintf("a%d#0", n), Seq: 2*n + 2, Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("answer %d", n)})
 }
 
-func (h *rotationHost) TimelineImportancePurposeModel() *ai.Client {
+func (h *rotationHost) TimelineModels() TimelineModels { return h }
+
+func (h *rotationHost) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, func(_ context.Context, r ai.Request) (ai.Reply, error) {
 		h.calls++
 		var in struct {

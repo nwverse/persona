@@ -225,10 +225,10 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 		if n.state != nil {
 			mode, effort := n.currentModes(id, m)
 			from.Model, from.Fingerprint, from.Effort = forkModel, forkFP, forkEff
-			bc := n.sessionBoundaryConstraints(id)
+			bc := n.SessionBoundaryConstraints(id)
 			if o.asideOf != id {
 				from.Dispatch = from.Dispatch || n.isDispatchReadonly(o.asideOf)
-				bc = proto.MergeBoundaryConstraints(bc, n.sessionBoundaryConstraints(o.asideOf))
+				bc = proto.MergeBoundaryConstraints(bc, n.SessionBoundaryConstraints(o.asideOf))
 			}
 			limits := recordwire.ForkLimits{Boundary: bc, Policy: exposure.ForFork(st, recorded, st.Launcher(), st.Cwd())}
 			n.state.ForkAside(newID, o.asideOf, from, mode, effort, limits, time.Now().UTC())
@@ -238,7 +238,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	}
 	if n.state != nil {
 		from.Model, from.Fingerprint, from.Effort = forkModel, forkFP, forkEff
-		limits := recordwire.ForkLimits{Boundary: n.sessionBoundaryConstraints(id)}
+		limits := recordwire.ForkLimits{Boundary: n.SessionBoundaryConstraints(id)}
 		assistant := identity.IsAssistantDir(st.Cwd()) || n.isAssistantSession(id)
 		profileFork := (!live || st.Launcher() == "" || st.ConfigDir() != "") && cwd != "" && profile != ""
 		guest := slices.Clone(st.Guest())
@@ -361,7 +361,7 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 		_, owned := n.state.PersonaStart(s.SessionID)
 		inherited := modelswitch.InheritedModel(s.RequestedModel, firstNonEmpty(n.pickedModel(s.SessionID), sourceState.Model()), s.Model, owned, false)
 		launcher, cwd := firstNonEmpty(s.Launcher, sourceState.Launcher()), firstNonEmpty(s.Cwd, sourceState.Cwd())
-		limits := recordwire.ForkLimits{Boundary: n.sessionBoundaryConstraints(s.SessionID), Policy: mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf).ForFork(sourceState, recorded, launcher, cwd)}
+		limits := recordwire.ForkLimits{Boundary: n.SessionBoundaryConstraints(s.SessionID), Policy: mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf).ForFork(sourceState, recorded, launcher, cwd)}
 		n.state.ForkTranscript(newID, launcher, cwd, inherited, sourceState.DispatchReadonly(), limits)
 	}
 	n.forkMade(newID, dst)
@@ -491,7 +491,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeowner.Conn, source p
 			if n.state != nil {
 				from.Model, from.Fingerprint, from.Effort = inheritedModel, inheritedFP, inheritedEffort
 				limits := recordwire.ForkLimits{
-					Boundary: n.sessionBoundaryConstraints(source.SessionID),
+					Boundary: n.SessionBoundaryConstraints(source.SessionID),
 					Policy:   mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf).ForFork(st, recorded, launcher, cwd),
 				}
 				n.state.ForkRuntimeAssistant(out.ID, from, recordwire.RuntimeFork{Launcher: launcher, Cwd: cwd, Model: inheritedModel, Binding: forkBinding,
@@ -503,7 +503,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeowner.Conn, source p
 			startParams := runtimeStartParams{Cwd: firstNonEmpty(st.Cwd(), source.Cwd), Launcher: firstNonEmpty(st.Launcher(), source.Launcher), Model: inheritedModel, Effort: firstNonEmpty(inheritedEffort, source.Effort), PermissionMode: st.AppMode(), EnforceReadonly: forkStrict}
 			agentBehind(h).recordStart(n, h, branch, startParams, forkEvidence)
 			n.recordRuntimeStart(h, branch, startParams, "", forkEvidence)
-			n.applySessionBoundaryConstraints(out.ID, n.sessionBoundaryConstraints(source.SessionID))
+			n.applySessionBoundaryConstraints(out.ID, n.SessionBoundaryConstraints(source.SessionID))
 			if st.RemoteAgent() && n.state != nil {
 				n.state.AcceptRemote(out.ID)
 			}

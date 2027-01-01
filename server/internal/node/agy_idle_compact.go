@@ -66,7 +66,7 @@ func (n *Node) agyIdleManaged(id string) bool {
 // session, a retired segment, running tasks, or a terminal or swarm that works in the same conversation.
 func (n *Node) agyIdleGuarded(id, cwd string, checkGuestCwd bool) bool {
 	if n.state != nil {
-		if !n.recordsLoaded() {
+		if !n.RecordsLoaded() {
 			return true
 		}
 		if _, revoked := n.state.RevokedGuestKind(id); revoked {

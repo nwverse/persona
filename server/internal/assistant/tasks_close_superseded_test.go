@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -89,8 +91,15 @@ func TestDoneTaskArchivesSupersededAgent(t *testing.T) {
 			if calls := retireCalls(f); len(calls) != 0 {
 				t.Fatalf("stopped an agent the takeover had stopped already: %v", calls)
 			}
-			rec, ok := (*s.agentArchives.snapshot.Load())[runtimeListID("box", "old")]
-			archived := ok && rec.Archived
+			var records map[string]archiveread.Record
+			if _, err := s.store().Setting(t.Context(), agentarchive.SettingKey, &records); err != nil {
+				t.Fatal(err)
+			}
+			rec := records[archiveread.RuntimeListID("box", "old")]
+			_, archived := s.agentArchives.Published().ArchivedAt("box", "old")
+			if archived != rec.Archived {
+				t.Fatal("published and stored archive disagree")
+			}
 			if archived != tc.want {
 				t.Fatalf("superseded agent archived = %v, want %v (source %+v)", archived, tc.want, rec.Source)
 			}

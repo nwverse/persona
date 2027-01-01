@@ -194,7 +194,7 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 	if s.staleAcceptRefusalAtWork(t.ID, todobook.ReviewAccepted, true, true, &at) == nil {
 		return nil, false
 	}
-	active, mark, roundRefused := activeUnsupersededAgents(t, nil), s.archiveMark(), false
+	active, mark, roundRefused := activeUnsupersededAgents(t, nil), s.archives().Mark(), false
 	_, unconf := s.tasks.turns.Unconfirmed(ctx, t.ID) // read only, and used only when no agent is linked
 	check := taskapp.ReviewResumedStops(ctx, len(t.Agents), len(active), s.taskStartInFlight(t.ID), s.tasks.judging.Has(t.ID), unconf, func() bool {
 		roundRefused = s.resumedRoundStop(ctx, t, at).Refuses()
@@ -228,7 +228,7 @@ func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []Tod
 		curHeard, _ = s.turnStartHeard(id)
 	}
 	curUnconf = s.tasks.turns.ReviewUnconfirmed(id)
-	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archiveMark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
+	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archives().Mark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
 }
 
 func (s *Service) resumedRoundStop(ctx context.Context, t Todo, at time.Time) taskapp.RoundStop {

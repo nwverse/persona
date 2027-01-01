@@ -65,7 +65,7 @@ func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Con
 	if kept() {
 		return true
 	}
-	if n.state == nil || n.recordsLoaded() || !n.sessionPeer(c) {
+	if n.state == nil || n.RecordsLoaded() || !n.sessionPeer(c) {
 		return false
 	}
 	return n.awaitStateLoaded(ctx) != nil || kept()
