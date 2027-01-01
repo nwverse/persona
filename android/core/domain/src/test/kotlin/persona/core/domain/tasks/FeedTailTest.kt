@@ -1208,6 +1208,7 @@ class FeedTailTest {
 
         // 3. A cold initial feed read that was in flight before TodosEvent must also fail closed and re-read
         // when its pre-event movable verdict lands after the event (nothing was cached yet when TodosEvent fired).
+        store.releaseConversation("c")
         val coldStore = store(hub)
         serverMeta = listOf(movableFwd, movableSup)
         val coldGate = CompletableDeferred<Unit>()
@@ -1279,6 +1280,110 @@ class FeedTailTest {
         store.load("c")
         assertEquals(listOf<String?>(null, null), askedSince)
         assertEquals(listOf(lockedFwd), store.feedTimelineEntries.value["c"])
+    }
+
+    /**
+     * Once a todo-dependent feed verdict is locked (`locked_outside`) or transitions to `active_task_card`,
+     * a later `TodosEvent` (e.g. audience changed back to autonomous or task completed again) must still retrigger
+     * a whole-feed reprojection, and a delayed live `AssistantFeedEvent` push carrying a pre-change `movable` verdict
+     * after a `TodosEvent` must be fenced to `locked_outside` and trigger authoritative whole-feed reprojection.
+     */
+    @Test fun lockedAndActiveTaskCardVerdictsRetriggerReprojectionAndFenceLivePushes() = runBlocking {
+        val fwdItem = FeedItem(
+            id = "r-fwd-cycle",
+            conversation = "c",
+            at = now.minusSeconds(40).toString(),
+            kind = "routed",
+            ref = "todo-cycle",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("inbox_item", "inbox-cycle")
+                put("todo_forward_status", "forwarded")
+                put("text", "Inbox auto-forward (forwarded): lifecycle")
+            },
+        )
+        val dispatchItem = FeedItem(
+            id = "r-dispatch-cycle",
+            conversation = "c",
+            at = now.minusSeconds(30).toString(),
+            kind = "routed",
+            ref = "todo-cycle",
+            body = buildJsonObject {
+                put("new_agent", "sess-2")
+                put("new_agent_machine", "mac-1")
+                put("text", "Dispatched successor run")
+            },
+        )
+        fun meta(
+            id: String,
+            classId: TimelineEntryClass,
+            eligibility: TimelineEligibility = TimelineEligibility.Movable,
+            lockReason: TimelineLockReason? = null,
+        ) = TimelineEntryMeta(
+            id = TimelineEntryID("feed:$id"),
+            classId = classId,
+            eligibility = eligibility,
+            lockReason = lockReason,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID(id)),
+        )
+
+        val lockedFwd = meta("r-fwd-cycle", TimelineEntryClass.InboxAutoForward, TimelineEligibility.LockedOutside, TimelineLockReason.OwnerContent)
+        val movableFwd = meta("r-fwd-cycle", TimelineEntryClass.InboxAutoForward, TimelineEligibility.Movable)
+        val activeDispatch = meta("r-dispatch-cycle", TimelineEntryClass.ActiveTaskCard, TimelineEligibility.LockedOutside, TimelineLockReason.Pending)
+        val settledDispatch = meta("r-dispatch-cycle", TimelineEntryClass.SettledDispatch, TimelineEligibility.Movable)
+
+        var serverMeta = listOf(lockedFwd, activeDispatch)
+        var readGate: CompletableDeferred<Unit>? = null
+        val askedSince = mutableListOf<String?>()
+        val hub = object : TasksApi by Hub(emptyList()) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override val owner = "assistant"
+                override suspend fun tail(cursor: String?): FeedTail? = null
+                override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                    askedSince += since
+                    val snapshot = serverMeta
+                    readGate?.await()
+                    val items = if (since == null) listOf(fwdItem, dispatchItem) else emptyList()
+                    val entries = if (since == null) snapshot else emptyList()
+                    return FeedResponse(items = items, timelineEntries = entries, watermark = now.toString())
+                }
+            }
+        }
+        val store = store(hub)
+        store.open()
+        assertEquals(listOf(lockedFwd, activeDispatch), store.feedTimelineEntries.value["c"])
+        assertEquals(listOf<String?>(null), askedSince)
+
+        // 1. Task completes / audience switches back to autonomous: even though both cached entries are currently
+        // locked_outside (one inbox_auto_forward, one active_task_card), TodosEvent must trigger a whole-feed reread.
+        serverMeta = listOf(movableFwd, settledDispatch)
+        connection.events.emit(TodosEvent())
+        assertEquals(listOf<String?>(null, null), askedSince)
+        assertEquals(listOf(movableFwd, settledDispatch), store.feedTimelineEntries.value["c"])
+
+        // 2. Task is edited back to audience=human, emitting TodosEvent, and a delayed pre-change AssistantFeedEvent
+        // live push arrives carrying movable settled_dispatch metadata while the reprojection is still in flight.
+        serverMeta = listOf(lockedFwd, activeDispatch)
+        val pushGate = CompletableDeferred<Unit>()
+        readGate = pushGate
+        connection.events.emit(TodosEvent())
+        // Delayed live push with stale movable verdict arrives before the whole read completes.
+        connection.events.emit(
+            AssistantFeedEvent(
+                conversation = "c",
+                item = dispatchItem,
+                manager = "assistant",
+                timelineEntries = listOf(settledDispatch),
+            ),
+        )
+        val duringPush = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(TimelineEligibility.LockedOutside, duringPush["r-dispatch-cycle"]?.eligibility)
+        assertEquals(TimelineLockReason.UnknownValue, duringPush["r-dispatch-cycle"]?.lockReason)
+
+        // Completing the authoritative whole-feed read reconciles back to server locks.
+        readGate = null
+        pushGate.complete(Unit)
+        assertEquals(listOf(lockedFwd, activeDispatch), store.feedTimelineEntries.value["c"])
     }
 
     private companion object {

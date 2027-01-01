@@ -810,6 +810,123 @@ test('todo change events invalidate stale movable routed-receipt verdicts and fo
   assert.equal(coldFeed.timelineEntries.find(e => e.id === 'feed:r-fwd')?.lock_reason, 'owner_content');
 });
 
+test('locked and active_task_card verdicts still retrigger head reprojection on later todos events and fence delayed live pushes', async t => {
+  const fwdItem = feedItem('r-fwd-cycle', 'routed', {
+    ref: 'todo-cycle',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-cycle',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): lifecycle'
+    }
+  });
+  const dispatchItem = feedItem('r-dispatch-cycle', 'routed', {
+    ref: 'todo-cycle',
+    body: {
+      new_agent: 'sess-2',
+      new_agent_machine: 'mac-1',
+      text: 'Dispatched successor run'
+    }
+  });
+  const lockedFwd = {
+    id: 'feed:r-fwd-cycle',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'locked_outside',
+    lock_reason: 'owner_content',
+    anchor: { source_kind: 'feed', item_id: 'r-fwd-cycle' }
+  };
+  const movableFwd = {
+    id: 'feed:r-fwd-cycle',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-fwd-cycle' }
+  };
+  const activeDispatch = {
+    id: 'feed:r-dispatch-cycle',
+    class_id: 'active_task_card',
+    eligibility: 'locked_outside',
+    lock_reason: 'pending',
+    anchor: { source_kind: 'feed', item_id: 'r-dispatch-cycle' }
+  };
+  const settledDispatch = {
+    id: 'feed:r-dispatch-cycle',
+    class_id: 'settled_dispatch',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-dispatch-cycle' }
+  };
+
+  let serverMeta = [lockedFwd, activeDispatch];
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      const isIncremental = new URL(call.path, 'https://test.invalid').searchParams.has('since');
+      if (isIncremental) return feedPage([], {}, { timeline_entries: [] });
+      return feedPage([fwdItem, dispatchItem], {}, { timeline_entries: serverMeta });
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, { features: ['assistant_timeline_v1'] });
+
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  await feed.open(f.model, f.row);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.class_id, e.eligibility]),
+    [
+      ['feed:r-fwd-cycle', 'inbox_auto_forward', 'locked_outside'],
+      ['feed:r-dispatch-cycle', 'active_task_card', 'locked_outside']
+    ]
+  );
+
+  // 1. Task finishes / audience switches back to autonomous: locked inbox_auto_forward and active_task_card
+  // verdicts must still trigger a full head reread (no since=) on a subsequent todos event.
+  serverMeta = [movableFwd, settledDispatch];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  const callsBeforeUnlock = f.repository.calls.length;
+  await feed.refresh(true);
+  const unlockCall = f.repository.calls.slice(callsBeforeUnlock).find(c => c.path.includes('/feed'));
+  assert.ok(unlockCall && !new URL(unlockCall.path, 'https://test.invalid').searchParams.has('since'), unlockCall?.path);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.class_id, e.eligibility]),
+    [
+      ['feed:r-fwd-cycle', 'inbox_auto_forward', 'movable'],
+      ['feed:r-dispatch-cycle', 'settled_dispatch', 'movable']
+    ]
+  );
+
+  // 2. Task changes back to human/owner-requested and a delayed pre-change live assistant_feed push arrives
+  // with stale movable settled_dispatch metadata: it must be fenced to locked_outside and force a head reread.
+  serverMeta = [lockedFwd, activeDispatch];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: dispatchItem,
+      timeline_entries: [settledDispatch]
+    }));
+  }
+  const pushedEntry = feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle');
+  assert.equal(pushedEntry?.eligibility, 'locked_outside');
+  assert.equal(pushedEntry?.lock_reason, 'unknown');
+
+  const callsBeforeFinalReproject = f.repository.calls.length;
+  await feed.refresh(true);
+  const finalCall = f.repository.calls.slice(callsBeforeFinalReproject).find(c => c.path.includes('/feed'));
+  assert.ok(finalCall && !new URL(finalCall.path, 'https://test.invalid').searchParams.has('since'), finalCall?.path);
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.class_id, e.eligibility, e.lock_reason || '']),
+    [
+      ['feed:r-fwd-cycle', 'inbox_auto_forward', 'locked_outside', 'owner_content'],
+      ['feed:r-dispatch-cycle', 'active_task_card', 'locked_outside', 'pending']
+    ]
+  );
+});
+
 async function waitFor(predicate, timeoutMs = 2000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {

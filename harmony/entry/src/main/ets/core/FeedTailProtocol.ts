@@ -484,31 +484,39 @@ function sameFeedTimelineEntry(a: Record<string, Object>, b: Record<string, Obje
 }
 
 /**
- * Whether a feed `timeline_entries` record is a movable verdict whose server eligibility depends on live linked todo
- * state (`audience`, `owner_requested`, or task lifecycle). Routine `supervision` routed receipts depend only on
- * immutable body facts, whereas `inbox_auto_forward` and `settled_dispatch` depend on live todo cards.
+ * Whether a feed `timeline_entries` record depends on live linked todo state (`audience`, `owner_requested`, or task
+ * lifecycle), regardless of its current eligibility. Routine `supervision` routed receipts depend only on immutable
+ * body facts, whereas `inbox_auto_forward`, `settled_dispatch`, and `active_task_card` can transition between locked
+ * and movable as todo state changes.
  */
-export function isTodoDependentMovableFeedTimelineEntry(entry: Record<string, Object>): boolean {
+export function isTodoDependentFeedTimelineEntry(entry: Record<string, Object>): boolean {
   const anchor = asRecord(entry['anchor']);
   if (!anchor || asString(anchor['source_kind']) !== 'feed') return false;
-  if (asString(entry['eligibility']) !== 'movable') return false;
   const classId = asString(entry['class_id']);
-  return classId === 'inbox_auto_forward' || classId === 'settled_dispatch';
+  return classId === 'inbox_auto_forward' || classId === 'settled_dispatch' || classId === 'active_task_card';
+}
+
+/** Whether a feed `timeline_entries` record is both todo-dependent and currently `movable`. */
+export function isTodoDependentMovableFeedTimelineEntry(entry: Record<string, Object>): boolean {
+  return isTodoDependentFeedTimelineEntry(entry) && asString(entry['eligibility']) === 'movable';
 }
 
 /**
- * Fails closed any cached movable todo-dependent feed `timeline_entries` (`inbox_auto_forward` / `settled_dispatch`)
- * by marking them `locked_outside` with `lock_reason: 'unknown'` until a fresh authoritative feed projection replaces
- * them (docs/SUPER_RULES.md rule 5).
+ * Fails closed any cached movable todo-dependent feed `timeline_entries` (`inbox_auto_forward`, `settled_dispatch`,
+ * `active_task_card`) by marking them `locked_outside` with `lock_reason: 'unknown'` until a fresh authoritative feed
+ * projection replaces them, and reports `hasTodoDependent` even when entries are already locked so subsequent todo
+ * edits still trigger reprojection (docs/SUPER_RULES.md rule 5).
  */
 export function invalidateTodoDependentFeedTimelineEntries(
   entries: readonly Record<string, Object>[]
-): { readonly entries: Record<string, Object>[]; readonly changed: boolean } {
-  if (!entries.length) return { entries: entries.slice(), changed: false };
+): { readonly entries: Record<string, Object>[]; readonly changed: boolean; readonly hasTodoDependent: boolean } {
+  if (!entries.length) return { entries: entries.slice(), changed: false, hasTodoDependent: false };
   let changed = false;
+  let hasTodoDependent = false;
   const next: Record<string, Object>[] = [];
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
+    if (isTodoDependentFeedTimelineEntry(entry)) hasTodoDependent = true;
     if (isTodoDependentMovableFeedTimelineEntry(entry)) {
       changed = true;
       const locked = copyRecord(entry);
@@ -519,7 +527,7 @@ export function invalidateTodoDependentFeedTimelineEntries(
       next.push(entry);
     }
   }
-  return { entries: changed ? next : entries.slice(), changed };
+  return { entries: changed ? next : entries.slice(), changed, hasTodoDependent };
 }
 
 /** Drop feed `timeline_entries` whose anchor `item_id` is no longer retained in `items`. */

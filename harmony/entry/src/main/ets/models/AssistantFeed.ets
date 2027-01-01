@@ -631,7 +631,8 @@ export class AssistantFeedModel {
     if (type==='todo' || type==='todos' || type==='task' || type==='tasks') {
       this.todoTimelineEpoch++;
       const inv = invalidateTodoDependentFeedTimelineEntries(this.timelineEntries);
-      if (inv.changed) { this.timelineEntries = inv.entries; this.feedWindow.requestHead(); this.scheduleEventRefresh(run, true); }
+      if (inv.changed) this.timelineEntries = inv.entries;
+      if (inv.hasTodoDependent) { this.feedWindow.requestHead(); this.scheduleEventRefresh(run, true); }
       return;
     }
     if (type==='task_plan') {
@@ -686,7 +687,11 @@ export class AssistantFeedModel {
       this.pageOrder.pushed(Wire.text(item, 'id'), this.pageRead);
       this.mergeItems([item]);
       const pushedMeta = Wire.rows(frame, 'timeline_entries');
-      if (pushedMeta.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items);
+      if (pushedMeta.length) {
+        const fence = this.todoTimelineEpoch > 0 || this.feedWindow.needsHead;
+        this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items, fence);
+        if (fence && invalidateTodoDependentFeedTimelineEntries(pushedMeta).changed) this.feedWindow.requestHead();
+      }
       const view = Wire.object(Wire.object(item, 'body'), 'view'), id = Wire.text(view, 'id');
       if (id && Wire.text(item, 'ref') === id) this.mergeViews(Wire.payload([id], [view]));
       const itemKind = Wire.text(item, 'kind').toLowerCase();
@@ -897,9 +902,8 @@ export class AssistantFeedModel {
     if (snapshot.timelineEntries.length) {
       const stale = todoEpochAtStart !== this.todoTimelineEpoch;
       this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items, stale);
-      if (stale && invalidateTodoDependentFeedTimelineEntries(snapshot.timelineEntries).changed) {
-        this.feedWindow.requestHead();
-        this.scheduleEventRefresh(this.generation, true);
+      if (stale && invalidateTodoDependentFeedTimelineEntries(snapshot.timelineEntries).hasTodoDependent) {
+        this.feedWindow.requestHead(); this.scheduleEventRefresh(this.generation, true);
       }
     }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
