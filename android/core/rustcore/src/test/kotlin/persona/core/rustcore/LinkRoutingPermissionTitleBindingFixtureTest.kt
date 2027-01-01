@@ -57,6 +57,15 @@ class LinkRoutingPermissionTitleBindingFixtureTest {
         }
     }
 
+    @Test fun aRejectedJniInputStillReturnsTheNonNullFailureString() {
+        // Reflection reaches a JNI conversion error without raising a Java exception. Kotlin
+        // callers must get the same non-null failure value as for a rejected JSON request.
+        for (name in listOf("projectLinkRouting", "projectPermissionTitle", "projectModelNames", "projectFileKinds")) {
+            val method = NativeBridge::class.java.getDeclaredMethod(name, String::class.java)
+            assertEquals(name, "", method.invoke(null, null as Any?))
+        }
+    }
+
     @Test fun malformedRequestsAreNotRefusalsOrEmptyTitles() {
         for (bad in listOf("not JSON", "null", "[]", """{"expected":{}}""")) {
             assertEquals("", NativeBridge.projectLinkRouting(bad))

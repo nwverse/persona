@@ -527,19 +527,38 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
 }
 
 #[cfg(not(feature = "release-android"))]
+fn replay_value(run: impl FnOnce() -> Option<String>) -> String {
+    catch_unwind(AssertUnwindSafe(run)).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(all(test, not(feature = "release-android")))]
+#[test]
+fn replay_failure_keeps_the_empty_string_sentinel() {
+    assert_eq!(replay_value(|| panic!("projection failed")), "");
+    assert_eq!(replay_value(|| None), "");
+    assert_eq!(replay_value(|| Some("false".into())), "false");
+}
+
+#[cfg(not(feature = "release-android"))]
 fn replay_json<'a>(
     mut env: JNIEnv<'a>,
     input: JString<'a>,
     project: fn(&str) -> Result<String, &'static str>,
 ) -> JString<'a> {
-    catch_unwind(AssertUnwindSafe(|| {
-        // An exception must propagate to the VM. Never attempt another allocation
-        // after NewStringUTF fails; only a rejected request needs an empty string.
+    let output = replay_value(|| {
         if env.exception_check().ok()? {
             return None;
         }
         let input: String = env.get_string(&input).ok()?.into();
-        let output = project(&input).unwrap_or_default();
+        project(&input).ok()
+    });
+    // Conversion or projection may have failed without a JVM exception. In that
+    // case Kotlin still needs a real empty string. Never allocate with an exception
+    // pending, and never retry a failed NewStringUTF.
+    catch_unwind(AssertUnwindSafe(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
         env.new_string(output).ok()
     }))
     .ok()
