@@ -232,8 +232,11 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
 
 /** Whether the entry's own failure was a terminal refusal or account restriction: a conflicting compaction receipt
  *  must not turn it into an automatic compaction retry. */
-function stopsForReview(code: string | undefined): boolean {
-  return code === "safeguards_refusal" || code === "account_hold" || errorObjectHasAccountRestriction({ code });
+function stopsForReview(entry: Pick<OutboxEntry, "code" | "terminalStop">): boolean {
+  return Boolean(entry.terminalStop)
+    || entry.code === "safeguards_refusal"
+    || entry.code === "account_hold"
+    || errorObjectHasAccountRestriction({ code: entry.code });
 }
 
 /** What a receipt settles; undefined when it settles nothing. `missing`: the hub says it has no such operation. */
@@ -260,7 +263,7 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   }
   if (entry.state === "sent" && !entry.queued) return undefined;
   if (receipt?.state === "failed" || delivered === "none") {
-    if (outcome?.code === "compacting" && stopsForReview(entry.code)) return undefined;
+    if (outcome?.code === "compacting" && stopsForReview(entry)) return undefined;
     const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
     return { result: "not_applied", patch: { ...failure, ...clearAutoCheck, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined, inChat: undefined } };
   }
