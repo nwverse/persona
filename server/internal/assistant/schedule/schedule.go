@@ -2281,12 +2281,12 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", applyErr
 			}
 		}
-		// Tool writes attest the prompt/location only when this turn is a server-verified owner turn that read no
-		// outside content; a model-supplied user_requested is not evidence. Other writes keep the old fingerprint
-		// (or leave a new task untrusted); runtime comparison fails closed (#51797). Stamp before copying t into the
-		// tasks slice, which stores task values.
+		// Tool writes attest the prompt/location only from a verified clean owner turn; stamp before copying t into
+		// the tasks slice, which stores task values.
+		trustRotated := false
 		if (i < 0 || ownerConfigChanged(prev, t)) && ownerTurnClean {
 			t.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(t))
+			trustRotated = i >= 0
 		}
 		tasks := slices.Clone(sc.Tasks)
 		if i < 0 {
@@ -2294,9 +2294,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		} else {
 			tasks[i] = t
 		}
-		// Tool writes attest the prompt/location only when this turn is a server-verified owner turn that read no
-		// outside content; a model-supplied user_requested is not evidence. Other writes keep the old fingerprint (or
-		// leave a new task untrusted) and runtime comparison fails closed (#51797).
 		var saveErr error
 		if a.ExecutionMachineID != nil || nonEmpty(tier) {
 			sc.Mu.Unlock()
@@ -2324,6 +2321,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				_, _ = s.DeleteTask(context.WithoutCancel(applyCtx), t.ID)
 			}
 			return "", saveErr
+		}
+		if trustRotated {
+			s.RotateRunConversationAfterTrust(t.ID)
 		}
 		draft := isDraftPage
 		if pageTarget != nil {
@@ -5061,12 +5061,16 @@ func (c *Component) ScheduleRoutes() {
 		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && c.host.OwnerFindingDropRequest(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
-		// Owner app/web save: re-attest only when the prompt or run location changed; time/title/enabled edits keep
-		// the prior fingerprint, and a legacy task without one stays untrusted until such a change (#51797).
-		stampOwnerConfigTrust(&old, &t)
+		// The owner editor save attests the definition even when unchanged (a full form is an owner attestation);
+		// a toggle/metadata-only body leaves the fingerprint untouched. A new/changed fingerprint rotates the run
+		// conversation so the next round never inherits a conversation that carried the live snapshot (#51797).
+		trustRotated := c.attestOwnerConfigForClientEdit(old, &t, ownerDefinitionField(raw))
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
 			return
+		}
+		if trustRotated {
+			c.RotateRunConversationAfterTrust(t.ID)
 		}
 		if t.PageID != "" {
 			c.pages.Refresh(r.Context(), t.PageID)
@@ -5156,6 +5160,7 @@ func (c *Component) ScheduleRoutes() {
 			}
 		}
 		kept := map[string]bool{}
+		rotatedTrust := map[string]bool{}
 		for _, rt := range in.Routines {
 			prev, ok := old[rt.ID]
 			if !ok {
@@ -5189,8 +5194,10 @@ func (c *Component) ScheduleRoutes() {
 			} else {
 				Rearm(Task{}, &t, now)
 			}
-			// The legacy app list is owner-authenticated too: maintain the same prompt/location attestation.
-			stampOwnerConfigTrust(&prev, &t)
+			// The legacy app list is owner-authenticated and always carries the definition: attest it.
+			if c.attestOwnerConfigForClientEdit(prev, &t, true) {
+				rotatedTrust[t.ID] = true
+			}
 			// Only the task endpoint can change the run settings of a task
 			// whose saved prompt has selections, including replacing that prompt.
 			if prev.PromptSelections && taskInputEditNeedsValidation(prev, t) {
@@ -5214,6 +5221,9 @@ func (c *Component) ScheduleRoutes() {
 		}
 		for _, id := range droppedPageRoutines {
 			c.pages.Unbound(r.Context(), id)
+		}
+		for id := range rotatedTrust {
+			c.RotateRunConversationAfterTrust(id)
 		}
 		c.BroadcastSchedule()
 		apierr.WriteJSON(w, map[string]any{"routines": c.TasksView(r.Context(), func(t Task) bool { return t.Repeat == RepeatDaily })})

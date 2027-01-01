@@ -38,7 +38,7 @@ func TestApplyLiveOverridesDedupAndPostRestartRetraction(t *testing.T) {
 						Snapshot: "- 现在：2026-12-26 17:00",
 					}
 					d := prompts.DirectionNotes{Lang: "en", Name: "Infra", Notes: notes}
-					ApplyLiveOverrides(&c, false, toneOwner, toneOwnerCleared, directionsLoaded, true, notes != "", d)
+					ApplyLiveOverrides(&c, false, false, toneOwner, toneOwnerCleared, directionsLoaded, true, notes != "", d)
 					return prompts.RenderAssistantContext(c)
 				}
 

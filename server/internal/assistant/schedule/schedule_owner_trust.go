@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // ownerConfigFingerprint names the configuration dimensions an owner trusts: the prompt, the run computer, the
@@ -114,66 +115,73 @@ type externalDataToolHost interface {
 	ExternalDataTool(name string) bool
 }
 
-// externalReaderTools are the built-in tools that read content written outside Persona's own state: web pages and
-// search, mail, the Inbox, chats and messages, other agents/conversations, code hosts and meeting recordings. Reading
-// local files (Read/Glob/Grep/LS), running local shell commands (Bash and friends) and editing local files is not
-// external content (#51797 rework).
-var externalReaderTools = map[string]bool{
-	// Web and browser.
-	"webfetch": true, "websearch": true, "web_extract": true, "search_web": true,
-	"browser_run": true, "browser_look": true, "browser_fetch_download": true,
-	// Mail.
-	"mail_read": true, "mail_search": true, "mail_mailboxes": true, "mail_accounts": true,
-	// Inbox.
-	"inbox_list": true, "inbox_get": true, "inbox_folders": true, "inbox_replay": true,
-	"inbox_suggest": true, "inbox_draft": true,
-	// Chat, messages and other conversations/agents.
-	"conversation_read": true, "conversations_list": true, "conversation_new": true,
-	"lark_messages": true, "lark_chats": true, "lark_search": true, "lark_image": true,
-	"larkcli_messages": true, "larkcli_chats": true, "larkcli_search": true,
-	"imessage_read": true, "imessage_search": true, "imessage_chats": true, "imessage_inbox_things": true,
-	"a2a_read": true, "a2a_get": true, "a2a_sessions": true,
-	"agent_read": true,
-	// Third-party code hosts, connectors and external sources.
-	"github_read": true, "github_search": true, "github_diff": true, "github_checks": true,
-	"connector_inbox_things": true, "external_sources_read": true,
-	"orca_bot_read": true, "orca_bot_list": true,
-	// Meeting recordings and notes.
-	"meeting_read_doc": true, "meeting_lines": true, "meeting_artifacts": true, "meeting_earlier": true,
+// localSafeTools are the built-in local file/command tools. Local commands are accepted as a deliberate tradeoff;
+// their arguments are not parsed (#51797).
+var localSafeTools = map[string]bool{
+	"read": true, "glob": true, "grep": true, "ls": true,
+	"edit": true, "multiedit": true, "write": true, "notebookedit": true,
+	"bash": true, "shell": true, "exec": true, "execute": true,
+	"execute_command": true, "run_command": true, "run_terminal_command": true, "terminal": true,
+	"todowrite": true, "toolsearch": true,
 }
 
-// itemToolName canonicalizes a transcript tool-call name to the bare Persona/tool name used by the tables above.
+// schedulePlanTools are Persona planning calls the round itself dispatches through.
+var schedulePlanTools = map[string]bool{"task_plan": true}
+
+// cleanRoundTool reports whether a tool call reads nothing outside the owner's machine and the hub's own safe set.
+// The list is deliberately an allowlist: any other tool — unknown built-ins, other MCP servers, extensions or
+// in-conversation sub-agent results — is treated as external content.
+func cleanRoundTool(name string) bool {
+	if localSafeTools[name] || schedulePlanTools[name] || toolfold.GrantSafeTools[name] {
+		return true
+	}
+	// Persona MCP tools through the canonical mcp__persona__<tool> form.
+	canonical := compat.CanonicalMCPToolName(name)
+	rest, ok := strings.CutPrefix(canonical, "mcp__")
+	if !ok {
+		// A bare Persona tool name after folding/discovery.
+		if persona, isPersona := compat.PersonaMCPTool(name); isPersona {
+			return toolfold.GrantSafeTools[persona] || schedulePlanTools[persona]
+		}
+		return false
+	}
+	i := strings.LastIndex(rest, "__")
+	if i <= 0 {
+		return false
+	}
+	server := strings.TrimPrefix(rest[:i], "plugin_")
+	if !compat.IsMCPServer(server) {
+		return false // another MCP server or extension: outside Persona's safe set
+	}
+	tool := compat.Tool(rest[i+2:])
+	return toolfold.GrantSafeTools[tool] || schedulePlanTools[tool]
+}
+
+// itemToolName canonicalizes a transcript tool-call name for the allowlist lookup.
 func itemToolName(it proto.Item) string {
 	name := it.ToolName
 	if inner, _, ok := compat.FoldInnerCall(name, it.ToolInput); ok {
 		name = inner
 	}
 	if persona, ok := compat.PersonaMCPTool(name); ok {
-		name = persona
+		return strings.ToLower(persona)
 	}
-	name = compat.CanonicalMCPToolName(name)
-	name = strings.ToLower(name)
-	if i := strings.LastIndex(name, "__"); strings.HasPrefix(name, "mcp__") && i > 0 {
-		name = name[i+2:]
-	}
-	return name
+	return strings.ToLower(compat.CanonicalMCPToolName(name))
 }
 
-// toolReadsExternal reports whether an assistant tool call read outside Persona. Extension tools declaring
-// external_data are classified by the host registry; unknown built-in tools are not assumed external here: the
-// documented built-in table above is the catalog and local tools stay allowed.
+// toolReadsExternal reports whether an assistant tool call is outside the safe allowlist.
 func (c *Component) toolReadsExternal(it proto.Item) bool {
 	if it.Kind != proto.KindToolUse {
 		return false
 	}
 	name := itemToolName(it)
-	if externalReaderTools[name] {
-		return true
+	if cleanRoundTool(name) {
+		return false
 	}
 	if h, ok := c.host.(externalDataToolHost); ok && h.ExternalDataTool(it.ToolName) {
 		return true
 	}
-	return false
+	return true
 }
 
 // itemHasExternalSource reports whether a user item carries content from outside the current scheduled prompt: any
@@ -337,4 +345,77 @@ func (c *Component) currentTurnOwnerClean(ctx context.Context, machine, session 
 		}
 	}
 	return true
+}
+
+// OwnerRunCleanConversation reports whether session is the persisted own run conversation of an eligible,
+// fingerprint-matched task. The decision reads stored task state (not an in-memory marker), so it is identical after
+// a hub restart: such a round omits the live snapshot, which is not part of the transcript scan.
+func (c *Component) OwnerRunCleanConversation(ctx context.Context, machine, session string) bool {
+	if session == "" {
+		return false
+	}
+	sc, err := c.LockedSchedule(ctx)
+	if err != nil {
+		return false
+	}
+	defer sc.Mu.Unlock()
+	for i := range sc.Tasks {
+		t := sc.Tasks[i]
+		if t.RunSessionID != session {
+			continue
+		}
+		if machine != "" && t.RunMachineID != "" && t.RunMachineID != machine {
+			continue
+		}
+		if !t.ownerRoundEligible() || !ownerConfigTrusted(t) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// RotateRunConversationAfterTrust clears the task's adopted run conversation after the owner fingerprint is first
+// written or its configuration changed, so the next run starts a fresh conversation that never carried the live
+// snapshot. It is a no-op when there is no adopted conversation.
+func (c *Component) RotateRunConversationAfterTrust(taskID string) {
+	sc, err := c.LockedSchedule(context.Background())
+	if err != nil {
+		return
+	}
+	defer sc.Mu.Unlock()
+	i := sc.IndexLocked(taskID)
+	if i < 0 {
+		return
+	}
+	t := &sc.Tasks[i]
+	if t.RunSessionID == "" && t.RunMachineID == "" {
+		return
+	}
+	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
+	_ = c.SaveLocked(sc, sc.Tasks)
+}
+
+// ownerDefinitionField reports whether a client edit body carries the prompt or a run-location field. The web/app
+// editor sends the whole definition even when unchanged; a toggle-only request (enabled/push/time…) does not.
+func ownerDefinitionField(raw map[string]json.RawMessage) bool {
+	for _, key := range []string{"prompt", "structured_prompt", "session_id", "machine_id", "execution_machine_id", "cwd", "space"} {
+		if _, ok := raw[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// attestOwnerConfigForClientEdit writes the owner fingerprint for an editor save that carries the definition. A
+// definition-less toggle/metadata-only edit keeps the previous attestation. It reports whether the trust was newly
+// written or its configuration changed, so the caller can rotate the run conversation.
+func (c *Component) attestOwnerConfigForClientEdit(old Task, next *Task, fullDefinition bool) bool {
+	if !fullDefinition {
+		next.OwnerConfigTrust = old.OwnerConfigTrust
+		return false
+	}
+	transitioned := !old.HasOwnerTrust() || ownerConfigChanged(old, *next)
+	next.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(*next))
+	return transitioned
 }

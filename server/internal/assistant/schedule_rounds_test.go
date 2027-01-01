@@ -125,6 +125,10 @@ func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 		"inbox":                   {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__inbox_list"), toolResult()}},
 		"chat":                    {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__conversation_read"), toolResult()}},
 		"agent read":              {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__agent_read"), toolResult()}},
+		"kb search":               {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__kb_search"), toolResult()}},
+		"other mcp server":        {task: depsTask(), extra: []proto.Item{toolUse("mcp__github__search"), toolResult()}},
+		"unknown tool":            {task: depsTask(), extra: []proto.Item{toolUse("some_unknown_tool"), toolResult()}},
+		"sub agent":               {task: depsTask(), extra: []proto.Item{toolUse("Task"), toolResult()}},
 		"a picture":               {task: depsTask(), extra: []proto.Item{{Role: "user", Kind: proto.KindImage}}},
 		"relay before its prompt": {task: depsTask(), earlier: []proto.Item{relay}},
 		"another schedule's prompt before it": {task: depsTask(), earlier: []proto.Item{{Role: "user", Kind: proto.KindText,
@@ -148,12 +152,12 @@ func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 	}
 }
 
-// Local file reads, local shell commands and Persona's own task/todo reads are not external content: a verified
-// owner schedule round that did nothing but local work still starts its writable task.
+// Local file reads, local shell commands and the hub's GrantSafeTools are clean; every other tool (including
+// Persona todo reads) is treated as external by the allowlist.
 func TestScheduledRoundLocalWorkStaysTrusted(t *testing.T) {
 	for _, name := range []string{
-		"Read", "Bash", "Glob", "Grep", "LS", "Edit",
-		"mcp__persona__todo_list", "mcp__persona__task_get", "mcp__persona__task_plan",
+		"Read", "Bash", "Glob", "Grep", "LS", "Edit", "Write",
+		"mcp__persona__machines_list", "mcp__persona__task_plan",
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := newGrantFixture(t)

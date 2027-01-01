@@ -179,3 +179,85 @@ func TestToolCreatedOwnerRoutineAutoStarts(t *testing.T) {
 		t.Fatalf("the owner tool-created round waited: %s", out)
 	}
 }
+
+// An eligible, fingerprint-matched schedule run conversation omits the live snapshot; the decision is persisted, so a
+// restart reconstructs it. An ineligible task keeps the normal context.
+func TestEligibleScheduleContextOmitsLiveSnapshot(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+
+	text := g.s.Context(context.Background(), ContextParams{MachineID: machine, SessionID: session}).Text
+	if strings.Contains(text, "现在：") {
+		t.Fatalf("eligible scheduled round carried the live snapshot:\n%s", text)
+	}
+	if !g.s.schedule().OwnerRunCleanConversation(context.Background(), machine, session) {
+		t.Fatal("the persisted run conversation should be clean")
+	}
+
+	// Restart: a new Service over the same store reaches the same decision without an in-memory marker.
+	restarted := newServiceOn(t, g.f, g.s.store())
+	if !restarted.schedule().OwnerRunCleanConversation(context.Background(), machine, session) {
+		t.Fatal("clean decision must survive restart from persisted task state")
+	}
+	restartedText := restarted.Context(context.Background(), ContextParams{MachineID: machine, SessionID: session}).Text
+	if strings.Contains(restartedText, "现在：") {
+		t.Fatalf("restarted eligible round carried the live snapshot:\n%s", restartedText)
+	}
+
+	// A facts-bearing (ineligible) task keeps its snapshot.
+	task := depsTask()
+	task.ID = "facts"
+	task.Facts = true
+	g2 := newGrantFixture(t, task)
+	m2, s2 := g2.round("facts", nil)
+	other := g2.s.Context(context.Background(), ContextParams{MachineID: m2, SessionID: s2}).Text
+	if !strings.Contains(other, "现在：") {
+		t.Fatalf("an ineligible task must keep the live snapshot:\n%s", other)
+	}
+}
+
+// An unchanged editor save attests a legacy task and rotates the run conversation; a toggle/metadata-only body does
+// not attest and must not rotate.
+func TestEditorSaveAttestsDefinitionButToggleDoesNot(t *testing.T) {
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	body := `{"title":"Daily","prompt":"Update deps","repeat":"daily","time":"09:00"}`
+	rec := request(s, "POST", "/api/v1/assistant/tasks", body)
+	if rec.Code != 200 {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Task schedule.Task `json:"task"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	id := created.Task.ID
+	// Simulate a legacy task without the fingerprint.
+	stored, _ := taskByID(s, id)
+	stored.ClearOwnerTrust()
+	setTasks(s, stored)
+
+	// A toggle-only edit leaves the task untrusted.
+	toggle := request(s, "PUT", "/api/v1/assistant/tasks/"+id, `{"enabled":true}`)
+	if toggle.Code != 200 {
+		t.Fatalf("toggle: %d %s", toggle.Code, toggle.Body.String())
+	}
+	afterToggle, _ := taskByID(s, id)
+	if afterToggle.HasOwnerTrust() {
+		t.Fatal("a toggle-only edit must not attest the definition")
+	}
+
+	// Saving the full editor form unchanged attests and rotates the run conversation.
+	full := request(s, "PUT", "/api/v1/assistant/tasks/"+id, body)
+	if full.Code != 200 {
+		t.Fatalf("editor save: %d %s", full.Code, full.Body.String())
+	}
+	afterSave, _ := taskByID(s, id)
+	if !afterSave.HasOwnerTrust() || afterSave.OwnerTrustFingerprint() != schedule.OwnerConfigFingerprint(afterSave) {
+		t.Fatalf("the unchanged editor save must attest: %+v", afterSave)
+	}
+	if afterSave.RunSessionID != "" {
+		t.Fatalf("a newly attested task must start its next run in a fresh conversation, got %q", afterSave.RunSessionID)
+	}
+}

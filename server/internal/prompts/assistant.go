@@ -580,13 +580,14 @@ func RenderSnapshotWorkflow(w SnapshotWorkflow) string {
 // AssistantContext is the hub's answer to assistant.context: the snapshot, for the main conversation with a line
 // saying so first (assistant/context). Node puts what changed of it at the start of each message (TurnContext).
 type AssistantContext struct {
-	ModelLed   bool
-	Autonomous bool
-	Main       bool
-	Leader     bool // a direction lead supervises its planned tasks and explicitly assigned Agents
-	Ordinary   bool // non-main, non-leader conversation whose writable task_plan calls wait for Start
-	Owner      string
-	Snapshot   string
+	ScheduledWorkPlan bool // Inline instructions for a trusted scheduled round when persona-work is enabled.
+	ModelLed          bool
+	Autonomous        bool
+	Main              bool
+	Leader            bool // a direction lead supervises its planned tasks and explicitly assigned Agents
+	Ordinary          bool // non-main, non-leader conversation whose writable task_plan calls wait for Start
+	Owner             string
+	Snapshot          string
 	// Directions: for the main conversation, the current leaders used as direction labels;
 	// LeaderName: for a leader, its direction's name.
 	Directions       []ContextDirection

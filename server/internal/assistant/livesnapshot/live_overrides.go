@@ -7,9 +7,9 @@ import "github.com/nwverse/persona/server/internal/prompts"
 // no active tone card after a set was saved, or when direction records loaded cleanly and hold
 // no active notes). When direction records fail to load, the direction-notes section is omitted
 // rather than issuing a spurious retraction.
-func ApplyLiveOverrides(c *prompts.AssistantContext, background bool, toneOwner string, toneOwnerCleared, directionsLoaded, hasDirection, notesActive bool, notes prompts.DirectionNotes) {
+func ApplyLiveOverrides(c *prompts.AssistantContext, background, cleanRound bool, toneOwner string, toneOwnerCleared, directionsLoaded, hasDirection, notesActive bool, notes prompts.DirectionNotes) {
 	c.ToneCard = toneOwner
-	if background {
+	if background || cleanRound {
 		return
 	}
 	c.ToneCardCleared = toneOwnerCleared && toneOwner == ""
