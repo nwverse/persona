@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -939,6 +942,326 @@ func TestBareWorkspaceCapabilityInheritsGlobalFullAccessAcrossDispatches(t *test
 		}
 		if s1["permission_mode"] != string(proto.DriverPermissionModeAcceptEdits) {
 			t.Fatalf("agent_start with older readonly plan history params = %+v, want permission_mode=acceptEdits", s1)
+		}
+	})
+
+	t.Run("owner lark_agent and personal channel bare capability=workspace inherit bypassPermissions on fixed, flexible, agent_start, leader, and rolepipeline", func(t *testing.T) {
+		ctx := context.Background()
+		at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+		sessions := []proto.Session{
+			{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-owner", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "channel-owner", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "channel-owner-ext", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+		}
+		env := newRolePermEnv(t, dispatchcap.TierFullAccess, roles, sessions)
+		if err := env.st.PutSetting(ctx, "assistant.origins", map[string]any{
+			"lark-owner":        map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+			"channel-owner":     map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "feishu", "by": "start", "at": at},
+			"channel-owner-ext": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "larkx", "ext": "larkx", "by": "start", "at": at},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Autonomous mode direct launch (without Start card) for fixed-machine task_plan from lark-owner,
+		// channel-owner, and channel-owner-ext with bare capability="workspace".
+		wantStarts := 0
+		for _, conv := range []string{"lark-owner", "channel-owner", "channel-owner-ext"} {
+			receipt := env.planReceipt(t, conv, map[string]any{
+				"title": "Owner channel fixed " + conv, "readonly": false, "role": "worker",
+				"machine": "box", "cwd": "/code/app", "workspace": "none", "capability": "workspace",
+				"why": "box has the repo", "user_requested": true,
+				"prompt": "Apply fix and run checks.", "done_when": []string{"Checks pass"},
+			})
+			if strings.Contains(receipt, "needs the user's Start on its card") {
+				t.Fatalf("%s autonomous task_plan unexpectedly waited on Start card: %s", conv, receipt)
+			}
+			wantStarts++
+			env.hub.waitStarts(t, wantStarts)
+			got := env.hub.startAt(wantStarts - 1)
+			if got["permission_mode"] != proto.ModeBypass || got["enforce_readonly"] == true {
+				t.Fatalf("%s fixed bare workspace params = %+v, want permission_mode=bypassPermissions", conv, got)
+			}
+		}
+
+		// Also verify explicit permission="acceptEdits" from lark-owner stays fail-closed.
+		explicitReceipt := env.planReceipt(t, "lark-owner", map[string]any{
+			"title": "Owner channel explicit acceptEdits", "readonly": false, "role": "worker",
+			"machine": "box", "cwd": "/code/app", "workspace": "none",
+			"capability": "workspace", "permission": string(proto.DriverPermissionModeAcceptEdits),
+			"why": "box has the repo", "user_requested": true,
+			"prompt": "Explicitly narrowed edit.", "done_when": []string{"Updated"},
+		})
+		if strings.Contains(explicitReceipt, "needs the user's Start on its card") {
+			env.start(rpPlanIDRe.FindString(explicitReceipt))
+		}
+		wantStarts++
+		env.hub.waitStarts(t, wantStarts)
+		if got := env.hub.startAt(wantStarts - 1); got["permission_mode"] != string(proto.DriverPermissionModeAcceptEdits) {
+			t.Fatalf("lark-owner explicit acceptEdits params = %+v, want permission_mode=acceptEdits", got)
+		}
+
+		// 2. Flexible auto-placement (machine="" + machine_policy="flexible") clears bare capability="workspace" before queueing,
+		// and assigning via the placement queue starts with bypassPermissions.
+		flexReceipt := env.planReceipt(t, "lark-owner", map[string]any{
+			"title": "Owner channel flexible auto", "readonly": false, "role": "worker",
+			"machine": "", "machine_policy": "flexible", "cwd": "/code/app", "workspace": "none", "capability": "workspace",
+			"why": "portable slice", "user_requested": true,
+			"prompt": "Run portable verification.", "done_when": []string{"Verified"},
+		})
+		flexPlanID := rpPlanIDRe.FindString(flexReceipt)
+		if flexPlanID == "" {
+			t.Fatalf("missing flexible plan id in receipt: %s", flexReceipt)
+		}
+		planRow, err := env.st.TaskPlan(ctx, flexPlanID)
+		if err != nil {
+			t.Fatalf("load flexible plan %s: %v", flexPlanID, err)
+		}
+		var storedTasks []struct {
+			Capability     string `json:"capability"`
+			ReservedTodoID string `json:"reserved_todo_id"`
+			TodoID         string `json:"todo_id"`
+		}
+		if err := json.Unmarshal(planRow.Tasks, &storedTasks); err != nil || len(storedTasks) != 1 {
+			t.Fatalf("decode stored flexible plan tasks: %v %s", err, string(planRow.Tasks))
+		}
+		if storedTasks[0].Capability != "" {
+			t.Fatalf("flexible task_plan retained bare capability=%q before placement queue; want empty to inherit Full access", storedTasks[0].Capability)
+		}
+		if strings.Contains(flexReceipt, "needs the user's Start on its card") {
+			env.start(flexPlanID)
+		}
+		flexTodoID := storedTasks[0].TodoID
+		if flexTodoID == "" {
+			flexTodoID = storedTasks[0].ReservedTodoID
+		}
+		pendingReq := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/placement/pending", nil)
+		pendingReq.Header.Set(assistantwire.ManagerHeader, "assistant")
+		pendingReq.Header.Set(assistantwire.RoleHeader, "full")
+		pendingW := httptest.NewRecorder()
+		env.svc.ServeHTTP(pendingW, pendingReq)
+		if pendingW.Code != http.StatusOK {
+			t.Fatalf("GET placement/pending = %d: %s", pendingW.Code, pendingW.Body.String())
+		}
+		var pendingResp struct {
+			Tasks []struct {
+				TodoID  string `json:"todo_id"`
+				Version int    `json:"version"`
+			} `json:"tasks"`
+		}
+		if err := json.Unmarshal(pendingW.Body.Bytes(), &pendingResp); err != nil {
+			t.Fatalf("decode placement/pending: %v %s", err, pendingW.Body.String())
+		}
+		for _, pt := range pendingResp.Tasks {
+			if pt.TodoID != flexTodoID {
+				continue
+			}
+			body, _ := json.Marshal(map[string]any{"machine": "box", "reason": "integration test placement", "version": pt.Version})
+			assignReq := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/placement/"+pt.TodoID+"/assign", strings.NewReader(string(body)))
+			assignReq.Header.Set(assistantwire.ManagerHeader, "assistant")
+			assignReq.Header.Set(assistantwire.RoleHeader, "full")
+			assignW := httptest.NewRecorder()
+			env.svc.ServeHTTP(assignW, assignReq)
+			if assignW.Code != http.StatusOK {
+				t.Fatalf("POST placement assign = %d: %s", assignW.Code, assignW.Body.String())
+			}
+			break
+		}
+		wantStarts++
+		env.hub.waitStarts(t, wantStarts)
+		if got := env.hub.startAt(wantStarts - 1); got["permission_mode"] != proto.ModeBypass {
+			t.Fatalf("lark-owner flexible auto bare workspace params = %+v, want permission_mode=bypassPermissions", got)
+		}
+
+		// 3. Direct agent_start from owner lark_agent and personal channel with bare capability="workspace".
+		for _, conv := range []string{"lark-owner", "channel-owner"} {
+			args, _ := json.Marshal(map[string]any{
+				"machine": "box", "cwd": "/code/app", "tier": "@dev",
+				"capability": "workspace", "prompt": "Run owner channel agent_start.",
+			})
+			res := env.svc.Tool(ctx, assistant.ToolCall{
+				Name: "agent_start", MachineID: "server", SessionID: conv, Arguments: args,
+			})
+			if res.IsError {
+				t.Fatalf("%s agent_start failed: %s", conv, toolResultText(res))
+			}
+			wantStarts++
+			env.hub.waitStarts(t, wantStarts)
+			if got := env.hub.startAt(wantStarts - 1); got["permission_mode"] != proto.ModeBypass {
+				t.Fatalf("%s agent_start bare workspace params = %+v, want permission_mode=bypassPermissions", conv, got)
+			}
+		}
+
+		// 4. Task leader spawned by lark-owner running on another machine ("box") delegates a worker with bare capability="workspace".
+		if receipt := env.planReceipt(t, "lark-owner", map[string]any{
+			"title": "Lark owner leader", "readonly": false, "role": "leader",
+			"machine": "box", "cwd": "/code/app", "workspace": "none", "capability": "workspace",
+			"why": "box has the repo", "user_requested": true,
+			"prompt": "Lead workers from lark-owner.", "done_when": []string{"Done"},
+		}); strings.Contains(receipt, "needs the user's Start on its card") {
+			env.start(rpPlanIDRe.FindString(receipt))
+		}
+		wantStarts++
+		env.hub.waitStarts(t, wantStarts)
+		leaderSess := env.hub.startAt(wantStarts - 1)
+		if leaderSess["permission_mode"] != proto.ModeBypass {
+			t.Fatalf("lark-owner leader params = %+v, want permission_mode=bypassPermissions", leaderSess)
+		}
+		leaderSID := fmt.Sprintf("rp-sess-%d", wantStarts)
+		waitLinkedSession(t, env.svc, env.hub, leaderSID)
+		workerArgs, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
+			"title": "Lark leader worker", "prompt": "Run checks.", "role": "worker",
+			"readonly": false, "capability": "workspace", "done_when": []string{"Checked"},
+		}}})
+		mcpReq, _ := json.Marshal(map[string]any{
+			"session_id": leaderSID, "name": "task_plan",
+			"args": json.RawMessage(workerArgs), "assistant": false,
+		})
+		rawOut, handled, err := env.svc.NodeRequest(ctx, "box", "mcp.call", mcpReq)
+		if err != nil || !handled {
+			t.Fatalf("lark-owner leader task_plan failed: handled=%t err=%v", handled, err)
+		}
+		if res, ok := rawOut.(proto.ToolResult); !ok || res.IsError {
+			t.Fatalf("lark-owner leader task_plan error: %#v", rawOut)
+		}
+		wantStarts++
+		env.hub.waitStarts(t, wantStarts)
+		if got := env.hub.startAt(wantStarts - 1); got["permission_mode"] != proto.ModeBypass {
+			t.Fatalf("lark-owner leader worker bare workspace params = %+v, want permission_mode=bypassPermissions", got)
+		}
+
+		// 5. Role-pipeline writable Stage 1 after readonly Stage 0 for lark-owner inherits bypassPermissions.
+		if receipt := env.planReceipt(t, "lark-owner", map[string]any{
+			"title": "Lark owner role pipeline", "readonly": false, "role": "worker",
+			"machine": "box", "cwd": "/code/app", "workspace": "none", "capability": "workspace",
+			"why": "box has the repo", "user_requested": true,
+			"prompt": "Investigate then fix.", "done_when": []string{"Fixed"},
+			"role_pipeline": map[string]any{
+				"enabled": true,
+				"stages": []map[string]any{
+					{"role": "@codeinsight", "prompt": "Investigate Stage 0.", "readonly": true},
+					{"role": "@dev", "prompt": "Implement Stage 1."},
+				},
+			},
+		}); strings.Contains(receipt, "needs the user's Start on its card") {
+			env.start(rpPlanIDRe.FindString(receipt))
+		}
+		wantStarts++
+		env.hub.waitStarts(t, wantStarts)
+		stage0SID := fmt.Sprintf("rp-sess-%d", wantStarts)
+		env.reportStageDone(t, stage0SID, map[string]any{
+			"kind": "done", "text": "Root cause found.", "artifact_ref": "findings.md", "findings": []string{},
+		})
+		wantStarts++
+		env.hub.waitStarts(t, wantStarts)
+		if got := env.hub.startAt(wantStarts - 1); got["permission_mode"] != proto.ModeBypass || got["enforce_readonly"] == true {
+			t.Fatalf("lark-owner rolepipeline stage 1 params = %+v, want permission_mode=bypassPermissions", got)
+		}
+	})
+
+	t.Run("external-data-tainted turn keeps bare capability=workspace fail-closed at acceptEdits and refuses agent_start", func(t *testing.T) {
+		ctx := autonomy.WithExternalDataTurnContext(context.Background())
+		at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+		sessions := []proto.Session{
+			{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-owner", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+		}
+		env := newRolePermEnv(t, dispatchcap.TierFullAccess, roles, sessions)
+		if err := env.st.PutSetting(context.Background(), "assistant.origins", map[string]any{
+			"lark-owner": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Both main and lark-owner during an external-data-tainted turn keep bare capability="workspace"
+		// fail-closed at acceptEdits (never silently escalating to bypassPermissions under taint),
+		// and lark-owner still waits on the Start card.
+		for i, conv := range []string{"conv1", "lark-owner"} {
+			args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
+				"title": "Tainted turn task " + conv, "readonly": false, "role": "worker",
+				"machine": "box", "cwd": "/code/app", "workspace": "none", "capability": "workspace",
+				"why": "box has the repo", "user_requested": true,
+				"prompt": "Apply fix after reading external doc.", "done_when": []string{"Checks pass"},
+			}}})
+			res := env.svc.Tool(ctx, assistant.ToolCall{
+				Name: "task_plan", MachineID: "server", SessionID: conv, Arguments: args,
+			})
+			if res.IsError {
+				t.Fatalf("%s tainted task_plan failed: %s", conv, toolResultText(res))
+			}
+			receipt := toolResultText(res)
+			if conv == "lark-owner" && !strings.Contains(receipt, "needs the user's Start on its card") {
+				t.Fatalf("lark-owner tainted turn must still wait on Start card, got: %s", receipt)
+			}
+			if planID := rpPlanIDRe.FindString(receipt); planID != "" && strings.Contains(receipt, "needs the user's Start on its card") {
+				env.start(planID)
+			}
+			env.hub.waitStarts(t, i+1)
+			if got := env.hub.startAt(i); got["permission_mode"] != string(proto.DriverPermissionModeAcceptEdits) {
+				t.Fatalf("%s tainted-turn bare workspace params = %+v, want fail-closed permission_mode=acceptEdits", conv, got)
+			}
+		}
+
+		// Direct agent_start during an external-data-tainted turn is refused by the live tool gate
+		// (and tools.go also keeps callerRestrictions == zero fail-closed as defense-in-depth).
+		taintedStartArgs, _ := json.Marshal(map[string]any{
+			"machine": "box", "cwd": "/code/app", "tier": "@dev",
+			"capability": "workspace", "prompt": "Direct agent_start during tainted turn.",
+		})
+		taintedStartRes := env.svc.Tool(ctx, assistant.ToolCall{
+			Name: "agent_start", MachineID: "server", SessionID: "conv1", Arguments: taintedStartArgs,
+		})
+		if !taintedStartRes.IsError || !strings.Contains(toolResultText(taintedStartRes), "requires owner confirmation") {
+			t.Fatalf("tainted agent_start = %+v, want owner confirmation refusal", taintedStartRes)
+		}
+	})
+
+	t.Run("non-owner-channel and restricted callers stay fail-closed at acceptEdits on bare capability=workspace", func(t *testing.T) {
+		ctx := context.Background()
+		at := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+		sessions := []proto.Session{
+			{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-visitor", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "channel-dm-visitor", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-guest", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/guest", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-backfill", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-elsewhere", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-health", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Space: assistant.SpaceHealth, Cwd: "/home/server/.persona/health", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "ext-opened", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: dispatchcap.TierFullAccess},
+			{SessionID: "lark-reduced", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant", PermissionMode: string(proto.DriverPermissionModeAcceptEdits)},
+		}
+		env := newRolePermEnv(t, dispatchcap.TierFullAccess, roles, sessions)
+		if err := env.st.PutSetting(ctx, "assistant.origins", map[string]any{
+			"lark-visitor":       map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "visitor": true, "by": "start", "at": at},
+			"channel-dm-visitor": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginChannel, "ref": "larkx", "dm": "channel-dm-visitor", "by": "start", "at": at},
+			"lark-guest":         map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+			"lark-backfill":      map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "backfill", "at": at},
+			"lark-elsewhere":     map[string]any{"machine_id": "other-machine", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+			"lark-health":        map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+			"ext-opened":         map[string]any{"machine_id": "server", "origin": conversationhistory.OriginExtension, "ref": "demo", "ext": "demo", "by": "start", "at": at},
+			"lark-reduced":       map[string]any{"machine_id": "server", "origin": conversationhistory.OriginLarkAgent, "ref": "lark-ext", "ext": "lark-ext", "by": "start", "at": at},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		for i, conv := range []string{
+			"lark-visitor", "channel-dm-visitor", "lark-guest", "lark-backfill",
+			"lark-elsewhere", "lark-health", "ext-opened", "lark-reduced",
+		} {
+			env.planAndStart(t, conv, map[string]any{
+				"title": "Restricted " + conv, "readonly": false, "role": "worker",
+				"machine": "box", "cwd": "/code/app", "workspace": "none", "capability": "workspace",
+				"why": "box has the repo", "user_requested": true,
+				"prompt": "Restricted write attempt.", "done_when": []string{"Updated"},
+			})
+			env.hub.waitStarts(t, i+1)
+			got := env.hub.startAt(i)
+			if got["permission_mode"] == proto.ModeBypass {
+				t.Fatalf("%s escalated bare capability=workspace to bypassPermissions: %+v", conv, got)
+			}
+			if got["permission_mode"] != string(proto.DriverPermissionModeAcceptEdits) {
+				t.Fatalf("%s bare workspace params = %+v, want permission_mode=acceptEdits", conv, got)
+			}
 		}
 	})
 }
