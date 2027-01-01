@@ -319,6 +319,7 @@ fn row<'a>(computer: &'a Computer, b: &'a Roster) -> Result<Row<'a>, &'static st
     })
 }
 
+/// Order only the bot rows; the host keeps the other sources in their own slots.
 /// A bot's row ID, not its roster ID, is the key in the user's pins.
 pub fn project(input: &Input) -> Result<impl Serialize + '_, &'static str> {
     Ok(match &*input.0 {

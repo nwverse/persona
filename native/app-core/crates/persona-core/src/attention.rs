@@ -85,7 +85,6 @@ struct Card {
     machine_id: MachineID,
     #[serde(default)]
     session_id: SessionID,
-    #[serde(deserialize_with = "word")]
     kind: CardKind,
     created_at: Option<Time>,
     #[serde(default)]
@@ -166,7 +165,10 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     let mut seen = BTreeSet::new();
     let mut cards = BTreeMap::new();
     for c in &snapshot.interactions {
-        if c.id.as_str().trim().is_empty() || !seen.insert(&c.id) || c.kind == CardKind::Unknown {
+        if c.id.as_str().trim().is_empty()
+            || !seen.insert(&c.id)
+            || matches!(&c.kind, CardKind::Unknown(raw) if raw.trim().is_empty())
+        {
             return Err("attention: invalid interaction");
         }
         if c.session_id.as_str().is_empty() || c.delivery.display_copy() {
@@ -215,7 +217,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         items.push(Item {
             machine_id: &key.machine_id,
             session_id: &key.session_id,
-            kind: card.map_or(CardKind::Screen, |c| c.kind),
+            kind: card.map_or(CardKind::Screen, |c| c.kind.clone()),
             muted,
             notify: !muted && handed,
             interaction_id: card.map(|c| &c.id),

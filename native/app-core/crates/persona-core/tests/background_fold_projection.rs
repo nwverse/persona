@@ -616,6 +616,66 @@ fn persisted_legacy_sources_must_match_the_managers_delivery() {
 }
 
 #[test]
+fn clipped_closing_calls_cannot_prove_clean_supervision_without_a_receipt() {
+    for tool in ["supervision_finish", "schedule_run_quiet", "Read", "interaction_answer"] {
+        for clipping in ["none", "stored", "size", "marker"] {
+            let mut first = call("earlier", tool, json!({}));
+            match clipping {
+                "stored" => first["stored"] = json!({"complete":false}),
+                "size" => first["full_size"] = json!(123),
+                "marker" => first["tool_input"] = json!({"zz_persona_clipped":true}),
+                _ => (),
+            }
+            let input = round(
+                "supervision",
+                vec![
+                    first,
+                    call("close", "supervision_finish", json!({"visibility":"silent"})),
+                    result("close", r#"{"visibility":"silent"}"#, false),
+                    answer(NOISE, true),
+                ],
+            );
+            let attempt = matches!(
+                (tool, clipping),
+                ("supervision_finish", "stored" | "size" | "marker") | ("schedule_run_quiet", "stored" | "size")
+            );
+            check(
+                &input,
+                if attempt {
+                    verdict(Some(FAILURE), Some(5))
+                } else {
+                    verdict(Some(UNKNOWN), None)
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn bound_subscribed_notices_protect_even_an_injected_followup() {
+    for relay in ["relay-a", "relay-old", ""] {
+        for subscribed in [true, false] {
+            for failure in [false, true] {
+                let mut input = round("conversation", if failure { vec![answer(NOISE, true)] } else { vec![] });
+                let first = &mut input["items"][0];
+                first.as_object_mut().unwrap().remove("source");
+                first["client_msg_id"] = json!("segment-once:relay-a");
+                let source = json!({"kind":"notice","relay_id":relay,"owner_subscribed":subscribed});
+                first["text"] = json!(format!(
+                    "<persona-context kind=\"message-source\">{source}</persona-context>\n⏰ Run（定时任务）\nCheck." // i18n-ignore: legacy wire template
+                ));
+                let expected = if subscribed && relay == "relay-a" {
+                    verdict(Some(OWNER), None)
+                } else {
+                    verdict(failure.then_some(FAILURE), failure.then_some(2))
+                };
+                check(&input, expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn legacy_reactions_bind_both_ids_and_never_grant_a_fold() {
     for (id, relay, reaction, bound) in [
         ("segment-once:relay-a", "relay-a", "relay-a", true),
@@ -662,6 +722,30 @@ fn legacy_schedules_supply_display_provenance_but_not_fold_authority() {
     }
 }
 
+#[test]
+fn structured_display_changes_only_a_missing_scheduler_failure_mark() {
+    for body in [
+        vec![answer("Done", false)],
+        vec![answer(NOISE, true), answer("Recovered", false)],
+    ] {
+        let mut input = round("conversation", body);
+        let first = &mut input["items"][0];
+        first.as_object_mut().unwrap().remove("source");
+        first["client_msg_id"] = json!("segment-once:sched-a");
+        first["text"] = json!(
+            r#"<persona-context kind="message-source">{"kind":"patrol","relay_id":"sched-a"}</persona-context>Run."#
+        );
+        for display in ["raw", "structured"] {
+            input["display"] = json!(display);
+            check(&input, verdict(Some(OWNER), None));
+        }
+        for bad in [json!("future"), json!({"structured":null}), json!(true)] {
+            input["display"] = bad;
+            assert!(project_json(&input.to_string()).is_err());
+        }
+    }
+}
+
 fn check_segment(id: &str, source: Value, bound: bool, lock: &str) {
     for control in [
         "plain",
@@ -688,13 +772,17 @@ fn check_segment(id: &str, source: Value, bound: bool, lock: &str) {
                 r#"<persona-context kind="message-source">{meta}</persona-context>Run."#
             ));
             let display = bound && control == "plain";
-            check(
-                &input,
-                verdict(
-                    Some(if display { lock } else { OWNER }),
-                    (display && failure).then_some(2),
-                ),
+            let expected = verdict(
+                Some(if display { lock } else { OWNER }),
+                (display && failure).then_some(2),
             );
+            if matches!(source["kind"].as_str(), Some("patrol" | "followup" | "scheduled_task")) {
+                // Raw FormalReplies never consults StructuredItemSource. The optional display
+                // replay may recover a failure on that same input, not relax its lock.
+                check(&input, verdict(Some(OWNER), None));
+                input["display"] = json!("structured");
+            }
+            check(&input, expected);
         }
     }
 }

@@ -51,9 +51,9 @@ An unpaired command has no failure to mark. Compare a page using the actual time
 items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
 
 A bound delivery is not by itself permission to fold (#52456). `prompts.StructuredItemSource` recognizes
-scheduler segments that raw `ItemSource` does not. Check the display mark with the recovered source on a copy,
-and the lock and both fold modes on the original. An unpaired owner action can also invalidate a later silent
-finish. Put a generation error after that receipt: testing the lock alone misses a lost failure mark.
+scheduler segments that raw `ItemSource` does not. Check `FormalReplies` on the original items, not a copy with
+an inferred source: the latter would hide a difference between the readers. An unpaired owner action can also
+invalidate a later silent finish. Put a generation error after that receipt to check the mark as well as the lock.
 
 ## Inline HTML is not one Markdown node (#9420)
 

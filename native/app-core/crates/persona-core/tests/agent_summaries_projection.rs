@@ -344,6 +344,35 @@ fn display_copies_are_never_handed_cards() {
 }
 
 #[test]
+fn future_card_kinds_round_trip_without_inventing_a_known_action() {
+    for flag in ["visible", "mirror", "delegating", "working"] {
+        let mut input = snapshot();
+        let mut card =
+            json!({"id":"ix","machine_id":"m","session_id":"s","kind":"future","created_at":"2026-01-01T00:00:00Z"});
+        match flag {
+            "mirror" => card["mirror_of"] = json!("original"),
+            "delegating" => card["delegating"] = json!(true),
+            "working" => input["sessions"][0]["state"] = json!("working"),
+            _ => (),
+        }
+        input["interactions"] = json!([card]);
+        let result = summary(&input);
+        match flag {
+            "visible" => {
+                assert_eq!(result["items"][0]["kind"], "future");
+                assert_eq!(result["items"][0]["interaction_id"], "ix");
+                assert_eq!(result["items"][0]["notify"], true);
+            }
+            "mirror" => {
+                assert_eq!(result["items"][0]["kind"], "screen");
+                assert_eq!(result["items"][0]["notify"], false);
+            }
+            _ => assert_eq!(result["needs_you"], 0),
+        }
+    }
+}
+
+#[test]
 fn malformed_records_do_not_become_empty_summaries() {
     let mut input = snapshot();
     let session = input["sessions"][0].clone();
@@ -364,7 +393,8 @@ fn malformed_records_do_not_become_empty_summaries() {
     }
     input["interactions"] = json!([card]);
     for (field, value) in [
-        ("kind", json!("future")),
+        ("kind", json!(" ")),
+        ("kind", json!("")),
         ("kind", json!({"question":null})),
         ("created_at", json!("yesterday")),
         ("id", json!("")),

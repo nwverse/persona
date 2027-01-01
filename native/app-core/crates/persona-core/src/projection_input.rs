@@ -199,16 +199,30 @@ pub(super) fn word<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d:
     T::deserialize(String::deserialize(d)?.into_deserializer())
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+/// Keep a future kind verbatim for display. It is never evidence of a known card action.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "String", rename_all = "snake_case")]
 pub(super) enum CardKind {
     Question,
     Elicitation,
     Plan,
     Permission,
     Screen,
-    #[serde(other)]
-    Unknown,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl From<String> for CardKind {
+    fn from(raw: String) -> Self {
+        match raw.as_str() {
+            "question" => Self::Question,
+            "elicitation" => Self::Elicitation,
+            "plan" => Self::Plan,
+            "permission" => Self::Permission,
+            "screen" => Self::Screen,
+            _ => Self::Unknown(raw),
+        }
+    }
 }
 
 pub(super) fn optional_word<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(

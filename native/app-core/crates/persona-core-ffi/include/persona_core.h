@@ -91,7 +91,8 @@ PersonaCoreBytes persona_core_project_triage(const uint8_t *input, size_t length
 // Projects sidebar_chats::Input off the UI thread into {directions, pinned, groups, waiting, recent}.
 // A successful empty sidebar has five empty arrays. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_sidebar_chats(const uint8_t *input, size_t length);
-// Projects {items} for one settled background round into {folds, lock?, marked?} off the UI thread.
+// Projects {items, display?} for one settled round into {folds, lock?, marked?} off the UI thread.
+// Optional display "structured" can recover a scheduler failure mark, never authorize a fold.
 // A failed call is not permission to fold. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_background_fold(const uint8_t *input, size_t length);
 // Searches a session_search::Input off the UI thread. Returns an ordered JSON array of

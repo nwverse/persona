@@ -369,12 +369,15 @@ Only a clean supervision finish can suppress subsequent runtime noise. A refusal
 missing `task_review`, `task_plan` or `ask_escalate` receipt is an owner alert attempt even before a later silent
 finish. A lock need not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
 
-A reaction segment must bind both `relay_id` and `reaction_id` to its delivery. A reaction without an independent
-class has an `unknown` timeline lock, even if the display copy marks a failure. Scheduler segments are a distinct
-case: `prompts.StructuredItemSource` recognizes bound patrol, follow-up and scheduled-task records, but raw
-`prompts.ItemSource` does not infer them from the segment alone. For those records check `FormalReplies` on a
-display copy carrying the recovered source. The raw reader without a template leaves the failure unmarked.
-Always check the fold and timeline lock on the original items: display provenance never authorizes a fold.
+A reaction segment must bind both `relay_id` and `reaction_id` to its delivery. Without an independent class it
+has an `unknown` timeline lock even when the failure is marked. A bound subscribed notice protects the owner's
+input even if its body looks like a follow-up.
+
+`{items}` follows raw `prompts.ItemSource` and `FormalReplies`. Neither recovers a scheduler segment from
+metadata alone. For a separate structured history replay, `{items, display: "structured"}` also preserves the
+last failure of a bound patrol, follow-up or scheduled task when there is no closing answer. Compare this case
+with `prompts.StructuredItemSource` and `lastRoundFailure` on the **original** items. This is not an assertion
+about raw `FormalReplies`. The choice of display reader never authorizes folding or changes the timeline lock.
 
 The bounded tests cross four sources, prior errors, tool outcomes and final items, then vary silent receipts,
 tool failures and resumed work. Run `PERSONA_BACKGROUND_FOLD_TRACE=1 cargo test --locked -p persona-core --test background_fold_projection -- --nocapture --test-threads=1`
