@@ -11,21 +11,18 @@ import (
 // legacyProjection renders the new single-direction records as the old Board → CycleSnapshot → Cycle shape for
 // frozen phone clients. The old route stays read-only and deprecated; it never exposes the new metric point model,
 // presentation state or collection binding.
-func (s *okrStore) legacyProjection(ctx context.Context, direction string) (okrwire.Board, error) {
-	if _, err := s.requireDirection(ctx, direction); err != nil {
-		return okrwire.Board{}, err
-	}
-	receipt, err := s.ensureLegacyImport(ctx, direction)
+func (s *okrStore) legacyProjection(ctx context.Context, dir okrDirection) (okrwire.Board, error) {
+	receipt, err := s.ensureLegacyImport(ctx, dir)
 	if err != nil {
 		return okrwire.Board{}, err
 	}
-	okr, _, err := s.loadOKR(ctx, direction)
+	okr, _, err := s.loadOKR(ctx, dir.key)
 	if err != nil {
 		return okrwire.Board{}, err
 	}
 
 	board := okrwire.Board{
-		DirectionID: okrwire.DirectionID(direction),
+		DirectionID: okrwire.DirectionID(dir.id),
 		TenureID:    okrwire.TenureID(receipt.SourceTenureID),
 		Controls: okrwire.Controls{
 			UIVisible:      false,
@@ -59,7 +56,7 @@ func (s *okrStore) legacyProjection(ctx context.Context, direction string) (okrw
 	board.Cycle = &okrwire.CycleSnapshot{
 		Cycle: okrwire.Cycle{
 			ID:          "direction-okr",
-			DirectionID: okrwire.DirectionID(direction),
+			DirectionID: okrwire.DirectionID(dir.id),
 			TenureID:    okrwire.TenureID(receipt.SourceTenureID),
 			Title:       okr.Objective,
 			Objective:   okr.Objective,

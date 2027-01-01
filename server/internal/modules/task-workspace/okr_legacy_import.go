@@ -33,8 +33,8 @@ type legacyEvidence struct {
 	Reference  string    `json:"reference"`
 }
 
-func okrEvidencePrefix(direction, tenure, cycle string) []byte {
-	return []byte("e/" + okrIDHash(direction) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle) + "/")
+func okrEvidencePrefix(direction modapi.WorkspaceDirectionKey, tenure, cycle string) []byte {
+	return []byte("e/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle) + "/")
 }
 
 // importBatchLimits mirror the record engine's hard batch ceilings.
@@ -120,7 +120,8 @@ type legacyCandidate struct {
 // selectLegacySource reads every a/ pointer and its snapshot and applies the unchanged scopeCandidateBeats order.
 // It deliberately does not scan c/ or p/ records when no pointer exists, and does not fall back to another tenure
 // when the winner is closed or hidden.
-func (s *okrStore) selectLegacySource(ctx context.Context, direction string) (legacyCandidate, []legacyCandidate, error) {
+func (s *okrStore) selectLegacySource(ctx context.Context, dir okrDirection) (legacyCandidate, []legacyCandidate, error) {
+	direction := dir.key
 	pointers, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
 		okrActivePrefix(direction), okrPrefixEnd(okrActivePrefix(direction)))
 	if err != nil {
@@ -158,13 +159,9 @@ func (s *okrStore) selectLegacySource(ctx context.Context, direction string) (le
 	if len(candidates) == 0 {
 		return legacyCandidate{}, candidates, nil
 	}
-	manager, err := s.managerTenure(ctx, direction)
-	if err != nil {
-		return legacyCandidate{}, nil, err
-	}
 	best := candidates[0]
 	for i := 1; i < len(candidates); i++ {
-		if scopeCandidateBeats(candidates[i].asScope(), best.asScope(), manager) {
+		if scopeCandidateBeats(candidates[i].asScope(), best.asScope(), dir.tenure) {
 			best = candidates[i]
 		}
 	}
@@ -181,7 +178,7 @@ func okrCorruptf(format string, args ...any) error {
 	return okrFail(okrCodeUnavailable, errOKRInvalid, "unreadable legacy OKR data: "+format, args...)
 }
 
-func (s *okrStore) cycleSnapshot(ctx context.Context, direction, tenure, cycleID string) (okrwire.CycleSnapshot, *modapi.StorageRecord, error) {
+func (s *okrStore) cycleSnapshot(ctx context.Context, direction modapi.WorkspaceDirectionKey, tenure, cycleID string) (okrwire.CycleSnapshot, *modapi.StorageRecord, error) {
 	record, err := s.get(ctx, okrStateCollection, okrCycleKey(direction, tenure, cycleID))
 	if err != nil {
 		return okrwire.CycleSnapshot{}, nil, err
@@ -196,7 +193,7 @@ func (s *okrStore) cycleSnapshot(ctx context.Context, direction, tenure, cycleID
 	return snapshot, record, nil
 }
 
-func (s *okrStore) legacyControls(ctx context.Context, direction, tenure string) (okrwire.ControlsState, *modapi.StorageRecord, error) {
+func (s *okrStore) legacyControls(ctx context.Context, direction modapi.WorkspaceDirectionKey, tenure string) (okrwire.ControlsState, *modapi.StorageRecord, error) {
 	record, err := s.get(ctx, okrStateCollection, okrControlsKey(direction, tenure))
 	if err != nil {
 		return okrwire.ControlsState{}, nil, err
@@ -214,14 +211,11 @@ func (s *okrStore) legacyControls(ctx context.Context, direction, tenure string)
 // ensureLegacyImport returns the one-time receipt, importing eligible legacy records exactly once per direction.
 // The receipt gates every later access, including explicit skips, so a skipped or new direction is never reopened by
 // legacy data after the user starts a new objective.
-func (s *okrStore) ensureLegacyImport(ctx context.Context, direction string) (*legacyImport, error) {
+func (s *okrStore) ensureLegacyImport(ctx context.Context, dir okrDirection) (*legacyImport, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	direction = strings.TrimSpace(direction)
-	if direction == "" {
-		return nil, okrInvalid("direction_id is required")
-	}
+	direction := dir.key
 	receipt, err := s.readReceipt(ctx, direction)
 	if err != nil || receipt != nil {
 		return receipt, err
@@ -230,7 +224,7 @@ func (s *okrStore) ensureLegacyImport(ctx context.Context, direction string) (*l
 	// Slow path: coalesce concurrent first imports for the same direction in this process.
 	s.importMu.Lock()
 	if s.importFlights == nil {
-		s.importFlights = map[string]*importFlight{}
+		s.importFlights = map[modapi.WorkspaceDirectionKey]*importFlight{}
 	}
 	if flight, ok := s.importFlights[direction]; ok {
 		s.importMu.Unlock()
@@ -245,7 +239,7 @@ func (s *okrStore) ensureLegacyImport(ctx context.Context, direction string) (*l
 	s.importFlights[direction] = flight
 	s.importMu.Unlock()
 
-	flight.receipt, flight.err = s.importOnce(ctx, direction)
+	flight.receipt, flight.err = s.importOnce(ctx, dir)
 	s.importMu.Lock()
 	delete(s.importFlights, direction)
 	close(flight.done)
@@ -255,11 +249,12 @@ func (s *okrStore) ensureLegacyImport(ctx context.Context, direction string) (*l
 
 // importOnce runs the slow path for the caller that owns the direction's flight. A previous flight may have finished
 // between the caller's receipt read and its own flight, so the receipt is read again before anything is built.
-func (s *okrStore) importOnce(ctx context.Context, direction string) (*legacyImport, error) {
+func (s *okrStore) importOnce(ctx context.Context, dir okrDirection) (*legacyImport, error) {
+	direction := dir.key
 	if receipt, err := s.readReceipt(ctx, direction); err != nil || receipt != nil {
 		return receipt, err
 	}
-	receipt, ops, err := s.buildLegacyImport(ctx, direction)
+	receipt, ops, err := s.buildLegacyImport(ctx, dir)
 	if err == nil {
 		err = s.commitImport(ctx, ops)
 	}
@@ -272,7 +267,7 @@ func (s *okrStore) importOnce(ctx context.Context, direction string) (*legacyImp
 	return receipt, err
 }
 
-func (s *okrStore) readReceipt(ctx context.Context, direction string) (*legacyImport, error) {
+func (s *okrStore) readReceipt(ctx context.Context, direction modapi.WorkspaceDirectionKey) (*legacyImport, error) {
 	record, err := s.get(ctx, directionOKRCollection, okrImportKey(direction))
 	if err != nil || record == nil {
 		return nil, err
@@ -286,19 +281,19 @@ func (s *okrStore) readReceipt(ctx context.Context, direction string) (*legacyIm
 
 // buildLegacyImport reads the source, maps every eligible record and prepares the atomic batch. It performs no
 // writes; any capacity or decode failure rejects the whole direction before commit.
-func (s *okrStore) buildLegacyImport(ctx context.Context, direction string) (*legacyImport, []modapi.RecordOperation, error) {
-	now := s.now().UTC()
+func (s *okrStore) buildLegacyImport(ctx context.Context, dir okrDirection) (*legacyImport, []modapi.RecordOperation, error) {
+	direction, now := dir.key, s.now().UTC()
 	heads, err := s.legacyHeads(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	winner, _, err := s.selectLegacySource(ctx, direction)
+	winner, _, err := s.selectLegacySource(ctx, dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	receipt := &legacyImport{
-		DirectionID: direction,
+		DirectionID: string(direction),
 		SourceHeads: heads,
 		ImportedAt:  now,
 	}
@@ -391,7 +386,7 @@ func (s *okrStore) commitImport(ctx context.Context, ops []modapi.RecordOperatio
 // mapLegacyKRNotes builds one merged progress note per key result that has any history content. A merged text that
 // would encode past okrNoteMaxBytes is split into ordered shards; the first shard keeps the original legacy id so the
 // existing identity stays stable, and later shards use deterministic -pN suffixes.
-func (s *okrStore) mapLegacyKRNotes(ctx context.Context, direction string, winner legacyCandidate, snapshot okrwire.CycleSnapshot) ([]progressNote, error) {
+func (s *okrStore) mapLegacyKRNotes(ctx context.Context, direction modapi.WorkspaceDirectionKey, winner legacyCandidate, snapshot okrwire.CycleSnapshot) ([]progressNote, error) {
 	evidenceAt, err := s.loadLegacyEvidenceTimes(ctx, direction, winner.tenure, winner.cycleID)
 	if err != nil {
 		return nil, err
@@ -415,9 +410,9 @@ func (s *okrStore) mapLegacyKRNotes(ctx context.Context, direction string, winne
 		if at.IsZero() {
 			at = s.now().UTC()
 		}
-		noteID := "legacy-" + okrIDHash(direction+"\x00"+winner.tenure+"\x00"+winner.cycleID+"\x00"+string(kr.ID))
+		noteID := "legacy-" + okrIDHash(string(direction)+"\x00"+winner.tenure+"\x00"+winner.cycleID+"\x00"+string(kr.ID))
 		base := progressNote{
-			ID: noteID, DirectionID: direction, KRID: boundLegacyID(string(kr.ID)), Text: noteText, At: at.UTC(),
+			ID: noteID, DirectionID: string(direction), KRID: boundLegacyID(string(kr.ID)), Text: noteText, At: at.UTC(),
 		}
 		notes = append(notes, splitLegacyKRNote(base)...)
 	}
@@ -483,7 +478,7 @@ func legacyNoteChunk(id, direction, krID string, at time.Time, text string) stri
 }
 
 func legacyNoteFits(id, direction, krID string, at time.Time, text string) bool {
-	note := progressNote{ID: id, DirectionID: direction, KRID: krID, Text: text, At: at}
+	note := progressNote{ID: id, DirectionID: string(direction), KRID: krID, Text: text, At: at}
 	data, err := json.Marshal(note)
 	if err != nil {
 		return false
@@ -521,7 +516,7 @@ func mergeLegacyKRText(kr okrwire.CycleKeyResult) string {
 }
 
 // loadLegacyEvidenceTimes reads kr-status milestone evidence and maps the latest occurrence per referenced KR.
-func (s *okrStore) loadLegacyEvidenceTimes(ctx context.Context, direction, tenure, cycle string) (map[string]time.Time, error) {
+func (s *okrStore) loadLegacyEvidenceTimes(ctx context.Context, direction modapi.WorkspaceDirectionKey, tenure, cycle string) (map[string]time.Time, error) {
 	prefix := okrEvidencePrefix(direction, tenure, cycle)
 	times := map[string]time.Time{}
 	err := s.forEachRecord(ctx, okrEvidenceCollection, prefix, func(record modapi.StorageRecord) error {
@@ -546,7 +541,7 @@ func (s *okrStore) loadLegacyEvidenceTimes(ctx context.Context, direction, tenur
 	return times, nil
 }
 
-func mapLegacyOKR(direction string, snapshot okrwire.CycleSnapshot, notes []progressNote, now time.Time) directionOKR {
+func mapLegacyOKR(direction modapi.WorkspaceDirectionKey, snapshot okrwire.CycleSnapshot, notes []progressNote, now time.Time) directionOKR {
 	objective := strings.TrimSpace(snapshot.Cycle.Objective)
 	if objective == "" {
 		objective = strings.TrimSpace(snapshot.Cycle.Title)
@@ -569,7 +564,7 @@ func mapLegacyOKR(direction string, snapshot okrwire.CycleSnapshot, notes []prog
 		krs = append(krs, kr)
 	}
 	return directionOKR{
-		DirectionID: direction,
+		DirectionID: string(direction),
 		Revision:    1,
 		Enabled:     true,
 		Objective:   objective,
@@ -598,7 +593,7 @@ type legacySeriesGroup struct {
 // Missing series definitions no longer block the direction; a missing observation value or an
 // observation with neither a time nor a mainline order does. Every point goes into batch as it is
 // scanned, so the scan stops at the page that crosses the batch ceiling.
-func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winner legacyCandidate, snapshot okrwire.CycleSnapshot, batch *importBatch) (*directionMetrics, error) {
+func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction modapi.WorkspaceDirectionKey, winner legacyCandidate, snapshot okrwire.CycleSnapshot, batch *importBatch) (*directionMetrics, error) {
 	seriesByID := map[string]okrwire.MetricSeries{}
 	for _, series := range snapshot.Series {
 		seriesByID[string(series.ID)] = series
@@ -722,7 +717,7 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 		}
 		group.usedPointIDs[pointID] = struct{}{}
 		point := metricPoint{
-			ID: pointID, DirectionID: direction, MetricID: group.metric.ID, Value: value,
+			ID: pointID, DirectionID: string(direction), MetricID: group.metric.ID, Value: value,
 		}
 		if !observation.MeasuredAt.IsZero() {
 			at := observation.MeasuredAt.UTC()
@@ -786,7 +781,7 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 	}
 
 	return &directionMetrics{
-		DirectionID: direction,
+		DirectionID: string(direction),
 		Revision:    1,
 		Enabled:     true,
 		Metrics:     metrics,
@@ -859,7 +854,7 @@ func (s *okrStore) legacyHeads(ctx context.Context) (map[string]uint64, error) {
 
 // legacyChanged performs the cheap collection-high-water check first and only recomputes the direction digest when
 // an old collection actually advanced. It never mutates the new records.
-func (s *okrStore) legacyChanged(ctx context.Context, direction string) (bool, error) {
+func (s *okrStore) legacyChanged(ctx context.Context, direction modapi.WorkspaceDirectionKey) (bool, error) {
 	record, err := s.get(ctx, directionOKRCollection, okrImportKey(direction))
 	if err != nil {
 		return false, err
@@ -885,7 +880,7 @@ var legacyHeadCollections = []string{
 
 // receiptLegacyChanged compares the supplied collection heads with the receipt and only digests the direction whose
 // collection high-water moved. The overview supplies one shared heads snapshot for all directions.
-func (s *okrStore) receiptLegacyChanged(ctx context.Context, direction string, receipt *legacyImport, heads map[string]uint64) (bool, error) {
+func (s *okrStore) receiptLegacyChanged(ctx context.Context, direction modapi.WorkspaceDirectionKey, receipt *legacyImport, heads map[string]uint64) (bool, error) {
 	for _, collection := range legacyHeadCollections {
 		if heads[collection] != receipt.SourceHeads[collection] {
 			digest, err := s.computeLegacyDigest(ctx, direction, receipt.SourceTenureID, receipt.SourceCycleID)
@@ -908,7 +903,7 @@ func (s *okrStore) receiptLegacyChanged(ctx context.Context, direction string, r
 // snapshot and controls, its observations and its evidence. Receipts, rollups and fact blobs are excluded. Records are
 // hashed page by page as the ordered scans return them, collection by collection, with every field length-prefixed;
 // nothing is kept in memory beyond the current page. The import budget bounds the scan.
-func (s *okrStore) computeLegacyDigest(ctx context.Context, direction, tenure, cycle string) (string, error) {
+func (s *okrStore) computeLegacyDigest(ctx context.Context, direction modapi.WorkspaceDirectionKey, tenure, cycle string) (string, error) {
 	h := sha256.New()
 	var length [8]byte
 	writeField := func(value []byte) {

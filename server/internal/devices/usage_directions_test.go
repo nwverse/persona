@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/directionid"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
@@ -136,6 +137,7 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 	if err != nil || features.(map[string]any)["sessions"] != true {
 		t.Fatalf("features: %+v %v", features, err)
 	}
+	usageSt := usagestore.NewFromDB(store)
 	now := time.Now().UTC().Truncate(time.Hour).Add(-35 * time.Minute)
 	save := func(full, add bool, bs ...proto.UsageReportBucket) {
 		t.Helper()
@@ -146,7 +148,7 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 		d.onUsage("box", raw, now)
 		select {
 		case w := <-d.usageWrites:
-			d.saveUsage(ctx, store, []usageWrite{w})
+			d.saveUsage(ctx, usageSt, []usageWrite{w})
 		default:
 			t.Fatal("report was not queued")
 		}
@@ -170,7 +172,7 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 	save(false, false, legacy)
 	history := directionBucket(now.Add(-48*time.Hour), "", map[string]int64{"legacy": 11})
 	for i, want := range []int{1, 0} {
-		if got, err := store.PutUsageBackfill(ctx, "box", []string{"claude"}, []proto.UsageBucket{history.UsageBucket}, time.Time{}, true); err != nil || got != want {
+		if got, err := usageSt.PutUsageBackfill(ctx, "box", []string{"claude"}, []proto.UsageBucket{history.UsageBucket}, time.Time{}, true); err != nil || got != want {
 			t.Fatalf("backfill %d: %d %v", i, got, err)
 		}
 	}
@@ -208,7 +210,7 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 			len(a.Launchers) != 2 || a.Launchers[0].Key != "other" || a.Launchers[0].Tokens != directionCounts(19) {
 			t.Fatalf("breakdowns: %+v", a)
 		}
-		spans, err := store.UsageSpans(ctx, []time.Time{from, to}, db.UsageSum)
+		spans, err := usageSt.UsageSpans(ctx, []time.Time{from, to}, usagestore.UsageSum)
 		if err != nil || len(spans) != 1 || spanUsageTokens(spans[0]) != u.Total {
 			t.Fatalf("calendar mismatch: %+v %v", spans, err)
 		}
@@ -235,22 +237,22 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 		t.Fatalf("stored route: %d %s", w.Code, w.Body)
 	}
 	end := now.Add(time.Hour)
-	if _, err := store.RollupUsage(ctx, end); err != nil {
+	if _, err := usageSt.RollupUsage(ctx, end); err != nil {
 		t.Fatal(err)
 	}
 	if got := check("7d", 18); !reflect.DeepEqual(got, week) {
 		t.Fatalf("ten-minute rollup changed usage: %+v", got)
 	}
-	if _, err := store.RollupUsageHours(ctx, end); err != nil {
+	if _, err := usageSt.RollupUsageHours(ctx, end); err != nil {
 		t.Fatal(err)
 	}
 	if got := check("7d", 18); !reflect.DeepEqual(got, week) {
 		t.Fatalf("hour rollup changed usage: %+v", got)
 	}
-	if _, err := store.PruneUsage(ctx, end); err != nil {
+	if _, err := usageSt.PruneUsage(ctx, end); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := store.UsageDirectionSpans(ctx, now.Add(-7*24*time.Hour), end); err != nil || len(rows) > 0 {
+	if rows, err := usageSt.UsageDirectionSpans(ctx, now.Add(-7*24*time.Hour), end); err != nil || len(rows) > 0 {
 		t.Fatalf("after pruning: %+v %v", rows, err)
 	}
 }
@@ -341,7 +343,7 @@ func TestUsageDirectionsStableIDMergesSpellingsPostgres(t *testing.T) {
 		writes = append(writes, usageWrite{machine: "box", add: true, buckets: []proto.UsageBucket{bucket.UsageBucket},
 			sessions: []map[string]proto.UsageCounts{bucket.Sessions}})
 	}
-	d.saveUsage(ctx, store, writes)
+	d.saveUsage(ctx, usagestore.NewFromDB(store), writes)
 	from, to, _ := directionWindow(now, "24h")
 	got, err := d.usageDirections(ctx, "24h", from, to)
 	if err != nil {

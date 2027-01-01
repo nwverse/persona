@@ -28,16 +28,25 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.GatedCommandSummary
 import persona.core.contracts.Interaction
 import persona.core.contracts.MessagePreview
 import persona.core.contracts.MessagePreviewReply
+import persona.core.contracts.OutboundReviewState
+import persona.core.contracts.SenderOption
 import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerDraft
+import persona.core.domain.answer.OutboundChannels
+import persona.core.domain.answer.blocksAlwaysForOutboundReviewState
+import persona.core.domain.answer.offersAlways
 import persona.core.domain.answer.outboundPreviewSummary
 import persona.spacepro.state.SpatialAppearance
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.ui.SpatialPermissionControls
 import persona.spacepro.ui.SpatialWindowTheme
+import persona.spacepro.ui.isL2Interaction
+import persona.spacepro.ui.isResidentPopupApprovable
 import persona.spacepro.ui.spatialOutboundAllowGate
 
 /** P0-02/P0-04 SpacePro outward preview: canonical preview rendering, read-only editable body and full-preview Allow gate. */
@@ -74,6 +83,19 @@ class SpaceProOutboundPreviewTest {
             truncationReason = "preview_cap",
             originalRunes = 900,
         ),
+    )
+
+    // Manager-owned complete external operation: no canonical message preview, non-blank summary, never Always.
+    private val externalCompleteCard = Interaction(
+        id = "spatial-external-complete",
+        machineId = "hub",
+        sessionId = "session",
+        kind = "permission",
+        toolName = "calendar_create",
+        summary = "Create the release review event",
+        requiresReview = false,
+        alwaysHonored = false,
+        outboundReviewState = OutboundReviewState.ExternalOperationComplete,
     )
 
     @Test
@@ -409,5 +431,181 @@ class SpaceProOutboundPreviewTest {
         rule.waitForIdle()
         rule.onNodeWithTag("spacepro-outbound-truncation-notice").assertTextContains("99", substring = true)
         assertFalse(noticeText().contains("legacy_raw_reason"))
+    }
+
+    // ---- Wave U1 R2: declared outbound_review_state parity with the shared full-card approval floor ----
+
+    @Test
+    fun externalOperationCompleteAllowsSpaceProFullCardButKeepsQuickAndVoiceGatesClosed() {
+        assertTrue(spatialOutboundAllowGate(externalCompleteCard, previewExpanded = false))
+        assertTrue(spatialOutboundAllowGate(externalCompleteCard, previewExpanded = true, previewOverflows = true))
+        assertFalse(externalCompleteCard.offersAlways)
+        assertTrue(AnswerBuilder.build(externalCompleteCard, AnswerAction.Allow, AnswerDraft()).allowed)
+        // SpacePro resident popup: one-tap approval stays closed and voice approval requires a pinch (L2).
+        assertFalse(isResidentPopupApprovable(externalCompleteCard))
+        assertTrue(isL2Interaction(externalCompleteCard))
+
+        val resolved = mutableListOf<AnswerAction>()
+        setApproval(externalCompleteCard, resolved)
+        rule.waitForIdle()
+        rule.onNodeWithTag("spacepro-permission-allow").assertIsEnabled()
+        rule.onAllNodesWithTag("spacepro-permission-always").assertCountEquals(0)
+        rule.onNodeWithTag("spacepro-permission-allow").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf(AnswerAction.Allow), resolved)
+    }
+
+    @Test
+    fun externalOperationCompleteNeverOffersPersistentAlwaysInSpacePro() {
+        val card = externalCompleteCard.copy(
+            id = "spatial-external-complete-always",
+            sessionId = "s1",
+            alwaysHonored = true,
+            alwaysLabel = "Always allow",
+        )
+        assertTrue(card.blocksAlwaysForOutboundReviewState)
+        assertFalse(card.offersAlways)
+        assertTrue(spatialOutboundAllowGate(card, previewExpanded = false))
+        assertFalse(isResidentPopupApprovable(card))
+        assertTrue(isL2Interaction(card))
+        assertFalse(AnswerBuilder.build(card, AnswerAction.Always, AnswerDraft()).allowed)
+        assertTrue(AnswerBuilder.build(card, AnswerAction.Allow, AnswerDraft()).allowed)
+
+        val resolved = mutableListOf<AnswerAction>()
+        setApproval(card, resolved)
+        rule.waitForIdle()
+        rule.onNodeWithTag("spacepro-permission-allow").assertIsEnabled()
+        rule.onAllNodesWithTag("spacepro-permission-always").assertCountEquals(0)
+        rule.onNodeWithTag("spacepro-permission-allow").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf(AnswerAction.Allow), resolved)
+    }
+
+    @Test
+    fun externalOperationCompleteWithBlankSummaryFailsClosedInSpacePro() {
+        for (summary in listOf(null, "", "   ", "\t\n")) {
+            val card = externalCompleteCard.copy(id = "spatial-complete-blank-$summary", summary = summary)
+            assertFalse("summary=$summary must fail shut", spatialOutboundAllowGate(card, previewExpanded = true))
+            assertFalse("summary=$summary stays out of one-tap", isResidentPopupApprovable(card))
+            assertTrue("summary=$summary stays L2", isL2Interaction(card))
+        }
+    }
+
+    @Test
+    fun otherDeclaredStatesAndBodylessMessageFailClosedInSpacePro() {
+        val states = listOf(
+            OutboundReviewState.ExternalOperationIncomplete,
+            OutboundReviewState.OpaqueAgentProxy,
+            OutboundReviewState.Unknown,
+            OutboundReviewState.Message,
+        )
+        for (state in states) {
+            val card = externalCompleteCard.copy(
+                id = "spatial-state-${state.wire}",
+                summary = "Create the release review event",
+                outboundReviewState = state,
+            )
+            assertFalse("${state.wire} must fail shut", spatialOutboundAllowGate(card, previewExpanded = true))
+            assertFalse("${state.wire} stays out of one-tap", isResidentPopupApprovable(card))
+            assertTrue("${state.wire} stays L2", isL2Interaction(card))
+        }
+        // Bodyless canonical preview declaring message is still a message card without a body.
+        val bodylessPreview = externalCompleteCard.copy(
+            id = "spatial-state-message-preview-bodyless",
+            messagePreview = MessagePreview(targetName = "Team room"),
+        )
+        assertFalse(spatialOutboundAllowGate(bodylessPreview, previewExpanded = true))
+    }
+
+    @Test
+    fun rule1MessageIndicatorsOverrideExternalOperationCompleteInSpacePro() {
+        for (channel in OutboundChannels) {
+            val card = externalCompleteCard.copy(
+                id = "spatial-rule1-channel-$channel",
+                toolName = channel,
+                outboundReviewState = OutboundReviewState.ExternalOperationComplete,
+            )
+            assertFalse("channel $channel must fail shut without a body", spatialOutboundAllowGate(card, previewExpanded = true))
+            assertFalse("channel $channel stays out of one-tap", isResidentPopupApprovable(card))
+            assertTrue("channel $channel stays L2", isL2Interaction(card))
+        }
+        val gated = externalCompleteCard.copy(
+            id = "spatial-rule1-gated",
+            toolName = "shell_exec",
+            outwardWrite = true,
+            gatedCommand = GatedCommandSummary(risk = "write", script = true, lineCount = 2),
+            outboundReviewState = OutboundReviewState.ExternalOperationComplete,
+        )
+        assertFalse(spatialOutboundAllowGate(gated, previewExpanded = true))
+        val bodylessPreview = externalCompleteCard.copy(
+            id = "spatial-rule1-preview",
+            messagePreview = MessagePreview(targetName = "Team room"),
+            outboundReviewState = OutboundReviewState.ExternalOperationComplete,
+        )
+        assertFalse(spatialOutboundAllowGate(bodylessPreview, previewExpanded = true))
+        val metadata = listOf(
+            "editable_text_empty" to externalCompleteCard.copy(id = "spatial-rule1-editable-empty", editableText = ""),
+            "sender_options" to externalCompleteCard.copy(
+                id = "spatial-rule1-senders",
+                senderOptions = listOf(SenderOption(key = "bot:1", label = "Persona Bot", identity = "bot")),
+            ),
+            "default_sender" to externalCompleteCard.copy(id = "spatial-rule1-default", defaultSender = "bot:1"),
+            "draft_sha256" to externalCompleteCard.copy(id = "spatial-rule1-draft", draftSha256 = "0123456789abcdef"),
+        )
+        for ((label, card) in metadata) {
+            assertFalse("$label must fail shut without a canonical body", spatialOutboundAllowGate(card, previewExpanded = true))
+        }
+    }
+
+    @Test
+    fun legacyAbsentStateOutwardCardsWithoutBodyStillFailClosedInSpacePro() {
+        val legacyChannel = outwardCard.copy(id = "spatial-legacy-channel", messagePreview = null)
+        val legacyOutwardFlag = Interaction(
+            id = "spatial-legacy-outward-flag", machineId = "hub", sessionId = "session", kind = "permission",
+            toolName = "custom_tool", outwardWrite = true,
+        )
+        val legacyDecisionClass = Interaction(
+            id = "spatial-legacy-decision", machineId = "hub", sessionId = "session", kind = "permission",
+            toolName = "custom_tool", decisionClass = "outward",
+        )
+        for (card in listOf(legacyChannel, legacyOutwardFlag, legacyDecisionClass)) {
+            assertFalse(card.id, spatialOutboundAllowGate(card, previewExpanded = true))
+            assertFalse(card.id, isResidentPopupApprovable(card))
+        }
+        val ordinary = Interaction(
+            id = "spatial-legacy-ordinary", machineId = "hub", sessionId = "session", kind = "permission",
+            toolName = "Bash", summary = "Run tests",
+        )
+        assertTrue(spatialOutboundAllowGate(ordinary, previewExpanded = false))
+    }
+
+    @Test
+    fun declaredStateTruncatedAndFoldedPreviewsKeepBlockingUntilExpandOrEditableReplacement() {
+        val declaredFold = externalCompleteCard.copy(
+            id = "spatial-complete-folded",
+            messagePreview = MessagePreview(targetName = "Team room", body = longBody),
+        )
+        assertFalse(spatialOutboundAllowGate(declaredFold, previewExpanded = false))
+        assertTrue(spatialOutboundAllowGate(declaredFold, previewExpanded = true))
+        assertFalse(spatialOutboundAllowGate(declaredFold, previewExpanded = false, previewOverflows = true))
+        assertTrue(spatialOutboundAllowGate(declaredFold, previewExpanded = true, previewOverflows = true))
+
+        val declaredTruncated = declaredFold.copy(
+            id = "spatial-complete-truncated",
+            messagePreview = MessagePreview(
+                targetName = "Team room",
+                body = longBody,
+                truncated = true,
+                truncationReason = "preview_cap",
+                originalRunes = 900,
+            ),
+        )
+        assertFalse(spatialOutboundAllowGate(declaredTruncated, previewExpanded = false))
+        assertFalse(spatialOutboundAllowGate(declaredTruncated, previewExpanded = true))
+        assertFalse(spatialOutboundAllowGate(declaredTruncated.copy(editableText = "   "), previewExpanded = true))
+        val editableReplacement = declaredTruncated.copy(editableText = "Complete editable draft")
+        assertTrue(spatialOutboundAllowGate(editableReplacement, previewExpanded = false))
+        assertFalse(spatialOutboundAllowGate(editableReplacement.copy(editableText = longBody), previewExpanded = false))
+        assertTrue(spatialOutboundAllowGate(editableReplacement.copy(editableText = longBody), previewExpanded = true))
     }
 }

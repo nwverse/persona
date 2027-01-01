@@ -3,7 +3,6 @@ package codexdaemon
 import (
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,30 +64,4 @@ func (r RemoteState) Classify() (active, idle bool) {
 		}
 	}
 	return active, idle
-}
-
-// HookState is one Codex hook report's activity-relevant fields.
-type HookState struct {
-	status    string
-	event     string
-	subagent  bool
-	at        time.Time
-	parentPID int
-}
-
-// NewHookState builds a hook snapshot.
-func NewHookState(status, event string, subagent bool, at time.Time, parentPID int) HookState {
-	return HookState{status: status, event: event, subagent: subagent, at: at, parentPID: parentPID}
-}
-
-// HookActive reports whether a hook-backed turn is still active. Long-running
-// tools can be quiet for minutes; elapsed time alone never proves their turn
-// ended, so a non-stop hook stays active while its parent process is alive.
-func (h HookState) Active(now time.Time, freshFor time.Duration, alive func(int) bool) bool {
-	active := h.status == proto.StatusWorking || h.status == proto.StatusBlocked || h.subagent &&
-		(h.event == codexhooks.EventSubagentStart || h.event == codexhooks.EventPrompt ||
-			h.event == codexhooks.EventPreTool || h.event == codexhooks.EventPostTool)
-	elapsed := now.Sub(h.at)
-	fresh := elapsed >= 0 && elapsed < freshFor
-	return active && (fresh || h.event != codexhooks.EventStop && (h.parentPID == 0 || alive == nil || alive(h.parentPID)))
 }

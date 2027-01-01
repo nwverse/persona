@@ -52,7 +52,7 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 	}
 
 	type overviewDirection struct {
-		id   string
+		okrDirection
 		name string
 	}
 	active := make([]overviewDirection, 0, len(listed))
@@ -61,15 +61,15 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 		if !view.EndedAt.IsZero() {
 			continue
 		}
-		id := string(view.ID)
-		if id == "" {
-			continue
+		d, err := okrDirectionOf(view)
+		if err != nil {
+			return okrOverviewResponse{}, err
 		}
 		name := view.Name
 		if name == "" {
 			name = view.Title
 		}
-		active = append(active, overviewDirection{id: id, name: name})
+		active = append(active, overviewDirection{okrDirection: d, name: name})
 	}
 	if len(active) == 0 {
 		return okrOverviewResponse{Items: []okrOverviewItem{}}, nil
@@ -78,7 +78,7 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 	// One batched point read covers both the main OKR record and the import receipt for every direction.
 	keys := make([]modapi.RecordLogicalKey, 0, 2*len(active))
 	for _, d := range active {
-		keys = append(keys, okrKey(okrMainKey(d.id)), okrKey(okrImportKey(d.id)))
+		keys = append(keys, okrKey(okrMainKey(d.key)), okrKey(okrImportKey(d.key)))
 	}
 	records, err := s.getRecordsBatch(ctx, directionOKRCollection, keys)
 	if err != nil {
@@ -87,24 +87,24 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 
 	// Directions without a receipt are imported lazily. A single direction whose legacy source is corrupt or exceeds
 	// the import budget is isolated: skip its row instead of turning the overview into a 500.
-	imported := make(map[string]struct{})
+	imported := make(map[modapi.WorkspaceDirectionKey]struct{})
 	for _, d := range active {
-		if _, ok := records[okrImportKey(d.id)]; ok {
+		if _, ok := records[okrImportKey(d.key)]; ok {
 			continue
 		}
-		if _, err := s.ensureLegacyImport(ctx, d.id); err != nil {
+		if _, err := s.ensureLegacyImport(ctx, d.okrDirection); err != nil {
 			if isPerDirectionOverviewFailure(err) {
 				continue
 			}
 			return okrOverviewResponse{}, err
 		}
-		imported[d.id] = struct{}{}
+		imported[d.key] = struct{}{}
 	}
 	if len(imported) > 0 {
 		importKeys := make([]modapi.RecordLogicalKey, 0, 2*len(imported))
 		for _, d := range active {
-			if _, ok := imported[d.id]; ok {
-				importKeys = append(importKeys, okrKey(okrMainKey(d.id)), okrKey(okrImportKey(d.id)))
+			if _, ok := imported[d.key]; ok {
+				importKeys = append(importKeys, okrKey(okrMainKey(d.key)), okrKey(okrImportKey(d.key)))
 			}
 		}
 		more, err := s.getRecordsBatch(ctx, directionOKRCollection, importKeys)
@@ -123,7 +123,7 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 	}
 	candidates := make([]overviewCandidate, 0, len(active))
 	for _, d := range active {
-		mainRecord := records[okrMainKey(d.id)]
+		mainRecord := records[okrMainKey(d.key)]
 		if mainRecord == nil {
 			// No enabled OKR exists yet (including a metrics-only direction).
 			continue
@@ -138,7 +138,7 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 			continue
 		}
 		var receipt *legacyImport
-		if receiptRecord := records[okrImportKey(d.id)]; receiptRecord != nil {
+		if receiptRecord := records[okrImportKey(d.key)]; receiptRecord != nil {
 			var parsed legacyImport
 			if err := json.Unmarshal(receiptRecord.Data, &parsed); err != nil {
 				// The receipt gates legacy change detection; without a valid one the direction is skipped rather than
@@ -164,7 +164,7 @@ func (s *okrStore) overview(ctx context.Context) (okrOverviewResponse, error) {
 	for _, candidate := range candidates {
 		legacyChanged := false
 		if candidate.receipt != nil {
-			legacyChanged, err = s.receiptLegacyChanged(ctx, candidate.direction.id, candidate.receipt, heads)
+			legacyChanged, err = s.receiptLegacyChanged(ctx, candidate.direction.key, candidate.receipt, heads)
 			if err != nil {
 				if isPerDirectionOverviewFailure(err) {
 					// A broken legacy source for one direction must not fail the others; keep its row without the flag.

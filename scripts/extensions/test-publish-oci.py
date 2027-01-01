@@ -927,6 +927,53 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
             self.assertNotIn(secret_var, seen_env)
         self.assertEqual(seen_env.get("GITHUB_ACTOR"), "synthetic-user")
 
+    def test_verify_entry_packages_supports_mixed_legacy_and_monorepo_oci_namespaces(self):
+        legacy_manifest = dict(self.entry["manifest"], version="1.0.0", engines={"persona": ">=202611230000"})
+        legacy_data = archive(legacy_manifest)
+        legacy_encoded = oci.manifest_bytes(oci.manifest(
+            "demo", "1.0.0", oci.digest(legacy_data), len(legacy_data), source=oci.LEGACY_SOURCE))
+        legacy_ref = oci.digest(legacy_encoded)
+        self.server.blobs.update({oci.digest(legacy_data): legacy_data, oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+        self.server.manifests[legacy_ref] = legacy_encoded
+        legacy_pkg = {"url": oci.package_url("demo", legacy_ref, prefix=oci.LEGACY_PREFIX),
+                      "sha256": oci.digest(legacy_data)[7:], "size": len(legacy_data)}
+
+        new_manifest = dict(self.candidate["manifest"], version="2.0.0", engines={"persona": ">=202612141557"})
+        new_pkg = self.registry_package(new_manifest)
+
+        entry = {
+            "manifest": legacy_manifest,
+            "tags": ["synthetic"],
+            "packages": [legacy_pkg],
+            "releases": [{"manifest": new_manifest, "packages": [new_pkg]}],
+        }
+        repos_called = []
+
+        def factory(path):
+            repos_called.append(path)
+            return oci.Registry(path, transport=self.server)
+
+        publisher.verify_entry_packages(entry, factory, strict=True)
+        self.assertEqual(repos_called, [oci.repository("demo", prefix=oci.LEGACY_PREFIX), oci.repository("demo")])
+
+    def test_visibility_skippable_ids_allows_listed_extension_migrating_from_legacy_namespace(self):
+        legacy_url = oci.package_url("demo", "sha256:" + "1" * 64, prefix=oci.LEGACY_PREFIX)
+        body = {"extensions": [dict(self.entry, packages=[{"url": legacy_url, "sha256": "1" * 64, "size": 3}])]}
+        # Unchanged package (reusing legacy URL) is NOT skippable; a new package in the monorepo namespace IS skippable.
+        reused = dict(self.entry, packages=[{"url": legacy_url, "sha256": "1" * 64, "size": 3}])
+        self.assertEqual(publisher.visibility_skippable_ids([reused], body), set())
+        migrating_planned = dict(self.candidate, packages=[])
+        self.assertEqual(publisher.visibility_skippable_ids([migrating_planned], body), {"demo"})
+        migrating_pushed = dict(self.candidate, packages=[{"url": oci.package_url("demo", "sha256:" + "2" * 64), "sha256": "2" * 64, "size": 3}])
+        self.assertEqual(publisher.visibility_skippable_ids([migrating_pushed], body), {"demo"})
+        # active_repositories retains both the newly planned monorepo repo and the prior legacy repo so
+        # cumulative downloads are summed across namespaces instead of resetting.
+        repos = publisher.active_repositories(body, {"entries": [migrating_pushed]})
+        self.assertEqual(repos["demo"], [
+            oci.repository("demo"),
+            oci.repository("demo", prefix=oci.LEGACY_PREFIX),
+        ])
+
     def test_one_extension_failure_is_isolated_and_healthy_extensions_publish(self):
         server = fake_oci.FakeRegistry()
         good_manifest = {"manifest_version": 1, "id": "demo", "version": "1.0.0", "name": "Demo changed"}

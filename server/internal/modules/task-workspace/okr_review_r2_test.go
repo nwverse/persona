@@ -100,7 +100,7 @@ func TestLegacyObservationAdmission(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
-			_, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+			_, err := store.ensureLegacyImport(t.Context(), legacyDir)
 			if !tc.rejected {
 				if err != nil {
 					t.Fatal(err)
@@ -144,11 +144,11 @@ func TestFlightOwnerReusesReceiptFromAnEarlierFlight(t *testing.T) {
 	var earlier *legacyImport
 	store.records = &afterReceiptMiss{RecordsPort: records, hook: func() {
 		var err error
-		if earlier, err = store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+		if earlier, err = store.ensureLegacyImport(t.Context(), legacyDir); err != nil {
 			t.Errorf("earlier flight: %v", err)
 		}
 	}}
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestImportScansStopAtTheBatchCeiling(t *testing.T) {
 
 	t.Run("mapping counts every operation", func(t *testing.T) {
 		_, store, endless := seed(t, 0, opPages)
-		winner, _, err := store.selectLegacySource(t.Context(), "dir-legacy")
+		winner, _, err := store.selectLegacySource(t.Context(), legacyDir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,7 +241,7 @@ func TestImportScansStopAtTheBatchCeiling(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			records, store, endless := seed(t, tc.padding, tc.pages)
 			seeded := records.commitCount()
-			_, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+			_, err := store.ensureLegacyImport(t.Context(), legacyDir)
 			wantOKRCode(t, err, okrCodeTooLarge)
 			if endless.pages != tc.pages || records.commitCount() != seeded {
 				t.Fatalf("pages = %d, commits = %d", endless.pages, records.commitCount()-seeded)
@@ -283,7 +283,7 @@ func TestLegacyDigestCoversEveryField(t *testing.T) {
 func TestImportedDirectionStaysReadableWhenLegacyOutgrowsTheDigestBudget(t *testing.T) {
 	records, store, _, _ := newTestStore(t)
 	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
-	if _, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+	if _, err := store.ensureLegacyImport(t.Context(), legacyDir); err != nil {
 		t.Fatal(err)
 	}
 	okrBefore, _, err := store.loadOKR(t.Context(), "dir-legacy")
@@ -300,7 +300,7 @@ func TestImportedDirectionStaysReadableWhenLegacyOutgrowsTheDigestBudget(t *test
 	}
 	store.records = &endlessObservations{RecordsPort: records, t: t, maximum: importMaxOps / modapi.RecordScanLimit}
 
-	out, err := store.getOKR(t.Context(), okrGetInput{DirectionID: "dir-legacy"})
+	out, err := store.getOKR(t.Context(), legacyDir, okrGetInput{})
 	if err != nil {
 		t.Fatalf("an imported direction must stay readable: %v", err)
 	}

@@ -16,8 +16,8 @@ import (
 func TestPatchExistingKRAndMetricPersistsWithOneRevision(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
 	newSeededOKR(t, store)
-	if _, err := store.saveMetrics(t.Context(), metricsSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true),
+	if _, err := store.saveMetrics(t.Context(), legacyDir, metricsSaveInput{
+		Enabled: boolPtr(true),
 		Metrics: &[]metricPatch{{ID: "m1", Title: strPtr("Score")}},
 	}); err != nil {
 		t.Fatal(err)
@@ -27,8 +27,8 @@ func TestPatchExistingKRAndMetricPersistsWithOneRevision(t *testing.T) {
 		ID: "kr1", Status: optionalStringStatus("met"), Criteria: &[]string{"c1"},
 		LinkedTaskIDs: &[]string{"task-1"},
 	}}
-	res, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", KeyResults: krPatch,
+	res, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		KeyResults: krPatch,
 	})
 	if err != nil {
 		t.Fatalf("patch KR: %v", err)
@@ -43,8 +43,8 @@ func TestPatchExistingKRAndMetricPersistsWithOneRevision(t *testing.T) {
 	}
 
 	metricPatch := &[]metricPatch{{ID: "m1", Target: optionalFloat(80)}}
-	mres, err := store.saveMetrics(t.Context(), metricsSaveInput{
-		DirectionID: "dir-legacy", Metrics: metricPatch,
+	mres, err := store.saveMetrics(t.Context(), legacyDir, metricsSaveInput{
+		Metrics: metricPatch,
 	})
 	if err != nil {
 		t.Fatalf("patch metric target: %v", err)
@@ -79,24 +79,24 @@ func jsonNumber(v float64) string {
 
 func TestRecordPointRequiresValueButAcceptsZero(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
-	if _, err := store.saveMetrics(t.Context(), metricsSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true),
+	if _, err := store.saveMetrics(t.Context(), legacyDir, metricsSaveInput{
+		Enabled: boolPtr(true),
 		Metrics: &[]metricPatch{{ID: "m1", Title: strPtr("Score")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "missing",
+	if _, err := store.recordPoint(t.Context(), legacyDir, metricRecordInput{
+		MetricID: "m1", ID: "missing",
 	}); err == nil || !strings.Contains(err.Error(), okrCodeInvalidArgument) {
 		t.Fatalf("missing value err = %v", err)
 	}
-	if _, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "null", Value: nil,
+	if _, err := store.recordPoint(t.Context(), legacyDir, metricRecordInput{
+		MetricID: "m1", ID: "null", Value: nil,
 	}); err == nil || !strings.Contains(err.Error(), okrCodeInvalidArgument) {
 		t.Fatalf("null value err = %v", err)
 	}
-	res, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "zero", Value: okrFloatPtr(0),
+	res, err := store.recordPoint(t.Context(), legacyDir, metricRecordInput{
+		MetricID: "m1", ID: "zero", Value: okrFloatPtr(0),
 	})
 	if err != nil {
 		t.Fatalf("zero value must be accepted: %v", err)
@@ -171,7 +171,7 @@ func TestLegacyWinnerUsesPointerTimeNotSnapshot(t *testing.T) {
 	// Tenure new: newer pointer, older snapshot.
 	seedPointerCycle(t, records, "dir-legacy", "tenure-new", "cycle-new", base.Add(10*time.Hour), base.Add(1*time.Hour), true)
 
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,9 +197,9 @@ func seedPointerCycle(t *testing.T, records *commitCountRecords, dir, tenure, cy
 		Controls: okrwire.Controls{UIVisible: visible, TargetAccepted: visible},
 	}
 	ops := []modapi.RecordOperation{
-		seedOpWithData(okrStateCollection, okrActiveKey(dir, tenure), okrActivePrefix(dir), mustMarshal(t, pointer)),
-		seedOpWithData(okrStateCollection, okrCycleKey(dir, tenure, cycle), okrDirectionCyclePrefix(dir), mustMarshal(t, cycleSnap)),
-		seedOpWithData(okrStateCollection, okrControlsKey(dir, tenure), okrControlsPrefix(dir), mustMarshal(t, controls)),
+		seedOpWithData(okrStateCollection, okrActiveKey(modapi.WorkspaceDirectionKey(dir), tenure), okrActivePrefix(modapi.WorkspaceDirectionKey(dir)), mustMarshal(t, pointer)),
+		seedOpWithData(okrStateCollection, okrCycleKey(modapi.WorkspaceDirectionKey(dir), tenure, cycle), okrDirectionCyclePrefix(modapi.WorkspaceDirectionKey(dir)), mustMarshal(t, cycleSnap)),
+		seedOpWithData(okrStateCollection, okrControlsKey(modapi.WorkspaceDirectionKey(dir), tenure), okrControlsPrefix(modapi.WorkspaceDirectionKey(dir)), mustMarshal(t, controls)),
 	}
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
 		t.Fatal(err)
@@ -238,7 +238,7 @@ func TestLegacyRetiredSeriesAndEnvSplit(t *testing.T) {
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+	if _, err := store.ensureLegacyImport(t.Context(), legacyDir); err != nil {
 		t.Fatalf("retired series must not block import: %v", err)
 	}
 	metrics, _, _ := store.loadMetrics(t.Context(), "dir-legacy")
@@ -275,7 +275,7 @@ func TestLegacyLongKRIDBoundedAndUsable(t *testing.T) {
 	}}}); err != nil {
 		t.Fatal(err)
 	}
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,8 +293,8 @@ func TestLegacyLongKRIDBoundedAndUsable(t *testing.T) {
 		t.Fatalf("note must share mapped KR id: %+v err=%v", notes, err)
 	}
 	// The mapped id remains usable for new writes.
-	if _, err := store.appendNote(t.Context(), okrNoteInput{
-		DirectionID: "dir-legacy", KRID: mapped, ID: "new-note", Text: "ok",
+	if _, err := store.appendNote(t.Context(), legacyDir, okrNoteInput{
+		KRID: mapped, ID: "new-note", Text: "ok",
 	}); err != nil {
 		t.Fatalf("append note to mapped KR: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestLegacyObservationMissingValueRejectsWholeDirection(t *testing.T) {
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: []modapi.RecordOperation{op}}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	_, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err == nil || !strings.Contains(err.Error(), okrCodeUnavailable) {
 		t.Fatalf("missing value err = %v", err)
 	}
@@ -351,10 +351,10 @@ func TestMixedOrderTimedPointFirstInPage(t *testing.T) {
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+	if _, err := store.ensureLegacyImport(t.Context(), legacyDir); err != nil {
 		t.Fatal(err)
 	}
-	pageAny, err := store.getOKR(t.Context(), okrGetInput{DirectionID: "dir-legacy", MetricID: "m1", Limit: 30})
+	pageAny, err := store.getOKR(t.Context(), legacyDir, okrGetInput{MetricID: "m1", Limit: 30})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,14 +369,14 @@ func TestMixedOrderTimedPointFirstInPage(t *testing.T) {
 func TestAppendReplayBeforeRevisionCheck(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
 	newSeededOKR(t, store)
-	first, err := store.appendNote(t.Context(), okrNoteInput{
-		DirectionID: "dir-legacy", KRID: "kr1", ID: "n1", Text: "x",
+	first, err := store.appendNote(t.Context(), legacyDir, okrNoteInput{
+		KRID: "kr1", ID: "n1", Text: "x",
 	})
 	if err != nil || first.Revision != 2 {
 		t.Fatalf("first append: %+v %v", first, err)
 	}
-	retry, err := store.appendNote(t.Context(), okrNoteInput{
-		DirectionID: "dir-legacy", KRID: "kr1", ID: "n1", Text: "x", Revision: okrUint64Ptr(1),
+	retry, err := store.appendNote(t.Context(), legacyDir, okrNoteInput{
+		KRID: "kr1", ID: "n1", Text: "x", Revision: okrUint64Ptr(1),
 	})
 	if err != nil {
 		t.Fatalf("retry with stale revision should replay: %v", err)

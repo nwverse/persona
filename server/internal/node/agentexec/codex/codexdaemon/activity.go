@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/localpath"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
@@ -57,7 +59,7 @@ func (n *Registry) HomeHasActiveTurn(home string) bool {
 	for _, src := range indexed {
 		path := src.path
 		if path == "" {
-			path = n.history.RolloutPath(home, src.thread)
+			path = codexhistory.RolloutPath(home, src.thread)
 		}
 		if n.codexRolloutActive(path, src.live) {
 			return true

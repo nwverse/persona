@@ -8,15 +8,15 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/directionid"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type usageDirectionStore interface {
-	UsageDirectionSpans(context.Context, time.Time, time.Time) ([]db.UsageDirectionSpan, error)
+	UsageDirectionSpans(context.Context, time.Time, time.Time) ([]usagestore.UsageDirectionSpan, error)
 }
 
 // UsageDirectionIdentity maps the direction keys stored with usage to the ids clients know. Of canonicalizes a
@@ -106,8 +106,8 @@ func (d *Devices) usageDirectionRoutes(mux *http.ServeMux) {
 
 func (d *Devices) usageDirections(ctx context.Context, name string, from, to time.Time) (devicewire.UsageDirections, error) {
 	out := devicewire.UsageDirections{Range: name, From: from.Unix(), To: to.Unix(), Directions: []devicewire.UsageDirection{}}
-	var spans []db.UsageDirectionSpan
-	if st, ok := d.opts.Store.(usageDirectionStore); ok {
+	var spans []usagestore.UsageDirectionSpan
+	if st, ok := d.usageDirectionStore(); ok {
 		var err error
 		spans, err = st.UsageDirectionSpans(ctx, from, to)
 		if err != nil {
@@ -117,7 +117,7 @@ func (d *Devices) usageDirections(ctx context.Context, name string, from, to tim
 	} else {
 		// No durable store: memory retains totals, never raw session detail.
 		for _, s := range d.usage.dirSpans([]time.Time{from, to}, true, nil) {
-			spans = append(spans, db.UsageDirectionSpan{Model: s.Model, Launcher: s.Launcher, Agent: s.Agent, Total: dirSpanTokens(s)})
+			spans = append(spans, usagestore.UsageDirectionSpan{Model: s.Model, Launcher: s.Launcher, Agent: s.Agent, Total: dirSpanTokens(s)})
 		}
 	}
 	sums := map[wireids.ConversationID]*directionSum{}

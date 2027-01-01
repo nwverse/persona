@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
@@ -300,7 +304,7 @@ func TestAuditedCodexZstReaders(t *testing.T) {
 	}
 
 	// 4. codexRolloutVersion on .jsonl.zst.
-	if got := codexRolloutVersion(zstPath); got != "0.173.0" {
+	if got := codexterminal.RolloutVersion(zstPath); got != "0.173.0" {
 		t.Fatalf("codexRolloutVersion(.zst) = %q, want 0.173.0", got)
 	}
 
@@ -389,9 +393,9 @@ func TestListedCodexSourceAndRolloutPathScaleCompressed(t *testing.T) {
 		// Simulate registry entries whose path still points to stale .jsonl (as SQLite holds before compression).
 		n.codexPool.RegisterCanonical(codexHome, id, staleJSONL)
 	}
-	ageDirs(t, codexHome)
+	codexapptest.AgeDirs(t, codexHome)
 
-	perID, _ := countRolloutGlobs(t, codexHome)
+	perID, _ := codexapptest.CountRolloutGlobs(t, codexHome)
 	originOpens := countCodexOriginOpens(t)
 
 	// Mark index fresh so Tick 1 specifically exercises listedCodexSource resolving stale .jsonl -> .jsonl.zst
@@ -450,14 +454,14 @@ func TestListedCodexSourceAndRolloutPathScaleCompressed(t *testing.T) {
 	}
 
 	// Exercise rolloutPathIn O(1) index across all 1,000 recent threads in one pass (after warming the 5s scan once).
-	expireRollouts(codexHome, false)
-	if got := len(rollouts(codexHome)); got != count/2 {
+	codexhistory.Expire(codexHome, false)
+	if got := len(codexhistory.Rollouts(codexHome)); got != count/2 {
 		t.Fatalf("warm rollouts = %d, want %d", got, count/2)
 	}
 	passIdx := newListRound()
 	idxStart := time.Now()
 	for i := count / 2; i < count; i++ {
-		if got := rolloutPathIn(codexHome, ids[i], passIdx.rolloutFacts()); got != zstPaths[ids[i]] {
+		if got := codexhistory.RolloutPathIn(codexHome, ids[i], passIdx.rolloutFacts().reads()); got != zstPaths[ids[i]] {
 			t.Fatalf("rolloutPathIn(%s) = %q, want %q", ids[i], got, zstPaths[ids[i]])
 		}
 	}
@@ -487,7 +491,7 @@ func TestListedCodexSourceCompressedDeletionReappearanceAndSQLiteGuard(t *testin
 	if err := os.Chtimes(zstPath, old, old); err != nil {
 		t.Fatal(err)
 	}
-	ageDirs(t, home)
+	codexapptest.AgeDirs(t, home)
 
 	writeCodexApp(t, home, project, codexAppSchema+
 		codexAppRow(appOld, staleJSONL, project, "Compressed App Chat", old, 0))
@@ -548,13 +552,13 @@ func TestListedCodexSourceCompressedDeletionReappearanceAndSQLiteGuard(t *testin
 	if err := os.Remove(sZst); err != nil {
 		t.Fatal(err)
 	}
-	expireRollouts(home, false)
+	codexhistory.Expire(home, false)
 	if got, vis := n.listedCodexSource(standalone, codexdaemon.NewSource(home, standalone, sZst), newListRound().codexFacts()); vis || got.Path() != "" {
 		t.Fatalf("after deletion: path=%q vis=%v, want empty false", got.Path(), vis)
 	}
 	// Reappear as plain .jsonl in today's directory.
 	writeFile(t, sJSONL, sMeta)
-	expireRollouts(home, false)
+	codexhistory.Expire(home, false)
 	if got, vis := n.listedCodexSource(standalone, codexdaemon.NewSource(home, standalone, ""), newListRound().codexFacts()); !vis || got.Path() != sJSONL {
 		t.Fatalf("after reappearance: path=%q vis=%v, want %q true", got.Path(), vis, sJSONL)
 	}
@@ -581,7 +585,7 @@ func TestCodexZstdDecoderWindowCapAndPoolRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, closeReader, err := codexRolloutReader(f)
+	reader, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		f.Close()
 		t.Fatalf("codexRolloutReader open: %v", err)
@@ -597,7 +601,7 @@ func TestCodexZstdDecoderWindowCapAndPoolRecovery(t *testing.T) {
 	if o := readCodexOriginIn(oversized, nil); o.Desktop() || o.CLI() || o.Originator() != "" {
 		t.Fatalf("oversized window origin = %+v, want zero", o)
 	}
-	if m, whole := readRolloutMeta(oversized); whole || m.valid || m.cwd != "" {
+	if m, whole := codexhistory.ReadRolloutMeta(oversized); whole || m.Valid || m.Cwd != "" {
 		t.Fatalf("oversized window meta = %+v (whole=%v), want zero", m, whole)
 	}
 
@@ -608,7 +612,7 @@ func TestCodexZstdDecoderWindowCapAndPoolRecovery(t *testing.T) {
 	if o := readCodexOriginIn(validPath, nil); !o.Desktop() || o.Originator() != "Codex Desktop" {
 		t.Fatalf("valid zst after window rejection origin = %+v", o)
 	}
-	if m, whole := readRolloutMeta(validPath); !whole || !m.valid || m.cwd != "/work/ok" {
+	if m, whole := codexhistory.ReadRolloutMeta(validPath); !whole || !m.Valid || m.Cwd != "/work/ok" {
 		t.Fatalf("valid zst after window rejection meta = %+v (whole=%v)", m, whole)
 	}
 }
@@ -621,14 +625,14 @@ func TestListedCodexSourceHomeUnavailableDoesNotClearCachedPath(t *testing.T) {
 	n.codexPool.RegisterCanonical(home, id, stalePath)
 
 	// Hold home's rollout cache mutex so rolloutPathIn aborts via nonblocking TryLock and marks home unavailable.
-	cache := rolloutCacheFor(home)
-	cache.lock("test-clear-benchmark-metas")
-	defer cache.unlock()
+	cache := codexhistory.CacheFor(home)
+	cache.Acquire("test-clear-benchmark-metas")
+	defer cache.Release()
 
 	pass := newListRound()
 	src, _ := n.codexPool.Source(id)
 	_, _ = n.listedCodexSource(id, src, pass.codexFacts())
-	if !pass.rolloutFacts().homeUnavailable(home) {
+	if !pass.rolloutFacts().reads().HomeUnavailable(home) {
 		t.Fatal("expected pass.homeUnavailable(home) to be true under lock contention")
 	}
 	after, ok := n.codexPool.Source(id)
@@ -685,5 +689,5 @@ func TestCodexZstHeadBoundedStepsAndStrictExt(t *testing.T) {
 func historySegmentsForTest(home string, t appdb.Thread) ([]codexhistory.Segment, error) {
 	return codexhistory.Segments(home, codexhistory.Thread{
 		ID: t.ID, Paginated: t.Paginated, RolloutPath: t.RolloutPath,
-	}, codexRolloutReader)
+	}, transcript.OpenRollout)
 }
