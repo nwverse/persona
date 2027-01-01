@@ -259,7 +259,7 @@ func (n *Node) modesOf(id string) (mode, effort string) {
 		}
 		return n.currentModes(id, m)
 	}
-	if observed, pid := n.ccPlugins.observedEffort(id); pid != 0 {
+	if observed, pid := n.ccPlugins.ObservedEffort(id, time.Now()); pid != 0 {
 		if c, ok := n.outsideClaude(id); ok && c.pid == pid && n.outsideSource(c) == proto.SourceClaudeDesktop {
 			return n.currentModesWithEffort(id, m, observed.Level, time.UnixMilli(observed.AtMS))
 		}

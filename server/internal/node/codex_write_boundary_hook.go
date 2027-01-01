@@ -47,7 +47,7 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 	// only when the node's policy is known to have the boundary off; while it has none to go by, and while its state
 	// does not mark the conversation main, the process's word keeps it checked as the main conversation's.
 	launched := p.StartedWith().WritePolicy
-	snap := n.policySnapshot(ctx)
+	snap := n.commandLink().Snapshot(ctx)
 	cfg := snap.Config()
 	_, generation, known := snap.Boundary()
 	if cfg.WriteBoundary.IsZero() && (known || launched.IsZero()) {
@@ -73,13 +73,13 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 	// under: only when the node's policy is still the one read above, at the same generation (the check may have
 	// refreshed it, even back to the same value); otherwise that approval is checked afresh.
 	remember := func(command string, paths []string) {
-		if now, nowGeneration, current := n.policySnapshot(ctx).Boundary(); current && nowGeneration == generation && now.Equal(cfg.WriteBoundary) {
+		if now, nowGeneration, current := n.commandLink().Snapshot(ctx).Boundary(); current && nowGeneration == generation && now.Equal(cfg.WriteBoundary) {
 			c.RememberBoundaryApproval(in.ToolUse, in.Turn, in.Cwd, command, paths, cfg.WriteBoundary, generation)
 		}
 	}
 	switch in.Tool {
 	case "Bash":
-		decision, reason, err := n.larkCheck(ctx, id, in.Cwd, input.Command, ix)
+		decision, reason, err := n.commandGate().Check(ctx, id, in.Cwd, input.Command, ix)
 		if err != nil {
 			return reject(nodeclient.CodexBoundaryUnavailable)
 		}
@@ -91,8 +91,8 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 		}
 	case "apply_patch":
 		paths := codexhooks.PatchPaths(input.Command)
-		d := n.fileBoundaryDecision(ctx, id, in.Cwd, in.Tool, in.Input, paths)
-		if res, handled, err := n.resolveWriteBoundary(ctx, ix, d); handled || err != nil {
+		d := n.FileBoundaryDecision(ctx, id, in.Cwd, in.Tool, in.Input, paths)
+		if res, handled, err := n.ResolveWriteBoundary(ctx, ix, d); handled || err != nil {
 			if err != nil || res.Allow == nil || !*res.Allow {
 				return reject(res.Message)
 			}

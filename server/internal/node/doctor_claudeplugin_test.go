@@ -36,13 +36,21 @@ func TestCCPluginRequestRefreshesUnknownPID(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	profile := t.TempDir()
 	writeOutsideClaude(t, profile, sidA, "cli", "idle", nil, nil)
-	var scans atomic.Int64
-	testSetScan(
-		// ordinary discovery must not bypass this fresh cache
-		n, func() map[int]claude.ProcEnv {
-			scans.Add(1)
-			return map[int]claude.ProcEnv{os.Getpid(): {ConfigDir: filepath.Join(profile, ".claude"), Cmd: true}}
-		})
+	// Prime ordinary discovery with a stale view. Only a forced process scan
+	// can find the newly opened profile. Count these separately so a cold
+	// directory cache cannot stand in for the plugin's refresh.
+	var normal, scans atomic.Int64
+	testSetScan(n, func() map[int]claude.ProcEnv {
+		normal.Add(1)
+		return map[int]claude.ProcEnv{}
+	})
+	testSetScanFresh(n, func() (map[int]claude.ProcEnv, bool) {
+		scans.Add(1)
+		return map[int]claude.ProcEnv{os.Getpid(): {ConfigDir: filepath.Join(profile, ".claude"), Cmd: true}}, true
+	})
+	if _, ok := n.liveClaudeOf(os.Getpid()); ok || normal.Load() != 1 || scans.Load() != 0 {
+		t.Fatalf("cold discovery found the session or bypassed the process cache: found=%t normal=%d fresh=%d", ok, normal.Load(), scans.Load())
+	}
 	client := pluginSocket(t, n)
 	if status, out := pluginPost(t, client, "ack", map[string]any{"session_id": sidA}); status != http.StatusOK {
 		t.Fatalf("unknown PID was not refreshed: %d %v", status, out)
@@ -52,12 +60,14 @@ func TestCCPluginRequestRefreshesUnknownPID(t *testing.T) {
 			t.Fatalf("session mismatch accepted: %d %v", status, out)
 		}
 	}
-	if scans.Load() != 1 {
-		t.Fatalf("refresh was not rate limited: %d scans", scans.Load())
+	if scans.Load() != 1 || normal.Load() != 1 {
+		t.Fatalf("refresh was not rate limited: %d fresh, %d normal", scans.Load(), normal.Load())
 	}
 	n.ccPlugins.Refreshed.Store(time.Now().Add(-3 * time.Second).UnixNano())
-	pluginPost(t, client, "ack", map[string]any{"session_id": sidB})
-	if scans.Load() != 2 {
-		t.Fatalf("refresh did not resume after cooldown: %d scans", scans.Load())
+	if status, out := pluginPost(t, client, "ack", map[string]any{"session_id": sidB}); status != http.StatusForbidden || out["error"] != "not_this_session" {
+		t.Fatalf("mismatch after cooldown accepted: %d %v", status, out)
+	}
+	if scans.Load() != 2 || normal.Load() != 1 {
+		t.Fatalf("refresh did not resume after cooldown: %d fresh, %d normal", scans.Load(), normal.Load())
 	}
 }

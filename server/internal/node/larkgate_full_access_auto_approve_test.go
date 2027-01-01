@@ -39,13 +39,13 @@ func TestFullAccessAutoApproveLetsCardsThrough(t *testing.T) {
 			// The same command asks in default mode: Full access is what lets non-send calls through.
 			n, fh, _, work := newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeDefault, tc.authProxy)
 			if res := autoApproveCheck(t, n, work, tc.cmd); len(fh.interactions()) != 1 {
-				t.Fatalf("default mode: decision=%q reason=%q cards=%d, want 1 card", res.decision, res.reason, len(fh.interactions()))
+				t.Fatalf("default mode: decision=%q reason=%q cards=%d, want 1 card", res.Decision(), res.Reason(), len(fh.interactions()))
 			}
 			n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, tc.authProxy)
 			res := autoApproveCheck(t, n, work, tc.cmd)
 			if tc.hardSend {
-				if len(fh.interactions()) != 1 || res.decision == "allow" {
-					t.Fatalf("full access hard send: decision=%q reason=%q cards=%d, want one denied card", res.decision, res.reason, len(fh.interactions()))
+				if len(fh.interactions()) != 1 || res.Decision() == "allow" {
+					t.Fatalf("full access hard send: decision=%q reason=%q cards=%d, want one denied card", res.Decision(), res.Reason(), len(fh.interactions()))
 				}
 				for _, card := range fh.interactions() {
 					if len(card.FamilyKeys) != 0 || len(card.AlwaysKeys) != 0 {
@@ -54,8 +54,8 @@ func TestFullAccessAutoApproveLetsCardsThrough(t *testing.T) {
 				}
 				return
 			}
-			if len(fh.interactions()) != 0 || res.decision != "allow" {
-				t.Fatalf("full access: decision=%q reason=%q cards=%d, want allow without card", res.decision, res.reason, len(fh.interactions()))
+			if len(fh.interactions()) != 0 || res.Decision() != "allow" {
+				t.Fatalf("full access: decision=%q reason=%q cards=%d, want allow without card", res.Decision(), res.Reason(), len(fh.interactions()))
 			}
 		})
 	}
@@ -68,8 +68,8 @@ func TestFullAccessUnknownSendSuffixWithWriteRiskStillConfirms(t *testing.T) {
 	n, fh, _, work := newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
 	knowsRisks(t, n, map[string]string{"\x00im +invented-send": "write"})
 	res := autoApproveCheck(t, n, work, `lark-cli im +invented-send --text hello`)
-	if len(fh.interactions()) != 1 || res.decision == "allow" {
-		t.Fatalf("send-like write-risk shortcut: decision=%q cards=%d, want one confirmed card", res.decision, len(fh.interactions()))
+	if len(fh.interactions()) != 1 || res.Decision() == "allow" {
+		t.Fatalf("send-like write-risk shortcut: decision=%q cards=%d, want one confirmed card", res.Decision(), len(fh.interactions()))
 	}
 }
 
@@ -77,13 +77,13 @@ func TestFullAccessAutoApproveKeepsRefusals(t *testing.T) {
 	needsLarkGate(t)
 	deny := proto.LarkRule{Method: "DELETE", Path: "/messages/*", Action: "deny"}
 	n, fh, _, work := newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false, deny)
-	if res := autoApproveCheck(t, n, work, `ol DELETE /messages/m1`); res.decision != "deny" || len(fh.interactions()) != 0 {
-		t.Fatalf("deny rule: decision=%q cards=%d, want deny", res.decision, len(fh.interactions()))
+	if res := autoApproveCheck(t, n, work, `ol DELETE /messages/m1`); res.Decision() != "deny" || len(fh.interactions()) != 0 {
+		t.Fatalf("deny rule: decision=%q cards=%d, want deny", res.Decision(), len(fh.interactions()))
 	}
 	n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, true)
 	loop := `for c in c1 c2; do ol POST /conversations/$c/messages '{"text":"hi"}'; done`
-	if res := autoApproveCheck(t, n, work, loop); res.decision != "deny" || len(fh.interactions()) != 0 {
-		t.Fatalf("proxied write in a loop: decision=%q cards=%d, want deny", res.decision, len(fh.interactions()))
+	if res := autoApproveCheck(t, n, work, loop); res.Decision() != "deny" || len(fh.interactions()) != 0 {
+		t.Fatalf("proxied write in a loop: decision=%q cards=%d, want deny", res.Decision(), len(fh.interactions()))
 	}
 }
 
@@ -92,8 +92,8 @@ func TestFullAccessAutoApproveOnlyInLocalFullAccess(t *testing.T) {
 	const cmd = `ol POST /conversations/c1/messages '{"text":"hi"}'`
 	wantCard := func(t *testing.T, what string, n *Node, fh *fakeHub, cwd string) {
 		t.Helper()
-		if res := autoApproveCheck(t, n, cwd, cmd); res.decision == "allow" || (res.decision != "deny" && len(fh.interactions()) != 1) {
-			t.Fatalf("%s: decision=%q cards=%d, want a card or a refusal", what, res.decision, len(fh.interactions()))
+		if res := autoApproveCheck(t, n, cwd, cmd); res.Decision() == "allow" || (res.Decision() != "deny" && len(fh.interactions()) != 1) {
+			t.Fatalf("%s: decision=%q cards=%d, want a card or a refusal", what, res.Decision(), len(fh.interactions()))
 		}
 	}
 
@@ -108,7 +108,7 @@ func TestFullAccessAutoApproveOnlyInLocalFullAccess(t *testing.T) {
 	wantCard(t, "space", n, fh, space)
 
 	n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
-	n.gates().MarkRemote(testThread)
+	n.commandLink().Proxy().MarkRemote(testThread)
 	wantCard(t, "remote runtime", n, fh, work)
 
 	n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
@@ -138,7 +138,7 @@ func TestFullAccessSpaceReadHook(t *testing.T) {
 			for _, sub := range []string{"+cells-get", "+csv-get"} {
 				cmd := "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['lark-cli', 'sheets', '" + sub + "', '--range', 'A1:B3'])\nPY"
 				in := hookInput{HookEventName: "PreToolUse", SessionID: testThread, ToolName: "Bash", PermissionMode: proto.ModeBypass, Cwd: cwd, ToolInput: hookwire.Payload(mustRaw(map[string]string{"command": cmd}))}
-				out, err := preToolOutput(n.larkGateWithEdit(context.Background(), in, proto.Interaction{SessionID: testThread}))
+				out, err := preToolOutput(n.commandGate().ReviewEdit(context.Background(), in, proto.Interaction{SessionID: testThread}))
 				if err != nil || len(fh.interactions()) != 0 {
 					t.Fatalf("%s unexpected card or error: %d, %v", sub, len(fh.interactions()), err)
 				}
@@ -176,18 +176,18 @@ func TestUnattendedOwnerGateHonorsModeAndDenials(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, fh, _, cwd := newBypassScriptPolicyTestNode(t, policy, tc.mode, false)
 			if tc.remote {
-				n.gates().MarkRemote(testThread)
+				n.commandLink().Proxy().MarkRemote(testThread)
 			}
 			res := autoApproveCheck(t, n, cwd, send)
 			cards := len(fh.interactions())
-			if tc.allow && (res.decision != "allow" || cards != 0) || !tc.allow && (res.decision == "allow" || cards != 1) {
-				t.Fatalf("decision=%q cards=%d want allow=%t", res.decision, cards, tc.allow)
+			if tc.allow && (res.Decision() != "allow" || cards != 0) || !tc.allow && (res.Decision() == "allow" || cards != 1) {
+				t.Fatalf("decision=%q cards=%d want allow=%t", res.Decision(), cards, tc.allow)
 			}
 		})
 	}
 	deny := proto.LarkRule{Method: "DELETE", Path: "/messages/*", Action: "deny"}
 	n, fh, _, cwd := newBypassScriptPolicyTestNode(t, policy, proto.ModeBypass, false, deny)
-	if res := autoApproveCheck(t, n, cwd, "ol DELETE /messages/m1"); res.decision != "deny" || len(fh.interactions()) != 0 {
-		t.Fatalf("operator denial must prevail, got %q and %d cards", res.decision, len(fh.interactions()))
+	if res := autoApproveCheck(t, n, cwd, "ol DELETE /messages/m1"); res.Decision() != "deny" || len(fh.interactions()) != 0 {
+		t.Fatalf("operator denial must prevail, got %q and %d cards", res.Decision(), len(fh.interactions()))
 	}
 }

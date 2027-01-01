@@ -177,7 +177,7 @@ func (n *Node) takeAssistant(id string) *nodeassistant.Process {
 // takeUnlessTurningLocked is takeAssistant for a process that is to go only while no turn runs in it (busy).
 func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, busy bool) {
 	if p, busy = n.processes.TakeUnlessTurning(id); p != nil {
-		p.KeepLaunch(&n.policy)
+		p.KeepLaunch(n.commands.Policy())
 		n.seat().Forget(p, false)
 		if p.Codex() != nil {
 			p.InvalidateUpdateTasks()
@@ -188,7 +188,7 @@ func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, bus
 
 func (n *Node) takeAssistantLocked(id string) *nodeassistant.Process {
 	p := n.processes.Session(id)
-	p.KeepLaunch(&n.policy) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
+	p.KeepLaunch(n.commands.Policy()) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
 	return n.processes.Take(id)
 }
 

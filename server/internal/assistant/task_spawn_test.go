@@ -720,7 +720,7 @@ func runChildLaunch(t *testing.T, tc launchtest.ChildCase, tool, source string, 
 	f.mu.Lock()
 	parent := tc.Caller(f.sessions[machine][0], tool, source, dir)
 	before := len(f.starts)
-	f.sessions[machine][0], f.startReply = parent, tc.Reply
+	f.sessions[machine][0], f.startReply, f.launcherList = parent, tc.Reply, tc.Launchers()
 	f.mu.Unlock()
 	if source == "wake" {
 		s.noteExternalWatchWake(machine, sid, "wake", time.Now(), time.Now())

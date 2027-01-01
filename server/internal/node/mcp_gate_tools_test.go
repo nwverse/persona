@@ -315,6 +315,7 @@ type mcpGateProxyRig struct {
 }
 
 func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule) *mcpGateProxyRig {
+	saveAndRestoreNodeLauncherState(t)
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no peer process here")
@@ -333,7 +334,7 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 
 	rig := &mcpGateProxyRig{
@@ -500,7 +501,7 @@ func (r *mcpGateProxyRig) lastSent() proto.LarkSent {
 }
 
 func (r *mcpGateProxyRig) grantsCount() int {
-	gp := r.n.gates()
+	gp := r.n.commandLink().Proxy()
 	return len(gp.Pending())
 }
 
