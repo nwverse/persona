@@ -238,3 +238,39 @@ func TestMixedMaintenanceAdmissionDoesNotHoldDiskForCallbacks(t *testing.T) {
 	}
 	tool.unlock()
 }
+
+type diskBusyHost struct {
+	Host
+	started chan context.Context
+}
+
+func (h diskBusyHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
+	h.started <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestProjectBusyQueryDoesNotHoldDiskAndReceivesCancellation(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	e.Model = nil
+	h := diskBusyHost{Host: c.host, started: make(chan context.Context, 1)}
+	c.host = h
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		c.kbProjectUpkeep(ctx, e, &kbProjectScans{links: time.Now()})
+	}()
+	queryCtx := waitDiskSignal(t, h.started)
+	if deadline, ok := queryCtx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+		t.Fatal("project busy query has no bounded deadline")
+	}
+	tool.lock()
+	cancel()
+	waitDiskSignal(t, ended)
+	if !errors.Is(queryCtx.Err(), context.Canceled) {
+		t.Fatalf("project busy query cancellation = %v", queryCtx.Err())
+	}
+	tool.unlock()
+}

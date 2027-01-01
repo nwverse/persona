@@ -324,7 +324,7 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			c.host.Logf("kb: compress %s: %v", chat.ID, err)
 		}
 	}
-	return false
+	return ctx.Err() != nil
 }
 
 type kbProjectScans struct {
@@ -347,11 +347,17 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 		defer session.End()
 		ctx = heavydisk.WithPhases(ctx, session)
 		more := false
+		var refreshErr error
 		c.guarded(ctx, func() {
-			n, err := e.RefreshProjectsWithError(ctx, kbRefreshProjectsMax)
-			more = err != nil || n >= kbRefreshProjectsMax
+			var n int
+			n, refreshErr = e.RefreshProjectsWithError(ctx, kbRefreshProjectsMax)
+			more = refreshErr != nil || n >= kbRefreshProjectsMax
 		})
 		if ctx.Err() != nil {
+			return
+		}
+		if refreshErr != nil {
+			scans.ran(now, true)
 			return
 		}
 		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
