@@ -11,12 +11,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/pelletier/go-toml/v2"
 )
 
 // The pure Codex source-rule suites now live in node/agentexec/modelswitch
@@ -29,7 +29,7 @@ func TestModelSourceLaunchKeepsCodexGuard(t *testing.T) {
 	const childEnv = "PERSONA_TEST_SOURCE_LAUNCH_GUARD"
 	if os.Getenv(childEnv) == "1" {
 		err := ModelSourceLaunch([]string{"codex", "--sandbox", "workspace-write"})
-		if rpcCode(err) != "codex_writable_symlink" {
+		if runtimeextras.RPCCode(err) != "codex_writable_symlink" {
 			t.Fatalf("source wrapper lost the native launch guard: %v", err)
 		}
 		return

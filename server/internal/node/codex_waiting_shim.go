@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,15 +16,20 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -110,7 +113,7 @@ func (n *Node) answerCodexStartDialog(ctx context.Context, pane, text string) bo
 	if keys == nil {
 		return false
 	}
-	_ = n.sendKeys(ctx, pane, keys...)
+	_ = n.paneIO().SendKeys(ctx, pane, keys...)
 	_ = sleepCtx(ctx, codexDialogPause)
 	return true
 }
@@ -215,47 +218,38 @@ type heldThread struct{ home, id, path string }
 // codexHeldThreads scans the Codex processes and the rollouts they hold open.
 func (n *Node) codexHeldThreads() codexHeld {
 	held := codexHeld{byPane: map[string][]heldThread{}, owner: map[string]string{}}
-	var procs []codexProcess
+	var procs []codexdiscovery.Process
 	listed := true
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		scan, checked := n.codices.scan, n.codices.checked
-		n.codices.mu.Unlock()
-		switch {
-		case checked != nil:
-			procs, listed = checked()
-		case scan != nil:
-			procs = scan()
-		default:
-			procs, listed = scanCodexProcessesChecked()
-		}
+	if n.codexPool != nil {
+		procs, listed = n.codexPool.Scan()
+
 	}
-	var tuis []codexProcess
+	var tuis []codexdiscovery.Process
 	for _, p := range procs {
-		if p.endpoint == "" { // an app-server holds the threads of every client it serves
+		if p.Endpoint == "" { // an app-server holds the threads of every client it serves
 			tuis = append(tuis, p)
 		}
 	}
 	open, read := scanOpenRollouts(tuis)
 	held.ok = listed && read
 	for _, p := range tuis {
-		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
+		home := canonicalCodexHome(firstNonEmpty(p.Home, n.codexHome()), n.home)
 		var pane string
 		switch {
-		case p.pane != "":
+		case p.Pane != "":
 			if n.hosts != nil {
-				pane = n.herdrPaneIn(p.pane, p.herdrSession)
+				pane = n.herdrPaneIn(p.Pane, p.HerdrSession)
 			} else {
-				pane = p.pane
+				pane = p.Pane
 			}
-		case p.herdrCore != "":
-			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.herdrCore}.String()
-		case p.ternPane != "":
-			pane = host.PaneRef{Kind: host.Tern, ID: p.ternPane}.String()
-		case p.orcaPane != "":
-			pane = host.PaneRef{Kind: host.Orca, ID: p.orcaPane}.String()
+		case p.HerdrCore != "":
+			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.HerdrCore}.String()
+		case p.TernPane != "":
+			pane = host.PaneRef{Kind: host.Tern, ID: p.TernPane}.String()
+		case p.OrcaPane != "":
+			pane = host.PaneRef{Kind: host.Orca, ID: p.OrcaPane}.String()
 		}
-		for _, path := range open[p.pid] {
+		for _, path := range open[p.PID] {
 			if !codexdesktop.PathWithin(path, home) {
 				continue
 			}
@@ -263,9 +257,9 @@ func (n *Node) codexHeldThreads() codexHeld {
 			if thread == "" || metaOf(home, path).sub {
 				continue
 			}
-			id := n.codexPublicID(home, thread)
-			if n.herdrSessionBlocked(p.herdrSession) && !n.isAssistantSession(id) && !n.listPolicy.KeepHas(id) {
-				n.noteHerdrSessionID(id, p.herdrSession)
+			id := n.codexPool.PublicID(home, thread)
+			if n.herdrSessionBlocked(p.HerdrSession) && !n.isAssistantSession(id) && !n.listPolicy.KeepHas(id) {
+				n.noteHerdrSessionID(id, p.HerdrSession)
 				continue
 			}
 			held.owner[id] = pane
@@ -310,12 +304,12 @@ func (n *Node) newCodexThreads(w *panes.Wait, held codexHeld) []newThread {
 // registered, only when a rule asks.
 func (n *Node) recentCodexThreads(pane string) iter.Seq[codexask.LazyThread] {
 	return func(yield func(codexask.LazyThread) bool) {
-		scanBy := time.Now().Add(n.codexHomeListBudget())
+		scanBy := time.Now().Add(n.CodexHomeListBudget())
 		for _, home := range n.codexRolloutHomes(pane) {
 			for _, r := range n.firstMessageRollouts(home, scanBy) {
 				if !yield(codexask.NewLazyThread(r.cwd, r.mtime, r.sub,
 					func() (time.Time, string) { return codexThreadStart(r.path) },
-					func() string { return n.codexPublicID(home, r.id) })) {
+					func() string { return n.codexPool.PublicID(home, r.id) })) {
 					return
 				}
 			}
@@ -359,7 +353,7 @@ func (n *Node) codexTitleThread(home string, a host.Agent) string {
 	if len(found) != 1 {
 		return ""
 	}
-	return n.codexPublicID(home, found[0])
+	return n.codexPool.PublicID(home, found[0])
 }
 
 // lookForCodexThreads looks for the waiting rows' threads every `every` (codexWaitTick, read by the caller) until none
@@ -477,7 +471,7 @@ func (n *Node) codexWaitGone(ctx context.Context, w *panes.Wait) bool {
 		look.missing = 0
 		return false
 	}
-	if a, err := n.paneAgent(ctx, w.Pane()); err == nil && a != nil && a.Agent == "codex" {
+	if a, err := n.paneIO().PaneAgent(ctx, w.Pane()); err == nil && a != nil && a.Agent == "codex" {
 		look.missing = 0
 		return false
 	}
@@ -613,10 +607,10 @@ func (n *Node) attachCodexWait(ctx context.Context, w *panes.Wait, thread, how s
 // which case the row stays until rule 1 or 2 knows it.
 func (n *Node) sendFirstCodex(ctx context.Context, w *panes.Wait, text string, images []proto.Image) (*proto.Session, error) {
 	if len(images) > 0 {
-		return nil, refusal("codex_first_text", "Codex 的第一条消息只能是文字：去掉图片或文件再发，这次什么都没输入。", nil)
+		return nil, sessionexec.Refusal("codex_first_text", "Codex 的第一条消息只能是文字：去掉图片或文件再发，这次什么都没输入。", nil)
 	}
 	if strings.TrimSpace(text) == "" {
-		return nil, refusal("codex_first_text", "第一条消息是空的，这次什么都没输入。", nil)
+		return nil, sessionexec.Refusal("codex_first_text", "第一条消息是空的，这次什么都没输入。", nil)
 	}
 	if err := n.codexBoxFor(ctx, w.Pane()); err != nil {
 		return nil, err
@@ -663,7 +657,7 @@ func (n *Node) waitFirstThread(ctx context.Context, w *panes.Wait, text string, 
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
-			return "", "", uncertain(ctx.Err())
+			return "", "", sessionexec.Uncertain(ctx.Err())
 		case <-time.After(codexStartPoll):
 		}
 		if n.panes.View().WaitByID(w.ID()) != w { // attached meanwhile (the look found it first)
@@ -710,7 +704,7 @@ func (n *Node) codexBoxFor(ctx context.Context, pane string) error {
 				switch s.View {
 				case screen.CodexComposer:
 					if s.Draft != "" {
-						return refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), map[string]any{"draft": s.Draft})
+						return sessionexec.Refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), map[string]any{"draft": s.Draft})
 					}
 					if !codexLoadingRE.MatchString(text) && !codexBusyStarting(text) {
 						return nil
@@ -723,7 +717,7 @@ func (n *Node) codexBoxFor(ctx context.Context, pane string) error {
 			}
 		}
 		if time.Now().After(deadline) {
-			return refusal("codex_not_ready", "电脑上的 Codex 还没到输入框（还在加载，或开着别的界面），这次什么都没输入。", nil)
+			return sessionexec.Refusal("codex_not_ready", "电脑上的 Codex 还没到输入框（还在加载，或开着别的界面），这次什么都没输入。", nil)
 		}
 		select {
 		case <-ctx.Done():
@@ -746,9 +740,9 @@ func (n *Node) codexWaitCalls(method, id string, userInputs bool) (any, error, b
 	case "session.item", "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.modes", "session.queue.edit", "session.queue.send_now", "session.fork":
-		return nil, refusal("codex_waiting", "Codex 还没收到第一条消息：这个操作要等它有了会话", nil), true
+		return nil, sessionexec.Refusal("codex_waiting", "Codex 还没收到第一条消息：这个操作要等它有了会话", nil), true
 	}
 	return nil, nil, false
 }
@@ -757,7 +751,7 @@ func (n *Node) codexWaitCalls(method, id string, userInputs bool) (any, error, b
 // session of the thread it began ("session", left out when it could not be told apart). The apps' echo of the
 // message is the thread's: its first line carries the client_msg_id as a message to the thread would (echo.go).
 func (n *Node) sendFirstCodexCall(ctx context.Context, w *panes.Wait, params json.RawMessage, text string, images []proto.Image) (any, error) {
-	var opts sendOpts
+	var opts inputwire.SendOptions
 	_ = json.Unmarshal(params, &opts)
 	var meta struct {
 		Source *proto.MessageSource `json:"message_source"`
@@ -765,10 +759,10 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *panes.Wait, params jso
 	_ = json.Unmarshal(params, &meta)
 	var s *proto.Session
 	sent := time.Now()
-	err := n.execution().Deliveries().Once(opts.ClientMsgID, func() error {
+	err := n.execution().Deliveries().Once(string(opts.ClientMsgID), func() error {
 		// One first message at a time (two phones, a quick second tap): the second finds the thread the first began
 		// and goes to it as any message does.
-		unlock, err := n.inputTurn(ctx, w.ID())
+		unlock, err := n.execution().InputTurn(ctx, w.ID(), &n.starts, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -776,11 +770,11 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *panes.Wait, params jso
 		if n.panes.View().WaitByID(w.ID()) != w {
 			thread := n.panes.View().Attached(w.ID())
 			if thread == "" {
-				return n.stoppedRefusal(w.ID()) // Codex left its tab before a first message
+				return termflow.StoppedRefusal(w.ID()) // Codex left its tab before a first message
 			}
 			// as session.send to the thread: its echo counted from where its transcript is now (node.go)
-			if err := n.sendWithEcho(thread, opts.ClientMsgID, text, len(images), n.echoBase(thread), meta.Source, nil, func() error {
-				return n.send(ctx, thread, text, images, opts)
+			if err := n.sendWithEcho(thread, string(opts.ClientMsgID), text, len(images), n.echoBase(thread), meta.Source, nil, func() error {
+				return n.sender().Send(ctx, thread, text, images, opts)
 			}); err != nil {
 				return err
 			}
@@ -788,7 +782,7 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *panes.Wait, params jso
 			return nil
 		}
 		if sessionexec.IsExitCommand(text) && len(images) == 0 { // "/exit": Codex quits as any agent's would, nothing typed (control.go)
-			return n.exitAgent(ctx, w.ID())
+			return n.stops().Exit(ctx, w.ID())
 		}
 		s, err = n.sendFirstCodex(ctx, w, text, images)
 		return err
@@ -799,8 +793,8 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *panes.Wait, params jso
 	out := map[string]any{"ok": true}
 	if s != nil && s.SessionID != w.ID() {
 		out["session"] = s
-		if opts.ClientMsgID != "" && n.echoes.Expect(transcriptindex.EchoRecord{SessionID: s.SessionID, ClientMsgID: opts.ClientMsgID, Text: text, Source: meta.Source, SentAt: sent}) {
-			if cur, ok := n.echoes.Record(s.SessionID, opts.ClientMsgID); ok {
+		if string(opts.ClientMsgID) != "" && n.echoes.Expect(transcriptindex.EchoRecord{SessionID: s.SessionID, ClientMsgID: string(opts.ClientMsgID), Text: text, Source: meta.Source, SentAt: sent}) {
+			if cur, ok := n.echoes.Record(s.SessionID, string(opts.ClientMsgID)); ok {
 				n.notifyEcho(cur)
 			}
 		}

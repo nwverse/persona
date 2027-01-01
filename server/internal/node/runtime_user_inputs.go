@@ -46,7 +46,7 @@ func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeConn, label 
 		return proto.UserInputIndex{}, runtimeextras.ErrRuntimeQuarantined(label)
 	}
 	isDesktop := isAgyDesktopSessionID(p.SessionID)
-	dctx := runtimeDispatchFrom(ctx)
+	dctx := runtimeextras.RuntimeDispatchFrom(ctx)
 	expectGen, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, dctx)
 	if err != nil {
 		return proto.UserInputIndex{}, err
@@ -72,7 +72,7 @@ func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeConn, label 
 		var out json.RawMessage
 		err := h.peer.Call(cctx, "session.items", req, &out)
 		if err != nil {
-			if !isRPCError(err) {
+			if !runtimeextras.IsRPCError(err) {
 				err = fmt.Errorf("%s: %w", label, err)
 			}
 			return nil, err

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 
@@ -16,6 +17,14 @@ nonisolated enum CompactFloatingChromeMetrics {
     /// Clearance above the oldest message when scrolled to the very top of the transcript, keeping the first
     /// line readable below the top-left capsule while letting messages scroll edge-to-edge past it.
     static let topScrollRoom: CGFloat = Theme.Size.avatarXL
+
+    /// Clearance above the oldest message in compact floating mode:
+    /// - Ordinary compact iPhone (`hasVerticalRail == false`): full `topScrollRoom` (`48 pt`) to clear the top-left capsule;
+    /// - Folded iPhone Duo (`hasVerticalRail == true`): modest `Theme.Space.s` (`8 pt`) breathing room because the
+    ///   controls live in the vertical side rail instead of the top-left corner.
+    static func topScrollRoom(hasVerticalRail: Bool) -> CGFloat {
+        hasVerticalRail ? Theme.Space.s : topScrollRoom
+    }
 
     /// Clearance below the newest message when scrolled to the bottom of the transcript in collapsed floating mode,
     /// so the latest reply rests cleanly above the bottom-right floating capsule and home indicator.
@@ -35,6 +44,7 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
     var isChatPane: Bool = true
     var isPickMode: Bool = false
     var isSideBars: Bool = false
+    var hasFoldedDuoRail: Bool = false
 
     var isFocused: Bool = false
     var hasDraft: Bool = false
@@ -54,7 +64,7 @@ nonisolated struct CompactFloatingChromeInputs: Equatable, Sendable {
             && !isHostedSheet
             && isChatPane
             && !isPickMode
-            && !isSideBars
+            && (!isSideBars || hasFoldedDuoRail)
     }
 
     var canCollapse: Bool { isEligible && !mustStayExpanded }
@@ -163,6 +173,75 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
     @MainActor static func showsOfflineConnectionButton(connection: ConnectionStatus.Phase) -> Bool {
         connection != .online
     }
+
+    /// Pure gating helper for the compact floating top-bar / folded-rail Session Info shortcut on Agent chats:
+    /// appears when online and the `.overview` header placement is `.pinned` (its iPhone default); `.more`
+    /// keeps Session Overview inside `•••` More and `.hidden` omits it from both.
+    @MainActor static func showsCompactOverviewShortcut(
+        connection: ConnectionStatus.Phase,
+        placements: AppleShellPlacements
+    ) -> Bool {
+        connection == .online && placements.effectiveHeaderVisibility(.overview) == .pinned
+    }
+
+    /// Pure gating helper for the compact floating bottom-capsule Terminal shortcut: requires an Agent
+    /// chat with terminal capability and an effective header visibility of `.pinned`.
+    static func showsCompactTerminalShortcut(
+        isAgentChat: Bool,
+        canTerminal: Bool,
+        placements: AppleShellPlacements
+    ) -> Bool {
+        isAgentChat && canTerminal && placements.effectiveHeaderVisibility(.terminal) == .pinned
+    }
+}
+
+/// Posture gate and vertical alignment geometry for migrating `CompactFloatingChrome` top controls from
+/// the top-left corner capsule into the vertical side rail, strictly scoped to iPhone Duo's folded cover screen.
+nonisolated enum CompactFloatingFoldedRailLayout {
+    /// Strict activation gate: requires `CompactFloatingChrome` enabled AND `DuoFoldedCodexDrawerLayout.isActive(...)`
+    /// (folded iPhone Duo cover screen only). Always `false` on ordinary compact iPhones, unfolded Duo (portrait or
+    /// landscape), iPad, macOS, visionOS, and default non-floating mode.
+    static func isActive(
+        preferenceEnabled: Bool,
+        isPhone: Bool,
+        isCompactWidth: Bool,
+        railEdge: HorizontalEdge?,
+        windowWidth: CGFloat? = nil
+    ) -> Bool {
+        guard preferenceEnabled else { return false }
+        return DuoFoldedCodexDrawerLayout.isActive(
+            isPhone: isPhone,
+            isCompactWidth: isCompactWidth,
+            railEdge: railEdge,
+            windowWidth: windowWidth
+        )
+    }
+
+    /// Local top padding inside a page container padded by `containerTopPad` so the closed-state
+    /// vertical rail aligns pixel-for-pixel with `DuoFoldedCodexRailOverlay` at
+    /// `TabSwitchLayout.systemBarTop(windowWidth:)`, staying clear of the Dynamic Island and clock/battery ring.
+    static func topOffset(windowWidth: CGFloat, containerTopPad: CGFloat) -> CGFloat {
+        let topMin = DuoFoldedCodexDrawerLayout.railTopClearance(windowWidth: windowWidth)
+        guard containerTopPad.isFinite, containerTopPad >= 0 else { return topMin }
+        return max(0, topMin - containerTopPad)
+    }
+
+    /// Top padding applied by `AssistantDrawerLayout` above `page`.
+    /// When iPhone Duo's folded cover screen runs in compact floating vertical-rail mode (`foldedCompactRail == true`),
+    /// no horizontal top bar sits over the page, so the page starts flush at `0` (letting scrolled chat bubbles pass
+    /// cleanly to the physical top edge without a hard 24 pt clip band) while `duoFoldedCodexTopPad` receives `0` so
+    /// `topOffset(windowWidth:containerTopPad:)` keeps the closed vertical rail aligned pixel-for-pixel with
+    /// `DuoFoldedCodexRailOverlay` at `174 pt`. Classic non-compact mode, ordinary iPhones, and unfolded postures
+    /// preserve `SplitTopPadState.pad(...)` unchanged.
+    static func pageTopPad(
+        sideBars: Bool,
+        ownSafeTop: CGFloat,
+        minimum: CGFloat = SplitTopPadState.minimum,
+        foldedCompactRail: Bool
+    ) -> CGFloat {
+        guard !foldedCompactRail else { return 0 }
+        return SplitTopPadState.pad(sideBars: sideBars, listSafeTop: 0, own: ownSafeTop, minimum: minimum)
+    }
 }
 
 #if os(iOS)
@@ -219,6 +298,39 @@ struct CompactFloatingFocus: ViewModifier {
             guard let controller, let request, await controller.focusAfterExpansion(request) else { return }
             focus()
         }
+    }
+}
+
+/// Observe the attach request here so submitting and consuming it do not rebuild the composer.
+/// Keeps `pendingAttachRequest` alive across the expansion settle delay so `.task(id:)` never self-cancels.
+struct CompactFloatingAttach: ViewModifier {
+    let controller: CompactFloatingController?
+    let open: () -> Void
+
+    func body(content: Content) -> some View {
+        let request = controller?.pendingAttachRequest
+        content.task(id: request) {
+            guard let controller, let request, await controller.attachAfterExpansion(request) else { return }
+            open()
+        }
+    }
+}
+
+/// Snapshot of draft and attachment presence used to keep `CompactFloatingController` synchronized across
+/// live edits and in-place conversation switches.
+nonisolated struct CompactFloatingDraftPresence: Equatable, Sendable {
+    var hasDraft: Bool
+    var hasAttachments: Bool
+
+    @MainActor static func read(for key: SessionKey, in model: AppModel) -> Self {
+        let draftEmpty = model.draftState(key).isEmpty
+        let held = model.composerAttachments(key)
+        let hasAttachments = !held.images.isEmpty
+            || !held.files.items.isEmpty
+            || !held.videos.items.isEmpty
+            || !(model.composerContexts[key]?.isEmpty ?? true)
+            || !(model.composerComments[key]?.isEmpty ?? true)
+        return Self(hasDraft: !draftEmpty, hasAttachments: hasAttachments)
     }
 }
 
@@ -285,6 +397,17 @@ struct CompactFloatingFocus: ViewModifier {
         return !Task.isCancelled && takeFocus(id)
     }
 
+    /// Keep the attach request alive across the expansion settle delay so SwiftUI's `.task(id:)`
+    /// does not cancel itself before opening Photos or Files; consume only after the wait succeeds.
+    func attachAfterExpansion(
+        _ id: UUID,
+        wait: @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(60)) }
+    ) async -> Bool {
+        guard pendingAttachRequest == id else { return false }
+        await wait()
+        return !Task.isCancelled && takeAttach(id)
+    }
+
     func takeFocus(_ id: UUID) -> Bool {
         guard pendingFocusRequest == id else { return false }
         pendingFocusRequest = nil
@@ -303,10 +426,10 @@ struct CompactFloatingFocus: ViewModifier {
         return true
     }
 
-    func resetForConversationSwitch() {
+    func resetForConversationSwitch(hasDraft: Bool = false, hasAttachments: Bool = false) {
         state.collapseImmediately()
-        hasDraft = false
-        hasAttachments = false
+        self.hasDraft = hasDraft
+        self.hasAttachments = hasAttachments
         isDictating = false
         isAttachPresented = false
         pendingFocusRequest = nil
@@ -315,7 +438,101 @@ struct CompactFloatingFocus: ViewModifier {
     }
 }
 
-// MARK: - Top-Left Minimalist Floating Capsule
+// MARK: - Top-Left Minimalist Floating Capsule & Folded Duo Vertical Rail
+
+extension EnvironmentValues {
+    /// True inside `CompactFloatingFoldedRail` on folded iPhone Duo so shared compact-floating controls scale to
+    /// 48 pt vertical rail targets (`Theme.Shell.systemBarItem`) without duplicating button or menu declarations.
+    @Entry var compactFloatingVerticalRail = false
+}
+
+/// Hosts compact floating top controls in either:
+/// - `CompactFloatingFoldedRail` on the vertical side rail (strictly iPhone Duo folded cover screen), or
+/// - `CompactFloatingTopCapsule` in the top-leading corner (ordinary compact iPhone, unchanged).
+struct CompactFloatingTopChrome<Primary: View, Actions: View>: View {
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    var leadingInset: CGFloat
+    var hasPrimary: Bool = true
+    @ViewBuilder var primary: () -> Primary
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        if let edge = duoFoldedCodexEdge,
+           CompactFloatingFoldedRailLayout.isActive(
+               preferenceEnabled: true,
+               isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+               isCompactWidth: horizontalSizeClass == .compact,
+               railEdge: edge
+           ) {
+            CompactFloatingFoldedRail(edge: edge, hasPrimary: hasPrimary, primary: primary, actions: actions)
+        } else {
+            CompactFloatingTopCapsule {
+                if hasPrimary { primary() }
+                actions()
+            }
+            .padding(.leading, leadingInset)
+            .padding(.top, AssistantTopBar.topInset)
+        }
+    }
+}
+
+/// Vertical Liquid Glass control rail rendered on iPhone Duo's folded cover screen under `CompactFloatingChrome`.
+/// Aligned to `TabSwitchLayout.systemBarTop(windowWidth:)` and `TabSwitchLayout.sideColumn(inset:)` so the primary
+/// menu button (`≡` / Back) and secondary action group (`...`, offline status, Session Info) sit directly beneath the
+/// Dynamic Island + clock/battery ring and morph smoothly in place into `DuoFoldedCodexRailOverlay` via
+/// `ShellRailDrawerFade`.
+struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
+    @Environment(\.duoFoldedCodexTopPad) private var containerTopPad
+    let edge: HorizontalEdge
+    var hasPrimary: Bool = true
+    @ViewBuilder var primary: () -> Primary
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        GeometryReader { inside in
+            GeometryReader { whole in
+                let inset = max(0, whole.size.width - inside.size.width)
+                let column = DuoFoldedCodexDrawerLayout.railColumnWidth(inset: inset)
+                let outerPad = DuoFoldedCodexDrawerLayout.railOuterPadding(inset: inset)
+                let topOffset = CompactFloatingFoldedRailLayout.topOffset(
+                    windowWidth: whole.size.width,
+                    containerTopPad: containerTopPad
+                )
+                VStack(spacing: Theme.Shell.systemBarBackGap) {
+                    if hasPrimary {
+                        railGroup { primary() }
+                    }
+                    railGroup { actions() }
+                }
+                .environment(\.compactFloatingVerticalRail, true)
+                .dynamicTypeSize(Theme.Shell.switchTypeSize)
+                .frame(width: column)
+                .padding(.top, topOffset)
+                .padding(.bottom, Theme.Shell.sideRailFoot)
+                .padding(edge == .trailing ? .trailing : .leading, outerPad)
+                .frame(
+                    maxWidth: .infinity,
+                    maxHeight: .infinity,
+                    alignment: edge == .trailing ? .topTrailing : .topLeading
+                )
+                .modifier(ShellRailDrawerFade())
+            }
+            .ignoresSafeArea(.container, edges: edge == .trailing ? .trailing : .leading)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("compact-floating-folded-rail")
+    }
+
+    private func railGroup<GroupContent: View>(@ViewBuilder _ content: () -> GroupContent) -> some View {
+        VStack(spacing: Theme.Shell.systemBarItemGap) {
+            content()
+        }
+        .scaledFrame(minWidth: Theme.Shell.systemBarItem, minHeight: Theme.Shell.systemBarItem)
+        .surface(interactive: true, in: .capsule)
+        .overlay(Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+    }
+}
 
 /// Compact top-left Liquid Glass capsule holding 2–4 circular icon controls.
 /// Sized strictly to its intrinsic width so trailing empty space never intercepts touches or scrolling.
@@ -337,84 +554,89 @@ struct CompactFloatingTopCapsule<Content: View>: View {
 }
 
 /// Minimalist circular icon label for `CompactFloatingTopCapsule` (no heavy inner disc so top-left and bottom-right
-/// Liquid Glass capsules share one cohesive airy aesthetic).
+/// Liquid Glass capsules share one cohesive airy aesthetic). Scales to 48 pt inside `CompactFloatingFoldedRail`.
 struct CompactFloatingTopIconLabel: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
     let symbol: String
     var tint: Color = .primary
     var font: Font = Theme.Font.secondaryMedium
 
     var body: some View {
-        ChromeCircleLabel(symbol: symbol, tint: tint, style: .bare, metrics: .compactFloating(font: font))
+        ChromeCircleLabel(symbol: symbol, tint: tint, style: .bare, metrics: verticalRail ? .compactFloatingRail() : .compactFloating(font: font))
     }
 }
 
 /// Minimalist two-stroke `HistoryMark` label for `CompactFloatingTopCapsule`, centered in the same
 /// `Theme.Size.wellM` bare circular well as `CompactFloatingTopIconLabel` (inside the 44 pt capsule) with
 /// vertical tap-target outset so its hit area stays >= 44 pt without overlapping sibling buttons or inflating
-/// the capsule height.
+/// the capsule height. Expands to 48 pt inside `CompactFloatingFoldedRail`.
 struct CompactFloatingHistoryMarkLabel: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
+
     var body: some View {
-        HistoryMark()
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
-            .contentShape(.circle)
-            .tapTargetOutset(.vertical)
+        if verticalRail {
+            HistoryMark()
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
+                .contentShape(.circle)
+        } else {
+            HistoryMark()
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
+                .contentShape(.circle)
+                .tapTargetOutset(.vertical)
+        }
     }
 }
 
 /// Compact red attention dot tucked neatly inside the top-left sidebar button when Agents or Inbox need the user;
 /// delegates to `SidebarWaitingBadge(style: .dot)`.
 struct CompactFloatingWaitingDot: View {
+    @Environment(\.compactFloatingVerticalRail) private var verticalRail
+
     var body: some View {
         SidebarWaitingBadge.dot()
+            .padding(verticalRail ? Theme.Space.xs : Theme.Space.flush)
     }
 }
 
-/// Offline-only connection status indicator for `CompactFloatingTopCapsule`.
-/// Renders nothing when online so the top-left capsule stays uncluttered; when offline or reconnecting,
-/// shows a caution offline icon that opens connection details.
+/// Connection status & optional Session Info control for `CompactFloatingTopCapsule` and `CompactFloatingFoldedRail`.
+/// Shows a caution offline icon (opening Connection Details) whenever `connection != .online`; when online and
+/// `showsOverview` is true (Agent chats with `.overview` pinned), renders a plain `Theme.Icon.info` button opening
+/// `SessionOverviewSheet`, matching `ChatView.infoTitleButton`.
 struct CompactFloatingOfflineStatus: View {
     @Environment(AppModel.self) private var model
     let connection: ConnectionStatus.Phase
     var id: String = "compact-floating-connection"
+    var showsOverview: Bool = false
+    var overviewID: String = "chat-top-info"
+    var onOverview: (() -> Void)? = nil
     let action: () -> Void
 
     var body: some View {
-        if CompactFloatingChromeState.showsOfflineConnectionButton(connection: connection) {
+        let isOffline = CompactFloatingChromeState.showsOfflineConnectionButton(connection: connection)
+        if isOffline || (showsOverview && onOverview != nil) {
             Button {
                 Haptics.tap()
-                action()
+                if isOffline {
+                    action()
+                } else {
+                    onOverview?()
+                }
             } label: {
                 CompactFloatingTopIconLabel(
-                    symbol: Theme.Icon.offline,
-                    tint: Theme.caution,
-                    font: Theme.Font.captionStrong
+                    symbol: isOffline ? Theme.Icon.offline : Theme.Icon.info,
+                    tint: isOffline ? Theme.caution : .primary,
+                    font: isOffline ? Theme.Font.captionStrong : Theme.Font.secondaryMedium
                 )
             }
             .chromeCircleControl(
-                label: ConnectionLabel.text(connection, hubRestarting: model.hubUpdate?.restarting == true),
-                id: id
+                label: isOffline
+                    ? ConnectionLabel.text(connection, hubRestarting: model.hubUpdate?.restarting == true)
+                    : String(localized: "Session Info"),
+                id: isOffline ? id : overviewID
             )
         }
-    }
-}
-
-/// Soft-tinted circular workspace shortcut button (e.g. Files on Agent chats) for the top-left capsule.
-struct CompactFloatingTintedCircleButton: View {
-    let symbol: String
-    let label: String
-    var id: String
-    var tint: Color = Theme.accent
-    let action: () -> Void
-
-    var body: some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            ChromeCircleLabel(symbol: symbol, tint: tint, style: .tinted, metrics: .compactFloatingTinted)
-        }
-        .chromeCircleControl(label: label, id: id)
     }
 }
 
@@ -543,30 +765,31 @@ struct CompactFloatingBottomCluster: View {
 /// Scoped background observer that keeps `CompactFloatingController` synchronized with draft & attachment presence
 /// without subscribing outer `ChatView.body` to per-keystroke edits (P5).
 struct CompactFloatingDraftObserver: View {
+    private struct Snapshot: Equatable {
+        var key: SessionKey
+        var presence: CompactFloatingDraftPresence
+    }
+
     @Environment(AppModel.self) private var model
     let key: SessionKey
     let controller: CompactFloatingController
     let onDraftOrAttachmentSettled: () -> Void
 
     var body: some View {
-        let draftEmpty = model.draftState(key).isEmpty
-        let held = model.composerAttachments(key)
-        let hasAttachments = !held.images.isEmpty
-            || !held.files.items.isEmpty
-            || !held.videos.items.isEmpty
-            || !(model.composerContexts[key]?.isEmpty ?? true)
-            || !(model.composerComments[key]?.isEmpty ?? true)
+        let snapshot = Snapshot(key: key, presence: .read(for: key, in: model))
         Color.clear
-            .onChange(of: !draftEmpty, initial: true) { _, hasDraft in
-                if controller.hasDraft != hasDraft {
-                    controller.hasDraft = hasDraft
-                    if !hasDraft { onDraftOrAttachmentSettled() }
+            .onChange(of: snapshot, initial: true) { old, next in
+                let sameKey = old.key == next.key
+                let draftChanged = controller.hasDraft != next.presence.hasDraft
+                let attachmentsChanged = controller.hasAttachments != next.presence.hasAttachments
+                if draftChanged {
+                    controller.hasDraft = next.presence.hasDraft
                 }
-            }
-            .onChange(of: hasAttachments, initial: true) { _, attached in
-                if controller.hasAttachments != attached {
-                    controller.hasAttachments = attached
-                    if !attached { onDraftOrAttachmentSettled() }
+                if attachmentsChanged {
+                    controller.hasAttachments = next.presence.hasAttachments
+                }
+                if sameKey && ((draftChanged && !next.presence.hasDraft) || (attachmentsChanged && !next.presence.hasAttachments)) {
+                    onDraftOrAttachmentSettled()
                 }
             }
     }

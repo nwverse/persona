@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -126,7 +127,7 @@ func (n *Node) sendWithEchoKeyOwned(storeKey string, OwnerSerial int, OwnerGen u
 	if err == nil {
 		n.echoes.AcceptOwned(storeKey, OwnerSerial, OwnerGen, clientMsgID)
 	}
-	if err == nil || fresh && maybeDelivered(err) {
+	if err == nil || fresh && sessionexec.MaybeDelivered(err) {
 		if cur, ok := n.echoes.RecordOwned(storeKey, OwnerSerial, OwnerGen, clientMsgID); ok {
 			n.notifyEcho(cur) // found already (a push ran meanwhile): the hub hears the line too
 		}
@@ -240,21 +241,21 @@ func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey str
 
 // sendUnseen checks the original attempt again after acquiring the input lock. Another send can start a turn while
 // this one waits for that lock.
-func (n *Node) sendUnseen(ctx context.Context, id, text string, images []proto.Image, opts sendOpts, previous transcriptindex.EchoRecord) error {
-	unlock, err := n.inputTurn(ctx, id)
+func (n *Node) sendUnseen(ctx context.Context, id, text string, images []proto.Image, opts inputwire.SendOptions, previous transcriptindex.EchoRecord) error {
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return echoUnconfirmed()
 	}
 	defer unlock()
-	check := n.readEcho(ctx, id, opts.ClientMsgID)
+	check := n.readEcho(ctx, id, string(opts.ClientMsgID))
 	if check.state == proto.EchoSeen {
 		return nil
 	}
 	if check.state != proto.EchoKnownUnseen || !check.record.SentAt.Equal(previous.SentAt) {
 		return echoUnconfirmed()
 	}
-	return n.sendWithEcho(id, opts.ClientMsgID, text, len(images), check.after, nil, &check.record, func() error {
-		return n.sendLocked(ctx, id, text, images, opts)
+	return n.sendWithEcho(id, string(opts.ClientMsgID), text, len(images), check.after, nil, &check.record, func() error {
+		return n.sender().SendLocked(ctx, id, text, images, opts)
 	})
 }
 

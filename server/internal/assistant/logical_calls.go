@@ -1225,7 +1225,9 @@ func (w historyWire) Epoch() string {
 
 func (w historyWire) PhysicalSameMachine(a, b string) bool { return w.physicalSameMachine(a, b) }
 
-func (w historyWire) PhysicalAliases(machine string) []string { return w.physicalAliases(machine) }
+func (w historyWire) PhysicalAliases(machine string) []string {
+	return w.Service.PhysicalAliases(machine)
+}
 
 func (w historyWire) PhysicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
 	return w.logicalHistory().PhysicalLogicalIndex(index, machine, session)

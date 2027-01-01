@@ -6,6 +6,7 @@
   "restore_unverified": "无法核实当前扩展或其权限。请在 Persona 服务器上安装官方扩展，并检查授权。",
   "restore_missing": "找不到原来的记录。请先核对备份，再继续操作。",
   "restore_changed": "安装或保留的数据已变化。请刷新设置，核对安装后再试。",
+  "mail_name_ambiguous": "当前有多个账户符合条件。请先在邮件中确认已登录的是同一账户，再重试。",
   "restore_occupied": "新安装已有数据，两份数据均未改动。请先备份并核对两份数据。",
   "reinstall_incompatible": "此版本无法使用卸载时保留的数据。数据仍然保留，请重装兼容版本后继续使用。",
   "secrets_unavailable": "此扩展的专用密钥暂不可用。",

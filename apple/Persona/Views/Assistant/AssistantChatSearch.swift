@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 
 /// Finding a Persona chat by what was said in it (#6284, docs/protocol/protocol.md "Assistant chat search (#6282)"): the

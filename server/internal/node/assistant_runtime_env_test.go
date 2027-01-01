@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,7 +93,7 @@ func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
 	if got := runtimeAssistantEnvironment(t, sends[0]); !maps.Equal(got, env) {
 		t.Fatalf("start and send environments differ:\nstart %q\nsend  %q", env, got)
 	}
-	bin := n.assistantBin(cwd)
+	bin := toolgate.AssistantBin(n.dir, n.home, cwd)
 	wantPath := bin + string(os.PathListSeparator) + os.Getenv("PATH")
 	if secgate.OpGuardActive(n.dir) {
 		wantPath = bin + string(os.PathListSeparator) + secgate.PrependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))

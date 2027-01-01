@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -40,7 +41,7 @@ func TestCodex175RateLimitRestingRefusalAndStaleAnswer(t *testing.T) {
 				}
 				return false
 			})
-			err := n.send(t.Context(), cxID, "Continue checking", nil, sendOpts{})
+			err := n.sender().Send(t.Context(), cxID, "Continue checking", nil, inputwire.SendOptions{})
 			code, data := refusalOf(t, err)
 			if code != screen.DialogOpen || data["dialog"] != "Approaching rate limits" || data["session_id"] != cxID || data["delivered"] != "none" || !strings.Contains(err.Error(), cxID) {
 				t.Fatalf("refusal: %v %v", err, data)

@@ -7,7 +7,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 )
 
 // The refusals on the Orca paths carry a code and the data the hub words them by in the reader's language (apierr,
@@ -15,7 +19,7 @@ import (
 // what they saw before.
 
 func TestUnsupportedIsCodedForTheHub(t *testing.T) {
-	err := unsupported(&bareHost{kind: host.Orca})
+	err := termhost.Unsupported(&bareHost{kind: host.Orca})
 	if !errors.Is(err, host.ErrUnsupported) || err.Error() != "unsupported: orca cannot do this" {
 		t.Fatalf("unsupported = %v", err)
 	}
@@ -38,9 +42,9 @@ func TestHostFailureKeepsWhatTheEngineSaid(t *testing.T) {
 		t.Fatalf("hostFailure lost what the engine's error matches: %v", err)
 	}
 	// A refusal the engine's call already coded says more: it stays as it is.
-	refused := refusal("orca_not_registered", i18n.T(i18n.Default, "rpc-errors.orca_not_registered"), nil)
-	if got := hostFailure(ctx, "terminal_open_failed", host.Mark(refused, host.ErrNotDelivered)); rpcCode(got) != "orca_not_registered" {
-		t.Fatalf("hostFailure over a coded refusal = %v (%s)", got, rpcCode(got))
+	refused := sessionexec.Refusal("orca_not_registered", i18n.T(i18n.Default, "rpc-errors.orca_not_registered"), nil)
+	if got := hostFailure(ctx, "terminal_open_failed", host.Mark(refused, host.ErrNotDelivered)); runtimeextras.RPCCode(got) != "orca_not_registered" {
+		t.Fatalf("hostFailure over a coded refusal = %v (%s)", got, runtimeextras.RPCCode(got))
 	}
 	// The words are the request's language when it has one.
 	en := hostFailure(i18n.With(ctx, i18n.En), "pane_split_failed", errors.New("orca: no split direction"))
@@ -55,14 +59,14 @@ func TestOrcaPathRefusalsCarryTheirReason(t *testing.T) {
 		code, reason string
 		words        string
 	}{
-		{noEngineRefusal(), engineMissing, engineNone, i18n.T(i18n.Default, "rpc-errors.engine_none")},
+		{termflow.NoEngineRefusal(), engineMissing, engineNone, i18n.T(i18n.Default, "rpc-errors.engine_none")},
 		{orca.TerminalChangedRefusal(), "agent_busy", "terminal_changed", i18n.T(i18n.En, "rpc-errors.agent_busy_terminal_changed")},
-		{shellOnlyRefusal(), notRunning, notRunningAgentExited, i18n.T(i18n.Default, "rpc-errors.not_running_agent_exited")},
-		{unreadBoxRefusal(), notDelivered, "screen_unreadable", i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable")},
+		{termflow.ShellOnlyRefusal(), termflow.NotRunning, termflow.NotRunningAgentExited, i18n.T(i18n.Default, "rpc-errors.not_running_agent_exited")},
+		{termflow.UnreadBoxRefusal(), termflow.NotDelivered, "screen_unreadable", i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable")},
 		{launchPreferencesRefusal("quoting"), "codex_launch_preferences", "quoting", i18n.T(i18n.En, "rpc-errors.codex_launch_preferences_quoting")},
 	} {
 		code, data := refusalOf(t, tc.err)
-		if code != tc.code || data["reason"] != tc.reason || data["delivered"] != deliveredNone || tc.err.Error() != tc.words {
+		if code != tc.code || data["reason"] != tc.reason || data["delivered"] != sessionexec.DeliveredNone || tc.err.Error() != tc.words {
 			t.Errorf("%s/%s: %s %v %q", tc.code, tc.reason, code, data, tc.err)
 		}
 	}

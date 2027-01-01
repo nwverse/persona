@@ -185,7 +185,7 @@ func (s *Service) delegateSince(ix proto.Interaction, forget func(), since time.
 	s.fleet.cards.Delegate(ix.ID)
 	shown := ix
 	shown.Delegating = true
-	s.show(shown)
+	s.ShowCard(shown)
 	go s.delegateNow(ix, forget, since)
 }
 

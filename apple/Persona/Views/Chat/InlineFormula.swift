@@ -365,15 +365,24 @@ private struct InlineFormulaSizeReload: ViewModifier {
 private struct FormulaBaselines: ViewModifier {
     @Environment(\.drawsFormulas) private var formulas
     @Environment(\.fileIconFolders) private var folders
+    @Environment(\.inlinePersonPills) private var personPillsContext
+    @Environment(\.displayScale) private var displayScale
+    @Environment(AppModel.self) private var app: AppModel?
     let content: MarkdownContent?
 
     func body(content label: Content) -> some View {
-        let words = folders != nil ? content.map { DrawnWords.of($0) } : nil
-        let icons = words.map { InlineFileIcons.icons(in: $0, folders: folders ?? []) } ?? [:]
+        let needsWords = folders != nil || personPillsContext != nil
+        let words = needsWords ? content.map { DrawnWords.of($0) } : nil
+        let icons = (folders != nil ? words.map { InlineFileIcons.icons(in: $0, folders: folders ?? []) } : nil) ?? [:]
+        let pills: [InlinePersonPillRun] = if let ctx = personPillsContext, let words {
+            InlinePersonPills.runs(in: words, people: ctx.people, displayScale: displayScale, origin: app?.api)
+        } else {
+            []
+        }
         if formulas { // one renderer for both: another would draw the block anew, its formulas gone for a moment
-            label.modifier(FormulaBaselinesSized(icons: icons, words: words ?? DrawnWords(text: "", links: [])))
-        } else if !icons.isEmpty {
-            label.textRenderer(InlineFileIconRenderer(icons: icons, words: words ?? DrawnWords(text: "", links: []), formulas: false))
+            label.modifier(FormulaBaselinesSized(icons: icons, personPills: pills, words: words ?? DrawnWords(text: "", links: [])))
+        } else if !icons.isEmpty || !pills.isEmpty {
+            label.textRenderer(InlineFileIconRenderer(icons: icons, personPills: pills, words: words ?? DrawnWords(text: "", links: []), formulas: false))
         } else {
             label
         }
@@ -382,6 +391,7 @@ private struct FormulaBaselines: ViewModifier {
 
 private struct FormulaBaselinesSized: ViewModifier {
     let icons: [Int: InlineFileIcon]
+    let personPills: [InlinePersonPillRun]
     let words: DrawnWords
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -389,6 +399,7 @@ private struct FormulaBaselinesSized: ViewModifier {
         label.textRenderer(
             InlineFileIconRenderer(
                 icons: icons,
+                personPills: personPills,
                 words: words,
                 formulas: true,
                 formulaPoints: RenderedText.points(for: typeSize)

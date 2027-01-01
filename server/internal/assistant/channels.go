@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 )
 
 // The channels (docs/extensions/channels.md): the ways of talking to Persona from a chat app — the Feishu bot (feishu*.go) and
@@ -60,7 +61,7 @@ func (h channelHost) Execute(ctx context.Context, r channelpace.Binding, d *chan
 	return h.s.executeChannelAdmission(ctx, r, d)
 }
 func (h channelHost) SendNotice(ctx context.Context, id, ref, text, replyTo string) error {
-	return h.s.channelSend(ctx, id, ref, text, channel.OutNote, replyTo)
+	return (channelPorts{h.s}).Send(ctx, id, ref, text, channel.OutNote, replyTo)
 }
 func (h channelHost) DefaultTags() channelbook.Tags { return channelTags{h.s} }
 func (h channelHost) Changed()                      { h.s.channelsChanged() }
@@ -94,4 +95,8 @@ func (s *Service) channelLoop(ctx context.Context) {
 		s.sweepChannelRuns()
 		s.channels().SettleWork(ctx, channelPorts{s}, channelPorts{s}.channelsApp)
 	}
+}
+
+func (s *Service) transferChannels(ctx context.Context, change func(context.Context) error) error {
+	return channelbook.WithTransfer(s.channels(), func() error { return change(larkhost.WithLayer(ctx, s.larkModule)) })
 }

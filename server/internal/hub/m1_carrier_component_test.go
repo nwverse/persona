@@ -107,7 +107,7 @@ func TestM1CarrierAndComponentWithoutAssistant(t *testing.T) {
 	requireNoError(t, err)
 	start(c.Run)
 	eventually(t, 4*time.Second, "carrier reported its machines", h.devicesUp)
-	requireEqual(t, h.machineOwner(machine), carrierID, "configured owner")
+	requireEqual(t, h.reg().MachineOwner(machine), carrierID, "configured owner")
 	requireEqual(t, h.busConnOf(carrierID).ident.Role, bus.RoleManager, "carrier role")
 
 	streamMore := make(chan struct{})
@@ -243,7 +243,7 @@ func TestM1CarrierAndComponentWithoutAssistant(t *testing.T) {
 		}
 	}
 	go func() { _ = node.Serve(ctx, line) }()
-	m := h.machineByID(machine)
+	m := h.reg().MachineByID(machine)
 	eventually(t, 4*time.Second, "carrier reported the online node", func() bool { return m.snapshot().Online })
 	for _, method := range []string{"ping", "file.copy", nodeproto.StopIfIdle} {
 		var reply map[string]string
@@ -256,7 +256,7 @@ func TestM1CarrierAndComponentWithoutAssistant(t *testing.T) {
 	requireNoError(t, node.Notify("sessions.revs", map[string]any{"revs": map[string]int{"test-session": 7}}))
 	nextAppEvent("revs")
 
-	caller := h.managerCaller(h.machineOwner(machine))
+	caller := h.managerCaller(h.reg().MachineOwner(machine))
 	choice := proto.EngineHostsOf(proto.EngineHerdr)
 	_, err = buswire.Call(ctx, caller, devicewire.EnginePutMethod, devicewire.MachineEngine{MachineID: machine, Choice: &choice})
 	requireNoError(t, err)

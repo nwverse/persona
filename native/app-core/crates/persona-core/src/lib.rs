@@ -5,6 +5,12 @@
 
 mod apple_text;
 mod compat;
+mod fold_input;
+mod markdown_syntax;
+mod projection_input;
+#[cfg(any(feature = "chat-search", feature = "session-search"))]
+mod search_card;
+mod todo;
 
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
@@ -12,10 +18,16 @@ pub mod agent_view_wire;
 pub mod answer;
 pub mod cache_format;
 pub mod cache_window;
+#[cfg(feature = "chat-search")]
+pub mod chat_search;
 pub mod continuity;
+pub mod deep_links;
 pub mod entries;
+pub mod fold_changes;
+pub mod fold_sources;
 #[rustfmt::skip]
 pub mod ids_wire;
+pub mod inbox;
 pub mod item;
 #[cfg(feature = "markdown")]
 pub mod markdown;
@@ -23,6 +35,7 @@ pub mod needs_you;
 pub mod recents;
 #[cfg(feature = "session-search")]
 pub mod session_search;
+pub mod sidebar_chats;
 pub mod sort;
 pub mod state;
 pub mod stream_chunks;
@@ -30,6 +43,7 @@ pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
 pub mod transport;
+pub mod triage;
 pub mod turns;
 pub mod viewed_images;
 pub mod wire_envelope;

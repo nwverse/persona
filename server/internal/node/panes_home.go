@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -217,6 +218,6 @@ func herdrMissing(ctx context.Context, err, startErr error) error {
 		reason = engineStartFailed
 	}
 	name := cmp.Or(proto.EngineNames[proto.EngineHerdr], proto.EngineHerdr)
-	return refusal(engineMissing, i18n.T(i18n.From(ctx), "rpc-errors.engine_"+reason, i18n.Args{"engine": name}),
+	return sessionexec.Refusal(engineMissing, i18n.T(i18n.From(ctx), "rpc-errors.engine_"+reason, i18n.Args{"engine": name}),
 		map[string]any{"detail": herdrMissingDetail(err, startErr), "engine": proto.EngineHerdr, "reason": reason})
 }

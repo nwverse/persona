@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,7 +17,7 @@ func keptByAQuestion(t *testing.T, n *Node, f *fakeHerdr, home string) {
 	n.shellAsk = 300 * time.Millisecond
 	newShellTab(f, "zsh")
 	f.setScreen("w1:p2", "[oh-my-zsh] Would you like to update? [Y/n] ")
-	if _, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude"}); rpcCode(err) != proto.CodeShellWaiting {
+	if _, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude"}); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 }
@@ -46,12 +47,12 @@ func TestStartKeysGoOnlyIntoAKeptTab(t *testing.T) {
 		{"a long text", map[string]any{"pane": "w1:p2", "text": strings.Repeat("y", 33)}, "too_large"},
 		{"too many keys", map[string]any{"pane": "w1:p2", "keys": []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}}, "too_large"},
 	} {
-		if _, err := request(t, n, "start.keys", tc.params); rpcCode(err) != tc.code {
+		if _, err := request(t, n, "start.keys", tc.params); runtimeextras.RPCCode(err) != tc.code {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
 	seedLiveAgent(n, "later", host.Agent{Agent: "claude", PaneID: "w1:p2"}) // an agent came up there after all
-	if _, err := request(t, n, "start.keys", map[string]any{"pane": "w1:p2", "keys": []string{"y"}}); rpcCode(err) != "start_tab_gone" {
+	if _, err := request(t, n, "start.keys", map[string]any{"pane": "w1:p2", "keys": []string{"y"}}); runtimeextras.RPCCode(err) != "start_tab_gone" {
 		t.Errorf("typed into an agent's pane: %v", err)
 	}
 }
@@ -101,7 +102,7 @@ func TestKeptTabIsClaimedOnce(t *testing.T) {
 		go func() {
 			<-start
 			c, err := n.claimKeptTab("w1:p2")
-			if c == nil && rpcCode(err) != "start_tab_taken" {
+			if c == nil && runtimeextras.RPCCode(err) != "start_tab_taken" {
 				t.Errorf("the second claim: %v", err)
 			}
 			got <- c

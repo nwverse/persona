@@ -11,6 +11,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,7 +30,7 @@ func startShortPrepared(t *testing.T, ft *fleetTest, id string, window time.Dura
 	ft.f.mu.Unlock()
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{Apply: apply})
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{Apply: apply})
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
@@ -121,7 +122,7 @@ func TestWaitingApprovalExpiresAfterTheWaitingWindow(t *testing.T) {
 				t.Errorf("terminal result = %q, want %q", result, want)
 			}
 		}
-		clarifyFlow.WaitOver(resolvePortFor(ft.s), p, waiting.PreparedGen()) // a repeated timer is not another terminal result
+		(approvaldurable.ClarifyFlow{}).WaitOver(resolvePortFor(ft.s), p, waiting.PreparedGen()) // a repeated timer is not another terminal result
 		ft.s.approvals.DeliverResults(journalPort(ft.s))
 		waitApprovalResult(t, ft, "ix_waiting_expiry")
 	})
@@ -137,7 +138,7 @@ func TestApprovalWithoutItsCallerExpiresAtItsWindow(t *testing.T) {
 			ToolName: "persona_settings", ExpiresAt: time.Now().Add(100 * time.Millisecond)}
 		done := make(chan preparedTestResult, 1)
 		go func() {
-			out, err := ft.s.waitPreparedCard(ctx, ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+			out, err := preparedFor(ft.s).Wait(ctx, ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 				return "unexpected", nil
 			}})
 			done <- preparedTestResult{out: out, err: err}

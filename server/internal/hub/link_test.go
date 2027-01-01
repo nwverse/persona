@@ -509,9 +509,8 @@ func TestLinkTellsWhatTheHubIsCalled(t *testing.T) {
 	h.cfg.Name = "家里"
 	h.sendLinkEndpoints() // as the admin page does when the name changes: the manager tells the links
 	eventually(t, 5*time.Second, "the manager has the new name", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), "家里")
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), "家里")
 	})
 	token, _ := linkToken(t, h, "laptop")
 	statuses, path, _ := runLink(t, linkConfig(h, srv, token), fakeResidentNode(t))
@@ -534,9 +533,8 @@ func TestLinkTellsItIsPending(t *testing.T) {
 	h, _, srv := newLinkHub(t)
 	h.setPendingLocal("laptop", time.Now(), true) // as markMachinePending does, without the database
 	eventually(t, 5*time.Second, "the manager has the pending computer", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), `"pending":["laptop"]`)
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"pending":["laptop"]`)
 	})
 	token, _ := linkToken(t, h, "laptop")
 	statuses, _, _ := runLink(t, linkConfig(h, srv, token), fakeResidentNode(t))
@@ -550,9 +548,8 @@ func TestLinkTellsItIsPending(t *testing.T) {
 	// Another computer pending: this link is not told it is.
 	h.setPendingLocal("elsewhere", time.Now(), true)
 	eventually(t, 5*time.Second, "the manager has the other pending computer", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), `"pending":["elsewhere"]`)
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"pending":["elsewhere"]`)
 	})
 	select {
 	case s := <-statuses:

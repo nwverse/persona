@@ -129,7 +129,7 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 		{"confirmed, the assistant's", func(*Hub) {}, true, false},
 		{"waiting to be confirmed", func(h *Hub) { h.setPendingLocal("box", time.Now(), true) }, false, true},
 		{"another manager's", func(h *Hub) {
-			_ = h.devices.owners.Transfer(context.Background(), nil, "box", "m-0c0c0c", "")
+			h.restoreOwner("box", "m-0c0c0c")
 		}, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -160,7 +160,7 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 
 			w := httptest.NewRecorder()
 			h.forwardHTTP(w, httptest.NewRequest("GET", "/api/v1/machines/box/launchers/claude/start-options", nil), assistantwire.AssistantID)
-			res := h.callAssistantTool(ctx, h.localMachine("box"), "", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/project","prompt":"go"}`))
+			res := h.callAssistantTool(ctx, h.reg().MachineByID("box"), "", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/project","prompt":"go"}`))
 			mu.Lock()
 			defer mu.Unlock()
 			options := w.Code == http.StatusOK && asked["session.start.options"] == 1
@@ -172,9 +172,9 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 			if !c.takes && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "machine_pending") || asked["session.start.options"]+asked["session.start"] != 0) {
 				t.Fatalf("refused unlike before: options %d %s, node asked %v", w.Code, w.Body, asked)
 			}
-			pending := slices.ContainsFunc(h.machineList(), func(m proto.Machine) bool { return m.ID == "box" && m.Trust == trustPending })
+			pending := slices.ContainsFunc(h.reg().MachineList(), func(m proto.Machine) bool { return m.ID == "box" && m.Trust == trustPending })
 			if pending != c.confirm {
-				t.Fatalf("the apps' list says pending %v, want %v: %+v", pending, c.confirm, h.machineList())
+				t.Fatalf("the apps' list says pending %v, want %v: %+v", pending, c.confirm, h.reg().MachineList())
 			}
 		})
 	}

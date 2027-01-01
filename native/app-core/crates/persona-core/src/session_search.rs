@@ -7,7 +7,6 @@
 mod document;
 mod markdown;
 mod model;
-mod record;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::state::{AgentState, utc_timestamp};
+use crate::projection_input::{Record, Time};
+use crate::state::AgentState;
 use document::Session;
-use record::Record;
 
 /// Pass the complete context with a single query, never the fixture's case list or expectations.
 /// Hub records may have additional fields; the projection envelope is closed.
@@ -62,18 +61,6 @@ struct Interaction {
     session_id: SessionID,
     folded_under: Option<SessionID>,
     folded_under_machine_id: Option<MachineID>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-struct Time(i128);
-
-impl TryFrom<String> for Time {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        utc_timestamp(&value).map(Self).ok_or("invalid RFC 3339 timestamp")
-    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -161,16 +148,18 @@ struct Query<'a> {
     empty: bool,
 }
 
+// ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
+fn web_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 impl<'a> Query<'a> {
     fn parse(raw: &'a str, now: Time) -> Self {
         let mut q = Self {
             empty: true,
             ..Self::default()
         };
-        for token in raw
-            .split(|c: char| c.is_whitespace() || c == '\u{feff}')
-            .filter(|t| !t.is_empty())
-        {
+        for token in raw.split(web_whitespace).filter(|t| !t.is_empty()) {
             q.empty = false;
             let Some((key, value)) = token.split_once(':').filter(|(_, v)| !v.is_empty()) else {
                 q.terms.push(token);
@@ -218,15 +207,7 @@ impl<'a> Query<'a> {
 // concatenated path keys, local collation, or the order the machines happened to report their rows.
 fn list_id(row: &Session) -> Result<String, &'static str> {
     let id = serde_json::to_string(&(&row.machine_id, &row.session_id)).map_err(|_| "invalid session key")?;
-    if !id.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
-        return Ok(id);
-    }
-    Ok(id
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
+    Ok(crate::projection_input::escape_json(id))
 }
 
 /// A rejected snapshot is distinct from a successful search with no hits (`[]`).

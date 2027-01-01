@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 @testable import Persona
+import PersonaWire
 import Testing
 
 /// The Persona page's conversation is stored before its observers are told (#2189). SwiftUI can draw a page while it is

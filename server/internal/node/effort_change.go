@@ -5,6 +5,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -26,7 +29,7 @@ func (p terminalEditPort) ProcessEffort(pid int) string {
 	return launchers.ProcessEnv(pid)[assistantEffortEnv]
 }
 func (p terminalEditPort) CheckEffortPane(ctx context.Context, pane string) error {
-	return p.n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true, boxByCaller: true})
+	return p.n.terminalInput().Check(ctx, pane, p.n.cli("claude"), inputwire.SendOptions{ReadBox: true, BoxByCaller: true})
 }
 func (p terminalEditPort) StrayPicker(ctx context.Context, pane string) (bool, error) {
 	return modelpool.CloseStrayPicker(ctx, effortKeys{p.n}, pane)
@@ -73,7 +76,7 @@ func (p terminalEditPort) DriveEffort(ctx context.Context, id, pane, effort stri
 func (p terminalEditPort) PaneDialogRefusal(ctx context.Context, pane string) error {
 	n := p.n
 	if s, err := n.readPane(ctx, pane, "visible", 60); err == nil && screen.DialogHead(screen.Plain(s)) != "" {
-		return dialogRefusal(screen.Plain(s))
+		return termflow.DialogRefusal(screen.Plain(s))
 	}
-	return refusal(screen.DialogOpen, dialogMessage, map[string]any{"delivered": "none"})
+	return sessionexec.Refusal(screen.DialogOpen, termflow.DialogMessage, map[string]any{"delivered": "none"})
 }

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Folded child rows for the open parent, keyed by full `SessionKey` so cross-machine children sharing a `sessionID`

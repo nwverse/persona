@@ -2,6 +2,7 @@ import PersonaKit
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 @MainActor struct ChatNewestGeometryTests {
     private func fixture(offset: CGFloat) -> (ChatPin, UIScrollView) {

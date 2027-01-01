@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"log"
 	"os"
@@ -64,7 +65,7 @@ func namedHerdr(t *testing.T, own *fakeHerdr) (*herdrHost, namedFakes) {
 // namedHost is a herdr host on the server at sock whose `herdr session list` says infos.
 func namedHost(sock string, infos []herdr.SessionInfo) *herdrHost {
 	c := &herdr.Client{Socket: sock}
-	return newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	return newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		return infos, nil
 	}})
 }
@@ -173,7 +174,7 @@ func TestHerdrHostWithoutNamedSessionsIsUnchanged(t *testing.T) {
 	if err != nil || len(l.Agents) != 1 || l.Agents[0].PaneID != "w4:p1" || l.Spaces[0].Label != "app" {
 		t.Fatalf("snapshot %+v, %v", l, err)
 	}
-	if _, err := h.Read(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "@build:w4:p1"}, host.ReadOpts{Source: "visible"}); !errors.Is(err, errNoSuchSession) {
+	if _, err := h.Read(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "@build:w4:p1"}, host.ReadOpts{Source: "visible"}); !errors.Is(err, classic.ErrNoSuchSession) {
 		t.Errorf("a pane of a session this host does not drive: %v", err)
 	}
 	if tr := f.trace("pane.read"); len(tr) != 0 {
@@ -297,7 +298,7 @@ func TestHerdrHostRoutesEachCallToItsSession(t *testing.T) {
 		t.Error("closing a build pane with the own server's tab: want an error")
 	}
 	for _, id := range []string{"@old:w4:p1", "@persona-1a2b3c4d:w4:p1", "@nope:w4:p1"} {
-		if err := h.SendKeys(ctx, host.PaneRef{Kind: host.Herdr, ID: id}, "esc"); !errors.Is(err, errNoSuchSession) {
+		if err := h.SendKeys(ctx, host.PaneRef{Kind: host.Herdr, ID: id}, "esc"); !errors.Is(err, classic.ErrNoSuchSession) {
 			t.Errorf("keys to %s: %v, want errNoSuchSession", id, err)
 		}
 	}
@@ -666,7 +667,7 @@ func TestHookPanesOfNamedSessions(t *testing.T) {
 	}
 	n.hosts = herdrHosts(&herdr.Client{Socket: "/tmp/x/h.sock", Session: "work"})
 	// A pane of the default server never resolves on such a node: it does not drive that server.
-	if err := n.sendKeys(context.Background(), "@default:w1:p1", "esc"); !errors.Is(err, errNoSuchSession) {
+	if err := n.paneIO().SendKeys(context.Background(), "@default:w1:p1", "esc"); !errors.Is(err, classic.ErrNoSuchSession) {
 		t.Errorf("keys to the default server from a node on another session: %v", err)
 	}
 }
@@ -695,16 +696,16 @@ func TestPaneOfPIDTellsSessionsApart(t *testing.T) {
 
 // A Codex process's pane carries its herdr session too, for the registry to write it as the host does.
 func TestCodexProcessKnowsItsHerdrSession(t *testing.T) {
-	p, ok := codexProcessArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SESSION=build\x00CODEX_HOME=/c\x00")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "build" {
+	p, ok := codexdiscovery.ParseArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SESSION=build\x00CODEX_HOME=/c\x00")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "build" {
 		t.Errorf("process %+v", p)
 	}
-	p, ok = codexProcessArgs(1, []string{"codex"}, "codex HERDR_PANE_ID=w4:p1 HERDR_SOCKET_PATH=/h/.config/herdr/sessions/review/herdr.sock")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "review" {
+	p, ok = codexdiscovery.ParseArgs(1, []string{"codex"}, "codex HERDR_PANE_ID=w4:p1 HERDR_SOCKET_PATH=/h/.config/herdr/sessions/review/herdr.sock")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "review" {
 		t.Errorf("ps process %+v", p)
 	}
-	p, ok = codexProcessArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SOCKET_PATH=/h/.config/herdr/herdr.sock\x00")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "" {
+	p, ok = codexdiscovery.ParseArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SOCKET_PATH=/h/.config/herdr/herdr.sock\x00")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "" {
 		t.Errorf("default server's process %+v", p)
 	}
 }
@@ -715,7 +716,7 @@ func TestNamedSessionsFollowHerdr(t *testing.T) {
 	var mu sync.Mutex
 	infos := []herdr.SessionInfo{{Name: "default", Default: true, Running: true, Socket: own.sock}}
 	c := &herdr.Client{Socket: own.sock}
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(infos), nil
@@ -754,7 +755,7 @@ func TestLookupWaitsForTheListOut(t *testing.T) {
 	entered := make(chan struct{})
 	blocked, release := context.WithCancel(context.Background())
 	defer release()
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		close(entered)
 		<-blocked.Done()
 		return []herdr.SessionInfo{{Name: "build", Running: true, Socket: bld.sock}}, nil
@@ -798,7 +799,7 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 	var mu sync.Mutex
 	infos := []herdr.SessionInfo{{Name: "default", Default: true, Running: true, Socket: own.sock}}
 	c := &herdr.Client{Socket: own.sock}
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(infos), nil
@@ -951,7 +952,7 @@ func TestReplayedNotifyNamesTheSessionOfAnOwnSessionPane(t *testing.T) {
 func TestWatchEndsWithTheOwnStreamWhileTheListIsSlow(t *testing.T) {
 	dead := filepath.Join(t.TempDir(), "none.sock") // nothing listens: the own stream ends at once
 	c := &herdr.Client{Socket: dead}
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(ctx context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(ctx context.Context) ([]herdr.SessionInfo, error) {
 		select {
 		case <-time.After(3 * time.Second):
 		case <-ctx.Done():

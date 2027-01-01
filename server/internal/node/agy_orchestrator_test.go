@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -60,7 +61,7 @@ func TestAgyOwnerSendPreservesOrchestratorChoice(t *testing.T) {
 			roles := &proto.OrchestratorConfig{Planner: "gemini-4-neon-xhigh", Executor: "gemini-4-hydrogen-medium"}
 			if _, err := nodeCall(t, n, "session.send", map[string]any{
 				"session_id": sid, "text": "Continue", "model": "gemini-4-neon-high", "orchestrator": roles,
-			}); rpcCode(err) != "orchestrator_requires_orchestrator_model" {
+			}); runtimeextras.RPCCode(err) != "orchestrator_requires_orchestrator_model" {
 				t.Fatalf("incompatible model error = %v", err)
 			}
 			choices := []struct {

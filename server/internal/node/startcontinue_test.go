@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +28,7 @@ func stuckAsyncStart(t *testing.T, n *Node, f *fakeHerdr, home, question string)
 		"launcher": "claude", "async": true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n.starts.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	_, s := n.starts.failed(startID)
@@ -102,7 +104,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 		t.Errorf("answered %+v", got)
 	}
 	waited := make(chan error, 1)
-	go func() { waited <- n.starts.wait(context.Background(), startID) }() // a message's turn (sendsafe.go)
+	go func() { waited <- n.starts.Wait(context.Background(), startID) }() // a message's turn (sendsafe.go)
 	select {
 	case err := <-waited:
 		if err != nil {
@@ -127,7 +129,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 	if bound != startID || kept {
 		t.Errorf("pane bound to %q, still kept %v", bound, kept)
 	}
-	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); rpcCode(err) != "start_not_waiting" {
+	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); runtimeextras.RPCCode(err) != "start_not_waiting" {
 		t.Errorf("a second answer: %v", err)
 	}
 }
@@ -148,7 +150,7 @@ func TestStartContinueRefusals(t *testing.T) {
 		{"text", startID, "yes", "choice_not_offered"},
 		{"another session", "0e000000-0000-4000-8000-0000000000bb", "n", "start_not_waiting"},
 	} {
-		if _, err := request(t, n, "start.continue", map[string]any{"session_id": tc.session, "choice": tc.choice}); rpcCode(err) != tc.code {
+		if _, err := request(t, n, "start.continue", map[string]any{"session_id": tc.session, "choice": tc.choice}); runtimeextras.RPCCode(err) != tc.code {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
@@ -158,7 +160,7 @@ func TestStartContinueRefusals(t *testing.T) {
 	n.keptStarts["w1:p2"] = k
 	n.mu.Unlock()
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" ")
-	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); rpcCode(err) != "start_tab_gone" {
+	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); runtimeextras.RPCCode(err) != "start_tab_gone" {
 		t.Errorf("an expired tab: %v", err)
 	}
 	if got := f.trace("pane.send_keys", "pane.send_text", "pane.send_input"); len(got) != 0 {
@@ -191,7 +193,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 		t.Errorf("answered %+v", got)
 	}
 	waited := make(chan error, 1)
-	go func() { waited <- n.starts.wait(context.Background(), startID) }()
+	go func() { waited <- n.starts.Wait(context.Background(), startID) }()
 	select {
 	case err := <-waited:
 		if err != nil {
@@ -220,7 +222,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 	if _, err := request(t, n2, "start.continue", map[string]any{"session_id": startID, "choice": "y"}); err != nil {
 		t.Fatalf("an answer to a question gone: %v", err)
 	}
-	if err := n2.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n2.starts.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("the start again: %v", err)
 	}
 	if _, s := n2.starts.failed(startID); s.StartErrorArgs["line"] != other || s.StartErrorArgs["choices"] != "y,n,enter" {
@@ -251,7 +253,7 @@ func TestStartContinueSingleKeyGetsNoEnterAfterItsEcho(t *testing.T) {
 	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "y"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.wait(t.Context(), startID); err != nil {
+	if err := n.starts.Wait(t.Context(), startID); err != nil {
 		t.Fatalf("the start again: %v", err)
 	}
 	if got := keysInto(f, "w1:p2"); !slices.Equal(got, []string{"y"}) {
@@ -276,7 +278,7 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 		"launcher": "claude", "async": true, "secret_ticket": ticket}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n.starts.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	_, s := n.starts.failed(startID)
@@ -284,7 +286,7 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 		t.Errorf("listed %v", args)
 	}
 	f.reset()
-	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); rpcCode(err) != proto.CodeSecretEnvGone {
+	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); runtimeextras.RPCCode(err) != proto.CodeSecretEnvGone {
 		t.Errorf("an answer: %v", err)
 	}
 	if got := f.trace("pane.send_keys", "pane.send_text", "pane.send_input"); len(got) != 0 {
@@ -305,7 +307,7 @@ func TestStartContinueNeverTypesIntoASecretPrompt(t *testing.T) {
 	}
 	f.reset()
 	for _, choice := range []string{"y", "enter", "yes", "no"} {
-		if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": choice}); rpcCode(err) != "choice_not_offered" {
+		if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": choice}); runtimeextras.RPCCode(err) != "choice_not_offered" {
 			t.Errorf("%s: %v", choice, err)
 		}
 	}
@@ -365,8 +367,8 @@ func TestFailedAsyncStartCanRestartUnderItsID(t *testing.T) {
 	if err := l.restart(startID, failed, &startRec{done: make(chan struct{})}); !errors.Is(err, errStartNotWaiting) {
 		t.Errorf("restarted a start still running: %v", err)
 	}
-	l.finish(startID, refusal(proto.CodeShellWaiting, "waiting", map[string]any{"line": "q?"}))
-	if err := l.wait(context.Background(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	l.finish(startID, sessionexec.Refusal(proto.CodeShellWaiting, "waiting", map[string]any{"line": "q?"}))
+	if err := l.Wait(context.Background(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("wait: %v", err)
 	}
 	if err := l.add(startID, &startRec{done: make(chan struct{})}); err == nil || !strings.Contains(err.Error(), "already starting") {
@@ -387,11 +389,11 @@ func TestFailedAsyncStartCanRestartUnderItsID(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := l.wait(ctx, startID); err == nil || rpcCode(err) != "" {
+	if err := l.Wait(ctx, startID); err == nil || runtimeextras.RPCCode(err) != "" {
 		t.Errorf("a message did not wait for the new start: %v", err)
 	}
 	l.finish(startID, nil)
-	if err := l.wait(context.Background(), startID); err != nil {
+	if err := l.Wait(context.Background(), startID); err != nil {
 		t.Errorf("after the new start: %v", err)
 	}
 }
@@ -410,7 +412,7 @@ func TestKeptTabStartFailsFastOnAnOpenQuestion(t *testing.T) {
 	n.shellAsk = 30 * time.Second // what a new tab's question would be waited for
 	began := time.Now()
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude", "in_pane": "w1:p2"})
-	if rpcCode(err) != proto.CodeShellWaiting {
+	if runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	if d := time.Since(began); d > 3*time.Second {
@@ -542,7 +544,7 @@ func TestStartAnswerRefusals(t *testing.T) {
 		{"a password", "w1:p2", passphrase, "enter", "choice_not_offered"},
 		{"a password's yes", "w1:p2", passphrase, "y", "choice_not_offered"},
 	} {
-		if err := answer(tc.pane, tc.line, tc.choice); rpcCode(err) != tc.code {
+		if err := answer(tc.pane, tc.line, tc.choice); runtimeextras.RPCCode(err) != tc.code {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
@@ -588,7 +590,7 @@ func TestStartAnswerRefusals(t *testing.T) {
 	k.until = time.Now().Add(-time.Second)
 	n.keptStarts["w1:p2"] = k
 	n.mu.Unlock()
-	if err := answer("w1:p2", passphrase, "cancel"); rpcCode(err) != "start_tab_gone" {
+	if err := answer("w1:p2", passphrase, "cancel"); runtimeextras.RPCCode(err) != "start_tab_gone" {
 		t.Errorf("an expired tab: %v", err)
 	}
 }

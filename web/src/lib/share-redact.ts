@@ -260,7 +260,7 @@ export function redactPlainText(text: string, options: RedactOptions): RedactRes
   return { text: parts.join(""), ...summarize(matches) };
 }
 
-const SKIP = "script, style, noscript, [data-redact-id]";
+const SKIP = "script, style, noscript, [data-redact-id], [data-person-pill] [aria-hidden='true'], [data-person-pill] [aria-hidden='']";
 const TEXT_BLOCK = "address, article, aside, blockquote, caption, dd, div, dl, dt, figure, figcaption, "
   + "h1, h2, h3, h4, h5, h6, li, main, p, pre, section, td, th, math, svg, annotation, .katex-html";
 const RUN_BOUNDARY = SKIP + ", br, hr, " + TEXT_BLOCK;

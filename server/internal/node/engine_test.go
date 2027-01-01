@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -30,7 +31,7 @@ func TestEngineHostsOfHerdrAreHerdrOnly(t *testing.T) {
 		t.Fatalf("host %T", hs[0])
 	}
 	hs = engineHosts(proto.EngineHerdrCore, nil)
-	if _, ok := hs[0].(*herdrCoreHost); len(hs) != 1 || !ok {
+	if _, ok := hs[0].(*termherdr.CoreHost); len(hs) != 1 || !ok {
 		t.Fatalf("herdr-core hosts %v", hs)
 	}
 	hs = engineHosts(proto.EngineHerdrBoth, nil)
@@ -40,7 +41,7 @@ func TestEngineHostsOfHerdrAreHerdrOnly(t *testing.T) {
 	if _, ok := hs[0].(*herdrHost); !ok {
 		t.Fatalf("the combined engine's first host is %T, want herdr (new sessions start there)", hs[0])
 	}
-	if _, ok := hs[1].(*herdrCoreHost); !ok {
+	if _, ok := hs[1].(*termherdr.CoreHost); !ok {
 		t.Fatalf("the combined engine's second host is %T, want herdr-core", hs[1])
 	}
 	if defaultHostKind(proto.EngineHerdrBoth) != host.Herdr || defaultHostKind(proto.EngineHerdrCore) != host.HerdrCore {

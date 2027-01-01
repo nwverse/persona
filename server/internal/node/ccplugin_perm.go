@@ -92,7 +92,7 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	cwd := cmp.Or(req.Cwd, claude.Cwd)
-	if n.sessionBlocked(sid, cwd) {
+	if n.Blocked(sid, cwd) {
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	wait := peer.ClampPollWait(req.WaitMS)
@@ -179,7 +179,7 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
 	}
-	if p := n.transcriptPath(sid); p != "" {
+	if p := n.TranscriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			m := n.meta(p, st)
 			ix.SessionTitle = m.title
@@ -226,9 +226,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 	switch in.ToolName {
 	case "ExitPlanMode":
 		n.prepareExitPlan(sid, in.ToolInput, &ix)
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, false
 		}
 		res, ok, err := n.ask(ctx, ix)
@@ -251,9 +251,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		if proto.HasDuplicateQuestionText(ix.Questions) {
 			return map[string]any{"behavior": "deny", "message": duplicateQuestionReason}, false
 		}
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, false
 		}
 		// If a fallback clq_ card is already published for this session, withdraw it synchronously before
@@ -292,9 +292,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 
 	default:
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, json.RawMessage(in.ToolInput))
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, false
 		}
 		res, ok, err := n.ask(ctx, ix)

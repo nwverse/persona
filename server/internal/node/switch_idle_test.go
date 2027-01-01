@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"net"
 	"os"
 	"path/filepath"
@@ -136,10 +137,10 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 func idleRestartNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	t.Helper()
 	n, f, home := restartedNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.stateReady, n.runtimes = make(chan struct{}), newRuntimeRegistry()
 	close(n.stateReady)
 	n.eng.botmuxSaid.Store(true)
@@ -201,7 +202,7 @@ func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
 	if err := n.RefreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
 		t.Fatalf("the strict inventory: %v, want it refused", err)
 	}
-	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true, false) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {
+	if n.localWorkspace().LaunchStopped(t.Context(), cwd, sidA, true, false) || n.workspaceHost().Refresh(t.Context()) == nil {
 		t.Fatal("a launch was called stopped, or a workspace removal went on")
 	}
 	if runtime.GOOS != "linux" {

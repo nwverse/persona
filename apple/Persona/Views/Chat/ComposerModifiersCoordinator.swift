@@ -193,16 +193,13 @@ struct ComposerPickersModifier: ViewModifier {
                 floatingController?.isAttachPresented = shown
             }
             .modifier(CompactFloatingFocus(controller: floatingController) { setFocused(true) })
-            .task(id: floatingController?.pendingAttachRequest) {
-                guard let floatingController, let id = floatingController.pendingAttachRequest else { return }
-                try? await Task.sleep(for: .milliseconds(60))
-                guard !Task.isCancelled, floatingController.takeAttach(id) else { return }
+            .modifier(CompactFloatingAttach(controller: floatingController) {
                 if let opener = attachOpener {
                     opener(.zero)
                 } else {
                     showPhotos = true
                 }
-            }
+            })
             .onChange(of: mentionOpen) { _, open in
                 if !open { mentionFilter = nil }
             }

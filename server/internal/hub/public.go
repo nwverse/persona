@@ -601,12 +601,12 @@ func addressNotLocal(addr string, interfaceAddrs func() ([]net.Addr, error)) (st
 var containerHost = lazyre.New(`^[0-9a-f]{12}([0-9a-f]{52})?$`)
 
 // hubName is what people see this hub as (docs/archive/operations/plan-hub-mesh.md 2.6; the link sends it to the Mac menu bar,
-// docs/operations/link.md): hub.json's name (as the admin UI last set it: configuredHubName, live); else defaultHubName.
+// docs/operations/link.md): hub.json's name (as the admin UI last set it: Admin.ConfiguredName, live); else defaultHubName.
 func (h *Hub) hubName() string {
 	if h.cfg == nil { // a bare hub in unit tests
 		return "hub"
 	}
-	if n := oneLine(h.configuredHubName()); n != "" {
+	if n := oneLine(h.adminCore().ConfiguredName()); n != "" {
 		return clip(n, 64)
 	}
 	return h.defaultHubName()

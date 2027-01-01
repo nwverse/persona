@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -34,7 +35,7 @@ func (n *Service) PrepareBranch(ctx context.Context, prep proto.WorktreePrepare,
 	}
 	// The path as the checkouts folder names it when it is that one (the hub's own preview of a task's checkout),
 	// else as a terminal here opens it.
-	shown := n.host.VisiblePath(at)
+	shown := localpath.VisiblePath(at, n.home)
 	if want := filepath.Join(prep.Path, herdr.WorktreeDirName(branch)); prep.Path != "" && realPath(want) == realPath(at) {
 		shown = want
 	}
@@ -55,7 +56,7 @@ func (n *Service) PrepareBranch(ctx context.Context, prep proto.WorktreePrepare,
 	if err := n.host.Refresh(ctx); err != nil {
 		return prep, unverified(err)
 	}
-	owner := n.host.CheckoutOwner(at)
+	owner := n.CheckoutOwner(at)
 	if owner != "" {
 		return prep, checkoutRefusal(ctx, proto.CodeCheckoutInUse, i18n.Args{"branch": branch, "path": shown, "owner": owner})
 	}

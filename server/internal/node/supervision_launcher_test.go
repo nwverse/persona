@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -139,7 +140,7 @@ func TestNodeAssistantInboxRuntimeReturnsLauncherIncompatible(t *testing.T) {
 	if err := json.Unmarshal(re.Data, &data); err != nil {
 		t.Fatalf("refusal data %s: %v", re.Data, err)
 	}
-	if data["delivered"] != deliveredNone || data["retryable"] != false || data["reason"] != "inbox_launcher_unsupported" {
+	if data["delivered"] != sessionexec.DeliveredNone || data["retryable"] != false || data["reason"] != "inbox_launcher_unsupported" {
 		t.Fatalf("unexpected runtime inbox refusal data: %+v", data)
 	}
 	if called {

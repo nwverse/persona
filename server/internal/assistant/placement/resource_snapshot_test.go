@@ -120,3 +120,60 @@ func TestRecordPlatformBrowserDesktop(t *testing.T) {
 		})
 	}
 }
+
+func TestSilentNodeNeverSampledFallback(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	reachable := assistantwire.Device{ID: "box", Reachable: true}
+	unreachable := assistantwire.Device{ID: "box", Online: true, Reachable: false}
+	for _, tc := range []struct {
+		name        string
+		d           assistantwire.Device
+		sample      *proto.MetricSample
+		connectedAt time.Time
+		wantStale   bool
+		wantSilent  time.Duration
+	}{
+		{
+			name:        "never sampled past threshold is silent",
+			d:           reachable,
+			connectedAt: now.Add(-5 * time.Minute),
+			wantStale:   true,
+			wantSilent:  5 * time.Minute,
+		},
+		{
+			name:        "never sampled within grace stays online",
+			d:           reachable,
+			connectedAt: now.Add(-1 * time.Minute),
+			wantStale:   false,
+			wantSilent:  1 * time.Minute,
+		},
+		{
+			name:       "never sampled without connectedAt is not judged",
+			d:          reachable,
+			wantStale:  false,
+			wantSilent: 0,
+		},
+		{
+			name:        "zero timestamp sample falls back to connectedAt",
+			d:           reachable,
+			sample:      &proto.MetricSample{},
+			connectedAt: now.Add(-4 * time.Minute),
+			wantStale:   true,
+			wantSilent:  4 * time.Minute,
+		},
+		{
+			name:        "unreachable node is not marked silent",
+			d:           unreachable,
+			connectedAt: now.Add(-10 * time.Minute),
+			wantStale:   false,
+			wantSilent:  0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stale, silent := SilentNode(tc.d, tc.sample, tc.connectedAt, now)
+			if stale != tc.wantStale || silent != tc.wantSilent {
+				t.Fatalf("SilentNode() = (%v, %v), want (%v, %v)", stale, silent, tc.wantStale, tc.wantSilent)
+			}
+		})
+	}
+}

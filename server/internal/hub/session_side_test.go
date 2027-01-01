@@ -108,7 +108,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 				})
 				h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: peer, presence: busPresence{ID: assistantwire.AssistantID, Capabilities: []string{map[bool]string{true: assistantwire.CapabilityAgentForks}[c.manager != "old"]}}}}
 			}
-			m := h.byID["box"]
+			m := h.reg().MachineByID("box")
 			m.mu.Lock()
 			m.info, m.sessions = c.info, map[bool][]proto.Session{true: {{SessionID: "s1", Agent: "codex", AwaitingFirstMessage: true}}}[waiting]
 			m.mu.Unlock()
@@ -163,7 +163,7 @@ func TestAWaitingCodexsThreadIsHeldAsTheOwnersStart(t *testing.T) {
 			})
 			a := dialAssistant(t, h, srv.URL, false)
 			rows := []proto.Session{{SessionID: "s1", AwaitingFirstMessage: true}} // a Codex opened with no first message
-			editSessions(h.byID["box"], func([]proto.Session) []proto.Session { return rows })
+			editSessions(h.reg().MachineByID("box"), func([]proto.Session) []proto.Session { return rows })
 			send := func(id string) {
 				if c.manager {
 					err := a.svc.Call(t.Context(), "box", assistantwire.DeviceSessionSendOnce, map[string]any{"session_id": "s1", "text": "go", "client_msg_id": id}, nil)

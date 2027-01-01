@@ -18,7 +18,7 @@ func (s *Service) skillOwner() string { return cmp.Or(s.id, assistantwire.Assist
 // skillImport makes the stateless import component on each use; its ports read current settings and devices.
 func (s *Service) skillImport() *skillimport.Component {
 	return assembly.NewSkillImport(s, assembly.SkillImportPorts{
-		Ask:                     s.ask,
+		Ask:                     s.Ask,
 		AssistantMachine:        func(ctx context.Context) string { return s.settings(ctx).MachineID },
 		MissingAssistantMachine: s.missingAssistantMachine,
 		AssistantCwd:            s.assistantCwd,

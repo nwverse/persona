@@ -2,13 +2,16 @@ package httpauth
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/causaltrace"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // ServeRelay bounds individual downstream writes and flushes. Leave the
@@ -95,4 +98,49 @@ func WriteKeptResponse(w http.ResponseWriter, header http.Header, body []byte) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+// RelayLocalOwner keeps the local marker's original header semantics. A peer
+// cannot substitute a query credential for a local request header.
+func RelayLocalOwner(r *http.Request, token string, loopback bool) bool {
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return loopback && tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(token)) == 1
+}
+
+// SetRelayOrigins supplies only origins established by the transport or trusted peer.
+func SetRelayOrigins(r *http.Request, set func(string, string), owner, forwarded, forwardedTLS bool, local func() bool) {
+	if owner {
+		set(extwire.HeaderOwner, "1")
+	}
+	if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/login") || strings.HasSuffix(r.URL.Path, "/-/auth/step")) {
+		secure := r.TLS != nil
+		if forwarded {
+			secure = forwardedTLS
+		}
+		scheme := "https://"
+		if !secure {
+			scheme = "http://"
+		}
+		if secure || (!forwarded && local()) {
+			if origin, ok := extwire.OAuthOrigin(scheme + r.Host); ok {
+				set(extwire.HeaderOAuthOrigin, origin)
+			}
+		}
+	}
+	if isExtensionLoopbackAuthStartRequest(r) {
+		if !forwarded && local() && r.TLS == nil {
+			if origin, ok := extwire.LoopbackOriginFromHost(r.Host); ok {
+				set(extwire.HeaderLoopbackOrigin, origin)
+			}
+		}
+	}
+}
+
+func isExtensionLoopbackAuthStartRequest(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	p := r.URL.Path
+	return (strings.HasPrefix(p, "/api/v1/extensions/") || strings.HasPrefix(p, "/api/v1/plugins/")) &&
+		strings.HasSuffix(p, "/-/auth/loopback")
 }
