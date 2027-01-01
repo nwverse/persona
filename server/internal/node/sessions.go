@@ -159,7 +159,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	}
 	agyConversations, agyRuntimeIDs, liveAgyPanes, liveBusyAgy := agyPanes(rows)
 
-	for _, s := range n.starts.listed(seen) { // starting.go
+	for _, s := range n.sessionLaunch.Listed(seen) { // starting.go
 		n.decorateIn(&s, pass)
 		out = append(out, s)
 		seen[s.SessionID] = true
@@ -526,7 +526,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		s.AsksRead = true
 	}
 	r.steps.merge()
-	if n.codexBlocked(id) {
+	if n.CodexBlocked(id) {
 		markCodexConflict(s)
 	}
 	if !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && r.steps.archived() {
@@ -595,7 +595,7 @@ func (n *Node) claudeTranscriptOpen(id, path string, pass *listRound) bool {
 
 // decorateIn puts on a row what the node keeps of its session (pass nil: every lookup is fresh).
 func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
-	s.AlsoOpenIn = n.alsoOpenIn(s.SessionID) // live in another host too (ownership.go)
+	s.AlsoOpenIn = n.AlsoOpenIn(s.SessionID) // live in another host too (ownership.go)
 	if s.PaneID != "" && s.Host == "" {
 		s.Host = host.ParsePane(s.PaneID).Kind // the host it runs in (#2576)
 	}
@@ -646,7 +646,7 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (record.View, 
 			s.Title, s.TitleManual, s.TitleSource = st.InheritedTitle(), true, proto.TitleSourceManual
 		}
 		s.SetCreationID(cmp.Or(st.TodoCreationID(), record.LegacyTodoCreationID(st.CreationID())))
-		s.OffLauncher = n.offLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
+		s.OffLauncher = n.OffLauncher(s.SessionID) // its claude not started by Persona's command (offlauncher.go)
 		if st.TaskExecution() {
 			nodeassistant.ClassifyTaskTurnFailure(s)
 		}

@@ -167,7 +167,7 @@ func TestRuntimeHandleSendUnseen(t *testing.T) {
 	t.Run("changed attempt on recheck refuses without forwarding", func(t *testing.T) {
 		f := newRuntimeUnseenFixture(t)
 		f.ambiguous(t)
-		lock, err := f.n.execution().InputTurn(context.Background(), f.id, &f.n.starts, f.n.books().Switches())
+		lock, err := f.n.execution().InputTurn(context.Background(), f.id, &f.n.sessionLaunch, f.n.books().Switches())
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -63,7 +63,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 				n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return []codexhandoff.Writer{{}}, nil }}
 			}
 		},
-		StartsBegun: func() func() { return n.startsBegun.begin(id, n.startWait()) },
+		StartsBegun: func() func() { return n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait()) },
 		LiveAgent: func(on bool) {
 			if on {
 				seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
@@ -118,7 +118,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 		SetProcs: func(mode string) {
 			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
 				if mode == "arrive" {
-					n.startsBegun.begin(id, n.startWait())
+					n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait())
 				}
 				return nil, mode != "incomplete"
 			})

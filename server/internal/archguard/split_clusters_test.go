@@ -153,6 +153,9 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Launch, settlement and runtime-specific bindings.
+	{"node", "node/sessionexec/startflow", []string{"start", "session_clear.go", "archive.go", "sessionhost_external.go"}, []string{"sessionStartParams", "admitCall", "settleSessionStart", "resolveCallAliases", "identityConflict", "callRoute", "startLog", "startRec", "startOp", "keptStart", "externalAdapterState", "externalAdapterTarget", "nativeArchiveResult"}},
+	{"node", "node/resident/hosted", nil, []string{"hostedCompanion", "companionRecord", "runnerHostStream"}},
 	// Common input, ordering and stopping for all terminal drivers.
 	{"node", "node/sessionexec/terminal", []string{"send.go", "sendsafe.go", "send_dialog_refusal.go", "typedstart.go", "firstprompt.go", "workagent_first.go", "worksent.go", "retire.go", "stopped.go"}, []string{"typedStart", "lostPrompts", "lostPrompt", "workFirst", "workSent", "workAgentPaneOwner", "workAgentSwitchOwner", "terminalTurn", "retireActivityGuard", "paneOwner", "a2aIdleKey", "a2aPriorityKey", "a2aPriorityOpts"}},
 	{"node", "node/sessionexec", nil, []string{"admissionKey", "sessionRouteKey", "deliveredNone", "deliveredUnknown", "refusal", "uncertain", "maybeDelivered", "deliveredOf"}},

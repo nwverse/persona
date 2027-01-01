@@ -267,7 +267,7 @@ func TestLoginShellCommandsLeaveNothingRunning(t *testing.T) {
 	for name, run := range map[string]func(context.Context){
 		"claude config dir": func(ctx context.Context) { shellClaudeConfigDir(ctx) },
 		"switch config dir": func(ctx context.Context) { loginShellConfigDir(ctx) },
-		"start check":       func(ctx context.Context) { _, _ = n.workSessionOptions(ctx, "claude", "", "", false, false) },
+		"start check":       func(ctx context.Context) { _, _ = n.workPlan(ctx, "claude", "", "", false, false) },
 		"lark login PATH":   func(ctx context.Context) { larkShellOutput(ctx, "true") },
 		"herdr path":        func(ctx context.Context) { herdr.Binary(ctx, "no-such-herdr", herdrBinaryDeps{}) },
 		"codex run probe":   func(ctx context.Context) { _, _ = n.codexRunProbe(ctx, "codex") },

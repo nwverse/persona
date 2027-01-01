@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -221,7 +223,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	if n.panes.View().Agent(want).PaneID == "" || n.panes.View().Agent(fallback).PaneID != "" {
 		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.panes.View().AgentsSnapshot(), want, fallback)
 	}
-	if got := n.resolveAlias(fallback); got != want {
+	if got := n.ResolveAlias(fallback); got != want {
 		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
 	}
 	if st, ok := recordtest.Get(n.state, want); !ok || st.Pane != cursorPane {
@@ -437,7 +439,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					})
 				})
 				ctx := lookedUp{t.Context(), func(key any) { // the start asks for this one with the id read and its record not written
-					if key == (sessionClearKey{}) && when == "before the record" && listed(fallback) {
+					if key == (startflow.ClearKey{}) && when == "before the record" && listed(fallback) {
 						once.Do(func() { name(); mustNoErr(t, n.refreshHosts(context.Background())) })
 					}
 				}}
@@ -922,7 +924,7 @@ func TestCursorScanFindsLateStart(t *testing.T) {
 	var once sync.Once
 	go func() {
 		n.state.StartClaude(fallback, func(id string) string {
-			resolved := n.resolveAlias(id)
+			resolved := n.ResolveAlias(id)
 			once.Do(func() { close(entered) })
 			<-release
 			return resolved

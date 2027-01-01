@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -33,7 +34,7 @@ func TestNodeServesLanes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(n.starts.close)
+		t.Cleanup(n.sessionLaunch.Close)
 		n.logger.SetOutput(io.Discard)
 
 		ctx, cancel := context.WithCancel(context.Background())

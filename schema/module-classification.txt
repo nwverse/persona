@@ -1202,6 +1202,7 @@ go server/internal/node/preview/linkbrowser core
 go server/internal/node/preview/local core
 go server/internal/node/preview/previewhost core
 go server/internal/node/resident core
+go server/internal/node/resident/hosted core
 go server/internal/node/resident/listpush core
 go server/internal/node/resident/ownerlines core
 go server/internal/node/resident/runtimeowner core
@@ -1228,11 +1229,12 @@ go server/internal/node/sessionexec/goalpause core
 go server/internal/node/sessionexec/inputwire core
 go server/internal/node/sessionexec/panes core
 go server/internal/node/sessionexec/record/recordtest core
+go server/internal/node/sessionexec/startflow core
 go server/internal/node/sessionexec/switchflow core
 go server/internal/node/sessionexec/terminal core
 go server/internal/node/sessionexec/transcripttail core
 go server/internal/node/sessionsearch core
-go server/internal/node/startreceipt core
+go server/internal/node/sessionexec/startreceipt core
 go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/agentusage core

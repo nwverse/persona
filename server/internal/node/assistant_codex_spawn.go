@@ -7,14 +7,12 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -57,7 +55,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if agent == traexAgent {
 		// The in-tree TRAE app-server launch is retired; active TRAE is owned by the runtime/remote-driver extension.
 		// The closed family and its read-only history remain, but the main repository no longer starts the CLI.
-		return nil, unsupportedAgentTypeError(traexAgent)
+		return nil, agentexec.UnsupportedAgentTypeError(traexAgent)
 	}
 	execution := executionOption(options)
 	if err := execution.check(agent); err != nil {

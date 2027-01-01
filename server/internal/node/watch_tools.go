@@ -48,7 +48,7 @@ func (n *Node) pumpTools(w *watch) {
 		if !rollout && n.sessionScope == nil {
 			// History may come from the database while the active segment is still
 			// writing live call/output records. Prefer that segment when it exists.
-			if src, ok := n.codexPool.Source(w.id); ok && src.Path() != "" && fileExists(src.Path()) && !n.codexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
+			if src, ok := n.codexPool.Source(w.id); ok && src.Path() != "" && fileExists(src.Path()) && !n.CodexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
 				path, rollout = src.Path(), true
 			}
 		}

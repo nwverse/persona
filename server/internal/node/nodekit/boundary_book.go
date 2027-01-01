@@ -3,6 +3,8 @@ package nodekit
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,10 +34,8 @@ func StartResultSession(result any, resultErr error) *proto.Session {
 	if resultErr != nil {
 		return nil
 	}
-	if out, ok := result.(map[string]any); ok {
-		if sess, ok := out["session"].(*proto.Session); ok {
-			return sess
-		}
+	if out, ok := result.(*inputwire.StartReply); ok && out != nil {
+		return out.Session
 	}
 	return nil
 }

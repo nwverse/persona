@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -91,7 +93,7 @@ func TestPersonaBoundCodexPaneStaysWritableUnderUnindexedTitle(t *testing.T) {
 }
 
 // Regression for #12389 (Part 2): when an external or unjoined Codex rollout has a freshly written open turn
-// between 30s lsof scans, it must report StatusWorking (not StatusOffline/stoppedReason) while staying read-only.
+// between 30s lsof scans, it must report StatusWorking (not StatusOffline/startflow.StoppedReason) while staying read-only.
 func TestCodexHistoryActiveRolloutReportsWorkingBetweenScans(t *testing.T) {
 	n, _, home := herdrNode(t)
 	resetCodexPool(n)
@@ -117,7 +119,7 @@ func TestCodexHistoryActiveRolloutReportsWorkingBetweenScans(t *testing.T) {
 	if active.Capabilities == nil || active.Capabilities.Send || active.Capabilities.Terminal {
 		t.Fatalf("active external row capabilities = %+v, want read-only non-terminal", active.Capabilities)
 	}
-	if active.ReadOnlyReason == stoppedReason {
+	if active.ReadOnlyReason == startflow.StoppedReason {
 		t.Fatalf("active row must not use stopped ReadOnlyReason: %q", active.ReadOnlyReason)
 	}
 
@@ -126,7 +128,7 @@ func TestCodexHistoryActiveRolloutReportsWorkingBetweenScans(t *testing.T) {
 		t.Fatalf("stale rows: %+v", staleRows)
 	}
 	stale := staleRows[0]
-	if stale.Status != proto.StatusOffline || stale.Capabilities == nil || !stale.Capabilities.Terminal || stale.ReadOnlyReason != stoppedReason {
+	if stale.Status != proto.StatusOffline || stale.Capabilities == nil || !stale.Capabilities.Terminal || stale.ReadOnlyReason != startflow.StoppedReason {
 		t.Fatalf("stale row = %+v, want offline resumable", stale)
 	}
 }

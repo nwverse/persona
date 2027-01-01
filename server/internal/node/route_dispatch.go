@@ -34,7 +34,7 @@ func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
 	if p.Route != nil && p.Route.Valid() {
 		route = *p.Route
 	}
-	n.execution().Routes().Advance(n.resolveAlias(p.SessionID), route, p.Epoch)
+	n.execution().Routes().Advance(n.ResolveAlias(p.SessionID), route, p.Epoch)
 	return true
 }
 
@@ -58,7 +58,7 @@ func (n *Node) confirmCodexPane(ctx context.Context, id, pane string, expected p
 			return false
 		}
 	}
-	return !n.codexBlocked(id) && n.codexTerminalControlRoute("session.keys", id) == expected
+	return !n.CodexBlocked(id) && n.codexTerminalControlRoute("session.keys", id) == expected
 }
 
 // codexTerminalControlRoute selects the live Codex pane on this session's own row.
