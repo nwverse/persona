@@ -104,9 +104,12 @@ it("partitions test files disjointly with LPT weighting and spreads the heaviest
 it("keeps the test workers' compile cache under node_modules/.cache unless the caller chose one", () => {
   expect(testCompileCacheEnv({}).NODE_COMPILE_CACHE).toMatch(/[\\/]node_modules[\\/]\.cache[\\/]node-compile-cache$/);
   expect(testCompileCacheEnv({ NODE_COMPILE_CACHE: "/elsewhere" })).toEqual({ NODE_COMPILE_CACHE: "/elsewhere" });
+  expect(testCompileCacheEnv({ CI: "true" })).toEqual({});
+  expect(testCompileCacheEnv({ CI: "true", NODE_COMPILE_CACHE: "/elsewhere" })).toEqual({ NODE_COMPILE_CACHE: "/elsewhere" });
 });
 
-it("runs this test file's worker with the compile cache on", () => {
+it("runs this test file's worker with the compile cache on, outside CI", () => {
   if (process.env.NODE_DISABLE_COMPILE_CACHE) return;
-  expect(module.getCompileCacheDir?.()).toBeTruthy();
+  if (process.env.CI && !process.env.NODE_COMPILE_CACHE) expect(module.getCompileCacheDir?.()).toBeUndefined();
+  else expect(module.getCompileCacheDir?.()).toBeTruthy();
 });
