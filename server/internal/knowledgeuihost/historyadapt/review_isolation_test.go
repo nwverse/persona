@@ -1,6 +1,7 @@
 package historyadapt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,9 +31,28 @@ func (p *legacyRestProgram) CallJSON(ctx context.Context, method, path string, d
 		p.probes++
 		return "", errors.New("legacy probe kind rejected")
 	}
-	if strings.Contains(string(data), `"very_slow_rest_seconds"`) {
-		p.unknown = true
-		return "", errors.New("unknown source setting")
+	if req.Kind == "reply" {
+		raw, _ := json.Marshal(req.Result)
+		var env struct {
+			Sources []struct{ Settings json.RawMessage }
+		}
+		if json.Unmarshal(raw, &env) == nil {
+			for _, source := range env.Sources {
+				// These are the settings used by this N-1 fixture. The new
+				// setting must be rejected by the real strict JSON decoder.
+				var settings struct {
+					Profile          string          `json:"profile"`
+					NeedsSearchIndex *bool           `json:"needs_search_index"`
+					Media            json.RawMessage `json:"media"`
+				}
+				dec := json.NewDecoder(bytes.NewReader(source.Settings))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&settings); err != nil {
+					p.unknown = true
+					return "", err
+				}
+			}
+		}
 	}
 	return p.smokeProgram.CallJSON(ctx, method, path, data, lang, out)
 }
@@ -75,6 +95,9 @@ func TestLegacyRestCapabilityIsolatesOnlyConfiguredSource(t *testing.T) {
 				}
 			} else if p.h.feeds[0].pages == 0 {
 				t.Fatal("compatible source did not run")
+			}
+			if mode == "legacy default" && prog.probes != 0 {
+				t.Fatal("default path added a capability probe")
 			}
 			if _, stop := p.h.assets.ReadStop(); stop {
 				t.Fatal("compatibility failure wrote STOP")
