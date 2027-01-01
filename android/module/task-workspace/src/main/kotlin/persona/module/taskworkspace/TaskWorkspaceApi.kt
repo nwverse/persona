@@ -172,6 +172,17 @@ class HttpTaskWorkspaceApi(
         return clean
     }
 
+    /**
+     * Core task ids are opaque and may contain `/`; [HttpUrl.Builder.addPathSegment] percent-encodes
+     * them as a single path segment. Only empty, `.` and `..` are invalid here, matching
+     * [HttpCoreTasksApi].
+     */
+    private fun cleanOpaqueTaskId(id: String, label: String): String {
+        val clean = id.trim()
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "Invalid $label" }
+        return clean
+    }
+
     private fun workspaceUrl(vararg segments: String): HttpUrl.Builder =
         base.newBuilder()
             .addPathSegments(MODULE_PREFIX)
@@ -278,7 +289,7 @@ class HttpTaskWorkspaceApi(
     }
 
     override suspend fun getTaskDetail(taskId: String, manager: String?): CoreTaskDetail {
-        val cleanTaskId = cleanSegment(taskId, "task id")
+        val cleanTaskId = cleanOpaqueTaskId(taskId, "task id")
         val url = base.newBuilder()
             .addPathSegments(CORE_TASKS_PATH)
             .addPathSegment(cleanTaskId)

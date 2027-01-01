@@ -267,7 +267,7 @@ private fun OkrKeyResultSection(
                     onToggle = { onToggleKr(kr.id) },
                     onLoadMoreNotes = { onLoadMoreNotes(kr.id) },
                     onEnsureLinkedTasks = onEnsureLinkedTasks,
-                    linkedTaskGeneration = okr.linkedTaskGeneration,
+                    snapshotGeneration = okr.okrSnapshotGen,
                 )
             }
         }
@@ -286,7 +286,7 @@ private fun OkrKeyResultRow(
     onToggle: () -> Unit,
     onLoadMoreNotes: () -> Unit,
     onEnsureLinkedTasks: (List<String>) -> Unit,
-    linkedTaskGeneration: Long = 0L,
+    snapshotGeneration: Long = 0L,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -342,7 +342,7 @@ private fun OkrKeyResultRow(
         }
 
         if (expanded) {
-            LaunchedEffect(kr.id, kr.linkedTaskIds, linkedTaskGeneration) {
+            LaunchedEffect(kr.id, kr.linkedTaskIds, snapshotGeneration) {
                 onEnsureLinkedTasks(kr.linkedTaskIds)
             }
             Column(

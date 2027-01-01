@@ -693,7 +693,11 @@ class TaskWorkspaceModel(
     private val scopeId: String = "$accountScope\u0000${manager?.trim().orEmpty()}"
     private val okrRequestSeq = AtomicLong(0L)
     private val overviewSeq = AtomicLong(0L)
-    private val detailSeqByKey = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    // Globally monotonic tokens minted for notes/points pages. The map keeps the latest token per
+    // KR/metric key but is never reset: a refresh mints a fresh larger token, so an old in-flight
+    // response can never compare equal to a post-refresh request even if generations collide.
+    private val okrDetailSeq = AtomicLong(0L)
+    private val latestDetailSeqByKey = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val _state = MutableStateFlow(
         TaskWorkspaceUiState(
@@ -964,7 +968,6 @@ class TaskWorkspaceModel(
     private fun clearOkrStateLocked(clearOverview: Boolean = true) {
         okrRequestSeq.incrementAndGet()
         overviewSeq.incrementAndGet()
-        detailSeqByKey.clear()
         _state.update { prev ->
             prev.copy(
                 okr = DirectionOkrUiState(scopeKey = scopeId),
@@ -991,9 +994,6 @@ class TaskWorkspaceModel(
         if (_state.value.scopeKey != scopeId) return
         val seq = okrRequestSeq.incrementAndGet()
         overviewSeq.incrementAndGet()
-        // Abort any in-flight notes/points pages from the previous snapshot generation: their
-        // per-key tokens no longer match, so a late page cannot merge into the refreshed snapshot.
-        detailSeqByKey.clear()
         val sameDirection = _state.value.okr.directionId == cleanDir
         val hasPrevious = sameDirection && _state.value.okr.snapshot != null
         _state.update { prev ->
@@ -1005,9 +1005,9 @@ class TaskWorkspaceModel(
                     loading = !hasPrevious,
                     refreshing = hasPrevious,
                     unavailable = false,
-                    // A new snapshot generation invalidates on-demand task details too; in-flight
-                    // detail responses are dropped by the generation check after await.
-                    linkedTaskGeneration = prev.okr.linkedTaskGeneration + 1,
+                    // A new snapshot generation invalidates on-demand task details and page
+                    // tokens; in-flight responses are dropped by the generation/token checks.
+                    okrSnapshotGen = prev.okr.okrSnapshotGen + 1,
                     linkedTaskDetails = emptyMap(),
                     loadingLinkedTaskIds = emptySet(),
                 ),
@@ -1072,11 +1072,18 @@ class TaskWorkspaceModel(
             }
             else -> {
                 // Offline/transport/validation failures never block tasks or chat; keep the
-                // last snapshot when one exists, otherwise hide the panel.
+                // last snapshot when one exists, otherwise hide the panel. A refresh generation
+                // already invalidated in-flight pages, so release their loading bits here too to
+                // prevent "Load more" from staying disabled after a failed refresh.
                 _state.update { prev ->
                     val prevOkr = prev.okr
+                    val resetLoading = prevOkr.copy(
+                        loadingNotesKrIds = emptySet(),
+                        loadingPointsMetricIds = emptySet(),
+                        loadingLinkedTaskIds = emptySet(),
+                    )
                     if (prevOkr.directionId == cleanDir && prevOkr.snapshot != null) {
-                        prev.copy(okr = prevOkr.copy(loading = false, refreshing = false))
+                        prev.copy(okr = resetLoading.copy(loading = false, refreshing = false))
                     } else {
                         prev.copy(
                             okr = DirectionOkrUiState(
@@ -1114,7 +1121,7 @@ class TaskWorkspaceModel(
         for (taskId in requestedIds) {
             val start = _state.value.okr
             if (start.directionId != cleanDir || _state.value.scopeKey != scopeId) return
-            val generation = start.linkedTaskGeneration
+            val generation = start.okrSnapshotGen
             if (taskId in start.linkedTaskDetails || taskId in start.loadingLinkedTaskIds) continue
             if (_state.value.taskSummaries[taskId] != null) continue
 
@@ -1133,7 +1140,7 @@ class TaskWorkspaceModel(
             if (current.scopeKey != scopeId ||
                 current.selectedDirectionId != cleanDir ||
                 after.directionId != cleanDir ||
-                after.linkedTaskGeneration != generation
+                after.okrSnapshotGen != generation
             ) {
                 // Stale generation (refresh/direction/account switch): the new state already
                 // cleared loading and details, so do not write into it.
@@ -1186,8 +1193,10 @@ class TaskWorkspaceModel(
         val current = _state.value.okr
         if (current.directionId != cleanDir || cleanKr in current.loadingNotesKrIds) return
         val cursor = current.nextNoteCursor(cleanKr) ?: return
+        val snapshotGen = current.okrSnapshotGen
         val key = "notes:$cleanDir:$cleanKr"
-        val seq = detailSeqByKey.computeIfAbsent(key) { AtomicLong(0L) }.incrementAndGet()
+        val seq = okrDetailSeq.incrementAndGet()
+        latestDetailSeqByKey[key] = seq
         _state.update { prev ->
             prev.copy(okr = prev.okr.copy(loadingNotesKrIds = prev.okr.loadingNotesKrIds + cleanKr))
         }
@@ -1199,8 +1208,10 @@ class TaskWorkspaceModel(
                 manager = manager,
             )
         }
-        val token = detailSeqByKey[key]
-        if (token?.get() != seq ||
+        val after = _state.value.okr
+        if (latestDetailSeqByKey[key] != seq ||
+            after.directionId != cleanDir ||
+            after.okrSnapshotGen != snapshotGen ||
             _state.value.scopeKey != scopeId ||
             _state.value.selectedDirectionId != cleanDir
         ) {
@@ -1243,8 +1254,10 @@ class TaskWorkspaceModel(
         val current = _state.value.okr
         if (current.directionId != cleanDir || cleanMetric in current.loadingPointsMetricIds) return
         val cursor = current.nextPointCursor(cleanMetric) ?: return
+        val snapshotGen = current.okrSnapshotGen
         val key = "points:$cleanDir:$cleanMetric"
-        val seq = detailSeqByKey.computeIfAbsent(key) { AtomicLong(0L) }.incrementAndGet()
+        val seq = okrDetailSeq.incrementAndGet()
+        latestDetailSeqByKey[key] = seq
         _state.update { prev ->
             prev.copy(okr = prev.okr.copy(loadingPointsMetricIds = prev.okr.loadingPointsMetricIds + cleanMetric))
         }
@@ -1256,8 +1269,10 @@ class TaskWorkspaceModel(
                 manager = manager,
             )
         }
-        val token = detailSeqByKey[key]
-        if (token?.get() != seq ||
+        val after = _state.value.okr
+        if (latestDetailSeqByKey[key] != seq ||
+            after.directionId != cleanDir ||
+            after.okrSnapshotGen != snapshotGen ||
             _state.value.scopeKey != scopeId ||
             _state.value.selectedDirectionId != cleanDir
         ) {

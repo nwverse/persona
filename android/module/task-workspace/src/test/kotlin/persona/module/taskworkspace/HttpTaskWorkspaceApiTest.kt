@@ -616,6 +616,37 @@ class HttpTaskWorkspaceApiTest {
     }
 
     @Test
+    fun getTaskDetailEncodesSlashInOpaqueIdAsOnePathSegment() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "task": {
+                    "id": "kr/review.1",
+                    "manager": "assistant",
+                    "title": "Opaque id task",
+                    "phase": "done",
+                    "updated_at": "2026-12-28T09:00:00Z",
+                    "notes": "",
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "quiet": false
+                  },
+                  "criteria": [],
+                  "rounds": [],
+                  "decisions": []
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val detail = api.getTaskDetail("kr/review.1")
+        val url = requireNotNull(server.takeRequest().requestUrl)
+        // addPathSegment percent-encodes the slash so it remains a single path segment.
+        assertEquals(listOf("api", "v1", "tasks", "kr/review.1"), url.pathSegments)
+        assertEquals("Opaque id task", detail.task.summary.title.raw)
+    }
+
+    @Test
     fun getOkrOverviewUsesOverviewPathAndDecodesItems() = runTest {
         server.enqueue(
             MockResponse().setBody(

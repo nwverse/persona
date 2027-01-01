@@ -153,8 +153,8 @@ data class DirectionOkrUiState(
     /** Live task details fetched on demand for KR-linked ids absent from the workspace map. */
     val linkedTaskDetails: Map<String, OkrLinkedTask> = emptyMap(),
     val loadingLinkedTaskIds: Set<String> = emptySet(),
-    /** Bumps on every snapshot generation; in-flight detail responses are bound to this value. */
-    val linkedTaskGeneration: Long = 0L,
+    /** Monotonic snapshot generation; in-flight pages/details bind to this value. */
+    val okrSnapshotGen: Long = 0L,
 ) {
     val visible: Boolean get() = snapshot?.hasAnyContent == true
 

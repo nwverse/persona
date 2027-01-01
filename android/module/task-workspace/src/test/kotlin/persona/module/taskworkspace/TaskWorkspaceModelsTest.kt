@@ -748,6 +748,86 @@ class TaskWorkspaceModelsTest {
     }
 
     @Test
+    fun detailSeqTokensStayMonotonicAcrossRefreshAndNewPageLoads() = runTest {
+        val firstGate = CompletableDeferred<OkrNotePageWire>()
+        var pageCalls = 0
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+            notesPage = { _, _, _, _ ->
+                pageCalls += 1
+                if (pageCalls == 1) {
+                    firstGate.await()
+                } else {
+                    OkrNotePageWire(
+                        items = listOf(OkrProgressNoteWire(id = "n_3", krId = "kr_1", text = "next page")),
+                        nextCursor = null,
+                    )
+                }
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val first = async { model.loadMoreKrNotes("kr_1") }
+        testScheduler.runCurrent()
+
+        // Refresh bumps the generation; the pre-refresh token is still outstanding.
+        model.loadDirectionOkr("dir_1")
+        firstGate.complete(
+            OkrNotePageWire(
+                items = listOf(OkrProgressNoteWire(id = "old", krId = "kr_1", text = "stale")),
+                nextCursor = null,
+            ),
+        )
+        first.join()
+        assertEquals(listOf("n_1", "n_2"), model.state.value.okr.notesFor("kr_1").map { it.id })
+        assertTrue("kr_1" !in model.state.value.okr.loadingNotesKrIds)
+
+        // A post-refresh page mints a larger global token and merges normally (no seq collision).
+        model.loadMoreKrNotes("kr_1")
+        assertEquals(
+            listOf("n_1", "n_2", "n_3"),
+            model.state.value.okr.notesFor("kr_1").map { it.id },
+        )
+        assertTrue("kr_1" !in model.state.value.okr.loadingNotesKrIds)
+    }
+
+    @Test
+    fun failedRefreshReleasesPageLoadingStateAndDiscardsStalePage() = runTest {
+        val gate = CompletableDeferred<OkrNotePageWire>()
+        var failRefresh = false
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (failRefresh) throw HubFailure(HubError.Server, message = "boom", status = 500)
+                snapshotWire(dir)
+            },
+            notesPage = { _, _, _, _ -> gate.await() },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val pageJob = async { model.loadMoreKrNotes("kr_1") }
+        testScheduler.runCurrent()
+        assertTrue("kr_1" in model.state.value.okr.loadingNotesKrIds)
+
+        failRefresh = true
+        model.loadDirectionOkr("dir_1")
+        assertTrue(
+            "failed refresh must release the loading bit",
+            "kr_1" !in model.state.value.okr.loadingNotesKrIds,
+        )
+
+        gate.complete(
+            OkrNotePageWire(
+                items = listOf(OkrProgressNoteWire(id = "late", krId = "kr_1", text = "late")),
+                nextCursor = null,
+            ),
+        )
+        pageJob.join()
+        assertEquals(listOf("n_1", "n_2"), model.state.value.okr.notesFor("kr_1").map { it.id })
+    }
+
+    @Test
     fun linkedTaskDetailHydratesTaskAbsentFromActiveMap() = runTest {
         val fake = FakeTaskWorkspaceApi(
             directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_closed")) },
@@ -796,13 +876,13 @@ class TaskWorkspaceModelsTest {
 
         val job = async { model.loadLinkedTaskDetails(listOf("t_late")) }
         testScheduler.runCurrent()
-        val generationBeforeRefresh = model.state.value.okr.linkedTaskGeneration
+        val generationBeforeRefresh = model.state.value.okr.okrSnapshotGen
         model.loadDirectionOkr("dir_1")
         gate.complete(sampleTaskDetail("t_late", "Late title"))
         job.join()
 
         assertNull(model.state.value.okr.linkedTaskDetails["t_late"])
-        assertEquals(generationBeforeRefresh + 1, model.state.value.okr.linkedTaskGeneration)
+        assertEquals(generationBeforeRefresh + 1, model.state.value.okr.okrSnapshotGen)
     }
 }
 
