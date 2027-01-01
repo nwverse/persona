@@ -55,8 +55,8 @@ final class SelectTextTests: XCTestCase {
 
     /// The lifted message's words while they are selected.
     private var words: XCUIElement { app.textViews["lift-text"] }
-    /// A lifted reply's card padding above its words (`MessageLift`'s `pad`, `Theme.Space.m`).
-    private static let cardPadding: CGFloat = 12
+    /// A lifted reply's card padding above its words (`MessageLift`'s `verticalPad`, `Theme.Lift.handleReach`).
+    private static let cardPadding: CGFloat = 16
 
     /// The edit menu's item (a menu item or a button, by the system's version).
     private func menuItem(_ label: String) -> XCUIElement {
@@ -192,8 +192,8 @@ final class SelectTextTests: XCTestCase {
     }
 
     /// A second long press on the lifted message selects the word under it, where it is: handles, the edit menu. A
-    /// tap beside it brings the bar back; one more closes it. (Any tap in the words clears the selection, which ends
-    /// the selecting too: a range is made with the handles, `testDragTheEndForAPart`.)
+    /// tap beside it brings the bar back; one more closes it. (A tap inside the words clears the selection while
+    /// keeping selection mode open so the user can double-tap, long-press, or drag a new range.)
     @MainActor func testASecondLongPressSelectsTheWordThere() throws {
         launch(richChat)
         lift("迁移计划", shot: "rich")
@@ -222,6 +222,17 @@ final class SelectTextTests: XCTestCase {
         XCTAssertTrue(app.buttons["选择文本"].waitForExistence(timeout: 3), "the bar did not come back")
         tapBeside()
         XCTAssertTrue(app.buttons["选择文本"].waitForNonExistence(timeout: 3), "a second tap did not put the message back")
+    }
+
+    /// Tapping inside the text after Select Text (Select All) clears the selection without tearing down selection mode,
+    /// so the user can immediately double-tap a word to re-select and copy it; tapping beside the card still exits.
+    @MainActor func testTapInsideWordsKeepsSelectionModeForReselection() throws {
+        launch(selectChat)
+        let page = openSelection("Yes", shot: "tap-clear")
+        page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(words.exists, "tapping inside the text exited selection mode prematurely")
+        XCTAssertFalse(app.buttons["选择文本"].exists, "the action bar should stay hidden while selection mode remains active")
+        copyFirstWord(of: page, "Yes")
     }
 
     /// Select Text on a long reply with a table and code: all of it is selected where it is; Copy copies the table as
