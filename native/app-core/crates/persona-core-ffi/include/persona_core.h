@@ -147,6 +147,13 @@ PersonaCoreBytes persona_core_project_navigation(const uint8_t *input, size_t le
 PersonaCoreBytes persona_core_project_usage_windows(const uint8_t *input, size_t length);
 // {kind,label?,display_name?} or {kinds}, with optional reader. JSON null is an unattributed usage row.
 PersonaCoreBytes persona_core_project_agent_names(const uint8_t *input, size_t length);
+// Off-thread host replays only. None of these three symbols ships in Android Release.
+// {operation: "budget" | "url" | "write" | "read", ...} -> limit, URL, message or {blocks, groups, rest}.
+PersonaCoreBytes persona_core_project_forward(const uint8_t *input, size_t length);
+// {at, now, calendar} -> relative form or local date. The caller supplies both RFC 3339 instants and the calendar.
+PersonaCoreBytes persona_core_project_time_rule(const uint8_t *input, size_t length);
+// {encoding: "go" | "sdk", json: string} -> bounded JSON bytes, not a quoted string. No changes to source bytes.
+PersonaCoreBytes persona_core_project_input_clip(const uint8_t *input, size_t length);
 // Off-thread host/debug replays, all excluded from Android Release.
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.

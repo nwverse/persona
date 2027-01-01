@@ -179,6 +179,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectAgentNames(input: String): String
 
+    /** Off-thread host/debug replays. Failure is an empty string, never null. No Android Release exports. */
+    @JvmStatic external fun projectForward(input: String): String
+
+    @JvmStatic external fun projectTimeRule(input: String): String
+
+    @JvmStatic external fun projectInputClip(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

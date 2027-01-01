@@ -45,17 +45,9 @@ func SetAsideOldNodes(dir string) ([]string, error) {
 			first = errors.Join(first, err)
 			continue
 		}
-		if tail, legacy := strings.CutPrefix(name, compat.DaemonBinary+"-"); legacy {
-			f, err := os.Open(path)
-			if err != nil {
-				first = errors.Join(first, err)
-				continue
-			}
-			owned := update.AliasMatchesPackage(f, "personad-"+tail)
-			f.Close()
-			if !owned {
-				continue
-			}
+		if owned, err := ownedNodeBuild(path); err != nil || !owned {
+			first = errors.Join(first, err)
+			continue
 		}
 		if err := os.Rename(path, path+".prev"); err != nil {
 			first = errors.Join(first, err)
@@ -64,6 +56,59 @@ func SetAsideOldNodes(dir string) ([]string, error) {
 		moved = append(moved, name)
 	}
 	return moved, first
+}
+
+// ownedNodeBuild says whether the file at path, named as NodeBuildName has it, is a build Persona put there: under the
+// daemon's old name, only a personad build of that platform is.
+func ownedNodeBuild(path string) (bool, error) {
+	tail, legacy := strings.CutPrefix(filepath.Base(path), compat.DaemonBinary+"-")
+	if !legacy {
+		return true, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	return update.AliasMatchesPackage(f, "personad-"+tail), nil
+}
+
+// unlabelPublishedNodes takes the version files off the personad builds in dir that an earlier update published, those
+// of the version in the package index, unless that is version. The index is about to name version, and the manager
+// would then take a build it leaves out for one the owner pinned by hand (internal/devices/packages.go, #52680).
+// SetAsideOldNodes moves the ones that are not replaced; builds labelled with another version stay the owner's, and so
+// does whatever an update cannot have written or this cannot read: none of it keeps the packages from going in.
+func unlabelPublishedNodes(dir, version string) error {
+	var index struct {
+		Version string `json:"version"`
+	}
+	if _, err := update.Load(filepath.Join(dir, update.PackageIndex), &index); err != nil || index.Version == "" || index.Version == version {
+		return nil // an index that cannot be read names no version to the manager either, and the publication replaces it
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !NodeBuildName.MatchString(e.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		marker := path + ".version"
+		if info, err := os.Lstat(marker); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if owned, err := ownedNodeBuild(path); err != nil || !owned {
+			continue
+		}
+		if label, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(label)) != index.Version {
+			continue
+		}
+		if err := os.Remove(marker); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LabelUnstagedNodes preserves omitted backup platforms without advertising them

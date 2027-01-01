@@ -128,8 +128,6 @@ func TestHowAChatEnded(t *testing.T) {
 // quietLocal is a node's side of a bridge that lists chats.
 type quietLocal struct{ readLocal }
 
-func (quietLocal) Preview(text string) string { return text }
-
 // listing is a bridge over a fake Orca with one chat, and its row as the node gets it at each refresh.
 type listing struct {
 	*testing.T
@@ -145,7 +143,8 @@ func newListing(t *testing.T, agent string) *listing {
 	l := &listing{T: t, fake: orcaisotest.NewChats(t).Fake, j: orcarttest.NewJournal("ep-1"),
 		chat: orcarttest.Params{"paneKey": "structured-agent-session-" + listedID + ":leaf", "agentType": agent, "state": "done", "updatedAt": 0}}
 	l.fake.Handle("agentSession.history", func(p orcarttest.Params) any { return l.j.History(p) })
-	l.b = NewBridge(&orcart.Client{MetaPath: l.fake.MetaPath}, nil, quietLocal{}, t.Logf)
+	q := quietLocal{}
+	l.b = NewBridge(&orcart.Client{MetaPath: l.fake.MetaPath}, nil, testBridgeDeps(q, q), t.Logf)
 	l.b.peer = rpc.New("test", io.Discard)
 	l.b.bots.at, l.b.botsPoll = time.Now(), time.Hour
 	return l
@@ -355,7 +354,8 @@ func (m *endModel) turn(t *rapid.T) {
 // wrote since.
 func TestRapidHowAChatEnded(t *testing.T) {
 	c, chats := newPagedChat(t), 0
-	c.b.local = quietLocal{}
+	q := quietLocal{}
+	c.b.book, c.b.runtime = q, q
 	rapid.Check(t, func(t *rapid.T) {
 		chats++
 		m := &endModel{j: orcarttest.NewJournal("ep-1"), turns: rapid.IntRange(0, 3).Draw(t, "Orca") > 0}

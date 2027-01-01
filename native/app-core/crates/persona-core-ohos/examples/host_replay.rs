@@ -6,8 +6,8 @@
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
 //! link classification, permission titles, reply language, model names, file kinds, tool names, injected messages,
-//! star prompts, navigation, usage windows, agent names, Needs You, answer/display, stream chunks, task indexes,
-//! turns, filed to-do counts, preference scope and file extensions. Only a device build
+//! star prompts, navigation, usage windows, agent names, forwarding, relative time, tool input clipping, Needs You, answer/display,
+//! stream chunks, task indexes, turns, filed to-do counts, preference scope and file extensions. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
@@ -455,6 +455,9 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             };
             return project(&raw).map_err(str::to_owned);
         }
+        "forward" => return persona_core::forward::project_json(frame.input.get()).map_err(str::to_owned),
+        "time_rule" => return persona_core::time_rule::project_json(frame.input.get()).map_err(str::to_owned),
+        "input_clip" => return persona_core::input_clip::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

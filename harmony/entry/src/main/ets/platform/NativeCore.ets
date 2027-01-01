@@ -243,6 +243,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectUsageWindows(input));
   hooks.coreProjectAgentNames = displayReplay(() => typeof native.coreProjectAgentNames === 'function',
     (input: string): string => native.coreProjectAgentNames(input));
+  hooks.coreProjectForward = displayReplay(() => typeof native.coreProjectForward === 'function',
+    (input: string): string => native.coreProjectForward(input));
+  hooks.coreProjectTimeRule = displayReplay(() => typeof native.coreProjectTimeRule === 'function',
+    (input: string): string => native.coreProjectTimeRule(input));
+  hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
+    (input: string): string => native.coreProjectInputClip(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -456,6 +462,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectNavigation) names.push('coreProjectNavigation');
   if (hooks.coreProjectUsageWindows) names.push('coreProjectUsageWindows');
   if (hooks.coreProjectAgentNames) names.push('coreProjectAgentNames');
+  if (hooks.coreProjectForward) names.push('coreProjectForward');
+  if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
+  if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');

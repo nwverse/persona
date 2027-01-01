@@ -79,7 +79,7 @@ func TestAChatThatIsNobodysNoLonger(t *testing.T) {
 			node.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
 			wg.Go(func() { _ = node.Serve(ctx, nodeEnd) })
 			wg.Go(func() {
-				_ = orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, local, t.Logf).Run(ctx, "test", "inst", 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+				_ = orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, local.deps(), t.Logf).Run(ctx, "test", "inst", 50*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
 			})
 			t.Cleanup(func() { cancel(); _ = bridgeEnd.Close(); _ = nodeEnd.Close(); wg.Wait() })
 			raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: []wireids.SessionID{chat}})

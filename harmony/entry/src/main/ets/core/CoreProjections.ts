@@ -58,6 +58,10 @@ export interface CoreProjectionHooks {
   coreProjectNavigation?: (input: string) => string;
   coreProjectUsageWindows?: (input: string) => string;
   coreProjectAgentNames?: (input: string) => string;
+  /** Optional off-thread message replays. A missing hook leaves the pure-TS reader in control. */
+  coreProjectForward?: (input: string) => string;
+  coreProjectTimeRule?: (input: string) => string;
+  coreProjectInputClip?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -114,6 +118,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectNavigation) next.coreProjectNavigation = source.coreProjectNavigation;
   if (source.coreProjectUsageWindows) next.coreProjectUsageWindows = source.coreProjectUsageWindows;
   if (source.coreProjectAgentNames) next.coreProjectAgentNames = source.coreProjectAgentNames;
+  if (source.coreProjectForward) next.coreProjectForward = source.coreProjectForward;
+  if (source.coreProjectTimeRule) next.coreProjectTimeRule = source.coreProjectTimeRule;
+  if (source.coreProjectInputClip) next.coreProjectInputClip = source.coreProjectInputClip;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -181,6 +188,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectNavigation) merged.coreProjectNavigation = hooks.coreProjectNavigation;
   if (hooks.coreProjectUsageWindows) merged.coreProjectUsageWindows = hooks.coreProjectUsageWindows;
   if (hooks.coreProjectAgentNames) merged.coreProjectAgentNames = hooks.coreProjectAgentNames;
+  if (hooks.coreProjectForward) merged.coreProjectForward = hooks.coreProjectForward;
+  if (hooks.coreProjectTimeRule) merged.coreProjectTimeRule = hooks.coreProjectTimeRule;
+  if (hooks.coreProjectInputClip) merged.coreProjectInputClip = hooks.coreProjectInputClip;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -254,6 +264,18 @@ export function projectToolNamesOrFallback<T>(input: string, decode: (json: stri
 
 export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectReplyLanguage, input, decode, pureTS);
+}
+
+export function projectForwardOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectForward, input, decode, pureTS);
+}
+
+export function projectTimeRuleOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTimeRule, input, decode, pureTS);
+}
+
+export function projectInputClipOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectInputClip, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

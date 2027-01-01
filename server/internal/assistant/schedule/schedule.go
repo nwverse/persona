@@ -796,7 +796,7 @@ func (c *Component) LoadSchedule(ctx context.Context) *Schedule {
 		if hasCAS {
 			newRev, saved, err := cas.CompareSettingRevision(ctx, TasksKey, tasksRev, tasks)
 			if err != nil {
-				c.host.ObserveStoreWriteErr(err)
+				c.observeStoreWriteErr(err)
 				c.host.Logf("save tasks: %v", err)
 				return sc
 			}
@@ -811,7 +811,7 @@ func (c *Component) LoadSchedule(ctx context.Context) *Schedule {
 				}
 			}
 		} else if err := st.PutSetting(ctx, TasksKey, tasks); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks: %v", err)
 			return sc
 		}
@@ -938,7 +938,7 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 			return ErrScheduleSave
 		}
 		if err := st.PutSettings(ctx, map[string]any{TasksKey: tasks, RunsKey: runs}); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks and intentional skips: %v", err)
 			return wrapScheduleSaveErr(err)
 		}
@@ -946,7 +946,7 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 		sc.persistedRuns, sc.persistedRunsLoaded = cloneRuns(runs), true
 	} else if st := c.host.Store(); st != nil {
 		if err := st.PutSetting(ctx, TasksKey, tasks); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks: %v", err)
 			return wrapScheduleSaveErr(err)
 		}
@@ -2707,7 +2707,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 		return // before reading/planning due tasks: nothing is admitted, advanced, skipped or recorded
 	}
 	loc := c.host.Location(ctx)
-	ownerHold := c.host.OwnerHold(now) // read before schedule.mu
+	ownerHold := c.ownerHold(now) // read before schedule.mu
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return // this turn is skipped: a task run now could not be marked as run
@@ -2989,7 +2989,7 @@ func (s *Component) resumeOwn(ctx context.Context, machine, sid string, params m
 	if c, ok := s.host.Session(ctx, machine, sid); ok && models.SignedOut(c) && (c.Agent == "" || c.Agent == "claude") {
 		params["config_dir"] = meetingProfile
 	}
-	if err := s.host.ValidateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
+	if err := s.validateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
 		return err
 	}
 	s.clearOriginDevice(sid)
@@ -3048,7 +3048,7 @@ func (c *Component) DeliverScheduleFailure(ctx context.Context, t Task, run Sche
 	if !t.Facts && !t.Report {
 		if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, run.ID, body)
-			if _, kept := c.host.KeepNoticeLater(to, src, title, text); kept {
+			if _, kept := c.keepNoticeLater(to, src, title, text); kept {
 				c.host.Publish(ctx)
 				return true, nil
 			}
@@ -4510,15 +4510,7 @@ func lateness(due, at time.Time) string {
 }
 
 // HumanDuration: "25 minutes" / "3 hours" / "2 days" (in Chinese).
-func HumanDuration(d time.Duration) string {
-	switch {
-	case d < time.Hour:
-		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
-	case d < 48*time.Hour:
-		return fmt.Sprintf("%d 小时", int(d.Hours()))
-	}
-	return fmt.Sprintf("%d 天", int(d.Hours()/24))
-}
+func HumanDuration(d time.Duration) string { return textfmt.HumanDuration(d) }
 
 // BroadcastSchedule: the list changed. The scheduler re-reads it, the apps are told (event assistant_schedule) and
 // the hub gets the tasks in the snapshot.
@@ -4570,7 +4562,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	tasks := slices.Clone(sc.Tasks)
 	sc.Mu.Unlock()
 	collected(len(tasks))
-	ctx = c.host.WithTaskViewMemo(ctx)
+	ctx = withTaskViewMemo(ctx)
 	sctx, read := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseSettings)
 	loc, lang := c.host.Location(sctx), c.host.Models().RequestCtxLang(sctx)
 	machine := c.host.SettingsMachineID(sctx)
