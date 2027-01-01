@@ -228,6 +228,7 @@ func (r *session) open() error {
 		return nil
 	}
 	var archives []history.ArchiveSource
+	unavailableControl := false
 	saved, savedErr := sourceStatus(a.DataDir())
 	if savedErr != nil {
 		return savedErr
@@ -242,12 +243,14 @@ func (r *session) open() error {
 		}
 		if row, exists := saved[src.Name]; exists {
 			if row == nil {
+				unavailableControl = true
 				h.Logf("history source control status unavailable")
 				continue
 			}
 			raw, _ := json.Marshal(row)
 			var control lineStatus
 			if json.Unmarshal(raw, &control) != nil {
+				unavailableControl = true
 				h.Logf("history source control status unavailable")
 				continue
 			}
@@ -288,6 +291,9 @@ func (r *session) open() error {
 		}
 		r.sources[g.ref] = g
 		r.order = append(r.order, g.ref)
+	}
+	if len(r.order) == 0 && unavailableControl {
+		return errStep
 	}
 	return nil
 }
