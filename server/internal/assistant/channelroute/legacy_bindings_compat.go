@@ -3,26 +3,13 @@ package channelroute
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/nwverse/persona/server/internal/channel"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
-
-// LegacyBindings projects settled conversations for managers that only read the threads field.
-func LegacyBindings(b *assistantwire.ChannelTopics) map[string]*assistantwire.ChannelThreadBinding {
-	if b == nil {
-		return nil
-	}
-	rows := make(map[string]*assistantwire.ChannelThreadBinding)
-	for key, id := range b.Aliases {
-		if binding := b.Entities[id].Binding; binding.SessionID != "" {
-			rows[key] = &binding
-		}
-	}
-	return rows
-}
 
 // RestoreTopics imports older writes. Rows bound to the same conversation supply evidence of shared identity.
 // Each import gets a fresh seed because the legacy rows cannot attest to the identity of an in-flight receipt.
@@ -46,7 +33,7 @@ func RestoreTopics(rows map[string]*assistantwire.ChannelThreadBinding, seed ass
 		if binding.At.After(topic.Binding.At) {
 			topic.Binding = *binding
 		}
-		if strings.HasPrefix(key, topicKeyPrefix) {
+		if strings.HasPrefix(key, channel.TopicKeyPrefix) {
 			topic.StructuredKey = key
 		}
 		b.Entities[id] = topic

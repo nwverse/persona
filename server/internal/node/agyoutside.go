@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -78,7 +81,7 @@ func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 // sends again (session.send_unseen) is answered as the companion's own rows answer it (runtimes_calls.go): delivered
 // when its line is seen, else unconfirmed, for the person to decide; it never goes twice. Without a token it is refused
 // as a first send is, with the way to make the terminal reachable.
-func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params json.RawMessage, msg paneMessage) (any, error, bool) {
+func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params json.RawMessage, msg inputwire.Message) (any, error, bool) {
 	if method != "session.send" && method != proto.MethodSessionSendUnseen && method != "session.interrupt" && method != "session.modes" {
 		return nil, nil, false
 	}
@@ -92,7 +95,7 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		if _, ok := agyOutsideHolders(ctx)[conversation]; !ok {
 			return nil, nil, false
 		}
-		return nil, refusal(proto.CodeAgyModelInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_model_in_terminal"), nil), true
+		return nil, sessionexec.Refusal(proto.CodeAgyModelInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_model_in_terminal"), nil), true
 	}
 	if method == "session.send" {
 		unlock := n.execution().Writes().Take(id)
@@ -105,40 +108,40 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		return nil, nil, false
 	}
 	if n.agyCompanionDriving(conversation) { // as agyTerminalDirect: never into the companion's own turn
-		return nil, refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "agy_acp_active"}), true
+		return nil, sessionexec.Refusal(termflow.NotDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "agy_acp_active"}), true
 	}
 	if method == proto.MethodSessionSendUnseen {
-		var opts sendOpts
+		var opts inputwire.SendOptions
 		_ = json.Unmarshal(params, &opts)
-		if n.checkEcho(ctx, id, opts.ClientMsgID).state == proto.EchoSeen {
+		if n.checkEcho(ctx, id, string(opts.ClientMsgID)).state == proto.EchoSeen {
 			return map[string]any{"ok": true}, nil, true
 		}
 		return nil, echoUnconfirmed(), true
 	}
 	if method == "session.interrupt" {
 		err := agyOutsideError(ls.CancelCascadeInvocation(ctx, conversation))
-		return okResult(err), err, true
+		return runtimeextras.OKResult(err), err, true
 	}
-	var opts sendOpts
+	var opts inputwire.SendOptions
 	_ = json.Unmarshal(params, &opts)
-	if err := opts.checkTerminalCompact(ctx); err != nil {
+	if err := termflow.CheckCompact(ctx, opts); err != nil {
 		return nil, err, true
 	}
 	send := func() error {
 		text := msg.Text
 		if len(msg.Images) > 0 {
-			paths, err := n.saveImages(msg.Images)
+			paths, err := n.SaveImages(msg.Images)
 			if err != nil {
 				return err
 			}
-			text = n.attachSavedImages(text, paths, msg.Images)
+			text = n.AttachSavedImages(text, paths, msg.Images)
 		}
 		// A terminal outside the companion only exposes cancel and send.
 		if opts.Steer && !n.steerBlocked(id) {
 			root := n.agyRootKnownFor(conversation)
 			status, _, err := agySummaryStatusFn(ctx, root, conversation)
 			if err == nil && (status == "CASCADE_RUN_STATUS_RUNNING" || status == "RUNNING") {
-				err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
+				err := termflow.InterruptForSteer(ctx, func(ctx context.Context) (bool, error) {
 					return false, ls.CancelCascadeInvocation(ctx, conversation)
 				}, func(ctx context.Context) bool {
 					return agySummaryIdle(ctx, root, conversation)
@@ -151,7 +154,7 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		return agyOutsideError(ls.SendCascadeMessage(ctx, conversation, text))
 	}
 	after := echoAfter{seq: n.hubWatches().Cursor(id), in: transcriptindex.EchoInRuntime} // the companion's row shows agy's line
-	if err := n.sendWithEcho(id, opts.ClientMsgID, msg.Text, len(msg.Images), after, msg.Source, nil, send); err != nil {
+	if err := n.sendWithEcho(id, string(opts.ClientMsgID), msg.Text, len(msg.Images), after, msg.Source, nil, send); err != nil {
 		return nil, err, true
 	}
 	n.notifySessionsSoon()
@@ -165,9 +168,9 @@ func agyOutsideError(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, errAgyUnconfirmed):
-		return uncertain(err)
+		return sessionexec.Uncertain(err)
 	default:
-		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": err.Error()})
+		return sessionexec.Refusal(termflow.NotDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": err.Error()})
 	}
 }
 

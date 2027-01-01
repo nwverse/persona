@@ -10,7 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,7 +25,7 @@ import (
 type agentLauncher = agentexec.LauncherView
 
 func ompOptionsRefusal(ctx context.Context) error {
-	return refusal("omp_options", i18n.T(i18n.From(ctx), "rpc-errors.omp_options"), nil)
+	return sessionexec.Refusal("omp_options", i18n.T(i18n.From(ctx), "rpc-errors.omp_options"), nil)
 }
 
 func ompStartModelHost(kind string) bool {
@@ -32,7 +34,7 @@ func ompStartModelHost(kind string) bool {
 
 // Both the model picker and the start verify that this launcher runs omp and forwards the requested model.
 func (n *Node) checkOmpStartModel(ctx context.Context, launcher, model string) error {
-	if launcher != ompAgent || !ompStartModelHost(n.startKind(ctx)) {
+	if launcher != ompAgent || !ompStartModelHost(n.StartKind(ctx)) {
 		return ompOptionsRefusal(ctx)
 	}
 	if _, managed := n.managed.Launcher(launcher); managed || n.runtimeOfIn(ctx, launcher) != nil {
@@ -106,7 +108,7 @@ func otherAgentCommand(launcher, resume, prompt string, shells ...string) string
 // its argument into a Bash-readable start file, where line breaks stay literal.
 func typedArg(text string, shells ...string) string {
 	text = strings.ReplaceAll(inertControls(text), "\t", " ")
-	if !powerShellPane(shells...) && !hostproc.WindowsGitBashPane(shells...) && !takesAssign(shells...) {
+	if !powerShellPane(shells...) && !hostproc.WindowsGitBashPane(shells...) && !classic.TakesAssign(shells...) {
 		text = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(text)
 	}
 	return text
@@ -136,7 +138,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	// The first message keeps its line breaks only in a start file: typed out, the line may meet csh, which runs each
 	// line on its own (typedArg), and Orca does not say which shell it opened.
 	argShells := shells
-	if !n.typesStartFile(launch, shells...) {
+	if !n.startShell(launch).UsesFile(shells...) {
 		argShells = nil
 	}
 	command := n.launcherConfig().LauncherCommand(launcher)
@@ -151,14 +153,14 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			command += " --" // The first message is positional text, even when it begins with a dash.
 		}
 	}
-	cmd := withHerdrAgent(typedHerdrAgent(launch, kind, shells...), otherAgentCommand(command, resume, prompt, argShells...))
+	cmd := classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, kind, shells...), otherAgentCommand(command, resume, prompt, argShells...))
 	// Not in the agent sandbox (agentsandbox.go).
 	n.notePaneStart(launcher)
-	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(cmd, localShellQuote, shells...), shells...) // typedstart.go
+	typed, err := n.starter(ctx, launch).Type(ctx, created, ws, "", withToolEnvCommand(n.agentStartCommand(cmd, localShellQuote, shells...), startToolEnvFrom(ctx), localShellQuote, shells...), true, shells...) // typedstart.go
 	if err != nil {
 		return nil, err
 	}
-	defer typed.done()
+	defer typed.Done()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	var grace time.Time // when a family start gives up on the extension reporting the session (pifamily.go)
@@ -173,7 +175,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			reclaim := n.canReclaimTimedOutStartPane(cleanupCtx, pane, kind, resume, existing)
 			cancel()
 			if reclaim {
-				n.closeFailedStartTab(ctx, launch, created, ws, resume)
+				n.CloseFailedStartTab(ctx, launch, created, ws, resume)
 			}
 			return nil, fmt.Errorf("wait for %s session: %w\n%s", kind, ctx.Err(), lastLines(shown, 12))
 		case <-ticker.C:

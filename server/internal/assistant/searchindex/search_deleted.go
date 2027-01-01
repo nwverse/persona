@@ -26,7 +26,7 @@ func (c *Component) dropSearchIndex(ctx context.Context, st searchStore, machine
 	c.search.deleteVerifyLocked(k)
 	delete(c.search.frozen, k)
 	delete(c.search.readRev, k)
-	delete(c.search.missingRev, k)
+	c.search.clearMissing(k)
 	delete(c.search.readAt, k)
 	delete(c.search.retry, k)
 	c.search.clearRefusal(k)
@@ -37,7 +37,13 @@ func (c *Component) dropSearchIndex(ctx context.Context, st searchStore, machine
 
 // Drop takes a deleted conversation out of the index, in the database and in memory.
 func (c *Component) Drop(ctx context.Context, machine, id string) error {
-	return c.dropSearchIndex(ctx, c.searchDB(), machine, id)
+	if err := c.dropSearchIndex(ctx, c.searchDB(), machine, id); err != nil {
+		return err
+	}
+	if c.host != nil && c.host.Store() != nil {
+		c.saveRefusals(ctx)
+	}
+	return nil
 }
 
 func (s *Component) writeSearchAnswer(ctx context.Context, w http.ResponseWriter, answer searchAnswer) {

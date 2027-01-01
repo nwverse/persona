@@ -26,7 +26,7 @@ func TestAssistantSentNamesTheMessage(t *testing.T) {
 		}
 		return nil
 	})
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	editSessions(m, func([]proto.Session) []proto.Session {
 		return []proto.Session{{SessionID: "s1", Assistant: true, Status: proto.StatusIdle}}
 	})

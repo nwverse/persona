@@ -23,12 +23,17 @@ const (
 // session state and error presentation. It is the narrow other-owner port for
 // the upload policy; the node is never passed into this package.
 type UploadHost interface {
-	RealPath(path string) (string, error)
+	uploadResolver
 	Writable(real string) error
 	WritableTree(real string) error
-	UploadWritableDir(path, cwd string, checks ...func(string) error) (shown, real string, err error)
+	UploadDir(path, cwd string, migration bool) (shown, real string, err error)
 	AssistantMigrationWritable(real string) error
 	BoundaryCheck(sessionID string, requested *proto.BoundaryConstraints, cwd string) (func(string) error, bool)
+}
+
+// The startup check needs path resolution and error presentation only.
+type uploadResolver interface {
+	RealPath(path string) (string, error)
 	ExplainDenied(path string, err error) error
 }
 

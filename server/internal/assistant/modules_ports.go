@@ -779,7 +779,7 @@ func (h webPublishHost) HubClient() webpublishadapt.HubClient {
 	return webpublishadapt.BusHubClientFrom(h.s.hub)
 }
 func (h webPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-	return h.s.ask(ctx, ix)
+	return h.s.Ask(ctx, ix)
 }
 func (h webPublishHost) DismissQuestion(ctx context.Context, interactionID string) {
 	raw, _ := json.Marshal(proto.Resolution{Dismiss: true})

@@ -133,6 +133,87 @@ class StableReleaseTests(CatalogFixture, unittest.TestCase):
             with self.assertRaises(oci.Missing):
                 checker.check_published({"extensions": [self.entry]}, plan, "linux-amd64")
 
+    def test_published_handshake_ignores_interleaved_reverse_rpc_requests_and_notifications(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(self.entry["manifest"], runtime={"command": {"linux-amd64": "bin/demo"}})
+        reverse_req = catalog.canonical_json({
+            "id": "p1", "method": "connector.secrets.load", "params": {"contribution": "demo"},
+        }).strip()
+        notification = catalog.canonical_json({"method": "connector.changed", "params": {}}).strip()
+        event = catalog.canonical_json({"event": "ui.badge", "params": {"contribution": "demo", "tone": "neutral"}}).strip()
+        ok_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "demo", "protocol": 1, "version": "1.2.3"},
+        }).strip()
+        bad_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "demo", "protocol": 1, "version": "1.2.2"},
+        }).strip()
+
+        # Reverse request, notification, event, and reply written together in one burst.
+        burst_script = (
+            b"#!/bin/sh\nread request\nprintf '%s\\n%s\\n%s\\n%s\\n' '"
+            + reverse_req + b"' '" + notification + b"' '" + event + b"' '" + ok_reply + b"'\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/demo", burst_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+        # Synchronous connector.secrets.load during initialize receives an empty-secret reply and completes.
+        sync_script = (
+            b"#!/bin/sh\nread request\nprintf '%s\\n' '" + reverse_req + b"'\n"
+            b"read secret_reply\n"
+            b"case \"$secret_reply\" in *'\"id\":\"p1\"'*'\"result\"'*) printf '%s\\n' '" + ok_reply + b"' ;; "
+            b"*) echo '{\"id\":\"version\",\"error\":{\"message\":\"bad secret reply\"}}' ;; esac\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/demo", sync_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+        # Reverse request first, then wrong initialize version still fails closed.
+        wrong_script = b"#!/bin/sh\nread request\nprintf '%s\\n%s\\n' '" + reverse_req + b"' '" + bad_reply + b"'\n"
+        with self.assertRaisesRegex(ValueError, "initialize reported '1.2.2'"):
+            checker.check_handshake(archive(manifest, [("bin/demo", wrong_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+        # Reverse request followed by EOF without answering initialize fails closed.
+        eof_script = b"#!/bin/sh\nread request\nprintf '%s\\n' '" + reverse_req + b"'\n"
+        with self.assertRaisesRegex(ValueError, "exited before answering initialize"):
+            checker.check_handshake(archive(manifest, [("bin/demo", eof_script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+    def test_published_handshake_supplies_recording_bridge_env_placeholders(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(self.entry["manifest"], id="recording", version="1.2.11",
+                        runtime={"command": {"linux-amd64": "bin/recording"}})
+        ok_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "recording", "protocol": 1, "version": "1.2.11"},
+        }).strip()
+        script = (
+            b"#!/bin/sh\nread request\n"
+            b"for v in PERSONA_SESSION_BRIDGE_SOCKET PERSONA_SESSION_BRIDGE_TOKEN "
+            b"PERSONA_AUDIO_BRIDGE_SOCKET PERSONA_AUDIO_BRIDGE_TOKEN "
+            b"PERSONA_TRANSCRIPTION_BRIDGE_SOCKET PERSONA_TRANSCRIPTION_BRIDGE_TOKEN; do\n"
+            b"  eval \"val=\\$$v\"\n"
+            b"  [ -n \"$val\" ] || { echo '{\"id\":\"version\",\"error\":{\"message\":\"missing '\"$v\"'\"}}'; exit 0; }\n"
+            b"done\n"
+            b"printf '%s\\n' '" + ok_reply + b"'\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/recording", script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
+    def test_published_handshake_supplies_node_machine_selection_and_active_contributions(self):
+        checker = load("check_program_version", "check-program-version.py")
+        manifest = dict(
+            self.entry["manifest"],
+            id="imessage",
+            version="1.0.7",
+            runtime={"command": {"linux-amd64": "bin/imessage"}},
+            node={"machines": "machines"},
+            contributes={"connectors": [{"id": "imessage"}]},
+        )
+        ok_reply = catalog.canonical_json({
+            "id": "version", "result": {"id": "imessage", "protocol": 1, "version": "1.0.7"},
+        }).strip()
+        script = (
+            b"#!/bin/sh\nread request\n"
+            b"case \"$request\" in *'\"machines\": [\"handshake-machine\"]'*'\"connectors\": [\"imessage\"]'*) "
+            b"printf '%s\\n' '" + ok_reply + b"' ;; "
+            b"*) echo '{\"id\":\"version\",\"error\":{\"code\":\"permission_denied\",\"message\":\"missing machine\"}}' ;; esac\n"
+        )
+        checker.check_handshake(archive(manifest, [("bin/imessage", script, 0o755)]), manifest, "linux-amd64", 202612310739)
+
 
 class ManagedSecretsCompatibilityTests(unittest.TestCase):
     def setUp(self):

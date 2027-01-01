@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/netshape"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -429,7 +430,7 @@ func TestMessageSendStateBroadcastIsHubOnly(t *testing.T) {
 			h, _, manager := pathsHub(t, quiet, quiet)
 			h.keepExtReport("m-0b0b0b", &extwire.Report{EventsDeclared: declared,
 				APIs: []extwire.APIPrefix{{Prefix: "fixture", Events: []string{"message_send_state", "hello"}}}})
-			requireThat(t, h.ownsRef("m-0b0b0b", "mb", "b1"), "fixture does not own the forged receipt's target")
+			requireThat(t, h.reg().OwnsRef("m-0b0b0b", "mb", "b1"), "fixture does not own the forged receipt's target")
 			app := wsApp(t, h)
 			got := broadcastsTo(t, app, manager,
 				`{"type":"message_send_state","machine_id":"mb","session_id":"b1","client_msg_id":"fixture-message","state":"processing","at":"2026-01-01T00:00:00Z","note":"FORGED_RECEIPT"}`,
@@ -619,7 +620,7 @@ func (s *broadcastOwnerStore) Setting(ctx context.Context, key string, out any) 
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		s.calls.Add(1)
 		if s.gate != nil {
 			select {
@@ -761,7 +762,7 @@ func TestBusBroadcastDecoupledFaultInjection30s(t *testing.T) {
 		h2 := newTestHub(t)
 		st := &broadcastOwnerStore{profileManagerStore: &profileManagerStore{settings: settingsStore{vals: map[string][]byte{}}, ids: map[string]bool{"m-0b0b0b": true}}}
 		h2.bus.idents = st
-		requireNoError(t, st.PutSetting(t.Context(), managerDefaultKey, "m-0b0b0b"))
+		requireNoError(t, st.PutSetting(t.Context(), federation.ManagerDefaultKey, "m-0b0b0b"))
 		o1, ok1 := h2.defaultOwnerForBroadcast(t.Context())
 		o2, ok2 := h2.defaultOwnerForBroadcast(t.Context())
 		requireThat(t, ok1 && ok2 && o1 == "m-0b0b0b" && o2 == "m-0b0b0b" && st.calls.Load() == 1, "cold/warm: %q %q %d", o1, o2, st.calls.Load())

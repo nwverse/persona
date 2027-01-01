@@ -12,7 +12,7 @@ import (
 func TestCodexHierarchySurvivesSessionAPI(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	child := proto.Session{SessionID: "child", Agent: "codex", SourceKind: "codex_app_server", Status: proto.StatusWorking,
 		ParentThreadID: "raw-root", ParentSessionID: "root", RootSessionID: "root", IsSubagent: true,
 		Cwd: "/code/project/.claude/worktrees/task", RepoRoot: "/code/project"}

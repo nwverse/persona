@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -160,7 +163,7 @@ func TestAgyOutsideTerminalRefusals(t *testing.T) {
 		code        string
 	}{
 		{name: "no token", token: "", status: http.StatusOK, code: codeAgyInTerminal},
-		{name: "the token is refused", token: "stale", status: http.StatusUnauthorized, code: notDelivered},
+		{name: "the token is refused", token: "stale", status: http.StatusUnauthorized, code: termflow.NotDelivered},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n, _, _ := herdrNode(t)
@@ -215,10 +218,10 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 // A call that went out and got no answer may have reached agy: it is said as maybe delivered, so the echo record stays
 // and nothing resends it; any other failure is a refusal with nothing delivered.
 func TestAgyOutsideErrorSaysWhatMayHaveArrived(t *testing.T) {
-	if err := agyOutsideError(errAgyUnconfirmed); !maybeDelivered(err) {
+	if err := agyOutsideError(errAgyUnconfirmed); !sessionexec.MaybeDelivered(err) {
 		t.Fatalf("no answer: %v", err)
 	}
-	if err := agyOutsideError(errors.New("HTTP 401, unauthenticated")); refusalCode(err) != notDelivered || maybeDelivered(err) {
+	if err := agyOutsideError(errors.New("HTTP 401, unauthenticated")); refusalCode(err) != termflow.NotDelivered || sessionexec.MaybeDelivered(err) {
 		t.Fatalf("a refused call: %v", err)
 	}
 }
@@ -248,7 +251,7 @@ func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
 		t.Helper()
 		for _, method := range []string{"session.send", "session.interrupt"} {
 			_, err := request(t, n, method, map[string]any{"session_id": acpRow, "text": "x", "client_msg_id": "c-" + when})
-			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != "agy_acp_active" {
+			if code, data := refusalOf(t, err); code != termflow.NotDelivered || data["reason"] != "agy_acp_active" {
 				t.Fatalf("%s %s: %v", when, method, err)
 			}
 		}
@@ -286,7 +289,7 @@ func TestSteerAgyOutsideTerminal(t *testing.T) {
 		}
 		return "CASCADE_RUN_STATUS_IDLE", false, nil
 	}
-	_, err, handled := n.agyOutsideCall(t.Context(), "session.send", "agy-"+agyTestID, json.RawMessage(`{"steer":true}`), paneMessage{Text: "next"})
+	_, err, handled := n.agyOutsideCall(t.Context(), "session.send", "agy-"+agyTestID, json.RawMessage(`{"steer":true}`), inputwire.Message{Text: "next"})
 	got := calls()
 	if !handled || err != nil || len(got) != 2 || got[0].path != agyLSService+"CancelCascadeInvocation" || got[1].path != agyLSService+"SendUserCascadeMessage" {
 		t.Fatalf("handled %v, err %v, calls %v", handled, err, got)

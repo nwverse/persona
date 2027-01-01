@@ -913,8 +913,8 @@ describe("real Web UX state machines (MBT)", () => {
       settled: boolean;
     }
 
-    const HEIGHTS = [0, 30, 48, 160, 260, 320, 450, 600, 800, 1200] as const;
-    const BELOW_SPACES = [0, 0.4, 20, 80, 200, 500] as const;
+    const HEIGHTS = [0, 30, 48, 160, 260, 320, 450, 600, 1200, 4800, 12000, 16000, 24000] as const;
+    const BELOW_SPACES = [0, 0.4, 20, 80, 200, 500, 4000] as const;
 
     const model: MbtModel<AgentEmbedResizeState, EmbedAction, EmbedObserved> = {
       name: "agent-embed-resize",

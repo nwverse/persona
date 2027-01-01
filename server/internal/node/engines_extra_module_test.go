@@ -471,7 +471,7 @@ func TestEnginesExtraSavedChoiceSurvivesReconnect(t *testing.T) {
 		if !isRefusal(err, engineMissing) || !strings.Contains(err.Error(), proto.EngineNames[s.kind]) {
 			t.Fatalf("resume without %s: %v", s.kind, err)
 		}
-		if err := n.sendText(t.Context(), s.pane, "hello"); err == nil || !strings.Contains(err.Error(), s.kind) {
+		if err := n.paneIO().SendText(t.Context(), s.pane, "hello"); err == nil || !strings.Contains(err.Error(), s.kind) {
 			t.Errorf("input to %s without its driver: %v", s.pane, err)
 		}
 	}

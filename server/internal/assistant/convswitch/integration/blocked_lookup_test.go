@@ -35,7 +35,7 @@ type ruledDevices struct {
 	proven atomic.Pointer[[]string]
 	// asked is called whenever the rules are read, as the decoration of every row does.
 	asked atomic.Pointer[func()]
-	asks  atomic.Pointer[func() ([]string, map[string]string)] // what LearnBotChats was given
+	asks  atomic.Pointer[func() ([]string, map[string]string, map[string]time.Time)] // what LearnBotChats was given
 	// said are sessions that the computer has said to be from its Orca, whoever's they are.
 	said atomic.Pointer[[]string]
 	// orcas are the sessions that the archive has from the computer's Orca, whatever a row says of them. unread: it has not been read, and
@@ -62,7 +62,7 @@ func (d *ruledDevices) ListedByOrca(machine string) func(session string) bool {
 	}
 }
 
-func (d *ruledDevices) LearnBotChats(machine string, _ any, kept func() ([]string, map[string]string)) {
+func (d *ruledDevices) LearnBotChats(machine string, _ any, kept func() ([]string, map[string]string, map[string]time.Time)) {
 	if machine == "box" {
 		d.asks.Store(&kept)
 	}
@@ -261,9 +261,14 @@ func (d *ruledDevices) wantAsks(t *testing.T, sessions []string, unnamed map[str
 	if kept == nil {
 		t.Fatal("nothing to ask about")
 	}
-	of, folders := (*kept)()
+	of, folders, rest := (*kept)()
 	if slices.Sort(of); !slices.Equal(of, sessions) || !maps.Equal(folders, unnamed) {
 		t.Errorf("asked about %q and %q, want %q and %q", of, folders, sessions, unnamed)
+	}
+	for session, folder := range unnamed { // those with a folder also with when their record changed
+		if changed, is := rest[session]; is != (folder != "") || is && changed.IsZero() {
+			t.Errorf("%q in %q changed at %v, of the rest: %t", session, folder, changed, is)
+		}
 	}
 }
 
@@ -380,8 +385,8 @@ func TestFleetOfChatsListedFromTheirTranscripts(t *testing.T) {
 }
 
 // A record that an earlier version wrote again may name no app. The computer is asked about it by its id, and what it says to be from its Orca
-// is given to nobody, from the archive alone too, until it is seen to be nobody's or the rule is lifted. A record that names another tool, one
-// in another folder and one that the computer has no word of are told all the while.
+// is given to nobody, from the archive alone too, until it is seen to be nobody's or the rule is lifted. So it is for one whose record has no
+// folder. A record that names another tool, one in another folder and one that the computer has no word of are told all the while.
 func TestFleetOfRecordsThatNameNoApp(t *testing.T) {
 	store := newHandoffTestStore()
 	record := func(machine, id, folder string, archived bool) proto.Session {
@@ -390,13 +395,13 @@ func TestFleetOfRecordsThatNameNoApp(t *testing.T) {
 	tool := record("box", "tool", "/bots/helper", true)
 	tool.SourceKind, tool.SourceInstanceID = proto.SourceRuntime, "another"
 	seedLookupArchives(t, store, record("box", "lost", "/bots/helper", true), record("box", "lost-back", "/bots/helper", false), record("box", "ordinary", "/bots/helper", true),
-		record("box", "site", "/work/site", true), tool, record("remote", "lost", "/bots/helper", true))
+		record("box", "site", "/work/site", true), tool, record("box", "nowhere", "", true), record("box", "nowhere-plain", "", true), record("remote", "lost", "/bots/helper", true))
 	devs := &ruledDevices{lookupTestDevices: &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{"box": nil, "remote": nil}}}
 	b := fleetLookupPeer(t, store, devs)
 	want := func(what, list, archive string, gone ...string) {
 		t.Helper()
 		b.wantTold(t, what, list, archive)
-		for _, id := range []string{"lost", "lost-back", "ordinary", "site", "tool"} {
+		for _, id := range []string{"lost", "lost-back", "nowhere", "nowhere-plain", "ordinary", "site", "tool"} {
 			if got := b.lookup(t, "box", wireids.SessionID(id)); (got == nil) != slices.Contains(gone, id) {
 				t.Errorf("%s: %s by its id: %+v", what, id, got)
 			}
@@ -405,16 +410,16 @@ func TestFleetOfRecordsThatNameNoApp(t *testing.T) {
 			t.Errorf("%s: the same id on another computer has no row", what)
 		}
 	}
-	want("no rule", "lost-back", "lost ordinary site tool")
+	want("no rule", "lost-back", "lost nowhere nowhere-plain ordinary site tool")
 	devs.set(proto.AgentDirBlock)
-	want("the computer has not said it", "lost-back", "lost ordinary site tool")
-	devs.wantAsks(t, nil, map[string]string{"lost": "/bots/helper", "lost-back": "/bots/helper", "ordinary": "/bots/helper", "site": "/work/site"})
-	devs.said.Store(&[]string{"lost", "lost-back", "site"})
-	want("it has", "", "ordinary site tool", "lost", "lost-back")
+	want("the computer has not said it", "lost-back", "lost nowhere nowhere-plain ordinary site tool")
+	devs.wantAsks(t, nil, map[string]string{"lost": "/bots/helper", "lost-back": "/bots/helper", "ordinary": "/bots/helper", "site": "/work/site", "nowhere": "", "nowhere-plain": ""})
+	devs.said.Store(&[]string{"lost", "lost-back", "site", "nowhere"})
+	want("it has", "", "nowhere-plain ordinary site tool", "lost", "lost-back", "nowhere")
 	devs.nobodys("lost-back")
-	want("seen to be nobody's", "lost-back", "ordinary site tool", "lost")
+	want("seen to be nobody's", "lost-back", "nowhere-plain ordinary site tool", "lost", "nowhere")
 	devs.set(proto.AgentDirHide)
-	want("only hidden", "lost-back", "lost ordinary site tool")
+	want("only hidden", "lost-back", "lost nowhere nowhere-plain ordinary site tool")
 }
 
 // lateArchive is a store whose archive cannot be read at first.

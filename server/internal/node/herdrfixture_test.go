@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,7 +28,7 @@ func TestHerdrFixtureCancelsUnfinishedPromptChecks(t *testing.T) {
 				once.Do(func() { close(reading) })
 			}
 		})
-		if err := n.firstPrompt(context.Background(), "w1:p2", startID, "fixture cleanup", &host.Agent{AgentStatus: proto.StatusIdle}, ""); err != nil {
+		if err := n.opening().Send(context.Background(), "w1:p2", startID, "fixture cleanup", &host.Agent{AgentStatus: proto.StatusIdle}, ""); err != nil {
 			t.Fatal(err)
 		}
 		select { // observe an active check, rather than hoping it has started
@@ -36,8 +37,8 @@ func TestHerdrFixtureCancelsUnfinishedPromptChecks(t *testing.T) {
 			t.Fatal("the prompt check never read its pane")
 		}
 	})
-	lost, ok := n.lostFirst.get(startID)
-	if !ok || lost.why != lostTimeout {
+	lost, ok := n.lostFirst.Get(startID)
+	if !ok || lost.Reason() != termflow.LostTimeout {
 		t.Fatalf("unfinished check was not cancelled at fixture shutdown: %+v", lost)
 	}
 }
@@ -49,13 +50,13 @@ func TestFirstPromptStillOutlivesItsRequest(t *testing.T) {
 	n.firstPromptParent = nil
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := n.firstPrompt(ctx, "w1:p2", startID, "later receipt", &host.Agent{AgentStatus: proto.StatusIdle}, ""); err != nil {
+	if err := n.opening().Send(ctx, "w1:p2", startID, "later receipt", &host.Agent{AgentStatus: proto.StatusIdle}, ""); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
 	writeUserLine(t, home, home, startID, "later receipt")
 	n.firstWait.Wait()
-	if lost, ok := n.lostFirst.get(startID); ok {
+	if lost, ok := n.lostFirst.Get(startID); ok {
 		t.Fatalf("request cancellation ended a detached delivery check: %+v", lost)
 	}
 }

@@ -5,8 +5,11 @@ import (
 	"errors"
 	"strconv"
 
+	"github.com/nwverse/persona/server/internal/osproc"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -14,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func processExecPath(pid int) (string, error) { return doctor.ProcessExecPath(pid) }
+func processExecPath(pid int) (string, error) { return osproc.ProcessExecPath(pid) }
 
 func updateProcessArgv(pid int) ([]string, error) { return doctor.ProcessArgv(pid) }
 
@@ -41,10 +44,10 @@ func (o inventoryOwners) State() (records doctor.RetainedRecords, complete, load
 }
 
 func (o inventoryOwners) SubagentDir(id, launcher string) (dir string, byCodex bool) {
-	if _, codex := o.n.codexSource(id); codex || launcherAgentType(launcher) == "codex" {
+	if _, codex := o.n.codexPool.Source(id); codex || launcherAgentType(launcher) == "codex" {
 		return "", true
 	}
-	return subagentlife.Directory(o.n.transcriptPath(id)), false
+	return subagentlife.Directory(o.n.TranscriptPath(id)), false
 }
 
 func (o inventoryOwners) Assistants() ([]doctor.InventoryAssistant, string) {
@@ -94,17 +97,16 @@ func (o inventoryOwners) Runtimes(add func(ready, updateOnly, hostRead bool)) (d
 }
 
 func (o inventoryOwners) CodexServers() (proto.CodexConfig, map[string]doctor.InventoryCodexServer, bool) {
-	r := o.n.codices
+	r := o.n.codexPool
 	if r == nil {
 		return proto.CodexConfig{}, nil, false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	remotes, config := r.Connections()
 	servers := map[string]doctor.InventoryCodexServer{}
-	for id, c := range r.remotes {
-		servers[id] = c
+	for id, c := range remotes {
+		servers[id] = codexUpdateReader{c}
 	}
-	return codexhome.CloneConfig(r.config), servers, true
+	return config, servers, true
 }
 
 func (o inventoryOwners) Hosts() (hosts []host.Host, settled, configured bool) {
@@ -148,27 +150,16 @@ func (n *Node) observeUpdateAssistant(ctx context.Context, p *nodeassistant.Proc
 		return nil, "", errors.New("live assistant lacks synchronous background inventory authority")
 	}
 	key := "owned:" + strconv.Itoa(p.PID())
-	reader := &codexRemote{spec: proto.CodexServer{ID: key}, generation: doctor.UpdateDigest([]any{p.PID(), p.StartedWith().Born}), wire: c, ready: true}
+	reader := codexdaemon.AssistantObserver(key, doctor.UpdateDigest([]any{p.PID(), p.StartedWith().Born}), c)
 	return doctor.ObserveAssistantInventory(ctx, key, c,
 		func() (bool, bool) {
 			busy, compacting, _, _ := p.Activity()
 			return busy, compacting
-		}, p.Alive, reader)
+		}, p.Alive, codexUpdateReader{reader})
 }
 
-// Serves says the connection was made for spec.
-func (c *codexRemote) Serves(spec proto.CodexServer) bool { return c.spec == spec }
+type codexUpdateReader struct{ *codexdaemon.Remote }
 
-// ObserveUpdateThreads reads the server's loaded threads for an update, past the display cache.
-func (c *codexRemote) ObserveUpdateThreads(ctx context.Context) (doctor.UpdateCodexObservation, error) {
-	pending := func() (bool, []string) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		threads := make([]string, 0, len(c.asks))
-		for _, ask := range c.asks {
-			threads = append(threads, ask.thread)
-		}
-		return c.ready, threads
-	}
-	return doctor.ObserveCodexThreads(ctx, c.spec.ID, c.generation, c.wire.Call, pending)
+func (r codexUpdateReader) ObserveUpdateThreads(ctx context.Context) (doctor.UpdateCodexObservation, error) {
+	return doctor.ObserveCodexThreads(ctx, r.Spec().ID, r.Generation(), r.Call, r.PendingUpdate)
 }

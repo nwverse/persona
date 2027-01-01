@@ -235,8 +235,10 @@ func NewLinkedRepoTodo(id, title string, refs []string) LinkedRepoTodo {
 	return LinkedRepoTodo{id: id, title: title, refs: refs}
 }
 
-// MatchRepositoryDuplicates returns conflict descriptions, first conflict index (-1 if none), and extra conflict IDs.
-func MatchRepositoryDuplicates(linked []LinkedRepoTodo, taskRefs, distinct map[string]bool) (conflicts []string, firstIdx int, extraIDs []wireids.TodoID) {
+// MatchRepositoryDuplicates returns shared-link descriptions, the first conflict index (-1 if none), and the
+// extra conflict IDs. Shared repository links are associations only: the caller writes them into the receipt
+// and never refuses the new dispatch.
+func MatchRepositoryDuplicates(linked []LinkedRepoTodo, taskRefs map[string]bool) (conflicts []string, firstIdx int, extraIDs []wireids.TodoID) {
 	firstIdx = -1
 	for idx, row := range linked {
 		var shared []string
@@ -246,10 +248,6 @@ func MatchRepositoryDuplicates(linked []LinkedRepoTodo, taskRefs, distinct map[s
 			}
 		}
 		if len(shared) == 0 {
-			continue
-		}
-		if distinct[row.id] {
-			delete(distinct, row.id)
 			continue
 		}
 		if firstIdx < 0 {
@@ -262,37 +260,13 @@ func MatchRepositoryDuplicates(linked []LinkedRepoTodo, taskRefs, distinct map[s
 	return conflicts, firstIdx, extraIDs
 }
 
-// FormatRepositoryDuplicateWarning formats the model-led advisory warning for repository link overlap.
+// FormatRepositoryDuplicateWarning formats the receipt advisory for repository link overlap.
 func FormatRepositoryDuplicateWarning(taskNumber int, title string, conflicts []string) string {
 	label := fmt.Sprintf("task %d (%s)", taskNumber, title)
 	if strings.TrimSpace(title) == "" {
 		label = fmt.Sprintf("task %d", taskNumber)
 	}
 	return fmt.Sprintf("Advisory: %s references repository links already bound to open %s.", label, strings.Join(conflicts, "; "))
-}
-
-// FormatRepositoryDuplicateRefusal formats the blocking error for repository link overlap.
-func FormatRepositoryDuplicateRefusal(taskNumber int, title string, conflicts []string) error {
-	return fmt.Errorf("task %d (%s): repository references already belong to open %s. For the same work, send to its Agent with agent_send if available, or use continues "+
-		"with continues_why, or todo_id, naming that to-do; do not create another one. For different work, give "+
-		"distinct_from: [{\"todo_id\":\"<existing to-do>\",\"reason\":\"<why this is separate work>\"}] for every "+
-		"conflicting to-do; the reasons are kept in the new task's brief. Nothing was dispatched",
-		taskNumber, title, strings.Join(conflicts, "; "))
-}
-
-// NormalizeDistinctReasons trims and validates distinct_from entries for one task.
-func NormalizeDistinctReasons(taskNumber int, count int, get func(int) (string, string), set func(int, string, string)) (map[string]bool, error) {
-	distinct := make(map[string]bool, count)
-	for j := range count {
-		id, reason := get(j)
-		id, reason = strings.TrimSpace(id), strings.TrimSpace(reason)
-		set(j, id, reason)
-		if id == "" || reason == "" || distinct[id] {
-			return nil, fmt.Errorf("task %d: distinct_from for todo_id %q needs a unique todo_id and a nonempty reason", taskNumber, id)
-		}
-		distinct[id] = true
-	}
-	return distinct, nil
 }
 
 // SelectParents filters and caps parent candidates to four distinct visible matter roots.

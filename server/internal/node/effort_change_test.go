@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +24,7 @@ func TestQueuedEffortWaitsForTheTurnAndConfirmation(t *testing.T) {
 		t.Fatalf("busy row = %q current, %v pending, failed=%v", row.Effort, row.PendingEffort, row.EffortChangeFailed)
 	}
 	code, fields := refusalOf(t, sendWaitingForEffort(t, n))
-	if code != proto.CodeEffortChangePending || fields["delivered"] != deliveredNone || fields["effort"] != "high" {
+	if code != proto.CodeEffortChangePending || fields["delivered"] != sessionexec.DeliveredNone || fields["effort"] != "high" {
 		t.Fatalf("send refusal = %q %v", code, fields)
 	}
 	if got := drove(f); len(got) != 0 {
@@ -123,7 +124,7 @@ func TestQueuedEffortRechecksIdleBeforeTyping(t *testing.T) {
 	// Simulate a list built from an idle snapshot just before another turn started.
 	n.terminalEdits().WakeEffortChange(&proto.Session{SessionID: sidA, PaneID: "w1:p1", Status: proto.StatusIdle, PendingEffort: new("high")})
 	waitCalls(t, f, "session.snapshot", 2)
-	unlock, err := n.inputTurn(context.Background(), sidA)
+	unlock, err := n.execution().InputTurn(context.Background(), sidA, &n.starts, n.books().Switches())
 	if err != nil {
 		t.Fatal(err)
 	}

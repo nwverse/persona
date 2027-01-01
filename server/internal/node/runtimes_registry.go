@@ -25,6 +25,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -917,9 +919,9 @@ func (b *runtimeRegistry) renewWatches() {
 	b.watches.Swap(&runtimereg.Watches{}).End()
 }
 
-// assistantIn is the connected runtime that runs assistant conversations (caps.assistant in its hello) whose process
+// AssistantIn is the connected runtime that runs assistant conversations (caps.assistant in its hello) whose process
 // is one of pids, nil when none is.
-func (b *runtimeRegistry) assistantIn(pids []int) *runtimeConn {
+func (b *runtimeRegistry) AssistantIn(pids []int) *runtimeConn {
 	if b == nil {
 		return nil
 	}
@@ -997,7 +999,7 @@ func (b *runtimeRegistry) setSessionPIDs(h *runtimeConn, pids map[string]int) {
 	}
 	h.mu.Lock()
 	if h.ready && h.daemon == "" {
-		b.processes.Own(h.pid, byPID, func(pid int) []int { return lineage(pid, parentPID) })
+		b.processes.Own(h.pid, byPID, func(pid int) []int { return toolgate.Lineage(pid, parentPID) })
 		h.sessionPIDs = byPID
 		h.sessionProcIDs = identifyHostPIDs(pidList, h.sessionProcIDs)
 	}
@@ -1085,7 +1087,8 @@ func (b *runtimeRegistry) RunsIn(id, kept string) (where string) {
 func (b *runtimeRegistry) pidOf(runtime string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return runtimeConnPID(b.byRuntime(runtime))
+	pid, _ := b.HostStatus(b.byRuntime(runtime))
+	return pid
 }
 
 // localIn is the connected local (non-daemon) runtime whose process (or verified sibling host PID
@@ -1327,7 +1330,7 @@ func (b *runtimeRegistry) setAssistantPIDs(h *runtimeConn, reports map[string]in
 		counts[worker]++
 	}
 	for id, worker := range reports {
-		if counts[worker] == 1 && runtimeSessionID(id) && strictDescendant(worker, pid, parentPID) && isAssistant(id) {
+		if counts[worker] == 1 && runtimeSessionID(id) && toolgate.StrictDescendant(worker, pid, parentPID) && isAssistant(id) {
 			verified[id] = worker
 			verifiedProcIDs[id] = osproc.Identify(worker)
 		}
@@ -1355,7 +1358,7 @@ func (b *runtimeRegistry) setAssistantPIDs(h *runtimeConn, reports map[string]in
 		attestedByPID := make(map[int]string, len(h.attestedPIDs))
 		for id, entry := range h.attestedPIDs {
 			alive := (entry.procID.Start != "" && entry.procID.StillIs(entry.pid)) ||
-				(entry.procID.Start == "" && strictDescendant(entry.pid, pid, parentPID))
+				(entry.procID.Start == "" && toolgate.StrictDescendant(entry.pid, pid, parentPID))
 			reported, listed := reports[id]
 			if (!listed || reported != entry.pid) && !alive {
 				delete(h.attestedPIDs, id)
@@ -1374,7 +1377,7 @@ func (b *runtimeRegistry) setAssistantPIDs(h *runtimeConn, reports map[string]in
 			}
 			procID := h.assistantProcIDs[id]
 			alive := (procID.Start != "" && procID.StillIs(wpid)) ||
-				(procID.Start == "" && strictDescendant(wpid, pid, parentPID))
+				(procID.Start == "" && toolgate.StrictDescendant(wpid, pid, parentPID))
 			if alive {
 				if _, taken := attestedByPID[wpid]; !taken {
 					attestedByPID[wpid] = id
@@ -1958,7 +1961,7 @@ func (b *runtimeRegistry) demoteAttestedWorker(h *runtimeConn, sessionID string)
 }
 
 func closedWorkerAlive(wpid int, entry closedAssistantWorker, parent func(int) (int, error)) bool {
-	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent, strictDescendant)
+	return runtimereg.WorkerAlive(wpid, entry.runtimePID, entry.procID, entry.runtimeProcID, parent, toolgate.StrictDescendant)
 }
 
 func closedWorkerSameRuntime(entry closedAssistantWorker, runtimePID int, runtimeProcID osproc.ProcIdentity) bool {
@@ -1976,7 +1979,7 @@ func (b *runtimeRegistry) recordClosedWorkerLocked(runtimePID int, runtimeProcID
 		if procID.Start != "" {
 			return
 		}
-		if !strictDescendant(wpid, runtimePID, parentPID) {
+		if !toolgate.StrictDescendant(wpid, runtimePID, parentPID) {
 			return
 		}
 		if runtimeProcID.Start != "" && !runtimeProcID.StillIs(runtimePID) {
@@ -3624,7 +3627,7 @@ func (b *runtimeRegistry) checkDispatchLocked(h *runtimeConn, id string, isDeskt
 	}
 	ownerMismatch := b.owner[id] != nil && b.owner[id] != h && (!handover || handoverFrom == nil || b.owner[id] != handoverFrom)
 	if len(owners) > 1 || (len(owners) == 1 && owners[0] != h) || ownerMismatch {
-		return 0, refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
+		return 0, sessionexec.Refusal("runtime_ambiguous", "multiple Antigravity Desktop companions match session "+id, nil)
 	}
 	if (leased || liveHandover) && (!liveOnH || (liveHandover && b.owner[id] != h)) {
 		return 0, b.awayErr(rtLabel)

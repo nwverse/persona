@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/extension"
 )
 
 type failingForgetStore struct {
@@ -33,7 +36,12 @@ func forgetFixture(t *testing.T, st *failingForgetStore) (*Manager, *strings.Bui
 	if err := st.keepStore.PutConnectorSecret(ctx, "example", "sealed"); err != nil {
 		t.Fatal(err)
 	}
-	cs := connectorSettings{Switch: map[string]bool{"example": true, "other": true}, Inbox: map[string]bool{"example": false}}
+	cs := connectorSettings{
+		Switch:  map[string]bool{"example": true, "other": true},
+		Options: map[string]json.RawMessage{"example": json.RawMessage(`{"triage_rules":["keep"]}`), "other": json.RawMessage(`{"display":"keep"}`)},
+		Archive: map[string]bool{"example": true, "other": true},
+		Inbox:   map[string]bool{"example": true, "other": false},
+	}
 	if err := st.keepStore.PutSetting(ctx, connectorSettingsKey, cs); err != nil {
 		t.Fatal(err)
 	}
@@ -67,8 +75,38 @@ func TestForgetConnectorDropsSecretAndSettings(t *testing.T) {
 	if _, ok := cs.Inbox["example"]; ok {
 		t.Fatalf("inbox feeds after forget: %v", cs.Inbox)
 	}
+	if _, ok := cs.Options["example"]; ok {
+		t.Fatalf("connector execution options survived forget: %v", cs.Options)
+	}
+	if _, ok := cs.Archive["example"]; ok {
+		t.Fatalf("archive execution settings survived forget: %v", cs.Archive)
+	}
+	if !cs.Switch["other"] || !cs.Archive["other"] || len(cs.Options) != 1 || cs.Options["other"] == nil {
+		t.Fatalf("another connector's settings were damaged: %+v", cs)
+	}
 	if logs.Len() != 0 {
 		t.Fatalf("nothing failed, but the hub logged:\n%s", logs)
+	}
+}
+
+func TestRemovedMailKeepsOwnConnectorSettings(t *testing.T) {
+	h, base := extensionTestHub(t)
+	st := &failingForgetStore{keepStore: base.keepStore}
+	h.store = st
+	cs := storedSettings(t, base.keepStore)
+	if err := base.PutConnectorSecret(context.Background(), mailID, "mail-secret"); err != nil {
+		t.Fatal(err)
+	}
+	h.extensions.changed(extension.Change{
+		Kind: "removed", ID: mailID,
+		Old: &extension.Extension{Record: extension.Record{ID: mailID}, Manifest: &extension.Manifest{}, Full: &extension.Manifest{}},
+	})
+	got := storedSettings(t, base.keepStore)
+	if !reflect.DeepEqual(got, cs) {
+		t.Fatalf("Mail's own connector settings changed: before=%+v after=%+v", cs, got)
+	}
+	if _, ok, err := base.ConnectorSecret(context.Background(), mailID); err != nil || !ok {
+		t.Fatalf("Mail sign-in was forgotten by extension removal: ok=%v err=%v", ok, err)
 	}
 }
 

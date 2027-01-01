@@ -88,19 +88,19 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 	req.LeaseEpoch = batch.LeaseEpoch
 	req.TreeRevision = batch.TreeRevision
 
-	// A pid-only target is resolved to its app before protection: an unresolved pid is fail-closed, never guessed.
-	if req.App == "" && req.PID != 0 {
-		if s.resolveAppByPID != nil {
-			req.App, _ = s.resolveAppByPID(req.PID)
-		}
-		if req.App == "" {
-			return batchHaltedBeforeExecution(req, batch, controlCodeProtected,
-				"target pid could not be resolved to a running app", s.arbiter, start), nil
-		}
-		target.App = req.App
+	// Any pid/window target is resolved to its real owner before protection: an unresolved or mismatched target
+	// is fail-closed, never guessed.
+	supplied := req.App
+	app, targetBundle, unresolved := s.resolveTargetIdentity(supplied, req.PID, req.WindowID)
+	if unresolved != "" {
+		return batchHaltedBeforeExecution(req, batch, controlCodeProtected, unresolved, s.arbiter, start), nil
+	}
+	if app != "" {
+		req.App = app
+		target.App = app
 	}
 	// Protected apps never receive a batch, not even a read step, and never fall back to another target.
-	if s.protectedTarget(req.App, req.PID, req.WindowID) || protectedTargetName(target) {
+	if s.targetProtectedAll(supplied, app, targetBundle, req.PID, req.WindowID) || protectedTargetName(target) {
 		s.arbiter.SetProtected(true)
 		return batchHaltedBeforeExecution(req, batch, controlCodeProtected, "protected app", s.arbiter, start), nil
 	}

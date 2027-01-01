@@ -1,6 +1,7 @@
 package channelroute
 
 import (
+	"github.com/nwverse/persona/server/internal/channel"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -12,7 +13,7 @@ import (
 // stable chat-level route still has an active binding under ttl, and the durable channel anchor identifies exactly
 // one conversation. Missing anchors, other chats/channels, expired chat routes and visitor routes return nil; the
 // caller then opens the topic's own conversation.
-func RootBinding(topics *assistantwire.ChannelTopics, anchors Anchors, contribution string, keys Keys,
+func RootBinding(topics *assistantwire.ChannelTopics, anchors channel.Anchors, contribution string, keys Keys,
 	now time.Time, ttl time.Duration) *assistantwire.ChannelThreadBinding {
 	if topics == nil {
 		return nil
@@ -21,7 +22,7 @@ func RootBinding(topics *assistantwire.ChannelTopics, anchors Anchors, contribut
 	if !ok || chatID == "" || topicID == "" || chatKey == "" {
 		return nil
 	}
-	if keys.Primary() != TopicKey(chatID, topicID) {
+	if keys.Primary() != channel.TopicKey(chatID, topicID) {
 		// A later key resolution rewrote the topic (legacy fallback or mismatch protection); do not inherit.
 		return nil
 	}
@@ -47,7 +48,7 @@ func RootBinding(topics *assistantwire.ChannelTopics, anchors Anchors, contribut
 // BindKeysWithRoot is BindKeys plus the optional first-binding inheritance from RootBinding. The inherited binding is
 // applied to the newly created topic entity only; existing entities and alias joins are left as BindKeys found them.
 func BindKeysWithRoot(current *assistantwire.ChannelTopics, keys Keys, id assistantwire.ChannelTopicID, now time.Time,
-	ttl time.Duration, anchors Anchors, contribution string) *assistantwire.ChannelTopics {
+	ttl time.Duration, anchors channel.Anchors, contribution string) *assistantwire.ChannelTopics {
 	var primary, alias assistantwire.ChannelTopicID
 	if current != nil {
 		primary = current.Aliases[keys.Primary()]

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The Agents tab's Needs You, counted one way wherever it is named (docs/design/PRINCIPLES.md, "Consistency first"):

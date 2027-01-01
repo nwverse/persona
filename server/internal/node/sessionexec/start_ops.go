@@ -123,6 +123,6 @@ func MayHaveStarted(err error) error {
 		return err
 	}
 	out := *refused
-	out.Data = mergeDeliveredUnknown(refused.Data)
+	out.Data = mergeDelivered(refused.Data, DeliveredUnknown)
 	return &out
 }

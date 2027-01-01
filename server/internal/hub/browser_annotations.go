@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 type annotationSendKey struct{}
@@ -23,7 +24,7 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 	// Authenticate even on replay, but replay a completed receipt before checking current session state.
 	write := h.withoutTerminalControls(h.withClientOp("message", func(w http.ResponseWriter, r *http.Request) {
 		mid, sid := r.PathValue("mid"), r.PathValue("sid")
-		m := h.localMachine(mid)
+		m := h.reg().MachineByID(mid)
 		if m == nil || m.cfg.ID != mid || !h.annotationTarget(m, sid) {
 			refuseAnnotationTarget(w)
 			return
@@ -51,7 +52,7 @@ func (h *Hub) annotationTarget(m *Machine, sid string) bool {
 	}
 	row, ok := m.session(sid)
 	if !ok || row.SessionID != sid || row.Archived || row.Starting || row.AwaitingFirstMessage || row.LogicalPlaceholder ||
-		row.HiddenByDirectory() || spaceSession(&row) || row.ReadOnlyReason != "" ||
+		row.HiddenByDirectory() || sessionlist.SpaceSession(&row) || row.ReadOnlyReason != "" ||
 		row.Capabilities != nil && !row.Capabilities.Send {
 		return false
 	}

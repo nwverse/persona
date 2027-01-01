@@ -267,7 +267,7 @@ node does not take the flag on the server's word, because every process started 
 the socket's peer process or one of its ancestors is an assistant process node runs (a chat, the warm spare, a Codex process before its thread exists), with that chat's session id,
 or a connected runtime that declared `caps.assistant`, with the session the request names when it can be one of that runtime's assistant chats ([runtimes.md](../integrations/runtimes.md) ("Assistant (optional)")).
 Where the system does not tell the peer process (Windows), the request must name a session node runs for the assistant, or an assistant chat of a connected runtime that declared `caps.assistant`;
-those ids cannot be guessed, but any process of the same user can read them from the assistant's command lines, so there the check stops only inherited environments. Any other request goes as an Agent's (`node/clicall.go` `mcpAssistantOf`).
+those ids cannot be guessed, but any process of the same user can read them from the assistant's command lines, so there the check stops only inherited environments. Any other request goes as an Agent's (`node/secgate/tools/process.go` `MCPAssistantOf`).
 hub lists these tools only for assistant=true and forwards calls to the assistant (`assistant/tools.go`). Ordinary Agents in herdr can't see them, even with the assistant's environment;
 a program run under the assistant's own process (its Bash tool) counts as the assistant, as for `personad tool`, and so does an Agent in an engine whose server that shell started without detaching it.
 
@@ -2720,7 +2720,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   (the process did not start, the computer is away) clears the mark and is tried again by itself.
 - **A try in doubt is never sent again by itself (#10669).** A try that may have gone in (no answer in time, the link
   dropped, the manager stopped or restarted during it, or the hub's own first try unknown) cannot be settled by
-  sending again: the node remembers ids only in memory for ten minutes (`server/internal/node/sendsafe.go`), and the
+  sending again: the node remembers ids only in memory for ten minutes (`server/internal/node/sessionexec/delivery.go`), and the
   transcript can be late or unreadable. Such a message is only looked for in the conversation's latest turns, by id,
   or by its words written since the try where the node forgot the tie (it restarted), at 15 s, 45 s, 1 min 45 s and
   3 min after the doubt began (`undeliveredLookFor`: long enough for a line a busy computer writes late or a read
@@ -4199,8 +4199,12 @@ space, whose only remaining source is the copy, and read it from there (`convers
 Historical reads and main handoffs prefer covered database content. Handoffs retain the source engine's stored
 compaction summary and bounded recent complete messages; no model is called to populate this store. An incomplete
 cached window or handoff tries the source first; a source failure retains available data marked `partial`.
-Handoffs require both covered history and a verified summary checkpoint before bypassing an available source. Strict source
-exports and user-input position projections still use the runtime. A stale source revision is checked before old
+Full handoffs require both covered history and a verified summary checkpoint before bypassing an available source.
+History sync and the compaction audit request `assistant.handoff` with `summary_only: true` (#52281). A known summary
+at a verified, current tail can answer that request without reading recent items. A node handling the request reads
+the checkpoint without fetching a page of turns. Older nodes can still return the full handoff, and these callers
+ignore the extra turns.
+Strict source exports and user-input position projections still use the runtime. A stale source revision is checked before old
 coverage is reused. Database failures retain the runtime read path.
 
 A page asked for by `turns` costs what its turns hold, not what is stored behind them (#39833): the row limit (2,000, or

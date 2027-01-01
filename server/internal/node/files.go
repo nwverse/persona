@@ -2,12 +2,12 @@ package node
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 )
 
 // resolvePath turns a path as the conversation wrote it into one on this machine: ~ is the home, a relative path is
@@ -27,16 +27,13 @@ func explainDenied(path, home string, err error) error {
 	return machinefile.ExplainDeniedFor(path, home, via, fullDiskAccessProgram(via, home, os.Getenv("XPC_SERVICE_NAME"), exe), err)
 }
 
-// resolveDir turns a listing request's path (empty: cwd, ~/, relative to cwd) into the clean path shown to the app and
-// the real path behind it, refused when the path guard says so.
-func (n *Node) resolveDir(path, cwd string) (shown, real string, err error) {
-	path = filelocal.ExpandExactPath(path, n.home, cwd)
-	if path == "" {
-		return "", "", fmt.Errorf("empty path")
-	}
-	real, err = n.realPath(filelocal.AbsLocal(path))
-	if err != nil {
-		return "", "", explainDenied(path, n.home, err)
-	}
-	return path, real, nil
+// pathGuard binds the machine's directory registries and platform-specific error messages.
+// Agent locations are queried on demand so a newly configured home is covered immediately.
+func (n *Node) pathGuard() pathgate.Guard {
+	return pathgate.New(n.home, n.dir, &n.dataDirs, &n.workRoots, &n.assistantManagerID, claudeDirHost{n}, explainDenied)
+}
+
+func (h claudeDirHost) AgentConfigDirs() (claude, codex, agy []string) {
+	claude, codex = h.n.knownAgentDirs()
+	return claude, codex, h.n.knownAgyDirs()
 }

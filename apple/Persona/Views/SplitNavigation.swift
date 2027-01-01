@@ -477,8 +477,13 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     private func drawerLayout(_ drawer: AssistantDrawer) -> some View {
         // With roots (#8359) the drawer's drag works at the root, and a pushed page's back swipe has the first page too.
         AssistantDrawerLayout(drawer: drawer, enabled: firstPage, backdrop: columnColor ?? Theme.groupedPage,
-                              firstPages: !rootsSwap, sideBars: sideBars, sidebar: { sidebar }, page:
-            NavigationStack(path: $path) { empty.modifier(destinations) })
+                              firstPages: !rootsSwap, sideBars: sideBars, codexRailEdge: sideBarEdge,
+                              sidebar: { sidebar }, page:
+            NavigationStack(path: $path) { empty.modifier(destinations) }, codexRail: {
+                if let unified {
+                    DuoFoldedUnifiedCodexRail(state: unified, drawer: drawer)
+                }
+            })
             .environment(\.splitDetail, SplitDetail(isFirstPage: firstPage, listHidden: true, drawer: true))
             .environment(\.splitShowList, showList.set(show: { drawer.open() }))
     }

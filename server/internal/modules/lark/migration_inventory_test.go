@@ -96,10 +96,7 @@ func TestLarkMigrationInventory(t *testing.T) {
 			delete(owners, key)
 		}
 	}
-	// Count registrations per key. A key listed once may appear once in source. The two
-	// successor declarations convert two different reserved contribution ids, so that one
-	// conversion legitimately appears twice; the extension id/program are computed once and
-	// shared. Any other duplicate is a real double registration.
+	// Each contribution has one declaration and a single composition site.
 	occurrences := map[string]int{}
 	check := func(key string) {
 		listed := owners[key] != ""
@@ -118,7 +115,7 @@ func TestLarkMigrationInventory(t *testing.T) {
 			if !listed {
 				t.Errorf("missing Lark owner for %s in lark-migration-inventory.md", key)
 			}
-		} else if key != "all/lark.go#capabilitywire.ContributionID" || occurrences[key] > 2 {
+		} else {
 			t.Errorf("duplicate Lark registration: %s", key)
 		}
 		delete(owners, key)

@@ -116,6 +116,11 @@ extension ChatView {
         h.openFileAt = { [model, key] path, line in
             file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: model.latest(key)?.cwd, line: line)
         }
+        h.openPerson = { [model, personCard] query in
+            guard let person = model.peopleLookup.resolved(query, refreshIfExpired: true) else { return }
+            Haptics.tap()
+            personCard.open(person)
+        }
         // A link to this machine's localhost is one of its ports, opened through the hub (docs/operations/ports.md).
         // The hub's own pages first: a hub on the agent's machine (or the phone's localhost, a mock) would read as a port.
         h.openLink = { [model, key] url in

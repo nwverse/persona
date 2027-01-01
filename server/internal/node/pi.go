@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,12 +63,12 @@ func (n *Node) resumeInEngine(ctx context.Context, h *runtimeConn, id string, ar
 // (Orca's Run); an omp is not resumed in Orca (resumeOmp).
 func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, id string, params json.RawMessage, isNewOwner func(*runtimeConn) bool) (any, error) {
 	if st, err := os.Stat(cwd); cwd == "" || err != nil || !st.IsDir() {
-		return nil, refusal(notRunning, i18n.T(i18n.From(ctx), "rpc-errors.not_running_directory_gone"),
-			map[string]any{"reason": notRunningDirectoryGone})
+		return nil, sessionexec.Refusal(termflow.NotRunning, i18n.T(i18n.From(ctx), "rpc-errors.not_running_directory_gone"),
+			map[string]any{"reason": termflow.NotRunningDirectoryGone})
 	}
 	launch, err := hostCap[host.Launcher](n)
 	if err != nil {
-		return nil, refusal(engineMissing, i18n.T(i18n.From(ctx), "rpc-errors.engine_resume_unavailable", i18n.Args{"engine": n.defaultEngineName()}),
+		return nil, sessionexec.Refusal(engineMissing, i18n.T(i18n.From(ctx), "rpc-errors.engine_resume_unavailable", i18n.Args{"engine": n.defaultEngineName()}),
 			map[string]any{"engine": n.defaultKind(), "reason": engineResumeUnavailable})
 	}
 	ws, err := n.workspaceFor(ctx, launch, cwd)
@@ -101,18 +103,18 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	shells := n.startPaneShells(ctx, launch, created)
 	if err := windowsPaneShellError(shells...); err != nil {
-		n.closeNewTab(ctx, launch, created, ws)
+		termflow.CloseNewTab(ctx, adoptedPane(ctx) != nil, launch, created, ws)
 		return nil, err
 	}
 	cmd := n.agentStartCommand(localInvocation(n.bin, shellQuote)+" tab-start "+localShellQuote(file), shellQuote, shells...)
 	if powerShellPane(shells...) {
-		typed, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...)
+		typed, err := n.starter(ctx, launch).Type(ctx, created, ws, "", withToolEnvCommand(cmd, startToolEnvFrom(ctx), localShellQuote, shells...), true, shells...)
 		if err != nil {
 			return nil, err
 		}
-		defer typed.done()
+		defer typed.Done()
 	} else if err := launch.Run(ctx, created.Pane, cmd); err != nil {
-		n.closeNewTab(ctx, launch, created, ws)
+		termflow.CloseNewTab(ctx, adoptedPane(ctx) != nil, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
 	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
@@ -126,8 +128,8 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	if owner == nil {
 		screen, _ := n.readPane(ctx, pane, "recent-unwrapped", 30)
 		seconds, tail := int(piResumeWait.Seconds()), lastLines(screen, 12)
-		return nil, refusal(notRunning, i18n.T(i18n.From(ctx), "rpc-errors.not_running_resume_timeout", i18n.Args{"seconds": seconds})+"\n"+tail,
-			map[string]any{"reason": notRunningResumeTimeout, "seconds": seconds, "detail": tail})
+		return nil, sessionexec.Refusal(termflow.NotRunning, i18n.T(i18n.From(ctx), "rpc-errors.not_running_resume_timeout", i18n.Args{"seconds": seconds})+"\n"+tail,
+			map[string]any{"reason": termflow.NotRunningResumeTimeout, "seconds": seconds, "detail": tail})
 	}
 	_ = n.refreshHosts(ctx)
 	if params == nil {

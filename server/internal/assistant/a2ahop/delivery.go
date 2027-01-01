@@ -14,13 +14,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -288,18 +292,24 @@ func (s *Engine) A2AExpireDelivery(ctx context.Context, st a2aStore, t *a2aTask,
 	if since.IsZero() || time.Since(since) < a2aConfirmFor {
 		return false, nil
 	}
+	failedLaunch := false
 	if e.Kind == "message" && !relaypriority.A2ATerminal(t.State) {
 		reason := "Persona could not confirm delivery of the request."
 		if e.Delivery == a2aQueued {
 			reason = "The request could not be delivered within ten minutes of becoming active. " + a2aWaitingReason(*e)
 		}
+		failedLaunch = t.Launch != nil && t.Launch.Pending && i == 0 && e.Delivery == a2aQueued
 		t.Fail(reason, true)
 	} else {
 		e.Delivery = a2aExpired
 	}
 	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	return true, s.A2ASave(keep, st, t)
+	err := s.A2ASave(keep, st, t)
+	if err == nil && failedLaunch {
+		s.forgetA2ASubagent(t.ID)
+	}
+	return true, err
 }
 
 func (t *a2aTask) Fail(message string, wake bool) {
@@ -825,6 +835,68 @@ func (s *Engine) A2ALaunchAgent(ctx context.Context, machine, launcher string) (
 	return models.StartAgent{}, false
 }
 
+type physicalLaunchDevices interface {
+	Summary(id string) (devices.Summary, bool)
+	MachineResources(id string) (*proto.Machine, *proto.MetricSample, *bool)
+	ConnectedAt(id string) time.Time
+}
+
+const (
+	launchTargetReady = iota
+	launchTargetOffline
+	launchTargetUnresponsive
+)
+
+func (s *Engine) launchClockNow() time.Time {
+	if s.a2aWakes != nil {
+		return s.a2aWakes.clock()
+	}
+	return time.Now()
+}
+
+func (s *Engine) launchTargetState(ctx context.Context, target string, now time.Time) (Device, int) {
+	dev, ok := s.machineByName(ctx, target)
+	if !ok {
+		return Device{}, launchTargetUnresponsive
+	}
+	if now.IsZero() {
+		now = s.launchClockNow()
+	}
+	if phys, ok := s.d.PhysicalDevices().(physicalLaunchDevices); ok && phys != nil {
+		physID := cmp.Or(dev.ID, target)
+		sum, found := phys.Summary(physID)
+		if !found {
+			return dev, launchTargetOffline
+		}
+		dev.Online = dev.Online && sum.Online
+		dev.Reachable = dev.Reachable && sum.Reachable
+		if !dev.Reachable && sum.StatusTimedOut {
+			dev.StatusTimedOut = true
+		}
+		if dev.Reachable {
+			_, sample, _ := phys.MachineResources(physID)
+			if stale, _ := placement.SilentNode(dev, sample, phys.ConnectedAt(physID), now); stale {
+				return dev, launchTargetUnresponsive
+			}
+		}
+	}
+	if dev.StatusTimedOut && !dev.Reachable {
+		return dev, launchTargetUnresponsive
+	}
+	if !dev.Reachable {
+		return dev, launchTargetOffline
+	}
+	return dev, launchTargetReady
+}
+
+func isLaunchOfflineErr(err error) bool {
+	if err == nil || !callerror.A2ANoDelivery(err) {
+		return false
+	}
+	var re *rpc.Error
+	return errors.Is(err, apierr.ErrOffline) || (errors.As(err, &re) && re.Code == devicewire.CodeMachineOffline)
+}
+
 // Reserve a launch before handing it to a node. An ambiguous startup stays
 // discoverable by its reserved session ID and is never started a second time.
 func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
@@ -846,12 +918,34 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		s.forgetA2ASubagent(t.ID)
 		return s.A2ASave(ctx, st, t)
 	}
-	dev, ok := s.machineByName(ctx, t.TargetMachine)
-	if !ok || !dev.Online && !dev.Reachable {
+	if !e.WaitingSince.IsZero() {
+		if expired, err := s.A2AExpireDelivery(ctx, st, t, 0); expired || err != nil {
+			return err
+		}
+	}
+	dev, state := s.launchTargetState(ctx, t.TargetMachine, s.launchClockNow())
+	if state != launchTargetReady {
+		if e.WaitingSince.IsZero() {
+			e.WaitingSince = time.Now().UTC()
+			if err := s.A2ASave(ctx, st, t); err != nil {
+				return err
+			}
+		}
+		if state == launchTargetOffline {
+			if _, err := s.A2ASetWaitingReason(ctx, st, t, 0, a2aComputerOfflineWaitingReason); err != nil {
+				return err
+			}
+		}
+		if _, err := s.A2AExpireDelivery(ctx, st, t, 0); err != nil {
+			return err
+		}
 		return nil
 	}
 	dev.ID = cmp.Or(dev.ID, t.TargetMachine)
 	e.Delivery, e.Attempted = a2aSending, time.Now().UTC()
+	if a2aIsManagedWaitingReason(e.DeliveryReason) {
+		e.DeliveryReason = ""
+	}
 	if err := s.A2ASave(ctx, st, t); err != nil {
 		return err
 	}
@@ -913,6 +1007,12 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		}
 		keep, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
+		if started.SessionID == "" && isLaunchOfflineErr(err) {
+			if recErr := s.A2AReceipt(keep, st, taskID, 1, a2aQueued, a2aComputerOfflineWaitingReason); recErr != nil {
+				s.logf("A2A launch %s offline requeue: %v", taskID, recErr)
+			}
+			return
+		}
 		if started.SessionID == "" && !definite {
 			_ = s.A2AReceipt(keep, st, taskID, 1, a2aUncertain)
 			return
@@ -1037,6 +1137,9 @@ func (s *Engine) A2AReceipt(ctx context.Context, st a2aStore, id string, seq int
 			e.DeliveryReason = reasons[0]
 		}
 		if e.Delivery == a2aQueued {
+			if t.Launch != nil && t.Launch.Pending && e.Kind == "message" && e.WaitingSince.IsZero() {
+				e.WaitingSince = time.Now().UTC()
+			}
 			if changed, err := s.A2AExpireDelivery(ctx, st, t, idx); changed || err != nil {
 				if errors.Is(err, errA2AConflict) {
 					continue

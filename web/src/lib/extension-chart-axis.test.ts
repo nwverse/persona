@@ -2,7 +2,7 @@
 // weigh-ins, a resting heart rate, the day's calories).
 import { describe, expect, it } from "vitest";
 import { centerLines, dotsFit } from "./extension-chart-shape";
-import { linear, niceTicks, valueAxis } from "./extension-ui-presentation";
+import { formatAxisTicks, linear, niceTicks, valueAxis } from "./extension-ui-presentation";
 
 describe("valueAxis", () => {
   it("hugs a weight that moves within a kilogram and a half instead of starting at zero", () => {
@@ -151,5 +151,51 @@ describe("dotsFit", () => {
     expect(dotsFit(30, 300)).toBe(false); // about 10px apart: only the latest
     expect(dotsFit(30, 1000)).toBe(true);
     expect(dotsFit(1, 300)).toBe(false);
+  });
+});
+
+describe("formatAxisTicks", () => {
+  it("preserves compactNumber labels for wide ranges", () => {
+    expect(formatAxisTicks([0, 25000, 50000, 75000, 100000])).toEqual(["0", "25K", "50K", "75K", "100K"]);
+    expect(formatAxisTicks([0, 500000, 1_000_000, 1_500_000, 2_000_000])).toEqual(["0", "500K", "1M", "1.5M", "2M"]);
+    expect(formatAxisTicks([67, 67.5, 68, 68.5, 69])).toEqual(["67", "67.5", "68", "68.5", "69"]);
+    expect(formatAxisTicks([0, 250, 500, 750, 1000])).toEqual(["0", "250", "500", "750", "1K"]);
+  });
+
+  it("distinguishes high-price narrow ranges instead of collapsing every tick to 49.2K", () => {
+    const axis = valueAxis(49198.5, 49217.3, "line", 4);
+    expect(axis.ticks).toEqual([49190, 49200, 49210, 49220, 49230]);
+    expect(formatAxisTicks(axis.ticks)).toEqual(["49190", "49200", "49210", "49220", "49230"]);
+    expect(formatAxisTicks([49198.5, 49199, 49199.5, 49200])).toEqual(["49198.5", "49199", "49199.5", "49200"]);
+    // Even without string collision, a 20-unit step should not round to a 100-unit compact gap.
+    expect(formatAxisTicks([49140, 49160])).toEqual(["49140", "49160"]);
+    expect(formatAxisTicks([99500, 100000, 100500])).toEqual(["99.5K", "100K", "100.5K"]);
+    expect(formatAxisTicks([100000, 100010, 100020])).toEqual(["100000", "100010", "100020"]);
+  });
+
+  it("formats M, B, and T narrow ranges concisely without losing precision", () => {
+    expect(formatAxisTicks([1_200_000, 1_202_000, 1_204_000, 1_206_000])).toEqual(["1.2M", "1.202M", "1.204M", "1.206M"]);
+    expect(formatAxisTicks([12_500_000, 12_520_000, 12_540_000])).toEqual(["12.5M", "12.52M", "12.54M"]);
+    expect(formatAxisTicks([1_200_000, 1_200_010, 1_200_020])).toEqual(["1200000", "1200010", "1200020"]);
+    expect(formatAxisTicks([2_500_000_000, 2_502_000_000, 2_504_000_000])).toEqual(["2.5B", "2.502B", "2.504B"]);
+    expect(formatAxisTicks([1.2e12, 1.201e12, 1.202e12])).toEqual(["1.2T", "1.201T", "1.202T"]);
+  });
+
+  it("handles negative narrow ranges, boundary crossings, small decimals, and tiny scales cleanly", () => {
+    expect(formatAxisTicks([-49230, -49220, -49210, -49200, -49190])).toEqual(["-49230", "-49220", "-49210", "-49200", "-49190"]);
+    expect(formatAxisTicks([-1_206_000, -1_204_000, -1_202_000, -1_200_000])).toEqual(["-1.206M", "-1.204M", "-1.202M", "-1.2M"]);
+    expect(formatAxisTicks([100.1, 100.2, 100.3, 100.4])).toEqual(["100.1", "100.2", "100.3", "100.4"]);
+    expect(formatAxisTicks([67, 67.25, 67.5, 67.75, 68])).toEqual(["67", "67.25", "67.5", "67.75", "68"]);
+    expect(formatAxisTicks([999.8, 999.9, 1000, 1000.1, 1000.2])).toEqual(["999.8", "999.9", "1000", "1000.1", "1000.2"]);
+    expect(formatAxisTicks([0, 0.0001, 0.0002, 0.0003])).toEqual(["0", "0.0001", "0.0002", "0.0003"]);
+    expect(formatAxisTicks([-0.0002, -0.0001, 0, 0.0001])).toEqual(["-0.0002", "-0.0001", "0", "0.0001"]);
+    expect(formatAxisTicks([0, 1e-12, 2e-12, 3e-12])).toEqual(["0", "1e-12", "2e-12", "3e-12"]);
+  });
+
+  it("handles empty, single, duplicate, and non-finite tick arrays defensively", () => {
+    expect(formatAxisTicks([])).toEqual([]);
+    expect(formatAxisTicks([49200])).toEqual(["49.2K"]);
+    expect(formatAxisTicks([49200, 49200])).toEqual(["49.2K", "49.2K"]);
+    expect(formatAxisTicks([Number.NaN, Infinity])).toEqual(["—", "—"]);
   });
 });

@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"strings"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ func TestSessionlessPreparedSettingUsesOneShotFallback10515(t *testing.T) {
 			if card.CanClarify {
 				t.Fatal("a card without a live origin conversation must use the non-clarifiable one-shot fallback")
 			}
-			if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), card.ID, "Can this execute?", "sessionless-question", nil, nil); err == nil {
+			if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), card.ID, "Can this execute?", "sessionless-question", nil, nil); err == nil {
 				t.Fatal("the non-conversational fallback accepted a clarification")
 			}
 			if got := ownerQuestionSends(ft); len(got) != 0 {

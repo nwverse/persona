@@ -160,7 +160,7 @@ func (h claudeModelsHost) StartSettings(ctx context.Context, launcher, ours, cwd
 }
 
 func (h claudeModelsHost) OwnSettings(ctx context.Context, launcher string) (arg, shown string, known bool) {
-	if nativeHerdrCoreHost(h.n.startKind(ctx)) {
+	if nativeHerdrCoreHost(h.n.StartKind(ctx)) {
 		return "", "", false // PowerShell profile functions are not POSIX launcher aliases
 	}
 	if arg = h.n.launcherConfig(ctx).LauncherOwnSettings(ctx, launcher); arg != "" {
@@ -233,7 +233,7 @@ func (h ompModelsHost) UserChoice() (model, effort string) {
 type agyModelsHost struct{ launcherFacts }
 
 func (h agyModelsHost) CompanionOnly(ctx context.Context) bool {
-	return launchers.AssistantPurpose(ctx) || h.n.startKind(ctx) == agyAgent
+	return launchers.AssistantPurpose(ctx) || h.n.StartKind(ctx) == agyAgent
 }
 
 func (h agyModelsHost) DataRoot() string { return h.n.agyDataRoot() }

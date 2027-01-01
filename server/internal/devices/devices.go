@@ -1069,6 +1069,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.history" {
 		out = m.historyTold(out)
 	}
+	m.noteRoster(p.Method, out)
 	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}
@@ -1556,6 +1557,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 		m.recordModeSet(actor, sid, from, to, out)
 	}
 	d.observeQuotaCheck(method, out)
+	m.noteRoster(method, out)
 	if method == "node.doctor" || method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, method, params, out)
 	}

@@ -73,12 +73,28 @@ func NewMessage(onceID assistantwire.RelayOnceID, text string, paths []string, c
 // Thread is the engine's side of one App thread: what waits for its turn to end
 // and the last turn it started.
 type Thread struct {
-	send      sync.Mutex // one decision and start at a time for the thread
+	mu        sync.Mutex // guards only the tail of the submission line
+	tail      chan struct{}
 	src       Source
 	held      []Message
 	waiting   bool // a goroutine delivers held once the turn ends
 	startedAt time.Time
 	startMark string
+}
+
+// enter reserves the next submission in arrival order. Only the current
+// submitter uses the thread state. The mutex is free while waiting for the
+// previous send, probing the App, calling the transport or reporting a result.
+func (t *Thread) enter() func() {
+	done := make(chan struct{})
+	t.mu.Lock()
+	previous := t.tail
+	t.tail = done
+	t.mu.Unlock()
+	if previous != nil {
+		<-previous
+	}
+	return func() { close(done) }
 }
 
 // RecentlyStartedAt is the pure timing predicate for a turn the node started
@@ -102,15 +118,15 @@ func CoalesceAppend(held []Message, m Message) (next []Message, duplicated bool)
 }
 
 // Held returns the currently coalesced messages waiting for the turn to end.
-func (t *Thread) Held() []Message { return t.held }
+func (t *Thread) Held() []Message { leave := t.enter(); defer leave(); return t.held }
 
 // SeedHeld replaces the held batch and waiting flag. The node adapter uses it
 // to restore a held thread in its white-box delivery tests; production pushes
 // through SendOrHold.
 func (t *Thread) SeedHeld(msgs []Message, waiting bool) {
-	t.send.Lock()
+	leave := t.enter()
 	t.held, t.waiting = msgs, waiting
-	t.send.Unlock()
+	leave()
 }
 
 // HoldQueue is the process-wide set of per-thread hold states.
@@ -225,8 +241,8 @@ var DesktopQueue = NewHoldQueue()
 // legacy follower bus is absent, or holds m until the turn running on the legacy bus ends.
 func (n *Driver) SendOrHoldCodexDesktop(ctx context.Context, src Source, m Message) error {
 	t := DesktopQueue.ThreadFor(src)
-	t.send.Lock()
-	defer t.send.Unlock()
+	leave := t.enter()
+	defer leave()
 	t.src = src
 	if m.clientID == "" {
 		if id := sessionexec.SendTrace(ctx); id != "" {
@@ -272,7 +288,7 @@ func (t *Thread) recentlyStarted(mark string) bool {
 	return RecentlyStartedAt(t.startedAt, t.startMark, mark, time.Now(), StartGrace)
 }
 
-// start runs one turn with msgs; t.Send is held.
+// start runs one turn with msgs; the caller owns the current submission.
 func (t *Thread) start(ctx context.Context, n *Driver, msgs []Message, mark string) error {
 	err := n.StartCodexDesktopTurn(ctx, t.src, TurnInputs(msgs))
 	var re *rpc.Error
@@ -288,17 +304,18 @@ func (n *Driver) DeliverHeldCodexDesktop(t *Thread) error {
 	tick := time.NewTicker(HoldPoll)
 	defer tick.Stop()
 	for range tick.C {
-		t.send.Lock()
+		leave := t.enter()
 		working, mark := n.chats.TurnState(context.Background(), t.src)
 		if working || t.recentlyStarted(mark) {
 			if time.Now().Before(deadline) {
-				t.send.Unlock()
+				leave()
 				continue
 			}
 			err := refusal("codex_read_only", fmt.Sprintf("Codex queued messages were not delivered: the conversation stayed busy past %v", HoldMax), nil)
-			n.undelivered(t, t.held, err)
+			src, msgs := t.src, t.held
 			t.held, t.waiting = nil, false
-			t.send.Unlock()
+			leave()
+			n.undelivered(src, msgs, err)
 			return err
 		}
 		msgs := t.held
@@ -307,23 +324,24 @@ func (n *Driver) DeliverHeldCodexDesktop(t *Thread) error {
 			deliverCtx := sessionexec.WithSendTrace(i18n.With(context.Background(), msgs[0].lang), msgs[0].clientID)
 			if err := t.start(deliverCtx, n, msgs, mark); err != nil {
 				err = uncertain(err)
-				n.undelivered(t, msgs, err)
-				t.send.Unlock()
+				src := t.src
+				leave()
+				n.undelivered(src, msgs, err)
 				return err
 			}
 		}
-		t.send.Unlock()
+		leave()
 		return nil
 	}
 	return nil
 }
 
-// undelivered tells the node which held messages did not go in, each in the words its sender reads; t.send is held.
-func (n *Driver) undelivered(t *Thread, msgs []Message, err error) {
+// undelivered tells the node which held messages did not go in, each in the words its sender reads.
+func (n *Driver) undelivered(src Source, msgs []Message, err error) {
 	for _, m := range msgs {
-		n.chats.Undelivered(t.src, m.clientID, err, codexDesktopDeliveryError(i18n.With(context.Background(), m.lang), err))
+		n.chats.Undelivered(src, m.clientID, err, codexDesktopDeliveryError(i18n.With(context.Background(), m.lang), err))
 	}
-	n.chats.Changed()
+	n.changes.Notify()
 }
 
 func codexDesktopDeliveryError(ctx context.Context, err error) error {

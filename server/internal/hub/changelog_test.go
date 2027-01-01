@@ -111,7 +111,7 @@ func TestHubChangelogCachedSettingsAndPRsAreValidated(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	h.changelogRoutes(mux)
-	api := h.auth(mux)
+	api := h.requestAuth().Wrap(mux)
 	get := func() changelogwire.Response {
 		t.Helper()
 		return readChangelogResponse(t, changelogRequest(api, http.MethodGet, "/api/v1/hub/changelog?since="+previous+"&lang=en", h.cfg.Token, ""))
@@ -156,7 +156,7 @@ func TestHubChangelogPreferenceSurvivesPostgresReconnect(t *testing.T) {
 	mux := http.NewServeMux()
 	h.changelogRoutes(mux)
 	const path = "/api/v1/hub/changelog/settings"
-	if w := changelogRequest(h.auth(mux), http.MethodPut, path, h.cfg.Token, `{"auto_popup_enabled":false}`); w.Code != http.StatusOK {
+	if w := changelogRequest(h.requestAuth().Wrap(mux), http.MethodPut, path, h.cfg.Token, `{"auto_popup_enabled":false}`); w.Code != http.StatusOK {
 		t.Fatalf("persist preference = %d %s", w.Code, w.Body)
 	}
 	store.Close()

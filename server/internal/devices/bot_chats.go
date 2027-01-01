@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -67,6 +68,8 @@ type botChats struct {
 	kept    []string
 	unnamed map[string]string
 	keptOf  any
+	// rest is the rest of the archive, which is asked about apart (bot_chats_rest.go).
+	rest restAsks
 	// answered are the sessions that the computer has answered about on the connection peer, whether or not it knew of them. A goroutine asks
 	// about the others while asking is set (askBotChats), and looks once more when again is.
 	peer          *rpc.Peer
@@ -249,8 +252,10 @@ func (m *Machine) keepBotChats() {
 
 // LearnBotChats has the computer id asked whose chats those of the kept sessions are, some that something is kept of here, of which nobody
 // has said it, while a folder is blocked there. kept is called when of, a pointer to what they are from, is another than at the last call. It
-// also says of which nothing here tells the app they ran in, with their folders: the computer is asked about those in a blocked one.
-func (d *Devices) LearnBotChats(id string, of any, kept func() (sessions []string, unnamed map[string]string)) {
+// also says of which nothing here tells the app they ran in, with their folders, "" when that is not known: the computer is asked about those in
+// a blocked one or in none that is known. rest are those with a folder of which nothing tells a bot either, with when their record changed
+// (bot_chats_rest.go).
+func (d *Devices) LearnBotChats(id string, of any, kept func() (sessions []string, unnamed map[string]string, rest map[string]time.Time)) {
 	m, ctx := d.machineByID(id), context.Background()
 	if m == nil {
 		return
@@ -259,6 +264,7 @@ func (d *Devices) LearnBotChats(id string, of any, kept func() (sessions []strin
 		c := &m.botChats
 		c.mu.Lock()
 		c.kept, c.unnamed, c.keptOf = nil, nil, nil // it is not held on to
+		c.rest.take(nil)
 		c.mu.Unlock()
 		return
 	}
@@ -267,9 +273,10 @@ func (d *Devices) LearnBotChats(id string, of any, kept func() (sessions []strin
 	news := of == nil || c.keptOf != of
 	c.mu.Unlock()
 	if news {
-		sessions, unnamed := kept() // which has locks of its own
+		sessions, unnamed, rest := kept() // which has locks of its own
 		c.mu.Lock()
 		c.kept, c.unnamed, c.keptOf = sessions, unnamed, of
+		c.rest.take(rest)
 		c.mu.Unlock()
 	}
 	m.askBotChats(false)
@@ -420,10 +427,10 @@ func (m *Machine) askBotChats(anew bool) {
 	}
 	go func() {
 		for {
-			peer, sessions := m.unansweredBotChats(ctx)
+			peer, sessions, rest := m.unansweredBotChats(ctx)
 			if len(sessions) > 0 {
 				wait := botChatsPause
-				if !m.askedBotChats(ctx, peer, sessions) {
+				if !m.askedBotChats(ctx, peer, sessions, rest) && !rest { // the rest has a time of its own, which keeps nothing else waiting
 					wait = botChatsAgain
 				}
 				select {
@@ -449,21 +456,22 @@ const botChatsPause = 2 * time.Second
 
 // unansweredBotChats are the sessions to ask the computer about, those that something is kept of here (LearnBotChats) or that it goes on
 // listing (SetKeep), of which it is not known whose chat they are or where that bot lives, and the connection to ask on: none when it is
-// away, or when no folder is blocked there.
-func (m *Machine) unansweredBotChats(ctx context.Context) (peer *rpc.Peer, sessions []wireids.SessionID) {
+// away, or when no folder is blocked there. When there are none of these they are the next of the rest of the archive (nextOfRest).
+func (m *Machine) unansweredBotChats(ctx context.Context) (peer *rpc.Peer, sessions []wireids.SessionID, rest bool) {
 	c := &m.botChats
 	c.mu.Lock()
 	c.again = false // from here on something may be missed
 	c.mu.Unlock()
 	m.mu.Lock()
 	peer = m.peer
+	program := m.info.Version + "/" + strconv.Itoa(m.info.Protocol)
 	m.mu.Unlock()
 	if peer == nil || ctx.Err() != nil || !m.blocksFolder(ctx, "") {
-		return nil, nil
+		return nil, nil, false
 	}
 	select {
 	case <-peer.Done():
-		return nil, nil
+		return nil, nil, false
 	default:
 	}
 	m.d.heldLoad(ctx) // a manager that has just started
@@ -474,25 +482,31 @@ func (m *Machine) unansweredBotChats(ctx context.Context) (peer *rpc.Peer, sessi
 	c.mu.Unlock()
 	there := m.inBlockedFolders(ctx, unnamed)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.peer != peer {
 		c.peer, c.answered = peer, nil
+		c.rest.tell(time.Now())
 	}
+	c.rest.runs(program)
 	for _, session := range slices.Concat(c.kept, held, listed, there) {
 		bot := c.book.Chats[session].Bot
 		if !asked[session] && !c.answered[session] && (bot == (proto.BotRef{}) || c.book.Homes[bot.ID] == "") {
 			asked[session], sessions = true, append(sessions, wireids.SessionID(session))
 		}
 	}
-	return peer, sessions
+	c.mu.Unlock()
+	if len(sessions) == 0 {
+		sessions, rest = m.nextOfRest(ctx, there), true
+	}
+	return peer, sessions, rest
 }
 
-// inBlockedFolders are those of sessions, given with the folders they work in, whose folder a rule blocks.
+// inBlockedFolders are those of sessions, given with the folders they work in, whose folder a rule blocks, or is not known: a rule may block
+// it, and such a session is held as one there once its computer has said that it is from Orca (UnknownOwners). It takes a rule that blocks.
 func (m *Machine) inBlockedFolders(ctx context.Context, sessions map[string]string) (there []string) {
 	blocks := map[string]bool{}
 	for session, folder := range sessions {
 		if _, looked := blocks[folder]; !looked {
-			blocks[folder] = m.blocksFolder(ctx, folder)
+			blocks[folder] = folder == "" || m.blocksFolder(ctx, folder)
 		}
 		if blocks[folder] {
 			there = append(there, session)
@@ -502,15 +516,25 @@ func (m *Machine) inBlockedFolders(ctx context.Context, sessions map[string]stri
 }
 
 // askedBotChats is askBotChats' question; false when the computer has not answered it, as an older one does not. The rows are told anew
-// when it knows whose chat one is, that it is nobody's, or that it was Orca's.
-func (m *Machine) askedBotChats(ctx context.Context, peer *rpc.Peer, sessions []wireids.SessionID) bool {
-	ctx, cancel := context.WithTimeout(ctx, botChatsAgain)
+// when it knows whose chat one is, that it is nobody's, or that it was Orca's. rest: they are of the rest of the archive.
+func (m *Machine) askedBotChats(ctx context.Context, peer *rpc.Peer, sessions []wireids.SessionID, rest bool) bool {
+	wait := botChatsAgain
+	if rest {
+		wait = restWait
+	}
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	var got proto.SessionsBots
+	c := &m.botChats
 	if m.call(ctx, proto.MethodSessionsBots, proto.SessionsBotsRequest{Sessions: sessions}, &got) != nil {
+		if rest {
+			c.mu.Lock()
+			c.rest.unanswered(time.Now())
+			c.mu.Unlock()
+		}
 		return false
 	}
-	c, now, learned := &m.botChats, time.Now().UTC().Truncate(time.Second), false
+	now, learned, known := time.Now().UTC().Truncate(time.Second), false, map[string]bool{}
 	m.mu.Lock()
 	current := m.peer == peer
 	m.mu.Unlock()
@@ -523,8 +547,11 @@ func (m *Machine) askedBotChats(ctx context.Context, peer *rpc.Peer, sessions []
 	for _, chat := range got.Chats {
 		if chat.Bot.ID != "" && slices.Contains(sessions, chat.SessionID) {
 			c.put(chat.SessionID.String(), botChat{Bot: chat.Bot, Folder: chat.Folder, Seen: now}, chat.Home)
-			learned = true
+			learned, known[chat.SessionID.String()] = true, c.book.Homes[chat.Bot.ID] != "" // of a bot that lives nowhere there is no more to come
 		}
+	}
+	for _, id := range slices.Concat(got.Nobodys, got.Unknown) {
+		known[id.String()] = true
 	}
 	for _, id := range got.Nobodys {
 		if session := id.String(); c.unknown(session) && slices.Contains(sessions, id) {
@@ -548,6 +575,7 @@ func (m *Machine) askedBotChats(ctx context.Context, peer *rpc.Peer, sessions []
 	for _, id := range sessions {
 		c.answered[id.String()] = true
 	}
+	c.rest.answered(sessions, known, time.Now())
 	c.mu.Unlock()
 	if learned {
 		m.keepBotChats()

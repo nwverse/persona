@@ -149,7 +149,7 @@ func (s *Service) queueRelay(to string, msg relay.Message) int {
 	n := s.relays.Enqueue(to, msg)
 	if n > 0 {
 		s.handovers.Set(msg.Handover, relayfold.HandoverQueued, "", nil)
-		go s.releaseHeldAsks(to)
+		go s.ReleaseHeldAsks(to)
 	}
 	return n
 }
@@ -226,7 +226,7 @@ func (s *Service) queueRelayDurable(to string, msg relay.Message) (int, error) {
 		}
 		cancel()
 	}
-	go s.releaseHeldAsks(to)
+	go s.ReleaseHeldAsks(to)
 	return n, nil
 }
 
@@ -1274,7 +1274,7 @@ func (h borrowHost) Conversations(ctx context.Context, space string) []proto.Ses
 	return list
 }
 func (h borrowHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-	return h.s.ask(withCard(ctx, cardSecretForm), ix)
+	return h.s.Ask(withCard(ctx, cardSecretForm), ix)
 }
 func (s *Service) accessibleConversation(ctx context.Context, self, id string) (proto.Session, error) {
 	return s.accessibleConversationOnMachine(ctx, "", self, id)

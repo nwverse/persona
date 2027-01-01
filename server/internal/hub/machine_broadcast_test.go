@@ -73,7 +73,7 @@ func TestMachineBroadcastStaleAfterRealRemovalAndReport(t *testing.T) {
 		h.machineGone("m2")
 		close(goneDone)
 	}()
-	for len(h.machinesNow()) != 1 {
+	for len(h.reg().MachinesNow()) != 1 {
 		if !time.Now().Before(end) {
 			unlockM2()
 			t.Fatal("machineGone did not remove m2")

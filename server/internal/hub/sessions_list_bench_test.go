@@ -24,7 +24,7 @@ func syntheticAgentHub(t *testing.T) *Hub {
 	for machine := range 4 {
 		mid := fmt.Sprintf("demo-%d", machine)
 		m := newMachine(h, MachineConfig{ID: mid, Kind: "local"})
-		h.machines, h.byID[mid] = append(h.machines, m), m
+		h.reg().AddRosterMachine(mid, m)
 		m.sessions = syntheticSessions(mid, 2000)
 	}
 	return h
@@ -52,7 +52,7 @@ func syntheticSessions(mid string, n int) []proto.Session {
 func indexedMachineHub(n int) (*Hub, *Machine) {
 	h := newTestHub(&testing.T{})
 	m := newMachine(h, MachineConfig{ID: "demo", Kind: "local"})
-	h.machines, h.byID["demo"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("demo", m)
 	m.sessions = syntheticSessions("demo", n)
 	h.sessionListIndex()
 	return h, m
@@ -238,15 +238,15 @@ func TestLegacyListStreams(t *testing.T) {
 	h := newTestHub(t)
 	for _, mid := range []string{"ma", "mb"} {
 		m := newMachine(h, MachineConfig{ID: mid, Kind: "local"})
-		h.machines, h.byID[mid] = append(h.machines, m), m
+		h.reg().AddRosterMachine(mid, m)
 		m.sessions = busyList()
 		m.sessions[0].Manager = "someone-else"
 	}
 	var decorated []proto.Session
-	for _, m := range h.machines {
+	for _, m := range h.reg().MachinesNow() {
 		for _, s := range h.deletions().Shown(m.cfg.ID, h.decorated(m)) {
 			cut := s
-			cut.Manager = h.machineOwner(m.cfg.ID)
+			cut.Manager = h.reg().MachineOwner(m.cfg.ID)
 			cut.CutLegacyList()
 			decorated = append(decorated, cut)
 		}
@@ -259,7 +259,7 @@ func TestLegacyListStreams(t *testing.T) {
 			t.Fatalf("%q: the whole list differs from the bounded decorated lists", query)
 		}
 	}
-	if h.machines[0].sessions[0].Manager != "someone-else" || h.machines[1].sessions[1].Manager != "" {
+	if h.reg().MachinesNow()[0].sessions[0].Manager != "someone-else" || h.reg().MachinesNow()[1].sessions[1].Manager != "" {
 		t.Fatal("the answer changed a kept list")
 	}
 	r := httptest.NewRequest("GET", "/api/v1/sessions", nil)

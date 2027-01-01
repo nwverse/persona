@@ -11,7 +11,7 @@ import (
 func TestHerdrViewOpenedByAnAbsorbedIDFollowsItsMachine(t *testing.T) {
 	fn := newFullNode(t, nil)
 	h := fn.hub
-	h.devices.absorbed = map[string]string{"alias": "m1"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "m1"})
 	a := termClient(h, roleFull)
 	say(h, a, map[string]any{"type": "herdr_open", "machine_id": "alias", "id": "v1", "cols": 80, "rows": 24})
 	fn.await(t, 1)
