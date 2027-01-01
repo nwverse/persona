@@ -5,7 +5,7 @@ For changes to those rules, follow the approval process in [rule 1](SUPER_RULES.
 
 [Get started](operations/getting-started.md) · [Configure Persona](operations/config.md) ·
 [Trace a request](architecture/overview.md) · [Contribute](operations/development-workflow.md) ·
-[Find a guide](#docs-index) · [Check past pitfalls](lessons/README.md)
+[Check past pitfalls](lessons/README.md)
 
 <!-- moved-from: CLAUDE.md "Layout" -->
 ## Layout
