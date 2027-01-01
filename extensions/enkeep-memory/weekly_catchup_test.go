@@ -89,6 +89,23 @@ func TestWeeklyCatchupReleasesWeekWhenMissingDayHasNoQueue(t *testing.T) {
 	}
 }
 
+func TestUnfinishedDailyCheckpointBlocksWeekly(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	a := newQueueRulingApp(t, &now)
+	a.c.Cfg.WeeklyAt = "05:30"
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W48"))
+	a.ov = nil
+	finishReportLedger(a, "2026-W48")
+	writeAppCheckpointMeta(t, a.c.St.Dir, "2026-12-03", curate.DailyStageS2)
+	calls := capturePasses(a)
+	a.tick(context.Background())
+	for _, call := range *calls {
+		if call == "weekly 2026-W49" {
+			t.Fatalf("weekly started with an unfinished daily checkpoint: %v", *calls)
+		}
+	}
+}
+
 func TestWeeklyEarlyWeeklyAtStillWaitsForYesterday(t *testing.T) {
 	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
 	a := newQueueRulingApp(t, &now)
