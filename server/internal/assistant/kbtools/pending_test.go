@@ -231,3 +231,92 @@ func TestPendingDoesNotReplaceNewerNote(t *testing.T) {
 		t.Fatal("conflicting write was lost")
 	}
 }
+
+// A summary-only chat edit rewrites summary.md without changing meta.json once
+// the summary origin is set, and a profile-only person edit rewrites
+// profiles.json and summary.md without changing meta.json. The delayed apply must
+// notice either sidecar and never overwrite the newer whole-value content.
+func TestPendingSidecarEditsInvalidateFingerprint(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		seed       func(t *testing.T, h *fakeHost)
+		queued     string
+		recent     string
+		sidecar    string
+		wantRecent string
+		wantOld    string
+	}{
+		{
+			name: "chat summary",
+			seed: func(t *testing.T, h *fakeHost) {
+				if err := h.e.Store.PutChat(&kb.Chat{ID: "synthetic-chat", Name: "Synthetic chat"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"chats","id":"synthetic-chat","summary":"Initial summary"}`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			queued:     `{"kind":"chats","id":"synthetic-chat","summary":"Queued older summary"}`,
+			recent:     `{"kind":"chats","id":"synthetic-chat","summary":"Recent summary"}`,
+			sidecar:    filepath.Join("chats", "synthetic-chat", "summary.md"),
+			wantRecent: "Recent summary",
+			wantOld:    "Queued older summary",
+		},
+		{
+			name: "person profile",
+			seed: func(t *testing.T, h *fakeHost) {
+				if err := h.e.Store.PutPerson(&kb.Person{ID: "synthetic-person", Name: "Synthetic person"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"people","id":"synthetic-person","profile":{"facts":[{"text":"Initial fact","sources":["synthetic-source"]}]}}`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			queued:     `{"kind":"people","id":"synthetic-person","profile":{"facts":[{"text":"Queued older fact","sources":["synthetic-source"]}]}}`,
+			recent:     `{"kind":"people","id":"synthetic-person","profile":{"facts":[{"text":"Recent fact","sources":["synthetic-source"]}]}}`,
+			sidecar:    filepath.Join("people", "synthetic-person", "profiles.json"),
+			wantRecent: "Recent fact",
+			wantOld:    "Queued older fact",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHost(t)
+			test.seed(t, h)
+			ctx := failedInspection(relationToolContext(), context.DeadlineExceeded)
+			if _, err := callKBUpdate(h, ctx, test.queued); err != nil {
+				t.Fatal(err)
+			}
+			metaPath := filepath.Join(h.e.Store.Dir, filepath.Dir(test.sidecar), "meta.json")
+			before, err := os.ReadFile(metaPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+				func(ctx context.Context, _, _ string, _ time.Duration) ([]string, error) {
+					if _, err := callKBUpdate(h, relationToolContext(), test.recent); err != nil {
+						t.Error(err)
+					}
+					return nil, nil
+				}, time.Second)
+			paths := pendingFiles(t, h.e, 1)
+			if !strings.HasSuffix(paths[0], ".held") {
+				t.Fatalf("sidecar edit did not hold the delayed write: %s", paths[0])
+			}
+			sidecarPath := filepath.Join(h.e.Store.Dir, test.sidecar)
+			body, err := os.ReadFile(sidecarPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(body), test.wantRecent) || strings.Contains(string(body), test.wantOld) {
+				t.Fatalf("newer sidecar content was overwritten: %s", body)
+			}
+			after, err := os.ReadFile(metaPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(before) != string(after) {
+				t.Fatal("foreground sidecar-only edit rewrote the primary metadata file")
+			}
+		})
+	}
+}

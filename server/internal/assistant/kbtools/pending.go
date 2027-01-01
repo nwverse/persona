@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,14 +36,17 @@ type updateArgs struct {
 }
 
 type pendingWrite struct {
-	Category string          `json:"category"`
-	Tool     string          `json:"tool"`
-	Space    string          `json:"space"`
-	NotOwner bool            `json:"not_owner"`
-	Retain   bool            `json:"retain"`
-	Target   string          `json:"target"`
-	Stamp    int64           `json:"stamp"`
-	Args     json.RawMessage `json:"args"`
+	Category string `json:"category"`
+	Tool     string `json:"tool"`
+	Space    string `json:"space"`
+	NotOwner bool   `json:"not_owner"`
+	Retain   bool   `json:"retain"`
+	Target   string `json:"target"`
+	Stamp    int64  `json:"stamp"`
+	// Sidecars fingerprints whole-value files that an update can replace without
+	// touching the primary metadata file (chat summary, person profile).
+	Sidecars map[string]int64 `json:"sidecars,omitempty"`
+	Args     json.RawMessage  `json:"args"`
 }
 
 func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, args json.RawMessage, refusal error) (string, error) {
@@ -59,7 +63,7 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 		NotOwner: caller.Guest || c.host.OutwardReader(ctx) || requestrole.NotOwner(ctx),
 		Retain:   canRetainSummary(ctx)}
 	var err error
-	p.Target, p.Stamp, err = p.target(e)
+	p.Target, p.Stamp, p.Sidecars, err = p.target(e)
 	if err != nil {
 		return "", err
 	}
@@ -90,14 +94,16 @@ func pendingCredentials(args json.RawMessage) bool {
 // Pin the destination before waiting for the model. Recheck after the call
 // so a delayed replacement cannot routinely overwrite a newer edit. An
 // append-only project log may coexist with other appends to the same project.
-func (p pendingWrite) target(e *kb.Engine) (string, int64, error) {
+// Sidecar files are included because chat summaries and person profiles are
+// whole-value writes that leave meta.json untouched once origin and locks are set.
+func (p pendingWrite) target(e *kb.Engine) (string, int64, map[string]int64, error) {
 	var a struct{ Kind, ID string }
 	if json.Unmarshal(p.Args, &a) != nil || !knowledge.RPCKind(a.Kind) || strings.TrimSpace(a.ID) == "" {
-		return "", 0, kb.ErrNotFound
+		return "", 0, nil, kb.ErrNotFound
 	}
 	id, _ := e.ResolveEntityID(a.Kind, a.ID, nil)
 	if e.ArchiveHidden(a.Kind, id) {
-		return "", 0, kb.ErrNotFound
+		return "", 0, nil, kb.ErrNotFound
 	}
 	path := e.Store.Path(a.Kind, id, "meta.json")
 	switch a.Kind {
@@ -108,23 +114,55 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, error) {
 		path = filepath.Join(e.Store.Dir, ".relations.json")
 	}
 	st, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return id, 0, nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", 0, nil, kb.ErrNotFound
 	}
-	if err != nil {
-		return "", 0, kb.ErrNotFound
+	var stamp int64
+	if err == nil {
+		stamp = st.ModTime().UnixNano()
 	}
-	return id, st.ModTime().UnixNano(), nil
+	sidecars := map[string]int64{}
+	if p.Tool == "kb_update" {
+		for _, name := range sidecarFiles(a.Kind) {
+			info, statErr := os.Stat(e.Store.Path(a.Kind, id, name))
+			switch {
+			case errors.Is(statErr, os.ErrNotExist):
+				sidecars[name] = -1
+			case statErr != nil:
+				return "", 0, nil, kb.ErrNotFound
+			default:
+				sidecars[name] = info.ModTime().UnixNano()
+			}
+		}
+	}
+	return id, stamp, sidecars, nil
+}
+
+// sidecarFiles lists whole-value files that user updates replace without
+// rewriting the entity metadata file.
+func sidecarFiles(kind string) []string {
+	switch kind {
+	case kb.KindChat:
+		return []string{"summary.md"}
+	case kb.KindPerson:
+		return []string{"profiles.json", "summary.md"}
+	case kb.KindProject, kb.KindTopic:
+		return []string{"summary.md"}
+	default:
+		return nil
+	}
 }
 
 func (p pendingWrite) unchanged(e *kb.Engine) bool {
-	id, stamp, err := p.target(e)
+	id, stamp, sidecars, err := p.target(e)
 	if err != nil || p.Target != id {
 		return false
 	}
-	if stamp == p.Stamp {
+	if stamp == p.Stamp && maps.Equal(sidecars, p.Sidecars) {
 		return true
 	}
+	// An append-only project log never replaces a sidecar, so it may coexist
+	// with a summary edit that changed meta.json or summary.md meanwhile.
 	if p.Tool != "kb_update" || p.Stamp != 0 && stamp == 0 {
 		return false
 	}
@@ -244,8 +282,9 @@ func RetryPendingWrites(ctx context.Context, e *kb.Engine, tables sceneuse.Table
 		if ctx.Err() != nil || !hold(path) {
 			continue
 		}
-		if err == nil && (p.Tool != "kb_relations" || len(approved) == 0) && p.unchanged(e) {
-			if err := p.apply(ctx, e, approved); err == nil {
+		if err == nil && (p.Tool != "kb_relations" || len(approved) == 0) {
+			applied, applyErr := p.apply(ctx, e, approved)
+			if applyErr == nil && applied {
 				_ = os.Remove(path + ".held")
 				continue
 			}
@@ -266,44 +305,51 @@ func hold(path string) bool {
 	return os.Rename(path, path+".held") == nil
 }
 
-func (p pendingWrite) apply(ctx context.Context, e *kb.Engine, cats []string) error {
+func (p pendingWrite) apply(ctx context.Context, e *kb.Engine, cats []string) (bool, error) {
 	switch p.Tool {
 	case "kb_update":
 		var a updateArgs
 		if err := json.Unmarshal(p.Args, &a); err != nil {
-			return err
+			return false, err
 		}
 		if err := kb.ValidateUserUpdatePayload(p.Args); err != nil {
-			return err
+			return false, err
 		}
 		if a.Unmerge || a.MergeInto != "" || a.RepublishSummary || len(a.RetireMemory) != 0 {
-			return kb.ErrNotOwner
+			return false, kb.ErrNotOwner
 		}
 		for _, cat := range cats {
 			if !kbwire.IsSensitiveCategory(cat) {
-				return errors.New("unsupported sensitivity")
+				return false, errors.New("unsupported sensitivity")
 			}
 		}
 		if a.AckTimelineThrough == nil && a.LockLists == nil {
 			a.LockLists = new(false)
 		}
 		a.NotOwner, a.LocalOnly, a.SensitiveCategories = p.NotOwner, !p.Retain, cats
-		apply := e.ApplyUser
-		if !p.NotOwner && p.Space == "" && p.Retain {
-			apply = e.ApplyUserWithRetain
-		}
-		_, err := apply(a.Kind, a.ID, a.UserUpdate)
-		return err
+		// Revalidate the fingerprint under the same applyMu that serializes the
+		// write, so a foreground edit cannot land between the check and the apply.
+		ownerRetain := !p.NotOwner && p.Space == "" && p.Retain
+		_, applied, err := e.ApplyUserChecked(a.Kind, a.ID, a.UserUpdate, ownerRetain, func() bool {
+			return p.unchanged(e)
+		})
+		return applied, err
 	case "kb_relations":
+		if !p.unchanged(e) {
+			return false, nil
+		}
 		var a relationArgs
 		if err := json.Unmarshal(p.Args, &a); err != nil {
-			return err
+			return false, err
 		}
 		caller := kbrel.Caller{Known: true, Space: p.Space}
 		if err := validateRelationPayload(e, &caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
-			return err
+			return false, err
 		}
-		return applyRelationArgs(kbrel.WithCaller(ctx, caller), e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove)
+		if err := applyRelationArgs(kbrel.WithCaller(ctx, caller), e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
-	return errors.New("unknown pending write")
+	return false, errors.New("unknown pending write")
 }
