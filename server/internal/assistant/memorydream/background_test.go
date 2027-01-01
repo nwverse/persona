@@ -32,16 +32,9 @@ type backgroundDreamHost struct {
 	style *ownerstyle.Component
 }
 
-func (h backgroundDreamHost) Models() *models.Component         { return h.model }
-func (h backgroundDreamHost) Knowledge() *knowledge.Component   { return h.kb }
-func (h backgroundDreamHost) OwnerStyle() *ownerstyle.Component { return h.style }
 func (backgroundDreamHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
 	return assistantwire.InboxConfig{}, nil
 }
-func (backgroundDreamHost) HasBotInboxItem(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool {
-	return false
-}
-func (backgroundDreamHost) JustMeNow(string, string) bool { return false }
 func (backgroundDreamHost) OriginRecord(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
 	return false, "", "", false, false, false
 }
@@ -50,6 +43,22 @@ func (backgroundDreamHost) ReadNotedSpaces(context.Context, []string) (map[strin
 }
 func (backgroundDreamHost) OriginPolicy(context.Context, string) (bool, string, bool, error) {
 	return false, "", false, nil
+}
+
+func (h *backgroundDreamHost) newComponent() *Component {
+	return New(h,
+		WithCollaborators(
+			func() *knowledge.Component { return h.kb },
+			func() *models.Component { return h.model },
+			func() *ownerstyle.Component { return h.style },
+			nil, nil, nil, nil,
+		),
+		h.rowSpaceOption(),
+		func(c *Component) {
+			c.hasBotInboxHook = func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false }
+			c.justMeHook = func(string, string) bool { return false }
+		},
+	)
 }
 
 type dreamModelHost struct {
@@ -192,7 +201,7 @@ func TestBackgroundDreamingAndAutoMemory(t *testing.T) {
 					return nil, nil
 				}
 			})
-			New(h).memoryDreamTick(ctx)
+			h.newComponent().memoryDreamTick(ctx)
 			if reads != tc.preferences || int(models.Load()) != tc.preferences || writes != tc.preferences {
 				t.Errorf("preference reads/models/writes = %d/%d/%d, want %d each", reads, models.Load(), writes, tc.preferences)
 			}
