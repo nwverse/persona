@@ -5,7 +5,11 @@ import type { Plugin } from "vite";
 
 const REPOSITORY = fileURLToPath(new URL("../", import.meta.url));
 /** What the tests and the modules they load read: the web package with its packages, and the files it shares. */
-const READ_BY_TESTS = ["web", "spec", "schema", "scripts/mock", "server/internal/i18n/locales", "server/internal/assistant/testdata"];
+const READ_BY_TESTS = [
+  "web", "spec", "schema", "browser-extension/_locales", "scripts/gen", "scripts/mock", "server/internal/assistant/models", "server/internal/assistant/safetyrefusal",
+  "server/internal/assistant/testdata", "server/internal/i18n/locales", "server/internal/pageruntime", "server/internal/resourcequeue/testdata",
+  "server/internal/sessionorigin/testdata",
+];
 /** Of a package, only what runs or what TypeScript reads in a test: no source maps or documents. */
 const READ_OF_PACKAGE = /\.(?:[cm]?js|css|json|node|svg|wasm|d\.[cm]?ts)$/;
 
