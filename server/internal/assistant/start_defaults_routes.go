@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -21,9 +22,11 @@ func (s *Service) startDefaultsRoutes() {
 	s.startDefaultsPreviewRoutes() // start_defaults_preview.go
 	s.handle("GET /api/v1/assistant/start-defaults", func(w http.ResponseWriter, r *http.Request) {
 		policy := s.settings(r.Context()).StartDefaults.InForce(time.Now().UTC())
-		policy = policy.DisplayDirectionKeys(func(key string) (string, bool) {
-			return s.directionShown(r.Context(), key)
-		})
+		var ids supervisionstore.Identities
+		if keys := policy.DirectionKeys(); len(keys) > 0 {
+			ids, _ = s.directionIdentities(r.Context(), keys)
+		}
+		policy = policy.DisplayDirectionKeys(ids.Shown)
 		apierr.WriteJSON(w, map[string]any{"start_defaults": policy})
 	})
 
@@ -72,13 +75,15 @@ func (s *Service) startDefaultsRoutes() {
 			}
 			saved = saved.WrittenBy(author)
 		}
-		saved, err = saved.RewriteDirectionKeys(func(key string) (string, error) {
-			return s.directionFixed(r.Context(), key)
-		})
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errors.New("direction identities unavailable"))
-			return
+		var ids supervisionstore.Identities
+		if keys := saved.DirectionKeys(); len(keys) > 0 {
+			ids, err = s.directionIdentities(r.Context(), keys)
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, errors.New("direction identities unavailable"))
+				return
+			}
 		}
+		saved, shown := startdefaults.ConvertDirectionKeys(saved, ids.Fixed, ids.Shown)
 		_, err = s.updateSettings(r.Context(), func(v *Settings) error {
 			v.StartDefaults.Save(saved)
 			return nil
@@ -88,9 +93,6 @@ func (s *Service) startDefaultsRoutes() {
 			return
 		}
 		s.settingsChanged(r.Context())
-		shown := saved.DisplayDirectionKeys(func(key string) (string, bool) {
-			return s.directionShown(r.Context(), key)
-		})
 		apierr.WriteJSON(w, map[string]any{"start_defaults": shown})
 	})
 }
