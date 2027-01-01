@@ -987,11 +987,10 @@ def normalize_review_payload(payload: dict[str, Any]) -> NormalizedReview:
     if overall not in VALID_OVERALL_CORRECTNESS:
         raise ReviewError(f"Review JSON has invalid overall_correctness: {overall!r}")
 
-    findings: list[NormalizedFinding] = []
-    seen_hashes: set[str] = set()
-    for item in raw_findings:
+    findings_by_fp: dict[str, NormalizedFinding] = {}
+    for index, item in enumerate(raw_findings):
         if not isinstance(item, dict):
-            continue
+            raise ReviewError(f"Review JSON findings[{index}] must be an object, got {type(item).__name__}")
         severity, priority = normalize_severity_and_priority(item)
         title = str(item.get("title") or "").strip()
         if not title:
@@ -1000,7 +999,7 @@ def normalize_review_payload(payload: dict[str, Any]) -> NormalizedReview:
             title = f"[{severity}] {title}"
         body = str(item.get("body") or "").strip()
         if not body:
-            continue
+            raise ReviewError(f"Review JSON findings[{index}] ({title!r}) has an empty body")
         loc = item.get("code_location") if isinstance(item.get("code_location"), dict) else {}
         raw_path = str(loc.get("path") or loc.get("absolute_file_path") or "")
         path = normalize_rel_path(raw_path)
@@ -1010,28 +1009,31 @@ def normalize_review_payload(payload: dict[str, Any]) -> NormalizedReview:
             title_slug = re.sub(r"^\[P[0-3]\]\s*", "", title, flags=re.IGNORECASE).strip()
             raw_fp = f"{path}|{severity}|{title_slug[:80]}"
         fp_hash = compute_fingerprint_hash(raw_fp)
-        if fp_hash in seen_hashes:
-            continue
-        seen_hashes.add(fp_hash)
         conf = item.get("confidence_score")
         confidence = float(conf) if isinstance(conf, (int, float)) and not isinstance(conf, bool) else None
-        findings.append(
-            NormalizedFinding(
-                fingerprint=raw_fp,
-                fp_hash=fp_hash,
-                title=title[:200],
-                body=body,
-                severity=severity,
-                priority=priority,
-                confidence_score=confidence,
-                path=path,
-                start_line=start_line,
-                end_line=end_line,
-            )
+        candidate = NormalizedFinding(
+            fingerprint=raw_fp,
+            fp_hash=fp_hash,
+            title=title[:200],
+            body=body,
+            severity=severity,
+            priority=priority,
+            confidence_score=confidence,
+            path=path,
+            start_line=start_line,
+            end_line=end_line,
         )
+        # Preserve the highest-severity (lowest priority int) finding when fingerprints collide
+        # so a lower-severity note can never conceal a blocking finding (REVIEW.md:31).
+        existing = findings_by_fp.get(fp_hash)
+        if existing is None or candidate.priority < existing.priority:
+            findings_by_fp[fp_hash] = candidate
 
     # Sort deterministically: highest severity first, then path and line.
-    findings.sort(key=lambda f: (f.priority, f.path, f.start_line or 0, f.fp_hash))
+    findings = sorted(
+        findings_by_fp.values(),
+        key=lambda f: (f.priority, f.path, f.start_line or 0, f.fp_hash),
+    )
 
     walkthrough_raw = payload.get("walkthrough")
     walkthrough: list[dict[str, str]] = []
@@ -1124,15 +1126,19 @@ def anchor_finding_to_diff(
     if end < start:
         start, end = end, start
 
-    changed_hits = sorted(line for line in range(start, end + 1) if line in changed)
+    # Iterate over the bounded `changed` set rather than `range(start, end + 1)` so an unbounded
+    # model-supplied interval like (1, 10**9) executes in O(|changed|) time and cannot hang the job.
+    changed_hits = sorted(line for line in changed if start <= line <= end)
     if not changed_hits:
         return None
 
     if start == end:
         return {"path": finding.path, "line": start, "side": "RIGHT"}
 
-    # Every line in [start, end] must be in valid_hunk so the comment never crosses a hunk gap.
-    if all(line in valid_hunk for line in range(start, end + 1)):
+    # Check contiguity in O(|valid_hunk|) without iterating an unbounded [start, end] span:
+    # [start, end] is fully covered iff the count of hunk lines inside [start, end] equals (end - start + 1).
+    span_len = end - start + 1
+    if span_len <= len(valid_hunk) and sum(1 for line in valid_hunk if start <= line <= end) == span_len:
         return {
             "path": finding.path,
             "start_line": start,

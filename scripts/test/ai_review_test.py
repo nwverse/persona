@@ -450,6 +450,67 @@ class JsonExtractionAndNormalizationTests(unittest.TestCase):
         with self.assertRaises(ai_review.ReviewError):
             ai_review.normalize_review_payload({"findings": [], "overall_correctness": "maybe"})
 
+    def test_rejects_malformed_findings_and_preserves_highest_severity_on_fp_collision(self):
+        with self.assertRaises(ai_review.ReviewError):
+            ai_review.normalize_review_payload({"findings": [None], "overall_correctness": "patch is correct"})
+        with self.assertRaises(ai_review.ReviewError):
+            ai_review.normalize_review_payload(
+                {
+                    "findings": [{"title": "[P1] Missing body", "body": "   ", "severity": "P1"}],
+                    "overall_correctness": "patch is correct",
+                }
+            )
+
+        # When P2 appears before P1 with the same fingerprint, P1 must win so blocking severity is preserved.
+        colliding = ai_review.normalize_review_payload(
+            {
+                "findings": [
+                    {
+                        "fingerprint": "server/app.py|same|fp",
+                        "title": "[P2] Lower note first",
+                        "body": "Minor note.",
+                        "severity": "P2",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 12},
+                    },
+                    {
+                        "fingerprint": "server/app.py|same|fp",
+                        "title": "[P1] Blocking bug second",
+                        "body": "Real crash.",
+                        "severity": "P1",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 12},
+                    },
+                ],
+                "overall_correctness": "patch is incorrect",
+            }
+        )
+        self.assertEqual(len(colliding.findings), 1)
+        self.assertEqual(colliding.findings[0].severity, "P1")
+        self.assertEqual(colliding.findings[0].priority, 1)
+
+    def test_anchor_handles_huge_line_range_without_hanging(self):
+        huge = ai_review.NormalizedFinding(
+            fingerprint="huge",
+            fp_hash="66666666666666666666",
+            title="[P1] Huge range",
+            body="Body",
+            severity="P1",
+            priority=1,
+            confidence_score=0.9,
+            path="server/app.py",
+            start_line=1,
+            end_line=10**9,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(huge, {"server/app.py": {12, 13}}, {"server/app.py": {11, 12, 13, 14}}),
+            {
+                "path": "server/app.py",
+                "start_line": 12,
+                "start_side": "RIGHT",
+                "line": 13,
+                "side": "RIGHT",
+            },
+        )
+
 
 class CheckRunAndAnnotationTests(unittest.TestCase):
     def test_conclusion_and_annotation_levels_and_cap(self):
