@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
@@ -1489,39 +1490,19 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewRulebooks", func(t *testing.T) {
 		full := RulebooksPorts{
-			NodeCall:          func(context.Context, string, string, any, any) error { return nil },
-			Running:           func() bool { return true },
-			StoreInstalled:    func() bool { return true },
-			SavedRulebooks:    func(context.Context) []assistantwire.RulebookConfig { return nil },
-			SavedFactbooks:    func(context.Context) []assistantwire.FactbookConfig { return nil },
-			SaveRulebooks:     func(context.Context, []assistantwire.RulebookConfig) error { return nil },
-			SaveFactbooks:     func(context.Context, []assistantwire.FactbookConfig) error { return nil },
-			SettingsChanged:   func(context.Context) {},
-			OwnMachine:        func(context.Context) string { return "m1" },
-			MainConversation:  func(context.Context) string { return "main" },
-			OwnerReader:       func(context.Context, string, string) bool { return false },
-			IsLeader:          func(context.Context, string) bool { return false },
-			DirectionProject:  func(context.Context, string) (string, bool) { return "", false },
-			EntriesReadAccess: func(string) (bool, bool) { return false, false },
-			EntriesChanged:    func(assistantwire.AssistantEntriesChanged) error { return nil },
+			NodeCall:      func(context.Context, string, string, any, any) error { return nil },
+			Settings:      func(context.Context) rulebooks.SettingsSnapshot { return rulebooks.SettingsSnapshot{} },
+			SaveRulebooks: func(context.Context, []assistantwire.RulebookConfig) error { return nil },
+			SaveFactbooks: func(context.Context, []assistantwire.FactbookConfig) error { return nil },
+			IsLeader:      func(context.Context, string) bool { return false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewRulebooks(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[RulebooksPorts]{
 			{"NodeCall", func(p *RulebooksPorts) { p.NodeCall = nil }},
-			{"Running", func(p *RulebooksPorts) { p.Running = nil }},
-			{"StoreInstalled", func(p *RulebooksPorts) { p.StoreInstalled = nil }},
-			{"SavedRulebooks", func(p *RulebooksPorts) { p.SavedRulebooks = nil }},
-			{"SavedFactbooks", func(p *RulebooksPorts) { p.SavedFactbooks = nil }},
+			{"Settings", func(p *RulebooksPorts) { p.Settings = nil }},
 			{"SaveRulebooks", func(p *RulebooksPorts) { p.SaveRulebooks = nil }},
 			{"SaveFactbooks", func(p *RulebooksPorts) { p.SaveFactbooks = nil }},
-			{"SettingsChanged", func(p *RulebooksPorts) { p.SettingsChanged = nil }},
-			{"OwnMachine", func(p *RulebooksPorts) { p.OwnMachine = nil }},
-			{"MainConversation", func(p *RulebooksPorts) { p.MainConversation = nil }},
-			{"OwnerReader", func(p *RulebooksPorts) { p.OwnerReader = nil }},
 			{"IsLeader", func(p *RulebooksPorts) { p.IsLeader = nil }},
-			{"DirectionProject", func(p *RulebooksPorts) { p.DirectionProject = nil }},
-			{"EntriesReadAccess", func(p *RulebooksPorts) { p.EntriesReadAccess = nil }},
-			{"EntriesChanged", func(p *RulebooksPorts) { p.EntriesChanged = nil }},
 		}, func(p RulebooksPorts) { NewRulebooks(nonNilBase, p) })
 		if NewRulebooks(nonNilBase, full) == nil {
 			t.Fatal("NewRulebooks returned nil")

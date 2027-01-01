@@ -35,7 +35,7 @@ machinehandoff        7    # embeds platform.Base, platform.Routes, platform.Ses
 availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup
 captures              7    # embeds platform.Routes
 fleetlive             14   # embeds platform.Base
-rulebooks             15   # embeds platform.Base
+rulebooks             5    # embeds platform.Base
 task/records          15   # embeds platform.Base
 undelivered           15   # embeds platform.Base, platform.Routes
 platform.Base         16   # the shared base every component's Host embeds (internal/assistant/platform)

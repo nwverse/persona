@@ -19,7 +19,12 @@ type materializeTestHost struct {
 	calls   []assistantwire.ViewMaterializeRequest
 }
 
-func (h *materializeTestHost) Running() bool { return true }
+func (h *materializeTestHost) newComponent() *Component {
+	return New(h,
+		withTestRunning(),
+		withTestInstalled(func() bool { return h.installed }),
+	)
+}
 
 func (h *materializeTestHost) NodeCall(_ context.Context, _ string, _ string, params any, _ any) error {
 	h.mu.Lock()
@@ -45,7 +50,7 @@ func TestRulebookViewChangedTimerDoesNotDeleteReplacedTimer(t *testing.T) {
 	t.Cleanup(func() { rulebookViewDebounce = old })
 
 	h := &materializeTestHost{fakeHost: fakeHost{FakeBase: platformtest.NewBase(t)}}
-	c := New(h)
+	c := h.newComponent()
 	pushes := make(chan string, 4)
 	c.UseViewPush(func(_ context.Context, slug, reason string, _ bool) {
 		pushes <- slug + ":" + reason
@@ -104,7 +109,7 @@ func TestSendRulebookViewClearsPendingOnSuccessAndSentOnFailure(t *testing.T) {
 			rulebooks: []assistantwire.RulebookConfig{cfg},
 		},
 	}
-	c := New(h)
+	c := h.newComponent()
 	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	entries := []proto.AssistantEntry{exampleRule("e-1", "style", "concise", 1, "Be concise.")}
 
