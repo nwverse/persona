@@ -33,7 +33,7 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 	for _, r := range n.Assistants().PIDRoots() {
 		roots.AddProcess(r)
 	}
-	n.cursor.roots.CollectCallerRoots(n.cursorACPEnabled(), func(pid int, sid, cwd, start string) {
+	n.cursor.CollectCallerRoots(n.cursorACPEnabled(), func(pid int, sid, cwd, start string) {
 		if start == "" || procStartMarkOf(pid) == start {
 			roots.PutIfAbsent(pid, sid, cwd)
 		}
