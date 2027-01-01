@@ -16,11 +16,14 @@ export function testModulesInMemory(vitest = Boolean(process.env.VITEST)): Plugi
       // --pool and a project's own pool still win.
       if (!vitest || config.test?.pool !== undefined) return;
       const { ForksPoolWorker } = await import("vitest/node");
+      // Not "forks": Vitest looks its built-in pools up by name first. A worker's own name is what a test file's `pool`
+      // says, and what Vitest runs the file in again.
+      const name = "persona-forks";
       class InMemoryForksWorker extends ForksPoolWorker {
+        override readonly name = name;
         override readonly cacheFs = false;
       }
-      // Not "forks": Vitest looks its built-in pools up by name first.
-      return { test: { pool: { name: "persona-forks", createPoolWorker: (options) => new InMemoryForksWorker(options) } } };
+      return { test: { pool: { name, createPoolWorker: (options) => new InMemoryForksWorker(options) } } };
     },
   };
 }

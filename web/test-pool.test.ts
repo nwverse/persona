@@ -4,7 +4,7 @@ import { catalogCacheDir } from "./i18n-catalogs";
 import { testModulesInMemory } from "./test-pool";
 
 const configured = (vitest: boolean, test: Record<string, unknown> = {}) =>
-  (testModulesInMemory(vitest).config as unknown as (config: unknown) => Promise<{ test: { pool: { name: string; createPoolWorker(options: unknown): { cacheFs: boolean } } } } | undefined>)({ test });
+  (testModulesInMemory(vitest).config as unknown as (config: unknown) => Promise<{ test: { pool: { name: string; createPoolWorker(options: unknown): { name: string; cacheFs: boolean } } } } | undefined>)({ test });
 
 it("runs the tests in worker processes that are given modules without a temporary file", async () => {
   const pool = (await configured(true))!.test.pool;
@@ -12,6 +12,7 @@ it("runs the tests in worker processes that are given modules without a temporar
   expect(pool.name).not.toBe("forks");
   const worker = pool.createPoolWorker({ distPath: "/vitest", execArgv: [], env: {}, project: { vitest: { logger: {} } } });
   expect(worker.cacheFs).toBe(false);
+  expect(worker.name).toBe(pool.name);
 });
 
 it("leaves a pool that was asked for, and everything but Vitest, alone", async () => {
@@ -19,10 +20,14 @@ it("leaves a pool that was asked for, and everything but Vitest, alone", async (
   expect(await configured(false)).toBeUndefined();
 });
 
-it("is the pool this suite runs in, its language catalogs written before the first test", async () => {
+it("gives this suite's workers their modules in memory", async ({ task, skip }) => {
+  skip(task.file.pool !== "persona-forks", `run with --pool=${task.file.pool}: Vitest's own pools may hand a module over as a temporary file`);
   const { rpc } = (globalThis as unknown as { __vitest_worker__: { rpc: { fetch(url: string, importer: undefined, environment: string): Promise<object> } } }).__vitest_worker__;
   const module = await rpc.fetch("/test-pool.ts", undefined, "ssr");
   expect(module).toHaveProperty("code");
   expect(module).not.toHaveProperty("tmp");
+});
+
+it("has the language catalogs written before the first test", () => {
   expect(existsSync(catalogCacheDir) && readdirSync(catalogCacheDir).filter((name) => name.endsWith(".json")).length).toBeGreaterThan(0);
 });
