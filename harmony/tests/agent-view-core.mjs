@@ -1,4 +1,4 @@
-// Synchronous bridges for the Agents and Assistant entry hooks, using the same host_replay framing as core-host/host.mjs.
+// Synchronous projection bridges using the same host_replay framing as core-host/host.mjs.
 // Set PERSONA_CORE_HOST_REPLAY to
 // native/app-core/target/debug/examples/host_replay (`cargo build -p persona-core-ohos --example host_replay`).
 import { spawnSync } from 'node:child_process';
@@ -23,6 +23,10 @@ export function hostSessionSearch(input) {
 
 export function hostChatSearch(input) {
   return project(12, 'chat_search', input);
+}
+
+export function hostInbox(input) {
+  return project(12, 'inbox', input);
 }
 
 function project(command, kind, input) {

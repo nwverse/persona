@@ -5,7 +5,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{cache_window::automatic_prompt, search_record::escape_json};
+use crate::{cache_window::automatic_prompt, projection_input::escape_json};
 
 /// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
 /// occurrence in wire order, including mixed-case keys. A map would discard a previous type

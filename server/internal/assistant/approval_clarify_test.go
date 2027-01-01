@@ -17,6 +17,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,7 +35,7 @@ func TestClarifiedApprovalQuestionThenAllowOnce(t *testing.T) {
 		return "setting applied", nil
 	})
 	question := "  Why is this change needed?\nPlease be specific.  "
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_question_allow", question, "owner-message-1", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_question_allow", question, "owner-message-1", nil, nil); err != nil {
 		t.Fatalf("clarify: %v", err)
 	}
 	first := awaitPreparedTest(t, done)
@@ -86,7 +87,7 @@ func TestClarifiedApprovalConcurrentAllowClaimsOnce(t *testing.T) {
 		}
 		return "setting applied", nil
 	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_concurrent_allow", "Question", "owner-message-concurrent", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_concurrent_allow", "Question", "owner-message-concurrent", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -94,7 +95,7 @@ func TestClarifiedApprovalConcurrentAllowClaimsOnce(t *testing.T) {
 	allow := true
 	first := make(chan error, 1)
 	go func() {
-		first <- resolveFlow.AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow}, false, false, cardbook.NewAnswerer("", cardbooktest.Any))
+		first <- (approvaldurable.ResolveFlow{}).AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow}, false, false, cardbook.NewAnswerer("", cardbooktest.Any))
 	}()
 	select {
 	case <-started:
@@ -103,7 +104,7 @@ func TestClarifiedApprovalConcurrentAllowClaimsOnce(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		second <- resolveFlow.AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow}, false, false, cardbook.NewAnswerer("", cardbooktest.Any))
+		second <- (approvaldurable.ResolveFlow{}).AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow}, false, false, cardbook.NewAnswerer("", cardbooktest.Any))
 	}()
 	select {
 	case err := <-second:
@@ -134,7 +135,7 @@ func TestClarifiedApprovalDenyDoesNothing(t *testing.T) {
 		applies.Add(1)
 		return "unexpected", nil
 	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_question_deny", "What changes?", "owner-message-deny", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_question_deny", "What changes?", "owner-message-deny", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -154,17 +155,17 @@ func TestClarifyRepeatedQuestionsReuseOnePendingCard(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	preparedTestConversation(ft)
 	done := startPreparedTest(t, ft, "ix_repeated", "", nil)
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "First question", "owner-message-first", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "First question", "owner-message-first", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "Second question", "owner-message-second", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "Second question", "owner-message-second", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "Second question", "owner-message-second", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "Second question", "owner-message-second", nil, nil); err != nil {
 		t.Fatalf("an unchanged retry should deduplicate: %v", err)
 	}
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "Different text", "owner-message-second", nil, nil); err == nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_repeated", "Different text", "owner-message-second", nil, nil); err == nil {
 		t.Fatal("a delivery ID was reused for different text")
 	}
 	if got := len(ownerQuestionSends(ft)); got != 2 {
@@ -183,7 +184,7 @@ func TestClarifyQuestionLengthAndBlankValidation(t *testing.T) {
 	preparedTestConversation(ft)
 	done := startPreparedTest(t, ft, "ix_lengths", "", nil)
 	for _, question := range []string{"", " \n\t ", strings.Repeat("界", 1001)} {
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_lengths", question, "owner-message-invalid", nil, nil); err == nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_lengths", question, "owner-message-invalid", nil, nil); err == nil {
 			t.Fatalf("invalid question of %d runes was accepted", len([]rune(question)))
 		}
 	}
@@ -196,7 +197,7 @@ func TestClarifyQuestionLengthAndBlankValidation(t *testing.T) {
 		t.Fatalf("invalid questions produced %d sends", got)
 	}
 	question := "  " + strings.Repeat("界", 1000) + "  "
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_lengths", question, "owner-message-limit", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_lengths", question, "owner-message-limit", nil, nil); err != nil {
 		t.Fatalf("a 1,000-code-point question was rejected: %v", err)
 	}
 	awaitPreparedTest(t, done)
@@ -218,7 +219,7 @@ func TestClarifiedApprovalPauseHasAbsoluteBudget(t *testing.T) {
 		ft := newFleetTestNoStore(t)
 		preparedTestConversation(ft)
 		done := startPreparedTest(t, ft, "ix_pause_budget", "", nil)
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_budget", "Please explain", "owner-message-budget", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_budget", "Please explain", "owner-message-budget", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		awaitPreparedTest(t, done)
@@ -241,12 +242,12 @@ func TestClarifiedApprovalRepeatedQuestionsDoNotResetPauseBudget(t *testing.T) {
 		ft := newFleetTestNoStore(t)
 		preparedTestConversation(ft)
 		done := startPreparedTest(t, ft, "ix_pause_repeated", "", nil)
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_repeated", "First", "owner-message-pause-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_repeated", "First", "owner-message-pause-1", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		awaitPreparedTest(t, done)
 		elapse(200 * time.Millisecond)
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_repeated", "Second", "owner-message-pause-2", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_repeated", "Second", "owner-message-pause-2", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		elapse(180 * time.Millisecond)
@@ -265,13 +266,13 @@ func TestClarifiedApprovalAnswerEndRestoresRemainingDecisionTime(t *testing.T) {
 			ExpiresAt: time.Now().Add(250 * time.Millisecond)}
 		done := make(chan preparedTestResult, 1)
 		go func() {
-			out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+			out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 				return "unexpected", nil
 			}})
 			done <- preparedTestResult{out: out, err: err}
 		}()
 		ft.waitPending(1)
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_resume", "Please explain", "owner-message-resume", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_pause_resume", "Please explain", "owner-message-resume", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		awaitPreparedTest(t, done)
@@ -281,7 +282,7 @@ func TestClarifiedApprovalAnswerEndRestoresRemainingDecisionTime(t *testing.T) {
 		}
 		ref := SessionRef{MachineID: "mac", SessionID: "s1"}
 		ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
-		clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 		ft.waitPending(0)
 		result := waitApprovalResult(t, ft, "ix_pause_resume")
 		for _, want := range []string{"ix_pause_resume", "expired", "nothing was executed"} {
@@ -300,13 +301,13 @@ func TestEquivalentApprovalReplacesClarifiedCard(t *testing.T) {
 		oldApplies.Add(1)
 		return "old applied", nil
 	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_old", "Is this current?", "owner-message-old", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_old", "Is this current?", "owner-message-old", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, oldDone)
 	newDone := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), proto.Interaction{ID: "ix_new", MachineID: "mac", SessionID: "s1",
+		out, err := preparedFor(ft.s).Wait(context.Background(), proto.Interaction{ID: "ix_new", MachineID: "mac", SessionID: "s1",
 			Kind: proto.IxPermission, OutwardWrite: true, ExpiresAt: time.Now().Add(time.Hour)}, approvalops.Operation{Replacement: "same-setting",
 			Apply: func(context.Context, proto.Resolution) (string, error) { newApplies.Add(1); return "new applied", nil }})
 		newDone <- preparedTestResult{out: out, err: err}
@@ -345,14 +346,14 @@ func TestClarifiedApprovalRejectsAttributedAndRememberedAllow(t *testing.T) {
 				applies.Add(1)
 				return "unexpected", nil
 			})
-			if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_attributed_"+tc.name, "Question", "owner-message-"+tc.name, nil, nil); err != nil {
+			if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_attributed_"+tc.name, "Question", "owner-message-"+tc.name, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			awaitPreparedTest(t, done)
 			allow := true
 			tc.r.Allow = &allow
 			p := cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_attributed_"+tc.name)
-			err := resolveFlow.AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, tc.r, false, false, cardbook.NewAnswerer("", cardbooktest.Any))
+			err := (approvaldurable.ResolveFlow{}).AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, tc.r, false, false, cardbook.NewAnswerer("", cardbooktest.Any))
 			if tc.name == "remembered" {
 				if err == nil || applies.Load() != 0 {
 					t.Fatalf("remembered Allow: err=%v applies=%d", err, applies.Load())
@@ -380,12 +381,12 @@ func TestClarifiedApprovalRestartReportsCancellation(t *testing.T) {
 		applies.Add(1)
 		return "unexpected", nil
 	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_restart", "Question", "owner-message-restart", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_restart", "Question", "owner-message-restart", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
-	reloadApprovalJournalForRestart(ft.s)
-	ft.s.approvals.Recover(journalPort(ft.s), context.Background())
+	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if applies.Load() != 0 {
 		t.Fatal("restart recovery executed a process-local operation")
 	}
@@ -404,8 +405,8 @@ func TestClarifiedApprovalRestartReportsInterruptedApplyAsUncertain(t *testing.T
 	if err := ft.s.approvals.Applying(journalPort(ft.s), context.Background(), proto.Interaction{ID: "ix_interrupted", MachineID: "mac", SessionID: "s1"}); err != nil {
 		t.Fatal(err)
 	}
-	reloadApprovalJournalForRestart(ft.s)
-	ft.s.approvals.Recover(journalPort(ft.s), context.Background())
+	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	result := waitApprovalResult(t, ft, "ix_interrupted")
 	if !strings.Contains(result, "uncertain") || strings.Contains(result, "cancelled without executing") {
 		t.Fatalf("interrupted apply result = %q", result)
@@ -416,34 +417,49 @@ func TestRestoredOwnerClaimPreservesUncertainApply(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
 	var applies atomic.Int32
-	done := startPreparedTest(t, ft, "ix_restored_uncertain", "", func(context.Context, proto.Resolution) (string, error) {
+	ix := proto.Interaction{ID: "ix_restored_uncertain", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
+		ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: time.Now().Add(time.Hour)}
+	op := approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 		applies.Add(1)
 		return "unexpected second execution", nil
-	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_restored_uncertain", "Question", "owner-message-restored-uncertain", nil, nil); err != nil {
+	}}
+	done := make(chan preparedTestResult, 1)
+	go func() {
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, op)
+		done <- preparedTestResult{out: out, err: err}
+	}()
+	ft.waitPending(1)
+	ix = ft.s.fleet.cards.Interaction(cardbooktest.Pending(t, &ft.s.fleet.cards, ix.ID))
+	t.Cleanup(func() { cancelPrepared(ft.s, ix.ID) })
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Question", "owner-message-restored-uncertain", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
-	ix := proto.Interaction{ID: "ix_restored_uncertain", MachineID: "mac", SessionID: "s1"}
 	if err := ft.s.approvals.Applying(journalPort(ft.s), context.Background(), ix); err != nil {
 		t.Fatal(err)
 	}
-	// Recovery has made the interrupted apply's outcome durable, but its terminal
-	// interaction finalization has not won before the restored owner claim.
-	ft.s.approvals.Mu.Lock()
-	i := slices.IndexFunc(ft.s.approvals.Journal.List(), func(a approvaldurable.JournalEntry) bool { return a.ID == ix.ID })
+
+	entries := storedApprovalJournal(t, ft)
+	i := slices.IndexFunc(entries, func(a approvaldurable.JournalEntry) bool { return a.ID == ix.ID })
 	if i < 0 {
-		ft.s.approvals.Mu.Unlock()
 		t.Fatal("missing applying journal")
 	}
-	ft.s.approvals.Journal.List()[i].Status = "failed"
-	ft.s.approvals.Journal.List()[i].Result = approvalResultText(ix.ID, "failed", "The earlier execution outcome is uncertain; do not assume it did nothing.")
-	ft.s.approvals.Journal.List()[i].Finalized = false
-	ft.s.approvals.Journal.List()[i].Live = false
-	ft.s.approvals.Mu.Unlock()
-	p := cardbooktest.Pending(t, &ft.s.fleet.cards, ix.ID)
+	entries[i].Status = "failed"
+	entries[i].Result = cardpolicy.ApprovalResultText(ix.ID, "failed", "The earlier execution outcome is uncertain; do not assume it did nothing.")
+	entries[i].Finalized = false
+	entries[i].Live = false
+	if err := ft.st.PutSetting(context.Background(), approvaldurable.JournalSetting, entries); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
+	cardbooktest.Pend(&restarted.fleet.cards, cardbooktest.Card{
+		Ix:       ix,
+		Prepared: cardbook.NewRetained(context.Background(), op, nil, ix.ExpiresAt),
+	})
+	p := cardbooktest.Pending(t, &restarted.fleet.cards, ix.ID)
 	allow := true
-	if err := resolveFlow.AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow}, false, false, cardbook.NewAnswerer("", cardbooktest.Any)); err != nil {
+	if err := (approvaldurable.ResolveFlow{}).AnswerPrepared(resolvePortFor(restarted), context.Background(), p, proto.Resolution{Allow: &allow}, false, false, cardbook.NewAnswerer("", cardbooktest.Any)); err != nil {
 		t.Fatal(err)
 	}
 	if applies.Load() != 0 {
@@ -468,7 +484,7 @@ func TestClarifyFailureKeepsOriginalToolWaiting(t *testing.T) {
 		applies.Add(1)
 		return "unexpected", nil
 	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_send_failure", "Question", "owner-message-failure", nil, nil); err == nil || !strings.Contains(err.Error(), "refused") {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_send_failure", "Question", "owner-message-failure", nil, nil); err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("clarify error = %v", err)
 	}
 	select {
@@ -499,7 +515,7 @@ func TestPreparedApprovalZeroExpiresAtClarifyPreservesDefaultDeadline(t *testing
 			ToolName: "persona_settings", Summary: "Change the example setting"}
 		done := make(chan preparedTestResult, 1)
 		go func() {
-			out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+			out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 				applies.Add(1)
 				return "applied after clarification", nil
 			}})
@@ -507,7 +523,7 @@ func TestPreparedApprovalZeroExpiresAtClarifyPreservesDefaultDeadline(t *testing
 		}()
 		ft.waitPending(1)
 
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Please explain", "owner-q-zero-ttl", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Please explain", "owner-q-zero-ttl", nil, nil); err != nil {
 			t.Fatalf("clarify: %v", err)
 		}
 		first := awaitPreparedTest(t, done)
@@ -517,7 +533,7 @@ func TestPreparedApprovalZeroExpiresAtClarifyPreservesDefaultDeadline(t *testing
 
 		ref := SessionRef{MachineID: "mac", SessionID: "s1"}
 		ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
-		clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 
 		elapse(time.Minute)
 		if pending := ft.s.pendingInteractions(); len(pending) != 1 || pending[0].ID != ix.ID {
@@ -543,7 +559,7 @@ func TestStartPreparedTimerDoesNotClobberPausedOrClarifiedCard(t *testing.T) {
 		preparedTestConversation(ft)
 		done := startPreparedTest(t, ft, "ix_timer_race", "", nil)
 
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_timer_race", "Question", "owner-q-timer-race", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_timer_race", "Question", "owner-q-timer-race", nil, nil); err != nil {
 			t.Fatalf("clarify: %v", err)
 		}
 		awaitPreparedTest(t, done)
@@ -552,7 +568,7 @@ func TestStartPreparedTimerDoesNotClobberPausedOrClarifiedCard(t *testing.T) {
 		// number of its own.
 		p := cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_timer_race")
 		before, _ := ft.s.fleet.cards.View("ix_timer_race")
-		clarifyFlow.StartWait(resolvePortFor(ft.s), p)
+		(approvaldurable.ClarifyFlow{}).StartWait(resolvePortFor(ft.s), p)
 		after, _ := ft.s.fleet.cards.View("ix_timer_race")
 		if paused, _ := approvalPause(ft, "ix_timer_race"); !paused || after.PreparedGen() != before.PreparedGen() || !after.Ix().ExpiresAt.Equal(before.Ix().ExpiresAt) {
 			t.Fatalf("a late first wait replaced the wait of an already-paused card: paused=%v wait %d -> %d", paused, before.PreparedGen(), after.PreparedGen())
@@ -562,8 +578,8 @@ func TestStartPreparedTimerDoesNotClobberPausedOrClarifiedCard(t *testing.T) {
 		// must also NOT overwrite the resumed timer with the short 75s initial wait.
 		ref := SessionRef{MachineID: "mac", SessionID: "s1"}
 		ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
-		clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
-		clarifyFlow.StartWait(resolvePortFor(ft.s), p)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+		(approvaldurable.ClarifyFlow{}).StartWait(resolvePortFor(ft.s), p)
 
 		elapse(2 * time.Minute)
 		if pending := ft.s.pendingInteractions(); len(pending) != 1 || pending[0].ID != "ix_timer_race" {
@@ -582,7 +598,7 @@ func TestClarifyReturnsUnavailableWhenCardRemovedInFlight(t *testing.T) {
 			ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: time.Now().Add(time.Hour)}
 		done := make(chan preparedTestResult, 1)
 		go func() {
-			out, err := ft.s.waitPreparedCard(ctx, ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+			out, err := preparedFor(ft.s).Wait(ctx, ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 				return "applied", nil
 			}})
 			done <- preparedTestResult{out: out, err: err}
@@ -595,7 +611,7 @@ func TestClarifyReturnsUnavailableWhenCardRemovedInFlight(t *testing.T) {
 		}
 		ft.f.mu.Unlock()
 
-		err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_removed_in_flight", "Question during removal", "owner-q-removed", nil, nil)
+		err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_removed_in_flight", "Question during removal", "owner-q-removed", nil, nil)
 		if !errors.Is(err, cardbook.ErrCannotAsk) {
 			t.Fatalf("clarify error = %v, want cardbook.ErrCannotAsk", err)
 		}
@@ -617,17 +633,17 @@ func TestStaleDecisionTimerDoesNotExpireClarifiedResumedCard(t *testing.T) {
 		p := cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_stale_timer")
 		first, _ := ft.s.fleet.cards.View("ix_stale_timer")
 
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_stale_timer", "Explain first", "owner-q-stale", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_stale_timer", "Explain first", "owner-q-stale", nil, nil); err != nil {
 			t.Fatalf("clarify: %v", err)
 		}
 		awaitPreparedTest(t, done)
 
 		ref := SessionRef{MachineID: "mac", SessionID: "s1"}
 		ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
-		clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 
 		// A stopped-but-already-fired initial decision timer arriving after resume must be ignored.
-		clarifyFlow.WaitOver(resolvePortFor(ft.s), p, first.PreparedGen())
+		(approvaldurable.ClarifyFlow{}).WaitOver(resolvePortFor(ft.s), p, first.PreparedGen())
 		if pending := ft.s.pendingInteractions(); len(pending) != 1 || pending[0].ID != "ix_stale_timer" {
 			t.Fatalf("stale decision timer expired resumed card: pending=%+v", pending)
 		}
@@ -651,7 +667,7 @@ func TestClarifyRemovedInFlightWhilePausedDoesNotResumeOrShowCard(t *testing.T) 
 		preparedTestConversation(ft)
 		done := startPreparedTest(t, ft, "ix_paused_removed", "", nil)
 
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_paused_removed", "First question", "owner-q-paused-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_paused_removed", "First question", "owner-q-paused-1", nil, nil); err != nil {
 			t.Fatalf("first clarify: %v", err)
 		}
 		awaitPreparedTest(t, done)
@@ -666,12 +682,12 @@ func TestClarifyRemovedInFlightWhilePausedDoesNotResumeOrShowCard(t *testing.T) 
 		ft.f.mu.Lock()
 		ft.f.onSendOnce = func(_ *fakeHub, _ map[string]any) {
 			// Answer turn finishes while second clarify attempt is in flight, and the card is removed.
-			clarifyFlow.TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
+			(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 			ft.s.fleet.cards.TakeID("ix_paused_removed")
 		}
 		ft.f.mu.Unlock()
 
-		err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_paused_removed", "Second question", "owner-q-paused-2", nil, nil)
+		err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_paused_removed", "Second question", "owner-q-paused-2", nil, nil)
 		if !errors.Is(err, cardbook.ErrCannotAsk) {
 			t.Fatalf("second clarify error = %v, want cardbook.ErrCannotAsk", err)
 		}

@@ -146,6 +146,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectInbox === 'function') {
+      hooks.coreProjectInbox = (input: string): string => {
+        try {
+          return native.coreProjectInbox(input);
+        } catch (_) {
+          // Keep the current list on rejection. An empty Inbox is a valid JSON object.
+          return '';
+        }
+      };
+    }
   } catch (_) {
     return hooks;
   }
@@ -186,6 +196,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
+  if (hooks.coreProjectInbox) names.push('coreProjectInbox');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

@@ -4,6 +4,9 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -38,10 +41,13 @@ import com.mikepenz.markdown.model.markdownExtendedSpans
 import com.mikepenz.markdown.model.markdownInlineContent
 import com.mikepenz.markdown.utils.getUnescapedTextInNode
 import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import persona.core.contracts.api.PeopleLookupStore
+import persona.core.contracts.api.ResolvedPerson
 import persona.core.designsystem.PersonaFonts
 import persona.core.designsystem.PersonaPalette
 import persona.core.designsystem.PersonaType
@@ -49,6 +55,8 @@ import persona.core.designsystem.RichTextTokens
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.buildExternalLinkTailContent
 import persona.core.designsystem.buildInlineFileChipContent
+import persona.core.designsystem.buildInlinePersonPillContent
+import persona.core.domain.PersonRefs
 import java.net.URI
 import java.text.BreakIterator
 import java.util.Locale
@@ -83,12 +91,37 @@ internal data class ExternalLinkInlineSpec(
 )
 
 @Immutable
+internal data class PersonPillInlineSpec(
+    val startOffset: Int,
+    val endOffset: Int,
+    val pillId: String,
+    val query: String,
+    val rawLabel: String,
+    val person: ResolvedPerson,
+    val role: BlockTextRole,
+)
+
+@Immutable
+internal data class TextPersonRunSpec(
+    val startOffset: Int,
+    val endOffset: Int,
+    val pills: List<PersonPillInlineSpec>,
+)
+
+@Immutable
 internal data class RichTextInlineScan(
     val sourceLength: Int,
     val fileChips: Map<Int, FileChipInlineSpec>,
     val externalLinks: Map<Int, ExternalLinkInlineSpec>,
+    val personPills: Map<Int, PersonPillInlineSpec> = emptyMap(),
+    val textPersonRuns: Map<Int, TextPersonRunSpec> = emptyMap(),
 ) {
-    val isEmpty: Boolean get() = fileChips.isEmpty() && externalLinks.isEmpty()
+    val isEmpty: Boolean get() = fileChips.isEmpty() && externalLinks.isEmpty() && personPills.isEmpty() && textPersonRuns.isEmpty()
+
+    fun allPersonPills(): Sequence<PersonPillInlineSpec> = sequence {
+        yieldAll(personPills.values)
+        for (run in textPersonRuns.values) yieldAll(run.pills)
+    }
 }
 
 @Immutable
@@ -141,16 +174,27 @@ private fun ASTNode.linkTextInner(): List<ASTNode> =
 internal fun ASTNode.fitsIn(content: CharSequence): Boolean =
     startOffset in 0..endOffset && endOffset <= content.length
 
-/** Scans a parsed Markdown [root] for `persona-path:` file chips and external `http(s)://` links. */
-internal fun scanRichTextInlines(root: ASTNode?, content: String): RichTextInlineScan {
+/**
+ * Scans a parsed Markdown [root] for `persona-path:` file chips, external `http(s)://` links, and
+ * matched `people_lookup` person capsules (inline code handles, explicit `persona://person/...` links,
+ * and plain-text `@handle` mentions outside fenced/indented code blocks and ordinary links).
+ */
+internal fun scanRichTextInlines(
+    root: ASTNode?,
+    content: String,
+    resolvePerson: ((String) -> ResolvedPerson?)? = null,
+): RichTextInlineScan {
     if (root == null || content.isEmpty()) return RichTextInlineScan(content.length, emptyMap(), emptyMap())
     val chips = LinkedHashMap<Int, FileChipInlineSpec>()
     val external = LinkedHashMap<Int, ExternalLinkInlineSpec>()
+    val personPills = LinkedHashMap<Int, PersonPillInlineSpec>()
+    val textRuns = LinkedHashMap<Int, TextPersonRunSpec>()
 
-    fun walk(node: ASTNode, role: BlockTextRole) {
+    fun walk(node: ASTNode, role: BlockTextRole, insideLink: Boolean) {
         // A node whose range does not fit [content] was parsed from other text (an older streamed delta, or the
         // rewritten Markdown the parse ran on): reading it would throw, so it and its children stay plain text.
         if (!node.fitsIn(content)) return
+        if (node.type == MarkdownElementTypes.CODE_FENCE || node.type == MarkdownElementTypes.CODE_BLOCK) return
         val nextRole = when (node.type) {
             MarkdownElementTypes.ATX_1, MarkdownElementTypes.SETEXT_1 -> BlockTextRole.H1
             MarkdownElementTypes.ATX_2, MarkdownElementTypes.SETEXT_2 -> BlockTextRole.H2
@@ -165,6 +209,27 @@ internal fun scanRichTextInlines(root: ASTNode?, content: String): RichTextInlin
             MarkdownElementTypes.INLINE_LINK -> {
                 val destNode = node.findChildOfType(MarkdownElementTypes.LINK_DESTINATION)
                 val dest = destNode?.getUnescapedTextInNode(content)?.trim()?.removeSurrounding("<", ">")?.trim()
+                if (dest != null && resolvePerson != null) {
+                    val personCand = PersonRefs.parsePersonaPersonHref(dest)
+                    val matched = personCand?.let { resolvePerson(it.query) }
+                    if (personCand != null && matched != null) {
+                        val linkText = node.findChildOfType(MarkdownElementTypes.LINK_TEXT)
+                        val inner = linkText?.linkTextInner()
+                        val rawLabel = if (inner != null) {
+                            buildAnnotatedString { buildMarkdownAnnotatedString(content, inner, PLAIN_LINK_SETTINGS) }.text
+                        } else dest
+                        personPills[node.startOffset] = PersonPillInlineSpec(
+                            startOffset = node.startOffset,
+                            endOffset = node.endOffset,
+                            pillId = "persona-person-pill:${node.startOffset}",
+                            query = personCand.query,
+                            rawLabel = rawLabel.ifEmpty { matched.name },
+                            person = matched,
+                            role = nextRole,
+                        )
+                        return
+                    }
+                }
                 if (dest != null && dest.startsWith(PathLinks.SCHEME)) {
                     val path = PathLinks.pathOf(dest)
                     if (path != null) {
@@ -214,9 +279,34 @@ internal fun scanRichTextInlines(root: ASTNode?, content: String): RichTextInlin
                         }
                     }
                 }
+                node.children.forEach { walk(it, nextRole, insideLink = true) }
+                return
+            }
+            MarkdownElementTypes.FULL_REFERENCE_LINK,
+            MarkdownElementTypes.SHORT_REFERENCE_LINK,
+            MarkdownElementTypes.IMAGE,
+            -> {
+                node.children.forEach { walk(it, nextRole, insideLink = true) }
+                return
             }
             MarkdownElementTypes.AUTOLINK -> {
                 val raw = node.getUnescapedTextInNode(content).trim().removeSurrounding("<", ">").trim()
+                if (raw.isNotEmpty() && resolvePerson != null) {
+                    val personCand = PersonRefs.parsePersonaPersonHref(raw)
+                    val matched = personCand?.let { resolvePerson(it.query) }
+                    if (personCand != null && matched != null) {
+                        personPills[node.startOffset] = PersonPillInlineSpec(
+                            startOffset = node.startOffset,
+                            endOffset = node.endOffset,
+                            pillId = "persona-person-pill:${node.startOffset}",
+                            query = personCand.query,
+                            rawLabel = raw,
+                            person = matched,
+                            role = nextRole,
+                        )
+                        return
+                    }
+                }
                 if (raw.isNotEmpty() && !raw.last().isWhitespace() && isExternalWebUrl(raw)) {
                     val split = lastGraphemeStart(raw)
                     external[node.startOffset] = ExternalLinkInlineSpec(
@@ -230,6 +320,7 @@ internal fun scanRichTextInlines(root: ASTNode?, content: String): RichTextInlin
                     )
                     return
                 }
+                return
             }
             GFMTokenTypes.GFM_AUTOLINK -> {
                 val raw = node.getTextInNode(content).toString().trim()
@@ -246,13 +337,63 @@ internal fun scanRichTextInlines(root: ASTNode?, content: String): RichTextInlin
                     )
                     return
                 }
+                return
+            }
+            MarkdownElementTypes.CODE_SPAN -> {
+                if (!insideLink && resolvePerson != null) {
+                    val words = codeSpanWords(node.getTextInNode(content).toString())
+                    val cand = PersonRefs.codePersonCandidate(words)
+                    val matched = cand?.let { resolvePerson(it.query) }
+                    if (cand != null && matched != null) {
+                        personPills[node.startOffset] = PersonPillInlineSpec(
+                            startOffset = node.startOffset,
+                            endOffset = node.endOffset,
+                            pillId = "persona-person-pill:${node.startOffset}",
+                            query = cand.query,
+                            rawLabel = words,
+                            person = matched,
+                            role = nextRole,
+                        )
+                    }
+                }
+                return
+            }
+            MarkdownTokenTypes.TEXT -> {
+                if (!insideLink && resolvePerson != null) {
+                    val text = content.substring(node.startOffset, node.endOffset)
+                    val refs = PersonRefs.findTextPersonRefs(text)
+                    if (refs.isNotEmpty()) {
+                        val matchedPills = refs.mapNotNull { ref ->
+                            val person = resolvePerson(ref.query) ?: return@mapNotNull null
+                            val absStart = node.startOffset + ref.start
+                            val absEnd = node.startOffset + ref.end
+                            PersonPillInlineSpec(
+                                startOffset = absStart,
+                                endOffset = absEnd,
+                                pillId = "persona-person-pill:$absStart",
+                                query = ref.query,
+                                rawLabel = text.substring(ref.start, ref.end),
+                                person = person,
+                                role = nextRole,
+                            )
+                        }
+                        if (matchedPills.isNotEmpty()) {
+                            textRuns[node.startOffset] = TextPersonRunSpec(
+                                startOffset = node.startOffset,
+                                endOffset = node.endOffset,
+                                pills = matchedPills,
+                            )
+                        }
+                    }
+                }
+                return
             }
         }
-        node.children.forEach { walk(it, nextRole) }
+        node.children.forEach { walk(it, nextRole, insideLink) }
     }
 
-    walk(root, BlockTextRole.Body)
-    return RichTextInlineScan(content.length, chips, external)
+    walk(root, BlockTextRole.Body, insideLink = false)
+    return RichTextInlineScan(content.length, chips, external, personPills, textRuns)
 }
 
 private fun BlockTextRole.styleOf(body: TextStyle, type: PersonaType, palette: PersonaPalette): TextStyle = when (this) {
@@ -266,15 +407,52 @@ private fun BlockTextRole.styleOf(body: TextStyle, type: PersonaType, palette: P
     BlockTextRole.Quote -> type.callout.copy(color = palette.ink2)
 }
 
-/** Builds a [MarkdownAnnotator] handling file chips, external-link micro-arrows, and borderless inline code. */
+/** Builds a [MarkdownAnnotator] handling file chips, person pills, external-link micro-arrows, and borderless inline code. */
 internal fun richTextAnnotator(
     scan: RichTextInlineScan,
     codeAnnotator: MarkdownAnnotator,
     linkStyles: TextLinkStyles,
     fileChipInk: Color,
     selecting: Boolean,
+    onOpenPerson: ((ResolvedPerson) -> Unit)? = null,
 ): MarkdownAnnotator = markdownAnnotator { content, child ->
     if (content.length == scan.sourceLength) {
+        val personPill = scan.personPills[child.startOffset]
+        if (personPill != null && personPill.endOffset == child.endOffset) {
+            if (personPill.startOffset > 0 && isCjkCodeNeighbor(content.codePointBefore(personPill.startOffset))) append('\u2009')
+            if (!selecting && onOpenPerson != null) {
+                withLink(LinkAnnotation.Clickable("person-pill:${personPill.query}") { onOpenPerson(personPill.person) }) {
+                    appendInlineContent(personPill.pillId, alternateText = personPill.person.name)
+                }
+            } else {
+                appendInlineContent(personPill.pillId, alternateText = personPill.person.name)
+            }
+            if (personPill.endOffset < content.length && isCjkCodeNeighbor(content.codePointAt(personPill.endOffset))) append('\u2009')
+            return@markdownAnnotator true
+        }
+        val textRun = scan.textPersonRuns[child.startOffset]
+        if (textRun != null && textRun.endOffset == child.endOffset) {
+            var cursor = textRun.startOffset
+            for (pill in textRun.pills) {
+                if (pill.startOffset > cursor) {
+                    append(content.substring(cursor, pill.startOffset))
+                }
+                if (pill.startOffset > 0 && isCjkCodeNeighbor(content.codePointBefore(pill.startOffset))) append('\u2009')
+                if (!selecting && onOpenPerson != null) {
+                    withLink(LinkAnnotation.Clickable("person-pill:${pill.query}") { onOpenPerson(pill.person) }) {
+                        appendInlineContent(pill.pillId, alternateText = pill.person.name)
+                    }
+                } else {
+                    appendInlineContent(pill.pillId, alternateText = pill.person.name)
+                }
+                if (pill.endOffset < content.length && isCjkCodeNeighbor(content.codePointAt(pill.endOffset))) append('\u2009')
+                cursor = pill.endOffset
+            }
+            if (cursor < textRun.endOffset) {
+                append(content.substring(cursor, textRun.endOffset))
+            }
+            return@markdownAnnotator true
+        }
         val chip = scan.fileChips[child.startOffset]
         if (chip != null && chip.endOffset == child.endOffset) {
             if (chip.startOffset > 0 && isCjkCodeNeighbor(content.codePointBefore(chip.startOffset))) append('\u2009')
@@ -310,6 +488,8 @@ internal fun rememberPreparedRichTextInlines(
     codeInk: Color,
     selecting: Boolean,
     copy: ((String) -> Unit)?,
+    streaming: Boolean = LocalReplyStreaming.current,
+    peopleHost: PeopleLookupHost? = LocalPeopleLookupHost.current,
 ): PreparedRichTextInlines {
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -319,7 +499,42 @@ internal fun rememberPreparedRichTextInlines(
         val floorPx = with(density) { RichTextTokens.fileChipMinWidth.roundToPx() }
         (containerWidthPx - horizontalMarginPx).coerceAtLeast(floorPx)
     }
-    val scan = remember(root, source) { scanRichTextInlines(root, source) }
+    val store: PeopleLookupStore? = peopleHost?.store
+    val candidates = remember(source, store != null) {
+        if (store == null) emptyList() else PersonRefs.extractMarkdownCandidates(source)
+    }
+    val peopleRevision = if (store != null && candidates.isNotEmpty()) {
+        store.revision.collectAsState().value
+    } else 0L
+    // Never fire resolution requests while a reply is actively streaming; re-ask after cache invalidation too.
+    if (store != null && !streaming && candidates.isNotEmpty()) {
+        LaunchedEffect(store, candidates, peopleRevision) {
+            store.ask(candidates)
+        }
+    }
+    val peopleSignature = remember(store, candidates, peopleRevision) {
+        if (store == null || candidates.isEmpty()) {
+            ""
+        } else {
+            buildString {
+                for (q in candidates) {
+                    val p = store.resolved(q) ?: continue
+                    append(q).append('\u001F')
+                        .append(p.extension).append('\u001F')
+                        .append(p.contribution).append('\u001F')
+                        .append(p.id).append('\u001F')
+                        .append(p.name).append('\u001F')
+                        .append(p.avatarUrl.orEmpty()).append('\n')
+                }
+            }
+        }
+    }
+    val scan = remember(root, source, peopleSignature, store) {
+        val resolver: ((String) -> ResolvedPerson?)? = if (store != null && peopleSignature.isNotEmpty()) {
+            store::resolved
+        } else null
+        scanRichTextInlines(root, source, resolver)
+    }
     val linkStyles = remember(palette.link) {
         TextLinkStyles(SpanStyle(color = palette.link, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.Underline))
     }
@@ -331,14 +546,16 @@ internal fun rememberPreparedRichTextInlines(
             inlineCodeBackground = palette.inlineCodeFill,
         )
     }
-    val annotator = remember(scan, codeAnnotator, linkStyles, palette.ink, selecting) {
-        richTextAnnotator(scan, codeAnnotator, linkStyles, palette.ink, selecting)
+    val onOpenPerson = peopleHost?.onOpenPerson
+    val annotator = remember(scan, codeAnnotator, linkStyles, palette.ink, selecting, onOpenPerson) {
+        richTextAnnotator(scan, codeAnnotator, linkStyles, palette.ink, selecting, onOpenPerson)
     }
-    val (inlineMap, tailArrowWidths) = remember(scan, bodyStyle, type, palette, textMeasurer, density, maxChipWidthPx) {
+    val (inlineMap, tailArrowWidths) = remember(scan, bodyStyle, type, palette, textMeasurer, density, maxChipWidthPx, store) {
         if (scan.isEmpty) {
             emptyMap<String, InlineTextContent>() to emptyMap<String, Int>()
         } else {
-            val map = LinkedHashMap<String, InlineTextContent>(scan.fileChips.size + scan.externalLinks.size)
+            val allPills = scan.allPersonPills().toList()
+            val map = LinkedHashMap<String, InlineTextContent>(scan.fileChips.size + scan.externalLinks.size + allPills.size)
             val arrowWidths = HashMap<String, Int>(scan.externalLinks.size)
             for (chip in scan.fileChips.values) {
                 val roleStyle = chip.role.styleOf(bodyStyle, type, palette)
@@ -352,6 +569,26 @@ internal fun rememberPreparedRichTextInlines(
                     density = density,
                     maxChipWidthPx = maxChipWidthPx,
                 )
+            }
+            for (pill in allPills) {
+                val roleStyle = pill.role.styleOf(bodyStyle, type, palette)
+                val person = pill.person
+                map[pill.pillId] = buildInlinePersonPillContent(
+                    name = person.name,
+                    baseStyle = roleStyle,
+                    fallbackStyle = bodyStyle,
+                    palette = palette,
+                    textMeasurer = textMeasurer,
+                    density = density,
+                    maxPillWidthPx = maxChipWidthPx,
+                ) { avatarDp ->
+                    PersonLookupAvatar(
+                        name = person.name,
+                        avatarUrl = person.avatarUrl,
+                        store = store,
+                        size = avatarDp,
+                    )
+                }
             }
             for (ext in scan.externalLinks.values) {
                 val roleStyle = ext.role.styleOf(bodyStyle, type, palette)

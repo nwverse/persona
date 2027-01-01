@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repository/catalogtools"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +44,7 @@ func (s *Service) proposeRepository(ctx context.Context, raw json.RawMessage) (c
 	return catalogtools.Proposal{Identity: b.Identity, ProviderName: b.ProviderName, Name: b.Name, Aliases: b.Aliases, Purpose: b.Purpose,
 		CloneURL: b.CloneURL, TaskWorkflow: b.TaskWorkflow, SaveMode: in.SaveMode, AgentCheckURL: b.AgentCheckURL,
 		Durable: func(card proto.Interaction, replacement, denied, unanswered string) *approvalops.Durable {
-			return buildRepositoryAddDurable(card.MachineID, card.SessionID, card.ToolName, in, b, card, replacement, denied, unanswered)
+			return approvaldurable.BuildRepositoryAddDurable(card.MachineID, card.SessionID, card.ToolName, in, b, card, replacement, denied, unanswered)
 		},
 		Save: func(ctx context.Context) (string, error) {
 			saved, err := s.saveRepository(ctx, "", b)

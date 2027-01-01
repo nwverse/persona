@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::search_record::Record;
+use crate::projection_input::Record;
 use serde::{Deserialize, Serialize};
 
 // The patterns are fixed protocol rules, never supplied by the caller. Compile each once.

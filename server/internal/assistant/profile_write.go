@@ -670,7 +670,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.ApprovalInlinePreviewMaxChars = proto.NormalizeApprovalInlinePreviewMaxChars(in.ApprovalInlinePreviewMaxChars)
 		}
 		if in.ApprovalMirrorTools != nil {
-			tools := cleanApprovalMirrorTools(*in.ApprovalMirrorTools)
+			tools := settings.CleanApprovalMirrorTools(*in.ApprovalMirrorTools)
 			v.ApprovalMirrorTools = &tools
 		}
 		v.Keepalive.Apply(keepalive)

@@ -115,6 +115,9 @@ internal object NativeBridge {
     /** One chat item, returning ordered fields and nullable index. Host/debug JNI only. */
     @JvmStatic external fun projectChatSearch(input: String): String
 
+    /** Off-thread Inbox replay; rejected inputs return an empty string. No Android Release export. */
+    @JvmStatic external fun projectInbox(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

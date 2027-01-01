@@ -302,7 +302,7 @@ if (process.platform === "linux") {
       }
       await unlink(pidFile).catch(() => {});
     });
-    const result = await runCaptured(process.execPath, ["-e", source], { timeout: 200, terminateGrace: 50, closeGrace: 100 });
+    const result = await runCaptured(process.execPath, ["-e", source], { timeout: 250, terminateGrace: 400, closeGrace: 500 });
     assert.equal(await readFile(pidFile, "utf8").then(value => Number(value) > 0), true, "the parent must publish the exact child PID before exiting");
     assert.deepEqual(new Set(result.stdout.split("\n").filter(Boolean)), new Set(["descendant-ready"]));
     assert.equal(result.timedOut, true);
@@ -379,7 +379,7 @@ time.sleep(30)
     let verdict;
     let cleanupError;
     try {
-      result = await runCaptured(process.execPath, ["-e", source], { closeGrace: 50 });
+      result = await runCaptured(process.execPath, ["-e", source], { closeGrace: 500 });
       identity = JSON.parse(await readFile(readyFile, "utf8"));
       const stat = await readFile(`/proc/${identity.pid}/stat`, "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);

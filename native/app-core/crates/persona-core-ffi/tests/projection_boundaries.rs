@@ -89,6 +89,26 @@ fn c_abi_chat_search_distinguishes_no_fields_from_a_refusal() {
     unsafe { persona_core_bytes_free(empty) };
 }
 
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
+    use persona_core::persona_core_project_inbox as inbox;
+    let request = serde_json::json!({"operation":"hub_inbox_order", "input":{"items":[]}});
+    assert_eq!(project(inbox, &request), serde_json::json!({"ids":[]}));
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"operation":"hub_inbox_order","input":{}}"#,
+    ] {
+        assert!(call(inbox, bad).is_none());
+    }
+    let empty = unsafe { inbox(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

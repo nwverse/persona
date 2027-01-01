@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -39,6 +40,7 @@ func (s managerSettings) PutSetting(ctx context.Context, key string, v any) erro
 // lease fence's) ends. A port on no pool keeps its journal in memory.
 type handoverPort struct {
 	*platformtest.FakeBase
+	cards         cardbook.Book
 	lease         func() context.Context // LeaseContext; nil: a manager without a writer lease
 	hold, entered chan struct{}
 	mu            sync.Mutex
@@ -88,16 +90,12 @@ func (p *handoverPort) deliveries() []JournalEntry {
 	return append([]JournalEntry(nil), p.delivered...)
 }
 
+func (p *handoverPort) Cards() *cardbook.Book                                   { return &p.cards }
 func (p *handoverPort) FinishRecovered(JournalEntry) error                      { return nil }
 func (p *handoverPort) RevokeDetachedGrant(context.Context, JournalEntry) error { return nil }
-func (p *handoverPort) OwnsDetachedWaiting(JournalEntry) bool                   { return false }
-func (p *handoverPort) OwnsDurableWaiting(JournalEntry) bool                    { return false }
 func (p *handoverPort) RestoreInteractions(context.Context)                     {}
 func (p *handoverPort) ReconcileInterrupted(context.Context)                    {}
 func (p *handoverPort) HistoryTimeout() time.Duration                           { return time.Second }
-func (p *handoverPort) RetainDetachedWaiting(context.Context, JournalEntry) (bool, error) {
-	return false, nil
-}
 func (p *handoverPort) RetainDurableWaiting(context.Context, JournalEntry) (bool, error) {
 	return false, nil
 }
@@ -129,14 +127,14 @@ func TestJournalResultDeliveredOnceAcrossAStoppingManager(t *testing.T) {
 	old := newHandoverPort(t, oldPool, true)
 	old.lease = fence.Context
 	var oldJournal JournalFlow
-	oldJournal.Mu.Lock()
-	if !oldJournal.LoadLocked(old, ctx) {
+	oldJournal.mu.Lock()
+	if !oldJournal.loadLocked(old, ctx) {
 		t.Fatal("the old manager could not load its journal")
 	}
-	oldJournal.Journal.SetList([]JournalEntry{{ID: "ix_handover", MachineID: "mac", SessionID: "s1", Status: "approved",
+	oldJournal.journal.SetList([]JournalEntry{{ID: "ix_handover", MachineID: "mac", SessionID: "s1", Status: "approved",
 		Result: "Approval ix_handover is applied.", Finalized: true, UpdatedAt: time.Now().UTC()}})
-	err = oldJournal.SaveLocked(old, ctx)
-	oldJournal.Mu.Unlock()
+	err = oldJournal.saveLocked(old, ctx)
+	oldJournal.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +235,11 @@ func TestJournalFinishedAfterTheLeaseWasLostDeliversNothing(t *testing.T) {
 	nextPool.SetWriterLease(nextLease)
 	next := newHandoverPort(t, nextPool, false)
 	var nextJournal JournalFlow
-	nextJournal.Recover(next, ctx)
-	nextJournal.Sends.Wait()
+	nextJournal.recover(next, ctx)
+	nextJournal.sends.Wait()
 
 	oldJournal.Finished(old, ctx, ix, "approved", "Applied cleanly!", true)
-	oldJournal.Sends.Wait()
+	oldJournal.sends.Wait()
 	oldJournal.DeliverResults(old) // a later pass (the retry timer) delivers nothing either
 
 	if got := old.deliveries(); len(got) != 0 {
@@ -250,10 +248,10 @@ func TestJournalFinishedAfterTheLeaseWasLostDeliversNothing(t *testing.T) {
 	if got := next.deliveries(); len(got) != 1 || got[0].Status != "failed" || !strings.Contains(got[0].Result, "outcome is uncertain") {
 		t.Errorf("the next manager delivered %+v, want the one uncertain-outcome result", got)
 	}
-	oldJournal.Mu.Lock()
-	kept, found := oldJournal.Journal.Record(ix)
-	handled := oldJournal.Journal.Handled(ix.ID)
-	oldJournal.Mu.Unlock()
+	oldJournal.mu.Lock()
+	kept, found := oldJournal.journal.Record(ix)
+	handled := oldJournal.journal.Handled(ix.ID)
+	oldJournal.mu.Unlock()
 	if !found || kept.Status != "applying" || kept.Result != "" || handled {
 		t.Errorf("the old book after the refused save: entry %+v (found %v), handled %v; want the durable applying entry", kept, found, handled)
 	}
@@ -272,19 +270,19 @@ func TestJournalFinishedThatCannotSaveRollsBack(t *testing.T) {
 	if err := flow.Applying(p, ctx, ix); err != nil {
 		t.Fatal(err)
 	}
-	flow.Mu.Lock()
-	before := slices.Clone(flow.Journal.List())
-	flow.Mu.Unlock()
+	flow.mu.Lock()
+	before := slices.Clone(flow.journal.List())
+	flow.mu.Unlock()
 
 	p.MemStore().FailPuts(db.ErrWriterLeaseLost)
 	flow.Finished(p, ctx, ix, "approved", "Applied!", true)
-	flow.Sends.Wait()
+	flow.sends.Wait()
 	p.MemStore().FailPuts(nil)
 	flow.DeliverResults(p)
 
-	flow.Mu.Lock()
-	after, handled := slices.Clone(flow.Journal.List()), flow.Journal.Handled(ix.ID)
-	flow.Mu.Unlock()
+	flow.mu.Lock()
+	after, handled := slices.Clone(flow.journal.List()), flow.journal.Handled(ix.ID)
+	flow.mu.Unlock()
 	if !reflect.DeepEqual(after, before) || handled {
 		t.Errorf("the book after a refused save: %+v (handled %v), want it as before: %+v", after, handled, before)
 	}
@@ -299,16 +297,16 @@ func TestJournalDeliverResultsChecksTheLeaseFence(t *testing.T) {
 	p := newHandoverPort(t, nil, false)
 	ctx := t.Context()
 	var flow JournalFlow
-	flow.Mu.Lock()
-	if !flow.LoadLocked(p, ctx) {
+	flow.mu.Lock()
+	if !flow.loadLocked(p, ctx) {
 		t.Fatal("load")
 	}
-	flow.Journal.SetList([]JournalEntry{{ID: "ix_fenced", MachineID: "mac", SessionID: "s1", Status: "approved",
+	flow.journal.SetList([]JournalEntry{{ID: "ix_fenced", MachineID: "mac", SessionID: "s1", Status: "approved",
 		Result: "Approval ix_fenced is applied.", Finalized: true, UpdatedAt: time.Now().UTC()}})
-	if err := flow.SaveLocked(p, ctx); err != nil {
+	if err := flow.saveLocked(p, ctx); err != nil {
 		t.Fatal(err)
 	}
-	flow.Mu.Unlock()
+	flow.mu.Unlock()
 
 	gone, end := context.WithCancelCause(ctx)
 	end(db.ErrWriterLeaseLost)
@@ -317,7 +315,7 @@ func TestJournalDeliverResultsChecksTheLeaseFence(t *testing.T) {
 	if got := p.deliveries(); len(got) != 0 {
 		t.Fatalf("delivered past an ended fence: %+v", got)
 	}
-	if _, found, err := flow.Find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); err != nil || !found {
+	if _, found, err := flow.find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); err != nil || !found {
 		t.Fatalf("the fenced result left the journal: found %v, err %v", found, err)
 	}
 
@@ -328,7 +326,7 @@ func TestJournalDeliverResultsChecksTheLeaseFence(t *testing.T) {
 	if got := p.deliveries(); len(got) != 1 || p.sentWithin[0] != held {
 		t.Fatalf("with the lease held: %d deliveries, want one within the fence's context", len(got))
 	}
-	if _, found, _ := flow.Find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); found {
+	if _, found, _ := flow.find(p, ctx, func(a JournalEntry) bool { return a.ID == "ix_fenced" }); found {
 		t.Fatal("a delivered result stayed in the journal")
 	}
 }
@@ -388,7 +386,7 @@ func TestJournalFinishedThatFailsToSaveStillDelivers(t *testing.T) {
 	}
 	st.failNext(errors.Join(db.ErrPoolSaturated, errors.New("connection reset")))
 	flow.Finished(p, ctx, ix, "approved", "Applied cleanly!", true)
-	flow.Sends.Wait()
+	flow.sends.Wait()
 	flow.DeliverResults(p) // a later pass delivers nothing more
 
 	if got := p.deliveries(); len(got) != 1 || got[0].Status != "approved" || !strings.Contains(got[0].Result, "Applied cleanly!") {
@@ -408,8 +406,8 @@ func TestJournalFinishedThatFailsToSaveStillDelivers(t *testing.T) {
 	nextPool.SetWriterLease(nextLease)
 	next := newHandoverPort(t, nextPool, false)
 	var nextJournal JournalFlow
-	nextJournal.Recover(next, ctx)
-	nextJournal.Sends.Wait()
+	nextJournal.recover(next, ctx)
+	nextJournal.sends.Wait()
 	if got := next.deliveries(); len(got) != 0 {
 		t.Errorf("the next manager delivered %+v for an approval already reported", got)
 	}
@@ -429,9 +427,9 @@ func TestJournalSendsAwaitedWhileAResultFinishes(t *testing.T) {
 		}
 		var both sync.WaitGroup
 		both.Go(func() { flow.Finished(p, ctx, ix, "approved", "Applied!", true) })
-		both.Go(flow.Sends.Wait)
+		both.Go(flow.sends.Wait)
 		both.Wait()
-		flow.Sends.Wait()
+		flow.sends.Wait()
 		if got := p.deliveries(); len(got) != 1 {
 			t.Fatalf("round %d: %d deliveries, want 1", i, len(got))
 		}
@@ -449,9 +447,9 @@ func TestJournalSendsStartNoneOnceStopped(t *testing.T) {
 	if err := flow.Start(p, ctx, ix, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	flow.Sends.Stop()
+	flow.sends.Stop()
 	flow.Finished(p, ctx, ix, "approved", "Applied!", true)
-	flow.Sends.Wait()
+	flow.sends.Wait()
 	if got := p.deliveries(); len(got) != 0 {
 		t.Fatalf("delivered after the stop began: %+v", got)
 	}
@@ -461,5 +459,91 @@ func TestJournalSendsStartNoneOnceStopped(t *testing.T) {
 	}
 	if len(stored) != 1 || stored[0].Status != "approved" || !strings.Contains(stored[0].Result, "Applied!") {
 		t.Fatalf("the journal holds %+v, want the approved result for the next manager", stored)
+	}
+}
+
+type failingSettingStore struct {
+	platform.Store
+}
+
+func (s *failingSettingStore) Setting(context.Context, string, any) (bool, error) {
+	return false, errors.New("journal read failed")
+}
+
+type gateFinishPort struct {
+	*handoverPort
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *gateFinishPort) FinishRecovered(JournalEntry) error {
+	p.once.Do(func() { close(p.entered) })
+	<-p.release
+	return nil
+}
+
+func TestRecoveryRetryOpensDeliveryOnlyAfterFirstBatch(t *testing.T) {
+	ctx := context.Background()
+
+	failing := newHandoverPort(t, nil, false)
+	failing.SetStore(&failingSettingStore{})
+	var failedRead JournalFlow
+	failedRead.recover(failing, ctx)
+	failedRead.mu.Lock()
+	recovering, done, retry := failedRead.recovering, failedRead.recoveryDone, failedRead.recoveryRetry
+	failedRead.mu.Unlock()
+	if !recovering || done || !retry {
+		t.Fatalf("failed first read flags = recovering:%v done:%v retry:%v, want true/false/true", recovering, done, retry)
+	}
+
+	port := &gateFinishPort{
+		handoverPort: newHandoverPort(t, nil, false),
+		entered:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	var flow JournalFlow
+	flow.mu.Lock()
+	if !flow.loadLocked(port, ctx) {
+		flow.mu.Unlock()
+		t.Fatal("load journal")
+	}
+	flow.journal.SetList([]JournalEntry{{
+		ID: "ix_recovery_gate", MachineID: "mac", SessionID: "s1", Status: "approved",
+		Result: "Approval ix_recovery_gate is applied.", Finalized: true, UpdatedAt: time.Now().UTC(),
+	}})
+	if err := flow.saveLocked(port, ctx); err != nil {
+		flow.mu.Unlock()
+		t.Fatal(err)
+	}
+	flow.mu.Unlock()
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		flow.recover(port, ctx)
+	}()
+	select {
+	case <-port.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not reach the batch finish")
+	}
+	if got := port.deliveries(); len(got) != 0 {
+		t.Fatalf("delivery opened before the whole batch finished: %d results", len(got))
+	}
+	close(port.release)
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not finish after releasing the batch")
+	}
+	if got := port.deliveries(); len(got) != 1 || got[0].ID != "ix_recovery_gate" {
+		t.Fatalf("deliveries = %+v, want the one recovered result", got)
+	}
+	flow.mu.Lock()
+	recovering, done = flow.recovering, flow.recoveryDone
+	flow.mu.Unlock()
+	if recovering || !done {
+		t.Fatalf("recovery flags after batch: recovering:%v done:%v, want false/true", recovering, done)
 	}
 }

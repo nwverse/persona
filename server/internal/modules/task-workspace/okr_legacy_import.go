@@ -388,7 +388,9 @@ func (s *okrStore) commitImport(ctx context.Context, ops []modapi.RecordOperatio
 	return nil
 }
 
-// mapLegacyKRNotes builds exactly one merged progress note per key result that has any history content.
+// mapLegacyKRNotes builds one merged progress note per key result that has any history content. A merged text that
+// would encode past okrNoteMaxBytes is split into ordered shards; the first shard keeps the original legacy id so the
+// existing identity stays stable, and later shards use deterministic -pN suffixes.
 func (s *okrStore) mapLegacyKRNotes(ctx context.Context, direction string, winner legacyCandidate, snapshot okrwire.CycleSnapshot) ([]progressNote, error) {
 	evidenceAt, err := s.loadLegacyEvidenceTimes(ctx, direction, winner.tenure, winner.cycleID)
 	if err != nil {
@@ -414,11 +416,79 @@ func (s *okrStore) mapLegacyKRNotes(ctx context.Context, direction string, winne
 			at = s.now().UTC()
 		}
 		noteID := "legacy-" + okrIDHash(direction+"\x00"+winner.tenure+"\x00"+winner.cycleID+"\x00"+string(kr.ID))
-		notes = append(notes, progressNote{
+		base := progressNote{
 			ID: noteID, DirectionID: direction, KRID: boundLegacyID(string(kr.ID)), Text: noteText, At: at.UTC(),
-		})
+		}
+		notes = append(notes, splitLegacyKRNote(base)...)
 	}
 	return notes, nil
+}
+
+// splitLegacyKRNote divides an overlong merged KR text into records whose JSON encoding fits okrNoteMaxBytes.
+// Shards are cut at line boundaries when possible and otherwise at UTF-8 rune boundaries, and the concatenation of
+// the shard texts equals the original text byte for byte. The first shard keeps the base id; later shards append
+// "-p2", "-p3", ... (well below the 128-byte id bound). Each later shard is one nanosecond earlier than the previous
+// one so the descending time sort returns the shards in reading order.
+func splitLegacyKRNote(base progressNote) []progressNote {
+	text := base.Text
+	if text == "" {
+		return nil
+	}
+	shards := make([]progressNote, 0, 2)
+	remaining := text
+	index := 1
+	for remaining != "" {
+		id := base.ID
+		if index > 1 {
+			id = fmt.Sprintf("%s-p%d", base.ID, index)
+		}
+		at := base.At.Add(-time.Duration(index-1) * time.Nanosecond)
+		chunk := legacyNoteChunk(id, base.DirectionID, base.KRID, at, remaining)
+		shards = append(shards, progressNote{
+			ID: id, DirectionID: base.DirectionID, KRID: base.KRID, Text: chunk, At: at,
+		})
+		remaining = remaining[len(chunk):]
+		index++
+	}
+	return shards
+}
+
+// legacyNoteChunk returns the longest prefix of text whose encoded note record fits okrNoteMaxBytes. Newline
+// boundaries are preferred so shards end on complete lines; a single overlong line is hard-wrapped at a rune boundary.
+func legacyNoteChunk(id, direction, krID string, at time.Time, text string) string {
+	if legacyNoteFits(id, direction, krID, at, text) {
+		return text
+	}
+	runes := []rune(text)
+	low, high := 0, len(runes)
+	for low < high {
+		mid := (low + high + 1) / 2
+		prefix := string(runes[:mid])
+		if legacyNoteFits(id, direction, krID, at, prefix) {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	cut := len(string(runes[:low]))
+	if cut == 0 {
+		// The envelope is far below okrNoteMaxBytes for any bounded id; this only guards a malformed oversized
+		// identity so the scan cannot make zero progress.
+		cut = len(string(runes[:1]))
+	}
+	if lineEnd := strings.LastIndexByte(text[:cut], '\n'); lineEnd >= 0 {
+		return text[:lineEnd+1]
+	}
+	return text[:cut]
+}
+
+func legacyNoteFits(id, direction, krID string, at time.Time, text string) bool {
+	note := progressNote{ID: id, DirectionID: direction, KRID: krID, Text: text, At: at}
+	data, err := json.Marshal(note)
+	if err != nil {
+		return false
+	}
+	return len(data) <= okrNoteMaxBytes
 }
 
 func mergeLegacyKRText(kr okrwire.CycleKeyResult) string {
@@ -555,6 +625,7 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 	groups := map[string]*legacySeriesGroup{}
 	groupOrder := []string{}
 	usedMetricIDs := map[string]struct{}{}
+	primaryCovered := map[string]struct{}{}
 	prefix := okrObservationPrefix(direction, winner.tenure, winner.cycleID)
 
 	err := s.forEachRecord(ctx, okrObservationCollection, prefix, func(record modapi.StorageRecord) error {
@@ -604,11 +675,17 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 
 			metricID, title, unit := "", "", ""
 			var baseline, target *float64
+			// Every group known to a spec inherits its definition metadata, including control series and
+			// environment-replaced groups; only the title and id distinguish those extra groups.
+			if hasSpec {
+				unit = spec.Unit
+				baseline = cloneLegacyMetricFloat(spec.Baseline)
+				target = cloneLegacyMetricFloat(spec.Target)
+			}
 			if isPrimary {
 				metricID = boundLegacyID(metricRawID)
 				title = truncateUTF8Bytes(spec.Title, metricTitleMaxBytes)
-				unit = spec.Unit
-				baseline, target = spec.Baseline, spec.Target
+				primaryCovered[metricRawID] = struct{}{}
 			} else {
 				label := env
 				if label == "" {
@@ -662,17 +739,52 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 	if err != nil {
 		return nil, err
 	}
-	if len(groups) == 0 {
-		return nil, nil
-	}
-	if len(groups) > metricsMaxCount {
-		return nil, okrTooLargef("imported direction has more than %d metrics", metricsMaxCount)
-	}
 
-	metrics := make([]metric, 0, len(groupOrder))
+	metrics := make([]metric, 0, len(groupOrder)+len(snapshot.Metrics))
 	for _, groupKey := range groupOrder {
 		metrics = append(metrics, groups[groupKey].metric)
 	}
+
+	// Preserve every defined metric whose primary group never received a valid reading. Such a definition is
+	// imported with zero points; an environment/control group that did receive readings stays separate above.
+	seenSpec := map[string]struct{}{}
+	for _, spec := range snapshot.Metrics {
+		rawID := string(spec.ID)
+		if rawID == "" {
+			continue
+		}
+		if _, duplicate := seenSpec[rawID]; duplicate {
+			continue
+		}
+		seenSpec[rawID] = struct{}{}
+		if _, covered := primaryCovered[rawID]; covered {
+			continue
+		}
+		metricID := boundLegacyID(rawID)
+		if _, clash := usedMetricIDs[metricID]; clash {
+			metricID = boundLegacyID(metricID + "-" + okrIDHash(rawID)[:8])
+		}
+		if _, clash := usedMetricIDs[metricID]; clash {
+			metricID = "legacy-" + okrIDHash("spec\x00"+rawID)
+		}
+		usedMetricIDs[metricID] = struct{}{}
+		metrics = append(metrics, metric{
+			ID:       metricID,
+			Title:    truncateUTF8Bytes(spec.Title, metricTitleMaxBytes),
+			Unit:     spec.Unit,
+			Baseline: cloneLegacyMetricFloat(spec.Baseline),
+			Target:   cloneLegacyMetricFloat(spec.Target),
+		})
+	}
+
+	// No readings and no usable definition means there is nothing to create, preserving the original nil result.
+	if len(metrics) == 0 {
+		return nil, nil
+	}
+	if len(metrics) > metricsMaxCount {
+		return nil, okrTooLargef("imported direction has more than %d metrics", metricsMaxCount)
+	}
+
 	return &directionMetrics{
 		DirectionID: direction,
 		Revision:    1,
@@ -680,6 +792,15 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 		Metrics:     metrics,
 		UpdatedAt:   s.now().UTC(),
 	}, nil
+}
+
+// cloneLegacyMetricFloat copies an optional metric bound so imported records never alias the decoded snapshot.
+func cloneLegacyMetricFloat(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
 }
 
 // boundLegacyID maps a legacy identifier (whose limit was measured in runes) into the new 128-byte
