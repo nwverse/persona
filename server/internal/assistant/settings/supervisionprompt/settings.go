@@ -1,4 +1,4 @@
-// Package supervisionprompt keeps the owner's own wording for two supervision prompts.
+// Package supervisionprompt keeps the owner's own wording for two supervision prompts, and how closely reviews check.
 //
 //persona:layer library
 package supervisionprompt
@@ -14,13 +14,15 @@ import (
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
-// Settings are the two texts: a segment of the flat assistant profile. An empty text is the built-in instructions.
+// Settings are the two texts and the review depth: a segment of the flat assistant profile. An empty text is the
+// built-in instructions, an empty depth the standard one.
 type Settings struct{ v stored }
 
 // stored is the persisted shape. It stays unnamed (an alias), so a decode error names only the member.
 type stored = struct {
 	LeaderAcceptancePrompt string `json:"leader_acceptance_prompt,omitempty"`
 	AutoReviewFocusPrompt  string `json:"auto_review_focus_prompt,omitempty"`
+	ReviewDepth            string `json:"supervision_review_depth,omitempty"`
 }
 
 // The settings by their member name, which persona_settings prefixes with "assistant.".
@@ -43,6 +45,21 @@ func (s Settings) LeaderAcceptance() string { return s.v.LeaderAcceptancePrompt 
 
 // AutoReviewFocus is what an automatic review is told to look at.
 func (s Settings) AutoReviewFocus() string { return s.v.AutoReviewFocusPrompt }
+
+// Depth is how closely a supervisor checks finished work: light, close, or standard when neither is saved.
+func (s Settings) Depth() string {
+	if s.v.ReviewDepth == "light" || s.v.ReviewDepth == "close" {
+		return s.v.ReviewDepth
+	}
+	return "standard"
+}
+
+// SetDepth saves level as the depth; nil leaves it.
+func (s *Settings) SetDepth(level *string) {
+	if level != nil {
+		s.v.ReviewDepth = *level
+	}
+}
 
 // Text is the saved text of key.
 func (s Settings) Text(key string) string { return *s.text(key) }

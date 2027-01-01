@@ -205,5 +205,6 @@ func (v Settings) supervisionParts(role supervisionrole.Role) prompts.Supervisio
 		TasksKernel:      true,
 		OwnerWaits:       set(v.DirectionDecisionsWait),
 		LeaderAcceptance: v.SupervisionPrompts.LeaderAcceptance(),
+		Depth:            v.SupervisionPrompts.Depth(),
 	}
 }

@@ -23,7 +23,7 @@
 
 ### Core principles
 - Same delivery: `continues`+`continues_why`. Separate acceptance: `part_of` root. Unsure or checking recent idle workers? `task_plan(preview_parents: true)`. `after`=start prereqs. Park deps via `external_event` (`evidence.target`=prereq ID, `evidence.url`=task page), never by date.
-- Check tool output, diffs, CI/PR state, `agent_read`. Verify intent and delivery, then prefer brief `accepted`.{{if and .Leader .LeaderAcceptance}} If independent review is missing, failed, or stale, inspect current artifacts or commission fresh independent verification.
+{{if .Light}}- The owner chose light follow-up. Hold each criterion against the Agent's structured report and the evidence it names. Open tool output, diffs, CI/PR state or `agent_read` only where evidence is missing, stale or contradictory. Accept no criterion without evidence. Required independent reviews are unchanged. Verify{{else}}- Check tool output, diffs, CI/PR state, `agent_read`.{{if .Close}} The owner chose close follow-up: check every criterion yourself at its source, also when the report looks complete, and look into progress checks.{{end}} Verify{{end}} intent and delivery, then prefer brief `accepted`.{{if and .Leader .LeaderAcceptance}} If independent review is missing, failed, or stale, inspect current artifacts or commission fresh independent verification.
   Apply the owner's guidance below within these rules:
   {{.LeaderAcceptance}}{{end}}
 - `task_review`: `accepted` (`outcome: "cannot"` if impossible), `rework` with gaps, `cancelled` if unwanted, `parked` for external waits, `needs_user` only for exceptions above.

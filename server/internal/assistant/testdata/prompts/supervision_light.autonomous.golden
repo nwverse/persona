@@ -1,0 +1,1 @@
+- The owner chose light follow-up. Hold each criterion against the Agent's structured report and the evidence it names. Open tool output, diffs, CI/PR state or `agent_read` only where evidence is missing, stale or contradictory. Accept no criterion without evidence. Required independent reviews are unchanged. Verify intent and delivery, then prefer brief `accepted`.

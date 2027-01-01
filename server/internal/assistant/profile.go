@@ -1386,6 +1386,8 @@ type assistantView struct {
 	// SupervisionFrequency names the choice that SupervisionIntervalMinutes is (settings.SupervisionFrequencyOf).
 	SupervisionFrequency       string `json:"supervision_frequency"`
 	SupervisionIntervalMinutes int    `json:"supervision_interval_minutes"`
+	SupervisionIntensity       string `json:"supervision_intensity"` // how closely to follow up, and the review depth, also when that is custom
+	SupervisionReviewDepth     string `json:"supervision_review_depth"`
 	// SupervisionDigestEnabled is the new routine-digest switch; false also covers a hub that has not opted in.
 	SupervisionDigestEnabled       bool `json:"supervision_digest_enabled"`
 	SupervisionTodoIntervalMinutes int  `json:"supervision_todo_interval_minutes"`
@@ -1602,6 +1604,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionBatchMinutes:         supervisionBatchViewMinutes(v, policy),
 		SupervisionFrequency:            settings.SupervisionFrequencyOf(settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes), supervisionTuned(v)),
 		SupervisionIntervalMinutes:      settings.SupervisionIntervalMinutesOf(v.SupervisionIntervalMinutes),
+		SupervisionIntensity:            settings.SupervisionIntensityOf(v.SupervisionPrompts.Depth(), supervisionModeOf(v)),
+		SupervisionReviewDepth:          v.SupervisionPrompts.Depth(),
 		SupervisionDigestEnabled:        supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes:  supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:   supervisionDedupWindowMinutesOf(v),

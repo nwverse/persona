@@ -29,6 +29,7 @@
   "bad_idle_release_minutes": "idle_release_minutes 必须为 5 至 55 的整数分钟。",
   "bad_supervision_batch_minutes": "supervision_batch_minutes 必须为 0 至 1440 的整数分钟。",
   "bad_supervision_digest_minutes": "同一待办的唤醒间隔和相似提醒去重窗口必须为 0 至 1440 的整数分钟。",
+  "bad_supervision_intensity": "跟进强度只能是 light、standard 或 close；它同时决定 auto_supervision_mode，两者不要一起提交。",
   "bad_supervision_frequency": "跟进频率只能是 immediate、every_10、every_30 或 every_60，或用 supervision_interval_minutes 指定 0 至 1440 的整数分钟；两者只填一个。",
   "bad_question_timeout_minutes": "question_timeout_minutes 必须是 0 到 1440 之间的整数。",
   "bad_relay_queue_alert_minutes": "relay_queue_alert_minutes 必须是 0 到 1440 之间的整数。",

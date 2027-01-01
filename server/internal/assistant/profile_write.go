@@ -63,6 +63,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		assistantwire.FeatureEdit
 		assistantwire.LabExpectations
 		SupervisionFrequency       *string                 `json:"supervision_frequency"`
+		SupervisionIntensity       *string                 `json:"supervision_intensity"`
 		AutoFreshSegmentPatch      json.RawMessage         `json:"auto_fresh_segment"`
 		ConversationTagFilters     json.RawMessage         `json:"conversation_tag_filters"`
 		LeaderOrder                *[]string               `json:"leader_order"`
@@ -401,6 +402,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := in.SupervisionBatchMinutes; m != nil && (*m < 0 || *m > maxSupervisionBatchMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
+		return
+	}
+	if !settings.ChooseSupervisionIntensity(in.SupervisionIntensity, &in.AutoSupervisionMode) {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_intensity"))
 		return
 	}
 	if !settings.ChooseSupervisionFrequency(in.SupervisionFrequency, &in.SupervisionIntervalMinutes) {
@@ -892,6 +897,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.SupervisionDigestEnabled != nil {
 			v.SupervisionDigestEnabled = in.SupervisionDigestEnabled
 		}
+		v.SupervisionPrompts.SetDepth(in.SupervisionIntensity)
 		settings.SaveSupervisionFrequency(in.SupervisionFrequency, in.SupervisionIntervalMinutes, &v.SupervisionIntervalMinutes, &v.SupervisionDigestEnabled, supervisionTuned(*v))
 		if in.SupervisionTodoIntervalMinutes != nil {
 			v.SupervisionTodoIntervalMinutes = in.SupervisionTodoIntervalMinutes

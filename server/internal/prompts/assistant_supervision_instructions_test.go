@@ -236,3 +236,53 @@ func TestSupervisionInstructionsBulletsAreSeparateLines(t *testing.T) {
 		}
 	}
 }
+
+// How closely to follow up changes only how much a supervisor reads before it accepts (#52143).
+func TestSupervisionDepth(t *testing.T) {
+	const acceptance, criterion = "Accept no criterion without evidence.", "check every criterion yourself at its source"
+	for name, parts := range map[string]SupervisionParts{
+		"main":       {Main: true, StartRemedies: true, TasksKernel: true},
+		"leader":     {Leader: true, StartRemedies: true, TasksKernel: true, LeaderAcceptance: "Ask for a demo."},
+		"background": {Background: true, TasksKernel: true},
+		"autonomous": {Main: true, StartRemedies: true, TasksKernel: true, Autonomous: true, ModelLed: true},
+	} {
+		at := func(depth string) string { p := parts; p.Depth = depth; return RenderSupervisionInstructionsFor(p) }
+		standard := at("")
+		if at("standard") != standard {
+			t.Errorf("%s: the standard depth changes the policy", name)
+		}
+		// The line that says what to read before acceptance is the only one that differs.
+		changed := func(depth string) (before, after string) {
+			a, b := strings.Split(standard, "\n"), strings.Split(at(depth), "\n")
+			if len(a) != len(b) {
+				t.Fatalf("%s: %s has %d lines, standard %d", name, depth, len(b), len(a))
+			}
+			for i := range a {
+				if a[i] == b[i] {
+					continue
+				}
+				if after != "" {
+					t.Fatalf("%s: %s changes more than one line", name, depth)
+				}
+				before, after = a[i], b[i]
+			}
+			return before, after
+		}
+		before, light := changed("light")
+		if strings.Contains(light, "independently verify") || !strings.Contains(light, "only where evidence is missing, stale or contradictory") {
+			t.Errorf("%s: light does not read less than %q:\n%s", name, before, light)
+		}
+		if !strings.Contains(light, acceptance) || !strings.Contains(light, "Required independent reviews") {
+			t.Errorf("%s: light lowers what acceptance needs:\n%s", name, light)
+		}
+		if _, close := changed("close"); !strings.Contains(close, criterion) {
+			t.Errorf("%s: close does not check more:\n%s", name, close)
+		}
+		if name == "leader" && !strings.Contains(light, "Put exact criteria") {
+			t.Errorf("light drops the rest of the line:\n%s", light)
+		}
+		if name == "main" || name == "autonomous" {
+			assistantGolden(t, "supervision_light."+name, light+"\n")
+		}
+	}
+}

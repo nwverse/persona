@@ -121,17 +121,6 @@ func cardlessSignal(t Todo, now time.Time) (supervisequeue.Signal, bool) {
 	}, ownerWaitCardlessKey(w) != ""
 }
 
-func legacyCardlessClaim(g supervisequeue.Signal) (since, stamp time.Time, ok bool) {
-	raw, legacy := strings.CutPrefix(g.Key, "cardless-legacy@")
-	if !legacy {
-		return
-	}
-	before, after, separated := strings.Cut(raw, "@")
-	since, firstErr := time.Parse(time.RFC3339Nano, before)
-	stamp, secondErr := time.Parse(time.RFC3339Nano, after)
-	return since, stamp, separated && firstErr == nil && secondErr == nil && !stamp.Before(since)
-}
-
 func cardlessClaimMatches(t Todo, g supervisequeue.Signal) bool {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
@@ -145,7 +134,7 @@ func cardlessClaimMatches(t Todo, g supervisequeue.Signal) bool {
 		return false
 	}
 	if strings.HasPrefix(g.Key, "cardless-legacy@") {
-		since, stamp, ok := legacyCardlessClaim(g)
+		since, stamp, ok := supervisequeue.LegacyCardlessClaim(g)
 		if !ok || v.PendingSince != nil {
 			return false
 		}
@@ -196,7 +185,7 @@ func (s *Service) stampCardlessClaimLocked(ctx context.Context, g supervisequeue
 			v.Waits.CardlessToldAt = &at
 			return true
 		}
-		if _, claimStamp, legacy := legacyCardlessClaim(g); legacy {
+		if _, claimStamp, legacy := supervisequeue.LegacyCardlessClaim(g); legacy {
 			at = claimStamp
 		}
 		v.CardlessToldAt = &at
