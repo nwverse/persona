@@ -6,7 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { getBlockHeight, setBlockHeight } from "./block-cache";
 import { blockCacheKey } from "./block-cache";
 import { isPinnedRow, observePinChanges } from "./pins";
-import { DEFAULT_VIRTUAL_VIEW, observeOffset, observeViewport } from "./scroll-observer";
+import { DEFAULT_VIRTUAL_VIEW, observeOffsetChanges, observeViewport } from "./scroll-observer";
 import { useWidthBucket } from "./useWidthBucket";
 
 export interface VirtualBlock {
@@ -108,7 +108,7 @@ export function VirtualBlockList({
     scrollMargin,
     rangeExtractor: extractRange,
     observeElementRect: observeViewport as never,
-    observeElementOffset: observeOffset as never,
+    observeElementOffset: observeOffsetChanges as never,
     initialRect: DEFAULT_VIRTUAL_VIEW,
     initialOffset: () => scrollerRef.current?.scrollTop ?? 0,
     useFlushSync: false,
@@ -134,13 +134,16 @@ export function VirtualBlockList({
     const win = typeof window !== "undefined" ? window : undefined;
     if (!observerRef.current && win && typeof win.ResizeObserver !== "undefined") {
       observerRef.current = new win.ResizeObserver((entries) => {
+        // Read phase: resolve every entry before any height is written to the virtualizer.
+        const measured: { index: number; el: HTMLElement; height: number }[] = [];
         for (const entry of entries) {
           const target = entry.target as HTMLElement;
           const i = elIndexRef.current.get(target);
           if (i === undefined || elementsRef.current.get(i) !== target) continue;
           const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect?.height ?? target.getBoundingClientRect().height;
-          applyRef.current(i, target, height);
+          measured.push({ index: i, el: target, height });
         }
+        for (const item of measured) applyRef.current(item.index, item.el, item.height);
       });
     }
     const old = elementsRef.current.get(index);
@@ -205,11 +208,14 @@ export function VirtualBlockList({
   useLayoutEffect(() => {
     if (!env.ready || !scroller) return;
     measureScrollMargin();
+    // Read phase: every mounted block's height before any resize or re-render is scheduled.
+    const measured: { index: number; el: HTMLElement; height: number }[] = [];
     for (const [index, el] of elementsRef.current) {
       if (!el.isConnected) continue;
-      const height = el.getBoundingClientRect().height;
-      if (height > 0) applyHeight(index, el, height);
+      measured.push({ index, el, height: el.getBoundingClientRect().height });
     }
+    // Write phase.
+    for (const item of measured) if (item.height > 0) applyHeight(item.index, item.el, item.height);
   });
 
   useEffect(() => () => {
