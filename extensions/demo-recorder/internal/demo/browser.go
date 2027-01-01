@@ -207,11 +207,12 @@ func launch(ctx context.Context, o launchOptions, onEvent func(event)) (*browser
 		toW.Close()
 		return nil, err
 	}
-	b.cmd = exec.Command(bp.Path, append(args, "about:blank")...)
+	b.cmd = exec.CommandContext(ctx, bp.Path, append(args, "about:blank")...)
 	b.cmd.ExtraFiles = []*os.File{toR, fromW}
 	b.cmd.Stderr = b.stderr
 	b.cmd.Env = browserEnv(dir)
 	b.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	b.cmd.Cancel = func() error { return syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL) } // with its helpers
 	b.cmd.WaitDelay = time.Second
 	err = b.cmd.Start()
 	toR.Close()

@@ -170,7 +170,12 @@ func unzipFile(root *os.Root, e *zip.File, name string, mode os.FileMode) error 
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
+	// limit in unzip counts the declared sizes, so a file must not turn out larger than it says.
+	size := int64(e.UncompressedSize64)
+	n, err := io.Copy(out, io.LimitReader(in, size+1))
+	if err == nil && n > size {
+		err = fmt.Errorf("压缩包里的文件比声明的大：%s", e.Name)
+	}
 	return errors.Join(err, out.Close())
 }
 

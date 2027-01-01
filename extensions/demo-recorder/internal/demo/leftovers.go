@@ -24,21 +24,30 @@ func newWorkDir(parent string) (*workDir, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The lock gets its name only once it is held: another run never sees one that is merely not taken yet.
-	f, err := os.OpenFile(filepath.Join(dir, lockName+".new"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err == nil {
-		if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-			err = os.Rename(f.Name(), filepath.Join(dir, lockName))
-		}
-		if err != nil {
-			f.Close()
-		}
-	}
+	lock, err := takeLock(dir)
 	if err != nil {
 		os.RemoveAll(dir)
 		return nil, err
 	}
-	return &workDir{dir, f}, nil
+	return &workDir{dir, lock}, nil
+}
+
+// takeLock returns the locked file, which stays open until the directory is removed. The lock gets its name only once it
+// is held: another run never sees one that is merely not taken yet.
+func takeLock(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, lockName+".new"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := os.Rename(f.Name(), filepath.Join(dir, lockName)); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (w *workDir) remove() error {

@@ -329,6 +329,22 @@ func TestUnzipStaysInside(t *testing.T) {
 	if unzip(file, t.TempDir(), 1000) == nil {
 		t.Error("a bomb was unpacked")
 	}
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	w, err := z.CreateRaw(&zip.FileHeader{Name: "liar", Method: zip.Store, CompressedSize64: 5000, UncompressedSize64: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(make([]byte, 5000))
+	z.Close()
+	file, dir := filepath.Join(t.TempDir(), "liar.zip"), t.TempDir()
+	os.WriteFile(file, b.Bytes(), 0o600)
+	if unzip(file, dir, 1000) == nil {
+		t.Error("a file larger than it says was unpacked")
+	}
+	if st, err := os.Stat(filepath.Join(dir, "liar")); err == nil && st.Size() > 11 {
+		t.Errorf("%d bytes of it were written", st.Size())
+	}
 }
 
 func TestServedFolder(t *testing.T) {
