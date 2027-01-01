@@ -413,7 +413,7 @@ test('PhoneAgentSettings enforces unsaved-vs-saved, confirm_autonomous escalatio
   assert.equal(form.permissionPolicyDirty(), false);
 });
 
-test('read-only Automation alignment: no v1 orchestration or default-permission writes on follow-up', () => {
+test('Automation alignment: managed read-only summary for unified/3+1 managers with gated legacy fallback', () => {
   const pageSrc = readFileSync(resolve(etsRoot, 'components/PhoneAgentSettingsPage.ets'), 'utf8');
   assert.match(pageSrc, /settings\.agent\.orchestration\.managed/);
   assert.match(pageSrc, /permissionPolicyReadOnlySummaryKeys/);
@@ -421,20 +421,37 @@ test('read-only Automation alignment: no v1 orchestration or default-permission 
   assert.match(pageSrc, /openUnifiedPermissions\(\)/);
   assert.match(pageSrc, /settings\.agent\.park_watch_managed/);
   assert.match(pageSrc, /key === 'park_watch_auto_approve' && this\.hasUnifiedPermissionTier\(\)/);
-  assert.match(pageSrc, /key !== 'park_watch_auto_approve'/);
-  for (const forbidden of [
-    'applyOrchestrationPolicy',
-    'onSelectOrchestrationTier',
-    'buildOrchestrationPolicyPayload',
-    'onSelectOrchestrationTier',
-    'settings.agent.orchestration.guided',
-    'settings.agent.orchestration.autonomous',
-    'orchestration_autonomous_confirm_action',
-    'orchestrationPolicyTitleKey',
-    'displayedOrchestrationPolicy'
-  ]) {
-    assert.equal(pageSrc.includes(forbidden), false, `Automation screen must not keep v1 write control ${forbidden}`);
-  }
+  assert.match(pageSrc, /key === 'park_watch_auto_approve' && this\.form\.permissionPolicyState\(\)\.available/);
+  assert.match(pageSrc, /if \(\(this\.hasUnifiedPermissionTier\(\) \|\| this\.form\.permissionPolicyState\(\)\.available\) && !this\.model\.demo\)/);
+  // Unified-tier and 3+1 managers get the managed row only; legacy write controls render
+  // exclusively in the else branch for older managers with neither projection.
+  const sectionStart = pageSrc.indexOf("if (this.page==='phone_agent_followup') Column({space:Tokens.spaceS}) {");
+  assert.ok(sectionStart > 0);
+  const section = pageSrc.slice(sectionStart);
+  const gate = "if (this.hasUnifiedPermissionTier() || this.form.permissionPolicyState().available || !isKnownOrchestrationPolicy(this.currentOrchestrationPolicy())) {";
+  const gateIndex = section.indexOf(gate);
+  const elseIndex = section.indexOf('} else {', gateIndex);
+  const managedIndex = section.indexOf('settings.agent.orchestration.managed');
+  const legacySelectorIndex = section.indexOf('onSelectOrchestrationTier(tier)');
+  const legacyConfirmIndex = section.indexOf('autonomousConfirmSheetBuilder');
+  assert.ok(gateIndex >= 0, 'missing legacy fallback gate');
+  assert.ok(elseIndex > gateIndex, 'missing legacy fallback else branch');
+  assert.ok(managedIndex > gateIndex && managedIndex < elseIndex, 'managed summary must render in the unified branch');
+  assert.ok(legacySelectorIndex > elseIndex, 'guided/autonomous selector must stay gated to legacy fallback');
+  assert.ok(legacyConfirmIndex > 0, 'legacy autonomous confirmation sheet must remain for fallback');
+  assert.match(pageSrc, /isKnownOrchestrationPolicy\(this\.currentOrchestrationPolicy\(\)\)/);
+  // The retired model-led notice card must render only in the legacy fallback branch.
+  const promptSlimIndex = section.indexOf("if (promptSlimRows(this.form.data).length > 0) {", elseIndex);
+  const noticeIndex = section.indexOf('hasModelLedRetiredNotice(this.form.data)', elseIndex);
+  const noticeCardIndex = section.indexOf("settings.agent.orchestration.notice'", elseIndex);
+  assert.ok(promptSlimIndex > elseIndex, 'missing prompt-slim boundary after legacy fallback');
+  assert.ok(noticeIndex > elseIndex && noticeIndex < promptSlimIndex, 'model-led notice must stay inside legacy fallback else branch');
+  assert.ok(noticeCardIndex > elseIndex && noticeCardIndex < promptSlimIndex, 'model-led notice card id must stay inside legacy fallback else branch');
+  assert.equal((pageSrc.match(/hasModelLedRetiredNotice\(this\.form\.data\)/g) || []).length, 1);
+  assert.equal((pageSrc.match(/settings\.agent\.orchestration\.notice'/g) || []).length, 1);
+  const unifiedBranch = section.slice(gateIndex, elseIndex);
+  assert.equal(unifiedBranch.includes('hasModelLedRetiredNotice'), false, 'managed branch must not render the legacy model-led notice');
+  assert.equal(unifiedBranch.includes('orchestration_policy_model_led_retired'), false, 'managed branch must not mention the retired legacy notice');
 });
 
 test('Permissions home renders the unified 4-block 3+1 policy with presets, migration actions and N-1 fallback', () => {
