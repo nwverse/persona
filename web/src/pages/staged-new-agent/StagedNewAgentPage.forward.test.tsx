@@ -86,6 +86,17 @@ const flush = async () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
   }
 };
+// One budget for every DOM poll in this file. The callback is synchronous on purpose: when waitFor
+// times out it stops polling but never cancels a callback still suspended inside `await flush()`, and
+// that in-flight async act chain overlaps teardown and cascades into every later test (issue #52503).
+// Between polls the event loop settles fetches, timers and lazy imports; the empty act flushes the
+// React render the assertion reads.
+const UI_WAIT_TIMEOUT_MS = 5_000;
+const waitForUI = (assert: () => void) =>
+  vi.waitFor(() => {
+    act(() => {});
+    assert();
+  }, { timeout: UI_WAIT_TIMEOUT_MS });
 const q = <T extends HTMLElement = HTMLElement>(sel: string) => document.body.querySelector<T>(sel);
 const box = () => q<HTMLTextAreaElement>("textarea[data-composer-input]")!;
 const send = () => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!;
@@ -207,16 +218,14 @@ describe("the computer Auto picks", () => {
     offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
     blocksAgy = true;
     await open();
-    await vi.waitFor(async () => { // the combination is asked about once it holds still
-      await flush();
+    await waitForUI(() => { // the combination is asked about once it holds still
       expect(problem()?.textContent).toContain(t("execution.runtime_missing", { machine: "Tower", runtime: "Antigravity" }));
     });
     expect(problem()?.textContent).toContain(t("newagent.found_nowhere_else", { reason: "" }).trim());
     expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull(); // no computer to offer
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
-    await vi.waitFor(async () => {
-      await flush();
+    await waitForUI(() => {
       expect(problem()).toBeNull();
     });
     expect(document.body.textContent).not.toContain(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
@@ -226,7 +235,7 @@ describe("the computer Auto picks", () => {
     blocksAgy = true;
     await open({ machineId: "tower" });
     type("Look at the retries");
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     const missing = t("execution.runtime_missing", { machine: "Tower", runtime: "Antigravity" });
     expect(problem()!.textContent).toContain(t("newagent.cannot_send", { reason: missing }));
     expect(send().getAttribute("aria-describedby")).toBe(q('[data-testid="new-agent-start-reason"]')!.id);
@@ -235,7 +244,7 @@ describe("the computer Auto picks", () => {
     for (const sel of ['[data-verdict="blocked"]', '[data-testid="new-agent-machine-recommendation"]', '[data-testid="new-agent-models-failed"]']) expect(q(sel), sel).toBeNull();
     expect(document.body.textContent).not.toContain(t("newagent.start_blocked_execution"));
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    await waitForUI(() => { expect(problem()).toBeNull(); });
     expect(computer()).toContain("Mini");
     expect(engine()).toBe("agy"); // the model stays
     expect(box().value).toBe("Look at the retries");
@@ -248,9 +257,9 @@ describe("the computer Auto picks", () => {
     offers.mini = ["claude", "agy", "agy@work"];
     await open({ machineId: "mini", launcher: "agy@work" });
     await chooseComputer("tower");
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(q('[data-blocker-code="account_required"]')).not.toBeNull(); });
+    await waitForUI(() => { expect(q('[data-blocker-code="account_required"]')).not.toBeNull(); });
     expect(computer()).toContain("Mini");
   });
 
@@ -258,7 +267,7 @@ describe("the computer Auto picks", () => {
     blocksAgy = true;
     cursorRuns = false;
     await open({ machineId: "tower" });
-    await vi.waitFor(async () => { await flush(); expect(problem()?.querySelector('[data-testid="new-agent-machine-rec-switch"]')).toBeTruthy(); });
+    await waitForUI(() => { expect(problem()?.querySelector('[data-testid="new-agent-machine-rec-switch"]')).toBeTruthy(); });
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
     await new Promise((r) => setTimeout(r, 400)); // the new combination is asked about once it holds still
@@ -271,12 +280,12 @@ describe("the computer Auto picks", () => {
     blocksAgy = true;
     blockCode = "model_not_offered";
     await open({ machineId: "tower" });
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     expect(problem()!.textContent).toContain("Tower doesn't have agy."); // the hub's own words
     expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull();
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    await waitForUI(() => { expect(problem()).toBeNull(); });
     expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull(); // nor beside a start that can go
   });
 
@@ -285,7 +294,7 @@ describe("the computer Auto picks", () => {
     localStorage.setItem("new.mode.tower", "bypassPermissions");
     localStorage.setItem("new.mode.mini", "acceptEdits");
     await open({ machineId: "tower" });
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     const chip = () => q<HTMLButtonElement>('[data-testid="new-agent-permission-trigger"]')!;
     expect(chip().textContent).toContain(modeTitle("bypassPermissions"));
     if (chosen) {
@@ -294,7 +303,7 @@ describe("the computer Auto picks", () => {
       expect(chip().textContent).toContain(modeTitle("plan"));
     }
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    await waitForUI(() => { expect(problem()).toBeNull(); });
     expect(computer()).toContain("Mini");
     expect(chip().textContent).toContain(modeTitle(chosen ? "plan" : "acceptEdits"));
   });
@@ -303,14 +312,14 @@ describe("the computer Auto picks", () => {
     blocksAgy = true;
     full = ["tower"];
     await open({ machineId: "tower" });
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     const tower = () => q('[data-machine-chip="tower"]')!;
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
     expect(tower().textContent).toContain(`${t("newagent.machine_lacks", { engine: "Antigravity" })} · RAM below 4 GiB`);
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    await waitForUI(() => { expect(problem()).toBeNull(); });
     const strip = q('[data-testid="new-agent-machine-recommendation"]');
     expect(strip?.textContent).toBe("RAM below 4 GiB"); // no other computer, no Antigravity
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
@@ -322,11 +331,11 @@ describe("the computer Auto picks", () => {
     offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
     blocksAgy = true;
     await open(); // Auto, on the first computer, which nobody recommends
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     const trigger = () => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!;
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    await waitForUI(() => { expect(problem()).toBeNull(); });
     act(() => trigger().click());
     const words = [trigger().title, ...[...document.body.querySelectorAll("[data-machine-chip]")].map((chip) => chip.textContent ?? "")].join("|");
     expect(words).toContain("Tower");
@@ -338,10 +347,10 @@ describe("the computer Auto picks", () => {
     offers.tower = ["claude", "agy"];
     bestFor = { agy: "mini" };
     await open({ machineId: "tower" });
-    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await waitForUI(() => { expect(problem()).not.toBeNull(); });
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
-    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    await waitForUI(() => { expect(problem()).toBeNull(); });
     expect(q('[data-testid="new-agent-machine-recommendation"]')).toBeNull();
   });
 
