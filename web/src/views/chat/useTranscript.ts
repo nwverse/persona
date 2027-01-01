@@ -2831,7 +2831,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     const canAsk = () => (before = cursor()) !== undefined && (crossingClear || (hasMoreRef.current && (expandedClear.current || stalledEarlier.current !== stallKey())));
     if (!waits) {
       before = cursor();
-      const restored = before !== undefined && !crossingClear && !expandedClear.current ? restoreEarlierFromMemory.current(before) : undefined;
+      const restored = before !== undefined && !crossingClear && !expandedClear.current && !historyMissing.current ? restoreEarlierFromMemory.current(before) : undefined;
       if (restored) {
         earlierRetryAt.current = earlierWait.current = 0;
         setError("");

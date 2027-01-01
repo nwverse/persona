@@ -6,6 +6,7 @@ import { clearFeedCache, clearMemoryPages, FEED_CACHE_MAX_BYTES, feedCacheRunner
 import { displayLines, loadedFrom, type FeedItem } from "../../lib/feed";
 import { chatLines } from "../../lib/turns";
 import { getState, markConversationDeleted, type listenSession, type ItemsEvent } from "../../lib/store";
+import { ApiError } from "../../lib/api";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import type { Item, ItemsPage } from "../../lib/types";
 import { OUTDATED_CACHE_WAIT_MS, FEED_CACHE_SAVE_MS, resetStalePullsForTests, useTranscript, type Transcript, type TranscriptTimelineRead } from "./useTranscript";
@@ -114,6 +115,35 @@ describe("main conversation first-screen cache", () => {
     expect(shown.items[0]?.id).toBe("first");
     expect(shown.hasMore).toBe(false);
     expect(shown.items.at(-1)?.id).toBe("next");
+  });
+
+  it("keeps the missing-history fence and error instead of restoring trimmed rows from memory", async () => {
+    let following = true;
+    render({ isFollowing: () => following });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    await settle();
+    const turns = Array.from({ length: 66 }, (_, index) => {
+      const seq = index + 2;
+      return [item(`${seq}#0`, seq, "Question", "user"), item(`${seq}#1`, seq, "Reply")];
+    }).flat();
+    push({ history: "v1", items: turns, from_seq: 1, to_seq: 67 });
+    expect(shown.items.length).toBeLessThanOrEqual(128);
+    expect(shown.hasMore).toBe(true);
+    following = false;
+
+    act(() => shown.reload());
+    const pending = calls.shift()!;
+    await act(async () => pending.reject(new ApiError(404, "Persona can't find its history", {
+      error: "Persona can't find its history", code: "not_found", reason: "no_transcript",
+    })));
+    const error = shown.error;
+    expect(error).not.toBe("");
+    const beforeIds = ids();
+
+    act(() => { void shown.loadEarlier(); });
+    expect(shown.error).toBe(error);
+    expect(ids()).toEqual(beforeIds);
+    expect(calls).toHaveLength(0);
   });
 
   it("bounds a single oversized turn in DOM while keeping the full continuous cache intact", async () => {
