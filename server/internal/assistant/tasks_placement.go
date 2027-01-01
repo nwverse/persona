@@ -169,7 +169,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 		}
 	}
 	resolved, pick, err := s.models().FitTaskLaunch(ctx, models.LaunchResolveReq{
-		Draft:      assistantwire.LaunchDraftInput{Machine: m.ID, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher, Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability, LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, Todo: t.TodoID},
+		Draft:      assistantwire.LaunchDraftInput{Machine: m.ID, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: cmp.Or(own.Tier, t.Tier), Runtime: t.Runtime, Channel: t.Channel, Launcher: own.Launcher, Model: own.Model, Effort: own.Effort, Speed: own.Speed, Capability: t.Capability, LegacyPermissionMode: own.Permission, ReadonlyWork: t.Readonly, PipelineReview: t.pipelineReview, Todo: t.TodoID},
 		EntryPoint: "task_plan",
 		Target:     &m, OutAgent: &agent, Space: space, SkipModelDefaults: t.LauncherDefaultModel,
 		ExcludeFamilies: slices.Clone(t.ExcludeFamilies), ExcludeLauncher: t.turn1SkipLauncher, ExcludeModel: t.turn1SkipModel,
@@ -177,7 +177,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if err != nil {
 		return models.StartAgent{}, err
 	}
-	cp := resolved.WithReadonlyMode(t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()))
+	cp := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) })
 	t.Resolved = &cp
 	if pick != nil {
 		t.tierChoice = pick
@@ -210,7 +210,7 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 	if pl := placementOf(ctx); pl != nil && pl.ID != "" {
 		cacheKey = pl.ID + "\x00" + flightKey
 	}
-	status, err := s.tasks.dirMeta.dirStatus.getOrFetch(
+	status, err := s.tasks.dirMeta.dirStatus.GetOrFetch(
 		ctx, s.taskMetaNow, flightKey, cacheKey, 5*time.Second,
 		func(status string) bool { return status == "" }, nil,
 		func(callCtx context.Context) (string, error) {
@@ -823,6 +823,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}); mode != "" {
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
+	rolepipeline.NameReviewMode(resolved, fit, params)
 	confirmation, err = t.launchConfirmation()
 	if err != nil {
 		return "", "", err
@@ -1020,8 +1021,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	// once, in whatever order the node refuses them; both refusals come before anything starts.
 	var skipped string
 	var refused bool
-	for range 3 {
-		if reason, no := s.goalRefusal(err, params); no {
+	for range 4 {
+		// Nothing holds this review's Agent to read-only here. A start the owner confirmed keeps the mode of their card.
+		if confirmation == nil && rolepipeline.ReviewOnInstructions(err, &resolved, fit, params) {
+			err = start()
+			continue
+		}
+		if reason, no := startfailure.GoalRefusal(err, params); no {
 			delete(params, "goal")
 			s.logf("task %s: start: %s; starting without a goal", t.TodoID, reason)
 			if !defaultGoal { // a goal the owner never asked for is no news on the task's card
@@ -1030,7 +1036,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			err = start()
 			continue
 		}
-		if reason, no := s.ultracodeRefusal(ctx, err, params); no {
+		if reason, no := startfailure.UltracodeRefusal(s.lang(ctx), err, params); no {
 			skipped, refused = reason, true
 			delete(params, "ultracode")
 			s.logf("task %s: start: %s; starting without ultracode", t.TodoID, skipped)
@@ -1370,7 +1376,7 @@ func (s *Service) planTaskLaunchReq(ctx context.Context, t *PlanTask) models.Lau
 		perm = *t.CallerPermission
 	}
 	return models.LaunchResolveReq{
-		Draft:      assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID},
+		Draft:      assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, PipelineReview: t.pipelineReview, Todo: t.TodoID},
 		EntryPoint: "task_plan", Space: s.taskDispatchSpace(ctx, t.Supervisor), DirectionID: s.taskPinDirection(ctx, t), TaskDispatch: true,
 		SkipModelDefaults: t.LauncherDefaultModel, RequireLauncher: t.Pool != "",
 		ExcludeFamilies: slices.Clone(t.ExcludeFamilies), ExcludeLauncher: t.turn1SkipLauncher, ExcludeModel: t.turn1SkipModel,
@@ -1420,7 +1426,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoicesForModel(resolved, t.Model) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	cp, params := resolved.WithReadonlyMode(t.startReadonlyMode(s.settings(ctx).Permissions.Readonly())), map[string]any{}
+	cp, params := rolepipeline.TaskReadonlyMode(resolved, t.ownerApproved, func() string { return t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) }), map[string]any{}
 	t.Resolved = &cp
 	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	return cp, pick, agent, params, nil

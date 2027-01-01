@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -105,7 +106,9 @@ func ApplySuccessorPermissionParams(params map[string]any, resolved *assistantwi
 	if bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
-	if resolved.PromptOnlyReadonly() && (picked || lastMode == "") {
+	if resolved.ReviewModeLimit = lastMode; resolved.PipelineReview && resolved.PromptOnlyReadonly() {
+		rolepipeline.NameReviewMode(*resolved, fit, params)
+	} else if resolved.PromptOnlyReadonly() && (picked || lastMode == "") {
 		params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(fit, picked && readonlyTier)
 	} else if !confirmed && (!picked || lastMode == "" && resolved.Capability == "full" && resolved.Sources.Capability == "launcher_default") {
 		if lastMode != "" {

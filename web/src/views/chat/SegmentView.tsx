@@ -291,7 +291,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {editNode ?? ((displayText || forwards.length > 0) && (
           <MessageActions text={displayText} loadFull={loadFullText} editText={displayTrailer
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
-            : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
+            : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={msg} onDelete={onDelete}
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
             pinSource={!onDelete && confirmed && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts, generation: msg.rawInput?.[0]?.input_generation } : undefined}
             images={msg.images} photos={msg.photos} disabled={Boolean(local)} className="max-w-full">

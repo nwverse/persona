@@ -67,6 +67,21 @@ describe("a write through a gap", () => {
     [503, { error: { reason: "billing_account_suspended" } }],
     [502, { error: { type: "account_suspended" } }],
     [504, { error: { type: "account_suspended" } }],
+    [502, { error: { stop_reason: "refusal" } }],
+    [503, { error: { stop_reason: "refusal" } }],
+    [504, { error: { stop_reason: "refusal" } }],
+    [503, { error: { stop_reason: " REFUSAL " } }],
+    [503, { error: { stop_details: { type: "refusal" } } }],
+    [502, { error: { code: "safeguards_refusal" } }],
+    [503, { error: { code: "safeguards_refusal" } }],
+    [504, { error: { code: "safeguards_refusal" } }],
+    [503, { error: { retryable: false } }],
+    [502, { response: { error: { retryable: false } } }],
+    [503, { response: { error: { retryable: false } } }],
+    [504, { response: { error: { retryable: false } } }],
+    [503, { response: { error: { stop_reason: "refusal" } } }],
+    [503, { response: { error: { code: "safeguards_refusal" } } }],
+    [503, { response: { error: { type: "account_suspended" } } }],
     [503, { delivered: "unknown" }],
   ] as const)("returns the first %i for %j without repeating the message POST", async (status, body) => {
     const fetcher = vi.fn().mockResolvedValueOnce(response(body, status)).mockResolvedValue(response({ ok: true }));
@@ -84,6 +99,7 @@ describe("a write through a gap", () => {
   it.each([502, 503, 504].flatMap((status) => [
     [status, { error: "Unavailable" }],
     [status, { error: { message: "Unavailable; previous request: safety classifier refused" }, trace: { stop_reason: "refusal" } }],
+    [status, { error: { message: "Unavailable", trace: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false } }, request: { error: { retryable: false } } }],
   ] as const))("retries a %i outage with the same message op id for %j", async (status, body) => {
     const fetcher = vi.fn().mockResolvedValueOnce(response(body, status)).mockResolvedValue(response({ ok: true }));
     vi.stubGlobal("fetch", fetcher);

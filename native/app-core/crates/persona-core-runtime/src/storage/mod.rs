@@ -1,6 +1,7 @@
 //! Worker-owned storage. No dispatch, drain or host callback ever accesses the filesystem.
 
 mod disk;
+mod flush;
 mod ledger;
 mod throttle;
 

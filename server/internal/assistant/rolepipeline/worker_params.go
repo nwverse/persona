@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"cmp"
+	"context"
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -21,7 +22,11 @@ func WorkerParams(resolved assistantwire.ResolvedLaunchWire, readonlyRole bool, 
 	if resolved.Capability == "readonly" {
 		params["readonly"] = true
 	}
-	if resolved.PromptOnlyReadonly() {
+	switch {
+	case !resolved.PromptOnlyReadonly():
+	case resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions:
+		params["permission_mode"] = dispatchcap.ReviewMode(fit(), resolved.ReviewModeLimit)
+	default:
 		params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(fit(), readonlyRole)
 	}
 	return params
@@ -102,7 +107,35 @@ func WorkerPrompt(prompt string, stage assistantwire.RolePipelineStage, resolved
 }
 
 // losesReadonlyGuard reports whether prior runs on instructions alone while next must be enforced: the owner turned
-// the protection back on between two read-only stages, and a running Agent cannot gain the guard.
+// the protection back on between two read-only stages, or the computer can hold a review now that it could not, and a
+// running Agent cannot gain the guard.
 func losesReadonlyGuard(prior, next assistantwire.ResolvedLaunchWire) bool {
 	return prior.PromptOnlyReadonly() && next.EnforcesReadonly()
+}
+
+// limitReview keeps a review on instructions within the mode of the work it reviews, when that is on record.
+func limitReview(h ManagerHost, p *assistantwire.RolePipeline, resolved assistantwire.ResolvedLaunchWire) assistantwire.ResolvedLaunchWire {
+	if !resolved.PipelineReview {
+		return resolved
+	}
+	if writer, ok := latestWriter(p); ok {
+		if launch, ok := h.ResolvedLaunchFor(string(writer.MachineID), string(writer.SessionID)); ok {
+			resolved.ReviewModeLimit = cmpOr(WriterMode(launch), resolved.ReviewModeLimit)
+		}
+	}
+	return resolved
+}
+
+// startWorker starts a stage's Agent and says how it was started. A computer that finds only now that it cannot hold a
+// review's Agent refuses before anything starts, so the same Agent is started once more under the same key, on its
+// instructions. Any other answer, one that may have started it above all, stands.
+func startWorker(ctx context.Context, h ManagerHost, todoID string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any,
+	prompt, title string, key proto.StartIdempotencyKey) (proto.Session, assistantwire.ResolvedLaunchWire, error) {
+	c, err := h.StartWorker(ctx, todoID, stage, resolved, pick, worker, prompt, title, key)
+	if next, again := relyOnInstructions(resolved, err); again && c.SessionID == "" {
+		h.Logf("task %s: %s cannot be held to read-only on %s: its review runs on instructions", todoID, resolved.Runtime, resolved.Machine)
+		resolved = next
+		c, err = h.StartWorker(ctx, todoID, stage, resolved, pick, worker, prompt, title, key)
+	}
+	return c, resolved, err
 }

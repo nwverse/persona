@@ -59,18 +59,29 @@ pub(crate) fn related_keys(title: &str, pr_url: Option<&str>, plan_id: Option<&s
     }) {
         keys.push(format!("issue:{issue}"));
     }
-    let title: String = title
-        .to_lowercase()
-        .chars()
-        .filter(|&c| {
+    const PREFIX: &str = "title:";
+    let mut key = String::with_capacity(PREFIX.len() + title.len());
+    key.push_str(PREFIX);
+    if title.is_ascii() {
+        // ASCII punctuation covers both Unicode P and S here. Keep char whitespace (including VT)
+        // and retain other controls, just as on the Unicode path.
+        key.extend(
+            title
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+                .map(|c| c.to_ascii_lowercase()),
+        );
+    } else {
+        // Whole-string lowercasing matters for contextual forms such as final sigma.
+        key.extend(title.to_lowercase().chars().filter(|&c| {
             !c.is_whitespace()
                 && !unicode_general_category::get_general_category(c)
                     .abbreviation()
                     .starts_with(['P', 'S'])
-        })
-        .collect();
-    if title.chars().count() >= 6 {
-        keys.push(format!("title:{title}"));
+        }));
+    }
+    if key[PREFIX.len()..].chars().nth(5).is_some() {
+        keys.push(key);
     }
     if let Some(plan) = plan_id.filter(|p| !p.is_empty()) {
         keys.push(format!("plan:{plan}"));

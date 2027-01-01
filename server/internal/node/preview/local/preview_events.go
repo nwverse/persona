@@ -65,6 +65,7 @@ func (t *previewTab) event(method string, params json.RawMessage) bool {
 		t.stillPendingGen = 0
 		t.stillSentPNG = false
 		t.sendFrame(w, h, jpeg)
+		t.deliverVideoFrame(w, h, jpeg)
 		if len(t.inFlight) < previewInFlight {
 			t.cdp("Page.screencastFrameAck", map[string]any{"sessionId": f.SessionID})
 		} else {

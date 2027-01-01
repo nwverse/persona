@@ -68,6 +68,9 @@ type Machine struct {
 	// PreviewURL is the node's in-app remote URL browser (preview_url_v1): preview.open accepts url and
 	// allow_private_network (docs/web/preview.md "Remote URL browser"). Older nodes omit it.
 	PreviewURL bool `json:"preview_url,omitempty"`
+	// PreviewWebRTC is set when the node advertises preview_webrtc_v1 and the live screen-share module is on; an
+	// older manager without the modules marker leaves the handshake rule in charge. Older hubs omit it.
+	PreviewWebRTC bool `json:"preview_webrtc,omitempty"`
 	// SessionClear reports whether the connected node can clear a terminal session. Older peers omit it.
 	SessionClear SessionClearSupport `json:"session_clear,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.

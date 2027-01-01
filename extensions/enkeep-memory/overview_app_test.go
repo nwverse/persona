@@ -155,20 +155,20 @@ func TestWeeklyReportWaitsForOverview(t *testing.T) {
 	a.hubLoc = time.UTC
 	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W47"))
 	now := time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
-	if err := a.weeklyTick(context.Background(), now); err != nil || loadLedger(a.c.St.Dir).Week != "" {
+	if err := a.weeklyTick(context.Background(), now, "2026-W47"); err != nil || loadLedger(a.c.St.Dir).Week != "" {
 		t.Fatalf("did not wait: %v", err)
 	}
 	a.mu.Lock()
 	a.tried = append(a.tried, kindOverview+"@2026-W47") // started: recorded as tried while it runs
 	a.running = kindOverview + " 2026-W47"
 	a.mu.Unlock()
-	if err := a.weeklyTick(context.Background(), now); err != nil || loadLedger(a.c.St.Dir).Week != "" {
+	if err := a.weeklyTick(context.Background(), now, "2026-W47"); err != nil || loadLedger(a.c.St.Dir).Week != "" {
 		t.Fatalf("did not wait for the running overview: %v", err)
 	}
 	a.mu.Lock()
 	a.running = "" // it failed
 	a.mu.Unlock()
-	if err := a.weeklyTick(context.Background(), now); err != nil || loadLedger(a.c.St.Dir).Week != "2026-W47" {
+	if err := a.weeklyTick(context.Background(), now, "2026-W47"); err != nil || loadLedger(a.c.St.Dir).Week != "2026-W47" {
 		t.Fatalf("held by a failed overview: %v", err)
 	}
 	if overview.ReportIn(a.c.St.Dir, "weekly", "2026-W47") == "" {
@@ -195,24 +195,24 @@ func TestWeeklyReportRetriesOnce(t *testing.T) {
 	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W47"))
 	a.tried = append(a.tried, kindOverview+"@2026-W47")
 	now := time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
-	_ = a.weeklyTick(context.Background(), now)
+	_ = a.weeklyTick(context.Background(), now, "2026-W47")
 	if led := loadLedger(a.c.St.Dir); led.Pushed || led.Err == "" {
 		t.Fatalf("%+v", led)
 	}
 	h := &notifyHub{}
 	a.hubAPI = h
-	_ = a.weeklyTick(context.Background(), now.Add(time.Minute))
+	_ = a.weeklyTick(context.Background(), now.Add(time.Minute), "2026-W47")
 	if len(h.sent) != 0 {
 		t.Fatal("retried within the same process")
 	}
 	a.tried = []string{kindOverview + "@2026-W47"} // a new process
-	if err := a.weeklyTick(context.Background(), now.Add(2*time.Minute)); err != nil || len(h.sent) != 1 {
+	if err := a.weeklyTick(context.Background(), now.Add(2*time.Minute), "2026-W47"); err != nil || len(h.sent) != 1 {
 		t.Fatalf("not retried once: %v %d", err, len(h.sent))
 	}
 	if led := loadLedger(a.c.St.Dir); !led.Pushed || led.Err != "" {
 		t.Fatalf("%+v", led)
 	}
-	_ = a.weeklyTick(context.Background(), now.Add(3*time.Minute))
+	_ = a.weeklyTick(context.Background(), now.Add(3*time.Minute), "2026-W47")
 	if len(h.sent) != 1 {
 		t.Fatal("sent twice")
 	}

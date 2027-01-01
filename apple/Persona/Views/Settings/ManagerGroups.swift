@@ -133,6 +133,8 @@ extension ManagerRoster {
             features.writeRoutes = manager.tasksWriteRoutes == true
             features.tasksContracts = manager.tasksContracts
                 ?? (manager.id == defaultID ? hello.tasksContracts : false)
+            features.tasksConversationFilter = manager.tasksConversationFilter == true
+                || (!manager.online && hello.tasksConversationFilter)
             features.tasksSummaryV2 = manager.tasksSummaryV2
                 ?? (manager.id == defaultID ? hello.tasksSummaryV2 : false)
             features.tasksWriteAckV2 = manager.tasksWriteAckV2

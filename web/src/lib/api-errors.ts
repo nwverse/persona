@@ -201,9 +201,38 @@ function errorValueHasAccountRestriction(v: unknown, depth: number): boolean {
   return false;
 }
 
+const TERMINAL_STOP_TOKENS = new Set([
+  "safeguards_refusal",
+  "account_hold",
+]);
+
+const STRUCTURED_ERROR_CODE_FIELDS = ["type", "code", "status", "reason", "error_code", "subcode"] as const;
+const MAX_DIRECT_ERROR_DEPTH = 2;
+
+function isTerminalStopToken(raw: unknown): boolean {
+  const token = normalizeAccountRestrictionToken(raw);
+  return token !== null && TERMINAL_STOP_TOKENS.has(token);
+}
+
+/** Collects the root error body and bounded explicit `error` / `response.error` envelope objects, ignoring arbitrary
+ *  sibling or diagnostic fields such as `trace`, `request`, or `echo`. */
+function directErrorObjects(root: Record<string, unknown>): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  const seen = new Set<Record<string, unknown>>();
+  const visit = (obj: Record<string, unknown>, depth: number) => {
+    if (depth > MAX_DIRECT_ERROR_DEPTH || seen.has(obj)) return;
+    seen.add(obj);
+    result.push(obj);
+    if (isPlainObject(obj.error)) visit(obj.error, depth + 1);
+    if (isPlainObject(obj.response) && isPlainObject(obj.response.error)) visit(obj.response.error, depth + 1);
+  };
+  visit(root, 0);
+  return result;
+}
+
 export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, depth = 0): boolean {
   if (depth > 4) return false;
-  for (const field of ["type", "code", "status", "reason", "error_code", "subcode"] as const) {
+  for (const field of STRUCTURED_ERROR_CODE_FIELDS) {
     if (isAccountRestrictionToken(obj[field])) return true;
   }
   if ("error" in obj && errorValueHasAccountRestriction(obj.error, depth + 1)) return true;
@@ -219,15 +248,26 @@ export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, d
   return false;
 }
 
-/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) that a
- *  retry cannot undo. Only direct stop fields and a message that opens with the refusal count; quoted diagnostics and
- *  nested traces do not. */
+/** Whether a gateway or hub error body explicitly marks the failure non-retryable (`retryable: false`) on the root
+ *  object or a bounded explicit `error` / `response.error` envelope, without attributing a specific stop cause. */
+export function errorObjectIsNonRetryable(obj: Record<string, unknown>): boolean {
+  return directErrorObjects(obj).some((target) => target.retryable === false);
+}
+
+/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) on the
+ *  root object or a bounded explicit `error` / `response.error` envelope that a retry cannot undo. Quoted diagnostics
+ *  and nested traces do not count. */
 export function errorObjectHasTerminalStop(obj: Record<string, unknown>): boolean {
-  const stopType = (obj.stop_details as { type?: unknown } | undefined)?.type;
-  const message = (obj.error as { message?: unknown } | undefined)?.message;
-  const refusal = [obj.stop_reason, stopType].some(value => typeof value === "string" && value.trim().toLowerCase() === "refusal")
-    || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
-  return refusal || errorObjectHasAccountRestriction(obj);
+  for (const target of directErrorObjects(obj)) {
+    const stopType = isPlainObject(target.stop_details) ? target.stop_details.type : undefined;
+    const message = target.message;
+    const refusal = [target.stop_reason, stopType].some(value => typeof value === "string" && STOP_REFUSAL_REASONS.has(value.trim().toLowerCase()))
+      || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
+    if (refusal) return true;
+    if (STRUCTURED_ERROR_CODE_FIELDS.some((field) => isTerminalStopToken(target[field]))) return true;
+    if (errorObjectHasAccountRestriction(target)) return true;
+  }
+  return false;
 }
 
 /** Whether text carries a structured API error envelope explicitly reporting an account suspension or disablement
