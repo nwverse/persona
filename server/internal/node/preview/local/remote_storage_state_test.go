@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -116,6 +117,16 @@ func (f *fakeCDP) recorded() []fakeCDPCall {
 
 func hostsWithFakeCDP(t *testing.T, f *fakeCDP) *Hosts {
 	t.Helper()
+	metaDir := t.TempDir()
+	oldOriginsFile := remoteStorageOriginsFile
+	remoteStorageOriginsFile = func(allowPrivate bool) (string, error) {
+		policy := "strict"
+		if allowPrivate {
+			policy = "private"
+		}
+		return filepath.Join(metaDir, policy, "storage-state-origins.json"), nil
+	}
+	t.Cleanup(func() { remoteStorageOriginsFile = oldOriginsFile })
 	h := &Hosts{}
 	h.init()
 	b := &previewBrowser{
@@ -539,7 +550,7 @@ func TestRemoteStorageStateLivePipe(t *testing.T) {
 		t.Fatalf("live clear include_storage: %v", err)
 	}
 	cleared, ok := clearOut.(*proto.BrowserCookies)
-	if !ok || cleared.Removed != 1 || cleared.ClearedOrigins != 2 || len(cleared.Sites) != 0 {
+	if !ok || cleared.Removed != 1 || cleared.ClearedOrigins != 3 || len(cleared.Sites) != 0 {
 		t.Fatalf("live clear result = %#v", clearOut)
 	}
 	running, err := h.remote.acquire(ctx, t.Logf)
@@ -563,7 +574,86 @@ func TestRemoteStorageStateLivePipe(t *testing.T) {
 		t.Fatalf("running clear include_storage: %v", err)
 	}
 	cleared, ok = clearOut.(*proto.BrowserCookies)
-	if !ok || cleared.Removed != 1 || cleared.ClearedOrigins != 2 || len(cleared.Sites) != 0 {
+	if !ok || cleared.Removed != 1 || cleared.ClearedOrigins != 3 || len(cleared.Sites) != 0 {
 		t.Fatalf("running clear result = %#v", clearOut)
+	}
+}
+
+func TestPersistRemoteSessionCookiesNormalizesPlaywrightExpiry(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	future := float64(now.Add(time.Hour).Unix())
+	cookies := []browsercookieswire.CDPCookie{
+		{Name: "negative", Expires: -1}, // Playwright session cookie
+		{Name: "zero", Expires: 0},      // legacy Persona session cookie
+		{Name: "persistent", Expires: future},
+	}
+	persistRemoteSessionCookies(cookies, now)
+	want := float64(now.Add(remoteSessionCookieTTL).Unix())
+	if cookies[0].Expires != want || cookies[1].Expires != want {
+		t.Fatalf("session expiries = %v, %v; want %v", cookies[0].Expires, cookies[1].Expires, want)
+	}
+	if cookies[2].Expires != future {
+		t.Fatalf("persistent expiry changed to %v", cookies[2].Expires)
+	}
+}
+
+func clearOriginsFakeCDP(t *testing.T, cleared *[]string) *fakeCDP {
+	t.Helper()
+	handler := func(req fakeCDPRequest) fakeCDPResult {
+		switch req.Method {
+		case "Storage.getCookies":
+			return fakeCDPResult{Result: map[string]any{"cookies": []any{}}}
+		case "Storage.clearDataForOrigin":
+			if origin, ok := req.Params["origin"].(string); ok {
+				*cleared = append(*cleared, origin)
+			}
+			return fakeCDPResult{Result: map[string]any{}}
+		case "Target.createTarget":
+			return fakeCDPResult{Result: map[string]any{"targetId": "tab-1"}}
+		case "Target.attachToTarget":
+			return fakeCDPResult{Result: map[string]any{"sessionId": "tab-session"}}
+		case "Target.closeTarget":
+			return fakeCDPResult{Result: map[string]any{}}
+		}
+		return fakeCDPResult{Result: map[string]any{}}
+	}
+	return newFakeCDP(t, handler)
+}
+
+func TestRemoteCookiesClearUsesStoredImportedOrigins(t *testing.T) {
+	var cleared []string
+	fake := clearOriginsFakeCDP(t, &cleared)
+	h := hostsWithFakeCDP(t, fake)
+	// Imported localStorage origin on a cookie-less subdomain, recorded by the import sidecar.
+	appendStoredStorageOrigin(false, "https://app.example.com")
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"example.com"}, IncludeStorage: true}
+	out, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, params), t.Logf)
+	if err != nil || !handled {
+		t.Fatalf("clear handled=%v err=%v", handled, err)
+	}
+	if got := out.(*proto.BrowserCookies).ClearedOrigins; got != 3 {
+		t.Fatalf("ClearedOrigins = %d, want 3", got)
+	}
+	slices.Sort(cleared)
+	want := []string{"http://example.com", "https://app.example.com", "https://example.com"}
+	if !slices.Equal(cleared, want) {
+		t.Fatalf("cleared origins = %q, want %q", cleared, want)
+	}
+}
+
+func TestRemoteCookiesClearSubdomainSkipsStoredApex(t *testing.T) {
+	var cleared []string
+	fake := clearOriginsFakeCDP(t, &cleared)
+	h := hostsWithFakeCDP(t, fake)
+	appendStoredStorageOrigin(false, "https://example.com")
+	appendStoredStorageOrigin(false, "https://app.example.com")
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"app.example.com"}, IncludeStorage: true}
+	if _, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, params), t.Logf); err != nil || !handled {
+		t.Fatalf("clear handled=%v err=%v", handled, err)
+	}
+	slices.Sort(cleared)
+	want := []string{"http://app.example.com", "https://app.example.com"}
+	if !slices.Equal(cleared, want) {
+		t.Fatalf("subdomain clear origins = %q, want %q", cleared, want)
 	}
 }

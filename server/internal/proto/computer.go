@@ -893,6 +893,41 @@ type BrowserCookie struct {
 	HostOnly bool    `json:"host_only,omitempty"`
 }
 
+// UnmarshalJSON accepts both the Persona snake_case cookie keys and the Playwright camelCase keys (httpOnly,
+// sameSite, hostOnly). When neither hostOnly nor host_only is present, host-only scope is inferred from a domain
+// without a leading dot, matching browser/Playwright semantics so conversion does not widen a host-only cookie into
+// a domain cookie eligible for subdomains.
+func (c *BrowserCookie) UnmarshalJSON(data []byte) error {
+	type alias BrowserCookie
+	var aux struct {
+		alias
+		HTTPOnlyCamel *bool   `json:"httpOnly"`
+		SameSiteCamel *string `json:"sameSite"`
+		HostOnlyCamel *bool   `json:"hostOnly"`
+		HostOnlySnake *bool   `json:"host_only"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = BrowserCookie(aux.alias)
+	if aux.HTTPOnlyCamel != nil {
+		c.HTTPOnly = *aux.HTTPOnlyCamel
+	}
+	if aux.SameSiteCamel != nil {
+		c.SameSite = *aux.SameSiteCamel
+	}
+	switch {
+	case aux.HostOnlyCamel != nil:
+		c.HostOnly = *aux.HostOnlyCamel
+	case aux.HostOnlySnake != nil:
+		c.HostOnly = *aux.HostOnlySnake
+	default:
+		domain := strings.ToLower(strings.TrimSpace(c.Domain))
+		c.HostOnly = !strings.HasPrefix(domain, ".")
+	}
+	return nil
+}
+
 // BrowserCookieSite is a site with cookies in ego lite's profile (browser.cookies.list): never a value or a name.
 type BrowserCookieSite struct {
 	Domain  string    `json:"domain"` // the registrable part shown to the user: example.com for .example.com and www.example.com

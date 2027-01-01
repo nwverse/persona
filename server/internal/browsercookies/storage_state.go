@@ -208,6 +208,11 @@ func ValidateStorageStateCookies(cookies []proto.BrowserCookie, sites []string) 
 			host = "::1"
 		}
 		if IsLoopbackStorageHost(host) {
+			if host == "::1" {
+				// CDP cookie conversion rejects IPv6 hosts; fail closed at validation instead of accepting a payload
+				// whose cookies would be silently omitted. IPv6 loopback localStorage origins remain supported.
+				return errors.New("browser storage state: IPv6 loopback cookies are not supported")
+			}
 			if !allowed[host] {
 				return errors.New("browser storage state: cookie is outside the declared sites")
 			}
@@ -277,12 +282,14 @@ func ValidateStorageState(in proto.BrowserStorageState) (proto.BrowserStorageSta
 	return out, nil
 }
 
-// StorageStateClearOrigins returns the origins whose storage a remote-profile clear must revoke: both https and
-// http origins for every matching cookie domain, every base eTLD+1 site of those domains, and (for site-scoped
-// clears) the requested normalized sites and their base sites.
-func StorageStateClearOrigins(cookies []browsercookieswire.CDPFullCookie, sites []string, clearAll bool) []string {
+// StorageStateClearOrigins returns the exact origins whose storage a remote-profile clear must revoke. It combines
+// the http/https origins of every in-scope cookie domain and requested site (default ports) with the exact origins
+// recorded at import time (which may be cookie-less subdomains or use a non-default port). Scope matches
+// DomainMatchesClearSite, so a subdomain clear never widens to the eTLD+1 apex: the apex is added only when a
+// requested site or a matching cookie domain is itself in scope for it.
+func StorageStateClearOrigins(cookies []browsercookieswire.CDPFullCookie, sites []string, clearAll bool, importedOrigins []string) []string {
 	seen := map[string]bool{}
-	add := func(host string) {
+	addHost := func(host string) {
 		host = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(host)), ".")
 		host = strings.TrimSuffix(host, ".")
 		if host == "" {
@@ -294,25 +301,35 @@ func StorageStateClearOrigins(cookies []browsercookieswire.CDPFullCookie, sites 
 		seen["https://"+host] = true
 		seen["http://"+host] = true
 	}
-	addWithBase := func(host string) {
-		add(host)
-		if base := SiteOfDomain(host); base != "" {
-			add(base)
-		}
+	inScope := func(host string) bool {
+		return clearAll || DomainMatchesClearSite(host, sites)
 	}
 	for _, c := range cookies {
 		if c.Domain == "" {
 			continue
 		}
-		if !clearAll && !DomainMatchesClearSite(c.Domain, sites) {
+		host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
+		if !inScope(host) {
 			continue
 		}
-		addWithBase(c.Domain)
+		addHost(host)
+		// The registrable base is added only when it is itself in scope: clearAll always includes it, while a
+		// subdomain clear must not widen to the apex eTLD+1.
+		if base := SiteOfDomain(host); base != "" && inScope(base) {
+			addHost(base)
+		}
 	}
 	if !clearAll {
 		for _, s := range sites {
-			addWithBase(s)
+			addHost(s)
 		}
+	}
+	for _, raw := range importedOrigins {
+		origin, host, ok := canonicalStorageOrigin(raw)
+		if !ok || !inScope(host) {
+			continue
+		}
+		seen[origin] = true
 	}
 	out := make([]string, 0, len(seen))
 	for origin := range seen {
@@ -320,4 +337,33 @@ func StorageStateClearOrigins(cookies []browsercookieswire.CDPFullCookie, sites 
 	}
 	slices.Sort(out)
 	return out
+}
+
+// canonicalStorageOrigin normalizes an exact storage origin for clearDataForOrigin: scheme, bracketed IPv6 host and
+// port, with default http/https ports omitted. It returns the bare hostname (without brackets) for site-scope matching.
+func canonicalStorageOrigin(raw string) (origin, host string, ok bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	hostname, port, good := parseOriginHost(u.Host)
+	if !good || hostname == "" {
+		return "", "", false
+	}
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	bracketed := hostname
+	if strings.Contains(bracketed, ":") {
+		bracketed = "[" + bracketed + "]"
+	}
+	origin = scheme + "://" + bracketed
+	if port != "" {
+		origin += ":" + port
+	}
+	return origin, strings.ToLower(hostname), true
 }

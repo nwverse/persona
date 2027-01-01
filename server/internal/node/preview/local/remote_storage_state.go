@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -57,9 +59,11 @@ func (host *Host) remoteStorageStateImport(ctx context.Context, profile proto.Br
 			if len(origin.LocalStorage) == 0 {
 				continue
 			}
-			if err := remoteImportOriginLocalStorage(ctx, conn, origin.Origin, origin.LocalStorage); err != nil {
+			canonical, err := remoteImportOriginLocalStorage(ctx, conn, origin.Origin, origin.LocalStorage)
+			if err != nil {
 				return err
 			}
+			appendStoredStorageOrigin(host.remote.allowPrivate, canonical)
 			importedOrigins++
 			importedKeys += len(origin.LocalStorage)
 		}
@@ -79,10 +83,10 @@ func (host *Host) remoteStorageStateImport(ctx context.Context, profile proto.Br
 	return out, err
 }
 
-func remoteImportOriginLocalStorage(ctx context.Context, conn *cdpConn, origin string, items []browsercookieswire.StorageStateItem) error {
+func remoteImportOriginLocalStorage(ctx context.Context, conn *cdpConn, origin string, items []browsercookieswire.StorageStateItem) (string, error) {
 	wantOrigin, ok := canonicalRequestOrigin(origin)
 	if !ok {
-		return errors.New("could not load an isolated origin document")
+		return "", errors.New("could not load an isolated origin document")
 	}
 	var created struct {
 		TargetID string `json:"targetId"`
@@ -92,7 +96,7 @@ func remoteImportOriginLocalStorage(ctx context.Context, conn *cdpConn, origin s
 		defer closeRemoteTarget(ctx, conn, created.TargetID)
 	}
 	if createErr != nil || created.TargetID == "" {
-		return errors.New("could not open an isolated remote browser page")
+		return "", errors.New("could not open an isolated remote browser page")
 	}
 	var attach struct {
 		SessionID string `json:"sessionId"`
@@ -101,7 +105,7 @@ func remoteImportOriginLocalStorage(ctx context.Context, conn *cdpConn, origin s
 		"targetId": created.TargetID,
 		"flatten":  true,
 	}, &attach); err != nil || attach.SessionID == "" {
-		return errors.New("could not attach an isolated remote browser page")
+		return "", errors.New("could not attach an isolated remote browser page")
 	}
 	events := make(chan cdpSessionEvent, 256)
 	unwatch, err := conn.watchSession(attach.SessionID, func(method string, params json.RawMessage) {
@@ -111,7 +115,7 @@ func remoteImportOriginLocalStorage(ctx context.Context, conn *cdpConn, origin s
 		}
 	})
 	if err != nil {
-		return errors.New("could not watch an isolated remote browser page")
+		return "", errors.New("could not watch an isolated remote browser page")
 	}
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -148,46 +152,110 @@ func remoteImportOriginLocalStorage(ctx context.Context, conn *cdpConn, origin s
 		wg.Wait()
 	}()
 	if err := conn.call(ctx, attach.SessionID, "Page.enable", nil, nil); err != nil {
-		return errors.New("could not prepare an isolated remote browser page")
+		return "", errors.New("could not prepare an isolated remote browser page")
 	}
 	if err := conn.call(ctx, attach.SessionID, "DOMStorage.enable", nil, nil); err != nil {
-		return errors.New("could not prepare isolated origin storage")
+		return "", errors.New("could not prepare isolated origin storage")
 	}
 	if err := conn.call(ctx, attach.SessionID, "Fetch.enable", map[string]any{
 		"patterns": []map[string]any{{"urlPattern": "*", "requestStage": "Request"}},
 	}, nil); err != nil {
-		return errors.New("could not guard an isolated remote browser page")
+		return "", errors.New("could not guard an isolated remote browser page")
 	}
 	var nav struct {
 		FrameID   string `json:"frameId"`
 		ErrorText string `json:"errorText"`
 	}
-	if err := conn.call(ctx, attach.SessionID, "Page.navigate", map[string]any{"url": origin}, &nav); err != nil || nav.ErrorText != "" {
-		return errors.New("could not load an isolated origin document")
+	if err := conn.call(ctx, attach.SessionID, "Page.navigate", map[string]any{"url": wantOrigin}, &nav); err != nil || nav.ErrorText != "" {
+		return "", errors.New("could not load an isolated origin document")
 	}
 	select {
 	case <-loadCh:
 	case <-failCh:
-		return errors.New("could not answer an isolated origin document locally")
+		return "", errors.New("could not answer an isolated origin document locally")
 	case <-ctx.Done():
-		return errors.New("could not load an isolated origin document in time")
+		return "", errors.New("could not load an isolated origin document in time")
 	}
 	for _, item := range items {
 		if err := conn.call(ctx, attach.SessionID, "DOMStorage.setDOMStorageItem", map[string]any{
-			"storageId": map[string]any{"securityOrigin": origin, "isLocalStorage": true},
+			"storageId": map[string]any{"securityOrigin": wantOrigin, "isLocalStorage": true},
 			"key":       item.Name,
 			"value":     item.Value,
 		}, nil); err != nil {
-			return errors.New("could not write localStorage for an origin")
+			return "", errors.New("could not write localStorage for an origin")
 		}
 	}
-	return nil
+	return wantOrigin, nil
 }
 
 func closeRemoteTarget(ctx context.Context, conn *cdpConn, targetID string) {
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_ = conn.call(cleanCtx, "", "Target.closeTarget", map[string]any{"targetId": targetID}, nil)
+}
+
+// remoteStorageOriginsFile resolves the per-policy sidecar that records exact origins whose localStorage was
+// imported through browser.storage_state.import. It stores origin names only, never storage values, so a later
+// per-site clear can target cookie-less subdomains and non-default ports that cookie-domain synthesis cannot see.
+var remoteStorageOriginsFile = func(allowPrivate bool) (string, error) {
+	dir, err := remoteProfileDir(allowPrivate)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "persona", "storage-state-origins.json"), nil
+}
+
+type storedStorageOrigins struct {
+	Origins []string `json:"origins"`
+}
+
+func readStoredStorageOrigins(allowPrivate bool) []string {
+	path, err := remoteStorageOriginsFile(allowPrivate)
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var stored storedStorageOrigins
+	if json.Unmarshal(data, &stored) != nil {
+		return nil
+	}
+	return stored.Origins
+}
+
+// appendStoredStorageOrigin merges one canonical origin into the sidecar, deduplicating and writing atomically.
+func appendStoredStorageOrigin(allowPrivate bool, origin string) {
+	if origin == "" {
+		return
+	}
+	path, err := remoteStorageOriginsFile(allowPrivate)
+	if err != nil {
+		return
+	}
+	var stored storedStorageOrigins
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &stored)
+	}
+	for _, existing := range stored.Origins {
+		if existing == origin {
+			return
+		}
+	}
+	stored.Origins = append(stored.Origins, origin)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	data, err := json.Marshal(stored)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 func canonicalRequestOrigin(raw string) (string, bool) {

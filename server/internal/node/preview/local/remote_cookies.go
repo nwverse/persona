@@ -191,7 +191,7 @@ func (host *Host) remoteCookiesClear(ctx context.Context, profile proto.BrowserC
 	}
 	var out *proto.BrowserCookies
 	err := host.withRemoteCDP(ctx, logf, func(conn *cdpConn) error {
-		removed, clearedOrigins, err := remoteClearCookies(ctx, conn, normalized, all, includeStorage, logf)
+		removed, clearedOrigins, err := remoteClearCookies(ctx, conn, normalized, all, includeStorage, host.remote.allowPrivate, logf)
 		if err != nil {
 			return err
 		}
@@ -210,12 +210,13 @@ func (host *Host) remoteCookiesClear(ctx context.Context, profile proto.BrowserC
 	return out, err
 }
 
-// persistRemoteSessionCookies gives imported session cookies (Expires 0) a bounded persistent expiry so Chromium
-// writes them to the profile cookie store before the transient headless invocation closes.
+// persistRemoteSessionCookies gives imported session cookies a bounded persistent expiry so Chromium writes them to
+// the profile cookie store before the transient headless invocation closes. Playwright encodes session cookies as
+// expires: -1 and the Persona/CDP legacy representation uses 0; both mean non-persistent.
 func persistRemoteSessionCookies(cookies []browsercookieswire.CDPCookie, now time.Time) {
 	expires := float64(now.Add(remoteSessionCookieTTL).Unix())
 	for i := range cookies {
-		if cookies[i].Expires == 0 {
+		if cookies[i].Expires <= 0 {
 			cookies[i].Expires = expires
 		}
 	}
@@ -351,14 +352,15 @@ func remoteSetCookies(ctx context.Context, conn *cdpConn, cookies []browsercooki
 	return nil
 }
 
-func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clearAll, includeStorage bool, logf func(string, ...any)) (int, int, error) {
+func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clearAll, includeStorage, allowPrivate bool, logf func(string, ...any)) (int, int, error) {
 	before, err := remoteGetAllCookies(ctx, conn)
 	if err != nil {
 		return 0, 0, err
 	}
 	clearedOrigins := 0
 	if includeStorage {
-		origins := browsercookies.StorageStateClearOrigins(before, sites, clearAll)
+		importedOrigins := readStoredStorageOrigins(allowPrivate)
+		origins := browsercookies.StorageStateClearOrigins(before, sites, clearAll, importedOrigins)
 		clearedOrigins, err = remoteClearOriginStorage(ctx, conn, origins, clearAll, logf)
 		if err != nil {
 			return 0, 0, err

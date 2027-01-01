@@ -1,9 +1,11 @@
 package browsercookies
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 
@@ -184,7 +186,6 @@ func TestValidateStorageStateLoopbackCookie(t *testing.T) {
 		{"localhost", "localhost"},
 		{"localhost", ".localhost"},
 		{"127.0.0.1", "127.0.0.1"},
-		{"::1", "[::1]"},
 	} {
 		got, err := ValidateStorageState(proto.BrowserStorageState{
 			Sites:   []string{tc.site},
@@ -193,6 +194,23 @@ func TestValidateStorageStateLoopbackCookie(t *testing.T) {
 		if err != nil || len(got.Cookies) != 1 {
 			t.Fatalf("loopback cookie site=%q domain=%q: got %+v err=%v", tc.site, tc.domain, got, err)
 		}
+	}
+	// IPv6 loopback cookies cannot be converted to CDP; validation fails closed instead of silently dropping them.
+	for _, domain := range []string{"::1", "[::1]"} {
+		_, err := ValidateStorageState(proto.BrowserStorageState{
+			Sites:   []string{"::1"},
+			Cookies: []proto.BrowserCookie{{Name: "sid", Value: "local-secret-value", Domain: domain}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "IPv6 loopback cookies are not supported") {
+			t.Fatalf("IPv6 loopback cookie domain=%q: err=%v", domain, err)
+		}
+	}
+	// IPv6 loopback localStorage origins remain supported without cookies.
+	if _, err := ValidateStorageState(proto.BrowserStorageState{
+		Sites:   []string{"::1"},
+		Origins: []browsercookieswire.StorageStateOrigin{{Origin: "http://[::1]:3000", LocalStorage: []browsercookieswire.StorageStateItem{{Name: "k", Value: "v"}}}},
+	}); err != nil {
+		t.Fatalf("IPv6 loopback localStorage origin rejected: %v", err)
 	}
 	_, err := ValidateStorageState(proto.BrowserStorageState{
 		Sites:   []string{"example.com"},
@@ -212,13 +230,105 @@ func TestStorageStateClearOrigins(t *testing.T) {
 		{Name: "b", Domain: "shop.example.org"},
 		{Name: "c", Domain: "other.test"},
 	}
-	got := StorageStateClearOrigins(cookies, []string{"example.com"}, false)
+	got := StorageStateClearOrigins(cookies, []string{"example.com"}, false, nil)
 	want := []string{"http://example.com", "http://www.example.com", "https://example.com", "https://www.example.com"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("site clear origins = %q, want %q", got, want)
 	}
-	all := StorageStateClearOrigins(cookies, nil, true)
+	all := StorageStateClearOrigins(cookies, nil, true, nil)
 	if !slices.Contains(all, "https://shop.example.org") || !slices.Contains(all, "http://example.org") || !slices.Contains(all, "https://other.test") {
 		t.Fatalf("all clear origins missing domains: %q", all)
+	}
+}
+
+// TestStorageStateClearOriginsScopeAndImported covers the subdomain/apex scope rule and exact imported origins:
+// cookie-less subdomains and non-default loopback ports are discovered, while a subdomain request never adds apex.
+func TestStorageStateClearOriginsScopeAndImported(t *testing.T) {
+	// Apex request example.com discovers a cookie-less subdomain localStorage origin recorded at import time.
+	got := StorageStateClearOrigins(
+		nil,
+		[]string{"example.com"},
+		false,
+		[]string{"https://app.example.com", "https://app.example.com:443"},
+	)
+	want := []string{
+		"http://example.com",
+		"https://app.example.com",
+		"https://example.com",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("apex clear with imported subdomain = %q, want %q", got, want)
+	}
+
+	// Subdomain request app.example.com must not add apex storage, even for an apex cookie or imported apex origin.
+	cookies := []browsercookieswire.CDPFullCookie{{Name: "apex", Domain: "example.com"}}
+	got = StorageStateClearOrigins(cookies, []string{"app.example.com"}, false, []string{
+		"https://example.com",
+		"https://app.example.com",
+	})
+	want = []string{"http://app.example.com", "https://app.example.com"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("subdomain clear leaked apex origins: %q, want %q", got, want)
+	}
+
+	// Loopback site clears every exact imported port origin while keeping the default-port synthesized origins.
+	got = StorageStateClearOrigins(nil, []string{"localhost"}, false, []string{
+		"http://localhost:3000",
+		"http://localhost:5173",
+	})
+	if !slices.Contains(got, "http://localhost:3000") || !slices.Contains(got, "http://localhost:5173") {
+		t.Fatalf("loopback clear missing imported port origins: %q", got)
+	}
+	if slices.Contains(got, "https://localhost:3000") {
+		t.Fatalf("imported http origin was widened to https: %q", got)
+	}
+
+	// clearAll includes every imported origin regardless of sites.
+	all := StorageStateClearOrigins(nil, nil, true, []string{"http://localhost:3000", "https://shop.example.org"})
+	if !slices.Contains(all, "http://localhost:3000") || !slices.Contains(all, "https://shop.example.org") {
+		t.Fatalf("clearAll missing imported origins: %q", all)
+	}
+}
+
+// TestStorageStateCookieDualJSONNames verifies Playwright camelCase attributes decode and host-only scope is
+// inferred from a dotless domain, while the Persona snake_case keys keep working and explicit values win.
+func TestStorageStateCookieDualJSONNames(t *testing.T) {
+	raw := `{
+		"sites": ["example.com"],
+		"cookies": [
+			{"name":"host","value":"v1","domain":"app.example.com","httpOnly":true,"sameSite":"Lax","expires":-1},
+			{"name":"domain","value":"v2","domain":".example.com","http_only":false,"same_site":"Strict","host_only":false},
+			{"name":"explicit","value":"v3","domain":"example.com","hostOnly":false}
+		]
+	}`
+	var in proto.BrowserStorageState
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Cookies) != 3 {
+		t.Fatalf("cookies = %d", len(in.Cookies))
+	}
+	host := in.Cookies[0]
+	if !host.HTTPOnly || host.SameSite != "Lax" || !host.HostOnly {
+		t.Fatalf("camelCase cookie attributes/hostOnly = %+v", host)
+	}
+	domain := in.Cookies[1]
+	if domain.HTTPOnly || domain.SameSite != "Strict" || domain.HostOnly {
+		t.Fatalf("snake_case cookie attributes = %+v", domain)
+	}
+	explicit := in.Cookies[2]
+	if explicit.HostOnly {
+		t.Fatalf("explicit hostOnly=false must be respected: %+v", explicit)
+	}
+	// ToCDP must keep the inferred host-only cookie on its bare host (no leading dot).
+	cdp, skipped := ToCDP(in.Cookies, time.Now())
+	if skipped != 0 || len(cdp) != 3 {
+		t.Fatalf("ToCDP len=%d skipped=%d", len(cdp), skipped)
+	}
+	if cdp[0].Domain != "app.example.com" {
+		t.Fatalf("host-only domain widened to %q", cdp[0].Domain)
+	}
+	if cdp[1].Domain != ".example.com" {
+		t.Fatalf("domain cookie = %q", cdp[1].Domain)
 	}
 }
