@@ -1791,17 +1791,15 @@ func TestAgyIdleCompactionPrewarmsMCPDiscovery(t *testing.T) {
 	n.sweepAgyIdleCompactions(t.Context(), clock.get())
 	waitFor(t, "both idle compactions sent", func() bool { return len(host.got("session.send")) == 2 })
 	waitFor(t, "both idle compactions prewarmed MCP snapshots", func() bool {
-		n.toolVisibility.Mu.Lock()
-		defer n.toolVisibility.Mu.Unlock()
-		return n.toolVisibility.Snapshots.Len() >= 2
+		return n.toolGate.SnapshotCount() >= 2
 	})
 
 	before := mcpCalls.Load()
-	taskGot, err := n.discoverMCP(t.Context(), assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(taskID), Assistant: false, WithVisibility: true})
+	taskGot, err := n.catalog().Discover(t.Context(), assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(taskID), Assistant: false, WithVisibility: true})
 	if err != nil || taskGot.Revision != "idle-prewarm-"+taskID {
 		t.Fatalf("task discoverMCP = (%+v, %v)", taskGot, err)
 	}
-	asstGot, err := n.discoverMCP(t.Context(), assistantwire.MCPToolsQuery{
+	asstGot, err := n.catalog().Discover(t.Context(), assistantwire.MCPToolsQuery{
 		SessionID: wireids.SessionID(assistantID), Assistant: true, WithVisibility: true, WithSOTASurface: true, WithSOTASurfaceScene: true,
 		SOTAClient: &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000},
 	})

@@ -472,7 +472,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext := peers.NewExtensions(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
 		// The larkx component assembles its own channel policy behind the neutral guestdm port.
-		GuestDM:              larkxdm.NewService(),
+		GuestDM:         larkxdm.NewService(),
+		ChannelTransfer: svc.transferChannels, ChannelCatchUp: svc.channelsCatchUp,
 		ScopedReview:         svc.sessionReviews.scoped,
 		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstraps(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),

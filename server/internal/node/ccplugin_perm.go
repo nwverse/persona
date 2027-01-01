@@ -226,9 +226,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 	switch in.ToolName {
 	case "ExitPlanMode":
 		n.prepareExitPlan(sid, in.ToolInput, &ix)
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, false
 		}
 		res, ok, err := n.ask(ctx, ix)
@@ -251,9 +251,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		if proto.HasDuplicateQuestionText(ix.Questions) {
 			return map[string]any{"behavior": "deny", "message": duplicateQuestionReason}, false
 		}
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, false
 		}
 		// If a fallback clq_ card is already published for this session, withdraw it synchronously before
@@ -292,9 +292,9 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 
 	default:
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, json.RawMessage(in.ToolInput))
-		ctx, answered, stop := n.decided.Watch(ctx, in)
+		ctx, answered, stop := n.toolGate.Authorizer().Watch(ctx, in)
 		defer stop()
-		if n.decided.Grace(ctx, answered) {
+		if n.toolGate.Authorizer().Grace(ctx, answered) {
 			return nil, false
 		}
 		res, ok, err := n.ask(ctx, ix)

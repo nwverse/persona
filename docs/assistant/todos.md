@@ -3563,7 +3563,7 @@ queue time. The Git command gets its own budget after admission, capped by the
 remaining outer budget. A deadline while waiting for or running a workspace
 source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
-- **Node RPCs (`server/internal/node/taskworkspace/local/repo_mirror.go`, registered in `server/internal/node/workspace_local.go`)**:
+- **Node RPCs (`server/internal/node/taskworkspace/local/repo_mirror.go`, registered in `server/internal/node/workspace_local_wiring.go`)**:
   - `repo.mirror.ensure`: initializes `~/.persona/repos/<repo_id>.git` as a bare
     mirror if missing, or refreshes it with `git fetch --prune --tags` when
     older than the requested TTL (default 5 minutes, overridable with
@@ -3573,7 +3573,7 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
     return the result. Per-repository single-flight
     locking coalesces concurrent calls. Git runs with empty hooks
     (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
-    protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).
+    protected from remote file-browsing APIs in `server/internal/node/secgate/paths/pathguard.go`).
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
   - `repo.mirror.remove`: waits for any in-flight sync on that repository,

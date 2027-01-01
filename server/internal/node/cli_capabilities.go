@@ -34,7 +34,7 @@ func init() {
 }
 
 func (n *Node) cliCapabilities(in assistantwire.CLICapabilitiesRequest) assistantwire.CLICapabilities {
-	return localext.CLICapabilities(in, n.cliCapabilityEngine(in.Launcher), n.home, n.codexHome, n.skillSelection(cmp.Or(in.Cwd, assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"))))
+	return localext.CLICapabilities(in, n.cliCapabilityEngine(in.Launcher), n.home, n.codexHome, n.preparations.Selection(cmp.Or(in.Cwd, assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"))))
 }
 
 // A current profile cannot reconstruct an offline session.
@@ -59,7 +59,7 @@ func (n *Node) sessionContextDetail(ctx context.Context, id string) (any, error)
 			profile, transcriptPath, tools, deferred := n.cli(s.Agent).contextSources(s, true)
 			assistantDir := assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")
 			return localext.NewContextSources(n.home, profile, transcriptPath, tools, deferred).
-				InAssistant(assistantDir, n.memoryOwner().Dir(cmp.Or(s.Cwd, assistantDir)), n.sessionFlags().Visitor(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.discoverMCP).
+				InAssistant(assistantDir, n.memoryOwner().Dir(cmp.Or(s.Cwd, assistantDir)), n.sessionFlags().Visitor(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.catalog().Discover).
 				Collect(ctx, s)
 		}
 	}

@@ -1178,10 +1178,12 @@ go server/internal/node/screenport core
 go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
 go server/internal/node/secgate/inboxpolicy core
+go server/internal/node/secgate/paths core
 go server/internal/node/secgate/readonlyreport core
 go server/internal/node/secgate/runtimebind core
 go server/internal/node/secgate/secrets core
 go server/internal/node/secgate/taskboundary core
+go server/internal/node/secgate/tools core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
 go server/internal/node/sessionexec/goalpause core
@@ -1195,6 +1197,7 @@ go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/agentusage core
 go server/internal/node/subagentlife/integration core
+go server/internal/node/taskworkspace/desktop core
 go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core

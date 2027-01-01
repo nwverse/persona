@@ -29,6 +29,10 @@ export function hostSessionSearch(input) {
   return project(12, 'session_search', input);
 }
 
+export function hostChatSearch(input) {
+  return project(12, 'chat_search', input);
+}
+
 export function hostInbox(input) {
   return project(12, 'inbox', input);
 }

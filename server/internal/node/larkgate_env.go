@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,10 +70,10 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 		}
 	}
 	skills := filepath.Join(cwd, ".claude", "skills")
-	if n.assistantDirectoryPrepared(cwd) {
-		n.syncRuntimeSkillDir(cwd, skills)
+	if n.preparations.Prepared(cwd) {
+		n.preparations.SyncRuntime(cwd, skills, &n.assistantState.assistantSkillsMu, n.logger)
 	}
-	bin := n.assistantBin(cwd)
+	bin := toolgate.AssistantBin(n.dir, n.home, cwd)
 	_ = os.MkdirAll(bin, 0o755)
 	space := assistantSpace(cwd)
 	inSpace := identity.SpaceOf(cwd) != ""
@@ -104,7 +105,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 	env = []string{"PATH=" + path, "PERSONA_ASSISTANT_BIN=" + bin,
 		"PERSONA_SPACE=" + space}
 	env = append(env, secgate.OpGuardEnvList(n.dir)...)
-	if kind := n.trackKind(cwd); kind != "" {
+	if kind := n.preparations.TrackKind(cwd); kind != "" {
 		env = append(env, trackKindEnv+"="+kind) // track_kind_env.go
 	}
 	if cats, known := n.processCategories(cwd, session); known {
@@ -205,6 +206,6 @@ func (n *Node) hasGateUsageWrapper(launchCwd string, g proto.CommandGate) bool {
 	if launchCwd == "" || !larkgate.SafeCommandName(g.Command) || script == "" {
 		return false
 	}
-	body, err := larkgate.ReadSafeRegularBodyFile(filepath.Join(n.assistantBin(launchCwd), g.Command))
+	body, err := larkgate.ReadSafeRegularBodyFile(filepath.Join(toolgate.AssistantBin(n.dir, n.home, launchCwd), g.Command))
 	return err == nil && string(body) == larkgate.GateCommandWrapper(g, script)
 }

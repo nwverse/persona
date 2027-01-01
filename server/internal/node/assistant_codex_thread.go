@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -210,7 +211,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		return nodekit.ErrVisitorMismatch
 	}
 	timing.Mark("codex_thread_opened", true)
-	threadPath := stripWinExtendedPath(res.Thread().Path)
+	threadPath := localpath.StripWinExtendedPath(res.Thread().Path)
 	sessionID := res.Thread().ID
 	if native && !resume && n.codexPool != nil {
 		sessionID = n.codexPool.RegisterAssistant(home, res.Thread().ID, threadPath)

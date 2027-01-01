@@ -12,6 +12,7 @@ package botport
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -247,7 +248,8 @@ type Provider struct {
 	// BotSuccessor names the verified extension that may take the bot capability and its reserved channel.
 	BotSuccessor capabilitywire.SuccessorDecl
 	// InboxSuccessor names the verified extension that may collect the Inbox, and the hub connector its own one feeds.
-	InboxSuccessor capabilitywire.SuccessorDecl
+	InboxSuccessor  capabilitywire.SuccessorDecl
+	PrepareTransfer func(context.Context, MeetingService, func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error)
 	// WakeConnectorID authorizes one installed extension and its own channel to hand off a paired-bot mention.
 	WakeConnectorID string
 	// NewMeetingService constructs the manager's meeting session service (nil falls back to NopMeetingService).
@@ -418,4 +420,17 @@ func ChannelHold(id string, generation int64) *capabilitywire.Hold {
 		}
 	}
 	return nil
+}
+
+// ChatLock holds the native cache while the channel book is locked.
+// ConvertChat produces the settings written by the capability transaction.
+type ChatLock func(context.Context, func() error) error
+type ConvertChat func(map[string]json.RawMessage, capabilitywire.Owner, func() (int64, error)) (map[string]any, error)
+
+// PrepareTransfer requires the installed module's conversion and preflight.
+func PrepareTransfer(ctx context.Context, meetings MeetingService, probe func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error) {
+	if provided == nil || provided.PrepareTransfer == nil {
+		return "", nil, nil, ErrUnavailable
+	}
+	return provided.PrepareTransfer(ctx, meetings, probe)
 }

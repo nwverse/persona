@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/channel"
 )
 
 const (
@@ -28,9 +29,8 @@ type answerImageMemoEntry struct {
 }
 
 type feishuAnswerImageResolver struct {
-	s          core
-	machine    string
-	allowLocal bool
+	s   core
+	run *channel.Run
 
 	mu           sync.Mutex
 	deadline     time.Time
@@ -41,14 +41,13 @@ type feishuAnswerImageResolver struct {
 // answerImageResolver builds a request-scoped, memoized, timeout-bounded AnswerImageResolver for
 // one Feishu answer, push, or mirror. One answer is laid out up to three times in turn.go (unified
 // probe, final cards, worker fallback); memoization ensures each image is fetched and uploaded at
-// most once. When allowLocal is false, local filesystem paths are never read.
-func (s core) answerImageResolver(machine string, allowLocal bool) botcard.AnswerImageResolver {
+// most once.
+func (s core) answerImageResolver(run *channel.Run) botcard.AnswerImageResolver {
 	r := &feishuAnswerImageResolver{
-		s:          s,
-		machine:    machine,
-		allowLocal: allowLocal,
-		deadline:   time.Now().Add(answerImageTotalTimeout),
-		cache:      map[string]answerImageMemoEntry{},
+		s:        s,
+		run:      run,
+		deadline: time.Now().Add(answerImageTotalTimeout),
+		cache:    map[string]answerImageMemoEntry{},
 	}
 	return botcard.AnswerImageResolverFunc(r.resolve)
 }
@@ -77,7 +76,7 @@ func (r *feishuAnswerImageResolver) resolve(ctx context.Context, _ string, addre
 	stepCtx, stepCancel := context.WithTimeout(resolveCtx, answerImageUploadTimeout)
 	defer stepCancel()
 
-	blob, ok := r.s.h.resolveAnswerImage(stepCtx, r.machine, r.allowLocal, address)
+	blob, ok := r.s.h.resolveAnswerImage(stepCtx, channel.Feishu, r.run, address)
 	if !ok || len(blob.Data) == 0 {
 		return r.remember(address, "", false)
 	}

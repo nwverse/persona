@@ -363,7 +363,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		defer cancel()
 		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.codexStartWait(pane, codexStartPoll, codexStartWait),
 			Ask: n.askCodexReview, Connected: func() bool { return n.reviewSeat().connected() },
-			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.codexSessionMatchesThread}
+			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.agentCallers().CodexSessionMatchesThread}
 		id, err = review.Wait(ctx, p, cwd, filePrompt, began)
 		if err != nil && review.Uncertain(filePrompt != "") {
 			keep = true

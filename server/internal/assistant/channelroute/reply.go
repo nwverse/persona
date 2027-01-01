@@ -41,7 +41,7 @@ func ObserveReplyEnvelope(text string, handlePrefixes, autolinks []string) visib
 	return visiblewrite.PrepareEnvelope(visiblewrite.NewEnvelope(policy, text, opts...))
 }
 
-func (anchors Anchors) SendReply(machine, session string, args []byte, send func(assistantwire.ChannelAnchor, string, channel.SendParams) error) (string, error) {
+func SendReply(anchors channel.Anchors, machine, session string, args []byte, send func(assistantwire.ChannelAnchor, string, channel.SendParams) error) (string, error) {
 	text, ref, id, err := parseReply(args)
 	if err != nil {
 		return "", err

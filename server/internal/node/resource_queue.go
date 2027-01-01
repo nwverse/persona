@@ -23,6 +23,6 @@ func (n *Node) resourceResult(ctx context.Context, raw json.RawMessage) (any, er
 
 func (n *Node) resourceProcess(ctx context.Context, raw json.RawMessage) (any, error) {
 	return rq.ProbeProcess(raw, func(pid int) string {
-		return n.a2aAgentCallerCtx(ctx, pid, parentPID, sockRequest{}, "")
+		return n.agentCallers().A2AAgentCaller(ctx, pid, parentPID, sockRequest{}, "")
 	}, procGone)
 }

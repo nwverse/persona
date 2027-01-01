@@ -100,5 +100,5 @@ func (g permissionGate) LeavePlanMode(in hookInput) {
 	g.n.state.ClearPlanSelfEntered(string(in.SessionID))
 }
 func (g permissionGate) SaveReceipt(in hookInput, card proto.Interaction, res proto.Resolution) {
-	g.n.receipts.Save(card, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
+	g.n.toolGate.Receipts().Save(card, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 }
