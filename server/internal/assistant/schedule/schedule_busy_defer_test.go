@@ -90,6 +90,7 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h))
+	c.lastTurnFn = h.LastTurnItems
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
 	c.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }

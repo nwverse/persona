@@ -48,6 +48,7 @@ internal val LocalReplyModels = staticCompositionLocalOf<Map<String, ReplyModel>
 /** What a reply's model label says: quiet name, `"Switched to …"`, or mismatch warning (#26575 / #26534). */
 internal fun replyModelText(model: ReplyModel, res: Resources): String {
     val answered = ModelChanges.replyModelName(model.answered)
+    if (persona.core.data.ProjectionAdapters.enabled) persona.core.data.ProjectionAdapters.replyModel(model.answered, model.picked)
     val picked = model.picked?.takeIf(String::isNotBlank)
     if (model.off && picked != null) {
         return res.getString(R.string.chat_reply_off, answered, ModelChanges.replyModelName(picked))

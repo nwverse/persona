@@ -30,14 +30,14 @@ export interface CoreProjectionHooks {
   coreProjectInbox?: (input: string) => string;
   /** Replay only. An empty string signals unavailability, never a rejected URL. */
   coreProjectDeepLinks?: (input: string) => string;
-  /** Optional off-thread replay only. SideSessions continues to use the manager's placements. */
+  /** Optional background reuse of validated side placements, paged states and card destinations. */
   coreProjectSideFold?: (input: string) => string;
   /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
   coreProjectCardActions?: (input: string) => string;
   /** Optional replays only. Failure is '', distinct from JSON "invalid" and {key: ""}. */
   coreProjectLinkRouting?: (input: string) => string;
   coreProjectPermissionTitle?: (input: string) => string;
-  /** Display-only host replays. A successful empty label or false comparison is still JSON. */
+  /** Display only. A successful empty label or false comparison is still JSON. */
   coreProjectModelNames?: (input: string) => string;
   coreProjectFileKinds?: (input: string) => string;
   /** Optional replays only. Keep the existing view store and token reader in production. */

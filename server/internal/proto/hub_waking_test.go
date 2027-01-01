@@ -37,11 +37,12 @@ func TestHubWakingConstantsAndStageValidation(t *testing.T) {
 func TestWakingResponseJSONRoundTrip(t *testing.T) {
 	in := WakingResponse{
 		Ready:     false,
+		Message:   "Persona server is starting up; please try again shortly",
 		Code:      CodeHubWaking,
 		Retryable: true,
 		Reason:    "cold_start",
 		WakeState: WakeState{
-			Stage:             string(WakeStageStarting),
+			Stage:             WakeStageStarting,
 			RetryAfterSeconds: 3,
 		},
 	}
@@ -55,6 +56,9 @@ func TestWakingResponseJSONRoundTrip(t *testing.T) {
 	}
 	if obj["ready"] != false {
 		t.Errorf("ready = %#v, want false", obj["ready"])
+	}
+	if obj["error"] != in.Message {
+		t.Errorf("error = %#v, want %q", obj["error"], in.Message)
 	}
 	if obj["code"] != "hub_waking" {
 		t.Errorf("code = %#v, want hub_waking", obj["code"])
@@ -86,7 +90,7 @@ func TestHubStatusPayloadJSONShape(t *testing.T) {
 	frame := HubStatusPayload{
 		Type:              HubStatusFrameTypeStatus,
 		State:             HubStatusStateWaking,
-		Stage:             string(WakeStageProvisioning),
+		Stage:             WakeStageProvisioning,
 		RetryAfterSeconds: 5,
 	}
 	raw, err := json.Marshal(frame)

@@ -199,6 +199,8 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		runCtx: watchCtx,
 	}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
+	c.stopping = &h.stopping
+	c.lastTurnFn = h.LastTurnItems
 	c.sched.Loaded = true
 	// Cleanup is outside the bubble, so it can only cancel as a backstop. Each test also waits inside its bubble.
 	t.Cleanup(stopWatchers)

@@ -163,6 +163,7 @@ go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/behaviorevents core
 go server/internal/assistant/bgjob core
+go server/internal/assistant/bgjob/jobstore core
 go server/internal/assistant/bgjob/model core
 go server/internal/assistant/bgjob/model/modeladapt core
 go server/internal/assistant/botmuxowner core
