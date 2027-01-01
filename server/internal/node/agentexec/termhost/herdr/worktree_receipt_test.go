@@ -15,15 +15,22 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type coreCheckoutNode struct{ localws.Host }
+type coreCheckoutNode struct{}
 
-func (coreCheckoutNode) RealPath(path string) (string, error) {
-	return filepath.EvalSymlinks(path)
+func (coreCheckoutNode) RealPath(path string) (string, error) { return filepath.EvalSymlinks(path) }
+func (coreCheckoutNode) OffLimits(string) error               { return nil }
+func (coreCheckoutNode) OffLimitsResolved(string) error       { return nil }
+func (coreCheckoutNode) GuardRepoPath(string, string) error   { return nil }
+func (coreCheckoutNode) GitIdentity(context.Context, string) (proto.RepositoryIdentity, error) {
+	return proto.RepositoryIdentity{}, nil
 }
-
+func (coreCheckoutNode) LocalStatus(context.Context, string) (proto.WorktreeStatus, error) {
+	return proto.WorktreeStatus{}, nil
+}
+func (coreCheckoutNode) RemoveWorktree(context.Context, string) (proto.WorktreeRemoved, error) {
+	return proto.WorktreeRemoved{}, nil
+}
 func (coreCheckoutNode) WorktreeOpened(context.Context, host.Host, *host.Created) {}
-func (coreCheckoutNode) PaneID(pane string) string                                { return pane }
-func (coreCheckoutNode) VisiblePath(path string) string                           { return path }
 
 // Construct a fresh receipt reader and host for every attempt.
 func coreCheckout(t *testing.T) (*fakeHC, string, func() (proto.WorktreeCreateResult, error)) {
@@ -51,7 +58,7 @@ func coreCheckout(t *testing.T) (*fakeHC, string, func() (proto.WorktreeCreateRe
 	hc.mu.Unlock()
 	in := localws.WorktreeCreateParams{ForAgent: true, Cwd: source, Path: filepath.Join(home, "checkout"), Branch: "stage", WorkspaceKey: "worker"}
 	return hc, in.Path, func() (proto.WorktreeCreateResult, error) {
-		n := localws.New(&localws.State{}, home, home, nil, false, coreCheckoutNode{})
+		n := localws.New(&localws.State{}, home, home, nil, false, coreCheckoutNode{}, nil, coreCheckoutNode{})
 		return n.CreateFixedWorktree(ctx, hcHost(hc), "", repo, in)
 	}
 }

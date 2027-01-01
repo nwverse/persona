@@ -18,5 +18,3 @@ screenport.HelperInstaller.InstallHelper any-result
 screenport.Media.Dial any-result
 screenport.Media.Phone any-result
 secgate/readonlyreport.Host.AcceptReport any-result
-taskworkspace/local.Host.GitCall any-result
-taskworkspace/local.Host.StartSession any-result
