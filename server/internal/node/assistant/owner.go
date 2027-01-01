@@ -226,7 +226,8 @@ func (o *Owner) NativeCodexGate(id string, allowProvisional bool) *Process {
 		return nil
 	}
 	started := p.StartedWith()
-	if started.Guest || started.Visitor || started.Origin == modelswitch.OriginInbox || p.Origin() == modelswitch.OriginInbox || p.Profile().IsRouter() {
+	_, _, model, origin := p.StartedAs()
+	if started.Guest || started.Visitor || started.Origin == modelswitch.OriginInbox || origin == modelswitch.OriginInbox || model.IsRouter() {
 		return nil
 	}
 	return p

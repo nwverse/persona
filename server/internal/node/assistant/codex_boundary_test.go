@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -121,4 +122,35 @@ func TestOwnerNativeCodexGateAndPreToolHook(t *testing.T) {
 		t.Fatalf("GateMatcher = %q", codexhooks.GateMatcher)
 	}
 	_ = context.Background()
+}
+
+func TestOwnerNativeCodexGateConcurrentTakenFor(t *testing.T) {
+	var owner Owner
+	cwd := t.TempDir()
+	proc := NewProcess(agentexec.ProcessStart{Agent: "codex", Cwd: cwd}, agentexec.ProcessRun{}, modelswitch.Execution{}, nil)
+	NewCodexConn(proc, agentexec.CodexLink{Key: "proc-spare"}, nil)
+	owner.Register("", "proc-spare", proc)
+
+	const iters = 200
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range iters {
+			proc.TakenFor(modelswitch.OriginInbox)
+			proc.TakenFor("")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range iters {
+			_ = owner.NativeCodexGate("proc-spare", true)
+		}
+	}()
+	wg.Wait()
+
+	proc.TakenFor(modelswitch.OriginInbox)
+	if owner.NativeCodexGate("proc-spare", true) != nil {
+		t.Fatal("warm spare adopted by inbox must be rejected by NativeCodexGate")
+	}
 }
