@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,7 +87,7 @@ func TestCodexHistoryAsksAfterUserReply(test *testing.T) {
 			appendEvents(turnEvent(8, "task_complete"))
 			check("reread after completion", node, "")
 			restarted := remoteTestNode(test)
-			restarted.configureCodex(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
+			restarted.codexPool.Configure(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
 			check("rediscovery after restart", restarted, "")
 		})
 	}
@@ -154,8 +155,8 @@ func TestCodexAppChatsAreListedLikeTheSidebar(t *testing.T) {
 	if o := rows[appOld]; !strings.HasPrefix(o.SpaceID, "codex-chats:") || o.SpaceName != "Codex 对话" { // i18n-ignore: the node's space name
 		t.Fatalf("the chat in no project is placed in %q %q", o.SpaceID, o.SpaceName)
 	}
-	if src, _ := n.codexSource(rows[appOld].SessionID); src.path != resolved(t, old) { // the node names it resolved (#9138)
-		t.Fatalf("the old chat reads %q, want its rollout", src.path)
+	if src, _ := n.codexPool.Source(rows[appOld].SessionID); src.Path() != resolved(t, old) { // the node names it resolved (#9138)
+		t.Fatalf("the old chat reads %q, want its rollout", src.Path())
 	}
 }
 
@@ -173,7 +174,7 @@ func TestPaginatedOpeningPromptIsOnlyAListTitle(t *testing.T) {
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "turn-1", status: "completed",
 		ordinal: 1, items: [][2]string{userItem("u1", prompt)}}})
 
-	live, ok := codexPaginatedThreadOf(codexSource{home: home, thread: appChat})
+	live, ok := codexPaginatedThreadOf(codexdaemon.NewSource(home, appChat, ""))
 	if !ok || live.Title != want {
 		t.Errorf("live title: found %t, got %d bytes, want %d bytes", ok, len(live.Title), len(want))
 	}
@@ -221,7 +222,7 @@ func TestCodexAppStateReadOncePerList(t *testing.T) {
 	}
 	appdb.StateRows.Reset()
 	n := remoteTestNode(t)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	if rows := rowsByThread(n.codexSessions(map[string]bool{})); len(rows) != len(ids) {
 		t.Fatalf("rows = %v, want the %d chats", rows, len(ids))
 	}
@@ -252,7 +253,7 @@ func TestCodexAppChatWithoutRolloutSendsThroughTheApp(t *testing.T) {
 	project := t.TempDir()
 	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "Alpha chat", time.Now(), 0))
 	n := remoteTestNode(t)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 
 	var chat proto.Session
 	for _, s := range n.codexSessions(map[string]bool{}) {
@@ -263,7 +264,7 @@ func TestCodexAppChatWithoutRolloutSendsThroughTheApp(t *testing.T) {
 	if chat.SessionID == "" || !chat.Capabilities.Send || chat.ReadOnlyReason != "" || chat.SpaceKind != "codex_app" {
 		t.Fatalf("chat = %+v", chat)
 	}
-	if err := n.sendCodex(context.Background(), chat.SessionID, "hello", nil); err != nil {
+	if err := n.codexPool.Send(context.Background(), chat.SessionID, "hello", nil); err != nil {
 		t.Fatal(err)
 	}
 	select {

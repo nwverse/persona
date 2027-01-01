@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"net"
 	"os"
 	"os/exec"
@@ -399,8 +400,9 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeT3ServerState(t, home, os.Getppid())
-	n.codices = newCodexRegistry()
-	n.codices.threads[codexThread], n.codices.threads[otherThread] = codexSource{thread: codexThread, home: "/codex"}, codexSource{thread: otherThread, home: "/codex"}
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, codexThread, codexdaemon.NewSource("/codex", codexThread, ""))
+	fixtureSource(n.codexPool, otherThread, codexdaemon.NewSource("/codex", otherThread, ""))
 	hostEnd, bridgeEnd := net.Pipe()
 	go n.runtimeHost.serveConn(context.Background(), hostEnd, "")
 	bridge := runtimeOn(t, bridgeEnd, map[string]any{"runtime": t3code.RuntimeID, "name": "T3 Code", "agent": "codex", "version": "test", "caps": map[string]any{"send": true, "start": true}})

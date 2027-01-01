@@ -61,7 +61,8 @@ packages:
   # Vision apps, not the watch or widgets.
   PersonaKit:
     path: Packages/PersonaKit
-  # JSONValue, the JSON date codec and the generated extension wire types (#7895): every app target, the watch and the extensions too.
+  # Link PersonaWire (including MachineRef and SessionKey) directly, alongside the separate PersonaExtensionWire product.
+  # Shared is compiled into the apps, Watch and both share extensions; PersonaTests also names the identity types.
   PersonaWire:
     path: Packages/PersonaWire
   # Bundle version and request headers shared by apps, share extensions and widgets (#48778).

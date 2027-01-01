@@ -569,9 +569,12 @@ class ScopedHubData internal constructor(
     val openWindowReconciliation = OpenWindowReconciliation()
     private val fileLock = Mutex()
     private val images by lazy { DisplayImageCache(imageCacheDirectory, cacheBudgets.images, items::activeSessions) }
-    init { items.onRelease = {
-        if (coroutineScope.coroutineContext[Job]?.isActive == true) images.trim()
-    } }
+    init {
+        items.onRelease = {
+            if (coroutineScope.coroutineContext[Job]?.isActive == true) images.trim()
+        }
+        if (StorageAdapters.enabled) StorageAdapters.open(items, scope, cacheDirectory)
+    }
 
     suspend fun cachedImage(session: persona.core.contracts.SessionKey, itemId: String,
         width: Int, height: Int, fetch: suspend () -> ByteArray): File = withContext(Dispatchers.IO) {
@@ -610,6 +613,7 @@ class ScopedHubData internal constructor(
     internal suspend fun close() {
         messages.close()
         coroutineScope.coroutineContext[Job]!!.cancelAndJoin()
+        if (StorageAdapters.enabled) StorageAdapters.close(items)
         fileLock.withLock { }
         inboxReplies.close()
         operations.close()

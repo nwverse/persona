@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"maps"
 	"os"
 	"path/filepath"
@@ -64,7 +65,7 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCandidate {
 	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionexec.SearchCandidate
-	for _, home := range n.codexInventory().Homes {
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			break
 		}
@@ -90,7 +91,7 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 			if !validID(id) {
 				continue
 			}
-			sid := codexSourceID(canonical, id, legacy) // the session id the node lists the thread under
+			sid := codexhome.SourceID(canonical, id, legacy) // the session id the node lists the thread under
 			if !n.codexAgentEligible(sid, newest.path, newest.cwd, keep) || n.restBlocked(sid, newest.cwd, keep) {
 				continue
 			}
@@ -109,7 +110,7 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 func (n *Node) searchCodexAppCandidates(ctx context.Context) []sessionexec.SearchCandidate {
 	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionexec.SearchCandidate
-	for _, home := range n.codexInventory().Homes {
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			break
 		}

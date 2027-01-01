@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"net"
 	"os"
 	"path/filepath"
@@ -144,8 +146,8 @@ func TestA2AAgentCallerRuntimeAgyAndSecurityBoundaries(t *testing.T) {
 	// Mark sessAsst as an assistant conversation so non-assistant callers can never claim it.
 	recordtest.Put(n.state, sessAsst, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
 	// Register a Codex thread victim so cross-runtime pivoting is tested.
-	n.codices = newCodexRegistry()
-	n.codices.threads[codexVictim] = codexSource{home: "/profiles/codex", thread: codexVictim}
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, codexVictim, codexdaemon.NewSource("/profiles/codex", codexVictim, ""))
 	// Register a pane owned by another agent above the runtime to verify runtime isolation.
 	n.mu.Lock()
 	n.panes = boundPanes(map[string]string{"w1:p1": "pane-agent"})
@@ -279,16 +281,16 @@ func TestA2AAgentCallerManagedCodexAndSpoofRejection(t *testing.T) {
 		legacyHome = "/home/user/.codex"
 		customHome = "/home/user/.codex-managed"
 	)
-	n.codices = newCodexRegistry()
-	n.codices.config.LegacyHome = legacyHome
-	n.codices.config.Homes = []string{legacyHome, customHome}
-	pubCustom := codexSourceID(customHome, threadCustom, legacyHome)
-	pubAmbigCustom := codexSourceID(customHome, threadAmbig, legacyHome)
-	n.codices.threads[threadLegacy] = codexSource{home: legacyHome, thread: threadLegacy}
-	n.codices.threads[pubCustom] = codexSource{home: customHome, thread: threadCustom}
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: legacyHome})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{legacyHome, customHome}})
+	pubCustom := codexhome.SourceID(customHome, threadCustom, legacyHome)
+	pubAmbigCustom := codexhome.SourceID(customHome, threadAmbig, legacyHome)
+	fixtureSource(n.codexPool, threadLegacy, codexdaemon.NewSource(legacyHome, threadLegacy, ""))
+	fixtureSource(n.codexPool, pubCustom, codexdaemon.NewSource(customHome, threadCustom, ""))
 	// Ambiguous raw thread present in two homes: taskCodexCaller returns "", verified pane must disambiguate.
-	n.codices.threads[threadAmbig] = codexSource{home: legacyHome, thread: threadAmbig}
-	n.codices.threads[pubAmbigCustom] = codexSource{home: customHome, thread: threadAmbig}
+	fixtureSource(n.codexPool, threadAmbig, codexdaemon.NewSource(legacyHome, threadAmbig, ""))
+	fixtureSource(n.codexPool, pubAmbigCustom, codexdaemon.NewSource(customHome, threadAmbig, ""))
 
 	n.panes = boundPanes(map[string]string{
 		"w1:p1": threadLegacy,
@@ -314,7 +316,7 @@ func TestA2AAgentCallerManagedCodexAndSpoofRejection(t *testing.T) {
 		// 4. Ambiguous raw thread across two Codex homes, running in herdr pane w3:p3.
 		321: 320,
 		322: 321,
-		// 5. Unindexed live Codex thread in herdr pane w4:p4 (not yet in n.codices.threads).
+		// 5. Unindexed live Codex thread in herdr pane w4:p4 (not yet in n.codexPool.threads).
 		331: 330,
 		332: 331,
 		// 6. Codex MCP server whose parent codex (340) stripped both HERDR_PANE_ID and CODEX_THREAD_ID.
@@ -379,7 +381,7 @@ func TestA2AAgentCallerManagedCodexAndSpoofRejection(t *testing.T) {
 	if got := n.a2aAgentCallerOf(322, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w3:p3", CodexThreadID: threadAmbig}, ""); got != pubAmbigCustom {
 		t.Fatalf("ambiguous Codex thread in verified pane = %q, want %q", got, pubAmbigCustom)
 	}
-	// Positive 5: unindexed live Codex thread resolves via verified pane (and live agent) even before codices.threads indexes it.
+	// Positive 5: unindexed live Codex thread resolves via verified pane (and live agent) even before codexPool.threads indexes it.
 	if got := n.a2aAgentCallerOf(332, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadUnindex}, ""); got != threadUnindex {
 		t.Fatalf("unindexed live Codex thread = %q, want %q", got, threadUnindex)
 	}
@@ -578,9 +580,9 @@ func TestServeSockManagedCodexOverUnixSocket(t *testing.T) {
 	hub.mu.Unlock()
 
 	const thread = "01a22c63-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
-	n.codices = newCodexRegistry()
-	n.codices.config.LegacyHome = "/home/user/.codex"
-	n.codices.threads[thread] = codexSource{home: "/home/user/.codex", thread: thread}
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: "/home/user/.codex"})
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource("/home/user/.codex", thread, ""))
 	n.mu.Lock()
 	n.panes = boundPanes(map[string]string{"w1:p1": thread})
 	n.mu.Unlock()
@@ -640,16 +642,15 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 		legacyHome   = "/home/user/.codex"
 		customHome   = "/home/user/.codex-managed"
 	)
-	n.codices = newCodexRegistry()
-	n.codices.config.LegacyHome = legacyHome
-	n.codices.config.Homes = []string{legacyHome, customHome}
-	pubCustom := codexSourceID(customHome, threadCustom, legacyHome)
-	n.codices.threads[threadLegacy] = codexSource{home: legacyHome, thread: threadLegacy}
-	n.codices.threads[pubCustom] = codexSource{home: customHome, thread: threadCustom}
-	n.codices.threads[threadByPID] = codexSource{home: legacyHome, thread: threadByPID}
-	n.codices.threads[threadHost] = codexSource{home: legacyHome, thread: threadHost}
-	n.codices.byPanePID = map[string]int{"w3:p3": 3300}
-	n.codices.byPanePIDStart = map[string]string{"w3:p3": "mark-3300"}
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: legacyHome})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{legacyHome, customHome}})
+	pubCustom := codexhome.SourceID(customHome, threadCustom, legacyHome)
+	fixtureSource(n.codexPool, threadLegacy, codexdaemon.NewSource(legacyHome, threadLegacy, ""))
+	fixtureSource(n.codexPool, pubCustom, codexdaemon.NewSource(customHome, threadCustom, ""))
+	fixtureSource(n.codexPool, threadByPID, codexdaemon.NewSource(legacyHome, threadByPID, ""))
+	fixtureSource(n.codexPool, threadHost, codexdaemon.NewSource(legacyHome, threadHost, ""))
+	fixturePaneProcess(n, n.codexHome(), "w3:p3", 3300, "mark-3300")
 
 	h, _ := methodHerdr(t, func(method string, params map[string]any) any {
 		pane, _ := params["pane_id"].(string)
@@ -709,7 +710,7 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 	parents := map[int]int{
 		3101: 3100, 3102: 3101, // w1:p1 (agents.ForegroundPID)
 		3201: 3200, 3202: 3201, // w2:p2 (codexPanePIDs)
-		3301: 3300, 3302: 3301, // w3:p3 (codices.byPanePID)
+		3301: 3300, 3302: 3301, // w3:p3 (codexPool.byPanePID)
 		3401: 3400, 3402: 3401, // w4:p4 (live host PaneProcesses)
 		3501: 3500, 3502: 3501, // w5:p5 (non-Codex live host PaneProcesses)
 		3801: 3800, // w8:p8 (assistant session)
@@ -736,13 +737,13 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 	}
 	marks[3200] = "mark-3200"
 
-	// 3. Start-mark-verified codices.byPanePID verifies Codex, and fails closed on PID reuse.
+	// 3. Start-mark-verified codexPool.byPanePID verifies Codex, and fails closed on PID reuse.
 	if got := n.a2aAgentCallerOf(3302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadByPID}, ""); got != threadByPID {
-		t.Fatalf("empty-env codices.byPanePID = %q, want %q", got, threadByPID)
+		t.Fatalf("empty-env codexPool.byPanePID = %q, want %q", got, threadByPID)
 	}
 	marks[3300] = "reused-mark"
 	if got := n.a2aAgentCallerOf(3302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadByPID}, ""); got != "" {
-		t.Fatalf("reused PID in codices.byPanePID accepted as %q, want empty", got)
+		t.Fatalf("reused PID in codexPool.byPanePID accepted as %q, want empty", got)
 	}
 
 	// 4. Live terminal host PaneProcesses verifies Codex and non-Codex panes when in-memory PIDs are absent.
@@ -799,9 +800,9 @@ func TestServeSockEmptyEnvCodexOverUnixSocket(t *testing.T) {
 	hub.mu.Unlock()
 
 	const thread = "01a22c63-bbbb-7bbb-8bbb-bbbbbbbbbbbb"
-	n.codices = newCodexRegistry()
-	n.codices.config.LegacyHome = "/home/user/.codex"
-	n.codices.threads[thread] = codexSource{home: "/home/user/.codex", thread: thread}
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: "/home/user/.codex"})
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource("/home/user/.codex", thread, ""))
 	h, _ := methodHerdr(t, func(method string, params map[string]any) any {
 		if params["pane_id"] == "w1:p1" {
 			return map[string]any{"process_info": map[string]any{"foreground_processes": []any{
@@ -860,8 +861,8 @@ func TestHarmonyCodexCaller(t *testing.T) {
 	n := &Node{hosts: herdrHosts(&herdr.Client{}), panes: panes.SeededForTest(nil, map[string]host.Agent{
 		thread: {Agent: "codex", PaneID: pane},
 	}, nil)}
-	n.codices = newCodexRegistry()
-	n.codices.threads[thread] = codexSource{thread: thread, home: t.TempDir()}
+	resetCodexPool(n)
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource(t.TempDir(), thread, ""))
 	for _, tc := range []struct {
 		pane, thread, claim string
 		verified            bool

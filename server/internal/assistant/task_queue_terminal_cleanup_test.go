@@ -3,16 +3,12 @@
 package assistant
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -26,26 +22,7 @@ func TestQueueSweepClearsTerminalTodoBeforeQueueSpecificSkips(t *testing.T) {
 func TestQueueSweepClearsPlacementCooldownWithEndedTodo(t *testing.T) {
 	database := todoTestDB(t)
 	ctx := t.Context()
-	at := time.Now().UTC().Truncate(time.Microsecond)
-	todoID, planID := "todo_placement_cooldown", "plan_placement_cooldown"
-	if err := database.CreateTodo(ctx, db.TodoRow{ID: todoID, Title: "target", Origin: "conv1", PlanID: planID, CreatedAt: at, UpdatedAt: at}); err != nil {
-		t.Fatal(err)
-	}
-	raw := []byte(`[{"title":"target","todo_id":"` + todoID + `","queue":{"key":"pending_placement","claimed":false}}]`)
-	if err := database.CreateTaskPlan(ctx, db.TaskPlanRow{ID: planID, Conversation: "conv1", Tasks: raw, State: "started", CreatedAt: at, UpdatedAt: at}); err != nil {
-		t.Fatal(err)
-	}
-	done := true
-	if _, err := database.EditTodo(ctx, todoID, db.TodoEdit{Done: &done}, at.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE task_plans SET tasks = $2::jsonb, has_queue = true WHERE id = $1`, planID, raw)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	todoID, at := platformtest.SeedEndedPlacement(t, database)
 	s, _, _ := admissionHubOn(t, database)
 	s.placementSched.cooldowns.Mark(todoID, "busy", at, time.Hour)
 	if s.placementSched.cooldowns.Len() != 1 {
@@ -57,33 +34,10 @@ func TestQueueSweepClearsPlacementCooldownWithEndedTodo(t *testing.T) {
 	}
 }
 
-type failingTodoGroupStore struct {
-	*repositorystore.Store
-	todoID string
-	err    error
-}
-
-func (s *failingTodoGroupStore) TodoGroup(ctx context.Context, id string) ([]string, error) {
-	if id == s.todoID {
-		return nil, s.err
-	}
-	return s.Store.TodoGroup(ctx, id)
-}
-
 func TestQueueSweepKeepsQueueWhenTodoColdReadFails(t *testing.T) {
 	database := todoTestDB(t)
 	ctx := t.Context()
-	at := time.Now().UTC().Truncate(time.Microsecond)
-	todoID, planID := "todo_cold_read_error", "plan_cold_read_error"
-	if err := database.CreateTodo(ctx, db.TodoRow{ID: todoID, Title: "target", Origin: "conv1", PlanID: planID, CreatedAt: at, UpdatedAt: at}); err != nil {
-		t.Fatal(err)
-	}
-	raw := []byte(`[{"title":"target","todo_id":"` + todoID + `","queue":{"key":"gateway_quota_wait","claimed":true}}]`)
-	if err := database.CreateTaskPlan(ctx, db.TaskPlanRow{ID: planID, Conversation: "conv1", Tasks: raw, State: "started", CreatedAt: at, UpdatedAt: at}); err != nil {
-		t.Fatal(err)
-	}
-	readErr := errors.New("injected cold-read failure")
-	store := &failingTodoGroupStore{Store: repositorystore.New(database), todoID: todoID, err: readErr}
+	store, todoID, planID := platformtest.SeedColdQueue(t, database)
 	s, _, _ := admissionHubOn(t, database)
 	storeFn := func() Store { return store }
 	s.storeFn.Store(&storeFn)

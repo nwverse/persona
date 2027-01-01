@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// A chat's skills in its "/" and @ lists (#6171): read from the hub as the web reads them, ranked as the web ranks them,
 /// and sent as the same reference the web sends.

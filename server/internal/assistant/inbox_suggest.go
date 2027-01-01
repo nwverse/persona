@@ -588,7 +588,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	var draftSeqKnown bool
 	if in.Kind == record.SuggestReply {
 		var seqErr error
-		draftSeq, seqErr = s.approvalDurable().CurrentGlobalSeq(ctx)
+		draftSeq, seqErr = s.Durable().CurrentGlobalSeq(ctx)
 		draftSeqKnown = seqErr == nil
 	}
 	if err := x.find(ctx); err != nil {

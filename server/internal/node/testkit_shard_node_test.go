@@ -106,6 +106,6 @@ func hubPipe(t *testing.T, n *Node) <-chan hubPush {
 func boundedTestNode(t *testing.T) *Node {
 	t.Helper()
 	n := remoteTestNode(t)
-	n.codices.index = codexhome.NewHomeIndex(0, 0, 0)
+	fixtureIndex(n, codexhome.NewHomeIndex(0, 0, 0))
 	return n
 }

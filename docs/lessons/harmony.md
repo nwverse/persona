@@ -176,6 +176,13 @@ changes the set while the chosen filter keeps its key at a new position. Give th
 (a one-element `ForEach` keyed by the joined filter keys) so a different set builds a new button. Fixed segment lists
 need nothing. Reproduce it by launching with a filter selected while another state's count changes, not only by tapping.
 
+## An intact cache file may already be obsolete (#51976)
+
+The launch file coalesces writes for up to a minute. A committed held receipt or a roster deletion can be newer
+even within the same second. A valid checksum and timestamp prove neither ownership nor freshness. Check the
+current scoped row before accepting a file, and capture the pairing epoch before dispatching an asynchronous
+transcript packer: checking only at completion can admit an old page into a newly paired hub.
+
 ## Bound every value the relational store must read back
 
 The relational store writes a value it cannot read back: past about 2 MB the insert succeeds and the read fails. The

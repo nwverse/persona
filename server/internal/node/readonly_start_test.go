@@ -290,7 +290,7 @@ func sweepNode(t *testing.T, look func(*Node)) (n *Node, row host.Agent, token, 
 	root := t.TempDir()
 	writeThread(t, root, remoteOther, n.home, "hi")
 	home = canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	n.hosts = host.NewRegistry(newSetHost(host.Orca), newSetHost(host.Botmux))
 	glob := rolloutGlob
 	t.Cleanup(func() { rolloutGlob = glob })
@@ -393,7 +393,7 @@ func TestReadonlyGrantOfAPaneBoundDuringAScanStays(t *testing.T) {
 	n, row, _, home := sweepNode(t, func(n *Node) {
 		n.panes.Promote(n.paneGrants(), w, thread, time.Now())
 	})
-	thread = n.registerCodex(home, remoteOther, rolloutPath(home, remoteOther))
+	thread = n.codexPool.Register(home, remoteOther, rolloutPath(home, remoteOther))
 	token, err := n.issueReadonlyReports()
 	mustNoErr(t, err)
 	n.panes.AddWait(n.paneGrants(), w, token)

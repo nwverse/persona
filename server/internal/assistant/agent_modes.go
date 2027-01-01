@@ -207,7 +207,7 @@ func (s *Service) confirmAgentPermissionMode(ctx context.Context, machine, self 
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
 	}
-	r, err := s.ask(withCard(ctx, cardSecretForm), ix)
+	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
 	if errors.Is(err, errUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", false, nil
 	}

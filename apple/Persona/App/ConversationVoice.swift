@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Full-duplex voice in a conversation's page (#13431; docs/assistant/voice.md 6), as the core's pages ask for it: what the

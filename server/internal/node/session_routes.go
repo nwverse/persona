@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
@@ -74,11 +76,11 @@ func terminalAgentRoute(a host.Agent) proto.SessionRoute {
 	}
 }
 
-func remoteThreadLastActive(t remoteThread) time.Time {
-	if !t.lastDelta.IsZero() {
-		return t.lastDelta.UTC()
+func remoteThreadLastActive(t codexdaemon.Thread) time.Time {
+	if !t.LastDelta().IsZero() {
+		return t.LastDelta().UTC()
 	}
-	return utcOrZero(t.created)
+	return utcOrZero(t.Created())
 }
 
 // collectSessionRoutes snapshots all Persona-side route candidates without holding more than one lock at a time.
@@ -86,46 +88,36 @@ func (n *Node) collectSessionRoutes(agents map[string]host.Agent) *sessionRouteI
 	idx := &sessionRouteIndex{}
 
 	// 1. Codex public ID ↔ (home, thread) map and connected ready app-server instances (codex_remote.go).
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		if len(n.codices.threads) > 0 {
-			idx.sessionHomeThread = make(map[string]codexHomeThread, len(n.codices.threads))
-			idx.homeThreadSession = make(map[codexHomeThread]string, len(n.codices.threads))
-			for id, src := range n.codices.threads {
-				ht := codexHomeThread{home: src.home, thread: src.thread}
+	if n.codexPool != nil {
+		sources, remotes := n.codexPool.RouteSources()
+		if len(sources) > 0 {
+			idx.sessionHomeThread = make(map[string]codexHomeThread, len(sources))
+			idx.homeThreadSession = make(map[codexHomeThread]string, len(sources))
+			for id, src := range sources {
+				ht := codexHomeThread{home: src.Home(), thread: src.Thread()}
 				idx.sessionHomeThread[id] = ht
 				if prev, ok := idx.homeThreadSession[ht]; !ok || id < prev {
 					idx.homeThreadSession[ht] = id
 				}
 			}
 		}
-		var remotes []*codexRemote
-		for _, c := range n.codices.remotes {
-			remotes = append(remotes, c)
-		}
-		n.codices.mu.Unlock()
-
 		for _, c := range remotes {
-			c.mu.Lock()
-			if !c.ready || len(c.threads) == 0 {
-				c.mu.Unlock()
-				continue
-			}
-			id := c.spec.ID
+			threads := c.LoadedThreads()
+			id := c.Spec().ID
 			if id == "" {
-				id = c.spec.Endpoint
+				id = c.Spec().Endpoint
 			}
-			home := c.spec.Home
-			for threadID, t := range c.threads {
-				if t.provisional {
+			home := c.Spec().Home
+			for threadID, t := range threads {
+				if t.Provisional() {
 					continue
 				}
 				r := proto.SessionRoute{
 					Kind:       proto.SessionRouteAppServer,
 					ID:         proto.SessionRouteID(id),
-					Live:       t.status != proto.StatusOffline,
+					Live:       t.Status() != proto.StatusOffline,
 					Loaded:     true,
-					Joined:     t.joined,
+					Joined:     t.Joined(),
 					LastActive: remoteThreadLastActive(t),
 				}
 				ht := codexHomeThread{home: home, thread: threadID}
@@ -136,7 +128,7 @@ func (n *Node) collectSessionRoutes(agents map[string]host.Agent) *sessionRouteI
 				idx.appServerByHomeThread[ht] = append(idx.appServerByHomeThread[ht], r)
 				idx.appServerByThread[threadID] = append(idx.appServerByThread[threadID], r)
 			}
-			c.mu.Unlock()
+
 		}
 	}
 
@@ -346,7 +338,7 @@ func (n *Node) doctorSessionRoutesList() []doctorSessionRoutes {
 		}
 		sid := idx.homeThreadSession[ht]
 		if sid == "" && ht.home != "" && ht.thread != "" {
-			sid = n.codexPublicID(ht.home, ht.thread)
+			sid = n.codexPool.PublicID(ht.home, ht.thread)
 			if sid != "" {
 				if idx.sessionHomeThread == nil {
 					idx.sessionHomeThread = map[string]codexHomeThread{}

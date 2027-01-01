@@ -665,6 +665,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/task-workspace/decisions/groups
 -                    GET /api/v1/modules/task-workspace/directions
 -                    GET /api/v1/modules/task-workspace/directions/{id}
+-                    GET /api/v1/modules/task-workspace/directions/{id}/okr
 -                    GET /api/v1/modules/task-workspace/health
 -                    GET /api/v1/modules/task-workspace/hierarchy/{task_id}
 -                    GET /api/v1/modules/task-workspace/history

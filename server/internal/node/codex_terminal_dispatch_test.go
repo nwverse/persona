@@ -18,7 +18,7 @@ func TestCodexTerminalQueueDispatchRequiresLivePaneAndBusyOwner(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 
 	// No terminal route in ctx: the existing non-terminal behavior owns the decision.
 	use, err := n.codexTerminalQueueDispatch(context.Background(), id)
@@ -48,8 +48,8 @@ func TestCodexTerminalQueueDispatchRequiresLivePaneAndBusyOwner(t *testing.T) {
 		t.Fatal("idle owner must keep the terminal send path")
 	}
 
-	c := n.codices.remotes["one"]
-	changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "dispatch-turn" })
+	c := fixtureRemote(n, "one")
+	fixtureTurn(c, remoteRaw, "dispatch-turn")
 
 	use, err = n.codexTerminalQueueDispatch(withSessionRoute(context.Background(), route), id)
 	if err != nil || !use {
@@ -64,13 +64,13 @@ func TestCodexTerminalQueueHelperAddsPersistentQueueAndProjects(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 	if err := n.send(context.Background(), id, "seed", nil, sendOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	changeThread(c, func(t *remoteThread) { t.status, t.turn = proto.StatusWorking, "helper-turn" })
-	f.mu.Lock()
-	f.response = func(method string, _ map[string]any) (any, bool) {
+	fixtureTurn(c, remoteRaw, "helper-turn")
+	f.Mu.Lock()
+	f.Response = func(method string, _ map[string]any) (any, bool) {
 		switch method {
 		case "thread/queue/add":
 			return map[string]any{"queuedSubmission": map[string]any{"id": "qa1"}}, true
@@ -79,7 +79,7 @@ func TestCodexTerminalQueueHelperAddsPersistentQueueAndProjects(t *testing.T) {
 		}
 		return nil, false
 	}
-	f.mu.Unlock()
+	f.Mu.Unlock()
 
 	ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), "cmid-1"))
 	pane := "herdr:w1:p7"
@@ -91,14 +91,14 @@ func TestCodexTerminalQueueHelperAddsPersistentQueueAndProjects(t *testing.T) {
 	if !*queued {
 		t.Fatal("busy app-server queue/add must mark the response queued")
 	}
-	if adds := f.sent("thread/queue/add"); len(adds) != 1 || inputText(adds[0]) != "terminal marker" {
+	if adds := f.Sent("thread/queue/add"); len(adds) != 1 || inputText(adds[0]) != "terminal marker" {
 		t.Fatalf("expected one queue/add with the marker, got %v", adds)
 	}
 	// The immediate append in the queue/add success path projects the row at once.
-	if got := c.cachedTexts(id); len(got) == 0 || got[len(got)-1] != "terminal marker" {
+	if got := fixtureQueue(c, id).Queued; len(got) == 0 || got[len(got)-1] != "terminal marker" {
 		t.Fatalf("queue/add must warm the projection cache, got %v", got)
 	}
-	if err := n.send(ctx, id, "course correction", nil, sendOpts{Steer: true}); err != nil || f.count("turn/steer") != 1 || f.count("thread/queue/add") != 1 {
-		t.Fatalf("terminal steer: %v, requests = %v", err, f.sent("turn/steer"))
+	if err := n.send(ctx, id, "course correction", nil, sendOpts{Steer: true}); err != nil || f.Count("turn/steer") != 1 || f.Count("thread/queue/add") != 1 {
+		t.Fatalf("terminal steer: %v, requests = %v", err, f.Sent("turn/steer"))
 	}
 }

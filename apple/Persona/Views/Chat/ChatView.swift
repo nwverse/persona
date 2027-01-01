@@ -47,6 +47,7 @@ struct ChatView: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @Environment(\.leadingIconRailShown) var leadingRail
+    @Environment(\.duoFoldedCodexEdge) var duoFoldedCodexEdge
     @StoredValue(AssistantReplyPresentation.preferenceKey) var prefersMinimalReplies = AssistantReplyPresentation.enabledByDefault
     #endif
 
@@ -2004,7 +2005,7 @@ struct ChatView: View {
         let showBack = !hidesBack && !railOpensSidebar
         let hasFiles = panes.contains(.files)
         return ChatSideSessionsHost(parent: key, on: host == nil, ui: sideUI) {
-            CompactFloatingTopCapsule {
+            CompactFloatingTopChrome(leadingInset: Theme.Space.m, hasPrimary: showBack) {
                 if showBack {
                     Button(action: back) {
                         CompactFloatingTopIconLabel(
@@ -2019,6 +2020,7 @@ struct ChatView: View {
                         if backShowsList { CompactFloatingWaitingDot() }
                     }
                 }
+            } actions: {
                 CompactFloatingOfflineStatus(
                     connection: link,
                     id: "chat-top-connection"
@@ -2040,8 +2042,6 @@ struct ChatView: View {
                 }
                 .connectionDetails($showLink)
             }
-            .padding(.leading, Theme.Space.m)
-            .padding(.top, AssistantTopBar.topInset)
         }
     }
 

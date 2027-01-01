@@ -1,5 +1,5 @@
 import { botNews } from "./bot-shut";
-import { errorObjectHasAccountRestriction } from "./api-errors";
+import { errorObjectHasTerminalStop } from "./api-errors";
 import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, compatibleEnvelope } from "./compatibility";
 // REST client for the hub. The page is served by the hub itself (same origin), so every path is relative.
 
@@ -921,12 +921,7 @@ export function isTransient(e: unknown): boolean {
   if (!(e instanceof ApiError) || ![502, 503, 504].includes(e.status)) return false;
   if (!e.isJson) return true;
   if (e.code || e.body.delivered !== undefined || e.body.retryable === false) return false;
-  if (e.status !== 503) return true;
-  const stopType = (e.body.stop_details as { type?: unknown })?.type;
-  const message = (e.body.error as { message?: unknown })?.message;
-  const refusal = [e.body.stop_reason, stopType].some(value => typeof value === "string" && value.trim().toLowerCase() === "refusal")
-    || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
-  return !refusal && !errorObjectHasAccountRestriction(e.body);
+  return !errorObjectHasTerminalStop(e.body);
 }
 
 const RESTART_GAP_CODES = new Set([

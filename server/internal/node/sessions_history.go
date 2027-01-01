@@ -277,7 +277,7 @@ func (n *Node) claudeHistory(ctx context.Context, q historywire.Query, ownedOnly
 // their age: the conversations only, not their subagents' threads or programs' one-shot runs (codex exec), with the
 // live list's filters on whose they are. The assistant's conversations are left out.
 func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], error) {
-	if n.codices == nil {
+	if n.codexPool == nil {
 		return nil, ctx.Err()
 	}
 	type cand struct {
@@ -285,12 +285,12 @@ func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly 
 		st                     os.FileInfo
 		archived               bool
 	}
-	newest, deadline := map[string]cand{}, time.Now().Add(n.codexHomeListBudget())
-	for _, home := range n.codexInventory().Homes {
+	newest, deadline := map[string]cand{}, time.Now().Add(n.CodexHomeListBudget())
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !n.codexHomeReadable(home, deadline) {
+		if !n.CodexHomeReadable(home, deadline) {
 			continue
 		}
 		live, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl"))
@@ -310,7 +310,7 @@ func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly 
 			if meta := metaOf(home, p); meta.sub || identity.IsAssistantDir(meta.cwd) || readCodexOriginIn(p, nil).Exec() {
 				continue
 			}
-			id := n.codexPublicID(home, thread)
+			id := n.codexPool.PublicID(home, thread)
 			if ownedOnly && !n.state.OwnsLaunch(id) {
 				continue
 			}

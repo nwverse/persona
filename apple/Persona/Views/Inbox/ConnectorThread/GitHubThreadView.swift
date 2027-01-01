@@ -1,5 +1,6 @@
 import MarkdownUI
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 // A GitHub pull request or issue opened from the inbox, as GitHub's own thread page: a header (repository and number,

@@ -4,6 +4,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// The call's avatar shows each state of the call (#9887, docs/apple/calls.md "The avatar"): the row from what the call
 /// screen observes (`CallScreenState.make`), its look per kind of picture (`CallAvatarLook.make`: the built-in Mochi, a

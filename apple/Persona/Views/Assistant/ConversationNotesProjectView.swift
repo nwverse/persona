@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Standing notes and knowledge-base project binding model for any active eligible non-main assistant conversation
