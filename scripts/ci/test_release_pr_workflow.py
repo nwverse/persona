@@ -1184,6 +1184,31 @@ else:
                                  str(SCHEDULE), str(CLI_WEB_RELEASE)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_stable_release_workflows_wire_supersedes_resolution_and_guards(self):
+        schedule_text = SCHEDULE.read_text()
+        self.assertIn("resolve-supersedes", schedule_text)
+        self.assertIn("release-supersedes.json", schedule_text)
+        self.assertIn("data['supersedes']=supersedes", schedule_text)
+
+        publish_text = PUBLISH.read_text()
+        self.assertIn("check-supersedes --plan release/plan.json", publish_text)
+        self.assertIn("check-supersedes --plan release/plan.json --manifest release/downloads/latest.json", publish_text)
+        self.assertLess(
+            publish_text.index("check-supersedes --plan release/plan.json"),
+            publish_text.index("tag --plan release/plan.json"),
+        )
+        self.assertLess(
+            publish_text.index("check-supersedes --plan release/plan.json --manifest release/downloads/latest.json"),
+            publish_text.index("stable_release.py"),
+        )
+
+        cli_web_text = CLI_WEB_RELEASE.read_text()
+        self.assertIn("REQUESTED_SUPERSEDES", cli_web_text)
+        self.assertIn("verify_manifest_supersedes", cli_web_text)
+
+        release_text = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn('check-supersedes --plan "$RUNNER_TEMP/plan.json"', release_text)
+
 
 if __name__ == "__main__":
     unittest.main()
