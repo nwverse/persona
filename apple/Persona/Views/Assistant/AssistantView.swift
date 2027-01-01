@@ -1412,11 +1412,18 @@ struct AssistantView: View {
             #endif
             model.assistantCurrent = nil
         }
+        let startedAt = Date.now
+        let manager = space == nil ? api.shownManager : nil
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
+        // Persist under the same op id before the first request leaves so ending the app mid-start keeps it (#42382).
+        failedStart.begin(FailedStart.Message(text: text, images: images, space: space, op: op,
+                                              mayHaveStarted: true, reason: nil, at: startedAt,
+                                              manager: manager, choice: choice))
         let newChat = model.assistantNewChat
         do {
             let s = try await model.assistantStarts.typed(api: api, receipts: model.hubFeatures.contains(AssistantStart.feature),
-                                                          text: text, images: images, choice: choice, space: space, op: op)
+                                                          text: text, images: images, choice: choice, space: space, op: op,
+                                                          beforeSend: { await CacheWrites.drain() })
             if choice.main { Task { await model.refreshAssistant() } }
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: true,
@@ -1428,7 +1435,9 @@ struct AssistantView: View {
                 if decision.open { model.assistantCurrent = s.key }
                 if decision.clearPending { pending = nil }
                 if decision.failure == .clear {
-                    failedStart.clear { $0.space == space && (space != nil || model.sameManager($0.manager, api.shownManager)) }
+                    failedStart.settle(op: op) { $0.space == space && (space != nil || model.sameManager($0.manager, api.shownManager)) }
+                } else {
+                    failedStart.settle(op: op)
                 }
             }
         } catch {
@@ -1447,8 +1456,10 @@ struct AssistantView: View {
                 if decision.failure == .show || decision.failure == .record {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
                                                          mayHaveStarted: FailedStart.mayHaveStarted(error),
-                                                         reason: why.reason, refusal: why.refusal, at: .now,
-                                                         manager: space == nil ? api.shownManager : nil, choice: choice))
+                                                         reason: why.reason, refusal: why.refusal, at: startedAt,
+                                                         manager: manager, choice: choice))
+                } else {
+                    failedStart.settle(op: op)
                 }
             }
             if decision.failure == .show, coded != nil { model.readinessChanged() }
