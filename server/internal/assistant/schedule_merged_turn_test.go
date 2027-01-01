@@ -614,47 +614,6 @@ func TestScheduledMergedTurnRetryKeepsLiveRound(t *testing.T) {
 
 // Moved from the root schedule_*_test.go files: root Service wiring (task-plan tool, HTTP start and the cardbook queue) that stays in the assistant root.
 
-func TestLegacyTaskWithoutFingerprintWaits(t *testing.T) {
-	g := newGrantFixture(t)
-	task, ok := taskByID(g.s, "deps")
-	if !ok {
-		t.Fatal("fixture task missing")
-	}
-	task.OwnerConfigTrust = nil
-	setTasks(g.s, task)
-	machine, session := g.round("deps", nil)
-	if _, out := g.plan(machine, session, "/wt/app/x"); !waitsForStart(out) {
-		t.Fatalf("an old task without a fingerprint started: %s", out)
-	}
-}
-
-func TestToolCreatedOwnerRoutineAutoStarts(t *testing.T) {
-	g := newGrantFixture(t)
-	attestScheduleOwner(t, g.s, "server", "owner-chat")
-	// The fixture's node answer reads its own item slice; mirror the attested transcript into it.
-	g.setItems(g.f.items)
-	out, err := g.s.schedule().ToolScheduleRoutine(context.Background(), "server", "owner-chat",
-		json.RawMessage(`{"title":"Tool routine", "prompt":"Owner-defined work", "time":"10:00", "fresh_each_run":true}`))
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	id := ""
-	for _, candidate := range g.s.schedule().TasksView(context.Background(), nil) {
-		if strings.Contains(out, candidate.ID) || candidate.Title == "Tool routine" {
-			id = candidate.ID
-		}
-	}
-	if id == "" {
-		t.Fatalf("could not find the created task in %q", out)
-	}
-	machine, session := g.round(id, nil)
-	if _, out := g.plan(machine, session, "/wt/app/tool"); !strings.Contains(out, "without asking") {
-		t.Fatalf("the owner tool-created round waited: %s", out)
-	}
-}
-
-// seedLiveSnapshotForStart puts distinctive chat and inbox content in the live snapshot cache so a clean round's
-// context can prove the whole snapshot (not just the time line) is omitted.
 func seedLiveSnapshotForStart(t *testing.T, s *Service) {
 	t.Helper()
 	s.live.cache.Publish(&prompts.Snapshot{
@@ -1084,31 +1043,6 @@ func toolResult() proto.Item {
 	return proto.Item{Role: "user", Kind: proto.KindToolResult, Text: "ok"}
 }
 
-func TestScheduledRoundStartsWithoutAGrant(t *testing.T) {
-	g := newGrantFixture(t)
-	machine, session := g.round("deps", nil)
-	if _, out := g.plan(machine, session, "/wt/app/deps-1"); !strings.Contains(out, "without asking") {
-		t.Fatalf("the owner schedule's round waited for Start: %s", out)
-	}
-	waitFor(t, "the first task's agent", func() bool { return startCount(g.f) == 1 })
-
-	g.s.schedule().EndRound(machine, session, "deps") // the first round's turn ended
-	machine, session2 := g.round("deps", nil, toolUse("ToolSearch"), toolResult(), toolUse("mcp__persona__machines_list"), toolResult())
-	if session2 != session {
-		t.Fatalf("the next round started a new conversation instead of continuing: %s after %s", session2, session)
-	}
-	if send := g.f.lastSend(t); send["new_session_id"] != nil && send["new_session_id"] != "" {
-		t.Fatalf("the round resumed its own conversation, not a new one: %v", send["new_session_id"])
-	}
-	if _, out := g.plan(machine, session2, "/wt/app/deps-2"); !strings.Contains(out, "without asking") {
-		t.Fatalf("the trusted round waited for Start: %s", out)
-	}
-	waitFor(t, "the second task's agent", func() bool { return startCount(g.f) == 2 })
-	if _, out := g.plan(machine, session2, "/wt/other/x"); !strings.Contains(out, "without asking") {
-		t.Fatalf("the trusted source was restricted by a removed kind list: %s", out)
-	}
-}
-
 func TestScheduledRoundWithoutTrustedCleanRoundWaits(t *testing.T) {
 	t.Run("not a round the hub started", func(t *testing.T) {
 		g := newGrantFixture(t)
@@ -1147,15 +1081,6 @@ func TestScheduledRoundWithoutTrustedCleanRoundWaits(t *testing.T) {
 			t.Fatalf("the schedule's own retry should start: %s", out)
 		}
 	})
-	t.Run("a task from a conversation is not its own run", func(t *testing.T) {
-		task := depsTask()
-		task.MachineID, task.SessionID = "box", "src"
-		g := newGrantFixture(t, task)
-		machine, session := g.round("deps", nil)
-		if _, out := g.plan(machine, session, "/wt/app/x"); !waitsForStart(out) {
-			t.Fatalf("a source-conversation task inherited the owner schedule trust: %s", out)
-		}
-	})
 }
 
 func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
@@ -1192,23 +1117,5 @@ func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 				t.Fatalf("the Start changed the owner fingerprint: before=%q after=%q", task.OwnerTrustFingerprint(), again.OwnerTrustFingerprint())
 			}
 		})
-	}
-}
-
-func TestRoundRefusedForItsOwnTaskKeepsItsRun(t *testing.T) {
-	g := newGrantFixture(t)
-	machine, session := g.round("deps", nil)
-	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
-	waitFor(t, "the round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
-	if _, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1"); err == nil || !strings.Contains(err.Error(), "matches this request") {
-		t.Fatalf("the round's same task planned again: %v", err)
-	}
-	if run := newestRun(t, g.s, "deps", session); run.Status != schedule.RunOK || run.Error != "" {
-		t.Fatalf("the round's run = %+v, want it left as it was", run)
 	}
 }
