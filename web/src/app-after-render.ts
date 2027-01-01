@@ -29,6 +29,14 @@ startCompatGuard({
   },
 });
 startLanguageSync();
+// Six keys for the whole app (Settings › Labs › Remote control), off by default: nothing of it loads unless it is on.
+try {
+  if (localStorage.getItem("persona.labs.remote_navigation") === "1") {
+    void import("./lib/remote-navigation").then((m) => m.startRemoteNavigation()).catch(() => {});
+  }
+} catch {
+  // Storage may be blocked: the mode is off.
+}
 // Report the browser zone to the assistant profile so usage history and title dates use the user's zone (G16/G22).
 whenStartupSidebar(startBrowserTimezoneSync);
 // Show the what's-new card after a Hub/frontend upgrade (#26677).

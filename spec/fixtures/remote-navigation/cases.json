@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "about": "Six-key navigation, one set of cases for every client: layout + focus + key -> new focus. Rects are [x, y, width, height]. A layout's last layer takes the keys. `expect` lists what must hold of the new state (focus, zone, trail, memory, editing, by) and the effect; what it leaves out is not checked. Each platform's test reads this file; web/src/remote-nav/model.ts is the reference.",
+  "layouts": {
+    "conversation": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "sidebar", "kind": "sidebar", "rect": [0, 100, 280, 700], "stops": [{"id": "home", "rect": [10, 110, 260, 32]}, {"id": "fold", "rect": [10, 150, 16, 20]}, {"id": "chat-a", "rect": [30, 146, 240, 32]}, {"id": "chat-b", "rect": [10, 186, 260, 32]}, {"id": "chat-c", "rect": [10, 226, 260, 32]}]},
+        {"id": "chat", "kind": "content", "rect": [280, 60, 1160, 640], "stops": [{"id": "m1", "rect": [360, -380, 980, 60]}, {"id": "m2", "rect": [360, -300, 980, 60]}, {"id": "m3", "rect": [360, 80, 980, 60]}, {"id": "m3-copy", "rect": [370, 110, 24, 24], "parent": "m3"}, {"id": "m3-link", "rect": [420, 110, 80, 20], "parent": "m3"}, {"id": "m3-more", "rect": [370, 138, 24, 24], "parent": "m3"}, {"id": "m4", "rect": [360, 200, 980, 300]}, {"id": "m5", "rect": [360, 560, 980, 60]}], "more": {"up": true, "down": false}},
+        {"id": "dock", "kind": "input", "rect": [280, 700, 1160, 190], "stops": [{"id": "card-title", "rect": [380, 710, 200, 24]}, {"id": "deny", "rect": [1140, 750, 60, 32], "guarded": true}, {"id": "allow", "rect": [1210, 750, 60, 32], "guarded": true}, {"id": "box", "rect": [370, 800, 980, 30], "editor": true}, {"id": "attach", "rect": [370, 840, 32, 32]}, {"id": "send", "rect": [1310, 840, 32, 32], "guarded": true}]}
+      ]}
+    ]},
+    "conversation_scrolled_up": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "sidebar", "kind": "sidebar", "rect": [0, 100, 280, 700], "stops": [{"id": "home", "rect": [10, 110, 260, 32]}, {"id": "fold", "rect": [10, 150, 16, 20]}, {"id": "chat-a", "rect": [30, 146, 240, 32]}, {"id": "chat-b", "rect": [10, 186, 260, 32]}, {"id": "chat-c", "rect": [10, 226, 260, 32]}]},
+        {"id": "chat", "kind": "content", "rect": [280, 60, 1160, 640], "stops": [{"id": "m1", "rect": [360, -380, 980, 60]}, {"id": "m2", "rect": [360, -300, 980, 60]}, {"id": "m3", "rect": [360, 80, 980, 60]}, {"id": "m3-copy", "rect": [370, 110, 24, 24], "parent": "m3"}, {"id": "m3-link", "rect": [420, 110, 80, 20], "parent": "m3"}, {"id": "m3-more", "rect": [370, 138, 24, 24], "parent": "m3"}, {"id": "m4", "rect": [360, 200, 980, 300]}, {"id": "m5", "rect": [360, 560, 980, 60]}], "more": {"up": true, "down": false}},
+        {"id": "latest", "kind": "content", "rect": [280, 699, 1160, 1], "stops": [{"id": "to-end", "rect": [800, 660, 100, 32]}], "area": "chat"},
+        {"id": "dock", "kind": "input", "rect": [280, 700, 1160, 190], "stops": [{"id": "card-title", "rect": [380, 710, 200, 24]}, {"id": "deny", "rect": [1140, 750, 60, 32], "guarded": true}, {"id": "allow", "rect": [1210, 750, 60, 32], "guarded": true}, {"id": "box", "rect": [370, 800, 980, 30], "editor": true}, {"id": "attach", "rect": [370, 840, 32, 32]}, {"id": "send", "rect": [1310, 840, 32, 32], "guarded": true}]}
+      ]}
+    ]},
+    "list_and_details": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "sidebar", "kind": "sidebar", "rect": [0, 100, 280, 700], "stops": [{"id": "home", "rect": [10, 110, 260, 32]}, {"id": "fold", "rect": [10, 150, 16, 20]}, {"id": "chat-a", "rect": [30, 146, 240, 32]}, {"id": "chat-b", "rect": [10, 186, 260, 32]}, {"id": "chat-c", "rect": [10, 226, 260, 32]}]},
+        {"id": "list-head", "kind": "list", "rect": [280, 0, 300, 90], "stops": [{"id": "search", "rect": [300, 40, 200, 30], "editor": true}, {"id": "new", "rect": [520, 40, 40, 30]}], "area": "list"},
+        {"id": "list", "kind": "list", "rect": [280, 90, 300, 810], "stops": [{"id": "row1", "rect": [290, 160, 280, 56]}, {"id": "row2", "rect": [290, 220, 280, 56]}, {"id": "row3", "rect": [290, 280, 280, 56]}, {"id": "row4", "rect": [290, 340, 280, 56]}, {"id": "row5", "rect": [290, 400, 280, 56]}], "area": "list"},
+        {"id": "detail", "kind": "content", "rect": [580, 0, 860, 900], "stops": [{"id": "done", "rect": [1300, 20, 80, 32]}, {"id": "delete", "rect": [1390, 20, 40, 32], "guarded": true}, {"id": "title", "rect": [600, 100, 800, 40]}, {"id": "notes", "rect": [600, 160, 800, 200], "editor": true}]}
+      ]}
+    ]},
+    "list_only": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "sidebar", "kind": "sidebar", "rect": [0, 100, 280, 700], "stops": [{"id": "home", "rect": [10, 110, 260, 32]}, {"id": "fold", "rect": [10, 150, 16, 20]}, {"id": "chat-a", "rect": [30, 146, 240, 32]}, {"id": "chat-b", "rect": [10, 186, 260, 32]}, {"id": "chat-c", "rect": [10, 226, 260, 32]}]},
+        {"id": "list-head", "kind": "list", "rect": [280, 0, 300, 90], "stops": [{"id": "search", "rect": [300, 40, 200, 30], "editor": true}, {"id": "new", "rect": [520, 40, 40, 30]}], "area": "list"},
+        {"id": "list", "kind": "list", "rect": [280, 90, 300, 810], "stops": [{"id": "row1", "rect": [290, 160, 280, 56]}, {"id": "row2", "rect": [290, 220, 280, 56]}, {"id": "row3", "rect": [290, 280, 280, 56]}, {"id": "row4", "rect": [290, 340, 280, 56]}, {"id": "row5", "rect": [290, 400, 280, 56]}], "area": "list"}
+      ]}
+    ]},
+    "dialog": {"layers": [
+      {"id": "page", "zones": []},
+      {"id": "dialog", "zones": [
+        {"id": "over", "kind": "content", "rect": [400, 200, 600, 300], "stops": [{"id": "remove", "rect": [880, 440, 100, 32], "guarded": true}, {"id": "cancel", "rect": [770, 440, 100, 32]}, {"id": "close", "rect": [950, 210, 32, 32]}]}
+      ]}
+    ]},
+    "dialog_only_guarded": {"layers": [
+      {"id": "page", "zones": []},
+      {"id": "dialog", "zones": [
+        {"id": "over", "kind": "content", "rect": [400, 200, 600, 300], "stops": [{"id": "remove", "rect": [880, 440, 100, 32], "guarded": true}]}
+      ]}
+    ]},
+    "tall_message": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "chat", "kind": "content", "rect": [0, 0, 800, 600], "stops": [{"id": "before", "rect": [0, -500, 700, 60]}, {"id": "long", "rect": [0, -400, 700, 1500]}, {"id": "after", "rect": [0, 1110, 700, 60]}], "more": {"up": true, "down": true}}
+      ]}
+    ]},
+    "text_between": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "doc", "kind": "content", "rect": [0, 0, 800, 600], "stops": [{"id": "top-link", "rect": [0, 560, 100, 20]}, {"id": "far-link", "rect": [0, 2400, 100, 20]}], "more": {"up": false, "down": true}}
+      ]}
+    ]},
+    "cards": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "cards", "kind": "content", "rect": [0, 0, 400, 800], "stops": [{"id": "card1", "rect": [8, 100, 330, 100]}, {"id": "more1", "rect": [350, 106, 28, 28]}, {"id": "card2", "rect": [8, 210, 330, 100]}, {"id": "more2", "rect": [350, 216, 28, 28]}, {"id": "card3", "rect": [8, 320, 330, 100]}, {"id": "more3", "rect": [350, 326, 28, 28]}]}
+      ]}
+    ]},
+    "picture_and_buttons": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "doc", "kind": "content", "rect": [0, 0, 800, 800], "stops": [{"id": "picture", "rect": [0, 0, 500, 400]}, {"id": "one", "rect": [520, 20, 100, 30]}, {"id": "two", "rect": [520, 60, 100, 30]}, {"id": "below", "rect": [0, 420, 100, 30]}]}
+      ]}
+    ]},
+    "new_card": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "sidebar", "kind": "sidebar", "rect": [0, 100, 280, 700], "stops": [{"id": "home", "rect": [10, 110, 260, 32]}, {"id": "fold", "rect": [10, 150, 16, 20]}, {"id": "chat-a", "rect": [30, 146, 240, 32]}, {"id": "chat-b", "rect": [10, 186, 260, 32]}, {"id": "chat-c", "rect": [10, 226, 260, 32]}]},
+        {"id": "chat", "kind": "content", "rect": [280, 60, 1160, 640], "stops": [{"id": "m1", "rect": [360, -380, 980, 60]}, {"id": "m2", "rect": [360, -300, 980, 60]}, {"id": "m3", "rect": [360, 80, 980, 60]}, {"id": "m3-copy", "rect": [370, 110, 24, 24], "parent": "m3"}, {"id": "m3-link", "rect": [420, 110, 80, 20], "parent": "m3"}, {"id": "m3-more", "rect": [370, 138, 24, 24], "parent": "m3"}, {"id": "m4", "rect": [360, 200, 980, 300]}, {"id": "m5", "rect": [360, 560, 980, 60]}], "more": {"up": true, "down": false}},
+        {"id": "dock", "kind": "input", "rect": [280, 700, 1160, 190], "stops": [{"id": "card-title", "rect": [380, 710, 200, 24]}, {"id": "deny", "rect": [1140, 750, 60, 32], "guarded": true}, {"id": "allow", "rect": [1210, 750, 60, 32], "guarded": true, "age": 200}, {"id": "box", "rect": [370, 800, 980, 30], "editor": true}, {"id": "attach", "rect": [370, 840, 32, 32]}, {"id": "send", "rect": [1310, 840, 32, 32], "guarded": true}]}
+      ]}
+    ]},
+    "settled_card": {"layers": [
+      {"id": "page", "zones": [
+        {"id": "sidebar", "kind": "sidebar", "rect": [0, 100, 280, 700], "stops": [{"id": "home", "rect": [10, 110, 260, 32]}, {"id": "fold", "rect": [10, 150, 16, 20]}, {"id": "chat-a", "rect": [30, 146, 240, 32]}, {"id": "chat-b", "rect": [10, 186, 260, 32]}, {"id": "chat-c", "rect": [10, 226, 260, 32]}]},
+        {"id": "chat", "kind": "content", "rect": [280, 60, 1160, 640], "stops": [{"id": "m1", "rect": [360, -380, 980, 60]}, {"id": "m2", "rect": [360, -300, 980, 60]}, {"id": "m3", "rect": [360, 80, 980, 60]}, {"id": "m3-copy", "rect": [370, 110, 24, 24], "parent": "m3"}, {"id": "m3-link", "rect": [420, 110, 80, 20], "parent": "m3"}, {"id": "m3-more", "rect": [370, 138, 24, 24], "parent": "m3"}, {"id": "m4", "rect": [360, 200, 980, 300]}, {"id": "m5", "rect": [360, 560, 980, 60]}], "more": {"up": true, "down": false}},
+        {"id": "dock", "kind": "input", "rect": [280, 700, 1160, 190], "stops": [{"id": "card-title", "rect": [380, 710, 200, 24]}, {"id": "deny", "rect": [1140, 750, 60, 32], "guarded": true}, {"id": "allow", "rect": [1210, 750, 60, 32], "guarded": true, "age": 1200}, {"id": "box", "rect": [370, 800, 980, 30], "editor": true}, {"id": "attach", "rect": [370, 840, 32, 32]}, {"id": "send", "rect": [1310, 840, 32, 32], "guarded": true}]}
+      ]}
+    ]},
+    "empty": {"layers": [
+      {"id": "page", "zones": []}
+    ]}
+  },
+  "steps": [
+    {"name": "Down goes to the next row", "layout": "conversation", "state": {"zone": "sidebar", "focus": "home", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "chat-a", "zone": "sidebar", "trail": []}},
+    {"name": "Down keeps to the column it is in", "layout": "conversation", "state": {"zone": "sidebar", "focus": "chat-a", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "chat-b"}},
+    {"name": "Up goes to the row before", "layout": "conversation", "state": {"zone": "sidebar", "focus": "chat-c", "by": "arrow"}, "key": "up", "expect": {"effect": "focus", "focus": "chat-b"}},
+    {"name": "Left walks along a row before it leaves the zone", "layout": "conversation", "state": {"zone": "sidebar", "focus": "chat-a", "by": "arrow"}, "key": "left", "expect": {"effect": "focus", "focus": "fold"}},
+    {"name": "Right walks along a row", "layout": "conversation", "state": {"zone": "sidebar", "focus": "fold", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "chat-a"}},
+    {"name": "Up at the top of everything stays", "layout": "conversation", "state": {"zone": "sidebar", "focus": "home", "by": "arrow"}, "key": "up", "expect": {"effect": "none", "focus": "home"}},
+    {"name": "Down at the end of the sidebar stays", "layout": "conversation", "state": {"zone": "sidebar", "focus": "chat-c", "by": "arrow"}, "key": "down", "expect": {"effect": "none", "focus": "chat-c"}},
+    {"name": "Left at the edge of the page stays", "layout": "conversation", "state": {"zone": "sidebar", "focus": "home", "by": "arrow"}, "key": "left", "expect": {"effect": "none", "focus": "home"}},
+    {"name": "Right leaves the sidebar for the row level with it", "layout": "conversation", "state": {"zone": "sidebar", "focus": "home", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "m3", "zone": "chat", "trail": ["sidebar"], "memory": {"sidebar": "home", "chat": "m3"}}},
+    {"name": "Right goes back to where the zone was left", "layout": "conversation", "state": {"zone": "sidebar", "focus": "home", "by": "arrow", "memory": {"chat": "m1"}}, "key": "right", "expect": {"effect": "focus", "focus": "m1", "zone": "chat"}},
+    {"name": "A zone is not entered on a guarded button even if it was left there", "layout": "conversation", "state": {"zone": "sidebar", "focus": "chat-c", "by": "arrow", "memory": {"dock": "allow", "chat": "gone"}}, "key": "right", "expect": {"effect": "focus", "focus": "m4", "zone": "chat"}},
+    {"name": "Left from a message returns to the sidebar row it came from", "layout": "conversation", "state": {"zone": "chat", "focus": "m4", "by": "arrow", "trail": ["sidebar"], "memory": {"sidebar": "chat-b"}}, "key": "left", "expect": {"effect": "focus", "focus": "chat-b", "zone": "sidebar", "trail": ["chat"]}},
+    {"name": "Up walks messages, not what is inside them", "layout": "conversation", "state": {"zone": "chat", "focus": "m4", "by": "arrow"}, "key": "up", "expect": {"effect": "focus", "focus": "m3"}},
+    {"name": "Down walks messages, not what is inside them", "layout": "conversation", "state": {"zone": "chat", "focus": "m3", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "m4"}},
+    {"name": "Right goes into a message", "layout": "conversation", "state": {"zone": "chat", "focus": "m3", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "m3-copy", "zone": "chat"}},
+    {"name": "Right walks along a message's buttons", "layout": "conversation", "state": {"zone": "chat", "focus": "m3-copy", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "m3-link"}},
+    {"name": "Down walks a message's rows", "layout": "conversation", "state": {"zone": "chat", "focus": "m3-copy", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "m3-more"}},
+    {"name": "Down past a message's last row goes to the next message", "layout": "conversation", "state": {"zone": "chat", "focus": "m3-more", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "m4"}},
+    {"name": "Up past a message's first row goes to the message before", "layout": "conversation", "state": {"zone": "chat", "focus": "m3-link", "by": "arrow"}, "key": "up", "expect": {"effect": "focus", "focus": "m2"}},
+    {"name": "Left at a message's first button returns to the message", "layout": "conversation", "state": {"zone": "chat", "focus": "m3-copy", "by": "arrow"}, "key": "left", "expect": {"effect": "focus", "focus": "m3"}},
+    {"name": "Back inside a message returns to the message", "layout": "conversation", "state": {"zone": "chat", "focus": "m3-link", "by": "arrow", "trail": ["sidebar"]}, "key": "back", "expect": {"effect": "focus", "focus": "m3", "zone": "chat", "trail": ["sidebar"]}},
+    {"name": "Right from a message with nothing in it goes on to the message box's zone", "layout": "conversation", "state": {"zone": "chat", "focus": "m5", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "card-title", "zone": "dock", "trail": ["chat"]}},
+    {"name": "Down past the last message enters the zone below", "layout": "conversation", "state": {"zone": "chat", "focus": "m5", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "card-title", "zone": "dock"}},
+    {"name": "Up at the first message asks for older ones", "layout": "conversation", "state": {"zone": "chat", "focus": "m1", "by": "arrow"}, "key": "up", "expect": {"effect": "scroll", "focus": "m1", "dir": "up"}},
+    {"name": "Up out of the box's zone lands on the last message", "layout": "conversation", "state": {"zone": "dock", "focus": "card-title", "by": "arrow"}, "key": "up", "expect": {"effect": "focus", "focus": "m5", "zone": "chat"}},
+    {"name": "The way back to the end is one step above the box", "layout": "conversation_scrolled_up", "state": {"zone": "dock", "focus": "card-title", "by": "arrow"}, "key": "up", "expect": {"effect": "focus", "focus": "to-end", "zone": "latest"}},
+    {"name": "and one step below the messages", "layout": "conversation_scrolled_up", "state": {"zone": "chat", "focus": "m5", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "to-end", "zone": "latest", "trail": []}},
+    {"name": "Down from it goes to the box's zone", "layout": "conversation_scrolled_up", "state": {"zone": "latest", "focus": "to-end", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "card-title", "zone": "dock", "trail": ["latest"]}},
+    {"name": "Confirm presses what is marked", "layout": "conversation", "state": {"zone": "sidebar", "focus": "chat-b", "by": "arrow"}, "key": "confirm", "expect": {"effect": "activate", "focus": "chat-b"}},
+    {"name": "Confirm on a field starts typing", "layout": "conversation", "state": {"zone": "dock", "focus": "box", "by": "arrow"}, "key": "confirm", "expect": {"effect": "edit", "focus": "box", "editing": true}},
+    {"name": "Arrows belong to the text while typing", "layout": "conversation", "state": {"zone": "dock", "focus": "box", "by": "arrow", "editing": true}, "key": "left", "expect": {"effect": "text", "focus": "box", "editing": true}},
+    {"name": "Up belongs to the text while typing", "layout": "conversation", "state": {"zone": "dock", "focus": "box", "by": "arrow", "editing": true}, "key": "up", "expect": {"effect": "text", "focus": "box", "editing": true}},
+    {"name": "Confirm ends typing and does not send", "layout": "conversation", "state": {"zone": "dock", "focus": "box", "by": "arrow", "editing": true}, "key": "confirm", "expect": {"effect": "end_edit", "focus": "box", "editing": false}},
+    {"name": "Back ends typing and goes nowhere", "layout": "conversation", "state": {"zone": "dock", "focus": "box", "by": "arrow", "editing": true, "trail": ["sidebar"]}, "key": "back", "expect": {"effect": "end_edit", "focus": "box", "editing": false, "zone": "dock", "trail": ["sidebar"]}},
+    {"name": "Down from the box reaches the row under it", "layout": "conversation", "state": {"zone": "dock", "focus": "box", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "attach"}},
+    {"name": "Send is reached by walking", "layout": "conversation", "state": {"zone": "dock", "focus": "attach", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "send", "by": "arrow"}},
+    {"name": "Send is pressed only where the arrows brought the ring", "layout": "conversation", "state": {"zone": "dock", "focus": "send", "by": "arrow"}, "key": "confirm", "expect": {"effect": "activate", "focus": "send"}},
+    {"name": "Approve reached with the arrows is pressed", "layout": "settled_card", "state": {"zone": "dock", "focus": "allow", "by": "arrow"}, "key": "confirm", "expect": {"effect": "activate", "focus": "allow"}},
+    {"name": "Approve on a card that has just appeared is not", "layout": "new_card", "state": {"zone": "dock", "focus": "allow", "by": "arrow"}, "key": "confirm", "expect": {"effect": "none", "why": "too_new", "focus": "allow"}},
+    {"name": "Approve under a ring the page put there is not pressed, only chosen", "layout": "settled_card", "state": {"zone": "dock", "focus": "allow", "by": "page"}, "key": "confirm", "expect": {"effect": "none", "why": "not_chosen", "focus": "allow", "by": "arrow"}},
+    {"name": "A button that is not guarded is pressed wherever the ring came from", "layout": "settled_card", "state": {"zone": "dock", "focus": "attach", "by": "page"}, "key": "confirm", "expect": {"effect": "activate", "focus": "attach"}},
+    {"name": "Confirm with the ring's place gone only puts the ring back", "layout": "conversation", "state": {"zone": "dock", "focus": "gone", "by": "arrow"}, "key": "confirm", "expect": {"effect": "focus", "focus": "box", "zone": "dock", "by": "page"}},
+    {"name": "An arrow with no ring yet shows it", "layout": "list_only", "state": {"zone": null, "focus": null}, "key": "down", "expect": {"effect": "focus", "focus": "row1", "zone": "list", "by": "page"}},
+    {"name": "Down from a list's head enters the list", "layout": "list_and_details", "state": {"zone": "list-head", "focus": "search", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "row1", "zone": "list", "trail": []}},
+    {"name": "Up from the first row enters the head", "layout": "list_and_details", "state": {"zone": "list", "focus": "row1", "by": "arrow"}, "key": "up", "expect": {"effect": "focus", "focus": "search", "zone": "list-head", "trail": []}},
+    {"name": "Right from a row goes to its details", "layout": "list_and_details", "state": {"zone": "list", "focus": "row4", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "notes", "zone": "detail", "trail": ["list"], "memory": {"list": "row4", "detail": "notes"}}},
+    {"name": "Back from the details returns to that row", "layout": "list_and_details", "state": {"zone": "detail", "focus": "title", "by": "arrow", "trail": ["sidebar", "list"], "memory": {"list": "row4", "sidebar": "home"}}, "key": "back", "expect": {"effect": "focus", "focus": "row4", "zone": "list", "trail": ["sidebar"], "by": "page"}},
+    {"name": "Back again returns to the sidebar", "layout": "list_and_details", "state": {"zone": "list", "focus": "row4", "by": "arrow", "trail": ["sidebar"], "memory": {"list": "row4", "sidebar": "home"}}, "key": "back", "expect": {"effect": "focus", "focus": "home", "zone": "sidebar", "trail": []}},
+    {"name": "Back with nowhere left on this page leaves it", "layout": "list_and_details", "state": {"zone": "sidebar", "focus": "home", "by": "arrow", "trail": []}, "key": "back", "expect": {"effect": "page_back", "focus": "home"}},
+    {"name": "Back passes over a zone that lost the stop it was left on", "layout": "list_and_details", "state": {"zone": "detail", "focus": "title", "by": "arrow", "trail": ["sidebar", "list"], "memory": {"list": "row9", "sidebar": "home"}}, "key": "back", "expect": {"effect": "focus", "focus": "home", "zone": "sidebar"}},
+    {"name": "Back passes over the head of the column the ring is in", "layout": "list_and_details", "state": {"zone": "list", "focus": "row2", "by": "arrow", "trail": ["sidebar", "list-head"], "memory": {"list-head": "new", "sidebar": "home"}}, "key": "back", "expect": {"effect": "focus", "focus": "home", "zone": "sidebar"}},
+    {"name": "A dialog starts on its first button that is not guarded", "layout": "dialog", "state": {"zone": null, "focus": null}, "key": "down", "expect": {"effect": "focus", "focus": "close", "zone": "over", "by": "page"}},
+    {"name": "Down inside a dialog", "layout": "dialog", "state": {"zone": "over", "focus": "close", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "remove"}},
+    {"name": "Left inside a dialog", "layout": "dialog", "state": {"zone": "over", "focus": "remove", "by": "arrow"}, "key": "left", "expect": {"effect": "focus", "focus": "cancel"}},
+    {"name": "Nothing behind a dialog can be reached", "layout": "dialog", "state": {"zone": "over", "focus": "cancel", "by": "arrow"}, "key": "left", "expect": {"effect": "none", "focus": "cancel"}},
+    {"name": "Back closes a dialog", "layout": "dialog", "state": {"zone": "over", "focus": "cancel", "by": "arrow", "trail": ["sidebar"]}, "key": "back", "expect": {"effect": "close_layer", "focus": "cancel", "trail": ["sidebar"]}},
+    {"name": "Back closes a dialog that has nothing safe to stand on", "layout": "dialog_only_guarded", "state": {"zone": null, "focus": null}, "key": "back", "expect": {"effect": "close_layer"}},
+    {"name": "A dialog with only a guarded button gives it no focus by itself", "layout": "dialog_only_guarded", "state": {"zone": null, "focus": null}, "key": "confirm", "expect": {"effect": "none", "focus": null}},
+    {"name": "A message taller than the screen is read down to its end first", "layout": "tall_message", "state": {"zone": "chat", "focus": "long", "by": "arrow"}, "key": "down", "expect": {"effect": "scroll", "dir": "down", "focus": "long"}},
+    {"name": "and up to its start", "layout": "tall_message", "state": {"zone": "chat", "focus": "long", "by": "arrow"}, "key": "up", "expect": {"effect": "scroll", "dir": "up", "focus": "long"}},
+    {"name": "Text with nothing to press in it is not jumped over", "layout": "text_between", "state": {"zone": "doc", "focus": "top-link", "by": "arrow"}, "key": "down", "expect": {"effect": "scroll", "dir": "down", "focus": "top-link"}},
+    {"name": "Back on an empty page leaves it", "layout": "empty", "state": {"zone": null, "focus": null}, "key": "back", "expect": {"effect": "page_back", "focus": null}},
+    {"name": "An arrow on an empty page does nothing", "layout": "empty", "state": {"zone": null, "focus": null}, "key": "right", "expect": {"effect": "none", "focus": null}},
+    {"name": "Down goes from card to card, past the small button at each one's side", "layout": "cards", "state": {"zone": "cards", "focus": "card1", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "card2"}},
+    {"name": "which Right reaches", "layout": "cards", "state": {"zone": "cards", "focus": "card2", "by": "arrow"}, "key": "right", "expect": {"effect": "focus", "focus": "more2"}},
+    {"name": "and Down from it keeps to the buttons", "layout": "cards", "state": {"zone": "cards", "focus": "more2", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "more3"}},
+    {"name": "Buttons beside something tall are walked one by one", "layout": "picture_and_buttons", "state": {"zone": "doc", "focus": "one", "by": "arrow"}, "key": "down", "expect": {"effect": "focus", "focus": "two"}}
+  ],
+  "presses": [
+    {"name": "One press counts once", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "up", "key": "confirm", "at": 80}], "counts": [true, false]},
+    {"name": "Holding confirm counts once", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "down", "key": "confirm", "at": 500, "repeat": true}, {"type": "down", "key": "confirm", "at": 533, "repeat": true}, {"type": "down", "key": "confirm", "at": 566, "repeat": true}, {"type": "down", "key": "confirm", "at": 599, "repeat": true}, {"type": "down", "key": "confirm", "at": 632, "repeat": true}, {"type": "up", "key": "confirm", "at": 700}], "counts": [true, false, false, false, false, false, false]},
+    {"name": "Holding confirm counts once on a remote that marks no repeats", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "down", "key": "confirm", "at": 500}, {"type": "down", "key": "confirm", "at": 533}, {"type": "up", "key": "confirm", "at": 560}], "counts": [true, false, false, false]},
+    {"name": "Holding confirm counts once on a remote that sends pairs", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "up", "key": "confirm", "at": 20}, {"type": "down", "key": "confirm", "at": 60}, {"type": "up", "key": "confirm", "at": 80}, {"type": "down", "key": "confirm", "at": 120}], "counts": [true, false, false, false, false]},
+    {"name": "Two presses count twice", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "up", "key": "confirm", "at": 80}, {"type": "down", "key": "confirm", "at": 300}], "counts": [true, false, true]},
+    {"name": "Holding Back goes back once", "events": [{"type": "down", "key": "back", "at": 0}, {"type": "down", "key": "back", "at": 500, "repeat": true}, {"type": "up", "key": "back", "at": 520}], "counts": [true, false, false]},
+    {"name": "Holding an arrow keeps moving", "events": [{"type": "down", "key": "down", "at": 0}, {"type": "down", "key": "down", "at": 500, "repeat": true}, {"type": "down", "key": "down", "at": 533, "repeat": true}], "counts": [true, true, true]},
+    {"name": "A lost key-up does not lock confirm", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "down", "key": "confirm", "at": 2000}], "counts": [true, true]},
+    {"name": "Leaving the window releases every key", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "blur", "key": "confirm", "at": 100}, {"type": "down", "key": "confirm", "at": 400}], "counts": [true, false, true]},
+    {"name": "One press that arrives as a key and from the controller counts once", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "down", "key": "confirm", "at": 16, "by": "pad"}, {"type": "up", "key": "confirm", "at": 70}, {"type": "up", "key": "confirm", "at": 90, "by": "pad"}], "counts": [true, false, false, false]},
+    {"name": "and the other way round", "events": [{"type": "down", "key": "down", "at": 0, "by": "pad"}, {"type": "down", "key": "down", "at": 12}, {"type": "up", "key": "down", "at": 60, "by": "pad"}, {"type": "up", "key": "down", "at": 70}], "counts": [true, false, false, false]},
+    {"name": "A direction held on both repeats at one pace", "events": [{"type": "down", "key": "down", "at": 0}, {"type": "down", "key": "down", "at": 10, "by": "pad"}, {"type": "down", "key": "down", "at": 450, "repeat": true}, {"type": "down", "key": "down", "at": 460, "repeat": true, "by": "pad"}, {"type": "down", "key": "down", "at": 483, "repeat": true}], "counts": [true, false, true, false, true]},
+    {"name": "A late second report of the same press is not another press", "events": [{"type": "down", "key": "back", "at": 0}, {"type": "up", "key": "back", "at": 40}, {"type": "down", "key": "back", "at": 100, "by": "pad"}], "counts": [true, false, false]},
+    {"name": "The controller counts again once the key is let go", "events": [{"type": "down", "key": "confirm", "at": 0}, {"type": "up", "key": "confirm", "at": 80}, {"type": "down", "key": "confirm", "at": 400, "by": "pad"}], "counts": [true, false, true]},
+    {"name": "Holding confirm on the controller counts once", "events": [{"type": "down", "key": "confirm", "at": 0, "by": "pad"}, {"type": "down", "key": "confirm", "at": 450, "repeat": true, "by": "pad"}, {"type": "down", "key": "confirm", "at": 560, "repeat": true, "by": "pad"}], "counts": [true, false, false]}
+  ],
+  "repairs": [
+    {"name": "An answered card's place goes to the nearest stop that is not guarded", "layout": "conversation", "state": {"zone": "dock", "focus": "old-allow", "by": "arrow", "trail": ["chat"]}, "last": [1210, 750, 60, 32], "expect": {"focus": "box", "zone": "dock", "by": "page"}},
+    {"name": "A deleted row's place goes to its neighbour", "layout": "list_only", "state": {"zone": "list", "focus": "row-gone", "by": "arrow"}, "last": [290, 230, 280, 56], "expect": {"focus": "row2", "zone": "list", "by": "page"}},
+    {"name": "A zone that is gone starts the page again", "layout": "conversation", "state": {"zone": "panel", "focus": "x", "by": "arrow"}, "last": [1300, 300, 80, 30], "expect": {"focus": "box", "zone": "dock", "by": "page"}}
+  ]
+}

@@ -40,6 +40,7 @@ import { useStore } from "../../lib/store";
 import { workspaceLabsSource } from "../../lib/labs-workspace";
 import { selectionAutofocusLabsSource } from "../../lib/labs-selection-autofocus";
 import { projectWorkspaceSource } from "../../lib/labs-project-workspace";
+import { remoteNavigationLabsSource } from "../../lib/labs-remote-navigation";
 import { directionOutlineLabsSource } from "../../lib/labs-direction-outline";
 import { selectionMenuLabsSource } from "../../lib/labs-selection-menu";
 import { meetingAutoJoinLabsSource } from "./labs-meeting-auto-join";
@@ -67,6 +68,7 @@ const graphNarrow = graphNarrowLabsSource();
 const workflowBars = workflowPhaseBarsLabsSource();
 const selectionAutofocus = selectionAutofocusLabsSource();
 const directionOutline = directionOutlineLabsSource();
+const remoteNavigation = remoteNavigationLabsSource();
 const meetingAutoJoin = meetingAutoJoinLabsSource();
 const onlineMeetings = onlineMeetingsLabsSource();
 
@@ -452,6 +454,7 @@ function LabCards({
     selection_menu: anchored("selection-menu-lab", form(selectionMenuLabsSource(manager), { fieldBadge: badge("selection_menu", "enabled") })),
     selection_autofocus: anchored("selection-autofocus-lab", form(selectionAutofocus)),
     direction_outline: anchored("direction-outline-lab", form(directionOutline)),
+    remote_navigation: anchored("remote-navigation-lab", form(remoteNavigation)),
   };
 
   if (!labCard) {
@@ -465,7 +468,7 @@ function LabCards({
 
   const categoryCards: Partial<Record<V2CategoryId, readonly (keyof typeof cards)[]>> = {
     appearance: ["rpg_role_icons", "visual_answers", "readable_work_rows", "graph_narrow"],
-    "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "extension_conversation", "task_detail_tabs", "verify_drawer"],
+    "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "extension_conversation", "task_detail_tabs", "verify_drawer", "remote_navigation"],
     assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "main_tray_exclude_directions", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["project_workspace", "kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],

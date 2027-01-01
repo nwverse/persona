@@ -3026,6 +3026,46 @@ nothing and draws the page as it always was, and Default puts it back.
 
 Checks: `web/src/lib/looks.test.ts`, `web/src/lib/plain-chat.test.ts`, `web/src/views/settings-v2/SettingsV2Shell.test.tsx`.
 
+## Remote control
+
+Settings › Labs › Remote control (`web/src/lib/remote-navigation.ts`, off by default, kept in this browser) lets six keys
+do everything: up, down, left, right, confirm and back. `web/src/remote-nav/` loads only while it is on.
+`app-after-render.ts` reads the switch, so the first screen carries nothing of it.
+
+- `model.ts` holds the rules as pure functions: a layout (zones of stops with their boxes), the current state and a key
+  give a new state and an effect. `spec/fixtures/remote-navigation/cases.json` is the shared set of cases for every client.
+- `dom.ts` reads the page into that layout from what it already has: `main`, `[data-sidebar-root]`, `[data-chat-dock]`,
+  `[data-side-panel]`, scrolling boxes, dialogs and menus. A new page needs no code of its own. A control that is drawn as a
+  plain `div` with a click handler is not a stop: give it a role.
+- `controller.ts` takes the keys first (window, capture), moves the ring and the DOM focus, and presses with `click()`.
+- `keys.ts` maps what remotes send: Enter (also on the number pad), Select, Accept; Escape, Backspace, BrowserBack, GoBack,
+  and the unnamed Back of webOS (461) and Tizen (10009).
+
+- `gamepad.ts` reads a game controller with the standard mapping: D-pad or left stick, the bottom face button for confirm,
+  the right one for back. It reads only while a controller is connected and the page is in front. A press that also arrives
+  as a key counts once (`press` in `model.ts`).
+- `android-back.ts` is for Android browsers, whose system Back reaches the page only as a step back in the history. While the
+  remote is in use, each thing Back would undo holds one entry on the overlay stack of `web/src/lib/back-close.ts`. The entries go
+  when the screen is touched. On every other system the history is untouched, and it is untouched everywhere with the
+  switch off (`web/e2e/remote/history.spec.ts`).
+
+Back undoes one thing: it ends typing, then closes the top layer, then leaves a message's own buttons, then returns to the
+zone before, and only then goes to the page before (`nav-stack.ts`). It closes a layer with an Escape marked `repeat`, which
+every overlay takes and ChatView's interrupt does not, so Back never stops a reply. While the mode is on, a plain Esc outside
+a field the user clicked or typed into is Back too: stop a reply with its Stop button.
+
+A field is marked first and opened with confirm. Confirm or Back ends the typing; neither sends. A field the user clicked,
+tabbed to or typed into belongs to the keyboard, with every key as before.
+
+Guarded buttons are every button of a waiting card, Send, and anything painted as destructive (`GUARDED` in `dom.ts`). The
+ring never lands on one by itself, a press counts only where an arrow brought it, and only once the button has been on
+screen for 800 ms. Holding confirm or back counts once.
+
+`web/e2e/remote/` walks the pages with these keys only, against `scripts/mock/mock_hub.py`:
+`npx playwright test -c e2e/remote/playwright.config.ts` after a build. `walk.spec.ts` checks that every visible button is
+reached and left again. The controller is played by made-up readings and Android's Back by a phone-sized Chromium; neither
+has been tried on a device yet.
+
 ## Labs
 
 Settings › Labs (#9877, #14468, `web/src/views/settings/Labs.tsx`) holds temporary experiments. It has its own untitled
