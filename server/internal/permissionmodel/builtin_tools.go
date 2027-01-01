@@ -215,6 +215,7 @@ var builtinWriteToolNames = []string{
 	"a2a_send",
 	"agent_archive",
 	"agent_autoname",
+	"agent_browser_fetch_download",
 	"agent_communication",
 	"agent_interrupt",
 	"agent_modes",
@@ -396,6 +397,7 @@ var builtinHighRiskToolNames = []struct {
 	name string
 	kind HighRiskKind
 }{
+	{"agent_browser_run", HighRiskNone},
 	{"browser_run", HighRiskNone},
 	{"cloud_host_action", HighRiskNone},
 	{"computer_run", HighRiskNone},

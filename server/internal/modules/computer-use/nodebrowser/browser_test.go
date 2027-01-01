@@ -299,6 +299,61 @@ func runBrowserSiteGuardScript(t *testing.T, scenario, script, policy string, si
 	return text, result
 }
 
+func runBrowserReadOnlyScript(t *testing.T, script string) (string, map[string]any) {
+	t.Helper()
+	node, err := osexec.LookPath("node")
+	if err != nil {
+		t.Skip("node is needed for the browser site guard harness")
+	}
+	harness, err := filepath.Abs(filepath.Join("testdata", "browser_site_guard.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "wrapped.js")
+	wrapped := browserScriptMode("agent-0123456789abcdef01234567-main", script, false, false, false, "", "",
+		"allowlist", []string{"https://allowed.example"}, scriptMode{readOnly: true})
+	if err := os.WriteFile(path, []byte(wrapped), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := osexec.Command(node, harness, path)
+	cmd.Env = append(os.Environ(), "PERSONA_BROWSER_SITE_SCENARIO=allow")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node harness: %v\n%s", err, out)
+	}
+	text, result := splitBrowserOutput(string(out))
+	if result == nil {
+		t.Fatalf("no result line:\n%s", out)
+	}
+	return text, result
+}
+
+func TestBrowserScriptReadOnlyRuntimeGate(t *testing.T) {
+	text, result := runBrowserReadOnlyScript(t, `const title = await page.title(); return { title: title, url: await page.url(), snapshot: await page.snapshot() };`)
+	value, ok := result["value"].(map[string]any)
+	if !ok || value["title"] != "Fake page" || value["url"] != "about:blank" || value["snapshot"] != "snapshot" || result["code"] != nil {
+		t.Fatalf("read-only positive result = %+v console=%q", result, text)
+	}
+	for _, script := range []string{
+		`await page.goto("https://allowed.example/"); return "ran";`,
+		`const m=['ev','aluate'].join(''); return await page[m]('1+1');`,
+		`const m='go'+'to'; await page[m]('https://allowed.example/'); return 'ran';`,
+		`await page.evaluate("() => 1"); return "ran";`,
+		`await page.reload(); return "ran";`,
+		`await page.click("@1"); return "ran";`,
+		`const fn = Reflect.get(page, 'goto'); await fn('https://allowed.example/'); return 'ran';`,
+		`const { goto } = page; await goto('https://allowed.example/'); return 'ran';`,
+		`const p = task.newPage(); return "ran";`,
+		`const l = page.locator("@1"); await l.click(); return "ran";`,
+		`await task.finish({ keep: [] }); return "ran";`,
+	} {
+		text, result := runBrowserReadOnlyScript(t, script)
+		if result["value"] == "ran" || result["code"] != "browser_read_only_denied" {
+			t.Fatalf("read-only script %q = %+v console=%q", script, result, text)
+		}
+	}
+}
+
 func TestBrowserScriptRefusesUndeclaredAndAllowsDeclaredSites(t *testing.T) {
 	text, result := runBrowserSiteGuardScript(t, "deny", `await page.goto("https://evil.example/settings"); return "should not run";`, "allowlist", []string{"https://allowed.example"})
 	if result["code"] != browsersite.CodeDenied || result["origin"] != "https://evil.example" {
@@ -717,7 +772,7 @@ func TestBrowserScriptLegacyHasNoSiteGuard(t *testing.T) {
 		t.Fatalf("legacy result = %v", result)
 	}
 	script := browserScript("legacy", "return 1", false, false, false, "", "", "legacy", nil)
-	if !strings.Contains(script, `__personaBrowserSiteInit("legacy", [], "legacy")`) {
+	if !strings.Contains(script, `__personaBrowserSiteInit("legacy", [], "legacy", false)`) {
 		t.Fatal("legacy policy does not reach the wrapper")
 	}
 }
