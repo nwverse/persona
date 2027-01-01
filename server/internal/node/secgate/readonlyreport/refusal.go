@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/modelhttp"
+
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -44,3 +46,16 @@ func VerifyPreparedStatus(ctx context.Context, thread string, call func(context.
 	}
 	return reply.Check()
 }
+
+// Channel authenticates the report server for a prepared Codex thread.
+type Channel struct{ token string }
+
+func NewChannel(token string) Channel { return Channel{token: token} }
+
+func (c Channel) Configure(params modelhttp.CodexConfigTree, binary, home string) {
+	AddThreadConfig(params, binary, home, c.token)
+}
+func (Channel) Verify(ctx context.Context, thread string, call func(context.Context, string, any, any) error, missing func(error) bool) error {
+	return VerifyPreparedStatus(ctx, thread, call, missing)
+}
+func (Channel) Refuse(message string) error { return ChannelRefusal(message) }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
@@ -28,17 +30,17 @@ func (n *Node) visualizationHTML(ctx context.Context, sessionID, itemID string) 
 	if it.Visualization == nil {
 		return "", fmt.Errorf("no visualization %s in session %s", itemID, sessionID)
 	}
-	src, _ := n.codexSource(sessionID)
+	src, _ := n.codexPool.Source(sessionID)
 	if page, ok := transcript.OrcaVisualFile(it.Visualization.Path); ok {
 		parent, _, _ := strings.Cut(sessionID, subagentSep)
-		return orcahost.ReadVisual(ctx, orcaClient(), orca.ChatOf(n.orcaChatSessions(), orcaBookPath(), parent, src.thread), page, filelocal.PreviewSessionImage)
+		return orcahost.ReadVisual(ctx, orcaClient(), orca.ChatOf(n.orcaChatSessions(), orcaBookPath(), parent, src.Thread()), page, filelocal.PreviewSessionImage)
 	}
 	if !f.Meta().Codex {
 		return secgate.ReadClaude(f.Where(), sessionID, it.Visualization.Path)
 	}
-	home, ownerID := n.codexHome(), cmp.Or(src.thread, sessionID)
+	home, ownerID := n.codexHome(), cmp.Or(src.Thread(), sessionID)
 	if n.sessionScope == nil {
-		home = cmp.Or(src.home, n.legacyCodexHome())
+		home = cmp.Or(src.Home(), n.identityReader().LegacyHome())
 	}
-	return secgate.ReadCodex(home, ownerID, mainThread(home, ownerID), it.Visualization.Path, validID)
+	return secgate.ReadCodex(home, ownerID, codexhistory.MainThread(home, ownerID), it.Visualization.Path, validID)
 }

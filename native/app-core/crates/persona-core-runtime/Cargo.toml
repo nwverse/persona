@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 test-support = []
+android-attribution = []
 
 [dependencies]
 persona-core.workspace = true

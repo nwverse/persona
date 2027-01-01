@@ -34,6 +34,18 @@ export function alignContiguousTailStart(items: readonly TranscriptItem[], begin
   return start;
 }
 
+export interface PackedTranscriptCache {
+  readonly local: string;
+  readonly itemsJson?: string;
+}
+
+/** Prepare both stores on the same worker. Never send a second full item graph from the UI thread. */
+export function packTranscriptCaches(snapshot: TranscriptSnapshot): PackedTranscriptCache {
+  const local = boundedTranscriptCache(snapshot);
+  if (snapshot.items.some((item: TranscriptItem): boolean => item.seq > snapshot.covered)) return { local };
+  return { local, itemsJson: JSON.stringify(snapshot.items) };
+}
+
 /** Cache a complete suffix only; a partial message must never look like a final answer. */
 export function boundedTranscriptCache(snapshot: TranscriptSnapshot): string {
   const all = snapshot.items;

@@ -84,7 +84,7 @@ func supervise(e *env, args []string) error {
 			defer wg.Done()
 			keepRunning(ctx, logger, "node", nodeRestart, func() *exec.Cmd {
 				cmd := exec.Command(e.nodeBin(), "node", "--attach", "--supervised")
-				cmd.Env, cmd.Stderr = vars, nlog
+				cmd.Env, cmd.Stderr = vars, childStderr{nlog}
 				return cmd
 			})
 		}()
@@ -97,7 +97,7 @@ func supervise(e *env, args []string) error {
 		defer wg.Done()
 		keepRunning(ctx, logger, "persona-link", linkRestart, func() *exec.Cmd {
 			cmd := exec.Command(e.binPath(), "run", "--log", e.logPath())
-			cmd.Env, cmd.Stderr = vars, slog // its log goes to link.log; what reaches stderr is a crash
+			cmd.Env, cmd.Stderr = vars, childStderr{slog} // its log goes to link.log; what reaches stderr is a crash
 			return cmd
 		})
 	}()

@@ -80,7 +80,7 @@ class OCITests(unittest.TestCase):
         self.assertEqual(len(obj["layers"]), 1)
         self.assertEqual(obj["layers"][0]["mediaType"], "application/vnd.persona.extension.package.v1+gzip")
         self.assertEqual(obj["layers"][0]["annotations"]["org.opencontainers.image.title"], "demo-1.2.3.tar.gz")
-        self.assertEqual(obj["annotations"]["org.opencontainers.image.source"], "https://github.com/nwverse/persona-extensions")
+        self.assertEqual(obj["annotations"]["org.opencontainers.image.source"], "https://github.com/nwverse/persona")
 
     def test_publish_and_rerun_do_not_write_existing_tag(self):
         first = self.client.push_once("demo", "1.2.3", b"archive")
@@ -124,10 +124,26 @@ class OCITests(unittest.TestCase):
         token_request = self.server.calls[0]
         self.assertNotIn("Authorization", token_request[2])
         self.assertEqual(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(token_request[1]).query))["scope"],
-                         "repository:nwverse/persona-extensions/demo:pull")
+                         "repository:nwverse/persona/extensions/demo:pull")
         self.server.blobs[obj["layers"][0]["digest"]] = b"corrupt"
         with self.assertRaisesRegex(ValueError, "checksum"):
             oci.verify_package(anon, "demo", "1.2.3", package)
+
+    def test_legacy_oci_namespace_verifies_historical_package_descriptors(self):
+        archive = b"legacy archive"
+        legacy_obj = oci.manifest("demo", "1.0.0", oci.digest(archive), len(archive), source=oci.LEGACY_SOURCE)
+        data = oci.manifest_bytes(legacy_obj)
+        ref = oci.digest(data)
+        self.server.blobs.update({oci.digest(archive): archive, oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+        self.server.manifests[ref] = data
+        package = {"url": oci.package_url("demo", ref, prefix=oci.LEGACY_PREFIX),
+                   "sha256": oci.digest(archive)[7:], "size": len(archive)}
+        legacy_client = oci.Registry(oci.repository("demo", prefix=oci.LEGACY_PREFIX), transport=self.server)
+        self.assertEqual(oci.verify_package(legacy_client, "demo", "1.0.0", package), ref)
+        # Registry client bound to the new namespace must reject a legacy package URL (and vice versa).
+        new_client = oci.Registry(oci.repository("demo"), transport=self.server)
+        with self.assertRaisesRegex(ValueError, "differs from registry client"):
+            oci.verify_package(new_client, "demo", "1.0.0", package)
 
     def test_private_package_fails_anonymous_gate(self):
         self.server.failure = 403

@@ -1,0 +1,232 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "offer_initial",
+      "valid": true,
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+      }
+    },
+    {
+      "name": "answer_followup",
+      "valid": true,
+      "payload": {
+        "version": 1,
+        "kind": "answer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 2,
+        "sdp": "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+      }
+    },
+    {
+      "name": "trickle_candidate",
+      "valid": true,
+      "payload": {
+        "version": 1,
+        "kind": "candidate",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 3,
+        "candidate": {
+          "candidate": "candidate:1 1 udp 2122260223 127.0.0.1 54400 typ host",
+          "sdp_mid": "0",
+          "sdp_mline_index": 0
+        }
+      }
+    },
+    {
+      "name": "degrade_capability_absent",
+      "valid": true,
+      "payload": {
+        "version": 1,
+        "kind": "degrade",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 4,
+        "degrade": {
+          "reason": "capability_absent"
+        }
+      }
+    },
+    {
+      "name": "degrade_ice_timeout",
+      "valid": true,
+      "payload": {
+        "version": 1,
+        "kind": "degrade",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 2,
+        "generation": 1,
+        "degrade": {
+          "reason": "ice_timeout",
+          "detail": "no candidate pair within timeout"
+        }
+      }
+    },
+    {
+      "name": "future_additive_field_ignored",
+      "valid": true,
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n",
+        "future_field": {
+          "nested": true
+        }
+      }
+    },
+    {
+      "name": "wrong_version",
+      "valid": false,
+      "error": "unsupported signaling version",
+      "payload": {
+        "version": 2,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      }
+    },
+    {
+      "name": "missing_session",
+      "valid": false,
+      "error": "session is required",
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      }
+    },
+    {
+      "name": "missing_tab",
+      "valid": false,
+      "error": "tab is required",
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      }
+    },
+    {
+      "name": "invalid_session_character",
+      "valid": false,
+      "error": "session contains an invalid character",
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1/../../x",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      }
+    },
+    {
+      "name": "zero_epoch",
+      "valid": false,
+      "error": "epoch and generation must be positive",
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 0,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      }
+    },
+    {
+      "name": "zero_generation",
+      "valid": false,
+      "error": "epoch and generation must be positive",
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 0,
+        "sdp": "v=0\r\n"
+      }
+    },
+    {
+      "name": "unknown_kind",
+      "valid": false,
+      "error": "unknown signaling kind",
+      "payload": {
+        "version": 1,
+        "kind": "bye",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1
+      }
+    },
+    {
+      "name": "offer_without_sdp",
+      "valid": false,
+      "error": "offer requires sdp",
+      "payload": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1
+      }
+    },
+    {
+      "name": "candidate_without_candidate",
+      "valid": false,
+      "error": "candidate requires candidate",
+      "payload": {
+        "version": 1,
+        "kind": "candidate",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1
+      }
+    },
+    {
+      "name": "degrade_unknown_reason",
+      "valid": false,
+      "error": "unknown fallback reason",
+      "payload": {
+        "version": 1,
+        "kind": "degrade",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "degrade": {
+          "reason": "nonsense"
+        }
+      }
+    }
+  ]
+}

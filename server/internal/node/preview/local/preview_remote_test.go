@@ -1,6 +1,7 @@
 package local
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/netaddr"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/streams"
 )
 
 func TestRemoteTopErrorPolicy(t *testing.T) {
@@ -90,8 +92,8 @@ func TestOpenPreviewURLValidation(t *testing.T) {
 }
 
 func TestRemoteBrowserProfileAndArgs(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	base := filepath.Join(cache, "persona", "remote-browser")
+	_, stateRoot := remoteStateEnv(t)
+	base := filepath.Join(stateRoot, "remote-browser")
 	wantStrict := filepath.Join(base, "strict")
 	wantPrivate := filepath.Join(base, "private-allowed")
 	if dir, err := remoteProfileDir(false); err != nil || dir != wantStrict {
@@ -207,8 +209,8 @@ func TestRemoteBrowserProfileAndArgs(t *testing.T) {
 // profile lock cannot make one policy's running browser block the other; both start concurrently without a lock
 // conflict.
 func TestRemoteProfilePoliciesAreSeparateAndConcurrent(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	base := filepath.Join(cache, "persona", "remote-browser")
+	_, stateRoot := remoteStateEnv(t)
+	base := filepath.Join(stateRoot, "remote-browser")
 	strictDir, err := remoteProfileDir(false)
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +302,7 @@ func TestRemoteProfilePoliciesAreSeparateAndConcurrent(t *testing.T) {
 // The per-instance proxy credential stays out of the browser's arguments: --proxy-server names only the loopback
 // address and the tab answers the proxy's Basic challenge over CDP.
 func TestRemoteProxyCredentialsStayOutOfBrowserArgs(t *testing.T) {
-	cacheEnv(t, true)
+	remoteStateEnv(t)
 	for _, allowPrivate := range []bool{false, true} {
 		profile, proxy, args, err := prepareRemoteBrowser(allowPrivate)
 		if err != nil {
@@ -316,7 +318,7 @@ func TestRemoteProxyCredentialsStayOutOfBrowserArgs(t *testing.T) {
 		if !strings.Contains(joined, " --proxy-server=http://"+proxy.addr()+" ") {
 			t.Fatalf("--proxy-server must be the bare loopback address (allowPrivate=%v): %v", allowPrivate, args)
 		}
-		if !strings.Contains(joined, " --user-data-dir="+profile+" ") {
+		if !strings.Contains(joined, " --user-data-dir="+profile.Dir+" ") {
 			t.Fatalf("--user-data-dir must be the policy profile (allowPrivate=%v): %v", allowPrivate, args)
 		}
 		proxy.close()
@@ -413,4 +415,141 @@ func TestRemoteHostLimitsAreIndependent(t *testing.T) {
 	if private.remote == nil || private.remote.allowPrivate != true || remote.remote.allowPrivate != false {
 		t.Fatalf("each remote host fixes its own private-network policy")
 	}
+}
+
+// newRemoteOpenTestBrowser returns a previewBrowser backed by a minimal in-memory CDP responder, enough for
+// preview.open URL mode to create one tab without starting Chromium.
+func newRemoteOpenTestBrowser(t *testing.T, extraStop func()) *previewBrowser {
+	t.Helper()
+	toClientR, toClientW := io.Pipe()
+	fromClientR, fromClientW := io.Pipe()
+	cdp := newCDPConn(toClientR, fromClientW, nil)
+	go func() {
+		br := bufio.NewReader(fromClientR)
+		for {
+			line, err := readCDPMessage(br)
+			if err != nil {
+				return
+			}
+			var msg struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &msg) != nil || msg.ID == 0 {
+				continue
+			}
+			var result any = map[string]any{}
+			switch msg.Method {
+			case "Target.createTarget":
+				result = map[string]any{"targetId": "target-1"}
+			case "Target.attachToTarget":
+				result = map[string]any{"sessionId": "session-1"}
+			case "Browser.getVersion":
+				result = map[string]any{"userAgent": "HeadlessChrome/131"}
+			case "Page.getFrameTree":
+				result = map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "frame-1"}}}
+			}
+			reply, err := json.Marshal(map[string]any{"id": msg.ID, "result": result})
+			if err != nil {
+				return
+			}
+			if _, err := toClientW.Write(append(reply, 0)); err != nil {
+				return
+			}
+		}
+	}()
+	exited := make(chan struct{})
+	var stopOnce sync.Once
+	closeAll := func() {
+		_ = fromClientR.Close()
+		_ = fromClientW.Close()
+		_ = toClientR.Close()
+		_ = toClientW.Close()
+		select {
+		case <-exited:
+		default:
+			close(exited)
+		}
+		if extraStop != nil {
+			extraStop()
+		}
+	}
+	b := &previewBrowser{
+		name:    "Remote Chrome 131",
+		cdp:     cdp,
+		exited:  exited,
+		pages:   map[string]*previewTab{},
+		targets: map[string]*previewTab{},
+	}
+	b.stop = func() { stopOnce.Do(closeAll) }
+	t.Cleanup(func() { stopOnce.Do(closeAll) })
+	return b
+}
+
+// preview.open URL mode reports ephemeral_profile true when no durable user state folder exists, and omits the field
+// for a durable profile.
+func TestOpenPreviewRemoteReportsEphemeralProfile(t *testing.T) {
+	openRemote := func(t *testing.T) map[string]any {
+		t.Helper()
+		bin := filepath.Join(t.TempDir(), "fake-chrome")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(previewBrowserEnv, bin)
+		oldProcess := startRemoteBrowserProcessFn
+		t.Cleanup(func() { startRemoteBrowserProcessFn = oldProcess })
+		var gotArgs []string
+		startRemoteBrowserProcessFn = func(_ context.Context, _ browserBin, args []string, extraStop func()) (*previewBrowser, error) {
+			gotArgs = append([]string(nil), args...)
+			return newRemoteOpenTestBrowser(t, extraStop), nil
+		}
+		mux := streams.New(func(string, any) error { return nil })
+		remote := NewRemoteHost(false)
+		t.Cleanup(func() {
+			remote.Close()
+			mux.CloseAll()
+		})
+		resp, err := OpenPreview(context.Background(), json.RawMessage(`{"id":"s1","url":"https://example.com/"}`), mux, noopPreviewLog, nil, &remote, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := " " + strings.Join(gotArgs, " ") + " "
+		if !strings.Contains(joined, " --user-data-dir=") {
+			t.Fatalf("remote browser args missing --user-data-dir: %v", gotArgs)
+		}
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	t.Run("ephemeral without durable state folder", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_STATE_HOME", "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		out := openRemote(t)
+		if out["ephemeral_profile"] != true {
+			t.Fatalf("preview.open response = %#v, want ephemeral_profile true", out)
+		}
+		if out["browser"] != "Remote Chrome 131" || out["mode"] != "url" {
+			t.Fatalf("preview.open response = %#v", out)
+		}
+	})
+
+	t.Run("durable state folder omits ephemeral_profile", func(t *testing.T) {
+		remoteStateEnv(t)
+		out := openRemote(t)
+		if v, ok := out["ephemeral_profile"]; ok {
+			t.Fatalf("preview.open response = %#v, want ephemeral_profile omitted, got %v", out, v)
+		}
+		if out["mode"] != "url" {
+			t.Fatalf("preview.open response = %#v", out)
+		}
+	})
 }

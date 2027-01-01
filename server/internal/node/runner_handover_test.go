@@ -66,7 +66,7 @@ func exitHot(t *testing.T, f *cliFixture, updateID string) {
 		t.Fatalf("the hand-over refused %d conversations", len(stop))
 	}
 	ArmRunnerHandover(updateID)
-	f.n.handsOn.End(residentEnd{}, keeperStopGrace, keeperKillWait)
+	f.n.processes.Resident().End(residentEnd{}, keeperStopGrace, keeperKillWait)
 }
 
 func deltaHellos(f *cliFixture) int {

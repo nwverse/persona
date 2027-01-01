@@ -165,6 +165,7 @@ func TestScheduledTodoSnapshotMapsEvidence(t *testing.T) {
 	}
 	h.todo = todo
 	c := New(h, WithTestPorts(), WithTodoBook(h))
+	c.lastTurnFn = h.LastTurnItems
 	task := Task{ID: "todo-1", MachineID: "server", SessionID: "check", RunMachineID: "server", RunSessionID: "check"}
 	snap, ok := c.scheduledTodoSnapshot(context.Background(), task, ScheduleRun{
 		MachineID: "server", SessionID: "check",
@@ -197,6 +198,7 @@ func TestScheduledTodoSnapshotMarksUnreadableAgents(t *testing.T) {
 	}
 	h.todo = evidenceTodo{agents: []ScheduledTodoAgent{evidenceAgent{machine: "box", sid: "worker"}}, sv: evidenceSupervision{}}
 	c := New(h, WithTestPorts(), WithTodoBook(h))
+	c.lastTurnFn = h.LastTurnItems
 	snap, _ := c.scheduledTodoSnapshot(context.Background(), Task{ID: "todo-1"}, ScheduleRun{})
 	key := EvidenceHash([2]string{"box", "worker"})
 	if !snap.Unknown || !snap.Unreadable[key] {
@@ -218,6 +220,7 @@ func TestScheduledTodoSnapshotOriginsReadFailureMarksEveryAgent(t *testing.T) {
 		evidenceAgent{machine: "other-box", sid: "replacement"},
 	}, sv: evidenceSupervision{}}
 	c := New(h, WithTestPorts(), WithTodoBook(h))
+	c.lastTurnFn = h.LastTurnItems
 	snap, active := c.scheduledTodoSnapshot(context.Background(), Task{ID: "todo-1"}, ScheduleRun{})
 	if !active {
 		t.Fatal("the snapshot is still active when origins could not be read")
@@ -247,6 +250,7 @@ func TestScheduledTodoSnapshotHashesNULAnswer(t *testing.T) {
 		}}
 	h.todo = evidenceTodo{agents: []ScheduledTodoAgent{evidenceAgent{machine: "box", sid: "worker"}}, sv: evidenceSupervision{}}
 	c := New(h, WithTestPorts(), WithTodoBook(h))
+	c.lastTurnFn = h.LastTurnItems
 	snap, _ := c.scheduledTodoSnapshot(context.Background(), Task{ID: "todo-1"}, ScheduleRun{})
 	for key := range snap.Answers {
 		if key == "" || stringsContainsNUL(key) {
@@ -278,6 +282,7 @@ func TestAskAfterUsesExpectMinutesFloorAndOverride(t *testing.T) {
 	h := &evidenceHost{}
 	h.todo = evidenceTodo{sv: evidenceSupervision{}}
 	c := New(h, WithTestPorts(), WithTodoBook(h))
+	c.lastTurnFn = h.LastTurnItems
 	if got := c.askAfter(h.todo); got != supervisepure.SpinAfter(90) || got != 135*time.Minute {
 		t.Fatalf("expect-minutes floor = %v, want %v", got, 135*time.Minute)
 	}
@@ -285,5 +290,19 @@ func TestAskAfterUsesExpectMinutesFloorAndOverride(t *testing.T) {
 	h.override = 7 * time.Minute
 	if got := c.askAfter(h.todo); got != 7*time.Minute {
 		t.Fatalf("configured override = %v, want 7m", got)
+	}
+}
+
+func TestSunkHelpersSameTurnAndSessionUUID(t *testing.T) {
+	base := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	if !sameTurn(proto.Session{UpdatedAt: base.Add(1500 * time.Millisecond)}, base) {
+		t.Fatal("expected within 2s to count as same turn")
+	}
+	if sameTurn(proto.Session{UpdatedAt: base.Add(2 * time.Second)}, base) {
+		t.Fatal("expected exact 2s boundary not to count as same turn")
+	}
+	id := newSessionUUID()
+	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
+		t.Fatalf("newSessionUUID = %q, want UUID-shaped 36-char string", id)
 	}
 }

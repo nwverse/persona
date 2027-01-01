@@ -278,7 +278,7 @@ func readQuickMeta(path string, st os.FileInfo) quickMeta {
 // the node's zst opener, prompt-title helper and Codex context-sample carryover.
 func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	got := transcripttail.ReadQuickMetaSince(path, st, prev.toTail(), transcripttail.ReadHooks{
-		OpenZst:           codexRolloutReader,
+		OpenZst:           transcript.OpenRollout,
 		PromptTitle:       promptTitle,
 		CarryCodexContext: codexhistory.CarryContextSample,
 	})
@@ -502,8 +502,8 @@ const codexStaleWorking = 30 * time.Second
 func (n *Node) codexTurnOverIn(id string, now time.Time, pass *listRound) bool {
 	// Paginated history can contain only older completed turns while a continuation runs. The live owner's
 	// cached observation wins even when this node joined after turn/started and has not observed a turn ID.
-	if _, thread, err := n.codexOwner(id); err == nil &&
-		(thread.status == proto.StatusWorking || thread.status == proto.StatusBlocked) {
+	if _, thread, err := n.codexPool.Owner(id); err == nil &&
+		(thread.Status() == proto.StatusWorking || thread.Status() == proto.StatusBlocked) {
 		return false
 	}
 	p := n.transcriptPathIn(id, pass)
@@ -585,4 +585,15 @@ func promptTitle(first string) string {
 		r = append(r[:40], '…')
 	}
 	return string(r)
+}
+
+// forgetMeta has the next look at the transcript at path read what was written since the last read, even within
+// metaMinInterval.
+func (n *Node) forgetMeta(path string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if m, ok := n.transcriptMetaCache.Metas().Get(path); ok {
+		m.readAt = time.Time{}
+		n.transcriptMetaCache.Metas().Put(path, m)
+	}
 }

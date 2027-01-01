@@ -12,6 +12,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/node/usagezst"
 	"golang.org/x/text/unicode/norm"
@@ -89,7 +91,7 @@ func FileMayMatch(ctx context.Context, path string, pf *Prefilter) bool {
 	defer f.Close()
 	var r io.Reader = f
 	if usagezst.IsZst(path) {
-		zr, closeZst, err := usagezst.NewReader(f)
+		zr, closeZst, err := transcript.NewZstdReader(f)
 		if err != nil {
 			return true
 		}

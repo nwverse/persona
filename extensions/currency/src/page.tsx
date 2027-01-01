@@ -37,12 +37,18 @@ function fields(values: unknown): Readonly<Record<string, unknown>> {
   if (!values || typeof values !== "object" || Array.isArray(values)) return {};
   return values as Readonly<Record<string, unknown>>;
 }
+function carryCurrencyAmount(value: string): string {
+  try { return amount(value); } catch { return initialState.amount; }
+}
+function carryUnitAmount(value: string, from: string, to: string, d: Dimension): string {
+  try { return unitConversion(value, from, to, d).amount; } catch { return initialState.amount; }
+}
 export function transition(state: PageState, id: string, values: unknown = {}): PageState {
   const f = fields(values);
   if (id.startsWith("mode:")) {
     const mode = id.slice(5) === "units" ? "units" : "currency";
-    if (mode === "currency") return { mode, amount: state.amount, from: "USD", to: "CNY", dimension: "length", converted: false };
-    return { mode, amount: state.amount, from: "km", to: "mi", dimension: "length", converted: false };
+    if (mode === "currency") return { mode, amount: carryCurrencyAmount(state.amount), from: "USD", to: "CNY", dimension: "length", converted: false };
+    return { mode, amount: carryUnitAmount(state.amount, "km", "mi", "length"), from: "km", to: "mi", dimension: "length", converted: false };
   }
   if (id === "tab") {
     const selected = f.tab === "units" ? "units" : f.tab === "currency" ? "currency" : state.mode;
@@ -58,7 +64,8 @@ export function transition(state: PageState, id: string, values: unknown = {}): 
   if (id.startsWith("dimension:")) {
     try {
       const d = dimension(id.slice("dimension:".length)), options = { length: ["km", "mi"], mass: ["kg", "lb"], temperature: ["°C", "°F"], volume: ["L", "US gal"], area: ["m²", "ft²"], speed: ["km/h", "mph"], duration: ["min", "h"], data: ["MiB", "MB"] } as const;
-      return { mode: "units", amount: state.amount, from: options[d][0], to: options[d][1], dimension: d, converted: false };
+      const [from, to] = options[d];
+      return { mode: "units", amount: carryUnitAmount(state.amount, from, to, d), from, to, dimension: d, converted: false };
     } catch { return state; }
   }
   return state;

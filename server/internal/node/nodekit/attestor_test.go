@@ -100,3 +100,77 @@ func TestCodexAttestor(t *testing.T) {
 		})
 	}
 }
+
+func TestAttestRetryOnlyBoundOwner(t *testing.T) {
+	for _, tool := range []string{"a2a_send", "dispatch_start", "task_spawn"} {
+		for _, want := range []string{"prompting", "missing", "replaced", "between-reads", "unrecognized"} {
+			t.Run(tool+"/"+want, func(t *testing.T) {
+				reads, marks, mark := 0, 0, "initial"
+				owner := Claude("caller", nil, func() string {
+					reads++
+					if want == "unrecognized" {
+						return "future"
+					}
+					if reads == 1 || want == "missing" {
+						return ""
+					}
+					if want == "replaced" {
+						mark = "new"
+					}
+					return "default"
+				}, func() string {
+					marks++
+					// Each observation checks the generation before and after reading the mode.
+					if want == "between-reads" && marks > 2 {
+						return "replacement"
+					}
+					return mark
+				}, nil)
+				ancestor := Claude("caller", nil, func() string { t.Fatal("ancestor consulted"); return proto.ModeBypass }, func() string { return "other" }, nil)
+				proof := (Owners{2: owner, 1: ancestor}).Proof([]int{3, 2, 1}, "caller", tool, json.RawMessage("{}"))
+				if (want == "prompting") != proof.Valid() || proof.Valid() && proof.Class != want || reads != 2 && !(want == "unrecognized" && reads == 1) {
+					t.Fatalf("proof=%+v reads=%d", proof, reads)
+				}
+			})
+		}
+	}
+}
+
+func TestAttestRuntimeRetry(t *testing.T) {
+	for _, name := range []string{"same turn", "next turn", "worker", "conflicting worker"} {
+		t.Run(name, func(t *testing.T) {
+			reads := 0
+			var owner Attestor
+			if name == "worker" || name == "conflicting worker" {
+				owner = Antigravity("caller", "worker", 0, func() (string, string, bool, bool) {
+					reads++
+					if reads == 1 {
+						return "", proto.ModeDefault, false, true
+					}
+					if name == "conflicting worker" {
+						return proto.ModeBypass, proto.ModeDefault, false, true
+					}
+					return proto.ModeDefault, proto.ModeDefault, false, true
+				})
+			} else {
+				p := ConfirmThread("caller", "thread", proto.ModeDefault, "untrusted", "workspaceWrite", json.RawMessage(`"untrusted"`), "workspaceWrite")
+				owner = Codex("start", func(int) string { return "start" }, func() (CodexPolicy, string, string, string, bool) {
+					reads++
+					turn := "original"
+					if name == "next turn" && reads == 2 {
+						turn = "new"
+					}
+					p.StartTurn("thread", turn, "inProgress", proto.ModeDefault, map[string]any{"approvalPolicy": "untrusted", "sandboxPolicy": map[string]any{"type": "workspaceWrite"}})
+					if reads == 1 {
+						return p, "thread", turn, "", false
+					}
+					return p, "thread", turn, proto.ModeDefault, true
+				})
+			}
+			p := (Owners{42: owner}).Proof([]int{42}, "caller", "dispatch_start", json.RawMessage("{}"))
+			if reads != 2 || p.Valid() != (name == "worker" || name == "same turn") || p.Valid() && p.Class != "prompting" {
+				t.Fatalf("reads=%d proof=%+v", reads, p)
+			}
+		})
+	}
+}

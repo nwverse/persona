@@ -26,12 +26,20 @@ type noReportChannelHub struct {
 	startHost string
 	// readonlyChannelVerified, when non-nil, is returned as readonly_report_channel_verified on session.start.
 	readonlyChannelVerified *bool
+	// failing is the computer whose launchers fail their health check. Empty: none was told to.
+	failing string
 }
 
 func (h *noReportChannelHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
 	switch p.Method {
 	case "node.info":
 		return json.Marshal(proto.NodeInfo{Executable: h.nodeExec})
+	case assistantwire.DeviceLaunchersCheck:
+		if h.failing != "" {
+			return json.Marshal(proto.LauncherCheck{OK: p.Device != h.failing, Error: "503 upstream unavailable"})
+		}
+	case "fs.stat": // asked when a task gets its computer only after planning
+		return json.RawMessage(`{"stats":[{"path":"/code/app","kind":"dir"}]}`), nil
 	case assistantwire.DeviceLaunchersList:
 		var in struct {
 			Host   string `json:"host"`
@@ -120,7 +128,27 @@ func (h *noReportChannelHub) DeviceCall(ctx context.Context, p assistant.DeviceC
 
 type noReportChannelDevices struct {
 	*legacyFindingsDevices
-	hub *noReportChannelHub
+	hub     *noReportChannelHub
+	aliases map[string]string
+}
+
+func (d *noReportChannelDevices) Canonical(id string) string {
+	if to, ok := d.aliases[id]; ok {
+		return to
+	}
+	return id
+}
+
+func (d *noReportChannelDevices) Has(id string) bool {
+	if d.legacyFindingsDevices.Has(id) {
+		return true
+	}
+	for _, current := range d.aliases {
+		if id == current {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *noReportChannelDevices) Summary(id string) (devices.Summary, bool) {
@@ -130,6 +158,9 @@ func (d *noReportChannelDevices) Summary(id string) (devices.Summary, bool) {
 	s := devices.Summary{ID: id, Name: id, Online: true, Reachable: true}
 	if id == "box" {
 		s.Executable = d.hub.nodeExec
+	}
+	if id != "box" && id == d.aliases["box"] {
+		s.Home, s.Executable = "/example/home", d.hub.nodeExec
 	}
 	return s, true
 }

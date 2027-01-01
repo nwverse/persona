@@ -184,7 +184,7 @@ func TestSubmissionPendingClientIDAndPaginationBounds(t *testing.T) {
 		}
 
 		pages = 0
-		unsupported := NewRPCError(-32601, "method not found")
+		unsupported := &serverError{Code: -32601, Message: "method not found"}
 		callUnsupported := func(_ context.Context, _ string, _ any, result any) error {
 			pages++
 			if pages == 1 {
@@ -204,8 +204,8 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 	home := t.TempDir()
 	const threadID = "11111111-2222-4333-8444-555555555555"
 
-	origBundled, origStart, origOpen := BundledCodexCLIs, StartCodexStdio, OpenCodexQueueThread
-	t.Cleanup(func() { BundledCodexCLIs, StartCodexStdio, OpenCodexQueueThread = origBundled, origStart, origOpen })
+	origBundled, origStart, origOpen := BundledCodexCLIs, openQueueSession, OpenCodexQueueThread
+	t.Cleanup(func() { BundledCodexCLIs, openQueueSession, OpenCodexQueueThread = origBundled, origStart, origOpen })
 	BundledCodexCLIs = func() []string { return nil }
 
 	cases := []struct {
@@ -280,15 +280,15 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pages := 0
 			fallbackOpened := false
-			StartCodexStdio = func(context.Context, string, string, string) (*CodexStdio, error) {
-				return NewCodexStdio(tc.callFn(&pages), func() {}), nil
+			openQueueSession = func(context.Context, string, string, string) (queueSession, error) {
+				return testSession(tc.callFn(&pages)), nil
 			}
 			OpenCodexQueueThread = func(context.Context, string, Source) error {
 				fallbackOpened = true
 				return errors.New("fallback stop")
 			}
 
-			d := NewDriver(idleChats{}, t.Logf)
+			d := NewDriver(idleChats{}, idleChats{}, t.Logf)
 			ctx := sessionexec.WithSendTrace(t.Context(), "client-msg-1")
 			err := d.EnqueueCodexDesktop(ctx, "/usr/local/bin/codex", Source{home: home, thread: threadID}, []TurnInput{turnTextInput{Type: "text", Text: "hello"}})
 			if err == nil {
@@ -303,3 +303,8 @@ func TestEnqueueCodexDesktopNoFallbackOnIncompletePagination(t *testing.T) {
 		})
 	}
 }
+
+type testSession func(context.Context, string, any, any) error
+
+func (s testSession) Call(ctx context.Context, m string, p, v any) error { return s(ctx, m, p, v) }
+func (testSession) Close() error                                         { return nil }

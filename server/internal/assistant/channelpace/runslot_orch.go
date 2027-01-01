@@ -5,7 +5,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -137,8 +136,8 @@ func LostRuns(runs []*channel.Run, liveExists func(id string) bool) []*channel.R
 // and its contribution is dropped from the anchor map. anchorRemoved reports
 // whether the anchor map shrank, which drives the MCP change notice. The DB
 // write/cancel and the post-commit bookkeeping stay in the root.
-func ForgetPlan(runs []*channel.Run, asks []*channel.Ask, anchors channelroute.Anchors, id string) (
-	nextRuns []*channel.Run, nextAsks []*channel.Ask, nextAnchors channelroute.Anchors, anchorRemoved bool,
+func ForgetPlan(runs []*channel.Run, asks []*channel.Ask, anchors channel.Anchors, id string) (
+	nextRuns []*channel.Run, nextAsks []*channel.Ask, nextAnchors channel.Anchors, anchorRemoved bool,
 ) {
 	nextRuns = slices.DeleteFunc(slices.Clone(runs), func(r *channel.Run) bool { return r.Channel == id })
 	nextAsks = slices.DeleteFunc(slices.Clone(asks), func(a *channel.Ask) bool { return a.Channel == id })

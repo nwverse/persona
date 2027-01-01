@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { commentBlock, parseCommentBlock } from "./comments";
 import {
   addressOf, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand, elementQuote,
-  frameImageMime, frameMatchesViewport, initialPreviewMode, keyMessage, localhostLink, modsOf, normalizeSelectOpen, parseBinary,
+  frameImageMime, frameLogicalSize, frameMatchesViewport, initialPreviewMode, keyMessage, localhostLink, modsOf, normalizeSelectOpen, parseBinary,
   parseDirectNav, parsePreviewGrant, parseUnreachableMessage, placeSelectPopup, prettyHTML, PREVIEW_MAX_DPR, PREVIEW_MAX_HEIGHT,
   PREVIEW_MAX_WIDTH, PREVIEW_MIN_SIDE, PREVIEW_ORIGIN_FEATURE, PREVIEW_RESIZE_DEBOUNCE_MS, previewOptions, previewPortKey,
   previewProblems, previewSocketURL, previewURLOrigin, previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize,
@@ -103,6 +103,48 @@ describe("the socket", () => {
     expect(frameMatchesViewport({ w: 600, h: 800 }, { w: 600, h: 800 })).toBe(true);
     expect(frameMatchesViewport({ w: 1200, h: 1600 }, { w: 600, h: 800 })).toBe(false);
     expect(frameMatchesViewport({ w: 600, h: 800 }, null)).toBe(true);
+  });
+
+  it("accepts legacy physical-pixel frame headers from pre-change nodes and normalizes them to the logical viewport", () => {
+    const viewport = { w: 600, h: 800, dpr: 2 };
+    // Current nodes: exact logical CSS dimensions.
+    expect(frameLogicalSize({ w: 600, h: 800 }, viewport)).toEqual({ w: 600, h: 800 });
+    // Pre-change nodes: Math.round(size * dpr) physical pixel headers on high-DPI displays.
+    expect(frameLogicalSize({ w: 1200, h: 1600 }, viewport)).toEqual({ w: 600, h: 800 });
+    expect(frameMatchesViewport({ w: 1200, h: 1600 }, viewport)).toBe(true);
+    expect(frameLogicalSize({ w: 390 * 2, h: 844 * 2 }, { w: 390, h: 844, dpr: 2, mobile: true })).toEqual({ w: 390, h: 844 });
+    // Fractional DPR physical dimensions round the same way the socket URL rounds the logical size and allow the
+    // same +/-1 px screencast metadata rounding as the node's own viewport check.
+    expect(frameLogicalSize({ w: 815, h: 1050 }, { w: 543, h: 700, dpr: 1.5 })).toEqual({ w: 543, h: 700 });
+    expect(frameLogicalSize({ w: 814, h: 1049 }, { w: 543, h: 700, dpr: 1.5 })).toEqual({ w: 543, h: 700 });
+    expect(frameLogicalSize({ w: 816, h: 1051 }, { w: 543, h: 700, dpr: 1.5 })).toEqual({ w: 543, h: 700 });
+    // dpr 1.25: 640 * 1.25 = 800; 333 * 1.25 = 416.25 -> 416. +/-1 is accepted, 2 px off is stale.
+    const dpr125 = { w: 640, h: 333, dpr: 1.25 };
+    expect(frameLogicalSize({ w: 800, h: 416 }, dpr125)).toEqual({ w: 640, h: 333 });
+    expect(frameLogicalSize({ w: 799, h: 415 }, dpr125)).toEqual({ w: 640, h: 333 });
+    expect(frameLogicalSize({ w: 801, h: 417 }, dpr125)).toEqual({ w: 640, h: 333 });
+    expect(frameLogicalSize({ w: 798, h: 416 }, dpr125)).toBeNull();
+    expect(frameLogicalSize({ w: 800, h: 418 }, dpr125)).toBeNull();
+    // dpr 1.333: 666 * 1.333 = 887.778 -> 888; 333 * 1.333 = 443.889 -> 444.
+    const dpr1333 = { w: 666, h: 333, dpr: 1.333 };
+    expect(frameLogicalSize({ w: 888, h: 444 }, dpr1333)).toEqual({ w: 666, h: 333 });
+    expect(frameLogicalSize({ w: 887, h: 443 }, dpr1333)).toEqual({ w: 666, h: 333 });
+    expect(frameLogicalSize({ w: 889, h: 445 }, dpr1333)).toEqual({ w: 666, h: 333 });
+    expect(frameLogicalSize({ w: 886, h: 444 }, dpr1333)).toBeNull();
+    expect(frameLogicalSize({ w: 888, h: 446 }, dpr1333)).toBeNull();
+    // Physical headers are not accepted when the requested DPR is 1.
+    expect(frameLogicalSize({ w: 1200, h: 1600 }, { w: 600, h: 800, dpr: 1 })).toBeNull();
+    // The +/-1 tolerance is only for the legacy physical branch; logical headers stay exact.
+    expect(frameLogicalSize({ w: 601, h: 800 }, viewport)).toBeNull();
+    // Genuinely stale dimensions from a previous viewport still fail closed (more than 1 px off).
+    expect(frameLogicalSize({ w: 1000, h: 1400 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 600, h: 801 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1200, h: 1602 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1202, h: 1600 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1198, h: 1600 }, viewport)).toBeNull();
+    expect(frameLogicalSize({ w: 1200, h: 1600 }, { w: 500, h: 700, dpr: 2 })).toBeNull();
+    // Without a viewport the frame's own dimensions are the logical size (as before).
+    expect(frameLogicalSize({ w: 640, h: 480 }, null)).toEqual({ w: 640, h: 480 });
   });
 
   it("normalizes, positions, and navigates select_open popups", () => {

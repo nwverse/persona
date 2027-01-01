@@ -90,14 +90,19 @@ type fakeHub struct {
 	liveSeen   []liveSeen
 	liveEnding map[string]bool
 	// skydive control-plane state the voice extension reaches through the hub HTTP API.
-	skydiveMode      string
-	skydivePhase     string
-	skydiveBatches   []map[string]any
-	skydiveModes     []map[string]any
-	skydiveStops     int
-	skydivePreempt   bool
-	skydiveHold      chan struct{}
-	skydiveCancelled int
+	skydiveMode         string
+	skydivePhase        string
+	skydiveBatches      []map[string]any
+	skydiveModes        []map[string]any
+	skydiveStops        int
+	skydivePreempt      bool
+	skydiveHold         chan struct{}
+	skydiveCancelled    int
+	skydiveStateReads   int
+	skydiveUnavailable  bool
+	skydiveBatchError   string
+	skydiveModeError    string
+	skydiveHumanPreempt bool
 }
 
 type liveSeen struct {
@@ -478,15 +483,24 @@ func (h *fakeHub) server(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("GET /api/v1/skydive/state", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
+		h.skydiveStateReads++
 		state := h.skydiveStateLocked()
+		available := !h.skydiveUnavailable
 		h.mu.Unlock()
-		writeTestJSON(w, http.StatusOK, map[string]any{"state": state, "available": true})
+		writeTestJSON(w, http.StatusOK, map[string]any{"state": state, "available": available})
 	})
 	mux.HandleFunc("POST /api/v1/skydive/mode", func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		h.mu.Lock()
 		h.skydiveModes = append(h.skydiveModes, in)
+		if h.skydiveModeError != "" {
+			state := h.skydiveStateLocked()
+			code := h.skydiveModeError
+			h.mu.Unlock()
+			writeTestJSON(w, http.StatusConflict, map[string]any{"code": code, "error": code, "state": state})
+			return
+		}
 		mode, _ := in["mode"].(string)
 		if mode == "emergency_stop" {
 			h.skydiveMode, h.skydivePhase = "emergency_stop", "stopped"
@@ -510,6 +524,13 @@ func (h *fakeHub) server(t *testing.T) *httptest.Server {
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		h.mu.Lock()
 		h.skydiveBatches = append(h.skydiveBatches, in)
+		if h.skydiveBatchError != "" {
+			state := h.skydiveStateLocked()
+			code := h.skydiveBatchError
+			h.mu.Unlock()
+			writeTestJSON(w, http.StatusConflict, map[string]any{"code": code, "error": code, "state": state})
+			return
+		}
 		preempt := h.skydivePreempt
 		hold := h.skydiveHold
 		state := h.skydiveStateLocked()
@@ -844,5 +865,12 @@ func (h *fakeHub) skydiveStateLocked() map[string]any {
 	if phase == "" {
 		phase = "running"
 	}
-	return map[string]any{"mode": mode, "phase": phase, "lease_epoch": 5, "approval_revision": 2, "human_epoch": 0, "queued": 0}
+	state := map[string]any{"mode": mode, "phase": phase, "lease_epoch": 5, "approval_revision": 2, "human_epoch": 0, "queued": 0}
+	if h.skydiveHumanPreempt {
+		state["mode"], state["phase"] = "copilot", "paused"
+		state["human_preempted"] = true
+		state["revoked_lease"] = true
+		state["reason"] = "human_preempted"
+	}
+	return state
 }

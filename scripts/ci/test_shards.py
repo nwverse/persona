@@ -784,8 +784,8 @@ class ShardTests(unittest.TestCase):
         shards = [*server.SHARDS, *("core-" + shard for shard in server.SHARDS)]
         self.assertIn(f"shard: [{', '.join(shards)}]", workflow)
         self.assertIn(
-            """fromJSON(inputs.tests && '["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-vet-4", "build-vet-5", "build-vet-6", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-windows-vet-4", "build-windows-vet-5", "build-windows-vet-6", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-modules-test-1", "build-modules-test-2", "build-modules-test-3", "build-modules-test-4", "build-modules-test-5", "build-modules-test-6", "build-modules-test-7", "build-modules-test-8", "build-modules-test-9", "build-modules-test-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || """
-            """'["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-vet-4", "build-vet-5", "build-vet-6", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-windows-vet-4", "build-windows-vet-5", "build-windows-vet-6", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-modules-test-1", "build-modules-test-2", "build-modules-test-3", "build-modules-test-4", "build-modules-test-5", "build-modules-test-6", "build-modules-test-7", "build-modules-test-8", "build-modules-test-9", "build-modules-test-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]')""",
+            """fromJSON(inputs.tests && '["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-vet-4", "build-vet-5", "build-vet-6", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-windows-vet-4", "build-windows-vet-5", "build-windows-vet-6", "build-tags", "build-tags-darwin", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-modules-test-1", "build-modules-test-2", "build-modules-test-3", "build-modules-test-4", "build-modules-test-5", "build-modules-test-6", "build-modules-test-7", "build-modules-test-8", "build-modules-test-9", "build-modules-test-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || """
+            """'["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-vet-4", "build-vet-5", "build-vet-6", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-windows-vet-4", "build-windows-vet-5", "build-windows-vet-6", "build-tags", "build-tags-darwin", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-modules-test-1", "build-modules-test-2", "build-modules-test-3", "build-modules-test-4", "build-modules-test-5", "build-modules-test-6", "build-modules-test-7", "build-modules-test-8", "build-modules-test-9", "build-modules-test-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]')""",
             workflow,
         )
         self.assertIn("      CI_SERVER_TESTS: only\n      PERSONA_CI_SERVER_VETTED: '1'\n", workflow)
@@ -793,7 +793,8 @@ class ShardTests(unittest.TestCase):
         self.assertIn('scripts/ci/server.sh "$CI_SERVER_SHARD"', workflow)
         script = (ROOT / "scripts/ci/server.sh").read_text()
         for label in ("Go formatting", "Server vet", "Server build", "Windows node build and vet", "Go SDK tests",
-                      "Server programs with build-tags.txt", "Tunnel tests with build-tags.txt", "Core-only hub smoke",
+                      "Server programs with build-tags.txt", "Server programs with build-tags.txt (darwin/arm64)",
+                      "Tunnel tests with build-tags.txt", "Core-only hub smoke",
                       "Core-only install from packages", "Builds without each module", "Server $shard tests with Postgres, core only"):
             self.assertIn(label, script)
         self.assertIn('lane="${1:-all}"', script)
@@ -877,7 +878,8 @@ class ShardTests(unittest.TestCase):
         # actions/cache saves on every ref; branch entries pushed main's out of the repository cache.
         # Module cache (~/go/pkg/mod) is split into its own go.sum-keyed entry written only by build-compile.
         # Build cache (~/.cache/go-build) has one writer per key: build-compile (build), build-smoke (build-core),
-        # build-windows (build-windows), build-tags (build-tags), and core-other (core-other). The test shards only restore build's.
+        # build-windows (build-windows), build-tags (build-tags), build-tags-darwin (build-tags-darwin), and
+        # core-other (core-other). The test shards only restore build's.
         workflow = (ROOT / ".github/workflows/server-test.yml").read_text()
         self.assertNotIn("actions/cache@", workflow)
         tests, checks = workflow.split("\njobs:\n", 1)[1].split("\n  build:\n")
@@ -899,7 +901,7 @@ class ShardTests(unittest.TestCase):
         # so every later run was as cold (four daily runs in a row, 28 of 28 jobs).
         self.assertIn(
             "if: always() && (steps.server-checks.outcome == 'success' || steps.server-checks.outcome == 'failure') "
-            "&& (matrix.shard == 'build-compile' || matrix.shard == 'build-smoke' || matrix.shard == 'build-windows' || matrix.shard == 'build-tags' || matrix.shard == 'core-other') "
+            "&& (matrix.shard == 'build-compile' || matrix.shard == 'build-smoke' || matrix.shard == 'build-windows' || matrix.shard == 'build-tags' || matrix.shard == 'build-tags-darwin' || matrix.shard == 'core-other') "
             "&& (github.event_name == 'workflow_dispatch' || github.event_name == 'push') "
             "&& github.ref == 'refs/heads/main'",
             save,
@@ -908,7 +910,7 @@ class ShardTests(unittest.TestCase):
         self.assertNotIn("~/go/pkg/mod", save)
         self.assertIn("key: ${{ steps.go-cache.outputs.cache-primary-key }}", save)
         self.assertIn(
-            "CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (startsWith(matrix.shard, 'build-windows') && 'build-windows' || (matrix.shard == 'build-tags' && 'build-tags' || ((matrix.shard == 'build-smoke' || matrix.shard == 'build-core-sample' || matrix.shard == 'build-schedule-sample') && 'build-core' || 'build'))) }}\n",
+            "CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (startsWith(matrix.shard, 'build-windows') && 'build-windows' || (matrix.shard == 'build-tags-darwin' && 'build-tags-darwin' || (matrix.shard == 'build-tags' && 'build-tags' || ((matrix.shard == 'build-smoke' || matrix.shard == 'build-core-sample' || matrix.shard == 'build-schedule-sample') && 'build-core' || 'build')))) }}\n",
             checks,
         )
 
@@ -926,6 +928,10 @@ class ShardTests(unittest.TestCase):
             restored(tests, "server-go-build-v2-"),
             [key.replace("${{ env.CI_GO_CACHE }}", "build") for key in restored(checks, "server-go-build-v2-")[:3]],
         )
+        # Dedicated cross-platform/tagged build caches (build-windows, build-tags-darwin, build-tags, build-core) must
+        # not fall back to the Linux host `build` cache key, which can outrank them by recency and cause cold rebuilds (#52266).
+        self.assertEqual(len(restored(checks, "server-go-build-v2-")), 3)
+        self.assertNotIn("format('server-go-build-v2-", checks)
         self.assertEqual(len(restored(tests, "server-go-build-v2-")), 3)
         guards = (ROOT / ".github/workflows/pr-fast-guards.yml").read_text()
         self.assertEqual(restored(guards, "server-go-mod-v2-"), restored(tests, "server-go-mod-v2-"))

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Plain string outcome codes for same-origin message_send withdrawal (no named primitive types).
@@ -146,7 +147,7 @@ func sameInteractionOrigin(a, b proto.Interaction) bool {
 
 // ParkWatchOwnCard reports whether ix is a watch command approval card its asker may withdraw.
 func ParkWatchOwnCard(ix proto.Interaction) bool {
-	return ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission
+	return toolcaps.ForQuestion(ix.ToolName).Park() && ix.Kind == proto.IxPermission
 }
 
 // MessageSendOwnCard reports whether ix is a message_send approval card whitelisted for
@@ -176,7 +177,7 @@ func ValidateAskUserOrigin(ix proto.Interaction, machine, self string) error {
 		}
 		return nil
 	}
-	if ix.Kind != proto.IxQuestion || ix.ToolName != "ask_user" {
+	if ix.Kind != proto.IxQuestion || !toolcaps.ForQuestion(ix.ToolName).Ask() {
 		if ix.Kind != proto.IxQuestion {
 			return fmt.Errorf("interaction %s is a %s, not an ask_user question; only the user can decide it", ix.ID, ix.Kind)
 		}
@@ -883,6 +884,12 @@ func (c *Component) finishLogicalInteractionRoute(ctx context.Context, id string
 	}
 }
 
+// abortJournal drives the journal abort through the host's current steps/port.
+func (c *Component) abortJournal(ctx context.Context, ix proto.Interaction) {
+	steps, jp := c.host.Journal()
+	steps.Aborted(jp, ctx, ix)
+}
+
 func (c *Component) abortJournalEntry(ctx context.Context, ix proto.Interaction, abortJournal func(context.Context, proto.Interaction)) {
 	if abortJournal != nil {
 		abortJournal(context.WithoutCancel(ctx), ix)
@@ -914,7 +921,7 @@ func (c *Component) finishWithdrawnOccurrence(ctx context.Context, ix proto.Inte
 		}
 		return matched, nil
 	}
-	if rerr := c.host.RecordEndBy(ix, "cancelled", db.EndedByWithdrawn, r); rerr != nil {
+	if rerr := c.host.RecordEndOccurrenceStrictBy(ix, "cancelled", db.EndedByWithdrawn, r); rerr != nil {
 		return false, rerr
 	}
 	return true, nil
@@ -1055,7 +1062,6 @@ func (c *Component) WithdrawMessageSend(
 	liveIx *proto.Interaction,
 	releaseAdmission func(),
 	p ResolvePort,
-	abortJournal func(context.Context, proto.Interaction),
 	onNonLiveFinalized func(proto.Interaction, proto.Resolution),
 ) (string, error) {
 	_, _, rec, err := c.AuthorizeMessageSendWithdraw(ctx, id, physM, physS, reason, liveIx, aliases)
@@ -1067,7 +1073,7 @@ func (c *Component) WithdrawMessageSend(
 		wait := held.Wait()
 		switch held.Found() {
 		case cardbook.WithdrawNone:
-			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), abortJournal, onNonLiveFinalized)
+			return c.WithdrawNonLiveMessageSend(ctx, id, reason, rec, time.Now().UTC(), c.abortJournal, onNonLiveFinalized)
 		case cardbook.WithdrawSettled:
 			if releaseAdmission != nil {
 				releaseAdmission()
@@ -1353,11 +1359,10 @@ func (c *Component) HandleAsyncReserveFailure(ctx context.Context, id string, cr
 func (c *Component) CancelAsyncPlaceholder(
 	ctx context.Context,
 	ix proto.Interaction,
-	abortJournal func(context.Context, proto.Interaction),
 	finishCancel func(context.Context, proto.Interaction),
 ) {
 	if c.IsWithdrawn(ctx, ix.ID) {
-		abortJournal(ctx, ix)
+		c.abortJournal(ctx, ix)
 		return
 	}
 	c.CancelComposing(ctx, ix.ID, ix.CreatedAt)

@@ -94,17 +94,10 @@ SERVER = {
     # tools reach the MCP through a node, and the selection page's chat list answers 404 for a source without history
     # either way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
     "knowledge-history": {"hot_alias": True},
-    "recording": {
-        "features": ["meeting_speakers"],
-        "routes": ["/api/v1/recordings",
-                   ["POST", f"/api/v1/recordings/{smoke.KEPT_SPEAKERS}/speakers", {"rev": 999, "ops": []}]],
-        "kept": "recordings",
-        # started an hour ago: an upload older than recording_days (14) is refused as expired
-        "seed": [["PUT", f"/api/v1/recordings/{RECORDING_ID}", {
-            "revision": 1, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)), "duration": 60, "language": "en", "device": "phone",
-            "title": "Module gate sample recording", "complete": True, "kind": "note",
-            "segments": [{"start": 0, "end": 5, "text": "A made-up sample line for the module gate."}]}]],
-    },
+    # Bundled server/extensions/recording was retired (#51770); live recording runs through the standalone official
+    # extensions/recording package while recordingMetadata preserves the module.recording feature flag and Core keeps
+    # stored recordings readable while off.
+    "recording": {"kept": "recordings"},
     # Bundled server/extensions/github was retired (#51770); live GitHub runs through standalone extensions/github.
     "github": {},
     # Bundled server/extensions/imessage was retired (#51770); live Messages runs through standalone extensions/imessage.

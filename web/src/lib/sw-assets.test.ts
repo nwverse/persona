@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
+import { SHELL_CACHE } from "./sw-routes";
 import { keepCompleteShell } from "./sw-shell";
 import { cachedAsset, fetchAsset, openCache } from "./sw-assets";
 
@@ -9,6 +10,30 @@ const stuck = () => new Promise<never>(() => {});
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("drops a dependent shell only for a direct 404 or 410 from the asset request", async () => {
+  const worker = Object.assign(new EventTarget(), { location: new URL(request.url) });
+  vi.stubGlobal("self", worker);
+  await import("../sw");
+
+  for (const status of [404, 410]) {
+    for (const redirected of [true, false]) {
+      const response = Object.defineProperty(new Response(null, { status }), "redirected", { value: redirected });
+      vi.stubGlobal("fetch", async () => response);
+      const remove = vi.fn(async () => true);
+      vi.stubGlobal("caches", { open: async (name: string) => ({
+        match: async () => name === SHELL_CACHE ? new Response('<script src="/assets/main-1.js"></script>') : undefined,
+        delete: remove,
+      }) });
+      const respondWith = vi.fn<(reply: Promise<Response>) => void>();
+      const waitUntil = vi.fn<(work: Promise<unknown>) => void>();
+      worker.dispatchEvent(Object.assign(new Event("fetch"), { request, respondWith, waitUntil }));
+      expect(await respondWith.mock.calls[0][0]).toBe(response);
+      await waitUntil.mock.calls[0][0];
+      expect(remove).toHaveBeenCalledTimes(redirected ? 0 : 1);
+    }
+  }
 });
 
 it.each(["open", "match"])("bounds a stalled cache %s and permits a network read", async (operation) => {

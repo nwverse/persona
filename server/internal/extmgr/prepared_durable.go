@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,20 +37,11 @@ type extConnectorDurableMeta struct {
 	AutoAllowOptions []proto.AutoAllowOption `json:"auto_allow_options,omitempty"`
 	// Preview is the canonical outbound message preview the card showed, kept for autonomous replay checks.
 	Preview *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+	// OutboundReviewState preserves the server-resolved state across restart replay so non-message states
+	// never become autonomously eligible.
+	OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 	// The original call's connector context and owner mark (connector_call_origin.go), restored for actions.do.
 	connectorCallOriginMeta
-}
-
-type extSettingDurableArgs struct {
-	Action string          `json:"action"`
-	Key    string          `json:"key"`
-	Value  json.RawMessage `json:"value,omitempty"`
-	ID     string          `json:"id,omitempty"`
-}
-
-type extSettingDurableMeta struct {
-	Proposal       string `json:"proposal"`
-	ExpectedDigest string `json:"expected_digest"`
 }
 
 func buildConnectorDurable(
@@ -82,6 +75,7 @@ func buildConnectorDurable(
 		ApprovedPayloadHash:     prep.ApprovedPayloadHash(),
 		AutoAllowOptions:        ix.AutoAllowOptions,
 		Preview:                 ix.MessagePreview,
+		OutboundReviewState:     ix.OutboundReviewState,
 		connectorCallOriginMeta: origin.meta(),
 	})
 	if err != nil {
@@ -109,7 +103,8 @@ func buildSettingDurable(
 	if sensitive && key != "mail.accounts" {
 		return nil
 	}
-	rawArgs, err := json.Marshal(extSettingDurableArgs{Action: action, Key: key, Value: value, ID: id})
+	rawArgs, err := json.Marshal(extwire.SettingDurableArgs{Action: action, Key: key,
+		Value: extwire.SettingValueDocument(value), ID: extwire.SettingID(id)})
 	if err != nil {
 		return nil
 	}
@@ -117,7 +112,7 @@ func buildSettingDurable(
 	if err != nil {
 		return nil
 	}
-	d, err = d.WithMeta(extSettingDurableMeta{
+	d, err = d.WithMeta(extwire.SettingDurableMeta{
 		Proposal:       proposal,
 		ExpectedDigest: expectedDigest,
 	})
@@ -166,18 +161,8 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	}
 	by := asker{machine: d.MachineID(), session: d.SessionID()}
 	inPrivacySpace := inSpace(h.askerCwd(by))
-	ix := proto.Interaction{
-		ID:             d.InteractionID(),
-		MachineID:      d.MachineID(),
-		SessionID:      d.SessionID(),
-		Kind:           proto.IxPermission,
-		ToolName:       d.ToolName(),
-		ToolInput:      d.CanonicalArgs(),
-		DecisionClass:  d.DecisionClass(),
-		OutwardWrite:   d.DecisionClass() == proto.DecisionOutward,
-		Private:        d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
-		MessagePreview: meta.Preview,
-	}
+	ix := outwardwrite.DurableReplayInteraction(d.ToolName(), d.CanonicalArgs(), d.DecisionClass(),
+		d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace, meta.Preview, meta.OutboundReviewState, meta.CardSummary)
 	autonomousReplay := !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now())
 	if autonomousReplay && (meta.OwnerOnly || (h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())) || meta.PrivacyReview || meta.ConfirmEach || d.Private() || inPrivacySpace || !proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
@@ -297,11 +282,11 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 	if (!r.UserAllowed() && !(!d.Private() && proto.AutonomousAllowed(ix, r, time.Now()))) || (d.Private() && r.Remembered) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
-	var a extSettingDurableArgs
+	var a extwire.SettingDurableArgs
 	if err := json.Unmarshal(d.CanonicalArgs(), &a); err != nil {
 		return "", fmt.Errorf("%w: invalid durable setting arguments: %v", approval.ErrNotApplied, err)
 	}
-	var meta extSettingDurableMeta
+	var meta extwire.SettingDurableMeta
 	if err := json.Unmarshal(d.Meta(), &meta); err != nil || meta.Proposal == "" {
 		return "", fmt.Errorf("%w: invalid durable setting metadata", approval.ErrNotApplied)
 	}
@@ -320,11 +305,11 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 	var err error
 	switch {
 	case a.Action == "set" && current.set != nil:
-		fresh, err = current.set(ctx, a.Value)
+		fresh, err = current.set(ctx, json.RawMessage(a.Value))
 	case a.Action == "add" && current.add != nil:
-		fresh, err = current.add(ctx, a.Value)
+		fresh, err = current.add(ctx, json.RawMessage(a.Value))
 	case a.Action == "remove" && current.remove != nil:
-		fresh, err = current.remove(ctx, a.ID)
+		fresh, err = current.remove(ctx, string(a.ID))
 	default:
 		return "", approval.ErrStale
 	}

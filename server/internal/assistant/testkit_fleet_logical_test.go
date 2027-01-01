@@ -1233,7 +1233,7 @@ func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
 	if ix.CreatedAt.IsZero() {
 		ix.CreatedAt = time.Now().UTC()
 	}
-	return s.bindInteractionTodo(context.Background(), ix)
+	return s.BindInteractionTodo(context.Background(), ix)
 }
 
 // Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.

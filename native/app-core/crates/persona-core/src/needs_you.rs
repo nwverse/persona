@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -97,14 +97,14 @@ impl Session {
         Some((machine.unwrap_or(&self.machine_id), parent))
     }
 
-    fn suppressed(&self, input: &Input) -> bool {
-        let key = format!("{}/{}", self.machine_id, self.session_id);
+    fn suppressed(&self, input: &Input, key: &str) -> bool {
         let mutes = &input.mutes;
         self.quiet
             || self.hidden_in_agents
-            || input.quiet.contains(&key)
-            || mutes.sessions.contains(&key)
-            || (!mutes.allowed.contains(&key)
+            || input.quiet.contains(key)
+            || mutes.sessions.contains(key)
+            || (!mutes.spaces.is_empty()
+                && !mutes.allowed.contains(key)
                 && self.space_name.as_ref().is_some_and(|space| {
                     !space.is_empty() && mutes.spaces.contains(&format!("{}/{space}", self.machine_id))
                 }))
@@ -175,7 +175,7 @@ fn is_zero(n: &usize) -> bool {
 }
 
 /// Resolve each chain once. Missing or unlisted parents leave the visible child its own row.
-fn row_hosts(sessions: &[Session], index: &BTreeMap<Key<'_>, usize>) -> Result<Vec<usize>, &'static str> {
+fn row_hosts(sessions: &[Session], index: &HashMap<Key<'_>, usize>) -> Result<Vec<usize>, &'static str> {
     let mut hosts: Vec<_> = (0..sessions.len()).collect();
     let mut resolved = vec![false; sessions.len()];
     let mut path = Vec::new();
@@ -213,7 +213,8 @@ struct Pending {
 /// unknown time sorts first. A row's oldest card always takes precedence over its dialog time.
 pub fn project(input: &Input) -> Result<Projection, &'static str> {
     let sessions = &input.sessions;
-    let mut index = BTreeMap::new();
+    // These indexes are lookup-only. Row and card order comes from the input and the stable sorts below.
+    let mut index = HashMap::with_capacity(sessions.len());
     for (i, session) in sessions.iter().enumerate() {
         if session.view.is_some() {
             return Err("manager view already present");
@@ -226,7 +227,7 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
         }
     }
     let hosts = row_hosts(sessions, &index)?;
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::with_capacity(input.interactions.len());
     let mut carded = vec![false; sessions.len()];
     let mut positions = vec![None; sessions.len()];
     let mut rows = Vec::<Pending>::new();
@@ -235,7 +236,8 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
             let session = &sessions[host];
             rows.push(Pending {
                 row: Row {
-                    id: format!("agent:{}/{}", session.machine_id, session.session_id),
+                    // The same machine/session key is used for mutes after folding.
+                    id: ["agent:", session.machine_id.as_str(), "/", session.session_id.as_str()].concat(),
                     cards: Vec::new(),
                 },
                 since,
@@ -309,7 +311,16 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
     let mut bot_homes = 0;
     for pending in rows {
         let host = pending.host.map(|i| &sessions[i]);
-        if pending.owner_wait && !host.is_some_and(|session| session.suppressed(input)) {
+        if pending.owner_wait
+            && !host.is_some_and(|session| {
+                let key = pending
+                    .row
+                    .id
+                    .strip_prefix("agent:")
+                    .expect("a session host has an agent row");
+                session.suppressed(input, key)
+            })
+        {
             badge_rows.push(pending.row.clone());
             if host
                 .and_then(|session| session.bot.as_ref())

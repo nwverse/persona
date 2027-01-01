@@ -133,6 +133,45 @@ fn stable_order_uses_oldest_card_then_cardless_dialogs_on_ties() {
 }
 
 #[test]
+fn folded_rows_reuse_the_whole_listed_key_for_mutes() {
+    for flags in 0..16 {
+        let mut value = snapshot(
+            json!([
+                {"machine_id":"m", "session_id":"agent:p/x", "space_name":"demo"},
+                {"machine_id":"n", "session_id":"child", "folded_under":"agent:p/x", "folded_under_machine_id":"m"}
+            ]),
+            json!([
+                {"machine_id":"n", "session_id":"child", "id":"ask", "kind":"question"},
+                {"machine_id":"", "session_id":"", "id":"free", "kind":"question"}
+            ]),
+        );
+        let key = "m/agent:p/x";
+        value["quiet"] = if flags & 1 != 0 {
+            json!([key])
+        } else {
+            json!(["n/child"])
+        };
+        if flags & 2 != 0 {
+            value["mutes"]["sessions"] = json!([key]);
+        }
+        if flags & 4 != 0 {
+            value["mutes"]["spaces"] = json!(["m/demo"]);
+        }
+        if flags & 8 != 0 {
+            value["mutes"]["allowed"] = json!([key]);
+        }
+        let rows = json!([{"id":"agent:m/agent:p/x", "cards":["ask"]}, {"id":"card:free", "cards":["free"]}]);
+        let muted = flags & 3 != 0 || flags & 12 == 4;
+        let badge = if muted { 1 } else { 2 };
+        let expected = if muted { json!([rows[1]]) } else { rows.clone() };
+        assert_eq!(
+            projected(&value),
+            json!({"rows":rows,"badge_rows":expected,"badge":badge,"header":badge})
+        );
+    }
+}
+
+#[test]
 fn offsets_order_cards_and_dialogs_by_instant_across_leap_day() {
     // The two dialogs straddle UTC midnight by one nanosecond. The third ties the
     // oldest cards via updated_at, so the cards win and keep their input order.

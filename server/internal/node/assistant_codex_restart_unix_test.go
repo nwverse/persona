@@ -21,8 +21,8 @@ import (
 func lockingCodexAssistant(t *testing.T) (*Node, string, string) {
 	t.Helper()
 	n, trace := offlineCodexProcessTest(t, testThread)
-	n.configureCodex(proto.CodexConfig{})
-	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	n.codexPool.Configure(proto.CodexConfig{})
+	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_FAKE_CODEX_WRITER_LOCK", filepath.Join(trace, "writer.lock"))

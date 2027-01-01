@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,10 +43,13 @@ func TestReplayJournalLegacyZeroCreatedAtUsesCutoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flow := &JournalFlow{}
-			flow.Journal.loaded = true
-			flow.Journal.list = []JournalEntry{legacy}
-			port := &legacyReplayPort{stored: tc.stored}
-			entry, found, err := flow.ReplayJournal(port, context.Background(), ix)
+			flow.journal.loaded = true
+			flow.journal.list = []JournalEntry{legacy}
+			st := newPreparedStore()
+			st.records[ix.ID] = &db.InteractionRecord{Interaction: tc.stored, Status: "pending"}
+			port := &legacyReplayPort{st: st}
+			jp := newHandoverPort(t, nil, false)
+			entry, found, err := flow.replayJournal(port, jp, context.Background(), ix)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,9 +65,8 @@ func TestReplayJournalLegacyZeroCreatedAtUsesCutoff(t *testing.T) {
 
 type legacyReplayPort struct {
 	DetachedReplayPort
-	stored proto.Interaction
+	st platform.Store
 }
 
-func (p *legacyReplayPort) ReplayStoredOccurrence(context.Context, proto.Interaction) (proto.Interaction, bool, bool, error) {
-	return p.stored, true, true, nil
-}
+func (p *legacyReplayPort) Store() platform.Store         { return p.st }
+func (p *legacyReplayPort) HistoryTimeout() time.Duration { return time.Second }

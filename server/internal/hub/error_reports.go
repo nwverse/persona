@@ -59,7 +59,7 @@ func (h *Hub) errorBuild() errreport.Build {
 
 // telemetryNames are what the computers and their users are called, which telemetry never sends (telemetry.Start).
 func (h *Hub) telemetryNames() (names []string) {
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		m.mu.Lock()
 		home := m.info.Home
 		names = append(names, m.name(), m.cfg.ID, m.cfg.SSHHost, m.info.Hostname, home[strings.LastIndexAny(home, `/\`)+1:])

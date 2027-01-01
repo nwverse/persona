@@ -5,8 +5,8 @@ out of Swift, Kotlin and ArkTS into one Rust library, and keep each client's UI 
 ArkUI. The maintainer made the open decisions on 2026-11-13 and added the iOS-reference decision later that day
 ("Decisions" at the end). The first code is a vertical slice whose measurements decide whether the migration goes on;
 its workspace and Android host replay have landed. The three client bindings now have host evidence of different
-depths, but only HarmonyOS's Agents-list sort uses the core in production; the other domains and platforms remain at
-their binding, adapter or DEBUG-shadow stages.
+depths. HarmonyOS uses the core for Agents-list sorting, transcript continuity and the event socket's sync decisions.
+Android's sync driver is a DEBUG comparison, not the source of connection decisions.
 
 **Who it serves**: everyone who uses the phone apps, indirectly. Nothing the user sees changes. They get the same
 counts and the same chat on every phone, fixes that reach every client at once, and less per-chunk work while a
@@ -477,8 +477,20 @@ Phase 2 lands in several PRs.
   | ArkTS host | Generated codecs and the OHOS registry replay every step; independent byte samples cover every variant. |
   | Other targets | Swift binding generated and wrapped; no Swift replay claimed. NAPI declarations and target checked, no module load, HAP or device run. |
 
-  This does not route frames, send requests, run timers, persist state or replace native transport. Production adoption,
-  shadow comparisons and device budgets remain open under #6793.
+  These tests cover binding parity. They do not route frames, send requests, run timers or persist state.
+
+- **HarmonyOS event connection and Android DEBUG comparison (#51872, following #51836).**
+  - `EntryAbility` registers a lazy HarmonyOS factory. `ClientConnectionController` drives one `CoreSyncDriver` per
+    subscription and uses its open query, retry and phase tickets, first-frame actions and path-recovery decisions.
+    The host keeps TLS, credential checks, route admission, voice-task leases, refresh and socket IO. A missing or failed
+    runtime falls back to the original TypeScript policy without reusing its cursor.
+  - Android still runs `OkHttpHubConnection` and `ReconnectPolicy`. The opt-in observer compares socket, cursor,
+    phase, grace, probe and retry decisions on a bounded serial worker. Android's first-sync barrier, retained background
+    sockets, wake probes, richer phases and retry policy differ from the shared contract. Keep the mismatches visible;
+    neither a passing binding replay nor these host tests justify a Release switch.
+  - See [client adapters and known differences](../../native/app-core/README.md#sync-client-adapters-and-known-differences)
+    for the input mapping, opt-in and verification boundaries. iOS integration, real NAPI and device measurements
+    remain separate work under #6793.
 
 - **Production iOS continuity adapter and DEBUG shadow (#8970).**
   - The iOS app's `ChatStore` stays authoritative behind `ChatContinuityAdapting`; DEBUG mirrors the same inputs into

@@ -89,19 +89,85 @@ def repository_paths(root=ROOT):
     return sorted(set(filter(None, result.stdout.decode().split("\0"))))
 
 
+def _git_candidate_paths(root):
+    """Return tracked+untracked files matching FORMER or j:// via git grep -a (C-speed), or None outside a git repo."""
+    result = subprocess.run(
+        ["git", "grep", "-a", "-ilE", "-z", "--untracked", FORMER + "|j://"],
+        cwd=root, capture_output=True, timeout=60,
+    )
+    if result.returncode == 0:
+        return {entry.decode("utf-8", errors="surrogateescape") for entry in result.stdout.split(b"\0") if entry}
+    if result.returncode == 1:
+        return set()
+    return None
+
+
+def _git_special_paths(root):
+    """Return tracked symlinks (mode 120000), untracked files, and worktree-modified files so neither
+    untracked symlinks nor tracked files replaced by symlinks in the worktree can bypass the prefilter."""
+    tracked = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=root, capture_output=True, timeout=30)
+    if tracked.returncode != 0:
+        return None
+    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"],
+                               cwd=root, capture_output=True, timeout=30)
+    if untracked.returncode != 0:
+        return None
+    dirty = subprocess.run(["git", "diff", "--name-only", "-z"], cwd=root, capture_output=True, timeout=30)
+    if dirty.returncode != 0:
+        return None
+    special = {
+        entry.decode("utf-8", errors="surrogateescape")
+        for out in (untracked.stdout, dirty.stdout)
+        for entry in out.split(b"\0")
+        if entry
+    }
+    for entry in tracked.stdout.split(b"\0"):
+        if entry.startswith(b"120000 "):
+            _, _, path = entry.partition(b"\t")
+            if path:
+                special.add(path.decode("utf-8", errors="surrogateescape"))
+    return special
+
+
 def repository_findings(root=ROOT, registry=None, paths=None):
     registry = load_registry(Path(root) / REGISTRY) if registry is None else registry
-    paths = repository_paths(root) if paths is None else paths
+    explicit_paths = paths is not None
+    paths = repository_paths(root) if not explicit_paths else paths
     present, present_refs, found = {}, {}, []
     # Where git writes symlinks as plain files (Windows: core.symlinks false), the repository's own record says
     # which of them are symlinks and to what (#32941); elsewhere this is empty and the work tree decides.
     stand_ins = repository_symlinks.checkout_stand_ins(root)
+    # For full-repository scans (paths is None), use `git grep -a -ilE --untracked` as a C-speed superset
+    # prefilter so we only open/read candidate, registered, symlink, untracked, or worktree-modified files
+    # instead of all ~75,000 tracked files. Every path still gets its filename token check.
+    candidates = None
+    special_paths = None
+    if not explicit_paths:
+        candidates = _git_candidate_paths(root)
+        special_paths = _git_special_paths(root) if candidates is not None else None
+    root_path = Path(root)
     for name in paths:
-        file = Path(root) / name
-        if not file.is_file() and not file.is_symlink():
-            continue
         if name == REGISTRY:
             # Schema validation permits legacy text only in exact contract fields, never arbitrary metadata.
+            continue
+        if (
+            candidates is not None
+            and special_paths is not None
+            and name not in candidates
+            and name not in registry
+            and name not in stand_ins
+            and name not in special_paths
+        ):
+            if CANDIDATE.search(name):
+                file = root_path / name
+                if file.is_file() or file.is_symlink():
+                    found.extend(
+                        f"{name}:0: unregistered compatibility identifier {value}"
+                        for value in sorted(tokens(name))
+                    )
+            continue
+        file = root_path / name
+        if not file.is_file() and not file.is_symlink():
             continue
         text = ""
         if file.is_symlink() or name in stand_ins:

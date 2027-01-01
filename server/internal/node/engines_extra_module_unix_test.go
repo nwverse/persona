@@ -12,16 +12,16 @@ import (
 func TestTakeoverScreenHostTern(t *testing.T) {
 	useWatchDrivers(t, "module."+testExtraModule)
 	n, _ := testNode(t)
-	opened := n.takeoverScreenHost(host.Tern)
-	if opened == nil || opened.Kind() != host.Tern || n.takeoverScreenHost(host.Rex) != nil {
+	opened := (takeoverScreens{n}).Host(host.Tern)
+	if opened == nil || opened.Kind() != host.Tern || (takeoverScreens{n}).Host(host.Rex) != nil {
 		t.Fatalf("unexpected takeover fallback: %v", opened)
 	}
 	setHubModules([]string{moduleswitch.Marker})
-	if n.takeoverScreenHost(host.Tern) != nil {
+	if (takeoverScreens{n}).Host(host.Tern) != nil {
 		t.Fatal("takeover opened a disabled driver")
 	}
 	n.hosts = host.NewRegistry(opened)
-	if n.takeoverScreenHost(host.Tern) != opened {
+	if (takeoverScreens{n}).Host(host.Tern) != opened {
 		t.Fatal("takeover ignored the running host")
 	}
 }

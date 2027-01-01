@@ -278,6 +278,7 @@ describe("index.html zero-dependency boot guard", () => {
       ["511", () => new Response(null, { status: 511 })],
       // a redirect to a sign-in page on another origin, read with redirect: "manual"
       ["opaqueredirect", () => Object.defineProperty(new Response(null, { status: 200 }), "type", { value: "opaqueredirect" })],
+      ["redirected 404", () => Object.defineProperty(new Response(null, { status: 404 }), "redirected", { value: true })],
       ["200 html", () => new Response("<html>sign in</html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } })],
     ];
     for (const [name, answer] of answers) {

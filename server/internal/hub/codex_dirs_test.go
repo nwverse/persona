@@ -30,8 +30,8 @@ func TestCodexInventoryKeepsBlockedHomesOut(t *testing.T) {
 
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", CodexHomes: []string{workCodex}})
 	m.info.Home = home
-	h.byID["box"] = m
-	h.machines = []*Machine{m}
+	h.reg().PutMachine("box", m)
+	h.reg().ReplaceRosterOrder([]*Machine{m})
 	if err := h.store.PutSetting(ctx, codexinventory.BlockedDirsKey("box"), []string{"~/multica_workspaces_*/**/codex-home", "~/.codex"}); err != nil {
 		t.Fatal(err)
 	}
@@ -93,8 +93,8 @@ func TestSelfSettingsBlocksCodexDirsThroughTheManager(t *testing.T) {
 	box.resident = true
 	mh := startTestHub(t, hubA, "Dev", []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}, []*meshNode{box})
 	h := mh.h
-	eventually(t, 10*time.Second, "box online", func() bool { m := h.machineByID("box"); return m != nil && m.isOnline() })
-	m := h.machineByID("box")
+	eventually(t, 10*time.Second, "box online", func() bool { m := h.reg().MachineByID("box"); return m != nil && m.isOnline() })
+	m := h.reg().MachineByID("box")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	run := func(args string) string {

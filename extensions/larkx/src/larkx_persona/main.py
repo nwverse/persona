@@ -8,6 +8,7 @@ from .agent_trusted import normalize_agent_trusted_rules
 from .command_routes import normalize_command_threads
 from .connector import (AGENT_SUFFIX, AGENT_SUFFIX_LEAST, AGENT_SUFFIX_MOST, ID, Connector, inbox_chat_hints,
                         normalize_agent_prefix, normalize_auto_react_emoji, normalize_exclude_chats,
+                        normalize_feed_groups_refresh_seconds, normalize_triage_feed_groups,
                         normalize_guest_ids, normalize_locale, normalize_quoted_reply_target,
                         normalize_retention_days)
 from .guest_pace import (COOLDOWN_MOST, COOLDOWN_SECONDS, DEBOUNCE_MOST, DELAY_MOST, IDLE_HOURS, QUESTION_CHARS,
@@ -115,16 +116,23 @@ class Plugin:
             hub_info = params.get("hub")
             hub_timezone = hub_info.get("timezone") if isinstance(hub_info, dict) else None
             locale = normalize_locale(hub_info.get("locale") if isinstance(hub_info, dict) else None)
+            hub_url = hub_info.get("url") if isinstance(hub_info, dict) else ""
+            hub_token = hub_info.get("token") if isinstance(hub_info, dict) else ""
             self.connector = Connector(backend, Store(os.path.join(data_dir, "larkx.db")), hub,
                                        config.get("triage_rules") or "", config.get("agent_reply_suffix") or "",
                                        prefix, command_threads=command_threads,
                                        guest_suffix=config.get("guest_dm_reply_suffix") or "",
-                                       tz=hub_timezone, locale=locale)
+                                       tz=hub_timezone, locale=locale,
+                                       hub_url=hub_url or "", hub_token=hub_token or "")
             self.connector.trusted_rules = trusted_rules
             self.connector.chat_filters = chat_filters
             if routes:
                 self.connector.configure_routes(routes)
             self.connector.inbox_triage_chats = frozenset(config.get("inbox_triage_chats") or ())
+            self.connector.inbox_triage_feed_groups = normalize_triage_feed_groups(
+                config.get("inbox_triage_feed_groups"))
+            self.connector.inbox_triage_feed_groups_refresh_seconds = normalize_feed_groups_refresh_seconds(
+                config.get("inbox_triage_feed_groups_refresh_seconds"))
             self.connector.inbox_exclude_chats = normalize_exclude_chats(config.get("inbox_exclude_chats"))
             self.connector.inbox_chat_hints = inbox_chat_hints(
                 config, self.connector.inbox_triage_chats, self.connector.inbox_exclude_chats)

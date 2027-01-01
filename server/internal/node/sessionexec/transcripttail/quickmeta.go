@@ -472,27 +472,23 @@ func readHeadZst(f *os.File, openZst func(*os.File) (io.Reader, func(), error)) 
 }
 
 var (
-	permissionModeKey     = []byte(`"permissionMode"`)
-	userTypeCompact       = []byte(`"type":"user"`)
-	userTypeSpaced        = []byte(`"type": "user"`)
-	systemTypeCompact     = []byte(`"type":"system"`)
-	systemTypeSpaced      = []byte(`"type": "system"`)
-	toolResultKey         = []byte(`"tool_result"`)
-	sidechainTrueKey      = []byte(`"isSidechain":true`)
-	turnDurationKey       = []byte(`"turn_duration"`)
-	stopHookSummaryKey    = []byte(`"stop_hook_summary"`)
-	scheduledTaskFireKey  = []byte(`"scheduled_task_fire"`)
-	localCommandKey       = []byte(`"local_command"`)
-	localCommandStdoutKey = []byte(`<local-command-stdout>`)
-	localCommandStderrKey = []byte(`<local-command-stderr>`)
-	bashStdoutKey         = []byte(`<bash-stdout>`)
-	bashStderrKey         = []byte(`<bash-stderr>`)
-	taskNotificationKey   = []byte(`<task-notification>`)
-	originKey             = []byte(`"origin"`)
-	messageKey            = []byte("message")
-	contentKey            = []byte("content")
-	typeKey               = []byte("type")
-	toolResultValue       = []byte("tool_result")
+	permissionModeKey    = []byte(`"permissionMode"`)
+	userTypeCompact      = []byte(`"type":"user"`)
+	userTypeSpaced       = []byte(`"type": "user"`)
+	systemTypeCompact    = []byte(`"type":"system"`)
+	systemTypeSpaced     = []byte(`"type": "system"`)
+	toolResultKey        = []byte(`"tool_result"`)
+	sidechainTrueKey     = []byte(`"isSidechain":true`)
+	turnDurationKey      = []byte(`"turn_duration"`)
+	stopHookSummaryKey   = []byte(`"stop_hook_summary"`)
+	scheduledTaskFireKey = []byte(`"scheduled_task_fire"`)
+	localCommandKey      = []byte(`"local_command"`)
+	taskNotificationKey  = []byte(`<task-notification>`)
+	originKey            = []byte(`"origin"`)
+	messageKey           = []byte("message")
+	contentKey           = []byte("content")
+	typeKey              = []byte("type")
+	toolResultValue      = []byte("tool_result")
 )
 
 // lookBack reads how the transcript stood before end, where a tail read's whole
@@ -579,8 +575,7 @@ func chunkHasPrefixDependentTurnLine(lines [][]byte) bool {
 		if bytes.Contains(line, stopHookSummaryKey) && bytes.Contains(line, []byte(`"sdk-cli"`)) {
 			return true
 		}
-		if bytes.Contains(line, localCommandStdoutKey) || bytes.Contains(line, localCommandStderrKey) ||
-			bytes.Contains(line, bashStdoutKey) || bytes.Contains(line, bashStderrKey) {
+		if hasLocalOutputMarker(line) {
 			return true
 		}
 	}
@@ -651,7 +646,7 @@ func lookBackClaudeTurnMode(f io.ReaderAt, end, floor int64, from transcript.Met
 				return !done()
 			case "user":
 				// Fast path for >8 KiB user lines that match Line's skipped-large-user check.
-				if len(line) > 8<<10 && bytes.Contains(line, userTypeCompact) && !notAPrompt(line) && !transcript.OrcaPrompt(line) {
+				if len(line) > 8<<10 && bytes.Contains(line, userTypeCompact) && !notAPrompt(line) && !turnClosingUserLine(line) && !transcript.OrcaPrompt(line) {
 					// Skipped large user lines never update tm.Updated, so !modeDone skips them.
 					if wantMode && out.Mode == "" && !hdr.sidechain && len(hdr.modeRaw) > 0 {
 						if mode, ts, ok := transcript.TopLevelPermissionMode(line); ok {
@@ -866,8 +861,7 @@ func classifyClaudeTurnLine(line []byte, from transcript.Meta) (uint8, bool) {
 					return claudeTurnLineNone, false
 				}
 			}
-			if bytes.Contains(line, localCommandKey) &&
-				(bytes.Contains(line, localCommandStdoutKey) || bytes.Contains(line, localCommandStderrKey)) {
+			if bytes.Contains(line, localCommandKey) && hasLocalCommandOutputMarker(line) {
 				// Local command output rolls back a prior local command's turn state.
 				return claudeTurnLineNone, false
 			}
@@ -909,8 +903,7 @@ func classifyClaudeTurnLine(line []byte, from transcript.Meta) (uint8, bool) {
 	// - local-command / bash output lines call endLocalTurn() to roll back beforeLocal
 	// - task-notification deduplication uses meta.notified across lines
 	// - origin peer messages from a subagent use meta.agentCalls/taskCalls across lines
-	if bytes.Contains(line, localCommandStdoutKey) || bytes.Contains(line, localCommandStderrKey) ||
-		bytes.Contains(line, bashStdoutKey) || bytes.Contains(line, bashStderrKey) {
+	if hasLocalOutputMarker(line) {
 		return claudeTurnLineNone, false
 	}
 	if bytes.Contains(line, taskNotificationKey) || bytes.Contains(line, originKey) {
@@ -1210,7 +1203,8 @@ func findJSONObjectField(line []byte, objStart, objEnd int, target []byte) (int,
 // isSkippedLargeUserLine reports whether Line skips full transcript.ParseLine
 // for this line.
 func isSkippedLargeUserLine(line []byte) bool {
-	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 && !notAPrompt(line) && !transcript.OrcaPrompt(line) && !transcript.IsPureRequestMetaLine(line)
+	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 &&
+		!notAPrompt(line) && !turnClosingUserLine(line) && !transcript.OrcaPrompt(line) && !transcript.IsPureRequestMetaLine(line)
 }
 
 // lineUpdatedTime returns the timestamp that Line(line, &tm, nil) would record

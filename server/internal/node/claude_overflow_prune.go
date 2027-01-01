@@ -14,7 +14,7 @@ func (n *Node) transcriptHasTrailingClaudeContextOverflow(id string) bool {
 	if id == "" {
 		return false
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false
 	}
@@ -31,7 +31,7 @@ func (n *Node) healClaudeContextOverflowTranscript(id string) (pruned bool, hasC
 	if id == "" {
 		return false, true
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false, true
 	}

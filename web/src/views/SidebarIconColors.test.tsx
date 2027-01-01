@@ -5,7 +5,7 @@
 // used now and then), the icon rail and a phone's grid, while the open page keeps the open row's ink.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -28,6 +28,7 @@ import { BUILTIN_PAGE_COLORS, setSidebarIconMode } from "../lib/sidebar-icons";
 import { reset } from "../lib/store";
 import { optInModules } from "../test/opt-in-modules";
 import { NavGrid, Sidebar, SidebarRail, useNavPages } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
 const HEALTH = moduleListed("health");
 
@@ -53,6 +54,8 @@ function DrawerPages({ active = "home" }: { active?: string }) {
   const { all } = useNavPages();
   return <NavGrid pages={all} activeKey={active} go={() => () => {}} />;
 }
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   optInModules("health");

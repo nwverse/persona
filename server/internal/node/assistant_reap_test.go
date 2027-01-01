@@ -113,7 +113,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 
 		n.mu.Lock()
 		got := n.processes.Session(sid)
-		rec := n.recoveries().Of(sid)
+		rec := n.processes.Recoveries().Of(sid)
 		n.mu.Unlock()
 		if got != p || rec == nil {
 			t.Fatalf("process or recovery dropped during active recovery: proc=%v rec=%v", got != nil, rec != nil)
@@ -128,7 +128,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		n.mu.Lock()
 		n.processes.Register(sid, "", p)
 		n.mu.Unlock()
-		leave := n.hookFlights.enter(sid)
+		leave := n.flow.EnterFlight(sid)
 		defer leave()
 
 		n.sweepAssistants()
@@ -165,7 +165,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 			return func() {}
 		}},
 		{name: "active hook flight", set: func(n *Node, p *nodeassistant.Process) func() {
-			return n.hookFlights.enter(p.ID())
+			return n.flow.EnterFlight(p.ID())
 		}},
 	} {
 		t.Run("compactIdle skips "+tc.name, func(t *testing.T) {

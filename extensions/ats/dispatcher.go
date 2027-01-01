@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -34,7 +32,6 @@ const (
 	stablePolls             = 2
 	pruneMaxAge             = 30 * 24 * time.Hour
 	pruneKeep               = 500
-	lostSessionAfter        = 2 * time.Minute
 	blockedMarker           = "ATS_BLOCKED:"
 	blockedWaitingPrefix    = "Agent 说它卡住了："
 	hostHookFailureClass    = "host_hook_failure"
@@ -1278,71 +1275,41 @@ func indentBlock(s string) string {
 	return "    " + strings.ReplaceAll(s, "\n", "\n    ")
 }
 
-type watchedSession struct {
-	hubSession
-	TurnErrorResetsAt string `json:"turn_error_resets_at"`
-}
-
-func (c *hubClient) sessionWithReset(ctx context.Context, machineID, sessionID string) (*watchedSession, error) {
-	var out struct {
-		Sessions []watchedSession `json:"sessions"`
-	}
-	q := url.Values{"machine_id": {machineID}, "session_id": {sessionID}}
-	if err := c.do(ctx, http.MethodGet, "/api/v1/sessions?"+q.Encode(), nil, &out); err != nil {
-		return nil, err
-	}
-	for i := range out.Sessions {
-		if out.Sessions[i].SessionID == sessionID {
-			return &out.Sessions[i], nil
-		}
-	}
-	return nil, nil
-}
-
-func (d *dispatcher) readSession(ctx context.Context, machineID, sessionID string) (*watchedSession, error) {
-	if api, ok := d.api.(interface {
-		sessionWithReset(ctx context.Context, machineID, sessionID string) (*watchedSession, error)
-	}); ok {
-		return api.sessionWithReset(ctx, machineID, sessionID)
-	}
-	s, err := d.api.Session(ctx, machineID, sessionID)
-	if err != nil || s == nil {
-		return nil, err
-	}
-	return &watchedSession{hubSession: *s}, nil
-}
-
 // watch reads the session's state: waiting for the user, still working, or done with its turn.
 func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt, refreshSlots func() bool) bool {
 	e := t.Exec
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	s, err := d.readSession(cctx, e.MachineID, e.SessionID)
+	s, err := d.api.Session(cctx, e.MachineID, e.SessionID)
 	cancel()
 	now := d.now()
 	elapsed := now.Sub(e.PhaseSince)
 	timeout := d.cfg().taskTimeout()
 	var state string
 	var sessionOffline, sessionActive, working bool
-	if s != nil {
+	if err == nil && s != nil {
 		state = cmpOr(s.State, s.Status)
 		working = state == "working" || s.BackgroundWorking
-		sessionOffline = s.State == "offline" || s.Status == "offline" || state == "unknown"
+		sessionOffline = s.State == "offline" || s.Status == "offline"
 		sessionActive = working || state == "unread" || state == "idle" || state == "needs_you"
 	}
 	if waiting, changed := d.waitIfOffline(ctx, t, att, sessionOffline, timeout, refreshSlots); waiting {
 		return changed
 	}
-	if (err != nil || s == nil || (e.OfflineSince != nil && !sessionActive)) && elapsed >= timeout {
+	// A missing row gives no evidence of termination. A cached row marked unknown can
+	// retain its startup flag. Only the original working deadline bounds this wait.
+	unconfirmed := err != nil || s == nil || (!sessionActive && s.StartError == "" &&
+		s.TurnError == "" && s.PendingInteractions == 0)
+	if elapsed >= timeout && (unconfirmed || (e.OfflineSince != nil && !sessionActive)) {
 		d.timeoutAttempt(ctx, t, att, timeout)
 		return true
 	}
-	if err != nil {
-		return false // the hub is briefly unreachable: look again next round
-	}
-	if s == nil {
-		if elapsed > lostSessionAfter && (e.OfflineSince == nil || now.Sub(*e.OfflineSince) > lostSessionAfter) {
-			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "lost", message: "Agent 会话不见了（被关闭或电脑重装）"})
-			return true
+	if unconfirmed {
+		// Neither an offline period nor consecutive end-of-turn polls span this gap.
+		if e.OfflineSince != nil || e.Stable != 0 || e.SeenUpdate != "" {
+			_, err := d.q.UpdateExec(t.ID, t.FenceToken, now, func(e *Execution) {
+				e.OfflineSince, e.SeenUpdate, e.Stable = nil, "", 0
+			})
+			return err == nil && e.OfflineSince != nil
 		}
 		return false
 	}
@@ -1367,7 +1334,7 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt, refreshSlo
 	case s.StartError != "":
 		d.finishStartError(ctx, t, att, s.StartError, "Agent 会话没有启动：")
 		return true
-	case s.Starting:
+	case s.Starting && state != "unknown":
 		if elapsed >= startingTimeout {
 			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "Agent 会话启动超时"})
 			return true
@@ -1606,7 +1573,7 @@ func (d *dispatcher) finishRouteError(ctx context.Context, t *Task, att Attempt,
 	d.finish(ctx, t, att, out)
 }
 
-func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, s *watchedSession, now time.Time, remaining time.Duration) {
+func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, s *hubSession, now time.Time, remaining time.Duration) {
 	if isHostHookFailure(s.TurnError) {
 		d.finishHostHookFailure(ctx, t, att, s.TurnError, "")
 		return

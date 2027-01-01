@@ -19,6 +19,7 @@ func TestTaskReviewStageSettlesAReviewThatDidNotStart(t *testing.T) {
 	id := createReviewTodo(t, svc, "Review on a computer without a read-only Agent")
 	p := runningReadOnlyReviewPipeline(t, id, now)
 	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 1, MachineID: "server", SessionID: "s-dev", Cwd: "/code/app", At: now}}
 	p.Attempts = append(p.Attempts, assistantwire.RolePipelineAttempt{StageIndex: 2, Role: "@review", Kind: assistantwire.RoleReceiptBlocked, Round: 1,
 		Reason: "blocked", NotStarted: assistantwire.RolePipelineNoReadonlyAgent, At: now})
 	st.seedPipeline(t, id, p)

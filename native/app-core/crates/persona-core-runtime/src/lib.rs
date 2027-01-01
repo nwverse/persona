@@ -14,12 +14,12 @@ mod hotpaths;
 
 pub use persona_core::transport;
 
-#[cfg(any(target_os = "android", feature = "test-support"))]
+#[cfg(any(feature = "android-attribution", feature = "test-support"))]
 mod diagnostics;
-#[cfg(any(target_os = "android", feature = "test-support"))]
+#[cfg(any(feature = "android-attribution", feature = "test-support"))]
 use diagnostics::{Diagnostics, scheduler_switches};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -78,9 +78,9 @@ struct Shared {
     /// worker's "queue became empty" notification touch it.
     idle: Idle,
     /// Once-lock means ordinary dispatch/drain only read a null pointer; all instrumentation is opt-in.
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     diagnostics: std::sync::OnceLock<Arc<Diagnostics>>,
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     worker_thread: std::sync::atomic::AtomicU64,
 }
 
@@ -189,7 +189,7 @@ impl Runtime {
             self.shared.senders.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let sent = if self.shared.diagnostics.get().is_some() {
             let mut sent = Err(std::sync::mpsc::SendError(Message::Stop));
             diagnostics::measure_queue(&self.shared, || {
@@ -203,7 +203,7 @@ impl Runtime {
             self.shared.pending.fetch_add(1, Ordering::AcqRel);
             self.sender.send(Message::Action(action))
         };
-        #[cfg(not(any(target_os = "android", feature = "test-support")))]
+        #[cfg(not(any(feature = "android-attribution", feature = "test-support")))]
         let sent = {
             self.shared.pending.fetch_add(1, Ordering::AcqRel);
             self.sender.send(Message::Action(action))
@@ -221,11 +221,11 @@ impl Runtime {
     /// The chat's encoded `wire::ChatPatch` since the last successful drain. Encoding and removal are committed in
     /// that order: a failed encode leaves the pending operations and wake available for the next drain.
     pub fn drain(&self, chat: &str) -> Vec<u8> {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let mut patches = diagnostics::timed_lock(&self.shared, &self.shared.patches, true);
-        #[cfg(not(any(target_os = "android", feature = "test-support")))]
+        #[cfg(not(any(feature = "android-attribution", feature = "test-support")))]
         let mut patches = lock(&self.shared.patches);
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         {
             diagnostics::measure_patch_held(&self.shared, || {
                 let Some(diagnostics) = self.shared.diagnostics.get() else {
@@ -242,7 +242,7 @@ impl Runtime {
                 })
             })
         }
-        #[cfg(not(any(target_os = "android", feature = "test-support")))]
+        #[cfg(not(any(feature = "android-attribution", feature = "test-support")))]
         patches.drain(chat, wire::encode)
     }
 
@@ -285,13 +285,13 @@ impl Runtime {
     }
 
     /// Same wait as [flush], with opt-in caller timing outside the original benchmark spans.
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     pub fn flush_diagnostic(&self, timeout: Duration) -> bool {
         self.flush(timeout)
     }
     /// Cumulative opt-in timings, off the ordinary dispatch/drain path. Nanosecond values are inclusive spans, so
     /// nested queue and lock diagnostics overlap. Scheduler counters are zero when /proc cannot be read.
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     pub fn diagnostics(&self) -> Vec<i64> {
         let counters = self
             .shared
@@ -334,7 +334,7 @@ impl Runtime {
         values
     }
 
-    #[cfg(any(target_os = "android", feature = "test-support"))]
+    #[cfg(any(feature = "android-attribution", feature = "test-support"))]
     pub fn enable_diagnostics(&self) {
         self.shared.diagnostics.get_or_init(|| Arc::new(Diagnostics::default()));
     }
@@ -442,27 +442,32 @@ impl Worker {
     }
 
     fn run(mut self, receiver: Receiver<Message>) {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         self.shared
             .worker_thread
             .store(diagnostics::thread_id(), Ordering::Relaxed);
         let mut group = None;
-        loop {
-            match receiver.recv() {
-                Ok(Message::Stop) | Err(_) => return,
-                Ok(Message::Sync(call)) => call.run(&mut group),
-                Ok(Message::Action(bytes)) => {
+        let mut ahead = VecDeque::new();
+        while let Some(message) = ahead.pop_front().or_else(|| receiver.recv().ok()) {
+            match message {
+                Message::Stop => return,
+                Message::Sync(call) => call.run(&mut group),
+                Message::Action(bytes) => {
+                    let mut completed = 1;
                     self.guarded(|worker| {
-                        worker.action(&bytes);
+                        worker.action(&bytes, |worker| {
+                            completed += worker.flush_storage(&receiver, &mut ahead);
+                        });
                         if worker
                             .storage
-                            .batch_ready(worker.shared.pending.load(Ordering::Acquire) == 1)
+                            .batch_ready(worker.shared.pending.load(Ordering::Acquire) == completed)
                         {
                             worker.write_chats();
                         }
                     });
-                    let previous = self.shared.pending.fetch_sub(1, Ordering::AcqRel);
-                    if previous == 1 {
+                    // All requests sharing a commit stay pending through both syncs or rejection.
+                    let previous = self.shared.pending.fetch_sub(completed, Ordering::AcqRel);
+                    if previous == completed {
                         let _waiters = lock(&self.shared.idle.waiters);
                         self.shared.idle.wake.notify_all();
                     }
@@ -479,7 +484,7 @@ impl Worker {
     }
 
     fn reject(&self, reason: String) {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         if let Some(diagnostics) = self.shared.diagnostics.get() {
             let started = Instant::now();
             let encoded = wire::encode(&Effect::Rejected { reason });
@@ -492,10 +497,34 @@ impl Worker {
         self.host.run(&wire::encode(&Effect::Rejected { reason }));
     }
 
-    fn action(&mut self, bytes: &[u8]) {
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+    fn flush_storage(&mut self, receiver: &Receiver<Message>, ahead: &mut VecDeque<Message>) -> u64 {
+        let ok = match self.storage.flush_backlog(receiver, ahead) {
+            Some(Ok(extra)) => {
+                #[cfg(any(feature = "android-attribution", feature = "test-support"))]
+                if let Some(diagnostics) = self.shared.diagnostics.get() {
+                    diagnostics
+                        .counters
+                        .worker_actions
+                        .fetch_add(extra as u64, Ordering::Relaxed);
+                }
+                return extra as u64;
+            }
+            Some(Err(())) => false,
+            None => {
+                let chats = self.write_chats();
+                self.storage.write_launches(None) && chats
+            }
+        };
+        if !ok {
+            self.reject("storage flush failed".into());
+        }
+        0
+    }
+
+    fn action(&mut self, bytes: &[u8], flush: impl FnOnce(&mut Self)) {
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         let started = Instant::now();
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         if let Some(diagnostics) = self.shared.diagnostics.get() {
             diagnostics::increment(&diagnostics.counters.worker_actions);
         }
@@ -544,12 +573,7 @@ impl Worker {
             Action::Tick { now_unix } => {
                 self.storage.write_launches(Some(now_unix));
             }
-            Action::FlushStorage => {
-                let chats = self.write_chats();
-                if !self.storage.write_launches(None) || !chats {
-                    self.reject("storage flush failed".into());
-                }
-            }
+            Action::FlushStorage => flush(self),
             Action::Chat { chat, event } => {
                 let Some(state) = self.chats.get_mut(&chat) else {
                     return self.reject("event for a chat that is not open".into());
@@ -595,7 +619,7 @@ impl Worker {
                 self.publish_ack(&chat);
             }
         }
-        #[cfg(any(target_os = "android", feature = "test-support"))]
+        #[cfg(any(feature = "android-attribution", feature = "test-support"))]
         if let Some(diagnostics) = self.shared.diagnostics.get() {
             diagnostics::add(&diagnostics.counters.worker_decode_apply, started);
         }
@@ -603,7 +627,7 @@ impl Worker {
 
     fn after_step(&mut self, chat: &str, step: Step) {
         for request in step.requests {
-            #[cfg(any(target_os = "android", feature = "test-support"))]
+            #[cfg(any(feature = "android-attribution", feature = "test-support"))]
             if let Some(diagnostics) = self.shared.diagnostics.get() {
                 let started = Instant::now();
                 let encoded = wire::encode(&Effect::Fetch {
@@ -684,7 +708,7 @@ impl Worker {
             Some(version)
         };
         if let Some(version) = wake {
-            #[cfg(any(target_os = "android", feature = "test-support"))]
+            #[cfg(any(feature = "android-attribution", feature = "test-support"))]
             if let Some(diagnostics) = self.shared.diagnostics.get() {
                 let started = Instant::now();
                 self.host.changed_chat(chat, version);

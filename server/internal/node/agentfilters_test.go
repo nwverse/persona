@@ -119,7 +119,7 @@ func TestAgentFiltersLeaveCodexRunsOut(t *testing.T) {
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if id := n.registerCodex(home, c.id, p); strings.HasSuffix(c.id, "b4") {
+		if id := n.codexPool.Register(home, c.id, p); strings.HasSuffix(c.id, "b4") {
 			n.setKept([]string{id}) // the session id, not the thread's
 		}
 	}

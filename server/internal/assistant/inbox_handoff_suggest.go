@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"strings"
 	"sync"
 	"time"
+
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -228,7 +229,7 @@ func (s *Service) confirmHandoff(ctx context.Context, r ledger.Ref, g *record.In
 	now := time.Now().UTC()
 	var linked ledger.HandoffTask
 	if target.Role == handoffRoleTask && link.Allowed() {
-		if allowed, err := s.inboxRefModelAllowed(ctx, r); err == nil && allowed {
+		if allowed, err := s.inboxAccess().RefAllowed(ctx, r); err == nil && allowed {
 			todo, title := s.resolveAndPersistHandoffTask(ctx, id, link.Todo(), false, to, nil, link.Source(), link.Title(), link.URL(), link.Provider(), now)
 			linked = ledger.NewHandoffTask(todo, title, false)
 		}

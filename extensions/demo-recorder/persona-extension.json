@@ -1,0 +1,28 @@
+{
+  "manifest_version": 1,
+  "id": "demo-recorder",
+  "name": "录演示",
+  "version": "0.2.2",
+  "publisher": "nwverse",
+  "icon": "assets/icon.svg",
+  "description": "把网页操作录成带字幕的短视频，桌面宽和手机宽都行。写好步骤，一条命令就能在后台录，不弹窗口，也不碰你登录过的浏览器。录完列出疑似敏感文字，并拼一张图供你检查。需要电脑上有 Chromium 或 Chrome，没有时可以下载。",
+  "tags": ["开发", "视频", "演示"],
+  "engines": {"extension_protocol": 1, "persona": ">=202612021428"},
+  "contributes": {
+    "skills": [
+      {
+        "id": "demo-recorder",
+        "title": "录演示",
+        "dir": "skills/demo-recorder",
+        "agents": true,
+        "programs": {
+          "demo-recorder": {
+            "darwin-arm64": "bin/demo-recorder-darwin-arm64",
+            "linux-amd64": "bin/demo-recorder-linux-amd64",
+            "linux-arm64": "bin/demo-recorder-linux-arm64"
+          }
+        }
+      }
+    ]
+  }
+}

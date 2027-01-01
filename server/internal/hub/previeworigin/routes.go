@@ -98,6 +98,7 @@ func RegisterRoutes(api *http.ServeMux, deps Deps) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/servers", deps.WithMachine(previewServers(deps)))
 	api.HandleFunc("POST /api/v1/machines/{mid}/preview/start", deps.WithMachine(previewStart(deps)))
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/connect", deps.WithMachine(previewConnect(deps)))
+	api.HandleFunc("POST /api/v1/machines/{mid}/preview/rtc/signal", deps.WithMachine(previewRTCSignal(deps)))
 	api.HandleFunc("POST /api/v1/machines/{mid}/preview/grant", deps.Grant)
 }
 
@@ -360,7 +361,8 @@ func servePreview(deps Deps, w http.ResponseWriter, r *http.Request, m Machine, 
 	}
 	octx, cancel := context.WithTimeout(r.Context(), previewOpenWait)
 	var opened struct {
-		Browser string `json:"browser"`
+		Browser          string `json:"browser"`
+		EphemeralProfile bool   `json:"ephemeral_profile"`
 	}
 	err = m.Call(octx, proto.MethodPreviewOpen, build(id, q), &opened)
 	cancel()
@@ -412,6 +414,8 @@ func servePreview(deps Deps, w http.ResponseWriter, r *http.Request, m Machine, 
 			typ := websocket.MessageText
 			if kind == preview.Binary {
 				typ = websocket.MessageBinary
+			} else if opened.EphemeralProfile {
+				b = withEphemeralProfile(b)
 			}
 			if c.Write(ctx, typ, b) != nil {
 				return
@@ -462,4 +466,19 @@ func previewRefuse(ctx context.Context, c *websocket.Conn, code string, err erro
 	defer cancel()
 	_ = c.Write(wctx, websocket.MessageText, b)
 	_ = c.Close(websocket.StatusNormalClosure, code)
+}
+
+// withEphemeralProfile adds the additive ephemeral_profile flag to a node's ready message so clients can warn that
+// the remote browser profile is ephemeral. Other frames and older nodes (no flag) are forwarded unchanged.
+func withEphemeralProfile(frame []byte) []byte {
+	var msg map[string]json.RawMessage
+	if json.Unmarshal(frame, &msg) != nil || string(msg["t"]) != `"ready"` {
+		return frame
+	}
+	msg["ephemeral_profile"] = json.RawMessage("true")
+	merged, err := json.Marshal(msg)
+	if err != nil {
+		return frame
+	}
+	return merged
 }

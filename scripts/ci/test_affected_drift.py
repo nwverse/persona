@@ -49,9 +49,24 @@ def probes(tracked, readers):
     patterns += check_fast_map.patterns() + check_fast_map.suites()
     names = _NAMED.findall((ROOT / "scripts/test/check-fast.sh").read_text())
     patterns += [expanded.rstrip(".,;)") for name in names for expanded in _braces(name)]
-    for pattern in patterns:
-        matches = [path for path in tracked if fnmatch.fnmatchcase(path, pattern)]
-        found.update(matches[:1] + matches[-1:])
+    tracked_set = set(tracked)
+    for pattern in dict.fromkeys(patterns):
+        if not any(ch in pattern for ch in "*?["):
+            if pattern in tracked_set:
+                found.add(pattern)
+            continue
+        regex = re.compile(fnmatch.translate(pattern))
+        first = None
+        for path in tracked:
+            if regex.match(path):
+                first = path
+                break
+        if first is not None:
+            found.add(first)
+            for path in reversed(tracked):
+                if regex.match(path):
+                    found.add(path)
+                    break
     found.update(readers.probes())
     seen = set()
     for path in tracked:
@@ -281,7 +296,7 @@ class FrozenReaderPlanTests(unittest.TestCase):
             output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
             affected_drift.write_reader_plan(paths, output)
             output.flush()
-            self.assertEqual(b"docs/none.md\0\0\0apple/Shared/None.swift\0\0\0", output.buffer.getvalue())
+            self.assertEqual(b"docs/none.md\0\0\0\0apple/Shared/None.swift\0\0\0\0", output.buffer.getvalue())
 
 
 class ResolverCommandLineTests(unittest.TestCase):

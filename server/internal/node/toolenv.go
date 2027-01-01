@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +53,7 @@ func withToolEnvCommand(cmd string, env map[string]string, q func(string) string
 		}
 		return out
 	}
-	if !takesAssign(shells...) {
+	if !classic.TakesAssign(shells...) {
 		return cmd
 	}
 	fish := false

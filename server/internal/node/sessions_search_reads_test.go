@@ -83,14 +83,14 @@ func TestSessionsSearchFindsAnOpenSessionAgainOnEverySearch(t *testing.T) {
 func TestSessionsSearchSecondCodexHomeAnswersListedSessionIDs(t *testing.T) {
 	noFakeCodexBus(t)
 	n := codexTestNode(t)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	home := filepath.Join(n.home, "codex-work")
 	for _, h := range []string{filepath.Join(n.home, ".codex"), home} {
 		if err := os.MkdirAll(h, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex"), home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex"), home}})
 	project := t.TempDir()
 	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "App chat", time.Now().Add(-time.Hour).Truncate(time.Millisecond), 0))
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "turn-1", status: "completed", ordinal: 1,

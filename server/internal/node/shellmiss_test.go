@@ -7,8 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,14 +30,14 @@ func shellAway() bool { return false }
 func TestStartProbeRecognizesWindowsGitBashStartFile(t *testing.T) {
 	const path = "C:/node's dir \u96ea/agent-start-123.sh"
 	p := &startProbe{anchor: probeID, program: "claude", launcher: "claude"}
-	line := startLine(path, probeID, windowsGitBashShell)
-	p.typed(&typedStart{path: path, line: line})
+	line := startfile.StartLine(path, probeID, windowsGitBashShell)
+	p.typedLine(path, line)
 
 	missing := path + ": line 2: claude: command not found"
 	if err, _ := p.verdict(missing+"\n"+line, shellBack); err != nil {
 		t.Fatalf("used an error before the anchor: %v", err)
 	}
-	if err, _ := p.verdict(line+"\n"+missing, shellBack); rpcCode(err) != proto.CodeClaudeMissing {
+	if err, _ := p.verdict(line+"\n"+missing, shellBack); runtimeextras.RPCCode(err) != proto.CodeClaudeMissing {
 		t.Fatalf("missing launcher verdict: %v", err)
 	}
 	rejected := "bash: " + path + ": Permission denied"
@@ -46,8 +49,8 @@ func TestStartProbeRecognizesWindowsGitBashStartFile(t *testing.T) {
 func TestStartProbeRecognizesLocalizedWindowsStartFileRejection(t *testing.T) {
 	const path = "C:/node's dir \u96ea/agent-start-123.sh"
 	p := &startProbe{anchor: probeID, program: "claude", launcher: "claude"}
-	line := startLine(path, probeID, windowsGitBashShell)
-	p.typed(&typedStart{path: path, line: line})
+	line := startfile.StartLine(path, probeID, windowsGitBashShell)
+	p.typedLine(path, line)
 	for _, rejected := range []string{
 		"bash: " + path + ": \u6743\u9650\u4e0d\u591f",
 		"bash: " + path + ": \u6ca1\u6709\u90a3\u4e2a\u6587\u4ef6\u6216\u76ee\u5f55",
@@ -133,7 +136,7 @@ func TestStartProbeVerdict(t *testing.T) {
 			var data map[string]string
 			_ = json.Unmarshal(re.Data, &data)
 			if data["missing"] != tc.word || data["launcher"] != "cc" || data["where"] != startMissWhere ||
-				data["delivered"] != deliveredNone || data["pane_shell"] == "" || data["launcher_shell"] == "" || data["rc_file"] == "" {
+				data["delivered"] != sessionexec.DeliveredNone || data["pane_shell"] == "" || data["launcher_shell"] == "" || data["rc_file"] == "" {
 				t.Errorf("%s: data %v", tc.name, data)
 			}
 		}
@@ -352,7 +355,7 @@ func TestStartProbeSeesARejectedLine(t *testing.T) {
 
 func TestStartVerdictReadsAMissingLocalProgram(t *testing.T) {
 	p, screen := &startProbe{anchor: probeID, launcher: "mycc"}, typed("$ ", "launch mycc")+"\n"+nodekit.LocalProgramLine("mycc", "gone", errors.New("not found"))+"\n$ "
-	if refused, _ := p.verdict(screen, shellBack); !mayHaveShellMiss(screen) || rpcCode(refused) != proto.CodeLauncherMissing {
+	if refused, _ := p.verdict(screen, shellBack); !mayHaveShellMiss(screen) || runtimeextras.RPCCode(refused) != proto.CodeLauncherMissing {
 		t.Fatalf("refused %v", refused)
 	}
 }

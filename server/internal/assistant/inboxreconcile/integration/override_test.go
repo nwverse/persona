@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -20,7 +21,7 @@ func TestInboxReconcileOverride(t *testing.T) {
 		Agent:         &record.InboxAgent{State: record.AgentDrafted, Draft: "legacy reply"},
 		Suggestion:    &record.InboxSuggestion{Kind: record.SuggestTodo, Version: 1, Text: "stale"},
 		OwnerResponse: &connectorwire.OwnerResponse{Position: "2"},
-		Follow:        &assistant.InboxFollow{Next: "Await confirmation", Due: true, CheckAt: &now}}
+		Follow:        &assistantwire.InboxFollow{Next: "Await confirmation", Due: true, CheckAt: &now}}
 	item2 := item
 	item2.ID = "example:2"
 	item2.Last = "2"

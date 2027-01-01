@@ -107,7 +107,7 @@ func TestPersonaSettingsOpGuardWaitsForThePhone(t *testing.T) {
 	h := newTestHub(t)
 	h.store = &settingsStore{vals: map[string][]byte{}}
 	registerMachine(h, newMachine(h, MachineConfig{ID: "computer", Name: "Computer"}))
-	h.devices.absorbed = map[string]string{"alias": "computer"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "computer"})
 	var puts []string
 	newMCPWaitTestBus(t, h, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		var req assistantwire.HTTPRequest
@@ -131,7 +131,7 @@ func TestPersonaSettingsOpGuardWaitsForThePhone(t *testing.T) {
 		return proto.Resolution{Allow: new(allow)}, nil
 	}
 	tool := func(args string) (string, error) {
-		return h.selfSettings().Run(t.Context(), assistantwire.AssistantID, h.localMachine("computer").cfg.ID, "conv1", json.RawMessage(args), nil)
+		return h.selfSettings().Run(t.Context(), assistantwire.AssistantID, h.reg().MachineByID("computer").cfg.ID, "conv1", json.RawMessage(args), nil)
 	}
 	if out, err := tool(`{"action":"get","key":"agents.op_guard"}`); err != nil || !strings.Contains(out, "computer (Computer): on") {
 		t.Fatalf("get: %q %v", out, err)

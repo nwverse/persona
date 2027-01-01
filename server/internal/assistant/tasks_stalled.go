@@ -302,7 +302,7 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 			return nil, err
 		}
 		resume := map[string]any{"resume_session_id": a.SessionID, "prompt": continueText}
-		_, err = s.startResolved(sctx, resolved.FollowReadonlyMode(prior, s.followupReadonlyMode(sctx, task)), resume, launchCustodyMeta{Origin: "timeout_continue", TodoID: task.ID})
+		_, err = s.startResolved(sctx, resolved.FollowReadonlyMode(prior, ""), resume, launchCustodyMeta{Origin: "timeout_continue", TodoID: task.ID})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("continue timed-out task in its original session: %w", err)

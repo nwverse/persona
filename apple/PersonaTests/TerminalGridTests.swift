@@ -2,6 +2,7 @@ import Foundation
 import PersonaTerminalVT
 import Testing
 @testable import Persona
+import PersonaWire
 
 private final class FixtureBundle {}
 

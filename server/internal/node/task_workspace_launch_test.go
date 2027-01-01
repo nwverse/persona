@@ -11,6 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -120,7 +125,7 @@ func TestOrcaBackendWorkspaceLaunchCwd(t *testing.T) {
 					t.Fatalf("ordinary Orca session reports %q, want %q", got.Cwd, container)
 				}
 				bound := recordtest.Of(n.state, startID).Pane // the hub carries no copy of the marker
-				if !n.backendOrcaStart(startID, bound) || n.backendOrcaStart(retryID, bound) {
+				if !n.localWorkspace().BackendOrcaStart(startID, bound) || n.localWorkspace().BackendOrcaStart(retryID, bound) {
 					t.Fatalf("restored Orca directory scope of %q", bound)
 				}
 				assertSession(start(retryID), startID)
@@ -474,7 +479,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		})
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w-codex:p1" {
-				f.setScreen("w-codex:p1", codexStartError+" codex not found in PATH\n$ ")
+				f.setScreen("w-codex:p1", codexstart.StartErrorPrefix+" codex not found in PATH\n$ ")
 			}
 		})
 
@@ -558,7 +563,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w-codex-fc:p1" {
-				f.setScreen("w-codex-fc:p1", codexStartError+" codex not found in PATH\n$ ")
+				f.setScreen("w-codex-fc:p1", codexstart.StartErrorPrefix+" codex not found in PATH\n$ ")
 			}
 		})
 
@@ -673,13 +678,13 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 	t.Run("rework after a short Codex stage", func(t *testing.T) {
 		n, f, _, req := setupWorkspace(t, "ws_rework", "op_rework", "launch_writer")
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
 		complete := true
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, complete }
-		fixtureCodexIndex(n.codices)
-		n.configureCodex(proto.CodexConfig{})
-		n.codexHanded()
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, complete })
+		fixtureCodexIndex(n)
+		n.codexPool.Configure(proto.CodexConfig{})
+		n.codexPool.Handed()
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		now := time.Now()
 		writeRollout(t, n.home, startThread, req.Plan.RootPath, now, now)
@@ -694,19 +699,19 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 				t.Fatal("released without proof of a stopped writer", r)
 			}
 		}
-		n.takeovers.lockHeld = func(codexSource) bool { return true }
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return true }}
 		blocked()
-		n.takeovers.lockHeld = nil
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+		n.writerSystem = nil
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return []codexhandoff.Writer{{}}, nil }}
 		blocked()
-		n.takeovers.writers = nil
+		n.writerSystem = nil
 		complete = false
 		blocked()
 		complete = true
-		codexResumes.Store(startThread, now)
-		t.Cleanup(func() { codexResumes.Delete(startThread) })
+		codexhandoff.MarkUnconfirmed(startThread, now)
+		t.Cleanup(func() { codexhandoff.ClearUnconfirmed(startThread) })
 		blocked()
-		codexResumes.Delete(startThread)
+		codexhandoff.ClearUnconfirmed(startThread)
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 			t.Fatal("stopped Codex stage blocked rework", r.Error)
 		}
@@ -759,7 +764,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "runtime listed sessions", func() bool { return n.runtimes.hasListedRuntimePrefix(sid) })
+		waitFor(t, "runtime listed sessions", func() bool { return n.runtimes.HasListedRuntimePrefix(sid) })
 
 		// Aged-out session still answered by runtime must stay fail-closed.
 		probeResult = nil
@@ -802,11 +807,11 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 				waitFor(t, "runtime session list", func() bool {
-					h, _, known := n.runtimes.belongs(sid)
+					h, _, known := n.runtimes.Belongs(sid)
 					if !known || h == nil {
 						return false
 					}
-					row, listed := h.row(sid)
+					row, listed := h.Row(sid)
 					return !listed && len(rows) == 0 || listed && len(rows) == 1 && row.Status == rows[0].Status
 				})
 			}
@@ -967,11 +972,11 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "runtime lists done session", func() bool {
-			h, _, known := n.runtimes.belongs(sid)
+			h, _, known := n.runtimes.Belongs(sid)
 			if !known || h == nil {
 				return false
 			}
-			_, ok := h.row(sid)
+			_, ok := h.Row(sid)
 			return ok
 		})
 
@@ -987,11 +992,11 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if got := n.stopCause(sid); got != proto.StopUser {
 			t.Fatalf("stopCause after direct session.close = %q, want %q", got, proto.StopUser)
 		}
-		h, _, known := n.runtimes.belongs(sid)
+		h, _, known := n.runtimes.Belongs(sid)
 		if !known || h == nil {
 			t.Fatal("runtime ownership lost after session.close")
 		}
-		if _, stillListed := h.row(sid); stillListed {
+		if _, stillListed := h.Row(sid); stillListed {
 			t.Fatal("stale row remained listed immediately after session.close")
 		}
 
@@ -1006,7 +1011,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "pre-close snapshot re-inserted done row", func() bool {
-			_, ok := h.row(sid)
+			_, ok := h.Row(sid)
 			return ok
 		})
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil || len(r.Uses) != 0 {
@@ -1028,8 +1033,8 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "working row cleared closed state", func() bool {
-			row, ok := h.row(sid)
-			return ok && row.Status == proto.StatusWorking && !h.isClosed(sid)
+			row, ok := h.Row(sid)
+			return ok && row.Status == proto.StatusWorking && !h.IsClosed(sid)
 		})
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("resumed working runtime session released checkout: %+v", r)
@@ -1095,7 +1100,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if err := rtC.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "both prefix runtimes listed", func() bool { return len(n.runtimes.listedByPrefix(sid)) == 2 })
+		waitFor(t, "both prefix runtimes listed", func() bool { return len(n.runtimes.ListedByPrefix(sid)) == 2 })
 
 		// Aged-out open session (items returned without closed:true) must stay fail-closed.
 		if r := workspaceCall(t, n, "release", req); r.Error == nil || r.Error.Code != "worktree_in_use" {
@@ -1137,7 +1142,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		if err := rtLock.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "agy listed sessions", func() bool { return n2.runtimes.hasListedRuntimePrefix(agySID) })
+		waitFor(t, "agy listed sessions", func() bool { return n2.runtimes.HasListedRuntimePrefix(agySID) })
 		if r := workspaceCall(t, n2, "release", req2); r.Error == nil || r.Error.Code != "worktree_in_use" {
 			t.Fatalf("locally held presence lock released checkout on closed:true items: %+v", r)
 		}

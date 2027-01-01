@@ -8,6 +8,7 @@ internal/assistant/supervisepure
 internal/botcard
 internal/botcard/diagramimage
 internal/botcard/overviewcard
+internal/browsercookies
 internal/browsersite
 internal/capturetext
 internal/channel

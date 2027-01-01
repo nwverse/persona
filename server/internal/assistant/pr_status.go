@@ -113,17 +113,7 @@ func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, 
 	if err != nil {
 		return stages.TodoPRStatus{}, err
 	}
-	sr, ar, fc := got.SubmittedReview(), got.ActionableReview(), got.FailingCheck()
-	out := stages.TodoPRStatus{
-		Title: got.Title(), HeadOID: got.HeadOID(), BaseOID: got.BaseOID(),
-		Mergeable: got.Mergeable(), State: got.State(), Draft: got.Draft(), Own: got.Own(),
-		Review: got.Review(), ChangesRequestedAt: got.ChangesRequestedAt(), MergedAt: got.MergedAt(),
-		Checks: got.Checks(), Conflicts: got.Conflicts(),
-		TerminalAt: got.TerminalAt(), MergeProof: got.MergeProof(), CurrentHeadReviewed: got.CurrentHeadReviewed(),
-		SubmittedReview:  stages.PrSubmittedReview{ID: sr.ID(), SubmittedAt: sr.SubmittedAt(), State: sr.State()},
-		ActionableReview: stages.PrActionableReview{ID: ar.ID(), Author: ar.Author(), State: ar.State(), Body: ar.Body(), URL: ar.URL(), SubmittedAt: ar.SubmittedAt()},
-		FailingCheck:     stages.PrFailingCheck{Branch: branch, ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
-	}
+	out := stages.PRStatusFromFacts(got, branch)
 	if feedback != nil && fb.PullPath() != "" {
 		res := prFeedback{
 			pullPath: fb.PullPath(), commentsPath: fb.CommentsPath(),
@@ -694,6 +684,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 		wakeErr = errors.Join(wakeErr, reconcileTerminalBlockers())
 	}
 	if strings.EqualFold(status.State, "merged") {
+		wakeErr = errors.Join(wakeErr, s.handleMergedDeliveryPR(ctx, t.ID, status.URL))
 		if !parkWoke && !needsUserMergeHandled {
 			wakeErr = errors.Join(wakeErr, s.maybeEmitUnparkedPRMerged(ctx, t.ID, status.URL, held, parkWoke, wasOpen, claim.PreStage))
 		}

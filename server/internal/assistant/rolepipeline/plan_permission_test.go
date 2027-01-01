@@ -237,10 +237,10 @@ func TestPreserveWritablePlanTaskAndSkipReadonlyStageConfirmation(t *testing.T) 
 	if PreserveWritablePlanTask(true, true) || PreserveWritablePlanTask(false, false) {
 		t.Fatal("only readonly Stage 0 on a writable task should defer plan mutation")
 	}
-	if !SkipReadonlyStageConfirmation(true, false, proto.ModePlan) {
+	if !SkipReadonlyStageConfirmation(true, false, false, proto.ModePlan) || !SkipReadonlyStageConfirmation(true, false, true, proto.ModeDefault) {
 		t.Fatal("readonly Stage 0 plan preview must not overwrite writable pipeline task permissions")
 	}
-	if SkipReadonlyStageConfirmation(true, true, proto.ModePlan) || SkipReadonlyStageConfirmation(false, false, proto.ModePlan) || SkipReadonlyStageConfirmation(true, false, proto.ModeBypass) {
+	if SkipReadonlyStageConfirmation(true, true, true, proto.ModePlan) || SkipReadonlyStageConfirmation(false, false, true, proto.ModePlan) || SkipReadonlyStageConfirmation(true, false, false, proto.ModeBypass) {
 		t.Fatal("SkipReadonlyStageConfirmation matched unexpectedly")
 	}
 }

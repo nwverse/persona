@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"strings"
@@ -319,7 +320,7 @@ func (s *Service) finishChannelRun(t *channelbook.Turn, res *channel.Result) (un
 		s.logf("channels: %s: an ordinary user turn took over the conversation it waited on: ended with nothing more sent", t.ID())
 	}
 	if id := snap.Ext["clarify"]; id != "" {
-		clarifyFlow.ChannelEnded(resolvePortFor(s), id, t.ID())
+		(approvaldurable.ClarifyFlow{}).ChannelEnded(resolvePortFor(s), id, t.ID())
 	}
 	s.channelsChanged()
 	if ts, ok := sink.(channelTyping); ok && !others {

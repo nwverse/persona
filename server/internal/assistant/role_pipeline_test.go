@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -200,12 +202,15 @@ func TestRolePipelineRoutesGatedAndDurableAcrossRestart(t *testing.T) {
 		t.Fatalf("swapped = %+v", swapped)
 	}
 	// Receipts advance the same durable document end to end.
-	head := strings.Repeat("e", 40)
+	head := strings.Repeat("a", 40)
 	for _, step := range []struct{ body, wantState string }{
 		{`{"receipt":{"stage_index":0,"kind":"done","artifact_ref":"artifacts/findings.md"}}`, assistantwire.RolePipelineRunning},
 		{`{"receipt":{"stage_index":1,"kind":"done","head":"` + head + `"}}`, assistantwire.RolePipelineRunning},
 		{`{"receipt":{"stage_index":2,"kind":"done","head":"` + head + `","verdict":"pass"}}`, assistantwire.RolePipelinePendingReview},
 	} {
+		if step.wantState == assistantwire.RolePipelinePendingReview { // where the commit under review was made
+			restarted.bindTestRoleStage(ctx, todo.ID, 1, "server", "s0", "claude", "", "/wt/app", false, true, time.Now())
+		}
 		rec := pipelinePost(t, restarted, "/api/v1/tasks/"+todo.ID+"/pipeline/receipt", strings.NewReplacer("STAGE", "").Replace(step.body))
 		require(t, !(rec.Code != http.StatusOK), "receipt %s: %d %s", step.body, rec.Code, rec.Body.String())
 		var got assistantwire.RolePipelineResponse
@@ -355,8 +360,9 @@ func TestRolePipelineSummaryClearsReworkAfterPass(t *testing.T) {
 		{Role: "@dev", Prompt: "fix"}, {Role: "@review", Prompt: "review"},
 	}}, time.Now())
 	require(t, err == nil, "%v", err)
-	first, second := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: first}, pipeline.Revision, time.Now()); err != nil {
+	s.bindTestRoleStage(t.Context(), todo.ID, 0, "server", "s0", "claude", "", "/wt/app", false, true, time.Now())
+	first, second := strings.Repeat("b", 40), strings.Repeat("a", 40)
+	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: first}, pipeline.Revision+1, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: first,
@@ -440,7 +446,7 @@ func TestRolePipelineReconnectPreservesFirstStage(t *testing.T) {
 		task := &plan.Tasks[0]
 		p := saveTestPipeline(t, s, todoNow(s, task.TodoID), []assistantwire.RolePipelineStage{{Role: "@review", Prompt: "Investigate the failing retry path."}})
 		task.RolePipeline = &assistantwire.RolePipelinePlanSpec{Enabled: true, Stages: p.Stages}
-		s.prepareRolePlanStart(t.Context(), task, p.Stages[0], p.Stages[0].Prompt)
+		s.prepareRolePlanStart(t.Context(), task, p, p.Stages[0], p.Stages[0].Prompt)
 		require(t, s.savePlan(t.Context(), plan) == nil, "save role plan")
 		s.startPlanTask(plan.ID, plan.Conversation, 0, *task, false)
 		require(t, loadedQueue(t, s, plan.ID) != nil, "offline task did not queue")
@@ -726,7 +732,8 @@ func TestRolePipelineTaskReviewReverseSyncSettlesAndReopens(t *testing.T) {
 		}}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		head := strings.Repeat("b", 40)
+		s.bindTestRoleStage(t.Context(), todo.ID, 0, "server", "s0-"+id, "claude", "", "/wt/app", false, true, time.Now())
+		head := strings.Repeat("a", 40)
 		for _, r := range []assistantwire.RolePipelineReceipt{
 			{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head},
 			{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictPass},
@@ -760,7 +767,7 @@ func TestRolePipelineTaskReviewReworkReopensTheProducingStage(t *testing.T) {
 	}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	head := strings.Repeat("c", 40)
+	head := strings.Repeat("a", 40)
 	for _, r := range []assistantwire.RolePipelineReceipt{
 		{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "findings.md"},
 		{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head},
@@ -794,7 +801,7 @@ func TestRolePipelineGuardsReviewAndAutoReview(t *testing.T) {
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "findings.md"}, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	head := strings.Repeat("d", 40)
+	head := strings.Repeat("a", 40)
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictPass}, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -869,7 +876,7 @@ func TestRolePipelineToolReportDoesNotCloseOnAnIntermediateStage(t *testing.T) {
 	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigReview) {
 		t.Fatalf("an intermediate stage raised %s: %v", supervisequeue.SigReview, got)
 	}
-	head := strings.Repeat("e", 40)
+	head := strings.Repeat("a", 40)
 	waitFor(t, "independent reviewer", func() bool {
 		active, ok := rolePipelineAgent(todoNow(s, todo.ID))
 		return ok && active.SessionID != "s1" && mustRolePipeline(t, s, todo.ID).Delivery == nil
@@ -1942,4 +1949,16 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	// Repeating resume while already in rework is refused cleanly.
 	wAgain := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/resume", `{}`)
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
+}
+
+func TestInboxReviewsKeepTheHardGuard(t *testing.T) {
+	s, _ := newQuietService(t)
+	require(t, s.trustsReviews(t.Context(), "conv1", "", true) && !s.trustsReviews(t.Context(), "conv1", "ib_1", false) &&
+		!s.trustsReviews(t.Context(), conversationhistory.OriginInbox, "", false) && !s.trustsReviews(requestrole.WithVisitor(t.Context(), "guest"), "conv1", "", false), "who is trusted")
+	for _, todo := range []Todo{{ID: "t_own", Origin: "conv1"}, {ID: "t_inbox", Origin: "conv1", InboxItem: "ib_1"}, {ID: "t_outside", Origin: conversationhistory.OriginInbox}} {
+		putTodo(s, todo)
+	} // the check before a start asks about the same to-do as the start
+	for task, want := range map[*PlanTask]bool{{TodoID: "t_own"}: true, {Supervisor: "conv1"}: true, {TodoID: "t_inbox"}: false, {ReuseTodo: "t_inbox", Supervisor: "conv1"}: false, {TodoID: "t_outside", Supervisor: "conv1"}: false, {InboxItem: "ib_2", Supervisor: "conv1"}: false} {
+		require(t, s.trustsTaskReviews(t.Context(), task) == want, "%s%s is trusted: %t", task.TodoID, task.ReuseTodo, !want)
+	}
 }

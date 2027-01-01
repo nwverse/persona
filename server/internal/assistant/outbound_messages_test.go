@@ -259,7 +259,7 @@ func TestOutboundAutomaticSendFailsClosedWithoutAudit(t *testing.T) {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	a := record.SuggestionAttempt(it, it.SuggestSeq)
-	if a == nil || a.Status != suggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
+	if a == nil || a.Status != record.SuggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
 		t.Fatalf("audit failure should be recorded as unsent: %+v", a)
 	}
 }
@@ -383,7 +383,7 @@ func TestOutboundInboxDuplicateSettlesSentAndFollowUp(t *testing.T) {
 		t.Errorf("delivered duplicate lost sent/waiting state: handling=%+v agent=%+v follow=%+v", it.Handling, it.Agent, it.Follow)
 	}
 	kinds := chainKinds(it)
-	if len(kinds) < 2 || kinds[len(kinds)-2] != ChainSent || kinds[len(kinds)-1] != ChainWaiting {
+	if len(kinds) < 2 || kinds[len(kinds)-2] != record.ChainSent || kinds[len(kinds)-1] != record.ChainWaiting {
 		t.Errorf("delivered duplicate lost sent/waiting chain: %v", kinds)
 	}
 	h.Service.inbox.Release()

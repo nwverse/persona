@@ -7,6 +7,7 @@ package node
 import (
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,7 +112,7 @@ func TestCodexDesktopChatRecognizesUnarchivedStateDBThreadWithRollout(t *testing
 		{"listed shared stamp in sqlite", listedShared, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := codexDesktopChat(codexSource{home: home, thread: tc.id, path: paths[tc.id]})
+			got := (*codexRound)(nil).Chat(codexdaemon.NewSource(home, tc.id, paths[tc.id]))
 			if got != tc.want {
 				t.Fatalf("codexDesktopChat(%s) = %t, want %t", tc.id, got, tc.want)
 			}
@@ -121,14 +122,11 @@ func TestCodexDesktopChatRecognizesUnarchivedStateDBThreadWithRollout(t *testing
 	// End-to-end session row check: active desktop chat with live app-server holder becomes writable Codex App row.
 	n := remoteTestNode(t)
 	n.home = filepath.Dir(home)
-	n.configureCodex(proto.CodexConfig{})
-	id := n.registerCodex(home, activeWithRollID, paths[activeWithRollID])
-	n.codices.mu.Lock()
-	if n.codices.liveRollouts == nil {
-		n.codices.liveRollouts = map[string]string{}
-	}
-	n.codices.liveRollouts[id] = "app-server"
-	n.codices.mu.Unlock()
+	n.codexPool.Configure(proto.CodexConfig{})
+	id := n.codexPool.Register(home, activeWithRollID, paths[activeWithRollID])
+
+	fixtureHolder(n, id, "app-server")
+
 	rows := rowsByThread(n.codexSessions(map[string]bool{}))
 	row, ok := rows[activeWithRollID]
 	if !ok {

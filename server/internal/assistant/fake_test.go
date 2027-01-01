@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
@@ -92,7 +91,6 @@ type fakeHub struct {
 	modelExts            []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
 	needTriage           []string
 	ownModels            bool                         // the test sets hello.Models itself: no fake model
-	dispatchMatch        string                       // optional response from the dispatch overlap judge
 	infoTagModel         bool                         // the service tags with information categories (Service.noInfoTag off)
 	devices              []Device                     // devices.list answers these when set (else one per machine with sessions)
 	devicesFull          bool                         // devices.list says its list is complete (a machine not in it was removed)
@@ -790,6 +788,11 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.guestPrepared = append(f.guestPrepared, a)
 		return json.Marshal(map[string]any{"cwd": "/home/me/.persona/guest"})
+	case proto.MethodGitStatus: // a clean checkout at the commit pipeline tests report
+		if a["identity_only"] == true {
+			break
+		}
+		return json.Marshal(map[string]any{"is_repo": true, "root": a["cwd"], "head": map[string]any{"hash": strings.Repeat("a", 40)}, "files": []any{}})
 	case "worktree.status":
 		return json.Marshal(proto.WorktreeStatus{})
 	case "workspace.resolve":
@@ -1830,7 +1833,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 	}
 	jsonOnly := strings.TrimSpace(prompts.RenderJSONOnly(""))
 	tabName := prompts.RenderTabName()
-	dispatchReuse := strings.TrimSpace(prompts.RenderDispatchReuse())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.modelRequests++
@@ -1889,8 +1891,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
-		case strings.HasPrefix(in.System, dispatchReuse):
-			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly) && !strings.HasPrefix(in.System, "Write the What's New highlights"):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)
@@ -2108,9 +2108,9 @@ func keepRuns(s *Service, now func() time.Time, runs ...*channel.Run) *channelbo
 // storedChannels is what the store keeps of the channels' state, storedChannelPrefs of each one's settings.
 type (
 	storedChannels struct {
-		Runs          []*channel.Run       `json:"runs"`
-		Seen          map[string][]string  `json:"seen"`
-		ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+		Runs          []*channel.Run      `json:"runs"`
+		Seen          map[string][]string `json:"seen"`
+		ChannelAnchor channel.Anchors     `json:"channel_anchor"`
 	}
 	storedChannelPrefs struct {
 		Target       *channel.Target              `json:"target"`

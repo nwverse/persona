@@ -30,14 +30,15 @@ OHOS_SDK_NATIVE=/path/to/api26/native ../native/app-core/scripts/build-ohos.sh
 devecocli build --modules entry@ohosTest
 hdc -t '<device serial>' install entry/build/default/outputs/ohosTest/entry-ohosTest-unsigned.hap
 hdc -t '<device serial>' shell aa test -b '<development bundle>' -m entry_test -s unittest OpenHarmonyTestRunner -s coreReplay 1 -w 60 > core-replay.log
-python3 tests/check-hypium-result.py core-replay.log --suite NativePersonaCore --count 2
+python3 tests/check-hypium-result.py core-replay.log --suite NativePersonaCore --count 3
 ```
 
 The test HAP packages the original `spec/fixtures/continuity` corpus as rawfiles of the `entry_test` module.
 The log check requires a passing Hypium summary and a successful completion for every expected test. `coreReplay`
 replays all 39 cases / 95 steps through the real NAPI handle, callbacks and generated
-ArkTS codec, and separately asserts one `Update` for a repeated full item. Host tests use a fake NAPI only for adapter
-behavior; they do not prove a HAP or device run. Native core notices are packaged with the core test resources.
+ArkTS codec, separately asserts one `Update` for a repeated full item, and exercises the production sync factory
+through the device task pool. The last case fails on fallback or a missing resume cursor. A host replay cannot
+verify worker-isolate NAPI loading. Native core notices are packaged with the core test resources.
 
 One host replay does check the generated ArkTS codec against the real core without a device: `scripts/ci/core.sh`
 builds `native/app-core`'s `host_replay` example and runs `tests/core-host/replay.test.mjs`, which replays the same

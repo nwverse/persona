@@ -54,7 +54,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	})
 	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr, hidden, nil})
 	waits.Apply(&out)
-	out.Waits = s.approvalDurable().AppendOwnPendingMessageSendWaits(ctx, out.Waits, p.MachineID, p.SessionID, s.physicalAliases)
+	out.Waits = s.Durable().AppendOwnPendingMessageSendWaits(ctx, out.Waits, p.MachineID, p.SessionID, s.PhysicalAliases)
 	slugs := []string{}
 	lead := p.SessionID
 	if isWorker {
@@ -215,7 +215,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 }
 
 func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) ContextResult {
-	if p.RecoveryID == "" || s.schedule().CleanRoundSession(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
+	if p.RecoveryID == "" || s.schedule().OwnerRunOmitsSnapshot(ctx, p.MachineID, p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
 		return ContextResult{}
 	}
 	budget := s.compactRecoveryBudget(ctx, p)

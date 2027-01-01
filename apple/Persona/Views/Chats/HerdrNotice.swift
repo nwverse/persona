@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Runtime recovery rows at the top of the Agents list. Classic herdr can be restarted here; Orca is opened on its computer.

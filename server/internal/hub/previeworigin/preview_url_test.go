@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/netaddr"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
 )
@@ -592,5 +593,101 @@ func TestPreviewURLPolicyRefusalFramesAndHostAudit(t *testing.T) {
 	srv.Config.Handler.ServeHTTP(plain, httptest.NewRequest("GET", "/api/v1/machines/m1/preview/connect?"+urlWSQuery("http://10.0.0.5/"), nil))
 	if plain.Code != http.StatusForbidden || !strings.Contains(plain.Body.String(), "link_private_network_blocked") {
 		t.Fatalf("plain HTTP refusal: %d %s", plain.Code, plain.Body.String())
+	}
+}
+
+// TestPreviewConnectURLPropagatesEphemeralProfile checks that preview.open's additive ephemeral_profile flag reaches
+// clients on the ready frame, and that a durable profile leaves the frame unchanged.
+func TestPreviewConnectURLPropagatesEphemeralProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ephemeral bool
+	}{
+		{"ephemeral", true},
+		{"durable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := previeworigin.NodeInfo{Protocol: 1, Version: "test", Capabilities: []string{nodeproto.Preview, nodeproto.PreviewURL}}
+			var hubMux, nodeMux *streams.Mux
+			hubMux = streams.New(func(event string, params any) error {
+				raw, _ := json.Marshal(params)
+				nodeMux.Event(event, raw)
+				return nil
+			})
+			nodeMux = streams.New(func(event string, params any) error {
+				raw, _ := json.Marshal(params)
+				hubMux.Event(event, raw)
+				return nil
+			})
+			var streamID atomic.Int32
+			machine := previeworigin.Machine{
+				ConfigName:  "box",
+				Name:        func() string { return "Box" },
+				Info:        func() previeworigin.NodeInfo { return info },
+				PortStreams: func() *streams.Mux { return hubMux },
+				Call: func(_ context.Context, method string, params any, out any) error {
+					if method != "preview.open" {
+						return nil
+					}
+					id, _ := params.(map[string]any)["id"].(string)
+					raw, _ := json.Marshal(map[string]any{"browser": "Chrome 131", "mode": "url", "ephemeral_profile": tc.ephemeral})
+					if err := json.Unmarshal(raw, out); err != nil {
+						return err
+					}
+					go func() {
+						if nodeMux.Open(id) != nil {
+							return
+						}
+						c, s := net.Pipe()
+						nodeMux.Start(id, c)
+						_ = preview.WriteFrame(s, preview.Text, []byte(`{"t":"ready","browser":"Chrome 131","w":800,"h":600}`))
+					}()
+					return nil
+				},
+			}
+			deps := previeworigin.Deps{
+				WithMachine: func(next func(http.ResponseWriter, *http.Request, previeworigin.Machine)) http.HandlerFunc {
+					return func(w http.ResponseWriter, r *http.Request) { next(w, r, machine) }
+				},
+				Grant:           func(http.ResponseWriter, *http.Request) {},
+				Full:            func(*http.Request) bool { return true },
+				UserDeviceWrite: func(*http.Request) bool { return true },
+				TrackRelayed:    func(r *http.Request) (*http.Request, func()) { return r, func() {} },
+				CallErr: func(w http.ResponseWriter, _ *http.Request, err error) {
+					http.Error(w, err.Error(), http.StatusBadGateway)
+				},
+				StreamID:   func() string { return "v" + strconv.Itoa(int(streamID.Add(1))) },
+				MaxStreams: 8,
+			}
+			api := http.NewServeMux()
+			previeworigin.RegisterRoutes(api, deps)
+			srv := httptest.NewServer(api)
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/machines/m1/preview/connect?url="+url.QueryEscape("https://93.184.216.34/"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.CloseNow()
+			_, data, err := c.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["t"] != "ready" || got["browser"] != "Chrome 131" {
+				t.Fatalf("ready frame = %v", got)
+			}
+			v, ok := got["ephemeral_profile"]
+			if tc.ephemeral && v != true {
+				t.Fatalf("ephemeral ready frame = %v, want ephemeral_profile true", got)
+			}
+			if !tc.ephemeral && ok {
+				t.Fatalf("durable ready frame = %v, want ephemeral_profile omitted", got)
+			}
+		})
 	}
 }

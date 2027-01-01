@@ -163,6 +163,46 @@ type previewBrowser struct {
 	mu        sync.Mutex
 	pages     map[string]*previewTab // by CDP session
 	targets   map[string]*previewTab // by target id
+	stopMu    sync.Mutex
+	stopHooks []func()
+	stopped   bool
+}
+
+// withStopHooks returns base wrapped so every registered stop hook runs once when the browser stops. It is installed
+// before the exit goroutine starts, so hooks registered later (including after an early exit) still run exactly once.
+func (b *previewBrowser) withStopHooks(base func()) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if base != nil {
+				base()
+			}
+			b.stopMu.Lock()
+			hooks := b.stopHooks
+			b.stopHooks = nil
+			b.stopped = true
+			b.stopMu.Unlock()
+			for _, fn := range hooks {
+				fn()
+			}
+		})
+	}
+}
+
+// addStopHook runs fn once when the browser stops, or immediately if it has already stopped. It never mutates b.stop,
+// so it is safe to call while the exit goroutine may be calling b.stop.
+func (b *previewBrowser) addStopHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	b.stopMu.Lock()
+	if b.stopped {
+		b.stopMu.Unlock()
+		fn()
+		return
+	}
+	b.stopHooks = append(b.stopHooks, fn)
+	b.stopMu.Unlock()
 }
 
 // Host is the node's browser and its tabs. A Host with remote set runs a Persona-managed remote URL browser instead
@@ -175,6 +215,7 @@ type Host struct {
 	idle     *time.Timer
 	closed   bool
 	remote   *remoteHostSettings
+	bridge   *previewInputBridge // active tab bridge; nil for a standalone Host in tests
 }
 
 // remoteHostSettings fixes what a remote URL browser Host differs in: its own profile folder, idle timeout, tab
@@ -426,7 +467,7 @@ func connectBrowser(ctx context.Context, bin browserBin, args []string) (*previe
 	if err != nil {
 		return nil, browserVersion{}, fmt.Errorf("could not start %s: %w", bin.name, err)
 	}
-	b.stop = stop
+	b.stop = b.withStopHooks(stop)
 	b.cdp = newCDPConn(r, w, b.event)
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

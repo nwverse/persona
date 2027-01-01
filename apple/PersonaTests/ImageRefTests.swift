@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// A lazy picture's ref names its chat's group of hubs, so its bytes are asked of that group's hub (#1555: a chat on
 /// another group than the current one sent them to the current group's hub, which did not have them).

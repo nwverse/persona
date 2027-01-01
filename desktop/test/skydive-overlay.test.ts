@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import {
   SKYDIVE_OVERLAY_DEFAULT_ENABLED,
   SKYDIVE_OVERLAY_HEIGHT,
@@ -354,4 +355,87 @@ test("the desktop main process instantiates the overlay and the preload exposes 
   const ipc = readFileSync(join(import.meta.dirname, "../../src/ipc.ts"), "utf8");
   assert.ok(ipc.includes("foregroundAuthorized(event)"));
   assert.ok(ipc.includes("parseSkydiveOverlayStateMessage"));
+});
+
+test("the overlay action region follows only the stop button hover, not the title or status area", () => {
+  const script = SKYDIVE_OVERLAY_HTML.match(/<script>([\s\S]*)<\/script>/)?.[1];
+  assert.ok(script, "overlay page must contain its inline script");
+  class FakeElement {
+    readonly listeners = new Map<string, Array<() => void>>();
+    readonly attributes = new Map<string, string>();
+    textContent = "";
+    constructor(readonly name: string) {}
+    addEventListener(type: string, listener: () => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(listener);
+      this.listeners.set(type, list);
+    }
+    setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
+    dispatch(type: string): void {
+      for (const listener of this.listeners.get(type) ?? []) listener();
+    }
+  }
+  const title = new FakeElement("title");
+  const mode = new FakeElement("mode");
+  const phase = new FakeElement("phase");
+  const stop = new FakeElement("emergency-stop");
+  const overlay = new FakeElement("overlay");
+  const status = new FakeElement("status");
+  const byId = new Map<string, FakeElement>([["title", title], ["mode", mode], ["phase", phase], ["emergency-stop", stop]]);
+  const regions: boolean[] = [];
+  let stops = 0;
+  let view: ((view: Record<string, string>) => void) | undefined;
+  const eventTarget = () => {
+    const listeners = new Map<string, Array<() => void>>();
+    return {
+      addEventListener(type: string, listener: () => void): void {
+        const list = listeners.get(type) ?? [];
+        list.push(listener);
+        listeners.set(type, list);
+      },
+      dispatch(type: string): void {
+        for (const listener of listeners.get(type) ?? []) listener();
+      },
+    };
+  };
+  const window = {
+    ...eventTarget(),
+    skydiveOverlayShell: {
+      actionRegion: (inside: boolean) => { regions.push(inside); },
+      emergencyStop: () => { stops++; },
+      onView: (callback: (view: Record<string, string>) => void) => { view = callback; },
+    },
+  };
+  const document = {
+    ...eventTarget(),
+    hidden: false,
+    getElementById: (id: string) => byId.get(id) ?? null,
+    querySelector: (selector: string) => (selector === ".overlay" ? overlay : null),
+  };
+  vm.runInNewContext(script, { document, window, String });
+
+  // Hovering the title, mode, status or full container keeps the overlay click-through.
+  for (const element of [title, mode, phase, status, overlay]) {
+    element.dispatch("mouseenter");
+    element.dispatch("mouseleave");
+  }
+  assert.deepEqual(regions, []);
+  // Only the stop button opens and closes the action region.
+  stop.dispatch("mouseenter");
+  stop.dispatch("mouseleave");
+  // Losing focus or visibility clears a non-click-through region instead of leaving it stuck open.
+  stop.dispatch("mouseenter");
+  window.dispatch("blur");
+  stop.dispatch("mouseenter");
+  document.hidden = true;
+  document.dispatch("visibilitychange");
+  stop.dispatch("mouseenter");
+  document.dispatch("mouseleave");
+  assert.deepEqual(regions, [true, false, true, false, true, false, true, false]);
+  stop.dispatch("click");
+  assert.equal(stops, 1);
+  assert.ok(view);
+  view({ title: "Skydive", modeLabel: "Autopilot", phaseLabel: "Paused", emergencyStop: "Stop" });
+  assert.equal(mode.textContent, "Autopilot");
+  assert.equal(stop.textContent, "Stop");
 });

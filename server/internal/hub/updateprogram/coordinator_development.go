@@ -135,7 +135,7 @@ func (u *coordinator) unreplacedCandidate(r *update.Published) error {
 	return Unreplaced(r.Manifest, target, self, u.Services)
 }
 
-func (u *coordinator) RunDevelopment(ctx context.Context, operation string, input map[string]any, result any, resume func()) error {
+func (u *coordinator) RunDevelopment(ctx context.Context, operation string, input map[string]any, result any, pause update.DevelopmentPause) error {
 	cfg := u.developmentRequestConfig()
 	u.Mu.Lock()
 	gen := u.OpGen
@@ -147,7 +147,7 @@ func (u *coordinator) RunDevelopment(ctx context.Context, operation string, inpu
 			u.developmentProgress = &p
 		}
 	}
-	if err := u.DevRun(ctx, cfg, filepath.Join(u.Dir, "development"), operation, input, result, resume, report); err != nil {
+	if err := u.DevRun(ctx, cfg, filepath.Join(u.Dir, "development"), operation, input, result, pause, report); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -178,7 +178,7 @@ func (u *updateState) startDevelopmentPhaseLocked(p update.DevelopmentProgress, 
 // With hub.json's quiesce/resume hooks the helper runs them itself; otherwise
 // the hub pauses itself: request writes, the built-in child manager and the
 // background writers, then checks both databases with backup.Quiesced rules.
-// The returned resume always runs, including after a partial pause.
+// A partial pause is undone here. Otherwise the caller owes the returned resume.
 func (u *coordinator) QuiesceDevelopmentWriters(ctx context.Context, cfg update.DevelopmentBackupConfig) (func(), error) {
 	if err := u.developmentQuiesceError(cfg); err != nil {
 		return nil, err
@@ -307,6 +307,10 @@ func (u *coordinator) backupDevelopment(ctx context.Context, r *update.Published
 		u.Mu.Unlock()
 		return nil, context.Canceled
 	}
+	attempt := ctx
+	if u.attempt != nil {
+		attempt = u.attempt.ctx
+	}
 	u.startDevelopmentPhaseLocked(update.DevelopmentStep("backup", "preflight"), "")
 	u.Mu.Unlock()
 	u.BroadcastStatus()
@@ -315,21 +319,22 @@ func (u *coordinator) backupDevelopment(ctx context.Context, r *update.Published
 		return nil, DevelopmentPhaseError("backup", "preflight")
 	}
 	var saved update.DevelopmentBackup
-	// The hub's own writers pause around every dump and the file archive; with
-	// hub.json's hooks the helper does it instead.
+	// The hub's own writers pause when the helper asks. With hub.json's hooks
+	// the helper pauses them itself.
 	if cfg.Builtin {
 		// Idle waiting and the build may have outlived the first check.
 		if err := u.checkBackupBeforePause(ctx, cfg); err != nil {
 			return nil, err
 		}
-		u.StartDevelopmentPhase(update.DevelopmentStep("backup", "quiesce"), "")
 	}
-	resume, err := u.QuiesceDevelopmentWriters(ctx, cfg)
-	if err != nil {
-		return nil, DevelopmentPhaseError("backup", "quiesce")
-	}
-	defer resume()
-	PrepareRuntimeReusedToolsForBackup(u.hub.Config().Dir, cfg.Builtin)
+	ctx, pause, stop := update.CancelUntilPause(ctx, attempt, func(ctx context.Context) (func(), error) {
+		resume, err := u.QuiesceDevelopmentWriters(ctx, cfg)
+		if err == nil {
+			PrepareRuntimeReusedToolsForBackup(u.hub.Config().Dir)
+		}
+		return resume, err
+	})
+	defer stop()
 	input := map[string]any{
 		"runtime": u.hub.Config().Dir, "candidate": r.Development, "hub_database": u.hub.Config().DatabaseURL,
 		"from_version": u.hub.Version(), "from_commit": u.hub.Build().Commit, "from_build": u.hub.Build().Number,
@@ -338,11 +343,9 @@ func (u *coordinator) backupDevelopment(ctx context.Context, r *update.Published
 	if len(policy) != 0 {
 		input["from_hub_preflight"] = policy
 	}
-	err = u.RunDevelopment(BackupContext(ctx, u.hub.Config().Dir, cfg.Builtin), "backup", input, &saved, resume)
-	if err != nil {
+	if err := u.RunDevelopment(ctx, "backup", input, &saved, pause); err != nil {
 		return nil, err
 	}
-	resume()
 	u.Mu.Lock()
 	u.Settings.DevelopmentBackup = &saved
 	err = u.saveLocked(ctx)

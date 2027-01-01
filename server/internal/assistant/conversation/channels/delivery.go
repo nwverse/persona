@@ -261,6 +261,9 @@ func (b *Book) bindingOf(ctx context.Context, d *Delivery) (r channelpace.Bindin
 	if len(d.row.Checkpoint) == 0 && exists && topic.Generation >= r.Generation() {
 		r = r.At(topic.Generation)
 	}
+	if exists && topic.Generation == r.Generation() && topic.Binding.Main && b.now().Sub(topic.Binding.At) <= r.IdleTTL() {
+		r = r.OnMain()
+	}
 	return r, b.currentLocked(r), b.bindings.Generation(r.Channel()) == r.ChannelGeneration(), nil
 }
 
@@ -404,7 +407,7 @@ func (b *Book) commit(ctx context.Context, r channelpace.Binding, d *Delivery, t
 	}
 	values := map[string]any{StateKey: st}
 	var all map[string]*prefs
-	if r.IsThread() && (turn == nil || !turn.TransientTarget) {
+	if r.IsThread() && !r.FollowsMain() && (turn == nil || !turn.TransientTarget) {
 		p, _ := b.boundLocked(r, run.MachineID, run.SessionID)
 		all = b.prefsWithLocked(r.Channel(), p)
 	} else if saveTarget {

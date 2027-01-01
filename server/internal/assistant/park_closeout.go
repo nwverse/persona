@@ -106,14 +106,14 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 			closeoutBinds(c, artifacts, previous.Evidence) {
 			input.WaitingOn, input.Evidence = previous.WaitingOn, previous.Evidence.Clone()
 			if input.Evidence.Kind == "date" {
-				input.Until = previous.Until.Format(time.RFC3339)
+				input.Until = previous.Until.Format(time.RFC3339Nano)
 			}
 		} else if deployment := todobook.ReportedDeploymentWait(c.Waiting); deployment != nil {
 			input.WaitingOn = todobook.ParkExternalEvent
 			input.Evidence = &ParkEvidence{Kind: todobook.ParkExternalEvent, Target: c.Waiting, Wake: c.Waiting,
 				NextActor: nextActorExternal, Deploy: deployment}
 		} else if at, dated := reportedWaitDeadline(c.Waiting, now, loc); dated {
-			input.WaitingOn, input.Until = parkDate, at.Format(time.RFC3339)
+			input.WaitingOn, input.Until = parkDate, at.Format(time.RFC3339Nano)
 			input.Evidence = &ParkEvidence{Kind: "date", Target: c.Waiting, Wake: c.Waiting, NextActor: nextActorExternal}
 		} else if source := prSource; source != "" && upstreamCloseout(c.Waiting) {
 			// The PR is an external object, not proof that a reviewer was contacted.
@@ -332,7 +332,7 @@ func automaticDependency(p Parked) string {
 		parts = append(parts, strings.ToLower(e.Target), e.Contact.URL)
 	}
 	if e.Kind == "date" {
-		parts = append(parts, p.Until.Format(time.RFC3339))
+		parts = append(parts, p.Until.Format(time.RFC3339Nano))
 	}
 	b, _ := json.Marshal(parts)
 	return string(b)
@@ -359,7 +359,7 @@ func runtimeCloseoutPark(t Todo, now time.Time) (Parked, bool) {
 	e := &ParkEvidence{Target: w.Target.Ref, Wake: w.Reason, NextActor: nextActorExternal}
 	var until string
 	if !w.Until.IsZero() {
-		until = w.Until.UTC().Format(time.RFC3339)
+		until = w.Until.UTC().Format(time.RFC3339Nano)
 	}
 	switch w.WaitingOn {
 	case assistantwire.WaitDate:
@@ -674,7 +674,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 		// Parse the completed turn's date against its own stop time, so a later recovery cannot move it.
 		if p, ok := closeoutPark(reply, nil, primary.UpdatedAt, s.location(ctx)); ok && p.WaitingOn == parkDate {
 			wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
-				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: p.Until.Format(time.RFC3339)},
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: p.Until.UTC().Format(time.RFC3339Nano)},
 				Reason: knowledge.ClipBytes(oneLine(co.Waiting), 600), Until: p.Until}
 			phase = assistantwire.TaskPhaseWaiting
 		}

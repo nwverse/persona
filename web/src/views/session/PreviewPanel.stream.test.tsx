@@ -164,11 +164,12 @@ describe("PreviewPanel stream canvas stability", () => {
     expect(canvas.style.width).toBe("600px");
     expect(canvas.style.height).toBe("800px");
 
-    // A frame with non-logical dimensions (e.g. physical pixels from old metadata) is rejected and acked.
-    bitmapSize = { width: 2400, height: 3200 };
+    // A physical-pixel frame header from a pre-change node (1200x1600 at dpr 2) is accepted and normalized to the
+    // requested logical 600x800 viewport, so an older node is not stuck on Connecting.
+    bitmapSize = { width: 1200, height: 1600 };
     sock.receiveBinary(framePacket(3, 1200, 1600, JPEG_BYTES));
     await flush();
-    expect(canvas.width).toBe(1201);
+    expect(canvas.width).toBe(1200);
     expect(canvas.height).toBe(1600);
     expect(canvas.style.width).toBe("600px");
     expect(canvas.style.height).toBe("800px");
@@ -241,16 +242,21 @@ describe("PreviewPanel stream resize debounce and stale frames", () => {
     expect(canvas.style.width).toBe("500px");
     expect(canvas.style.height).toBe("700px");
 
-    // The old viewport's frame arrives before the node applies the new size: acked, not drawn.
-    bitmapSize = { width: 1000, height: 1400 };
+    // The old viewport's logical frame and its legacy physical-pixel header both arrive before the node applies the
+    // new size: acked, not drawn.
+    bitmapSize = { width: 1200, height: 1600 };
     sock.receiveBinary(framePacket(2, 600, 800, JPEG_BYTES));
     await flush();
     expect(canvas.width).toBe(1200);
     expect(canvas.height).toBe(1600);
     expect(sock.sent).toContainEqual({ t: "ack", seq: 2 });
+    sock.receiveBinary(framePacket(3, 1200, 1600, JPEG_BYTES));
+    await flush();
+    expect(sock.sent).toContainEqual({ t: "ack", seq: 3 });
 
     // The new viewport's frame is drawn and updates the backing store.
-    sock.receiveBinary(framePacket(3, 500, 700, PNG_BYTES));
+    bitmapSize = { width: 1000, height: 1400 };
+    sock.receiveBinary(framePacket(4, 500, 700, PNG_BYTES));
     await flush();
     expect(canvas.width).toBe(1000);
     expect(canvas.height).toBe(1400);
@@ -289,5 +295,25 @@ describe("PreviewPanel stream input mapping", () => {
       clientX: 194.5, clientY: 420, pointerId: 2, pointerType: "mouse", button: 0, buttons: 1, detail: 1, bubbles: true, cancelable: true,
     })));
     expect(sock.sent).toContainEqual(expect.objectContaining({ t: "mouse", type: "down", x: 195, y: 422 }));
+  });
+
+  it("maps pointer coordinates through the logical viewport for legacy physical-pixel frames", async () => {
+    const { sock, canvas } = await live();
+    const rect = { left: 10, top: 20, right: 610, bottom: 820, width: 600, height: 800, x: 10, y: 20, toJSON() {} };
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect);
+    bitmapSize = { width: 1200, height: 1600 };
+    // A pre-change node emits physical pixels (600 * dpr 2 = 1200, 800 * 2 = 1600) in the frame header.
+    sock.receiveBinary(framePacket(1, 1200, 1600, PNG_BYTES));
+    await flush();
+    expect(canvas.width).toBe(1200);
+    expect(canvas.height).toBe(1600);
+    expect(canvas.style.width).toBe("600px");
+    expect(canvas.style.height).toBe("800px");
+
+    sock.sent.length = 0;
+    act(() => void canvas.dispatchEvent(new PointerEvent("pointerdown", {
+      clientX: 310, clientY: 420, pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, detail: 1, bubbles: true, cancelable: true,
+    })));
+    expect(sock.sent).toContainEqual(expect.objectContaining({ t: "mouse", type: "down", x: 300, y: 400 }));
   });
 });

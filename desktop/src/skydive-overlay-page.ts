@@ -29,7 +29,6 @@ export const SKYDIVE_OVERLAY_HTML = `<!doctype html>
 </div>
 <script>
   const stop = document.getElementById("emergency-stop");
-  const region = document.querySelector(".overlay");
   const setInside = (inside) => {
     if (window.skydiveOverlayShell && typeof window.skydiveOverlayShell.actionRegion === "function") {
       window.skydiveOverlayShell.actionRegion(inside);
@@ -40,8 +39,13 @@ export const SKYDIVE_OVERLAY_HTML = `<!doctype html>
       window.skydiveOverlayShell.emergencyStop();
     }
   });
-  region.addEventListener("mouseenter", () => setInside(true));
-  region.addEventListener("mouseleave", () => setInside(false));
+  stop.addEventListener("mouseenter", () => setInside(true));
+  stop.addEventListener("mouseleave", () => setInside(false));
+  window.addEventListener("blur", () => setInside(false));
+  document.addEventListener("mouseleave", () => setInside(false));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) setInside(false);
+  });
   if (window.skydiveOverlayShell && typeof window.skydiveOverlayShell.onView === "function") {
     window.skydiveOverlayShell.onView((view) => {
       if (!view) return;

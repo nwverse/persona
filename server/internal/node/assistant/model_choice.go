@@ -16,7 +16,7 @@ func ProtectedExecution(e modelswitch.Execution) bool {
 }
 
 // ProtectedTurn applies the same rule at admission and to a retry queued before handover.
-func (st W122ModelSession) ProtectedTurn(e modelswitch.Execution) bool {
+func (st ModelSession) ProtectedTurn(e modelswitch.Execution) bool {
 	return ProtectedExecution(e) || st.protected
 }
 
@@ -29,7 +29,7 @@ func (d ModelRecords) ResultKinds(id string, resumes bool, text, kind string) []
 		st, _ := d.rows.Get(id)
 		task = st.TaskExecution()
 	}
-	return W122ResultKinds(resumes, text, kind, gateway, task)
+	return ResultKinds(resumes, text, kind, gateway, task)
 }
 
 // FallbackFor resolves both the live hold and a possible cold-start marker
@@ -118,7 +118,7 @@ func (rs *Recoveries) FinishModel(o *Owner, d MarkRecords, p *Process, answered 
 	to := p.Runs()
 	opening := p.OpenedOn()
 	configured := from.Model == to.Model
-	var st W122ModelSession
+	var st ModelSession
 	if configured {
 		st = d.ModelSession(id)
 	}

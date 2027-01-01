@@ -696,10 +696,11 @@ func ShouldCheckIdleCompactionListEdge(known, hasKey, notBefore, shouldMarkResum
 }
 
 // SetStringFlag sets or removes key in *m, lazily initializing the map when setting, and reports
-// whether *m changed.
+// whether *m changed. When on is false and val is non-empty, key is removed only if (*m)[key] == val.
 func SetStringFlag(m *map[string]string, key, val string, on bool) bool {
 	if !on {
-		if _, ok := (*m)[key]; !ok {
+		prev, ok := (*m)[key]
+		if !ok || val != "" && prev != val {
 			return false
 		}
 		delete(*m, key)

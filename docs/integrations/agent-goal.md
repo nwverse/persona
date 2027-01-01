@@ -132,9 +132,9 @@ below; nothing else about goals changes.
 
 ### Codex
 
-A brand-new Codex start (`codex_start.go`, the terminal route) takes a goal the same way: the start passes the task as
+A brand-new Codex start (`node/agentexec/codex/codexstart/codexterminal/launch.go`, the terminal route) takes a goal the same way: the start passes the task as
 Codex's first message, waits until the rollout has it, and then the node types Codex's own `/goal <objective>` into the
-Codex terminal (`node/codex_start_goal.go`). Before typing, it checks the Codex screen as a send does (no draft in the
+Codex terminal (`node/agentexec/codex/codexstart/codexterminal/goal.go`). Before typing, it checks the Codex screen as a send does (no draft in the
 box, no approval or question open) and holds the session's typing lock until the command is in, so a message sent
 right after the start comes behind it. Codex takes `/goal` at once, also mid-turn, and records it in the rollout:
 
@@ -195,7 +195,7 @@ sync, and a new wait of any of them is a new generation. The legacy `NodeGoalWai
 
 New `task_review parked` admissions require `next_actor=external` plus an observable object (URL, sent contact, PR/deploy/event binding or runnable watch); a target label and clock alone are insufficient. A watch is preflighted after command approval, and the task's linked Agent must be stopped: a starting/working session, queued input or running background work rejects the park, as does an unreachable session whose stop cannot be confirmed. Internal-date postponements already awaiting an owner's consent keep their legacy approval-card path, but new requests cannot use that path to bypass the external-wait rule.
 
-On the node (`server/internal/node/codex_goal_sync.go`):
+On the node (`server/internal/node/agentexec/codex/codexdaemon/goal.go`):
 
 - **Pause** an `active` goal when its session enters a wait.
 - **Resume** only a paused goal this guard itself owns, after that wait clears. A goal paused by the user is never

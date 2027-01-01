@@ -107,7 +107,7 @@ func ValidateEndpoint(endpoint string) (string, *http.Client, error) {
 // a refusal is dated when it happened. The client is made per attempt, so its
 // idle connections are closed here: a refused handshake's connection would
 // otherwise sit in that unreachable pool for the life of the process, one per
-// retry (5 s for a WebSocket endpoint, codex_backoff.go).
+// retry (5 s for a WebSocket endpoint, backoff.go).
 func Dial(ctx context.Context, target string, client *http.Client) (socket *websocket.Conn, status int, returned time.Time, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	socket, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: client})

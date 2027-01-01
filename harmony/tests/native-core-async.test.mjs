@@ -14,6 +14,8 @@ registerHooks({
       return {url: new URL('../entry/src/main/ets/core/rustcore/Wire.ts', import.meta.url).href, shortCircuit: true};
     }
     if (specifier.endsWith('/NativeContext')) return {url: 'fake-native-context:', shortCircuit: true};
+    if (specifier === '../../../main/ets/core/CoreSyncDriver') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
+    if (specifier === '../../../main/ets/platform/NativeCore') return {url: 'data:text/javascript,export const registerNativeCoreSync=()=>false;', shortCircuit: true};
     return next(specifier, context);
   },
   load(url, context, next) {

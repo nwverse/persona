@@ -5,12 +5,6 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-	"github.com/nwverse/persona/server/internal/osproc"
-	"github.com/nwverse/persona/server/internal/proto"
-	"golang.org/x/sys/unix"
 	"os"
 	"os/exec"
 	"os/user"
@@ -21,6 +15,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
+	"golang.org/x/sys/unix"
 )
 
 // pinTestLoginShell is TestMain's: on macOS zsh, whatever the developer's login shell (hostorca_test.go). Only in the
@@ -270,7 +271,7 @@ func TestLoginShellCommandsLeaveNothingRunning(t *testing.T) {
 		"lark login PATH":   func(ctx context.Context) { larkShellOutput(ctx, "true") },
 		"herdr path":        func(ctx context.Context) { herdr.Binary(ctx, "no-such-herdr", herdrBinaryDeps{}) },
 		"codex run probe":   func(ctx context.Context) { _, _ = n.codexRunProbe(ctx, "codex") },
-		"codex path":        func(ctx context.Context) { n.codexStartCLI(ctx, []string{"codex"}, nil, nil, home) },
+		"codex path":        func(ctx context.Context) { n.CodexStartCLI(ctx, []string{"codex"}, nil, nil, home) },
 		"claude sign-in":    func(ctx context.Context) { _, _ = n.claudeAuthStatusRun(ctx, "claude", "claude", "", false) },
 		"codex sign-in": func(ctx context.Context) {
 			_, _ = codex.LoginStatusDetail(ctx, proto.OwnServiceState{}, runtime.GOOS, runLoginShellScript)

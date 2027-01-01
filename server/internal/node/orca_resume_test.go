@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,10 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/testkit"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,11 +46,11 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), append(meta, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 	// The terminal the stopped Codex ran in, its shell in front again. It does not stop a resume, as it stops a message
 	// (notRunningRefusal); the node has no record of opening it, so the resume opens a new terminal (keptPane).
@@ -57,10 +62,10 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 
 // orcaStartFiles has o's terminal.send read the codex-start file an Orca start's typed line sources and run what the
 // file says in that terminal: a codex process. It returns the files read so far.
-func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() []codexStartFile {
+func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() []codexstart.StartFile {
 	t.Helper()
 	var mu sync.Mutex
-	var files []codexStartFile
+	var files []codexstart.StartFile
 	o.Handle("terminal.send", func(p map[string]any) any {
 		text, _ := p["text"].(string)
 		handle, _ := p["terminal"].(string)
@@ -78,7 +83,7 @@ func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() [
 		if err != nil {
 			return reply
 		}
-		var f codexStartFile
+		var f codexstart.StartFile
 		if json.Unmarshal(b, &f) != nil {
 			return reply
 		}
@@ -90,7 +95,7 @@ func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() [
 		}
 		return reply
 	})
-	return func() []codexStartFile {
+	return func() []codexstart.StartFile {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(files)
@@ -111,7 +116,7 @@ func TestOrcaResumesAStoppedCodex(t *testing.T) {
 	files := orcaStartFiles(t, o, procs)
 	// A plain message does not bring it back on Orca either (#4754, #17809): refused, with no terminal opened or typed in.
 	_, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "go on"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("a message to the stopped Codex: %v", err)
 	}
 	if calls := o.Trace("terminal.create", "terminal.send"); len(calls) != 0 || len(files()) != 0 {
@@ -243,12 +248,12 @@ func TestOrcaCodexResumeRefusesWhileAWriterHoldsIt(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, o, procs, _ := orcaCodexNode(t, "cx")
 	listSessions(t, n)
-	path := n.codexPath(startThread)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) {
-		return []codexProcess{{pid: os.Getpid(), orcaPane: "tabOld:leafOld"}}, true
-	}
-	n.codices.mu.Unlock()
+	path := n.identityReader().Path(startThread)
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+		return []codexdiscovery.Process{{PID: os.Getpid(), OrcaPane: "tabOld:leafOld"}}, true
+	})
+
 	// This test process holds the rollout open: "a Codex" suspended in the terminal the agent ran in.
 	h, err := os.Open(path)
 	if err != nil {
@@ -258,7 +263,7 @@ func TestOrcaCodexResumeRefusesWhileAWriterHoldsIt(t *testing.T) {
 	o.Reset()
 	files := orcaStartFiles(t, o, procs)
 	_, err = request(t, n, "session.start", map[string]any{"resume_session_id": startThread})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("resume of a held thread: %v", err)
 	}
 	if c := o.Trace("terminal.create", "terminal.send"); len(c) != 0 || len(files()) != 0 {
@@ -326,8 +331,8 @@ func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
 func TestCodexTakeoverHostIncludesOrca(t *testing.T) {
 	n, _, _, _ := orcaCodexNode(t, "cx")
 	ctx, err := n.takeoverHost(t.Context())
-	if err != nil || n.startKind(ctx) != proto.EngineOrca {
-		t.Fatalf("takeoverHost = (%q, %v), want orca", n.startKind(ctx), err)
+	if err != nil || n.StartKind(ctx) != proto.EngineOrca {
+		t.Fatalf("takeoverHost = (%q, %v), want orca", n.StartKind(ctx), err)
 	}
 }
 
@@ -395,12 +400,12 @@ func TestPiResumedInOrca(t *testing.T) {
 	files := piExtension(t, rh, "pi-files", map[string]any{"session_id": piSID, "status": "offline", "cwd": cwd,
 		"resume_argv": []string{"pi", "--session", file}})
 	cmdRe := regexp.MustCompile(` tab-start '?([^' \r]+)'?\r?$`)
-	started := make(chan codexStartFile, 1)
+	started := make(chan codexstart.StartFile, 1)
 	fresh := make(chan *fakeRuntime, 1)
 	o.Handle("terminal.send", func(p map[string]any) any {
 		text, _ := p["text"].(string)
 		if m := cmdRe.FindStringSubmatch(text); m != nil {
-			var sf codexStartFile
+			var sf codexstart.StartFile
 			b, _ := os.ReadFile(m[1])
 			_ = json.Unmarshal(b, &sf)
 			started <- sf
@@ -451,7 +456,7 @@ func TestOrcaRefusesWhatItDoesNotResume(t *testing.T) {
 	// A message to a session Orca has nothing of to continue: not_running naming the engine, for the hub to word.
 	const unknown = "0e000000-0000-4000-8000-0000000000e3"
 	_, err = request(t, n, "session.send", map[string]any{"session_id": unknown, "text": "hello"})
-	if code, data := refusalOf(t, err); code != notRunning || data["reason"] != proto.NotRunningEngine || data["engine"] != "Orca" ||
+	if code, data := refusalOf(t, err); code != termflow.NotRunning || data["reason"] != proto.NotRunningEngine || data["engine"] != "Orca" ||
 		data["delivered"] != "none" || err.Error() != i18n.T(i18n.Default, "rpc-errors.not_running_engine", i18n.Args{"engine": "Orca"}) {
 		t.Errorf("message to an unknown session: %v %v", err, data)
 	}

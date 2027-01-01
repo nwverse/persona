@@ -40,8 +40,8 @@ PROOFS = [
     ("the save of an approval result in the queue", "conversation/relay/enqueue.go",
      "\tif b.Save() != nil {\n\t\tsetQueue(b, queue)\n\t\treturn false, false\n", "\tif false {\n\t\tsetQueue(b, queue)\n\t\treturn false, false\n",
      "TestUnsavedApprovalIsLost", "arrived 0 time(s), today it is 1"),
-    ("the wording of a second send, which asks for no retry", "approvaldurable_wire.go",
-     "\t\tmsg.Text = approvaldurable.RepeatedResultText(id, msg.Text, msg.Continuation)\n", "",
+    ("the wording of a second send, which asks for no retry", "approvaldurable/delivery.go",
+     "\t\tmsg.Text = RepeatedResultText(id, msg.Text, msg.Continuation)\n", "",
      "TestContinuationArrivesTwice", "arrived 2 time(s), today it is 1"),
 ]
 

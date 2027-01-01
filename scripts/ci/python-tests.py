@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run import resolve, terminate
+from tempdir import preferred_temp_dir
 sys.path.insert(0, str(ROOT / "scripts" / "test"))
 from server_test_env import clean_environment
 
@@ -35,13 +37,12 @@ HEAVY_SUITE_SECONDS = {
     "scripts/ci/test_changed_ratchets.py": 184,
     "scripts/ci/test_merge_verify.py": 141,
     "scripts/ci/test_web_host_guard.py": 129,
-    "scripts/ci/test_affected_drift.py": 125,
+    "scripts/operations/test_autorelease.py": 124,
     "scripts/test/test_external_service_refs.py": 116,
     "scripts/test/test_merge_pr_sh.py": 109,
     "scripts/test/test_persona_install.py": 108,
+    "scripts/test/test_new_component.py": 105,
     "scripts/test/test_apple_readiness_results.py": 94,
-    "scripts/ci/test_sleep_ratchet.py": 92,
-    "scripts/test/test_compatibility_identifiers.py": 91,
     "scripts/test/test_go_test_partitioned.py": 89,
     "scripts/test/test_check_fast_inputs.py": 85,
     "scripts/deploy/test_deploy_hardening.py": 85,
@@ -49,9 +50,16 @@ HEAVY_SUITE_SECONDS = {
     "scripts/ci/test_ci.py": 83,
     "scripts/test/test_deployment_rolling_compat.py": 80,
     "scripts/test/test_apple_readiness.py": 72,
-    "scripts/test/test_new_component.py": 70,
     "scripts/test/test_apple_module_refs.py": 70,
+    "scripts/ci/test_affected_drift.py": 45,
 }
+
+# Suites whose cost is dominated by a single class's setUpClass() (e.g. DriftTests in test_affected_drift.py
+# plans ~1,300 check-fast probes once per process). Splitting their methods across multiple processes would repeat
+# setUpClass() N times in parallel and multiply CPU/wall time instead of reducing it; keep them single-process.
+NO_METHOD_SPLIT_SUITES = frozenset({
+    "scripts/ci/test_affected_drift.py",
+})
 
 
 def suite_weight(path):
@@ -91,6 +99,23 @@ DEFAULT_JOBS = 6
 SUITE_SECONDS = int(os.environ.get("CI_PYTHON_SUITE_SECONDS", "180"))
 
 
+def isolated_environment(source, home, caches):
+    """Cleaned suite environment with isolated HOME and a TMPDIR under the shard root.
+
+    ``source`` must be captured before the launcher clears its own environment. The root is
+    chosen by preferred_temp_dir (tmpfs on contended CI hosts); pointing TMPDIR at a dedicated
+    subdirectory keeps every suite's temp files inside the disposable root instead of the
+    runner's default temp disk.
+    """
+    environment = clean_environment(dict(source))
+    environment.update(caches)
+    environment["HOME"] = str(home)
+    tmp_dir = Path(home) / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    environment["TMPDIR"] = str(tmp_dir)
+    return environment
+
+
 def toolchain_homes(environment):
     """Rust shims need their installed toolchain and shared Cargo cache after HOME is isolated."""
     home = Path(environment.get("HOME") or str(Path.home()))
@@ -114,6 +139,8 @@ def split_suite_targets(suite, parts=SPLIT_PARTS):
         rel = suite.relative_to(ROOT).as_posix()
     except ValueError:
         rel = str(suite)
+    if rel in NO_METHOD_SPLIT_SUITES:
+        return None
     try:
         if suite.stat().st_size < SPLIT_MIN_BYTES and rel not in HEAVY_SUITE_SECONDS:
             return None
@@ -187,12 +214,19 @@ def main():
     # Resolve the caller's rustup home before the launcher replaces its own HOME; doing this in run_suite would be too late.
     homes = toolchain_homes(os.environ)
     failed = []
-    with tempfile.TemporaryDirectory(prefix="persona-ci-home-", dir=os.environ.get("TMPDIR")) as home:
-        cleaned = clean_environment(dict(os.environ))
+    # Short prefix keeps Unix socket paths under the 108-byte sun_path limit when the root is /dev/shm.
+    temp_root = preferred_temp_dir()
+    report_root = temp_root or tempfile.gettempdir()
+    try:
+        free_mib = shutil.disk_usage(report_root).free // (1024 * 1024)
+    except OSError:
+        free_mib = -1
+    print(f"Python temp root: {report_root} ({free_mib} MiB free)", flush=True)
+    with tempfile.TemporaryDirectory(prefix="pci-", dir=temp_root) as home:
+        # Build from the live environment BEFORE clearing it, then replace it for the worker pool.
+        environment = isolated_environment(dict(os.environ), home, caches)
         os.environ.clear()
-        os.environ.update(cleaned)
-        os.environ.update(caches)
-        os.environ.update(HOME=home)
+        os.environ.update(environment)
         reservations = [socket.socket(), socket.socket()]
         try:
             for reservation in reservations:

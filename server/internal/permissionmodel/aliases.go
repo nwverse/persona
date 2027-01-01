@@ -7,6 +7,7 @@ type (
 	OptionalBool           = modelwire.OptionalBool
 	PresetName             = modelwire.PresetName
 	TriggerSource          = modelwire.TriggerSource
+	ContentProvenance      = modelwire.ContentProvenance
 	AutomationTier         = modelwire.AutomationTier
 	ExternalTriggerTier    = modelwire.ExternalTriggerTier
 	RuleID                 = modelwire.RuleID
@@ -33,6 +34,9 @@ type (
 	TargetInfo             = modelwire.TargetInfo
 	TargetExtractor        = modelwire.TargetExtractor
 	ActionDescriptor       = modelwire.ActionDescriptor
+	ToolSourceClass        = modelwire.ToolSourceClass
+	ToolCapability         = modelwire.ToolCapability
+	ExtensionToolMeta      = modelwire.ExtensionToolMeta
 	Outcome                = modelwire.Outcome
 	ReasonCode             = modelwire.ReasonCode
 	EvalRequest            = modelwire.EvalRequest
@@ -53,6 +57,21 @@ const (
 	TriggerOwnerDirect       = modelwire.TriggerOwnerDirect
 	TriggerAutomationRule    = modelwire.TriggerAutomationRule
 	TriggerExternalUntrusted = modelwire.TriggerExternalUntrusted
+)
+
+// Content provenance values.
+const (
+	ProvenanceUnspecified       = modelwire.ProvenanceUnspecified
+	ProvenanceOwner             = modelwire.ProvenanceOwner
+	ProvenanceTrusted           = modelwire.ProvenanceTrusted
+	ProvenanceUntrustedExternal = modelwire.ProvenanceUntrustedExternal
+)
+
+// Tool source classes.
+const (
+	ToolSourceBuiltin   = modelwire.ToolSourceBuiltin
+	ToolSourceExtension = modelwire.ToolSourceExtension
+	ToolSourceDispatch  = modelwire.ToolSourceDispatch
 )
 
 // Automation tier values.
@@ -126,6 +145,7 @@ const (
 
 // Action descriptor sub-domain values.
 const (
+	SubWorkspaceDevice        = modelwire.SubWorkspaceDevice
 	SubMoneySpending          = modelwire.SubMoneySpending
 	SubHealthPrivacy          = modelwire.SubHealthPrivacy
 	SubSpeakingAsOwner        = modelwire.SubSpeakingAsOwner
@@ -214,4 +234,8 @@ const (
 	ReasonDenyInheritedCeiling             = modelwire.ReasonDenyInheritedCeiling
 	ReasonDenyAgentBrowserUnregistered     = modelwire.ReasonDenyAgentBrowserUnregistered
 	ReasonDenyAgentBrowserBlocked          = modelwire.ReasonDenyAgentBrowserBlocked
+	ReasonDenyUnregisteredTool             = modelwire.ReasonDenyUnregisteredTool
+	ReasonDenyInvalidToolDescriptor        = modelwire.ReasonDenyInvalidToolDescriptor
+	ReasonDenyInvalidProvenance            = modelwire.ReasonDenyInvalidProvenance
+	ReasonConfirmExternalUntrustedAction   = modelwire.ReasonConfirmExternalUntrustedAction
 )

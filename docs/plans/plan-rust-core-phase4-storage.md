@@ -4,11 +4,14 @@ This is the design for phase 4 of `docs/plans/plan-rust-core.md`: the per-hub ca
 draws from (D6) move into the Rust core, files first (decision 4). Its exit condition is "cold launch draws from the
 snapshot before any sync". The maintainer chose all recommended options on 2026-11-16.
 
-**Implementation status (#51760): engine and host bindings only.** `native/app-core` implements the window, scoped
-files and worker actions below. The [core README](../../native/app-core/README.md) describes the opt-in contract,
-replay coverage and release measurements. Existing client caches remain authoritative. The warm-up revision ledger
-(Q8), native shadow comparisons and cutovers (§3.9), and real first-frame and device comparisons (§3.10) are still
-open. The platform survey describes the design baseline, not a claim about today's shipping cache versions.
+**Implementation status (#51760, #51952, #51976): file engine, bindings and the first mobile adapters.**
+The [core README](../../native/app-core/README.md) describes the opt-in contract, replay coverage and release
+measurements. HarmonyOS now tries the core for cold reads and checks each result against the current relational
+row. This preserves held receipts, deletion and any wider history window while the two stores coexist. Android
+can compare committed chat windows and first-paint lists on a debug-only worker; Release still uses the same
+Kotlin stores. This is not the cutover in §3.9. The warm-up revision ledger (Q8), iOS shadow, authoritative
+switches and real first-frame and device comparisons (§3.10) remain open. The platform survey describes the
+design baseline, not a claim about today's shipping cache versions.
 The current Apple reference is `apple/Shared/ChatCache.swift`: `tail` still defines the question window; the
 additional text trimming and first-frame sidecar in today's `save` are not part of the approved one-pass policy.
 

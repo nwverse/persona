@@ -12,6 +12,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"strings"
 	"time"
 )
@@ -379,7 +380,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return s.showPrivateCard(ix)
 	}
 	// A private internal ask_user cannot go to a supervisor or fall through as an untagged category-0 owner push.
-	if ix.Private && ix.ToolName == "ask_user" && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
+	if ix.Private && toolcaps.ForQuestion(ix.ToolName).Ask() && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": cardAskUser, "reason": "private_turn"})
 		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_private_unavailable"}, false)
 		return true
@@ -404,7 +405,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return true
 	}
 	// Keep the explicit bot write-approval route; supervising read-only approvals use the same accountable internal route.
-	if src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
+	if src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && mirrorsFor(s).NonMain(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
 		s.showInteractiveOwnerPermission(ix)
 		return true
 	}
@@ -457,7 +458,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		case cardbook.RouteMoved:
 			continue // ownership moved during resolution: recompute the reviewer and task binding
 		case cardbook.RouteNoTime:
-			s.show(card)
+			s.ShowCard(card)
 			return true
 		case cardbook.RouteAttached:
 			shown, to, home = card, resolvedTo, resolvedHome
@@ -469,7 +470,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	if to == "" { // every attempt raced an ownership move; reconcile later
 		return true
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	if v, suppressed := s.cardBurstTracker().ShouldSuppressNonOwnerRelay(ix.ID, unattended || (!bounded && !ix.ExpiresAt.IsZero())); suppressed {
 		s.noteCardBurstCoalesced(ix, v, "nonowner_route")
 		return true
@@ -524,7 +525,7 @@ func (s *Service) internalAgentReviewExpected(ctx context.Context, ix proto.Inte
 
 // managerOwnedQuestion identifies manager work/review/tool-loop question cards that keep the owner lifecycle without a reviewer.
 func managerOwnedQuestion(ix proto.Interaction) bool {
-	return cardpolicy.ManagerOwnedQuestion(string(ix.Kind), ix.ToolName)
+	return cardpolicy.ManagerOwnedQuestion(string(ix.Kind), toolcaps.ForQuestion(ix.ToolName))
 }
 
 // unroutedInternalAgentCard reports a non-six-class Agent card that must not fall back to an owner push when its route is unavailable.
@@ -603,7 +604,7 @@ var errStandalonePermissionStale = errors.New("the main conversation no longer h
 func (s *Service) enqueueCardRelayLive(to, homeMachine string, msg relay.Message) (rung, machine string, ok bool) {
 	rung, machine, ok = s.relays.EnqueueRoutedCard(to, s.canonical(homeMachine), msg, relayCards{s})
 	if ok {
-		go s.releaseHeldAsks(rung)
+		go s.ReleaseHeldAsks(rung)
 	}
 	return rung, machine, ok
 }

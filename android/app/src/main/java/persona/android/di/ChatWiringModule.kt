@@ -172,7 +172,13 @@ internal suspend fun createChatWiring(
                     persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(address)?.let(::add)
                 }
             }
-        })
+        },
+        peopleLookup = persona.core.data.PeopleLookupRepository(
+            scopeKey = data.scope.path,
+            api = HttpPeopleLookupApi(connection, ::current),
+            connection = group,
+            scope = data.coroutineScope,
+        ))
 }
 
 /** Resolve each operation against the current route and reject late replies from a previous route. */
@@ -272,7 +278,6 @@ private class RoutedAssistantManagement(
     override suspend fun runTask(id: String) = api().runTask(id)
     override suspend fun freshTask(id: String) = api().freshTask(id)
     override suspend fun previewCron(expression: String) = api().previewCron(expression)
-    override suspend fun revokeTaskStartGrant(id: String, kind: String?) = api().revokeTaskStartGrant(id, kind)
     override suspend fun skipNextTask(id: String, at: String) = api().skipNextTask(id, at)
     override suspend fun clearSkipNextTask(id: String, at: String, token: String) = api().clearSkipNextTask(id, at, token)
     override suspend fun runs() = api().runs()

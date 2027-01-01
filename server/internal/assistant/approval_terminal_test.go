@@ -13,6 +13,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -260,7 +261,7 @@ func TestUnansweredPreparedSnapshotsDoNotOwnItsLifecycle(t *testing.T) {
 	}
 	ft.s.askOnPhone(nil)
 
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 		t.Fatalf("the snapshot watcher cancelled the original prepared card: %v", err)
 	}
 	if got := awaitPreparedTest(t, done); got.err != nil || !got.out.Clarifying {
@@ -284,7 +285,7 @@ func TestClarifiedSnapshotsDoNotRestartWaiters(t *testing.T) {
 	preparedTestConversation(ft)
 	id := "ix_clarified_snapshot_noise"
 	done := startPreparedTest(t, ft, id, "", nil)
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -327,9 +328,9 @@ var preparedLifecycleEnds = []preparedLifecycleEnd{
 		if paused, _ := approvalPause(ft, id); paused {
 			// The pause-budget timer uses this same guarded terminal path once its
 			// cumulative budget is spent; the timer itself has a separate synctest.
-			resolveFlow.End(resolvePortFor(ft.s), card, cardbook.NewEnding("expired", "", "").WhenOverpaused(0))
+			(approvaldurable.ResolveFlow{}).End(resolvePortFor(ft.s), card, cardbook.NewEnding("expired", "", "").WhenOverpaused(0))
 		} else {
-			clarifyFlow.WaitOver(resolvePortFor(ft.s), card, v.PreparedGen())
+			(approvaldurable.ClarifyFlow{}).WaitOver(resolvePortFor(ft.s), card, v.PreparedGen())
 		}
 	}},
 }
@@ -387,7 +388,7 @@ func TestClarifiedLifecycleEndReportsOriginalConversationExactlyOnce(t *testing.
 			ft.f.mu.Unlock()
 			id := "ix_end_clarified_" + strings.ReplaceAll(tc.name, " ", "_")
 			done := startPreparedTest(t, ft, id, "", nil)
-			if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
+			if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			awaitPreparedTest(t, done)
@@ -433,7 +434,7 @@ func TestEndingASessionsCardsLeavesANewerCardUnderTheSameID(t *testing.T) {
 				st := &logicalRouteMemStore{fleetMem: ft.st, logical: newLogicalHistoryMemStore(db.LogicalConversation{}), routes: map[string]*logicalRouteRecord{}}
 				ft.s.setStore(func() Store { return st })
 				pend := func(ix proto.Interaction) *cardbook.Card {
-					ft.s.record(ix)
+					ft.s.Record(ix)
 					return pendCard(ft.s, cardbooktest.Card{Ix: ix, Prepared: prepared()})
 				}
 				now := time.Now().UTC()

@@ -139,7 +139,7 @@ func TestSharingSiteSetInApp(t *testing.T) {
 		t.Fatalf("default sharing origin = %q, want https://app.example.test", h.sharing().SharingOrigin())
 	}
 	if h.sharing().PublicShareBuildExists() {
-		if got := h.devicesConfigFor(devicesOwner).SharePublicOrigin; got != "https://app.example.test" {
+		if got := h.reg().ConfigForManager(devicesOwner).SharePublicOrigin; got != "https://app.example.test" {
 			t.Fatalf("managers handed default origin %q", got)
 		}
 	}
@@ -191,7 +191,7 @@ func TestSharingSiteSetInApp(t *testing.T) {
 		t.Fatalf("new sharing host fell through to the app: %d", w.Code)
 	}
 	if h.sharing().PublicShareBuildExists() {
-		if got := h.devicesConfigFor(devicesOwner).SharePublicOrigin; got != "https://share.example.test" {
+		if got := h.reg().ConfigForManager(devicesOwner).SharePublicOrigin; got != "https://share.example.test" {
 			t.Fatalf("managers are handed %q", got)
 		}
 	}

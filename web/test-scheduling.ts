@@ -7,8 +7,12 @@ import type { Plugin } from "vite";
 /**
  * The test workers' environment for Node's compile cache (src/test-compile-cache.ts): a directory under
  * node_modules/.cache, or the one the caller already chose. NODE_DISABLE_COMPILE_CACHE=1 still turns it off.
+ *
+ * Not in CI: a shard begins without the cache and never writes it, and every new worker would still create the folder
+ * first, which can wait for tens of seconds on a busy host (#52631).
  */
 export function testCompileCacheEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  if (env.CI && !env.NODE_COMPILE_CACHE) return {};
   return { NODE_COMPILE_CACHE: env.NODE_COMPILE_CACHE || fileURLToPath(new URL("./node_modules/.cache/node-compile-cache", import.meta.url)) };
 }
 

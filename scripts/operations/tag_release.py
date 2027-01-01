@@ -302,6 +302,11 @@ def check_release_manifest(assets, repository=None, expected_version=None):
         raise ConfigError("latest.json has no version or build number")
     if expected_version is not None and version != expected_version:
         raise ConfigError("latest.json reports version %s, not the Release tag's %s" % (version, expected_version))
+    if manifest.get("supersedes") is not None:
+        try:
+            release_pr.verify_manifest_supersedes(manifest, [])
+        except release_pr.ReleaseError as error:
+            raise ConfigError(str(error)) from error
     listed = [("personad", plat, item) for plat, item in (manifest.get("files") or {}).items()]
     for group in ("programs", "nodes"):
         for program, platforms in (manifest.get(group) or {}).items():
@@ -520,6 +525,10 @@ def advance_latest(repository, tag, manifest_path, plan, gh="gh"):
             or type(manifest["build"]) is not int or manifest["build"] != plan["build"]
             or not plan.get("previous_stable")):
         raise ConfigError("stable Latest requires a policy-verified manifest for this exact version, build and source")
+    try:
+        release_pr.verify_manifest_supersedes(manifest, plan.get("supersedes"))
+    except release_pr.ReleaseError as error:
+        raise ConfigError(str(error)) from error
     releases = json.loads(subprocess.check_output(
         [gh, "release", "list", "--repo", repository, "--exclude-drafts", "--exclude-pre-releases",
          "--limit", "1000", "--json", "tagName"], text=True, timeout=60))

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,7 +35,7 @@ func TestRuntimeSupportsGuestFailClosed(t *testing.T) {
 		if !n.runtimeSupportsGuest(conn) {
 			t.Fatal("verified built-in companion advertising caps.guest_isolation should satisfy runtimeSupportsGuest")
 		}
-		launchers := n.runtimes.launchers()
+		launchers := n.runtimes.Launchers()
 		i := slices.IndexFunc(launchers, func(l proto.Launcher) bool { return l.Name == agyAgent })
 		if i < 0 || !launchers[i].GuestIsolation {
 			t.Fatalf("runtime launchers = %+v, want GuestIsolation=true on %s", launchers, agyAgent)
@@ -48,7 +49,7 @@ func TestRuntimeSupportsGuestFailClosed(t *testing.T) {
 		if n.runtimeSupportsGuest(conn) {
 			t.Fatal("companion without caps.guest_isolation must be refused")
 		}
-		launchers := n.runtimes.launchers()
+		launchers := n.runtimes.Launchers()
 		i := slices.IndexFunc(launchers, func(l proto.Launcher) bool { return l.Name == agyAgent })
 		if i < 0 || launchers[i].GuestIsolation {
 			t.Fatalf("runtime launchers = %+v, want GuestIsolation=false", launchers)
@@ -71,10 +72,10 @@ func TestRuntimeSupportsGuestFailClosed(t *testing.T) {
 				"guest_isolation":       true,
 			},
 		})
-		var conn *runtimeConn
+		var conn *runtimeowner.Conn
 		waitFor(t, "external runtime registered", func() bool {
 			conn = n.runtimeOf("ext-agy")
-			return conn != nil && conn.ready
+			return conn != nil && conn.Facts().Ready()
 		})
 		if n.runtimeSupportsGuest(conn) {
 			t.Fatal("external non-attested runtime spoofing caps.guest_isolation must be refused")
@@ -545,7 +546,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			GuestKind:        assistant.GuestMeeting,
 			GuestRoomID:      roomID,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		var mu sync.Mutex
 		var seenParams map[string]any
@@ -593,7 +594,9 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("guest startRuntimeCompactionLocked failed: %v", err)
 		}
-		n.runtimes.settleGeneration(conn, sid, "", "", false)
+		if !n.runtimes.SettleGeneration(conn, sid, "", compaction.Generation(), false) {
+			t.Fatal("guest settlement rejected")
+		}
 		<-compaction.Done()
 
 		mu.Lock()
@@ -624,11 +627,10 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			t.Fatal("guest /compact missing guest_token")
 		}
 		// One-time token must be removed after the call finishes.
-		n.runtimes.mu.Lock()
-		remaining := len(n.runtimes.guestStarts)
-		n.runtimes.mu.Unlock()
-		if remaining != 0 {
-			t.Fatalf("guestStarts len after /compact = %d, want 0", remaining)
+		if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
+			"session_id": sid, "guest_token": gotTok, "worker_pid": os.Getpid(),
+		}, nil); err == nil {
+			t.Fatal("dangling guest_token after /compact unexpectedly succeeded")
 		}
 	})
 
@@ -647,7 +649,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			Guest:            []string{"agent_read"},
 			GuestKind:        assistant.GuestMeeting,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		_, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false)
 		if !errors.Is(err, assistantguest.ErrAgent) {
@@ -656,7 +658,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		if got := fr.got("session.send"); len(got) != 0 {
 			t.Fatalf("session.send called %d times on unsupported runtime, want 0", len(got))
 		}
-		if n.runtimes.activeCompaction(sid) != nil {
+		if n.runtimes.ActiveCompaction(sid) != nil {
 			t.Fatal("active compaction recorded on unsupported guest runtime")
 		}
 	})
@@ -678,7 +680,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			RuntimeAssistant: true,
 			// Simulates a room record that lost Guest and GuestKind.
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
 
 		_, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false)
 		if !errors.Is(err, assistantguest.ErrRoomRecord) {
@@ -698,8 +700,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 
 		const sid = "agy-guest-empty-tools-1"
 		tok := "tok-empty-tools"
-		n.runtimes.beginGuestStart(conn, tok, assistant.GuestMeeting, []string{"meeting_lines", "meeting_earlier"}, agyAgent, filepath.Join(n.dir, "guest-meeting", "r1"), "room-1", sid)
-		defer n.runtimes.endGuestStart(tok)
+		n.runtimes.BeginGuestStart(conn, tok, assistant.GuestMeeting, []string{"meeting_lines", "meeting_earlier"}, agyAgent, filepath.Join(n.dir, "guest-meeting", "r1"), "room-1", sid)
+		defer n.runtimes.EndGuestStart(tok)
 
 		var attRes map[string]any
 		err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
@@ -738,7 +740,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			GuestKind:        assistant.GuestMeeting,
 			GuestRoomID:      roomID,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
 
 		var mu sync.Mutex
 		var queuedTok string
@@ -837,7 +839,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		roomCwd := assistantguest.AssistantDirOf(n.dir, n.home, testLegacyGuestMeetingDir+"/"+recID)
 		// Session state missing Cwd/Guest/GuestKind while companion lists roomCwd.
 		recordtest.Put(n.state, sid, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
 
 		if _, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("compact with room row.Cwd and missing state err = %v, want errRoomRecord", err)
@@ -852,7 +854,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		// n.state == nil must not panic in startRuntimeCompactionLocked.
 		nNil := detachedNilStateNode(t, n)
 		roomCwdNil := assistantguest.AssistantDirOf(nNil.dir, nNil.home, testLegacyGuestMeetingDir+"/"+recID)
-		nNil.runtimes.setSessions(conn, []proto.Session{{SessionID: "agy-nil-state-room", Agent: agyAgent, Cwd: roomCwdNil, Status: proto.StatusIdle}})
+		nNil.runtimes.SetSessions(conn, []proto.Session{{SessionID: "agy-nil-state-room", Agent: agyAgent, Cwd: roomCwdNil, Status: proto.StatusIdle}})
 		if _, err := nNil.startRuntimeCompactionLocked(context.Background(), conn, "agy-nil-state-room", true, false, false); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("n.state==nil room compact err = %v, want errRoomRecord", err)
 		}
@@ -877,7 +879,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			Guest:            []string{"read_only"},
 			GuestKind:        "",
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		var seen map[string]any
 		fr.answer = func(method string, raw json.RawMessage) (any, error) {
@@ -1112,7 +1114,7 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 
 		// session.modes on legacy empty GuestKind also defaults kind to "guest".
 		restartWithOlder()
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: runtimeID, Agent: agyAgent, Cwd: guestCwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: runtimeID, Agent: agyAgent, Cwd: guestCwd, Status: proto.StatusIdle}})
 		if err := n.setModes(context.Background(), runtimeID, "", "low"); err != nil {
 			t.Fatalf("setModes on non-room guest with empty GuestKind failed: %v", err)
 		}

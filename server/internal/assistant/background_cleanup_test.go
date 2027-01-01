@@ -75,9 +75,7 @@ func newRestartedService(t *testing.T, o Options) *Service {
 	s.running.Store(&runCtx)
 	t.Cleanup(func() {
 		// Invalidate a delayed recovery retry before the fixture closes its store.
-		s.approvals.Mu.Lock()
-		s.approvals.RecoverySeq++
-		s.approvals.Mu.Unlock()
+		s.approvals.Stop()
 		drainFleetBackground(t, s, cancel)
 	})
 	return s

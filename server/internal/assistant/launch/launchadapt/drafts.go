@@ -22,9 +22,6 @@ func DraftFromTaskPlan(in assistantwire.LaunchDraftInput) outcome.Of[launch.Laun
 
 // DraftFromA2ASend translates an a2a_send new-agent launch (with cwd) into a launch.LaunchDraft.
 func DraftFromA2ASend(in assistantwire.LaunchDraftInput) outcome.Of[launch.LaunchDraft, launch.Fail] {
-	if strings.TrimSpace(in.Capability) == "" && strings.TrimSpace(in.LegacyPermissionMode) == "" {
-		in.LegacyPermissionMode = "plan"
-	}
 	return buildDraft("a2a_send", in)
 }
 

@@ -43,7 +43,8 @@ func (f *fake) Describe(_ context.Context, name string, args json.RawMessage) (A
 	if string(args) == `{"bad":true}` {
 		return Action{}, "", errors.New("bad arguments")
 	}
-	return Action{Name: name, Visible: "example-org/example-repo#12 的所有参与者"}, "评论 example-org/example-repo#12", nil
+	return Action{Name: name, Visible: "example-org/example-repo#12 的所有参与者",
+		Preview: &proto.ApprovalMessagePreview{Channel: "github_comment", Operation: "comment", Body: "评论 example-org/example-repo#12"}}, "评论 example-org/example-repo#12", nil
 }
 
 func (f *fake) Do(_ context.Context, name string, args json.RawMessage) (string, error) {
@@ -95,12 +96,12 @@ func TestUnlistedTools(t *testing.T) {
 
 // A card shows at most cardMost of Describe's words and says how many it left out.
 func TestCardIsCut(t *testing.T) {
-	if s := card("评论 example-org/example-repo#12"); s != "评论 example-org/example-repo#12" {
-		t.Fatalf("a short one changed: %q", s)
+	if s, truncated := card("评论 example-org/example-repo#12"); s != "评论 example-org/example-repo#12" || truncated {
+		t.Fatalf("a short one changed: %q truncated=%v", s, truncated)
 	}
-	s := card(strings.Repeat("字", cardMost+5))
-	if len([]rune(s)) > cardMost+40 || !strings.HasSuffix(s, "（后面还有 5 字，卡片只显示前 16000 字）") {
-		t.Fatalf("cut to %d runes, ending %q", len([]rune(s)), string([]rune(s)[len([]rune(s))-30:]))
+	s, truncated := card(strings.Repeat("字", cardMost+5))
+	if len([]rune(s)) > cardMost+40 || !strings.HasSuffix(s, "（后面还有 5 字，卡片只显示前 16000 字）") || !truncated {
+		t.Fatalf("cut to %d runes truncated=%v, ending %q", len([]rune(s)), truncated, string([]rune(s)[len([]rune(s))-30:]))
 	}
 }
 

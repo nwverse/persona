@@ -49,8 +49,6 @@ func validValue(key assistantwire.OnboardPresetKey, value assistantwire.OnboardP
 		return false
 	}
 	switch key {
-	case assistantwire.OnboardPresetKeyReadOnlyMode:
-		return text("sandbox", "prompt")
 	case assistantwire.OnboardPresetKeyWorkspacePreference:
 		return text("prefer-existing", "prefer-new")
 	case assistantwire.OnboardPresetKeySupervisionMode:

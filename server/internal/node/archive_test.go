@@ -10,8 +10,15 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
@@ -25,14 +32,14 @@ func writeArchiveRollout(t *testing.T, home, thread string) string {
 
 func moveCodexRollout(t *testing.T, home, thread string, archive bool) {
 	t.Helper()
-	if from := rolloutPath(home, thread); from != "" && codexArchived(home, from) != archive {
+	if from := codexhistory.RolloutPath(home, thread); from != "" && codexArchived(home, from) != archive {
 		codexapptest.MoveRollout(t, home, from, archive)
 	}
 }
 
 func archiveIn(t *testing.T, home, thread string) bool {
 	t.Helper()
-	p := rolloutPath(home, thread)
+	p := codexhistory.RolloutPath(home, thread)
 	if p == "" {
 		t.Fatal("rollout gone")
 	}
@@ -46,28 +53,28 @@ func TestNativeArchiveCodexThroughItsAppServer(t *testing.T) {
 	home := canonicalCodexHome(t.TempDir(), n.home)
 	f, _ := connectRemoteFixture(t, n, home, "app", remoteRaw)
 	path := writeArchiveRollout(t, home, remoteRaw)
-	id := n.registerCodex(home, remoteRaw, path)
-	f.mu.Lock()
-	f.archive = func(method, thread string) { moveCodexRollout(t, home, thread, method == "thread/archive") }
-	f.mu.Unlock()
-	waitFor(t, "owner", func() bool { _, _, err := n.codexOwner(id); return err == nil })
+	id := n.codexPool.Register(home, remoteRaw, path)
+	f.Mu.Lock()
+	f.Archive = rolloutMover{t: t, home: home}
+	f.Mu.Unlock()
+	waitFor(t, "owner", func() bool { _, _, err := n.codexPool.Owner(id); return err == nil })
 	ctx := context.Background()
 
 	res, err := n.nativeArchive(ctx, id, true)
 	if err != nil || res.Native != nativeArchiveDone || res.Via != "app_server" || res.Already {
 		t.Fatalf("archive: %+v %v", res, err)
 	}
-	if !archiveIn(t, home, remoteRaw) || f.count("thread/archive") != 1 {
-		t.Fatalf("not archived through the app-server: %d calls", f.count("thread/archive"))
+	if !archiveIn(t, home, remoteRaw) || f.Count("thread/archive") != 1 {
+		t.Fatalf("not archived through the app-server: %d calls", f.Count("thread/archive"))
 	}
-	if res, err := n.nativeArchive(ctx, id, true); err != nil || !res.Already || f.count("thread/archive") != 1 {
-		t.Fatalf("again: %+v %v (calls %d)", res, err, f.count("thread/archive"))
+	if res, err := n.nativeArchive(ctx, id, true); err != nil || !res.Already || f.Count("thread/archive") != 1 {
+		t.Fatalf("again: %+v %v (calls %d)", res, err, f.Count("thread/archive"))
 	}
 	res, err = n.nativeArchive(ctx, id, false)
-	if err != nil || res.Native != nativeArchiveDone || archiveIn(t, home, remoteRaw) || f.count("thread/unarchive") != 1 {
+	if err != nil || res.Native != nativeArchiveDone || archiveIn(t, home, remoteRaw) || f.Count("thread/unarchive") != 1 {
 		t.Fatalf("unarchive: %+v %v", res, err)
 	}
-	if res, err := n.nativeArchive(ctx, id, false); err != nil || !res.Already || f.count("thread/unarchive") != 1 {
+	if res, err := n.nativeArchive(ctx, id, false); err != nil || !res.Already || f.Count("thread/unarchive") != 1 {
 		t.Fatalf("unarchive again: %+v %v", res, err)
 	}
 }
@@ -78,19 +85,19 @@ func TestNativeArchiveCodexAnswersAreCheckedOnDisk(t *testing.T) {
 	n := remoteTestNode(t)
 	home := canonicalCodexHome(t.TempDir(), n.home)
 	f, c := connectRemoteFixture(t, n, home, "app", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, writeArchiveRollout(t, home, remoteRaw))
-	waitFor(t, "owner", func() bool { _, _, err := n.codexOwner(id); return err == nil })
+	id := n.codexPool.Register(home, remoteRaw, writeArchiveRollout(t, home, remoteRaw))
+	waitFor(t, "owner", func() bool { _, _, err := n.codexPool.Owner(id); return err == nil })
 	ctx := context.Background()
 
-	f.mu.Lock()
-	f.reject = "thread/archive"
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Reject = "thread/archive"
+	f.Mu.Unlock()
 	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveFailed || archiveIn(t, home, remoteRaw) {
 		t.Fatalf("a refused archive: %v", err)
 	}
-	f.mu.Lock()
-	f.archive = func(method, thread string) { moveCodexRollout(t, home, thread, method == "thread/archive") }
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Archive = rolloutMover{t: t, home: home}
+	f.Mu.Unlock()
 	if res, err := n.nativeArchive(ctx, id, true); err != nil || res.Native != nativeArchiveDone || !archiveIn(t, home, remoteRaw) {
 		t.Fatalf("moved, answer lost: %+v %v", res, err)
 	}
@@ -98,21 +105,14 @@ func TestNativeArchiveCodexAnswersAreCheckedOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	th.turn = "turn-1"
-	c.threads[remoteRaw] = th
-	c.mu.Unlock()
-	calls := f.count("thread/archive")
-	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveBusy || f.count("thread/archive") != calls {
+	fixtureTurn(c, remoteRaw, "turn-1")
+	calls := f.Count("thread/archive")
+	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveBusy || f.Count("thread/archive") != calls {
 		t.Fatalf("a running turn: %v", err)
 	}
-	c.mu.Lock()
-	th.turn = ""
-	c.threads[remoteRaw] = th
-	c.mu.Unlock()
+	fixtureEvent(c, remoteRaw, "turn/completed", map[string]any{"turn": map[string]any{"id": "turn-1"}})
 	seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p3", AgentStatus: proto.StatusIdle}) // its TUI on the daemon
-	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveLive || f.count("thread/archive") != calls {
+	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveLive || f.Count("thread/archive") != calls {
 		t.Fatalf("open in a pane: %v", err)
 	}
 }
@@ -157,11 +157,11 @@ func TestNativeArchiveCodexCommandLine(t *testing.T) {
 	r := stubCodexArchiveCommand(t)
 	ctx := context.Background()
 
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, false } // the processes could not all be read
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false }) // the processes could not all be read
 	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveLive || len(r.runs) != 0 {
 		t.Fatalf("unknown holders: %v (runs %v)", err, r.runs)
 	}
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	seedLiveAgent(n, remoteOther, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
 	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveBusy {
 		t.Fatalf("working: %v", err)
@@ -275,7 +275,7 @@ func TestCodexSubcommandShellBash(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, bash, "-ic", codexSubcommandShell(tt.launcher, "archive"), "persona", remoteRaw)
+			cmd := exec.CommandContext(ctx, bash, "-ic", codexwrapper.CodexSubcommandShell(tt.launcher, "archive"), "persona", remoteRaw)
 			cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
 			if err := cmd.Run(); err != nil {
 				t.Fatal(err)
@@ -290,4 +290,18 @@ func TestCodexSubcommandShellBash(t *testing.T) {
 			}
 		})
 	}
+}
+
+type rolloutMover struct {
+	t      *testing.T
+	home   string
+	thread string
+	closed *atomic.Bool
+}
+
+func (m rolloutMover) Move(method, thread string) {
+	if m.closed != nil && (!m.closed.Load() || thread != m.thread || method != "thread/archive") {
+		m.t.Errorf("unsafe archive: closed=%v, %s %s", m.closed.Load(), method, thread)
+	}
+	moveCodexRollout(m.t, m.home, thread, method == "thread/archive")
 }

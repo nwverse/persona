@@ -128,6 +128,9 @@ func (c *conversation) readApp() {
 					continue
 				}
 			}
+			if machine := c.skydiveMachine(msg.Machine); machine != "" {
+				sk.SetMachine(machine)
+			}
 			if mode == skydivecore.ModeEmergencyStop {
 				sk.EmergencyStop(msg.Reason)
 			} else if _, err := sk.SetMode(mode, msg.LeaseEpoch, msg.ApprovalRevision); err != nil {
@@ -377,6 +380,11 @@ func (c *conversation) flushSkydiveVideo() {
 	if sk == nil {
 		return
 	}
+	c.reconcileSkydiveState(sk)
+	if skydiveLatched(sk.Snapshot()) {
+		sk.ClearVideo()
+		return
+	}
 	c.mu.Lock()
 	w := c.w
 	c.mu.Unlock()
@@ -421,4 +429,73 @@ func (c *conversation) sendSkydiveMode(req skydivecore.ModeRequest) {
 		return
 	}
 	_, _ = c.pl.hub.skydiveMode(ctx, req)
+}
+
+const (
+	skydiveStateCheckInterval = 500 * time.Millisecond
+	skydiveStatePollEvery     = 250 * time.Millisecond
+)
+
+// startSkydivePolling runs an independent bounded poll for the lifetime of the call so an external emergency stop,
+// human preemption or ordinary mode change reaches this call even with video off, idle or unavailable. The loop exits
+// when the conversation context is canceled; the conversation waits for it before finishing.
+func (c *conversation) startSkydivePolling(sk *skydivectl.Call) {
+	done := make(chan struct{})
+	c.mu.Lock()
+	c.skydivePollDone = done
+	c.mu.Unlock()
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(skydiveStatePollEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-tick.C:
+				if c.skydive.Load() != sk {
+					return
+				}
+				c.reconcileSkydiveState(sk)
+			}
+		}
+	}()
+}
+
+// reconcileSkydiveState applies the authoritative hub state regardless of the video capability or its availability. A
+// stop or preemption interrupts the active turn and clears queued frames; any other visible mode change is pushed to
+// the app as skydive_state.
+func (c *conversation) reconcileSkydiveState(sk *skydivectl.Call) {
+	machine := c.skydiveMachine("")
+	if machine == "" {
+		machine = sk.Machine()
+	}
+	if machine == "" || !sk.BeginStateCheck(skydiveStateCheckInterval) {
+		return
+	}
+	defer sk.EndStateCheck()
+	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Second)
+	defer cancel()
+	resp, err := c.pl.hub.skydiveState(ctx, machine)
+	if err != nil {
+		return
+	}
+	before := sk.Snapshot()
+	report := sk.Reconcile(resp.State)
+	if after := sk.Snapshot(); after != before && !report.Interrupted {
+		c.sendApp(map[string]any{"type": "skydive_state", "state": after})
+	}
+}
+
+func skydiveLatched(st skydivecore.State) bool {
+	return st.Mode == skydivecore.ModeEmergencyStop || st.Phase != skydivecore.PhaseRunning || st.HumanPreempted
+}
+
+func reconcileHubError(sk *skydivectl.Call, code, reason string) {
+	switch skydivecore.ErrorCode(code) {
+	case skydivecore.CodeStopped:
+		sk.Reconcile(skydivecore.State{Mode: skydivecore.ModeEmergencyStop, Phase: skydivecore.PhaseStopped, Reason: reason})
+	case skydivecore.CodeHumanPreempted, skydivecore.CodePaused:
+		sk.Reconcile(skydivecore.State{Mode: skydivecore.ModeCopilot, Phase: skydivecore.PhasePaused, HumanPreempted: true})
+	}
 }

@@ -40,7 +40,7 @@ func TestAOneOffRunAgainOrMovedAfterItFailedIsNotRetried(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			n := newFakeHub().withMachine()
 			h := newStorelessService(t, n)
-			h.runRetry = 300 * time.Millisecond
+			h.schedule().SchedState().RunRetry = 300 * time.Millisecond
 			n.failAssistant = errors.New("machine is offline") // set before anything runs
 			synctest.Test(t, func(t *testing.T) {
 				t.Cleanup(func() { <-time.After(schedule.RunWatchTimeout) })  // a run that went: its turn watch ends in the bubble
@@ -53,7 +53,7 @@ func TestAOneOffRunAgainOrMovedAfterItFailedIsNotRetried(t *testing.T) {
 				n.failAssistant = nil // the machine is back: a retry that goes is seen
 				n.mu.Unlock()
 				c.act(t, h, clock)
-				<-time.After(2 * h.runRetry) // past the retry's delay, then every goroutine has settled
+				<-time.After(2 * h.schedule().SchedState().RunRetry) // past the retry's delay, then every goroutine has settled
 				synctest.Wait()
 				runs := waitRuns(t, h, 1)
 				if got := slices.ContainsFunc(runs, func(r schedule.ScheduleRun) bool { return r.Retried }); got != c.retried {
@@ -61,7 +61,7 @@ func TestAOneOffRunAgainOrMovedAfterItFailedIsNotRetried(t *testing.T) {
 				}
 				if c.runDue {
 					h.schedule().RunDue(context.Background(), time.Now())
-					<-time.After(2 * h.runRetry)
+					<-time.After(2 * h.schedule().SchedState().RunRetry)
 					synctest.Wait()
 					if got := n.sent(); got != 1 {
 						t.Fatalf("automatic retry and runDue produced %d sends, want 1", got)

@@ -311,13 +311,14 @@ func transformMarkdownProseLines(s string, fn func(string) string) string {
 }
 
 type markdownBlockTracker struct {
-	fenceChar      byte
-	fenceLen       int
-	fenceMaxClose  int
-	fenceMinIndent int
-	listCols       []int // content columns of open containing list items, outermost first
-	prevBlank      bool
-	inIndentedCode bool
+	fenceChar             byte
+	fenceLen              int
+	fenceMaxClose         int
+	fenceMinIndent        int
+	listCols              []int // content columns of open containing list items, outermost first
+	prevBlank             bool
+	inIndentedCode        bool
+	indentedCodeMinIndent int
 }
 
 func newMarkdownBlockTracker() markdownBlockTracker {
@@ -359,10 +360,34 @@ func (t *markdownBlockTracker) step(line string) bool {
 	}
 
 	indent := leadingIndentColumns(line)
+	if t.inIndentedCode {
+		if indent >= t.indentedCodeMinIndent {
+			t.prevBlank = false
+			return true
+		}
+		t.inIndentedCode = false
+		t.indentedCodeMinIndent = 0
+	}
+
 	for len(t.listCols) > 0 && indent < t.listCols[len(t.listCols)-1] {
 		t.listCols = t.listCols[:len(t.listCols)-1]
 	}
 	inList := len(t.listCols) > 0
+	baseCol := 0
+	if inList {
+		baseCol = t.listCols[len(t.listCols)-1]
+	}
+
+	// CommonMark §4.4 & §5.2: after a blank line (or at document start), lines indented at least baseCol+4 start an
+	// indented code block inside the current container (document root or innermost open list item). Checked before
+	// openingFenceAt so a blank-preceded baseCol+4 fence marker enters indented code rather than opening a fence,
+	// while non-blank-preceded list fences retain their existing behavior.
+	if indent >= baseCol+4 && t.prevBlank {
+		t.inIndentedCode = true
+		t.indentedCodeMinIndent = baseCol + 4
+		t.prevBlank = false
+		return true
+	}
 
 	maxOpenIndent := 3
 	if inList {
@@ -373,24 +398,13 @@ func (t *markdownBlockTracker) step(line string) bool {
 		t.fenceLen = n
 		if inList {
 			t.fenceMaxClose = indentCols + 3
-			t.fenceMinIndent = t.listCols[len(t.listCols)-1]
+			t.fenceMinIndent = baseCol
 		} else {
 			t.fenceMaxClose = 3
 			t.fenceMinIndent = 0
 		}
 		t.inIndentedCode = false
-		t.prevBlank = false
-		return true
-	}
-
-	if t.inIndentedCode {
-		if indent >= 4 {
-			t.prevBlank = false
-			return true
-		}
-		t.inIndentedCode = false
-	} else if indent >= 4 && t.prevBlank && !inList {
-		t.inIndentedCode = true
+		t.indentedCodeMinIndent = 0
 		t.prevBlank = false
 		return true
 	}

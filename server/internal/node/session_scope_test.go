@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,14 +50,14 @@ func TestNodeSessionScopeProfilesAndHistory(t *testing.T) {
 	if got := n.claudeDirsOwner().ConfigDirs(); !reflect.DeepEqual(got, []string{n.sessionScope.claude}) {
 		t.Fatalf("profiles: %v", got)
 	}
-	if got := n.transcriptPath(own); got != ownPath {
+	if got := n.TranscriptPath(own); got != ownPath {
 		t.Fatalf("own history: %q", got)
 	}
 	n.localTranscripts.Paths().SetNow(original, originalPath) // a late hook must not introduce the primary node's history.
-	if got := n.transcriptPath(original); got != "" {
+	if got := n.TranscriptPath(original); got != "" {
 		t.Fatalf("original history leaked: %q", got)
 	}
-	if got := n.transcriptPath(other); got != "" {
+	if got := n.TranscriptPath(other); got != "" {
 		t.Fatalf("another cwd leaked: %q", got)
 	}
 	n.setKept([]string{original, other})
@@ -102,7 +104,7 @@ func TestNodeSessionScopeInternalAssistantSymlink(t *testing.T) {
 	}
 	const own = "bbbbbbbb-0000-0000-0000-000000000004"
 	path := scopeClaudeTranscript(t, n.sessionScope.claude, own, canonical)
-	if got := n.transcriptPath(own); got != path {
+	if got := n.TranscriptPath(own); got != path {
 		t.Fatalf("canonical history rejected: %q", got)
 	}
 	rows := n.appendOffline(nil, map[string]bool{})
@@ -114,19 +116,19 @@ func TestNodeSessionScopeInternalAssistantSymlink(t *testing.T) {
 func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 	n := scopedTestNode(t)
 	discovery := true
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}, LegacyHome: filepath.Join(n.home, ".codex"), Discovery: &discovery,
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}, LegacyHome: filepath.Join(n.home, ".codex"), Discovery: &discovery,
 		Servers: []proto.CodexServer{{ID: "original", Home: filepath.Join(n.home, ".codex"), Endpoint: "stdio://"}}})
-	n.discoverCodex()
-	cfg := n.codexInventory()
+	n.codexPool.Discover()
+	cfg := n.codexPool.Inventory()
 	// The inventory keeps homes with symlinks resolved (canonicalCodexHome).
 	if !reflect.DeepEqual(cfg.Homes, []string{resolved(t, n.sessionScope.codex)}) || len(cfg.Servers) != 0 || cfg.Discovery == nil || *cfg.Discovery {
 		t.Fatalf("inventory: %+v", cfg)
 	}
 	writeRollout(t, n.home, remoteRaw, "/original/assistant", time.Now(), time.Now())
-	if got := n.registerCodex(filepath.Join(n.home, ".codex"), remoteRaw, rolloutPath(filepath.Join(n.home, ".codex"), remoteRaw)); got != "" {
+	if got := n.codexPool.Register(filepath.Join(n.home, ".codex"), remoteRaw, codexhistory.RolloutPath(filepath.Join(n.home, ".codex"), remoteRaw)); got != "" {
 		t.Fatalf("external rollout registered: %s", got)
 	}
-	if got := n.transcriptPath(remoteRaw); got != "" {
+	if got := n.TranscriptPath(remoteRaw); got != "" {
 		t.Fatalf("original Codex history leaked: %s", got)
 	}
 	if got := n.codexSessions(map[string]bool{}); len(got) != 0 {
@@ -135,7 +137,7 @@ func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 	// A private profile retains its own transcript over a node restart.
 	privateHome := filepath.Join(n.dir, "fixture")
 	writeRollout(t, privateHome, remoteOther, n.sessionScope.dir, time.Now(), time.Now())
-	source := rolloutPath(filepath.Join(privateHome, ".codex"), remoteOther)
+	source := codexhistory.RolloutPath(filepath.Join(privateHome, ".codex"), remoteOther)
 	destination := filepath.Join(n.sessionScope.codex, "sessions", time.Now().Format("2006/01/02"), filepath.Base(source))
 	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 		t.Fatal(err)
@@ -143,9 +145,9 @@ func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 	if err := os.Rename(source, destination); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{})
-	if got := n.transcriptPath(remoteOther); !sameOnDisk(got, destination) { // found on disk
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	if got := n.TranscriptPath(remoteOther); !sameOnDisk(got, destination) { // found on disk
 		t.Fatalf("private Codex history lost: %q", got)
 	}
 }

@@ -14,12 +14,12 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"golang.org/x/sys/windows"
-
+	"github.com/nwverse/persona/server/internal/localpath"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
+	"golang.org/x/sys/windows"
 )
 
 // The Recycle Bin these tests use is the user's own. They recycle only what is in their temp folders, and
@@ -53,7 +53,7 @@ func recycledFrom(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	in := []string{dir, longPath(dir)}
+	in := []string{dir, localpath.LongPath(dir)}
 	if r, err := filepath.EvalSymlinks(dir); err == nil {
 		in = append(in, r)
 	}

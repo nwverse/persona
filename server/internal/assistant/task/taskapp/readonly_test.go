@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
@@ -34,9 +35,16 @@ func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
 
 func TestOwnerReadonlyApproval(t *testing.T) {
 	at := time.Now().UTC()
-	scoped := db.TodoDecisionRow{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at, false); ok {
-		t.Fatal("a scoped permission cannot authorize an unrelated writable assignment")
+	for _, scoped := range []db.TodoDecisionRow{
+		{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"},
+		{Source: db.DecisionCard, Choice: "Repair", GrantsExecute: true, ExecutionMode: "bypassPermissions",
+			SourceMachine: "box", ExecutionWorkspace: "/code/app", ExecutionRole: "dev", CreatedAt: at.Add(time.Minute)},
+		{Source: db.DecisionCard, Choice: "Repair", GrantsExecute: true, ExecutionMode: "bypassPermissions",
+			SourceMachine: "mac", ExecutionWorkspace: "/code/other", ExecutionRole: "review", CreatedAt: at.Add(time.Minute)},
+	} {
+		if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
+			t.Fatalf("a scoped permission grant cannot authorize an unrelated writable assignment: %+v", scoped)
+		}
 	}
 	for _, tc := range []struct {
 		name           string
@@ -63,15 +71,48 @@ func TestOwnerReadonlyApproval(t *testing.T) {
 				created = at
 			}
 			_, got := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: tc.source, Question: tc.question, Choice: tc.choice,
-				Reason: tc.reason, GrantsExecute: tc.grants, CreatedAt: created}}, at, false)
+				Reason: tc.reason, GrantsExecute: tc.grants, CreatedAt: created}}, at)
 			if got != tc.want {
 				t.Fatalf("approved = %v, want %v", got, tc.want)
 			}
 		})
 	}
 	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionManual, Choice: "Approve writable Agent",
-		CreatedAt: at.Add(time.Minute)}}, time.Time{}, false); ok {
+		CreatedAt: at.Add(time.Minute)}}, time.Time{}); ok {
 		t.Fatal("legacy read-only start without a timestamp must fail closed")
+	}
+}
+
+func TestOwnerReadonlyApprovalRequiresOwnerSourceAndUnscopedExecution(t *testing.T) {
+	at := time.Now().UTC()
+	created := at.Add(time.Minute)
+	for _, row := range []db.TodoDecisionRow{
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s1", SourceMessage: "m1", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s2", SourceMessage: "m2", CreatedAt: created},
+		{Source: db.DecisionThread, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s3", SourceMessage: "m3", CreatedAt: created},
+	} {
+		if got, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{row}, at); !ok || !got.Equal(created) {
+			t.Fatalf("owner unscoped grant with provenance rejected: %+v -> (%v, %v)", row, got, ok)
+		}
+	}
+	for _, row := range []db.TodoDecisionRow{
+		{Source: db.DecisionAgent, Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: db.DecisionOutcome, Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: "", Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: "unknown", Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionMode: proto.ModeBypass, CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionSource: "verified", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionRole: "dev", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionLauncher: "claude", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionHost: "herdr", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionAgent: "claude", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionWorkspace: "/code/app", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, SupersededBy: "dec_next", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: at},
+	} {
+		if got, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{row}, at); ok {
+			t.Fatalf("non-owner or scoped row authorized writable work: %+v -> (%v, %v)", row, got, ok)
+		}
 	}
 }
 
@@ -102,7 +143,7 @@ func TestAdvanceReadonlyFallbackIgnoresAnswerResume(t *testing.T) {
 	if !got.Equal(start) {
 		t.Fatalf("readonly fallback = %v, want %v (answer_resume must not advance readonlyAt)", got, start)
 	}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: approved}}, got, false); !ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: approved}}, got); !ok {
 		t.Fatal("owner decision after original start must approve writable continuation after answer_resume relink")
 	}
 
@@ -112,10 +153,10 @@ func TestAdvanceReadonlyFallbackIgnoresAnswerResume(t *testing.T) {
 	if !onlyGot.Equal(resumed) {
 		t.Fatalf("resume-only readonly fallback = %v, want %v", onlyGot, resumed)
 	}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Stale choice", GrantsExecute: true, CreatedAt: approved}}, onlyGot, false); ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Stale choice", GrantsExecute: true, CreatedAt: approved}}, onlyGot); ok {
 		t.Fatal("decision before answer_resume lower bound must not approve legacy resume-only task")
 	}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Post-resume approval", GrantsExecute: true, CreatedAt: resumed.Add(time.Second)}}, onlyGot, false); !ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Post-resume approval", GrantsExecute: true, CreatedAt: resumed.Add(time.Second)}}, onlyGot); !ok {
 		t.Fatal("decision after answer_resume lower bound must approve legacy resume-only task")
 	}
 

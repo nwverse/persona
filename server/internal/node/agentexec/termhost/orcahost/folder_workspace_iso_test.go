@@ -41,7 +41,7 @@ func TestOrcaIsolatedFolderWorkspace(t *testing.T) {
 	if err := o.Client.Call(ctx, orcart.CallTimeout, "folderWorkspace.create", params, &folder); err != nil {
 		t.Fatal(err)
 	}
-	h := New(o.Client, nil)
+	h := New(o.Client, nil, nil)
 	parentID := "folder:" + folder.Workspace.ID
 	if err := h.RenameSpace(ctx, parentID, "Research"); err != nil {
 		t.Fatal(err)

@@ -17,12 +17,13 @@ import (
 )
 
 func TestOutboxAndCallRingBusInvalidParams(t *testing.T) {
+	h := newTestHub(t)
 	for _, tc := range []struct{ method, params, message string }{
 		{assistantwire.MethodOutbox, `[]`, "manager.outbox: json: cannot unmarshal array into Go value of type assistantwire.Outbox"},
 		{assistantwire.MethodCallRing, `[]`, "call.ring: json: cannot unmarshal array into Go value of type assistantwire.CallRingRequest"},
 		{assistantwire.MethodCallRing, `{"call":{"id":"call-1"}}`, "call.ring: id and title are required"},
 	} {
-		out, err := busMethods[tc.method](nil, t.Context(), nil, json.RawMessage(tc.params))
+		out, err := busMethods[tc.method](h, t.Context(), nil, json.RawMessage(tc.params))
 		var re *rpc.Error
 		if out != nil || !errors.As(err, &re) || re.Code != bus.CodeInvalidParams || re.Message != tc.message {
 			t.Errorf("%s %s = %v, %v, want invalid_params with %q", tc.method, tc.params, out, err, tc.message)

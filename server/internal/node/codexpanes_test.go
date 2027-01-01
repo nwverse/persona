@@ -13,7 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -54,7 +59,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	}
 	resumed := pane("w:p5", "参考时区替换能力 | repo", proto.StatusWorking)
 	resumed.AgentSession = &host.AgentSession{Kind: "id", Value: staleStart} // a /resume in Codex since
-	n.panes.Bind(n.paneGrants(), "w:p9", staleStart)
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "w:p9", staleStart)
 	n.setAgents([]host.Agent{
 		pane("w:p9", "Unrecognised current title | repo", proto.StatusBlocked),
 		pane("w:p1", "repo", proto.StatusIdle), // no thread name or identity yet
@@ -63,7 +68,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 		resumed,
 	})
 	wait := n.codexWaitOf("w:p1")
-	if wait == nil || !isCodexWaitID(wait.ID()) {
+	if wait == nil || !codexask.IsWaitID(wait.ID()) {
 		t.Fatal("the unnamed pane needs its own waiting row")
 	}
 	want := map[string]string{"w:p5": oldThread, "w:p2": newThread, "w:p3": longName, "w:p1": wait.ID()}
@@ -76,7 +81,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 		t.Fatalf("%d panes mapped, want %d: %v", n.panes.View().AgentCount(), len(want), n.panes.View().AgentsSnapshot())
 	}
 	// A named pane that cannot be identified must not acquire another thread from this directory.
-	if id := n.codexSession(pane("w:p9", "Unknown title | repo", proto.StatusBlocked), nil); id != "" {
+	if id := n.identityReader().Guess(codexhome.PaneUpdate{}, pane("w:p9", "Unknown title | repo", proto.StatusBlocked), nil); id != "" {
 		t.Fatalf("unrecognised named pane was assigned another conversation: %s", id)
 	}
 
@@ -109,16 +114,16 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	}
 	// Post-startup non-Herdr pane refuses older rollout after mtime bump, then claims fresh rollout.
 	bump, nonHerdr, fresh, codexDir := time.Now().Add(2*time.Second), pane("orca:t9:p1", "", proto.StatusIdle), "0a000000-0000-4000-8000-000000000006", filepath.Join(home, ".codex")
-	if err := os.Chtimes(rolloutPath(codexDir, otherNew), bump, bump); err != nil {
+	if err := os.Chtimes(codexhistory.RolloutPath(codexDir, otherNew), bump, bump); err != nil {
 		t.Fatal(err)
 	}
 	if n.setAgents([]host.Agent{resumed, nonHerdr}); slices.ContainsFunc(slices.Collect(maps.Values(n.panes.View().AgentsSnapshot())), func(a host.Agent) bool { return a.PaneID == "orca:t9:p1" }) || slices.ContainsFunc(n.sessionList(context.Background(), false), func(s proto.Session) bool { return s.PaneID == "orca:t9:p1" }) {
 		t.Fatal("non-Herdr pane claimed older rollout after mtime bump")
 	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(rolloutPath(codexDir, newThread)), "rollout-"+bump.Format("2006-01-02T15-04-05")+"-"+fresh+".jsonl"), []byte(`{"timestamp":"`+bump.UTC().Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+fresh+`","cwd":"`+cwd+`"}}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(codexhistory.RolloutPath(codexDir, newThread)), "rollout-"+bump.Format("2006-01-02T15-04-05")+"-"+fresh+".jsonl"), []byte(`{"timestamp":"`+bump.UTC().Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+fresh+`","cwd":"`+cwd+`"}}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if func() { expireRollouts(codexDir, false); n.setAgents([]host.Agent{resumed, nonHerdr}) }(); n.panes.View().AgentsSnapshot()[fresh].PaneID != "orca:t9:p1" {
+	if func() { codexhistory.Expire(codexDir, false); n.setAgents([]host.Agent{resumed, nonHerdr}) }(); n.panes.View().AgentsSnapshot()[fresh].PaneID != "orca:t9:p1" {
 		t.Fatal("non-Herdr pane did not claim fresh rollout")
 	}
 }

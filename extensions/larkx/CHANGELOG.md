@@ -10,6 +10,13 @@
 
 - Keep post links, quotes, code blocks and visible card fields and actions in archived messages. Expand embedded merged forwards in time order, with limits of four levels, 200 messages and 20,000 characters. Skip removed and hidden children and omit anonymous sender names.
 
+## 0.35.0 - 2026-12-31
+
+- The `outbound_sender` extension point moves to version 2 with direct invocation (`invoke_http`). With exactly one registered sender that declares `invoke_path`, each final answer is persisted first and then POSTed once to that endpoint through the Hub; the result is read from the same response (`{"ok": true, "message_id": ..., "text": ...}` or `{"ok": false}`). With zero or several registrations, or when the Hub answers `extension_not_called` / the sender answers `ok:false`, larkx sends the answer itself immediately. Timeouts, dropped connections, invalid responses and other ambiguous failures keep the existing 25-second deadline and read-back confirmation, after which larkx sends once itself. The network wait runs off the locks and the receive thread.
+- Remove the long-poll claim/report protocol (`GET /outbound-sender/v1/claim`, `POST /outbound-sender/v1/report`), its waiter queue, constants and tests; there is no second protocol kept alongside. Senders written for 0.33.0 must register `invoke_path`, remove the polling loop and the `extensions.call:larkx` scope, and return the result after sending; an old-style registration is inactive with this version and larkx sends the answers itself, so no answer is lost but external delivery stops until migration. The offer fields and all read-back, single-transaction settlement, session-generation and lock-order behavior from 0.33.0 are unchanged.
+- Keep an outbound delivery record past its one-day cleanup window while its associated send still has no result, so a cross-day retry or restart re-entry cannot hand the same `ref` to the sender a second time.
+- Requires the Hub build that ships direct invocation of registered endpoints and the follow-up fix binding the call to the caller's own registration with `invoke_http` enabled (`engines.persona` floor `>=202612311251`).
+
 ## 0.33.2 - 2026-12-31
 
 - Implement the process extension protocol `drain` method (`drain`, `status`, `resume`) so `extmgr` can gracefully drain in-flight `/agent` handovers during upgrades and shutdowns: new `/agent` triggers pause while draining, in-flight `_hand_over` tasks are waited on up to the drain deadline, and `resume` re-enables triggers and replays any deferred pending handovers.

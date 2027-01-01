@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	agentidle "github.com/nwverse/persona/server/internal/assistant/agent/archive/idle"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
@@ -55,6 +57,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
@@ -369,7 +372,7 @@ type Service struct {
 	originDevices  connector.OriginDevices
 	storeApprovals secrets.Approvals
 	ownerWaits     ownerActionWaits
-	durables       approvalDurableRef // the durable prepared approvals, made on first use (approvaldurable_wire.go)
+	durables       atomic.Pointer[approvaldurable.Component] // the durable prepared approvals, made on first use (approvaldurable_wire.go)
 	hubMu          sync.Mutex
 	hub            Hub
 	storeFn        atomic.Pointer[func() Store]
@@ -385,8 +388,6 @@ type Service struct {
 	logf     func(format string, args ...any)
 	// runWorkerOutcome overrides asynchronous outcome startup in tests; nil uses a goroutine.
 	runWorkerOutcome func(func())
-	// runRetry is how long after a failed run the retry goes (0: runRetryDelay; tests shorten it).
-	runRetry time.Duration
 	// taskRetry is how long a task waits before its one retry after a dropped link (0: taskStartRetryDelay; tests
 	// shorten it).
 	taskRetry time.Duration
@@ -600,15 +601,17 @@ type Service struct {
 	devs               Devices     // the computers (devices.go); nil: no fleet
 	devicesList        *devicelist.Cache[devicesListReply]
 	mcpWaits           mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
-	agentArchives      agentArchiveBook
-	spaceCloses        spaceCloseBook                          // close a space's previews and undos (space_close.go)
-	orphans            orphans.Book                            // tasks_orphan.go: the open to-dos nobody works on
-	agentNative        agentNativeBook                         // the tools' own archives (agent_archive_native.go)
-	switchQ            agentswitch.Queue                       // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
-	fleet              fleetBook                               // what comes from the nodes (fleet.go)
-	convAttention      atomic.Pointer[convattention.Component] // the main conversation's silent-round unread cache
-	nextSug            atomic.Pointer[suggestnext.Component]   // the hub-made next-message suggestions
-	qTimeout           cardpolicy.Book                         // due questions left waiting for the owner (ask_timeout.go)
+	agentArchives      agentarchive.Owner
+	agentIdle          agentidle.Owner
+	spaceCloses        spaceCloseBook // close a space's previews and undos (space_close.go)
+	orphans            orphans.Book   // tasks_orphan.go: the open to-dos nobody works on
+
+	idleCloseFences idleclose.CloseFenceBook                // shared by task writers and guarded closes
+	switchQ         agentswitch.Queue                       // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
+	fleet           fleetBook                               // what comes from the nodes (fleet.go)
+	convAttention   atomic.Pointer[convattention.Component] // the main conversation's silent-round unread cache
+	nextSug         atomic.Pointer[suggestnext.Component]   // the hub-made next-message suggestions
+	qTimeout        cardpolicy.Book                         // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component; convswitch() makes it on first use, including
 	// for a Service built as a literal.
 	convswitchComponent atomic.Pointer[convswitch.Component]
@@ -666,9 +669,9 @@ type Service struct {
 	sockets   sync.Once
 	socketMux *http.ServeMux
 	// navMu: one change of the user's navigation choices at a time, each read and written whole (navigation.go)
-	navMu            sync.Mutex
-	idleArchiveAudit idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
-	commandGate      *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
+	navMu sync.Mutex
+
+	commandGate *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
 	// repomirrorsComponent is the repomirrors component (repositories.go: repomirrors() reads it, and makes it for a
 	// Service a test builds as a literal).
 	repomirrorsComponent atomic.Pointer[repomirrors.Component]
@@ -684,6 +687,7 @@ func (s *Service) topics() *topics.Component {
 		return c
 	}
 	s.topicsComponent.CompareAndSwap(nil, assembly.NewTopics(s, s, newTopicsPorts(s),
+		topics.WithCollaborators(s.logicalHistory, s.models, func() *meetingbook.Port { p := s.guestBook(); return &p }, func() string { return s.id }),
 		topics.WithExtensionSource(func() any { return s.ext }),
 		topics.WithSpaceHidden(s.extensionHides),
 		topics.WithSpaceDomain(func(ctx context.Context, space string) string { return s.spaceProfile(ctx, space).Domain }),
@@ -693,30 +697,13 @@ func (s *Service) topics() *topics.Component {
 
 func newTopicsPorts(s *Service) assembly.TopicsPorts {
 	return assembly.TopicsPorts{
-		ConversationLink: func(session, machine string) string {
-			return s.logicalHistory().ConversationLink(session, machine, s.id)
-		},
-		AutoOn:              s.conversationTopicsAutoOn,
-		ContextOn:           s.conversationTopicsContextOn,
+		Settings:            s.conversationTopicsSettings,
 		ConversationEvent:   s.conversationEvent,
 		HistoryEligible:     s.historyEligible,
 		HistorySession:      s.historySession,
 		IsBackgroundSession: s.isBackgroundSession,
-		IsGuest:             s.isGuest,
-		KnowledgeModel:      func() topics.JSONModel { return s.models().PurposeModel("kb") },
-		LogicalChanged:      func() { s.logicalHistory().LogicalChanged() },
-		LogicalConversationSpace: func(ctx context.Context, c *db.LogicalConversation) (string, bool) {
-			return s.logicalHistory().LogicalConversationSpace(ctx, c)
-		},
-		LogicalFullItem: s.logicalFullItem,
-		LogicalHistoryPage: func(ctx context.Context, st topics.LogicalStore, c *db.LogicalConversation, p historyParams) (historyPage, error) {
-			return s.logicalHistoryPage(ctx, st, c, p)
-		},
 		NoteSpace:           s.conversationTopicNoteSpace,
 		Persistent:          s.conversationTopicBoardPersistent,
-		PhysicalAliases:     s.physicalAliases,
-		PhysicalHistoryCall: s.PhysicalHistoryCall,
-		PhysicalSameMachine: s.physicalSameMachine,
 		RecoverySpace:       s.conversationTopicsRecoverySpace,
 		RequestMachine:      s.conversationTopicRequestMachine,
 		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
@@ -733,7 +720,6 @@ func newTopicsPorts(s *Service) assembly.TopicsPorts {
 		TodoJourney:                s.conversationTopicTodoJourney,
 		TodoOpen:                   s.conversationTopicTodoOpen,
 		TodoViews:                  s.conversationTopicTodoViews,
-		WithRequestDeviceMemo:      withRequestDeviceMemo,
 	}
 }
 
@@ -876,9 +862,9 @@ func New(o Options) *Service {
 	s.models().LastGoodRoutes()  // execution_lastgood.go
 	s.models().ExecutionRoutes() // execution_routes.go
 	s.executionPoolRoutes()      // execpool_layer.go
-	s.agentArchiveRoutes()
+	s.archives().Routes(s.handle)
 	s.spaceCloseRoutes()
-	s.idleArchiveRoutes()
+	s.idleArchives().IdleRoutes(s.handle)
 	s.alwaysRoutes()
 	s.infoAccess().Routes()
 	s.trackRoutes()
@@ -925,7 +911,6 @@ func New(o Options) *Service {
 	s.moduleChanges = settings.NewModuleChanges(nil)
 	s.healthRoutes() // permanent read-only Health history (health_layer.go)
 	s.schedule().ScheduleRoutes()
-	s.schedule().ScheduleGrantRoutes()
 	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 	defer reg.Seal()       // New returns it sealed: registering later is a defect
 	domainEntries.Register(reg,
@@ -1452,7 +1437,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
-	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw}
+	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw, Backfill: devicewire.IsBackfillCall(ctx, wireMethod)}
 	if devicewire.IsSessionStart(p.Method) {
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
 			d := del
@@ -2035,7 +2020,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 	s.clearDeliveryFollowupTurn(r.SessionID)
 	s.a2aHop.A2ARecipientIdle(ctx, a2ahop.Ref{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil { // turnEndSeen did both already (fleet_sessions.go)
-		clarifyFlow.TurnEnded(resolvePortFor(s), r.MachineID, r.SessionID)
+		(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(s), r.MachineID, r.SessionID)
 		s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(r.MachineID), r.SessionID)
 	}
 	meeting := s.meetingHooks().TurnEnded(r.MachineID, r.SessionID)
@@ -2165,11 +2150,11 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.taskSpacesSessionsChanged(ctx, d)
 	todoRunsChangedForSessions(s, "raw", d.MachineID, d.Sessions, !s.fleetOn()) // the local fleet already invalidates on publication; recheck below after processing
 	s.taskStageSessions(ctx, d)
-	s.nativeArchivesListed(d.MachineID)                                 // agent_archive_native.go
-	agentswitch.New(agentSwitchHost{s}, &s.switchQ).Listed(d.MachineID) // a queued launcher switch whose turn ended (internal/assistant/agentswitch)
-	s.convswitch().Wake()                                               // queued Assistant conversation batch items (internal/assistant/convswitch)
-	s.models().FollowStarts(ctx, d)                                     // the app's starts, for launcher health (launcher_health_starts.go)
-	s.directionTreeSessions(d)                                          // an Agent of the direction tree may have moved (direction_tree.go)
+	s.archives().Native().Listed(d.MachineID) // agent_archive_native.go
+	s.agentSwitch().Listed(d.MachineID)       // a queued launcher switch whose turn ended (internal/assistant/agentswitch)
+	s.convswitch().Wake()                     // queued Assistant conversation batch items (internal/assistant/convswitch)
+	s.models().FollowStarts(ctx, d)           // the app's starts, for launcher health (launcher_health_starts.go)
+	s.directionTreeSessions(d)                // an Agent of the direction tree may have moved (direction_tree.go)
 	s.agentNaming().SessionsChanged(d)
 	s.autoFresh().ObserveCompactions(d.MachineID, d.Sessions)
 	if ids := s.noteNodeSessionsOwned(d.MachineID, d.Sessions); len(ids) > 0 {

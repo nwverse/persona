@@ -305,11 +305,11 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptance.Ask, waits boo
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, a.NeverTaken(waits, optionFollowUpMessage(a, 0) != nil), func(i int) string {
+	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, a.NeverTaken(waits, a.FollowUp(0) != nil), func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return decisionformat.FindingDropNotice(l, i, o)
 		}
-		if fu := optionFollowUpMessage(a, i); fu != nil {
+		if fu := a.FollowUp(i); fu != nil {
 			return approvaldurable.FormatCompositeFollowUpPlainLine(l, fu)
 		}
 		return ""
@@ -542,7 +542,11 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		if err != nil {
 			return acceptResult{}, err
 		}
-		s.issueCompositeOneShot(ctx, t, a, i, decisionID)
+		supervisor := ""
+		if t.Supervision != nil {
+			supervisor = strings.TrimSpace(t.Supervision.Supervisor)
+		}
+		a.IssueFollowUp(ctx, s, &s.oneShot, t.ID, strings.TrimSpace(t.Origin), supervisor, i, decisionID)
 		completeDismissal()
 		return result, nil
 	}
@@ -563,7 +567,11 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	if err := s.endAsk(ctx, id, a.AskedAt, "", label, "", nil); err != nil {
 		return acceptResult{}, err
 	}
-	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
+	supervisor := ""
+	if t.Supervision != nil {
+		supervisor = strings.TrimSpace(t.Supervision.Supervisor)
+	}
+	a.IssueFollowUp(ctx, s, &s.oneShot, t.ID, strings.TrimSpace(t.Origin), supervisor, i, decisionID)
 	completeDismissal()
 	return acceptSucceeded(), nil
 }

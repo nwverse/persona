@@ -58,6 +58,7 @@ const (
 	CodeSecretPlaintext ErrorCode = "secret_plaintext_refused"
 	CodeBatchInvalid    ErrorCode = "batch_invalid"
 	CodeSkydiveUnavail  ErrorCode = "skydive_unavailable"
+	CodeMachineNotFound ErrorCode = "machine_not_found"
 )
 
 // Error is a typed, fail-closed refusal from the state machine.

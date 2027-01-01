@@ -99,7 +99,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 			s.logicalHistory().ApplyIndexRevisions(machine, map[string]int64{sid: revision})
 			return nil
 		},
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		SameMachine:     s.physicalSameMachine,
 		Shadows: func(ctx context.Context) func(machine, sid string) bool {
 			cfg := s.settings(ctx)

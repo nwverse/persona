@@ -1,0 +1,18 @@
+{
+  "forward": [
+    "write_agent_reply", "write_escapes", "read_with_note",
+    "budget:1", "budget:3", "budget:4", "budget:7", "budget:30",
+    "write:three_then_a_note", "read:three_then_a_note", "read:groups", "url:read_with_note"
+  ],
+  "time_rule": [
+    "seconds_ago", "minutes_ago", "hours_ago", "hours_round_to_the_nearest",
+    "yesterday_within_24_hours", "yesterday_early", "earlier_this_year", "last_year",
+    "rounding_moves_up_a_unit", "late_tonight_stays_under_a_day", "minutes_before_midnight", "a_clock_ahead"
+  ],
+  "input_clip": [
+    "short_values", "nested_arrays", "object_array", "todo_array", "question_array", "wide_object",
+    "root_wide_object", "escaped_root_object", "single_long_key", "mixed_strings", "one_byte_over",
+    "exact_budget", "marker_growth_boundary", "empty_nested_boundary", "unsorted_root", "unsorted_two_arrays",
+    "integer_keys", "unicode_keys", "marker_collision_base", "at_budget", "marker_collision"
+  ]
+}

@@ -54,7 +54,7 @@ func TestNodeUpdateRelayThroughExistingManagerCall(t *testing.T) {
 		return map[string]any{"accepted": true}, nil
 	})
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}, Connected: true})
-	eventually(t, 5*time.Second, "ma", func() bool { return h.localMachine("ma") != nil && h.localMachine("ma").isOnline() })
+	eventually(t, 5*time.Second, "ma", func() bool { return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("ma").isOnline() })
 	request := func(role, action, body string) int {
 		r := httptest.NewRequest("POST", "/api/v1/machines/ma/node-update/"+action, strings.NewReader(body))
 		r.SetPathValue("mid", "ma")
@@ -176,7 +176,7 @@ func TestNodeUpdateRelayWindowsNodeOnAnyHubOS(t *testing.T) {
 		return map[string]any{"accepted": true}, nil
 	})
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "mw", Name: "mw"}, Connected: true})
-	eventually(t, 5*time.Second, "mw", func() bool { return h.localMachine("mw") != nil && h.localMachine("mw").isOnline() })
+	eventually(t, 5*time.Second, "mw", func() bool { return h.reg().MachineByID("mw") != nil && h.reg().MachineByID("mw").isOnline() })
 
 	body := `{"manager_id":"assistant","machine_uid":"uid-win","executable":"C:\\Program Files\\persona\\personad.exe","os":"windows","arch":"amd64","params":{"id":"tx"}}`
 	r := httptest.NewRequest("POST", "/api/v1/machines/mw/node-update/commit", strings.NewReader(body))

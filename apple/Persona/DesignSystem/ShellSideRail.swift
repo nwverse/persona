@@ -45,6 +45,9 @@ struct ShellSideRail<Buttons: View, Switcher: View>: View {
                 .padding(edge == .trailing ? .trailing : .leading, max(0, column - TabSwitchLayout.sideColumn(inset: column)))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge == .trailing ? .bottomTrailing : .bottomLeading)
                 .padding(.bottom, Theme.Shell.sideRailFoot)
+                #if os(iOS)
+                .modifier(ShellRailDrawerFade())
+                #endif
             }
             .coordinateSpace(.named(Self.column))
             .ignoresSafeArea(.container, edges: edge == .trailing ? .trailing : .leading)

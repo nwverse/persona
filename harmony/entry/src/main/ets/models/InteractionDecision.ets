@@ -50,7 +50,13 @@ import type {
   InteractionReansweredPayload,
   InteractionResolutionInfo
 } from '../core/DelegateDecisions';
-import { payloadRequiresReview, interactionOutwardCard as wireInteractionOutwardCard } from '../core/QuickApprovalGuard';
+import {
+  payloadExplicitlyRequiresReview,
+  payloadHasOutboundMessageIndicators,
+  payloadOutboundReviewState,
+  payloadRequiresReview,
+  interactionOutwardCard as wireInteractionOutwardCard
+} from '../core/QuickApprovalGuard';
 import { parseScreenNotice } from '../core/ScreenNotice';
 import type { ScreenNotice } from '../core/ScreenNotice';
 
@@ -885,6 +891,16 @@ function previewReplyDisplay(preview: Record<string, Object>): string {
   return Wire.text(preview, 'reply_to').trim();
 }
 
+function missingOutboundPreviewReview(): OutboundBodyReview {
+  return {
+    body: '', subject: '', attachments: [],
+    targetName: '', targetId: '', targetKind: '', mentions: [], replyPreview: '', senderLabel: '', senderIdentity: '', senderKey: '',
+    truncated: false, truncationReason: '', originalRunes: 0,
+    hasEditableDraft: false, textless: false,
+    blocked: true, reasonKey: 'permission_body_missing', reviewableTruncation: false, missingPreview: true
+  };
+}
+
 export function interactionOutboundBodyReview(request: Decision): OutboundBodyReview | null {
   if (request.kind !== 'permission') return null;
   const data = rawInteraction(request);
@@ -893,6 +909,9 @@ export function interactionOutboundBodyReview(request: Decision): OutboundBodyRe
   const preview = Wire.object(data, 'message_preview');
   const editable = Wire.text(data, 'editable_text').trim();
   const hasEditable = editable.length > 0;
+  const raw = rawRecord(request);
+  const declaredState = payloadOutboundReviewState(raw);
+  const messageIndicators = hasPreview || payloadHasOutboundMessageIndicators(raw);
 
   const targetName = Wire.text(preview, 'target_name').trim();
   const targetId = Wire.text(preview, 'target_id').trim();
@@ -906,14 +925,18 @@ export function interactionOutboundBodyReview(request: Decision): OutboundBodyRe
   const senderKey = Wire.text(preview, 'sender_key').trim();
 
   if (!hasPreview && !hasEditable) {
-    if (!interactionOutwardCard(request)) return null;
-    return {
-      body: '', subject: '', attachments: [],
-      targetName: '', targetId: '', targetKind: '', mentions: [], replyPreview: '', senderLabel: '', senderIdentity: '', senderKey: '',
-      truncated: false, truncationReason: '', originalRunes: 0,
-      hasEditableDraft: false, textless: false,
-      blocked: true, reasonKey: 'permission_body_missing', reviewableTruncation: false, missingPreview: true
-    };
+    if (declaredState === '') {
+      // Rule 3 (legacy Hub U1-V7): preserve the baseline outward-card floor unchanged.
+      if (!interactionOutwardCard(request)) return null;
+      return missingOutboundPreviewReview();
+    }
+    // Rule 1: message indicators always require message-card review, never exempted by a declared state.
+    if (messageIndicators) return missingOutboundPreviewReview();
+    // Rule 2: only a complete non-message operation with a non-blank summary may pass without a preview.
+    if (declaredState === 'external_operation_complete' && interactionSummary(request).length > 0) {
+      return null;
+    }
+    return missingOutboundPreviewReview();
   }
 
   const rawBody = Wire.text(preview, 'body');
@@ -971,6 +994,11 @@ export function interactionOutboundBodyBlocked(request: Decision, truncationRevi
 export function interactionSessionAllowance(request:Decision):boolean {
   const data=rawInteraction(request), agent=Wire.text(data,'agent');
   if (request.kind!=='permission' || ['secret_run','secret_handoff', PROPOSE_EXTERNAL_ACTIONS_TOOL].includes(Wire.text(data,'tool_name'))) return false;
+  const raw=rawRecord(request);
+  const outboundReviewState=payloadOutboundReviewState(raw);
+  if (outboundReviewState!=='' && outboundReviewState!=='message') return false;
+  if (outboundReviewState==='message' && payloadExplicitlyRequiresReview(raw)) return false;
+  if (outboundReviewState==='' && interactionOutwardCard(request) && !interactionOutboundBodyBlocked(request)) return false;
   if (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request)) return false;
   if (Wire.has(data,'always_honored')) return Wire.bool(data,'always_honored');
   if (agent && agent!=='claude') return !!Wire.text(data,'always_label').trim();

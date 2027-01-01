@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -11,7 +13,7 @@ import (
 func (n *Node) loadCodexModels(ctx context.Context, c *nodeassistant.CodexConn) {
 	call, cancel := context.WithTimeout(ctx, nodeassistant.CodexSpeedModelListTimeout)
 	defer cancel()
-	models, err := readCodexModels(call, c.Call)
+	models, err := codex.ModelCatalog(call, c.Call)
 	if err != nil {
 		ownerOf(c.Process(), n).logf("assistant codex: model/list: %v", err)
 		return
@@ -31,7 +33,7 @@ func (n *Node) assistantSpeedRow(c *nodeassistant.CodexConn, s *proto.Session) {
 		if nodeassistant.CodexPermissionControlEligible(
 			control, s.SessionID, c.Process().StartedWith().Guest, c.Process().Origin() == originInbox,
 			st.DispatchReadonly(), st.IsSubagent(), st.Guest() != nil, st.Origin() == originInbox,
-			st.AppMode(), st.IsMain(), n.policy.Snapshot().Config().WriteBoundary.IsZero(),
+			st.AppMode(), st.IsMain(), n.commands.Policy().Snapshot().Config().WriteBoundary.IsZero(),
 		) {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true}
@@ -65,6 +67,6 @@ func (n *Node) setCodexSpeed(ctx context.Context, c *nodeassistant.CodexConn, ti
 		return fmt.Errorf("couldn't change Codex speed: %w", err)
 	}
 	c.SpeedChanged(tier, revision)
-	ownerOf(c.Process(), n).notifyCodex()
+	ownerOf(c.Process(), n).codexPool.Notify()
 	return nil
 }

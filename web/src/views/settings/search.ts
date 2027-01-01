@@ -12,6 +12,7 @@ import { registeredModules } from "../../core/module-host";
 import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
 import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { HOME_FEATURE } from "../../lib/shell-entry";
+import { HUB_CHANGELOG_FEATURE } from "./hub-changelog";
 import { tabInfo, TABS, type Tab } from "./nav";
 import { resolveNamedSettingsLocation, type NamedFeatureSettingsTargetId } from "../../lib/settings/feature-targets";
 import type { FeatureDecision } from "../../lib/types";
@@ -274,7 +275,7 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
     anchor: "wait-until",
   },
   { tab: "persona", group: t("settings-assistantsettings.inbox_todo_forward"), anchor: "inbox-todo-forward" },
-  { tab: "persona", group: t("settings-assistantsettings.advanced_automation"), anchor: "advanced-automation" },
+  { tab: "persona", group: t("settings-v2.section_supervision"), anchor: "supervision-orchestration" },
   ...([
     ["main_supervises", "main-supervises"],
     ["auto_supervision_mode", "auto-supervision-mode"],
@@ -292,11 +293,11 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
     ["usage_task_outcomes", "usage-task-outcomes"],
     ["claude_interactive", "claude-interactive"],
   ] as const).map(([key, anchor]): SearchGroup => ({
-    tab: "persona", group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)), anchor,
+    tab: "persona", group: path(t("settings-v2.section_supervision"), t(`settings-assistantsettings.${key}`)), anchor,
   })),
   {
     tab: "persona",
-    group: path(t("settings-assistantsettings.advanced_automation"), t("settings-assistantsettings.orchestration_policy")),
+    group: path(t("settings-v2.section_supervision"), t("settings-assistantsettings.orchestration_policy")),
     hint: words(
       t("settings-assistantsettings.orchestration_policy_guided"),
       t("settings-assistantsettings.orchestration_policy_autonomous"),
@@ -311,18 +312,17 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
     ["schedule_launcher_fallback", "schedule-launcher-fallback", true],
   ] as const).map(([key, anchor, tiedToAutonomous]): SearchGroup => ({
     tab: "persona",
-    group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)),
+    group: path(t("settings-v2.section_supervision"), t(`settings-assistantsettings.${key}`)),
     hint: tiedToAutonomous
       ? words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous"))
       : t(`settings-assistantsettings.${key}_hint`),
     anchor,
   })),
-  { tab: "persona", group: t("settings-agent-permissions.manual_title"), hint: words(agentApprovalModeTitle("default"), agentApprovalModeTitle("auto"), agentApprovalModeTitle("bypassPermissions")), anchor: CODING_AGENT_PERMISSION_ANCHOR },
+  { tab: "persona", group: t("settings-agent-permissions.workspace_title"), hint: words(t("settings-agent-permissions.manual_title"), agentApprovalModeTitle("default"), agentApprovalModeTitle("auto"), agentApprovalModeTitle("bypassPermissions")), anchor: CODING_AGENT_PERMISSION_ANCHOR },
   { tab: "persona", group: t("settings-agent-permissions.role_title"), anchor: ROLE_PERMISSIONS_ANCHOR },
   { tab: "persona", group: t("settings-agent-approval-routing.title"), hint: t("settings-assistantsettings.agent_card_supervision"), anchor: "agent-approval-routing" },
-  { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
+  { tab: "persona", group: t("settings-agent-permissions.home_title"), hint: words(t("settings-assistantsettings.default_permissions"), t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-v2.cli_write_boundary_title"), hint: t("settings-v2.cli_write_boundary_owner"), anchor: "assistant-write-boundary" },
-  { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview"), hint: t("settings-assistantsettings.approval_inline_preview_hint"), anchor: "approval-inline-preview" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview_max_chars"), hint: t("settings-assistantsettings.approval_inline_preview_max_chars_hint"), anchor: "approval-inline-preview" },
@@ -473,13 +473,14 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
   // This hub
   { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
-  { tab: "hub", group: t("settings-hubsettings.version"), hint: t("settings-hubsettings.last_check"), anchor: "hub-version" },
-  { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-channel" },
-  { tab: "hub", group: t("settings-hubsettings.check_interval"), hint: t("settings-hubsettings.source"), anchor: "hub-check-interval" },
-  { tab: "hub", group: t("settings-hubsettings.update"), hint: words(t("settings-hubsettings.update_version"), t("settings-hubsettings.target_commit"), t("settings-hubsettings.backup_created_at")), anchor: "hub-update" },
+  { tab: "hub", group: t("settings-hubsettings.version"), hint: words(t("settings-hubsettings.current_version"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.last_check")), anchor: "hub-version" },
+  { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.update_settings"), t("settings-hubsettings.web_dev"), t("settings-hubsettings.branch")), anchor: "hub-channel" },
+  { tab: "hub", group: t("settings-hubsettings.check_interval"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.update_settings")), anchor: "hub-check-interval" },
+  { tab: "hub", group: t("settings-hubsettings.update"), hint: words(t("settings-hubsettings.version_and_updates"), t("settings-hubsettings.update_to"), t("settings-hubsettings.update_version"), t("settings-hubsettings.latest_commit"), t("settings-hubsettings.target_commit"), t("settings-hubsettings.backup_created_at")), anchor: "hub-update" },
   { tab: "hub", group: t("settings-hubsettings.auto_update"), anchor: "hub-auto-update" },
   { tab: "hub", group: t("settings-hubsettings.computer_auto"), anchor: "hub-computer-auto-update" },
   { tab: "hub", group: t("settings-hubsettings.hide_update_notice"), anchor: "hub-hide-update-notice" },
+  { tab: "hub", group: t("whats-new.auto_popup"), anchor: "changelog-auto-popup" },
   { tab: "hub", group: t("settings-hubsettings.dev_backup"), hint: words(t("settings-hubsettings.backup_folder"), t("settings-hubsettings.backup_retain"), t("settings-hubsettings.backup_contents")), anchor: "hub-dev-backup" },
   { tab: "agents", group: t("settings.turn_changes_card"), hint: t("settings.turn_changes_card_hint"), anchor: "turn-changes-card" },
   { tab: "agents", group: t("settings.show_botmux"), hint: t("settings.show_botmux_hint"), anchor: "botmux-display" },
@@ -619,6 +620,7 @@ export interface SettingsSearchOptions {
   features?: readonly FeatureDecision[] | null;
   hasDirectionDecisionsWait?: boolean;
   hubFeatures?: readonly string[] | null;
+  readOnlySession?: boolean;
 }
 
 /** Collects every Settings search entry available in the active configuration, without legacy-tab prefiltering. */
@@ -629,11 +631,16 @@ export function collectSearchableGroups(opts: SettingsSearchOptions = {}): Searc
     features,
     hasDirectionDecisionsWait = true,
     hubFeatures,
+    readOnlySession = false,
   } = opts;
   const baseIndexed = getSearchIndex().filter((g) => {
     if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
     if (g.anchor === "direction-decisions-wait") return hasDirectionDecisionsWait;
+    if (g.anchor === "changelog-auto-popup") {
+      if (readOnlySession) return false;
+      if (hubFeatures) return hubFeatures.includes(HUB_CHANGELOG_FEATURE);
+    }
     if (hubFeatures) {
       if (g.anchor === "terminal-mode") return hubFeatures.includes("herdr_client");
       if (g.anchor === "sidebar-terminals") return !hubFeatures.includes("sessions_dimensions");

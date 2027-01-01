@@ -295,13 +295,13 @@ func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string
 // tryQueuedRelay sends the queue head after reconciliation and updates head to its saved pre-send state.
 // A positive wait keeps the returned message queued for another drain.
 func (s *Service) tryQueuedRelay(ctx context.Context, machine, to string, head *relay.Message) (relay.Message, time.Duration, error) {
-	return s.tryQueuedRelayText(ctx, machine, to, head, *head)
+	return s.TryQueuedRelayText(ctx, machine, to, head, *head)
 }
 
-// tryQueuedRelayText separates the durable queue identity from the exact text
+// TryQueuedRelayText separates the durable queue identity from the exact text
 // sent. A continuation can change to a no-retry notice without making the head
 // either unremovable after success or stale after a restart.
-func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, head *relay.Message, msg relay.Message) (relay.Message, time.Duration, error) {
+func (s *Service) TryQueuedRelayText(ctx context.Context, machine, to string, head *relay.Message, msg relay.Message) (relay.Message, time.Duration, error) {
 	queued := *head
 	if err := s.noteTodoRelay(ctx, msg, false); err != nil {
 		return queued, relayRetryGap, err

@@ -136,6 +136,8 @@ extension ChatView {
     @inline(never) func applyChatSheetModals(_ base: AnyView) -> AnyView {
         base
         .sheet(item: $link) { t in LinkSheet(target: t, key: key, choosePreview: { openPort($0.link, name: $0.name) }) }
+        .personCardPresentation(personCard, onOpenExternalURL: actions.openLink)
+        .stackSegment()
         .readinessSheets($readinessRoute)
         .onChange(of: showAssistantModel) { _, on in
             if on, assistantPanel?.key != key {

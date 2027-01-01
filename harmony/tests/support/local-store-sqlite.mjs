@@ -57,10 +57,10 @@ export function localStoreDatabase(t) {
     for (const db of dbs.values()) db.close();
     delete globalThis.testLocalDatabase;
   });
-  return async name => {
+  return async (name, context = {}) => {
     const local = new LocalStore(name);
     handles.push(local);
-    await local.open({});
+    await local.open(context);
     return local;
   };
 }

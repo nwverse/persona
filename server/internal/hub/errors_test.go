@@ -137,9 +137,9 @@ func TestSessionItemsNotFoundReasonThroughItsManager(t *testing.T) {
 		}
 		return nil, &rpc.Error{Code: proto.CodeNotFound, Message: words, Data: json.RawMessage(`{"reason":"no_transcript"}`)}
 	})
-	h.devices.mu.Lock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
-	h.devices.mu.Unlock()
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
+
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/box/s1/items?turns=2", nil)
 		r.SetPathValue("sid", "s1")

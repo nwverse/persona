@@ -45,7 +45,7 @@ Agent renames use `thread/name/set` on a connected app-server for that Codex hom
 They never write Claude's `custom-title` records into a Codex rollout. Worktree display names are separate host metadata.
 
 Codex (`codex` CLI) running in herdr appears in the "Agents" tab like Claude: lists, chats, live state, messaging, terminals, and closing all work,
-and it can also be started from the phone ("Starting from the phone"). Supported since 2026-10-26; `server/internal/node/codex.go` + `server/internal/transcript/codex.go`.
+and it can also be started from the phone ("Starting from the phone"). Supported since 2026-10-26; `server/internal/node/agentexec/codex/codexhistory/rollouts.go` + `server/internal/transcript/codex.go`.
 
 ## Standalone TUI takeover
 
@@ -193,7 +193,7 @@ not screen reading or typing into the terminal. Panes it cannot join retain the 
   - Async questions (`request_user_input_async`) are messages, not requests. Recognize them from rollout as before ("Questions and approvals"); send the answer envelope as an app-server message (`turn/start` / `turn/steer`).
   - Phone messages use `turn/start` when idle or `turn/steer` with the current turn while working (for a turn already running before connection, read it once with `thread/read`).
     No terminal typing: computer input drafts stay untouched, neither swallowed nor mixed into the message.
-  - `/compact` alone (spaces around it allowed, no photos) compacts the thread with `thread/compact/start`, the call the TUI's own `/compact` makes (#10188, `node/codex_remote_compact.go`).
+  - `/compact` alone (spaces around it allowed, no photos) compacts the thread with `thread/compact/start`, the call the TUI's own `/compact` makes (#10188, `node/agentexec/codex/codexdaemon/compaction.go`).
     The app-server runs no slash commands: sent as a turn, `/compact` reached the model as words. Codex writes the rollout's `compacted` line and its `ContextCompaction` item, so the session shows
     the same "Context compacted" notice as a terminal compaction and no user message. While a turn runs it is refused with `codex_compact_busy`, nothing sent and nothing steered: Codex's compaction
     replaces a running turn instead of waiting for it, and the TUI refuses `/compact` mid-turn too. A thread the node last saw resting is read again (`thread/read`) just before, so a turn
@@ -271,7 +271,7 @@ not its command name; Claude launchers still reject Codex-only levels (`node/ass
 A Codex in a herdr or Orca pane that runs in its own process (a launcher with `-c` or `--no-daemon`, "Starting from the phone") or is not joined
 on an app-server yet gets its messages typed into its box, and since Codex 0.169 its model and thinking effort too. Codex's own `/model` takes the
 choice as arguments, `/model <model> --reasoning=<level>` (either part may be left out), and applies it to this session only, from the next turn,
-mid-turn too; `config.toml` stays as it is (`node/codex_terminal_modes_shim.go`).
+mid-turn too; `config.toml` stays as it is (`node/agentexec/codex/codexstart/codexterminal/modes.go`).
 
 - **Row**: `capabilities.model: true`, plus the current model, effort and speed. Before the rollout records its settings, the node uses the launch
   selections, launcher arguments and Codex configuration from the home that owns the rollout. The model catalog supplies defaults when available.
@@ -431,7 +431,7 @@ The node joins as another bus client (`server/internal/node/codex_desktop.go`):
 - Replace new-chat directives in Codex replies, `::created-thread{threadId="…"}`, with `persona://session/<machine>/<session>` links (the in-App chat-link format: Android opens that chat; iOS currently recognizes only Live Activity `persona://open?…` links, so these chat links do not yet navigate and require a release), letting users tap on the phone to open the chat.
 - **A message while the chat runs a turn is delivered once, after the turn** (#9416): the bus has only `thread-follower-start-turn`, and the owning window passes it on as a `turn/start`, which Codex steers into a running turn and the App then runs again as a turn of its own when that turn ends: the Agent got the message twice. So while the chat's turn runs (the rollout's tail says `task_started` without its end, or, for a chat whose rollout the App deleted, its last turn in the history database is `inProgress`) the node holds the message, `session.send` answers `{queued: true}` (`agent_send` says "Queued", as for pi, #8097), and when the turn ends everything held for the chat goes in as one turn, texts in the order sent and pictures after them. A turn the node started counts as running for up to 20 seconds until the App writes something of it, so a second message right after the first waits for that turn too. Held messages live in the node process: a node that stops first drops them (logged), as does a turn still running after 12 hours (`node/codex_desktop_queue.go`; tests `node/codex_desktop_queue_test.go`).
 - **Stopping a turn from the phone**: a chat whose turn runs (`working`, read off its rollout as above; not a subagent) has `capabilities.interrupt`. `session.interrupt` sends `thread-follower-interrupt-turn` (version 4) to the owning window with `{conversationId, mode: "user-stop"}`, the App's own stop button: the turn stops, and so do the subagents it started, and the App shows it stopped. A thread no App window has loaded runs no turn there: refused (`codex_read_only`), not opened to be stopped (`node/codex_desktop.go` `interruptCodexDesktop`).
-- **Model and thinking effort from the phone** (#5575): a chat (not a subagent) has `capabilities.model`, the `efforts` its model takes, and its next turn's model and effort (`node/codex_desktop_effort.go`). It has no `capabilities.modes`, which would offer permission mode too.
+- **Model and thinking effort from the phone** (#5575): a chat (not a subagent) has `capabilities.model`, the `efforts` its model takes, and its next turn's model and effort (`node/agentexec/codex/codexdesktop/settings.go`). It has no `capabilities.modes`, which would offer permission mode too.
   - **Levels**: the App's Codex (the one it bundles, `codexAppCLI` as for new chats below) is asked `model/list` with `includeHidden` over stdio as the App's client, in the background and again after 10 minutes, so listing never waits on it. It runs with the node's Codex home as `CODEX_HOME`, the App's, so it reads the App's `config.toml` (custom catalog entries included). The node can fall back to that home's `models_cache.json`. Until the list comes, and for a model it does not list, Codex's whole effort list is offered, as on an app-server whose list could not be read. A model whose list is empty takes no effort: the chat then has no `efforts`.
   - **Current values**: the phone's recorded model/effort choice while no newer turn has superseded it, else the rollout's last `turn_context`, else the chat's `model` and `reasoning_effort` in the App's database (a chat whose history is the App's database has no `turn_context`; #6501, "Chats without a rollout" below). A later turn records what it ran with, including a choice made in the App's picker in the meantime. The phone's choice is in node memory: after a node restart the last turn's values show until the next turn, while the App keeps its settings.
   - **Changing them**: `session.modes` with `model` and/or `effort` sends `thread-follower-update-thread-settings` (version 2) to the owning window, `{conversationId, threadSettings: {model?, effort?}}`, with no `activeTurnId`. It changes the next turn: a running turn goes on with its own settings. A chat no window has loaded is opened first, as for a message (`loadedOwner`). A model change reconciles an incompatible previous effort with the new model's known levels. The change counts only when the window answers `applied: true` and `thread-follower-read-model-settings` reads each requested value back.
@@ -442,7 +442,7 @@ The node joins as another bus client (`server/internal/node/codex_desktop.go`):
 
 ### Saved projects
 
-The workspace catalog lists saved Codex projects independently of running engines or chats, including empty projects. During the migration from `.codex-global-state.json` to native storage, the node merges `local-projects` / `project-order` with `projects` and `project_roots` in `state_<n>.sqlite`. The saved legacy-to-native mapping keeps thread assignments attached to the same project; native order leads, followed by projects not yet migrated. Multiple roots retain one project identity. A failed refresh reports a source error and keeps the last successful catalog (`node/codex_projectsdb_shim.go`, `node/desktop_workspaces.go`).
+The workspace catalog lists saved Codex projects independently of running engines or chats, including empty projects. During the migration from `.codex-global-state.json` to native storage, the node merges `local-projects` / `project-order` with `projects` and `project_roots` in `state_<n>.sqlite`. The saved legacy-to-native mapping keeps thread assignments attached to the same project; native order leads, followed by projects not yet migrated. Multiple roots retain one project identity. A failed refresh reports a source error and keeps the last successful catalog (`node/codex_projectsdb_shim.go`, `node/taskworkspace/desktop/discover.go`).
 
 Workflow board can bind an existing Codex project. Native sidebar project creation is deferred and remains disabled. `workspace.create` with `desktop_app: "codex_app"` returns `desktop_project_sync_unavailable` before creating a directory or calling a native project API. Create the project in Codex, then bind the discovered project in Persona. Ordinary Persona project creation remains available; its title does not rename a Codex project. SQLite and global-state files are read only by Persona; Codex owns their writes.
 
@@ -591,7 +591,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   On Unix, native `codex` runs through the user's interactive shell to preserve a same-name function. The shell executes only `"$@"`: launcher words and the message are positional arguments, never interpolated as shell code.
   On every OS, normal starts carry the complete prompt in the private launch file and pass it as one native argv value after `--` (#11145). The npm shim is resolved to the native executable; unknown batch shims with an argv prompt are refused. Windows keeps the fail-closed 32,767 UTF-16 command-line check (including quoting and the NUL terminator, without truncation) inside `personad codex-start` and managed launchers. When a Windows start's quoted command line would exceed the safe CLI argv budget (`WindowsPromptArgvLimit`, reserving headroom below 32,767 UTF-16 units for resolved paths and wrapper flags), the node withholds the prompt from `start.json`, waits for Codex's composer box (handling trust, update and hooks-review dialogs), delivers the normalized prompt through guarded composer input (one bracketed paste confirmed by two consecutive `BoxShows` looks before Enter on paste-capable hosts, or whole `Prompt` submission on Herdr Core), and still requires a complete first-user-message rollout match before confirming startup (#46160). Line endings become LF and terminal controls remain inert on Windows. Codex App uses structured IPC input instead.
   Linux limits each single argument (`LinuxArgLimit`, 128 KiB including the NUL terminator), not only the whole command line. A prompt that does not fit takes the same guarded composer route on start and resume, with LF line endings and inert controls, because the rollout match compares it exactly with what Codex records. A shorter prompt stays in argv unaltered. Any other argument over the limit is refused before `exec` (`CheckCommandLine`). macOS has no limit for one argument (#51475).
-  Quotes, newlines, `$`, backticks, Chinese, and thousands of characters all reach Codex unchanged (`codex_start.go`). Launcher words also stay off-screen and out of shell history
+  Quotes, newlines, `$`, backticks, Chinese, and thousands of characters all reach Codex unchanged (`node/agentexec/codex/codexstart/codexterminal/launch.go`). Launcher words also stay off-screen and out of shell history
   (aliases may contain keys). With `--remote`, add `-C <directory>` (the TUI does not supply the directory itself when connecting to another app-server).
 - **Text only**: the first message carries no photos or files. New Agent offers no attachments for a Codex launcher on iPhone and iPad, and the web refuses such a start with "This launcher can't take attachments in the first message" (#2321).
 - **Tell herdr this is Codex** (#3454): in herdr panes (except Windows), the file also contains `agent: "codex"`. `codex-start` sets `HERDR_AGENT=codex` in the exec environment,
@@ -670,7 +670,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
 ### Starting without a first message
 
 Since 2026-11-12 (#4961) a Codex start may leave out the first message: Agents run in a terminal (#4754), and `codex` in a terminal needs none. The node opens Codex in its new tab as above, without the message,
-and answers with a **waiting row** for the pane (`node/codex_waiting_shim.go`).
+and answers with a **waiting row** for the pane (`node/agentexec/codex/codexstart/codexterminal/waiting.go`).
 
 - **Before its thread exists, Codex has no session id**: herdr lists the pane as `agent: codex` with no `session_id` (Codex 0.153.4, herdr 0.9.3), and no rollout or `threads` row exists yet. About two seconds after the first message
   the rollout appears, and the pane's `codex` process holds it open. herdr still reports no session id.
@@ -742,7 +742,7 @@ and answers with a **waiting row** for the pane (`node/codex_waiting_shim.go`).
 
 A Codex thread nothing runs is a stopped Agent, read-only like any other ([engines.md](engines.md) "Agents run in a terminal", #4754): a plain message to it is refused as `agent_stopped` with nothing opened, on every engine.
 It comes back in a new tab of the engine with `codex resume <id>` (through `personad codex-start`, like a new one) on `session.start` with `resume_session_id`: the user's Resume, or the assistant's explicit resume (no message unless the start brings one, which goes in as the resume's prompt, nothing typed).
-Code: `node/codex_resume.go`, `node/retire.go` (`resumeOtherWith`, `resumeCodex`); #1700, #5220.
+Code: `node/agentexec/codex/codextakeover/codexhandoff/resume.go`, `node/terminal_resume.go` (`resumeOtherWith`, `resumeCodex`); #1700, #5220.
 
 - **Started by Persona**: the launcher, directory, model and effort it ran with (node state; #10434). The effort recorded is the one the start asked for, even when the start left out `-c model_reasoning_effort` because Codex's config already runs that effort; the resume leaves it out again in that case, so it stays on the shared app-server. A terminal read-only start also retains `app_mode: plan`, so a later resume uses the same read-only CLI flags. A fresh `plan` resume applies and saves that constraint too; conflicting launcher flags are refused before opening a tab.
 - **Natively archived threads**: after the resume's stop-cause, writer and permission checks pass, restore through the existing native archive route (`thread/unarchive` or `codex unarchive`) before opening the terminal. Otherwise Codex's archive confirmation can block the first prompt. A failed, unsupported or unconfirmed restore refuses the start without opening a tab; Persona never moves the rollout or edits Codex's database itself. Supervisor resumes still refuse user and exit stops, unrecognized causes and rows without capabilities; an unknown cause is resumable (#11528).
@@ -765,7 +765,7 @@ Code: `node/codex_resume.go`, `node/retire.go` (`resumeOtherWith`, `resumeCodex`
 Archiving a Codex session in Persona (`POST /api/v1/sessions/{mid}/{sid}/archive`, `docs/protocol/protocol.md` "Agent session archives") also archives it in Codex,
 with Codex's own reversible archive; restoring it in Persona restores it in Codex. Codex's archive moves the rollout to `<CODEX_HOME>/archived_sessions/` and back
 (and marks it in its state database), so the Codex App and `codex resume`'s picker list it as archived; nothing is deleted, and Persona moves no file itself.
-Code: `node/archive.go` (`session.archive` / `session.unarchive`), `assistant/nativearchive/agent_archive_native.go` (when the manager asks, retries; the root's `assistant/agent_archive_native.go` forwards to it). #88.
+Code: `node/archive.go` (`session.archive` / `session.unarchive`), `assistant/nativearchive/agent_archive_native.go` (requests and retries), `assistant/agent/archive/agent_archive_native.go` (reads the manager’s archive snapshot). #88.
 
 - **Protocol** (confirmed in `codex app-server generate-json-schema` of codex-cli 0.163.0 and `codex-rs/app-server/src/request_processors/thread_processor.rs` on main):
   `thread/archive {threadId}` → `{}` and `thread/unarchive {threadId}` → `{thread}`, notifying `thread/archived` / `thread/unarchived` to the app-server's clients.
@@ -784,7 +784,7 @@ Code: `node/archive.go` (`session.archive` / `session.unarchive`), `assistant/na
 - **After archiving**: the thread leaves the node's list (the rule below for threads archived in the Codex App). The manager keeps the archived row from its snapshot, so it stays archived and restorable in Persona.
 - **Older Codex** without the `archive` subcommand (clap's "unrecognized subcommand"): `unsupported`, Persona's archive alone.
 - **Tests**: `node/archive_test.go` (app-server route with a fake app-server moving files, answers checked on disk, a running turn, the command route with live / unknown holders,
-  an older Codex, Claude unsupported, runtimes with and without `caps.archive`, the shell wrapper with a real bash), `assistant/agent_archive_native_test.go`, `assistant/nativearchive/agent_archive_native_test.go`.
+  an older Codex, Claude unsupported, runtimes with and without `caps.archive`, the shell wrapper with a real bash), `assistant/agent_archive_native_test.go`, `assistant/agent/archive/agent_archive_native_test.go`, `assistant/nativearchive/agent_archive_native_test.go`.
 
 ## Questions and approvals (structured cards)
 
@@ -872,7 +872,7 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
   only be answered in the terminal offers no skip.
   A rollout-only blocking question needs the terminal's own controls for cancellation.
 - TRAE CLI shares rollout parsing (also recognizes AgentMessage / UserMessage in `history_mutation`) and screen parsing. The node determines the state from the terminal.
-- Implementation: the node scans live Codex and TRAE CLI sessions every second (`node/codexask_shim.go`; rollout reads only appended data, initially the last 8 MB). Whenever open cards change, send the complete list to the hub
+- Implementation: the node scans live Codex and TRAE CLI sessions every second (`node/agentexec/codex/codexask/codexdialog/cards.go`; rollout reads only appended data, initially the last 8 MB). Whenever open cards change, send the complete list to the hub
   (`codex.interactions`). The manager creates a local interaction for each card (`assistant/fleet_ix_codex.go`): push new ones, end those absent from the list, and replace generic screen cards for the same session.
   Answers return to the node through `codex.answer`. Reread screen and rollout before keys / input; errors return directly to the answering user (synchronously, like screen cards).
   If input fails (draft, wrong UI state), retain the card. If the node says Codex no longer asks (`prompt_changed`), remove it. Relisted cards after node reconnect do not ring again.
@@ -932,7 +932,7 @@ end over at least 8 rows; a paste's end shows only once all of it is in. Orca's 
 hides `? for shortcuts` while its box holds text, so the status row reads as the draft's last row; it is set aside only
 when everything above it is the message. A box that does not show the message within 2 seconds plus 2 ms a character
 (at most 30 seconds) gets no Enter, and the send is `delivered: "unknown"`. The confirmation above follows as before.
-Elsewhere the host's prompt goes in unchanged (`server/internal/node/codex_windows_send.go`).
+Elsewhere the host's prompt goes in unchanged (`server/internal/node/agentexec/codex/codexask/codexdialog/paste.go`).
 
 ### Tests
 
@@ -998,7 +998,7 @@ The node integration (`server/internal/node/traex_shim.go`) shares rollout parsi
   (full context after compaction); decode only `display_completions`. `task_started` / `task_complete` are recorded in `Meta.TurnOpen`.
   `TerminalInteraction` (polling / sending input to a running command) is not displayed.
 - **Messaging**: herdr's `agent prompt` recognizes only known Agents and returns not found for fork panes, so use `pane send-text` + Enter (`Node.prompt`).
-- A phone message to an exited TRAE CLI session is refused: a stopped Agent is read-only (#4754). Resume on its terminal page resumes one Persona started (`<launcher> resume <id>`, `node/retire.go` `resumeOtherWith`); one started outside Persona returns an error (its launcher is not known).
+- A phone message to an exited TRAE CLI session is refused: a stopped Agent is read-only (#4754). Resume on its terminal page resumes one Persona started (`<launcher> resume <id>`, `node/terminal_resume.go` `resumeOtherWith`); one started outside Persona returns an error (its launcher is not known).
 
 ## Research: app-server and approval hooks for Codex in Agents (2026-11-02, conclusions only, not implemented)
 

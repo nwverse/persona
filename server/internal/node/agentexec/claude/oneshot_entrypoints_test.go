@@ -112,3 +112,29 @@ func TestEntrypointCacheClearsOverLimit(t *testing.T) {
 		t.Fatalf("cache size %d exceeded limit 2 after reset", got)
 	}
 }
+
+func TestDefaultEntrypointCacheObserveAndClear(t *testing.T) {
+	ClearEntrypointCache()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "obs.jsonl")
+	if err := os.WriteFile(p, []byte(`{"type":"user","entrypoint":"sdk-cli"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if EntrypointCached(p) {
+		t.Fatal("unexpected cache entry before lookup")
+	}
+	if f, l := CachedEntrypoints(p, st); f != "sdk-cli" || l != "sdk-cli" {
+		t.Fatalf("CachedEntrypoints = (%q, %q), want sdk-cli/sdk-cli", f, l)
+	}
+	if !EntrypointCached(p) {
+		t.Fatal("expected cache entry after lookup")
+	}
+	ClearEntrypointCache()
+	if EntrypointCached(p) {
+		t.Fatal("cache entry survived ClearEntrypointCache")
+	}
+}

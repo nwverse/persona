@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -75,8 +76,8 @@ func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, prof
 			return s.directionMachineNow(ctx, id)
 		}
 		return s.directionMachine(ctx, s.effective(ctx, profile.Value()), id)
-	}, validSessionID, s.conversationAvailable, s.physicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
-		_, deleted := lookupRuntimeListID(rows, alias, id)
+	}, validSessionID, s.conversationAvailable, s.PhysicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
+		_, deleted := archiveread.LookupRuntimeListID(rows, alias, id)
 		return deleted
 	}, s.conversationDeletedError)
 }
@@ -235,7 +236,7 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 				return "", "", "", err
 			}
 			target = c
-			return c.MachineID, c.SessionID, conversationName(c, s.settings(ctx).Main), nil
+			return c.MachineID, c.SessionID, s.conversationDisplayName(ctx, c, s.settings(ctx)), nil
 		},
 		func(machine, sid, name string, project json.RawMessage) (string, error) {
 			return s.convProjects.Tool(ctx, convProjectHost{s}, machine, sid, project, func(p string) error {

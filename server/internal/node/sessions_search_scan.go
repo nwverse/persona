@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionsearch"
@@ -26,7 +29,7 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 	n.mu.Lock()
 	forked := maps.Clone(n.forked)
 	n.mu.Unlock()
-	unlisted := n.runtimes.unlistedTranscripts()
+	unlisted := n.runtimes.UnlistedTranscripts()
 	desktop := readClaudeDesktopIndex(n.home)
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)
 	var out []sessionexec.SearchCandidate
@@ -64,7 +67,7 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCandidate {
 	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionexec.SearchCandidate
-	for _, home := range n.codexInventory().Homes {
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			break
 		}
@@ -72,14 +75,14 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 		if canonical == "" {
 			continue
 		}
-		segs := rolloutSegments(home)
+		segs := codexhistory.RolloutSegments(home)
 		order := make([]string, 0, len(segs))
-		byID := map[string][]codexRollout{}
+		byID := map[string][]codexhistory.Rollout{}
 		for _, s := range segs {
-			if _, ok := byID[s.id]; !ok {
-				order = append(order, s.id)
+			if _, ok := byID[s.ID]; !ok {
+				order = append(order, s.ID)
 			}
-			byID[s.id] = append(byID[s.id], s)
+			byID[s.ID] = append(byID[s.ID], s)
 		}
 		for _, id := range order {
 			if err := ctx.Err(); err != nil {
@@ -90,15 +93,15 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 			if !validID(id) {
 				continue
 			}
-			sid := codexSourceID(canonical, id, legacy) // the session id the node lists the thread under
-			if !n.codexAgentEligible(sid, newest.path, newest.cwd, keep) || n.restBlocked(sid, newest.cwd, keep) {
+			sid := codexhome.SourceID(canonical, id, legacy) // the session id the node lists the thread under
+			if !n.codexAgentEligible(sid, newest.Path, newest.Cwd, keep) || n.restBlocked(sid, newest.Cwd, keep) {
 				continue
 			}
 			var older []string
 			for _, s := range list[1:] {
-				older = append(older, s.path)
+				older = append(older, s.Path)
 			}
-			out = append(out, sessionexec.SearchCandidate{ID: sid, Harness: "codex", Cwd: newest.cwd, Mtime: newest.mtime, Path: newest.path, OlderCodexSegments: older})
+			out = append(out, sessionexec.SearchCandidate{ID: sid, Harness: "codex", Cwd: newest.Cwd, Mtime: newest.Mtime, Path: newest.Path, OlderCodexSegments: older})
 		}
 	}
 	return out
@@ -109,7 +112,7 @@ func (n *Node) searchCodexCandidates(ctx context.Context) []sessionexec.SearchCa
 func (n *Node) searchCodexAppCandidates(ctx context.Context) []sessionexec.SearchCandidate {
 	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionexec.SearchCandidate
-	for _, home := range n.codexInventory().Homes {
+	for _, home := range n.codexPool.Inventory().Homes {
 		if err := ctx.Err(); err != nil {
 			break
 		}

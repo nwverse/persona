@@ -16,9 +16,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -205,7 +209,7 @@ func TestLauncherSwitchRefusals(t *testing.T) {
 			}
 			f.reset()
 			err := pick(t, n, tc.params)
-			if code, data := refusalOf(t, err); code != tc.code || data["delivered"] != deliveredNone {
+			if code, data := refusalOf(t, err); code != tc.code || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("refused with %q (%v), want %q", code, err, tc.code)
 			}
 			if ps := n.switching().Pending(sidA); ps != nil {
@@ -392,7 +396,7 @@ func TestLauncherSwitchRefusedWhenTheMessageComes(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
 	n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "gone", At: time.Now()})
 	err := tell(t, n, "hello", true)
-	if code, data := refusalOf(t, err); code != proto.CodeSwitchLauncherMissing || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != proto.CodeSwitchLauncherMissing || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("refused with %q (%v)", code, err)
 	}
 	if got := drove(f); len(got) != 0 {
@@ -483,7 +487,7 @@ func TestLauncherSwitchFailureRollsBack(t *testing.T) {
 				return map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": 1, "name": name, "argv0": name}}}}
 			})
 			err := tell(t, n, "hello", true)
-			if code, data := refusalOf(t, err); code != tc.code || data["delivered"] != deliveredNone {
+			if code, data := refusalOf(t, err); code != tc.code || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("refused with %q (%v), want %q", code, err, tc.code)
 			}
 			if got := f.trace("agent.prompt"); len(got) != 0 {
@@ -540,7 +544,7 @@ func TestLauncherSwitchFailureOfAnUnrecordedSessionKeepsItsLauncher(t *testing.T
 	if !kept || st.Launcher != "gw" || st.PendingSwitch != nil || st.Cwd != cwd {
 		t.Errorf("record = %+v (kept %v)", st, kept)
 	}
-	if r := n.resumeWith(sidA, sendOpts{Launcher: "hub-pick"}); r.launcher != "gw" {
+	if r := n.resumeWith(sidA, inputwire.SendOptions{Launcher: "hub-pick"}); r.launcher != "gw" {
 		t.Errorf("a Resume would bring it back on %q", r.launcher)
 	}
 	if n.switching().Pending(sidA) != nil {
@@ -685,7 +689,7 @@ func TestResumeWaitsForASwitch(t *testing.T) {
 	sent := make(chan struct{})
 	go func() { // a message on the next Node waits as well
 		defer close(sent)
-		if unlock, err := next.inputTurn(context.Background(), sidA); err == nil {
+		if unlock, err := next.execution().InputTurn(context.Background(), sidA, &next.starts, next.books().Switches()); err == nil {
 			unlock()
 		}
 	}()
@@ -775,7 +779,7 @@ func TestCdThen(t *testing.T) {
 		{"/usr/bin/nu", "cd '/w x'; claude"},
 		{"elvish", "cd '/w x'; claude"},
 	} {
-		if got := cdThen("/w x", "claude", tc.shell); got != tc.want {
+		if got := startfile.CDThen("/w x", "claude", tc.shell); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.shell, got, tc.want)
 		}
 	}
@@ -796,7 +800,7 @@ func TestStopRefusedAtOnceDuringASwitch(t *testing.T) {
 	}()
 	select {
 	case err := <-refused:
-		if code, _ := refusalOf(t, err); code != notRetirable {
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 			t.Fatalf("refused with %q (%v)", code, err)
 		}
 	case <-time.After(3 * time.Second):

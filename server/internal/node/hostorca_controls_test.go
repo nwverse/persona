@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
-
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -291,12 +291,12 @@ func TestOrcaModelSwitchProbesTheBox(t *testing.T) {
 func TestOrcaUltracodeBoxClear(t *testing.T) {
 	n, o, _ := orcaSession(t)
 	orcaBoxReads(o, "run the tests", "", nil)
-	if err := n.checkPaneFor(context.Background(), "orca:tab1:leaf1", "claude", sendOpts{readBox: true}); err != nil {
+	if err := n.terminalInput().Check(context.Background(), "orca:tab1:leaf1", n.cli("claude"), inputwire.SendOptions{ReadBox: true}); err != nil {
 		t.Fatalf("with Claude's suggestion: %v", err)
 	}
 	orcaBoxReads(o, "run the tests", "fix the flaky test", nil)
 	o.Reset()
-	if err := n.checkPaneFor(context.Background(), "orca:tab1:leaf1", "claude", sendOpts{readBox: true}); refusalCode(err) != screen.InputDraft {
+	if err := n.terminalInput().Check(context.Background(), "orca:tab1:leaf1", n.cli("claude"), inputwire.SendOptions{ReadBox: true}); refusalCode(err) != screen.InputDraft {
 		t.Fatalf("with a draft: %v", err)
 	}
 	if w := orcaWritten(o); strings.Join(w, "|") != "z|\x7f" {

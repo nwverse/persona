@@ -4,6 +4,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/hooks"
 )
 
 func TestHookBypassRequiresMatchingStart(t *testing.T) {
@@ -32,7 +34,7 @@ func TestHookBypassRequiresMatchingStart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reads = 0
-			h := newHookTurns()
+			h := hooks.NewTurns(canBypassHook)
 			h.Agent("session", pid, tc.start, time.Now())
 			h.Agent("session", pid, tc.start, time.Now())
 			if got := h.CanBypass("session"); got != tc.want {
@@ -47,7 +49,7 @@ func TestHookBypassRequiresMatchingStart(t *testing.T) {
 			}
 		})
 	}
-	h := newHookTurns()
+	h := hooks.NewTurns(canBypassHook)
 	h.Agent("session", pid, start, time.Now())
 	h.Agent("session", pid, start+"1", time.Now())
 	if h.CanBypass("session") {

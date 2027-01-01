@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -215,7 +217,7 @@ func (n *Driver) StartCodexDesktopTurn(ctx context.Context, src Source, input []
 		// The owner took the request: whether the turn started is not known.
 		return uncertain(err)
 	}
-	n.chats.Changed()
+	n.changes.Notify()
 	return nil
 }
 
@@ -238,7 +240,7 @@ func (n *Driver) InterruptCodexDesktop(ctx context.Context, src Source) error {
 	if _, err := c.request("thread-follower-interrupt-turn", stop, owner.HandledByClient); err != nil {
 		return err
 	}
-	n.chats.Changed()
+	n.changes.Notify()
 	return nil
 }
 
@@ -262,7 +264,7 @@ func (t chatTurn) Interrupt(ctx context.Context, _ agentexec.Binding, _ agentexe
 type Origin struct {
 	desktop  bool
 	userChat bool // a desktop UI thread explicitly classified as user-created
-	// persona: a chat Persona started in the App (originator codexAppClient, codexapp_new.go), which the App lists
+	// persona: a chat Persona started in the App (originator ClientName, codexapp_new.go), which the App lists
 	// without a record in its state; desktop too, so its subagents are the App's as well.
 	persona bool
 	cli     bool
@@ -371,7 +373,7 @@ func ReadOriginNow(path string) Origin {
 }
 
 func readOriginLine(f *os.File) (Origin, bool) {
-	reader, closeReader, err := CodexRolloutReader(f)
+	reader, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		return Origin{}, false
 	}
@@ -384,7 +386,7 @@ func readOriginLine(f *os.File) (Origin, bool) {
 	if readErr != nil && len(line) == 0 {
 		return Origin{}, false
 	}
-	return ParseOriginHeader(line, codexAppClient, ParseCodexSourceObject)
+	return ParseOriginHeader(line, ClientName, ParseCodexSourceObject)
 }
 
 // OfApp is whether the thread is a chat of the App: not a run a program started, a subagent or a review.

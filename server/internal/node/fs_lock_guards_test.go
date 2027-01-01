@@ -1,6 +1,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,8 +21,8 @@ func TestDiscoverCodexSkipsBlockedHomeAndFindsHealthySocket(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		n := boundedTestNode(t)
-		n.codices.scan = func() []codexProcess { return nil }
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 
 		slowRoot, err := os.MkdirTemp("/tmp", "cxs-")
 		if err != nil {
@@ -43,24 +44,24 @@ func TestDiscoverCodexSkipsBlockedHomeAndFindsHealthySocket(t *testing.T) {
 			}
 			listenCodexControlSocket(t, filepath.Join(ctrl, "app-server-control.sock"))
 		}
-		n.configureCodex(proto.CodexConfig{Homes: []string{slowHome, healthyHome}})
+		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome, healthyHome}})
 		// Finish a cold healthy scan that outlasts discovery's per-home budget.
 		entered, finishHealthy := blockCodexGlobsFor(t, n, healthyHome, &codexAppDBGlob)
-		n.indexCodexHome(healthyHome, time.Time{})
+		n.IndexCodexHome(healthyHome, time.Time{})
 		<-entered
 		synctest.Sleep(2 * codexhome.DefaultScanWait)
 		finishHealthy()
-		if !n.codexHomeReadable(healthyHome, time.Time{}) {
+		if !n.CodexHomeReadable(healthyHome, time.Time{}) {
 			t.Fatal("healthy Codex home did not finish indexing")
 		}
 		blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
 
-		n.discoverCodex()
+		n.codexPool.Discover()
 		if !n.codexHomeStalled(slowHome) {
 			t.Fatal("discovery did not pass a still-blocked home")
 		}
 
-		servers := n.codexInventory().Servers
+		servers := n.codexPool.Inventory().Servers
 		if slices.ContainsFunc(servers, func(s proto.CodexServer) bool { return s.Home == slowHome }) {
 			t.Fatalf("discoverCodex probed blocked home socket despite unreadable index: %+v", servers)
 		}
@@ -92,7 +93,7 @@ func TestCodexUsageMeterSkipsBlockedHome(t *testing.T) {
 		if err := os.WriteFile(slowRollout, []byte("{}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n.configureCodex(proto.CodexConfig{Homes: []string{slowHome}})
+		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome}})
 		blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
 
 		paths := testSource(n, tokenuse.Codex).Paths(now.Add(-time.Hour))

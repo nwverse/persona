@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -294,7 +295,7 @@ func TestCodexSupervisionDeveloperInstructionsStartResume(t *testing.T) {
 				})
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
 				if tc.name == "guided" {
-					n.assistantPrepared = map[string]assistantPrepareState{assistantPrepareDir(cwd): {guidedReference: full}}
+					n.preparations.Store(cwd, toolgate.Preparation{}.WithPrompt(false, "", full))
 					if err := nodeassistant.WriteIfChanged(filepath.Join(cwd, prompts.SupervisionReferenceFile), []byte(full)); err != nil {
 						t.Fatal(err)
 					}
@@ -731,10 +732,10 @@ func TestAssistantSupervisionNativeCodexStartupResume(t *testing.T) {
 	}
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
-	n.codices = newCodexRegistry()
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
-	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	resetCodexPool(n)
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 	withFakeHub(t, n)
 	cwd, policy := t.TempDir(), prompts.RenderSupervisionInstructions()
 	proc := func(id string) *nodeassistant.Process {
@@ -846,10 +847,10 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		}
 		node := codexTestNode(t)
 		node.dir = t.TempDir()
-		node.codices = newCodexRegistry()
-		fixtureCodexIndex(node.codices)
-		node.configureCodex(proto.CodexConfig{})
-		t.Setenv("CODEX_HOME", node.legacyCodexHome())
+		resetCodexPool(node)
+		fixtureCodexIndex(node)
+		node.codexPool.Configure(proto.CodexConfig{})
+		t.Setenv("CODEX_HOME", node.identityReader().LegacyHome())
 		fh := withFakeHub(t, node)
 		cwd := t.TempDir()
 		policy := prompts.RenderSupervisionInstructions()

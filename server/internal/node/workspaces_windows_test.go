@@ -30,7 +30,7 @@ func TestWorkspaceResolveJunctionDirectory(t *testing.T) {
 	t.Cleanup(func() { _ = os.Remove(link) })
 
 	n := &Node{home: home}
-	w, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, filepath.Join(link, "assistant"), false)
+	w, err := n.localWorkspace().ResolveWorkspace(filepath.Join(link, "assistant"), false)
 	if err != nil {
 		t.Fatalf("resolveWorkspace: %v", err)
 	}

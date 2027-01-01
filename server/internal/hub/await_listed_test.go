@@ -16,7 +16,7 @@ func TestAwaitListedReturnsTheSessionOnceListed(t *testing.T) {
 		h := newTestHub(t)
 		h.listedWait = time.Second
 		m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-		h.machines, h.byID["box"] = []*Machine{m}, m
+		h.reg().SetRosterMachine("box", m)
 
 		listed := make(chan struct{})
 		time.AfterFunc(100*time.Millisecond, func() {

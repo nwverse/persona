@@ -12,6 +12,8 @@ import { ApiError } from "./api";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
+await import("./outbox-receipts"); // loaded on demand by ultracodeQueueDone
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const claude = (over: Partial<Session> = {}): Session => ({ machine_id: "mac", session_id: "s1", title: "t", status: "idle", agent: "claude", ...over }) as Session;
@@ -296,6 +298,10 @@ describe("a message while a change waits for the turn", () => {
 
   it("knows the node's hold-back", () => {
     expect(isUltracodeQueued(new ApiError(409, "等", { code: "ultracode_pending", error: "ultracode 等这一轮结束后生效，请稍后再发送消息" }))).toBe(true);
+    expect(isUltracodeQueued(new ApiError(409, "等", { code: "ultracode_pending", delivered: "none" }))).toBe(true);
+    expect(isUltracodeQueued(new ApiError(409, "等", { code: "ultracode_pending", retryable: false }))).toBe(false);
+    expect(isUltracodeQueued(new ApiError(409, "等", { code: "ultracode_pending", delivered: "unknown" }))).toBe(false);
+    expect(isUltracodeQueued(new ApiError(409, "等", { code: "ultracode_pending", error: { stop_reason: "refusal" } }))).toBe(false);
     expect(isUltracodeQueued(new ApiError(409, "草稿", { code: "input_draft" }))).toBe(false);
   });
 
@@ -317,12 +323,18 @@ describe("a message while a change waits for the turn", () => {
     expect(early).toBe(true);
   });
 
-  it("gives up after its time, or when the session is gone", async () => {
+  it("gives up after its time, when the session stops, or when the session is gone", async () => {
     upsertSession(claude({ ultracode_pending: true }));
     let late: boolean | undefined;
     void ultracodeQueueDone("mac", "s1", { maxMs: 10_000 }).then((v) => (late = v));
     await vi.advanceTimersByTimeAsync(11_000);
     expect(late).toBe(false);
+    upsertSession(claude({ ultracode_pending: true, status: "working" }));
+    let stopped: boolean | undefined;
+    void ultracodeQueueDone("mac", "s1").then((v) => (stopped = v));
+    upsertSession(claude({ ultracode_pending: false, status: "idle", turn_error_code: "safeguards_refusal" }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(stopped).toBe(false);
     let gone: boolean | undefined;
     void ultracodeQueueDone("mac", "nope").then((v) => (gone = v));
     await vi.advanceTimersByTimeAsync(1000);

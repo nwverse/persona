@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -55,7 +56,7 @@ func (s *Service) retirementContext(ctx context.Context, machine string, session
 		if sid == "" {
 			continue
 		}
-		key := runtimeListID(machine, sid)
+		key := archiveread.RuntimeListID(machine, sid)
 		if b.retiring[key] == nil {
 			b.retiring[key] = map[*taskRetirement]struct{}{}
 		}
@@ -85,7 +86,7 @@ func (s *Service) cancelSessionRetirement(machine, session string) {
 	b := &s.taskActivity
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for r := range b.retiring[runtimeListID(machine, session)] {
+	for r := range b.retiring[archiveread.RuntimeListID(machine, session)] {
 		r.cancel()
 	}
 }
@@ -134,7 +135,7 @@ func (s *Service) rememberSessionActivity(ctx context.Context, machine, session 
 		b.times = map[string]time.Time{}
 	}
 	now := s.taskActivityNow().UTC()
-	b.times[runtimeListID(machine, session)] = now
+	b.times[archiveread.RuntimeListID(machine, session)] = now
 	b.mu.Unlock()
 	s.cancelSessionRetirement(machine, session)
 	if err := s.loadTaskActivity(ctx); err != nil {
@@ -161,7 +162,7 @@ func (s *Service) rememberSessionActivity(ctx context.Context, machine, session 
 
 func (s *Service) taskUserActivityAt(machine, session string) (time.Time, bool) {
 	b := &s.taskActivity
-	key := runtimeListID(machine, session)
+	key := archiveread.RuntimeListID(machine, session)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.times[key], b.loaded

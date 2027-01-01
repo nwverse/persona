@@ -33,9 +33,7 @@ func TestPromptFilesLocalBuiltinAgyUnixGuards(t *testing.T) {
 			t.Fatal("expected connected builtin agy runtime")
 		}
 		// Set spawned builtinAgyPID to an unrelated high PID (not self and not an ancestor of peer).
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().pid = 99999999
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, n.runtimeHost.companions.AgyStatus().Instance(), 99999999, "")
 
 		wantUnsupported := i18n.T(i18n.Default, "assistant-schedule.file_runtime_unsupported")
 		for _, tc := range []struct {
@@ -46,9 +44,10 @@ func TestPromptFilesLocalBuiltinAgyUnixGuards(t *testing.T) {
 			{"peer PID zero when spawned PID is set", 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				rt.mu.Lock()
-				rt.pid = tc.peerPID
-				rt.mu.Unlock()
+				_ = host.conn.Close()
+				waitFor(t, "previous agy gone", func() bool { return runtimeGone(n, agyRuntimeID) })
+				host = dialRuntimeAs(t, n, "", tc.peerPID, true, builtinAgyInboxHello("pid-lineage-inst", nil))
+				waitFor(t, "agy reconnected", func() bool { return n.assistantRuntime("agy") != nil })
 
 				_, err := nodeCall(t, n, "assistant.content", map[string]any{"cwd": cwd, "launcher": "agy", "text": sel})
 				r := assertFileRefusalDelivery(t, err)

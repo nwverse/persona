@@ -156,7 +156,7 @@ Read the [server domain rules](../server/internal/CLAUDE.md) and [server review 
 - [`docs/assistant/office.md`](assistant/office.md) Generate Office files
 - [`docs/assistant/voice.md`](assistant/voice.md) Voice conversations
 - [`docs/assistant/urgent-call.md`](assistant/urgent-call.md) Urgent calls and fallbacks
-- [`docs/assistant/meeting-minutes.md`](assistant/meeting-minutes.md) Recorded meetings · [Bundled minutes and tests](../server/extensions/recording/minutesalgo/)
+- [`docs/assistant/meeting-minutes.md`](assistant/meeting-minutes.md) Recorded meetings · [Minutes and tests](../extensions/recording/internal/recording/minutesalgo/)
 - [`docs/assistant/day-recap.md`](assistant/day-recap.md) All-day recording and daily recap
 - [`docs/assistant/weekly-review.md`](assistant/weekly-review.md) Weekly review
 - [`docs/assistant/health.md`](assistant/health.md) Health space

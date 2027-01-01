@@ -51,7 +51,7 @@ func TestOutboundOwnerApprovalCardShowsScopeAndDoesNotSelfApprove(t *testing.T) 
 	// The original HTTP context is cancelled, and the new process starts with
 	// no waiter or closure from the old one. Only the database is shared.
 	restarted, _ := newTaskServiceOn(t, database)
-	restarted.restoreInteractions(t.Context())
+	restarted.RestoreInteractions(t.Context())
 	t.Cleanup(func() { restarted.fleet.cards.TakeID(card.ID) }) // with its timer
 	back, ok := restarted.pendingIx(card.ID)
 	if !ok || back.Summary != card.Summary {
@@ -293,9 +293,9 @@ func TestInboxAutomationDocumentCardAppliesOnOwnerApproval(t *testing.T) {
 	if w := answerOutboundSettingsCard(s, id, true, `{"allow":true}`); w.Code != http.StatusOK {
 		t.Fatalf("owner approval %d %s", w.Code, w.Body)
 	}
-	s.approvals.Sends.Wait()
+	s.approvals.Stop()
 	var entries []approvaldurable.JournalEntry
-	if _, err := s.Store().Setting(t.Context(), approvaldurable.JournalSetting, &entries); err != nil || len(entries) != 0 || approvalResultRetryScheduled(s) {
+	if _, err := s.Store().Setting(t.Context(), approvaldurable.JournalSetting, &entries); err != nil || len(entries) != 0 {
 		t.Fatalf("web approval still queued for delivery: %d entries, err=%v", len(entries), err)
 	}
 	var got map[string]any

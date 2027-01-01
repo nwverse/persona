@@ -70,6 +70,33 @@ struct OutboundSenderPickerView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("outbound-sender.picker")
+        } else if let defaultSender = selection.readOnlyDefaultSender {
+            VStack(alignment: .leading, spacing: style == .compact ? Theme.Space.xs : Theme.Space.sm) {
+                Text("Send as")
+                    .font(style == .compact ? Theme.Font.labelMedium : Theme.Font.captionStrong)
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: Theme.Space.s) {
+                    ThemedIcon(Theme.Icon.ai)
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, Theme.Space.xxs)
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(defaultSender)
+                            .font(Theme.Font.secondaryStrong)
+                            .textSelection(.enabled)
+                        Text("Default sender")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.vertical, Theme.Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("outbound-sender.default")
+            }
         }
     }
 
@@ -265,6 +292,13 @@ struct OutboundMessageSubject: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("outbound-message-no-body")
             }
+            if let notice = review.truncationNotice {
+                Label(notice, systemImage: Theme.Icon.info)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.caution)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("outbound-message-truncation")
+            }
             if let reason = review.blockReason {
                 Label(reason, systemImage: Theme.Icon.error)
                     .font(Theme.Font.caption)
@@ -372,7 +406,7 @@ struct OutboundPermissionForm: View {
             if draft.hasEditableText {
                 editableTextSection
             }
-            if interaction.hasSenderOptions {
+            if interaction.hasSenderOptions || interaction.hasDefaultSender {
                 OutboundSenderPickerView(
                     selection: draft.senderSelection,
                     style: .card,

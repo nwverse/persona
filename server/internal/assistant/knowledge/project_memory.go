@@ -33,13 +33,11 @@ var (
 )
 
 const (
-	projectOutcomesMost      = 5
-	projectDecisionsMost     = 5
-	projectPitfallsMost      = 3
-	projectSummaryShortRunes = 1500
-	projectSummaryLongRunes  = 2500
-	projectSlimSummaryRunes  = 300
-	projectSlimPitfallRunes  = 240
+	projectOutcomesMost     = 5
+	projectDecisionsMost    = 5
+	projectPitfallsMost     = 3
+	projectSlimSummaryRunes = 300
+	projectSlimPitfallRunes = 240
 	// projectIndexScanCap bounds memory.jsonl / log.md tail inspection when counting available records and locating
 	// verified pitfalls for progressive index disclosure.
 	projectIndexScanCap = 50
@@ -145,17 +143,60 @@ func ProjectMemoryDispatchBehavior(mode ProjectMemoryMode) (include, slimIndex b
 	}
 }
 
-// ProjectSummaryRunes returns the full-mode rune ceiling for a project's summary.md.
+// ProjectSummaryRunes returns the full-mode rune ceiling for a project's summary.md,
+// derived from kb.ProjectSummaryReadLimit so auto-generated summaries fit without tail truncation.
 func ProjectSummaryRunes(p *kb.Project) int {
-	if p != nil && p.Kind == "long" {
-		return projectSummaryLongRunes
-	}
-	return projectSummaryShortRunes
+	return kb.ProjectSummaryReadLimit(p)
 }
 
 // IsVerifiedProjectMemory reports whether a project memory record was supervisor-accepted or owner-verified.
 func IsVerifiedProjectMemory(r kb.ProjectMemoryRecord) bool {
 	return r.Verification == kb.ProjectMemoryAccepted || r.Verification == kb.ProjectMemoryOwner
+}
+
+// ExtraRepoPaths returns the prepared workspace repository paths distinct from cwd.
+func ExtraRepoPaths(cwd string, repos []string) []string {
+	var out []string
+	for _, dir := range repos {
+		if dir != cwd {
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+
+// BuildTaskBackground assembles project, extra-repo, decision, and memory handoff blocks in canonical order.
+func BuildTaskBackground(extraRepos []string, mode ProjectMemoryMode, skipProjectMemory, slim, allowProject, includeDecisions bool,
+	primaryProject func(slim bool) string,
+	extraProject func(dir string, slim bool) string,
+	decisions func() string,
+	memory func() string,
+) (background string, hasMemory bool) {
+	includeMemory, slimMemory := ProjectMemoryDispatchBehavior(ResolveProjectMemoryMode(mode, skipProjectMemory, slim))
+	if includeMemory && allowProject {
+		if primaryProject != nil {
+			background = primaryProject(slimMemory)
+		}
+		if extraProject != nil {
+			for _, dir := range extraRepos {
+				if info := extraProject(dir, slimMemory); info != "" {
+					background = strings.TrimSpace(background + "\n\n" + dir + "\n" + info)
+				}
+			}
+		}
+	}
+	if includeDecisions && decisions != nil {
+		if d := decisions(); d != "" {
+			background = strings.TrimSpace(background + "\n\n" + d)
+		}
+	}
+	if memory != nil {
+		if m := memory(); m != "" {
+			background = strings.TrimSpace(background + "\n\n" + m)
+			hasMemory = true
+		}
+	}
+	return background, hasMemory
 }
 
 // RenderProjectBackground renders a project's Turn-1 background block (modern memory.jsonl or legacy log.md fallback)

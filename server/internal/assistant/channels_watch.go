@@ -127,7 +127,7 @@ func (s *Service) tellUnconfirmed(ctx context.Context, t *channelbook.Turn, ts c
 	if stopTyping {
 		ts.typing(ctx, false)
 	}
-	err := s.channelSend(ctx, t.Channel(), t.ID()+":pending", i18n.T(s.botLang(ctx), "assistant-channels_runs.checking"), channel.OutNote, replyTo)
+	err := (channelPorts{s}).Send(ctx, t.Channel(), t.ID()+":pending", i18n.T(s.botLang(ctx), "assistant-channels_runs.checking"), channel.OutNote, replyTo)
 	t.Told(err == nil)
 }
 

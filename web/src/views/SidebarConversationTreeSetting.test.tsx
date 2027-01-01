@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
 import type { Direction, DirectionTree } from "../lib/direction-tree";
@@ -9,6 +9,7 @@ import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
 import { SidebarConversationTreeRow } from "./settings/LookSettings";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -42,6 +43,8 @@ const disclosure = (id: string) => host.querySelector<HTMLButtonElement>(`[data-
 const preview = () => host.querySelector("[data-sidebar-conversation-tree-preview]");
 const mainOrbit = () => host.querySelector("[data-main-chat-row] [data-persona-orbit]");
 const slots = () => host.querySelectorAll('[data-conversation-slot="spacer"]');
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   localStorage.clear();

@@ -197,22 +197,26 @@ it("shows subject, body and attachment names together when the message has text"
 });
 
 describe("non-message outward writes and exact owner proposals", () => {
-  it("allows a non-message connector write that shows its full summary, even when review is required", async () => {
+  it("blocks connector and proxy writes without a canonical preview even with a visible summary", async () => {
     for (const tool_name of [
+      "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",
       "monday_create_item", "monday_update_status", "jira_create_issue", "linear_create_issue",
       "chatgpt_plugin_install", "chatgpt_plugin_uninstall", "notion_write_page", "study_change_review_status",
     ]) {
-      api.calls.length = 0;
-      show({
-        id: `ix_connector_${tool_name}`, tool_name, outward_write: true, decision_class: "outward", requires_review: true,
-        summary: "Create item in board 7\nTitle: Ship the release", tool_input: { board_id: 7, name: "Ship the release" },
-      });
-      await flush();
-      expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
-      expect(allowButton().disabled).toBe(false);
-      act(() => allowButton().click());
-      await flush();
-      expect(api.calls).toEqual([{ allow: true }]);
+      for (const requires_review of [false, true]) {
+        api.calls.length = 0;
+        show({
+          id: `ix_connector_${tool_name}_${requires_review}`, tool_name, outward_write: true, decision_class: "outward",
+          requires_review, summary: "Create item in board 7\nTitle: Ship the release",
+          tool_input: { board_id: 7, name: "Ship the release" },
+        });
+        await flush();
+        expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+        expect(allowButton().disabled).toBe(true);
+        act(() => allowButton().click());
+        await flush();
+        expect(api.calls).toEqual([]);
+      }
     }
   });
 
@@ -306,24 +310,11 @@ describe("non-message outward writes and exact owner proposals", () => {
     expect(api.calls).toEqual([]);
   });
 
-  it("blocks a non-message connector write with a non-null gated command and allows null or absent", async () => {
-    for (const gated_command of [null, undefined]) {
+  it("blocks connector writes for every gated command value and keeps the built-in gated command boundary", async () => {
+    for (const gated_command of [null, undefined, "", { risk: "write", references: ["lark"], line_count: 1 }]) {
       api.calls.length = 0;
       show({
         id: `ix_connector_gated_${String(gated_command)}`, tool_name: "monday_create_item", outward_write: true,
-        summary: "Create item in board 7", gated_command: gated_command as never,
-      });
-      await flush();
-      expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
-      expect(allowButton().disabled).toBe(false);
-      act(() => allowButton().click());
-      await flush();
-      expect(api.calls).toEqual([{ allow: true }]);
-    }
-    for (const gated_command of ["", { risk: "write", references: ["lark"], line_count: 1 }]) {
-      api.calls.length = 0;
-      show({
-        id: `ix_connector_gated_${typeof gated_command}`, tool_name: "monday_create_item", outward_write: true,
         summary: "Create item in board 7", gated_command: gated_command as never,
       });
       await flush();
@@ -332,6 +323,26 @@ describe("non-message outward writes and exact owner proposals", () => {
       act(() => allowButton().click());
       await flush();
       expect(api.calls).toEqual([]);
+    }
+    for (const gated_command of [null, undefined]) {
+      api.calls.length = 0;
+      show({
+        id: `ix_builtin_gated_${String(gated_command)}`, tool_name: "Bash", outward_write: true,
+        summary: "Run the command", gated_command: gated_command as never,
+      });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+      expect(allowButton().disabled).toBe(false);
+    }
+    for (const gated_command of ["", { risk: "write", references: ["lark"], line_count: 1 }]) {
+      api.calls.length = 0;
+      show({
+        id: `ix_builtin_gated_${typeof gated_command}`, tool_name: "Bash", outward_write: true,
+        summary: "Run the command", gated_command: gated_command as never,
+      });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+      expect(allowButton().disabled).toBe(true);
     }
   });
 
@@ -467,5 +478,72 @@ describe("non-message outward writes and exact owner proposals", () => {
         expect(api.calls).toEqual([]);
       }
     }
+  });
+});
+
+describe("outbound review state on the card", () => {
+  const connector = {
+    tool_name: "monday_create_item", decision_class: "outward",
+    summary: "Create item in board 7\nTitle: Ship the release", tool_input: { board_id: 7 },
+  };
+
+  it("allows a complete declared external operation on the full card with no message preview block", async () => {
+    api.calls.length = 0;
+    show({ id: "ix_complete", ...connector, outward_write: true, outbound_review_state: "external_operation_complete" });
+    await flush();
+    expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+    expect(allowButton().disabled).toBe(false);
+    act(() => allowButton().click());
+    await flush();
+    expect(api.calls).toEqual([{ allow: true }]);
+  });
+
+  it("blocks a declared complete external operation with a blank summary and every fail-closed state", async () => {
+    for (const [id, overrides] of [
+      ["ix_complete_blank", { ...connector, outward_write: true, summary: "   \n\t", outbound_review_state: "external_operation_complete" }],
+      ["ix_incomplete", { ...connector, outward_write: true, outbound_review_state: "external_operation_incomplete" }],
+      ["ix_opaque", { ...connector, outward_write: true, outbound_review_state: "opaque_agent_proxy" }],
+      ["ix_unknown", { ...connector, outward_write: true, outbound_review_state: "unknown" }],
+      ["ix_future", { ...connector, outward_write: true, outbound_review_state: "vendor_future" }],
+      ["ix_explicit_null", { ...connector, outward_write: true, outbound_review_state: null }],
+    ] as Array<[string, Partial<Interaction>]>) {
+      api.calls.length = 0;
+      show({ id, ...overrides });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+      expect(allowButton().disabled).toBe(true);
+      act(() => allowButton().click());
+      await flush();
+      expect(api.calls).toEqual([]);
+    }
+  });
+
+  it("does not exempt a declared message card, gated command, outward channel or message metadata without a preview", async () => {
+    for (const [id, overrides] of [
+      ["ix_message_missing", { ...connector, outward_write: true, outbound_review_state: "message" }],
+      ["ix_complete_gated", { ...connector, outward_write: true, summary: "Run the command", outbound_review_state: "external_operation_complete", gated_command: { risk: "write", line_count: 1 } }],
+      ["ix_complete_channel", { ...connector, tool_name: "message_send", outward_write: true, outbound_review_state: "external_operation_complete" }],
+      ["ix_complete_metadata", { ...connector, outward_write: true, outbound_review_state: "external_operation_complete", editable_text: "   " }],
+    ] as Array<[string, Partial<Interaction>]>) {
+      api.calls.length = 0;
+      show({ id, ...overrides });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+      expect(allowButton().disabled).toBe(true);
+      act(() => allowButton().click());
+      await flush();
+      expect(api.calls).toEqual([]);
+    }
+  });
+
+  it("allows a declared message card with a complete canonical preview", async () => {
+    api.calls.length = 0;
+    show({ id: "ix_message_preview", tool_name: "message_send", outward_write: true, outbound_review_state: "message", message_preview: { body: "Complete message body" } });
+    await flush();
+    expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+    expect(allowButton().disabled).toBe(false);
+    act(() => allowButton().click());
+    await flush();
+    expect(api.calls).toEqual([{ allow: true }]);
   });
 });

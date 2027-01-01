@@ -7,9 +7,10 @@ is the index. It is checked against the manifest schema and the Go registry (51
 contribution points today).
 
 > **Marketplace first.** A new vertical feature is an extension in the official
-> marketplace [`nwverse/persona-extensions`](https://github.com/nwverse/persona-extensions),
-> under `extensions/<id>/`. It ships from that repository and is installed and updated by
-> Persona. Writing `server/extensions/<id>` in this repository is the **exception** for a
+> marketplace (`github:nwverse/persona@catalog`), under top-level `extensions/<id>/` in
+> [`nwverse/persona`](https://github.com/nwverse/persona). It ships via the official
+> marketplace and is installed and updated by Persona. Writing `server/extensions/<id>` in
+> this repository is the **exception** for a
 > hard requirement an external package cannot meet (offline first use, startup before
 > install, migration of an existing install); it needs Core approval and a
 > `builtin_standard` allowlist entry. A built-in module must meet the three conditions in
@@ -215,13 +216,14 @@ with a socket: `personad extension attach <id> remote:rpc=<rpc.sock>,http=<http.
 
 ## Publish to the marketplace
 
-The official repository is `nwverse/persona-extensions`; extensions live under
-`extensions/<id>/` with their own `go.mod` and a shared SDK at the repository root
-(`replace …/sdk/go => ../../sdk/go`, populated by
-[`sync-sdk.sh`](../../scripts/gen/sync-sdk.sh)). Add the extension, run the repository
-packaging script (or `personad extension pack`), update the marketplace index with its
-sha256, and open a pull request there. Signing and index generation are owned by that
-repository's CI and `personad extension sign-index`.
+The official marketplace publishes from this monorepo (`nwverse/persona`, signed index on the
+orphan `catalog` branch, OCI packages under `ghcr.io/nwverse/persona/extensions/<id>`);
+extensions live under `extensions/<id>/` with their own `go.mod` and a shared SDK at the
+repository root (`replace …/sdk/go => ../../sdk/go`, populated by
+[`sync-sdk.sh`](../../scripts/gen/sync-sdk.sh)). Add the extension, run the packaging script
+(or `personad extension pack`), and open a pull request in `nwverse/persona`. Signing and
+signed index publication to the `catalog` branch are owned by `.github/workflows/extensions-publish.yml`
+and `personad extension sign-index`.
 
 ## When a new contract is unavoidable
 

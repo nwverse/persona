@@ -8,6 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,7 +66,7 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 	file := got()
 	args := strings.Join(file.Argv, " ")
 	if file.Prompt != "Continue the assigned task" || !strings.Contains(args, "resume "+startThread) ||
-		!strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") {
+		!strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") {
 		t.Fatalf("resume lost identity, prompt or launch constraints: %+v", file)
 	}
 }
@@ -86,14 +92,12 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
 				AppMode: "plan", StopCause: proto.StopTaskCompleted})
 			command := stubCodexArchiveCommand(t)
-			var server *remoteFixture
+			var server *codexdriver.Server
 			if tc.server {
 				server, _ = connectRemoteFixture(t, n, home, "resume-archive")
-				server.mu.Lock()
-				server.archive = func(method, thread string) {
-					moveCodexRollout(t, home, thread, method == "thread/archive")
-				}
-				server.mu.Unlock()
+				server.Mu.Lock()
+				server.Archive = rolloutMover{t: t, home: home}
+				server.Mu.Unlock()
 			}
 			if tc.archived {
 				moveCodexRollout(t, home, startThread, true)
@@ -101,7 +105,7 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			f.reset()
 			got := resumeFile(f, cwd)
 			f.after(func(c herdrCall) {
-				if c.Method == "tab.create" && codexArchived(home, n.codexPath(startThread)) {
+				if c.Method == "tab.create" && codexArchived(home, n.identityReader().Path(startThread)) {
 					t.Error("opened Codex while still archived: its confirmation would block the prompt")
 				}
 			})
@@ -122,8 +126,8 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			command.mu.Unlock()
 			switch {
 			case tc.server:
-				if server.count("thread/unarchive") != 1 || len(runs) != 0 {
-					t.Fatalf("did not use the existing app server: calls=%d commands=%v", server.count("thread/unarchive"), runs)
+				if server.Count("thread/unarchive") != 1 || len(runs) != 0 {
+					t.Fatalf("did not use the existing app server: calls=%d commands=%v", server.Count("thread/unarchive"), runs)
 				}
 			case tc.archived:
 				if len(runs) != 1 || runs[0][0] != "cx" || runs[0][1] != home ||
@@ -138,7 +142,7 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			file := got()
 			args := strings.Join(file.Argv, " ")
 			if file.Prompt != "Continue the assigned task" || !strings.Contains(args, "resume "+startThread) ||
-				!strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") ||
+				!strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") ||
 				strings.Contains(args, "--dangerously-bypass") {
 				t.Fatalf("resume lost its prompt, identity or original constraints: %+v", file)
 			}
@@ -218,10 +222,10 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
 	moveCodexRollout(t, n.codexHome(), startThread, true)
 	command := stubCodexArchiveCommand(t)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) { return []codexProcess{{pid: os.Getpid()}}, true }
-	n.codices.mu.Unlock()
-	held, err := os.Open(n.codexPath(startThread))
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return []codexdiscovery.Process{{PID: os.Getpid()}}, true })
+
+	held, err := os.Open(n.identityReader().Path(startThread))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +234,7 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 	_, err = request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "resume_automatic": true, "prompt": "Continue",
 	})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("resumed a thread held open: %v", err)
 	}
 	if len(command.runs) != 0 || !archiveIn(t, n.codexHome(), startThread) {
@@ -245,10 +249,10 @@ func TestArchivedCodexResumableWithStaleCachedPath(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
-	listSessions(t, n) // caches the pre-archive sessions/... path in n.codices
+	listSessions(t, n) // caches the pre-archive sessions/... path in n.codexPool
 	home := canonicalCodexHome(n.codexHome(), n.home)
 	moveCodexRollout(t, home, startThread, true)
-	if !n.codexResumableIn(t.Context(), startThread, nil) {
+	if !n.handoff().Resumable(t.Context(), startThread, n.inspectList(nil)) {
 		t.Fatal("codexResumable returned false after rollout moved to archived_sessions")
 	}
 	command := stubCodexArchiveCommand(t)
@@ -286,7 +290,7 @@ func TestCodexResumePaneFailureReturnsCodexResumeRefusal(t *testing.T) {
 	_, err := request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "launcher": "cx",
 	})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("want codex_resume refusal, got %v", err)
 	}
 	if time.Since(began) > 5*time.Second {

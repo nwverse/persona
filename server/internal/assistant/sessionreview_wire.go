@@ -15,6 +15,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // The independent session review's side of the root package (internal/assistant/sessionreview): the component on
@@ -86,7 +87,7 @@ func (s *Service) sessionReviewInteractions(ctx context.Context) ([]proto.Intera
 		var kept []proto.Interaction
 		seen := map[string]bool{}
 		for _, v := range s.fleet.cards.Views() {
-			if ix := v.Ix(); ix.ToolName == sessionReviewTool {
+			if ix := v.Ix(); toolcaps.ForQuestion(ix.ToolName).Review() {
 				kept = append(kept, ix)
 				seen[ix.ID] = true
 			}

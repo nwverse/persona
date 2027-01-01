@@ -793,6 +793,106 @@ describe("groupAssistantLines coalescing automated feed notices and auto-section
       insideFeedIds: new Set(),
     }).map((g) => g.kind)).toEqual(["background_group"]);
   });
+
+  it("merges [supervision review round, PR event routed, rework routed, 2 routine supervision rounds] into one chronological BackgroundFoldGroup under unadopted and adopted default timelines (#52307)", async () => {
+    const items: Item[] = [
+      supervisionInput("rev-u#0", 1, at("2026-12-10T09:10:00Z")),
+      { id: "rev-tu#0", seq: 2, ts: at("2026-12-10T09:10:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "rev1", tool_name: "task_review", tool_input: { verdict: "rework", task_title: "Fix pipeline" } },
+      { id: "rev-tr#0", seq: 3, ts: at("2026-12-10T09:10:03Z"), role: "user", kind: "tool_result", tool_use_id: "rev1", text: '{"background":true,"task_title":"Fix pipeline"}' },
+      supervisionInput("rt1-u#0", 4, at("2026-12-10T09:20:00Z")),
+      { id: "rt1-tu#0", seq: 5, ts: at("2026-12-10T09:20:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "rc1", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "First check clear" } },
+      { id: "rt1-tr#0", seq: 6, ts: at("2026-12-10T09:20:03Z"), role: "user", kind: "tool_result", tool_use_id: "rc1", text: '{"visibility":"silent"}' },
+      supervisionInput("rt2-u#0", 7, at("2026-12-10T09:30:00Z")),
+      { id: "rt2-tu#0", seq: 8, ts: at("2026-12-10T09:30:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "rc2", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "Second check clear" } },
+      { id: "rt2-tr#0", seq: 9, ts: at("2026-12-10T09:30:03Z"), role: "user", kind: "tool_result", tool_use_id: "rc2", text: '{"visibility":"silent"}' },
+    ];
+    const prEvent: FeedItem = {
+      ...prEventRouted("routed-pr", at("2026-12-10T09:12:00Z")),
+      timeline: { id: "feed:routed-pr", class_id: "supervision", eligibility: "movable", anchor: { source_kind: "feed", item_id: "routed-pr", at: at("2026-12-10T09:12:00Z"), source_rank: 20 } } as never,
+    };
+    const reworkNote: FeedItem = {
+      id: "routed-rework",
+      conversation: "main",
+      at: at("2026-12-10T09:15:00Z"),
+      kind: "routed",
+      ref: "todo-1",
+      body: { from: "assistant", text: "（督办：验收未过，返工第 1/10 轮）" }, // i18n-ignore: fixture text
+      timeline: { id: "feed:routed-rework", class_id: "supervision", eligibility: "movable", anchor: { source_kind: "feed", item_id: "routed-rework", at: at("2026-12-10T09:15:00Z"), source_rank: 20 } } as never,
+    };
+
+    const defaultInsideClasses = new Set([
+      "supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+      "settled_approval", "extension_info", "task_done_notice",
+    ]);
+
+    for (const mode of ["unadopted", "adopted_verdicted", "adopted_unverdicted"] as const) {
+      const chatOpts = mode === "unadopted"
+        ? { background: true, main: true, pushGrading: true }
+        : { background: true, main: true, pushGrading: true, foldClasses: defaultInsideClasses };
+      const lines = chatLines(items, chatOpts);
+      const disp = displayLines(lines, [prEvent, reworkNote]);
+      const grouped = groupAssistantLines(disp, {
+        coalesceBackground: true,
+        ...(mode === "unadopted" ? {} : {
+          foldClasses: defaultInsideClasses,
+          timelineVerdictIds: mode === "adopted_verdicted" ? new Set([prEvent.id, reworkNote.id]) : new Set(),
+          insideFeedIds: mode === "adopted_verdicted" ? new Set([prEvent.id, reworkNote.id]) : new Set(),
+        }),
+      });
+      const groups = grouped.filter((g): g is Extract<typeof g, { kind: "background_group" }> => g.kind === "background_group");
+      expect(groups, mode).toHaveLength(1);
+      expect(grouped.filter((g) => g.kind === "feed"), mode).toHaveLength(0);
+      expect(groups[0]!.entries?.map((e) => e.id), mode).toEqual([
+        "seg:rev-u#0",
+        "feed-routed-pr",
+        "feed-routed-rework",
+        "seg:rt1-u#0",
+        "seg:rt2-u#0",
+      ]);
+      expect(countBackgroundGroup(groups[0]!.lines, groups[0]!.entries), mode).toBe(5);
+    }
+
+    // Unverdicted fail-visible routed receipts (interrupted, still_running, owner_referenced, blank text) stay outside.
+    const [bg1] = buildFoldLines(items.slice(0, 3));
+    const lockedReceipts: FeedItem[] = [
+      { ...prEventRouted("routed-int", at("2026-12-10T09:11:00Z")), body: { from: "assistant", interrupted: true, text: "Stopped and redirected" } },
+      { ...prEventRouted("routed-run", at("2026-12-10T09:12:00Z")), body: { from: "assistant", still_running: true, text: "Still running" } },
+      { ...prEventRouted("routed-own", at("2026-12-10T09:13:00Z")), body: { from: "assistant", owner_referenced: true, text: "Owner reference" } },
+      { ...prEventRouted("routed-blank", at("2026-12-10T09:14:00Z")), body: { from: "assistant", text: "   " } },
+      { ...prEventRouted("routed-missing-text", at("2026-12-10T09:14:30Z")), body: { from: "assistant" } },
+    ];
+    const keptOut = groupAssistantLines([
+      { kind: "chat", id: bg1!.id, line: bg1! },
+      ...lockedReceipts.map((item): DisplayLine => ({ kind: "feed", id: `feed-${item.id}`, item })),
+    ], { coalesceBackground: true });
+    expect(keptOut.map((g) => g.kind)).toEqual(["background_group", "feed", "feed", "feed", "feed", "feed"]);
+
+    // Unverdicted assistant routed rows carrying new_agent/new_agent_machine stay in settled_dispatch (not supervision).
+    const successorRouted: FeedItem = {
+      ...prEventRouted("routed-successor", at("2026-12-10T09:15:00Z")),
+      body: { from: "assistant", new_agent: "sess-2", new_agent_machine: "mac-1", text: "Continue on successor" },
+    };
+    const successorOutside = groupAssistantLines([
+      { kind: "chat", id: bg1!.id, line: bg1! },
+      { kind: "feed", id: `feed-${successorRouted.id}`, item: successorRouted },
+    ], {
+      coalesceBackground: true,
+      foldClasses: new Set(["supervision"]),
+      timelineVerdictIds: new Set(),
+      insideFeedIds: new Set(),
+    });
+    expect(successorOutside.map((g) => g.kind)).toEqual(["background_group", "feed"]);
+    const successorInside = groupAssistantLines([
+      { kind: "chat", id: bg1!.id, line: bg1! },
+      { kind: "feed", id: `feed-${successorRouted.id}`, item: successorRouted },
+    ], {
+      coalesceBackground: true,
+      foldClasses: new Set(["settled_dispatch"]),
+      timelineVerdictIds: new Set(),
+      insideFeedIds: new Set(),
+    });
+    expect(successorInside.map((g) => g.kind)).toEqual(["background_group"]);
+  });
 });
 
 describe("BackgroundFoldGroup server KindFold(scope='background') lazy expansion and session-memory caching (#35466)", () => {

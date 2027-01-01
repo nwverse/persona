@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -15,10 +16,17 @@ from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_process
 
 # LarkConversation's non-optional properties (apple/Persona/Views/Inbox/Lark/LarkModels.swift), by their JSON keys.
 REQUIRED = {"id", "name", "is_group", "unread", "at_me", "muted", "preview", "is_mine"}
+
+# Contended CI runners can starve the hub process for well over ten seconds (#52641).
+STARTUP_TIMEOUT_SECONDS = 30
+# Reaping the hub after SIGTERM/SIGKILL can also be slow on a loaded runner.
+STOP_TIMEOUT_SECONDS = 15
 
 
 class MockHub:
@@ -29,7 +37,9 @@ class MockHub:
         # delete=False: output() reads the log by name while the hub writes it, and Windows refuses to open a
         # self-deleting NamedTemporaryFile a second time; stop() removes it (#32412).
         self.log = tempfile.NamedTemporaryFile(prefix="lark-mock-", suffix=".log", delete=False)
-        self.process = subprocess.Popen(["python3", "-I", str(Path(__file__).with_name("mock_hub.py"))],
+        # -u: with -I the PYTHONUNBUFFERED env var is ignored, and a buffered port line would only appear once the
+        # process flushes (#52641).
+        self.process = subprocess.Popen(["python3", "-I", "-u", str(Path(__file__).with_name("mock_hub.py"))],
                                         env=dict(os.environ, **env, PORT="0"), stdout=self.log, stderr=self.log)
         self.port = None
         try:
@@ -40,7 +50,10 @@ class MockHub:
             raise
 
     def wait_ready(self):
-        for _ in range(100):
+        # CI shards run many suites on contended runners; the hub can take far longer than the old 10 s of 100 fixed
+        # 0.1 s sleeps. A monotonic wall-clock budget also keeps the loop honest when a sleep is stretched by load.
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError("mock hub exited before startup: " + self.output())
             if self.port is None:
@@ -53,7 +66,8 @@ class MockHub:
                 except (URLError, TimeoutError):
                     pass
             time.sleep(0.1)
-        raise RuntimeError("mock hub startup timed out")
+        raise RuntimeError("mock hub startup timed out after %d s: %s"
+                           % (STARTUP_TIMEOUT_SECONDS, self.output()[-2000:]))
 
     def output(self):
         return Path(self.log.name).read_text(encoding="utf-8", errors="replace")
@@ -66,7 +80,9 @@ class MockHub:
             return json.load(response)
 
     def stop(self):
-        mock_process.stop(self.process)
+        # A loaded runner can take longer than the default five seconds to reap the hub after SIGTERM/SIGKILL;
+        # raising here would hide the startup diagnostic from __init__ (#52641).
+        mock_process.stop(self.process, timeout=STOP_TIMEOUT_SECONDS)
         self.log.close()
         mock_process.remove_log(self.log.name)
 

@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -79,7 +81,7 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 	t.Cleanup(localShell.Invalidate)
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = runtimeowner.NewFor(resident.NewCardTimes(""), n.logger.Printf)
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")}) // herdr unreachable: no socket, no binary
 	// No running claude to find: the real scan found the hub's assistant, and the list read its transcripts.
 	testConfigDirs(n, nil)

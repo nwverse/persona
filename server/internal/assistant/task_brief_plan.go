@@ -20,11 +20,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
-	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly, modelLed)
+func briefRequiredForPolicy(t *PlanTask) (string, error) {
+	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly)
 }
 
-func (s *Service) readonlyWriteApproval(ctx context.Context, id string, includeScoped bool) (time.Time, bool) {
+func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Time, bool) {
 	st, ok := s.store().(interface {
 		ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
 	})
@@ -51,7 +51,7 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string, includeS
 	if todo, ok := s.todoNow(id); ok && readonlyAt.IsZero() {
 		readonlyAt = taskapp.ReadonlyAgentsFallback(len(todo.Agents), func(i int) (string, time.Time) { return todo.Agents[i].Source, todo.Agents[i].LinkedAt })
 	}
-	return taskapp.OwnerReadonlyApproval(rows, readonlyAt, includeScoped)
+	return taskapp.OwnerReadonlyApproval(rows, readonlyAt)
 }
 
 func (s *Service) openSuccessor(id string) (Todo, bool) {
@@ -126,7 +126,7 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 	if t.ReadonlyScopeChange, err = taskapp.CheckReadonlyReuse(id, why, t.CallerPermission, t.Capability); err == nil && t.ReadonlyScopeChange {
 		t.ReadonlyOwnerApproved = ownerStarts(ctx)
 		if !t.ReadonlyOwnerApproved {
-			_, t.ReadonlyOwnerApproved = s.readonlyWriteApproval(ctx, id, false)
+			_, t.ReadonlyOwnerApproved = s.readonlyWriteApproval(ctx, id)
 		}
 		if t.ReadonlyOwnerApproved {
 			t.ReadonlyScopeChange = false
@@ -241,7 +241,7 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			origin = &o
 		}
 		rec := *origin
-		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok {
+		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok && !t.manualReview {
 			if contract.ChangesFrom(current) != (briefs.TaskContract{}) {
 				reused, _ := s.todoNow(t.ReuseTodo)
 				return dispatchmatch.ContinuationContractError(i+1, t.ReuseTodo, false, reused.ClosedForGood())

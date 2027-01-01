@@ -71,7 +71,7 @@ func legacyKeyConflicts(b *assistantwire.ChannelTopics, legacy, topic string) bo
 	// Older shared routing could save a stable chat or topic key without filling StructuredKey. Look at all
 	// keys that point to this record, not just the incoming topic key, before allowing the opaque key to join it.
 	for key, owner := range b.Aliases {
-		if owner == id && (strings.HasPrefix(key, directKeyPrefix) || key != topic && strings.HasPrefix(key, topicKeyPrefix)) {
+		if owner == id && (strings.HasPrefix(key, directKeyPrefix) || key != topic && strings.HasPrefix(key, channel.TopicKeyPrefix)) {
 			return true
 		}
 	}
@@ -127,7 +127,6 @@ func join(b *assistantwire.ChannelTopics, primary, alias assistantwire.ChannelTo
 }
 
 const (
-	ThreadsKeep    = 500
 	ThreadsKeepFor = 30 * 24 * time.Hour
 )
 
@@ -141,7 +140,7 @@ func Prune(b *assistantwire.ChannelTopics, now time.Time, keepFor time.Duration,
 		_, ok := b.Entities[id]
 		return !ok
 	})
-	if len(b.Aliases) <= ThreadsKeep {
+	if len(b.Aliases) <= channel.ThreadsKeep {
 		return
 	}
 	counts := make(map[assistantwire.ChannelTopicID]int)
@@ -162,7 +161,7 @@ func Prune(b *assistantwire.ChannelTopics, now time.Time, keepFor time.Duration,
 	})
 	remaining := len(b.Aliases)
 	for _, id := range candidates {
-		if remaining <= ThreadsKeep {
+		if remaining <= channel.ThreadsKeep {
 			break
 		}
 		remaining -= counts[id]

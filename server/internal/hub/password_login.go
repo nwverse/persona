@@ -46,7 +46,7 @@ func (s *passwordLoginState) put(f passwordFlow) (string, bool) {
 	if s.flows == nil {
 		s.flows = make(map[string]passwordFlow)
 	}
-	id := randomToken()
+	id := httpauth.RandomToken()
 	f.until = time.Now().Add(passwordFlowLifetime)
 	s.flows[id] = f
 	return id, true
@@ -125,7 +125,7 @@ func (h *Hub) passwordDeps() httpauth.PasswordDeps {
 		HubID:       h.hubID,
 		HubName:     h.hubName,
 		RandomHex:   randomHex,
-		RandomToken: randomToken,
+		RandomToken: httpauth.RandomToken,
 		HashToken:   hashToken,
 		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
 			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
@@ -134,14 +134,14 @@ func (h *Hub) passwordDeps() httpauth.PasswordDeps {
 		Revoked: func(id string) {
 			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 		},
-		CurrentAdminSession: h.currentAdminSession,
-		MemberRefuses:       h.memberRefuses,
+		CurrentAdminSession: h.adminCore().CurrentSession,
+		MemberRefuses:       h.adminCore().MemberRefuses,
 		Forwarded: func(r *http.Request) bool {
 			_, forwarded := forwardedOf(r)
 			return forwarded
 		},
 		PlainLinkAllowed: h.plainLinkAllowed,
-		AdminWriteCheck:  adminWriteCheck,
+		AdminWriteCheck:  httpauth.AdminWriteCheck,
 		DRQuarantined:    h.admin.dr.Quarantined,
 		DRErrorCode:      func() string { return h.admin.dr.ErrorCode() },
 		QuiesceBegin:     func() bool { return h.quiesce.begin() },

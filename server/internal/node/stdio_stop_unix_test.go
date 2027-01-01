@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"context"
 	"encoding/json"
@@ -36,8 +37,8 @@ func TestStdioNodeStopsWhenCancelledWithStdinStillOpen(t *testing.T) {
 	}
 	n.logger.SetOutput(io.Discard)
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	stubborn, polite, spare := connectionEndProcs(t, n)
 
 	// The hub's end stays open for the whole test: after the ping below nothing more arrives, and nothing closes it.

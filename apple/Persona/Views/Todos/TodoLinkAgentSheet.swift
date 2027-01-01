@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The same picker links an individual Agent or an entire project, including a newly created todo.

@@ -6,6 +6,8 @@ import (
 	"net"
 	"os"
 	"syscall"
+
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 )
 
 // The inherited listener may have outlived a change to node.sock's mode.
@@ -17,7 +19,7 @@ func terminalOutputSocketPrivate(c net.Conn, binding *socketBinding) bool {
 	}
 	path := binding.path
 	addr, ok := c.LocalAddr().(*net.UnixAddr)
-	if !ok || addr.Name != path || !peerSameUser(c) {
+	if !ok || addr.Name != path || !localrpc.SameUser(c) {
 		return false
 	}
 	fi, err := os.Lstat(path)

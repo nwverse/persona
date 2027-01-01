@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/usagezst"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -97,7 +96,7 @@ func readSessionMarks(path string) marksEntry {
 		return e
 	}
 	defer f.Close()
-	reader, closeReader, err := usagezst.OpenFile(f)
+	reader, closeReader, err := transcript.OpenRollout(f)
 	if err != nil {
 		return e
 	}

@@ -24,15 +24,15 @@ func (r *queryRecordingReader) PrimaryMemorySceneReads(_ context.Context, _ extm
 
 var _ memorySearchReader = (*queryRecordingReader)(nil)
 
-func TestMainFactsStripsQuotedReplyFromRetrievalOnly(t *testing.T) {
+func TestMainFactsKeepsInlineCommentAndFollowUp(t *testing.T) {
 	r := &queryRecordingReader{}
 	c := NewWithSync(newHost(t), r)
-	q := "> Comment on the alarm:\n> the old alert fired at night\n\nwhere is the alarm configured?"
+	q := "> Comment 1\n> Selected text:\n> > The alarm fired.\n> \n> Find the previous fix.\n\n2. Undo the change."
 	c.MainFacts(WithMemoryPersonal(t.Context(), true), q)
 	if len(r.queries) != 1 {
 		t.Fatalf("primary reads=%d, want 1", len(r.queries))
 	}
-	if r.queries[0] != "where is the alarm configured?" {
+	if r.queries[0] != q {
 		t.Fatalf("retrieval query = %q", r.queries[0])
 	}
 }
@@ -56,25 +56,25 @@ func TestMainFactsSendsOnlyTheQuestionAfterAContextBlock(t *testing.T) {
 	}
 }
 
-func TestSearchRecallStripsQuotedReply(t *testing.T) {
+func TestSearchRecallKeepsQuotedReply(t *testing.T) {
 	h := newHost(t)
 	r := &queryRecordingReader{}
 	c := NewWithSync(h, r)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	q := "> old alarm details\n\nwhere is the alarm configured?"
 	c.searchRecall(ctx, h.e, q, "", true)
-	if len(r.queries) != 1 || r.queries[0] != "where is the alarm configured?" {
+	if len(r.queries) != 1 || r.queries[0] != q {
 		t.Fatalf("queries=%v", r.queries)
 	}
 }
 
-func TestPrepareHandoffStripsQuotedReply(t *testing.T) {
+func TestPrepareHandoffKeepsQuotedReply(t *testing.T) {
 	h := newHost(t)
 	r := &queryRecordingReader{}
 	c := NewWithSync(h, r)
 	q := "> old deployment note\n\nprepare the handoff"
 	c.PrepareHandoff(t.Context(), q, "", "", func(context.Context) bool { return true })
-	if len(r.queries) != 1 || r.queries[0] != "prepare the handoff" {
+	if len(r.queries) != 1 || r.queries[0] != q {
 		t.Fatalf("handoff queries=%v", r.queries)
 	}
 }

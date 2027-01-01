@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/channel"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1504,7 +1505,7 @@ func TestRoundToolSet(t *testing.T) {
 		return got
 	}
 	failSupervisionIf(t, slices.Contains(names(toolSetSupervise), channelroute.ReplyTool), "a supervision round without a channel request lists channel_reply")
-	anchors := channelroute.Anchors(nil).With("server", "conv1", assistantwire.ChannelAnchor{
+	anchors := channel.Anchors(nil).With("server", "conv1", assistantwire.ChannelAnchor{
 		Contribution: "examplechat", ChatID: "chat", ReplyTo: "request", Sequence: 1,
 	})
 	if err := s.store().PutSetting(t.Context(), channelbook.StateKey, storedChannels{ChannelAnchor: anchors}); err != nil {

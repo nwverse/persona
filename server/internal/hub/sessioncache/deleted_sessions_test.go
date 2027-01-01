@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 type noteStore struct{ data []byte }
@@ -37,6 +39,51 @@ func visibleIDs(list []proto.Session) string {
 		out = append(out, row.SessionID)
 	}
 	return strings.Join(out, " ")
+}
+
+// An interrupted turn can leave a finished Agent with a paused follow-up.
+func TestHideQueuedAgentAndRetry(t *testing.T) {
+	store := &noteStore{}
+	changes := 0
+	d := new(DeletionBook).Bind(store, t.Logf, func() { changes++ })
+	row := proto.Session{SessionID: "chat", Status: proto.StatusDone, Queued: []string{"next task"}}
+	shown := func() string { return visibleIDs(d.Shown("desk", []proto.Session{row})) }
+	status, err := d.Hide(t.Context(), "desk", row, true)
+	if status != http.StatusConflict || err != errDeleteHeld || store.data != nil || changes != 0 || shown() != "chat" {
+		t.Fatalf("pending input: status=%d err=%v saved=%s changes=%d shown=%q", status, err, store.data, changes, shown())
+	}
+
+	row.SetQueue(nil)
+	status, err = d.Hide(t.Context(), "desk", row, true)
+	if status != http.StatusOK || err != nil || store.data == nil || changes != 1 || shown() != "" {
+		t.Fatalf("after clearing: status=%d err=%v saved=%s changes=%d shown=%q", status, err, store.data, changes, shown())
+	}
+}
+
+func TestHideAgentQueueReceipts(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		row := proto.Session{SessionID: "chat", Status: proto.StatusIdle, Hierarchy: &proto.SessionHierarchy{}}
+		waiting := false
+		for i, written := range rapid.SliceOfN(rapid.Bool(), 0, 5).Draw(t, "written") {
+			row.Queued = append(row.Queued, "follow-up")
+			if written {
+				row.Hierarchy.QueuedUnconfirmed = append(row.Hierarchy.QueuedUnconfirmed, i)
+			} else {
+				waiting = true
+			}
+		}
+		hidden := rapid.IntRange(0, 3).Draw(t, "internal")
+		written := rapid.IntRange(0, hidden).Draw(t, "internal written")
+		row.SetQueuedInternal(hidden)
+		row.SetQueuedInternalUnconfirmed(written)
+		want := http.StatusOK
+		if waiting || hidden > written {
+			want = http.StatusConflict
+		}
+		if status, err := testDeletions().Hide(t.Context(), "desk", row, true); status != want {
+			t.Fatalf("delete: %d (%v), want %d", status, err, want)
+		}
+	})
 }
 
 func TestAgyDeleteWithoutKnownConversation(t *testing.T) {

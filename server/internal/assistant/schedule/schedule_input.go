@@ -119,7 +119,7 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 	if t.ContinuesSource() {
 		c, ok := s.host.Session(ctx, t.MachineID, t.SessionID)
 		d, online := s.host.Device(ctx, t.MachineID)
-		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.host.IsGuest(ctx, t.MachineID, t.SessionID) {
+		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.isGuest(ctx, t.MachineID, t.SessionID) {
 			return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 		}
 		sourceCwd := "" // Ordinary continuations use the source conversation's directory.
@@ -268,7 +268,7 @@ func (c *Component) CheckTaskContent(ctx context.Context, ex TaskInputTarget, pr
 		Valid bool `json:"valid"`
 	}
 	params := ex.environmentParams()
-	params["text"], params["skill_owner"] = prefix, c.host.SkillOwner()
+	params["text"], params["skill_owner"] = prefix, c.skillOwner()
 	if ex.strict {
 		params["task_execution"] = true
 	}
@@ -333,7 +333,7 @@ func (s *Component) taskInputRoutes() {
 		if catalog {
 			params := ex.environmentParams()
 			params["task_execution"] = true // use the task's resolved directory for a new conversation
-			c, e := s.host.SkillCatalogFor(r.Context(), ex.MachineID, ex.Session, params)
+			c, e := s.skillCatalogFor(r.Context(), ex.MachineID, ex.Session, params)
 			if e != nil {
 				result["skill_error"] = e.Error()
 			} else {

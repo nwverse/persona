@@ -58,7 +58,7 @@ func TestSubscribeByAbsorbedAliasHearsThePushes(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	})
-	h.devices.absorbed = map[string]string{"alias": "canonical"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "canonical"})
 	c := &client{out: make(chan []byte, 16), subs: map[[2]string]bool{}}
 	addTestClient(h, c)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"subscribe","machine_id":"alias","session_id":"s1"}`))

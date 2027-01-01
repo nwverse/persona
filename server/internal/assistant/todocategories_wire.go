@@ -106,7 +106,7 @@ func (s *Service) todoCategorySignals(ctx context.Context, t Todo) (todocategory
 		item, ok := s.workbenchItem(t.InboxItem)
 		if !ok {
 			var err error
-			item, ok, err = s.storedInboxItem(ctx, t.InboxItem)
+			item, ok, err = s.inboxOrganizer().StoredItem(ctx, t.InboxItem)
 			if err != nil {
 				return newTodoCategorySignals(t.Title, t.Project, source, repositories, fromInbox), err
 			}

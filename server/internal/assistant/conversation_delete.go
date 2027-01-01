@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -141,7 +142,7 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 			if rows == nil {
 				rows = map[string]deletedConversation{}
 			}
-			key := runtimeListID(machine, id)
+			key := archiveread.RuntimeListID(machine, id)
 			if _, ok := rows[key]; !ok {
 				rows[key] = row
 			}
@@ -153,13 +154,13 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 	for k, v := range b.rows {
 		next[k] = v
 	}
-	next[runtimeListID(machine, id)] = row
+	next[archiveread.RuntimeListID(machine, id)] = row
 	b.rows, b.loaded, b.loadedAt = next, false, time.Time{}
 }
 
 func (s *Service) deletedConversation(ctx context.Context, machine, id string) (deletedConversation, bool, error) {
 	if st, ok := s.store().(durableConversationDeletions); ok {
-		for _, alias := range s.physicalAliases(machine) {
+		for _, alias := range s.PhysicalAliases(machine) {
 			raw, found, err := st.ConversationDeletion(ctx, alias, id)
 			if err != nil {
 				return deletedConversation{}, false, err
@@ -184,8 +185,8 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 	if len(b.rows) == 0 {
 		return deletedConversation{}, false, nil
 	}
-	for _, alias := range s.physicalAliases(machine) {
-		if row, ok := lookupRuntimeListID(b.rows, alias, id); ok {
+	for _, alias := range s.PhysicalAliases(machine) {
+		if row, ok := archiveread.LookupRuntimeListID(b.rows, alias, id); ok {
 			return row, true, nil
 		}
 	}
@@ -235,7 +236,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 	if len(rows) == 0 {
 		return list
 	}
-	aliases := s.physicalAliases(machine)
+	aliases := s.PhysicalAliases(machine)
 	var seen map[string]bool
 	w := 0
 	for i := range list {
@@ -245,7 +246,7 @@ func (s *Service) deletionRows(ctx context.Context, machine string, list []proto
 			deleted bool
 		)
 		for _, alias := range aliases {
-			if r, ok := lookupRuntimeListID(rows, alias, sid); ok {
+			if r, ok := archiveread.LookupRuntimeListID(rows, alias, sid); ok {
 				r.Machine = machine
 				row, deleted = r, true
 				break
@@ -433,7 +434,7 @@ func (s *Service) searchIndex() *searchindex.Component {
 			return s.settings(ctx).MachineID
 		},
 		OwnerLines:      s.searchOwnerLines,
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		StoreDurable:    func() bool { return s.todoDB() != nil },
 	}))
 	return s.search.Load()
@@ -450,11 +451,11 @@ func (s *Service) searchDeletionLedger(ctx context.Context) func(machine, sessio
 	return func(machine, session string) bool {
 		aliases, ok := aliasesByMachine[machine]
 		if !ok {
-			aliases = s.physicalAliases(machine)
+			aliases = s.PhysicalAliases(machine)
 			aliasesByMachine[machine] = aliases
 		}
 		for _, alias := range aliases {
-			if _, found := lookupRuntimeListID(rows, alias, session); found {
+			if _, found := archiveread.LookupRuntimeListID(rows, alias, session); found {
 				return true
 			}
 		}
@@ -542,7 +543,7 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	for key, row := range b.rows {
 		next[key] = row
 	}
-	next[runtimeListID(machine, id)] = row
+	next[archiveread.RuntimeListID(machine, id)] = row
 	if err := st.PutSetting(ctx, deletedConversationsKey, next); err != nil {
 		b.mu.Unlock()
 		return err

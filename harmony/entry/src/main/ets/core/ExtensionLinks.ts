@@ -115,7 +115,7 @@ function decodeQueryComponent(raw: string): string | undefined {
 
 /**
  * Validate `persona://compose?prompt=<id>&text=<encoded>` (and compatibility scheme alias).
- * Matching `server/internal/extmgr/compose_link.go` and `web/src/lib/extension-ui.ts:composeText`:
+ * Matching `server/internal/extension/compose_link.go` and `web/src/lib/extension-ui.ts:composeText`:
  * - case-insensitive `compose` host
  * - empty or `/` path, no userinfo/port, no `#` fragment
  * - exact 2 query parameters: `prompt` and `text`
