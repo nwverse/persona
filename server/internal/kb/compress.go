@@ -629,7 +629,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 		return true
 	})
 	if written && p != nil {
-		e.indexContext(ctx, KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 		return true
 	}
 	return false
