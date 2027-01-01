@@ -1280,6 +1280,9 @@ func mergedSessionQuoteHint(base, staged *store.State, ref string) entry.Session
 	if strings.TrimSpace(out.Cwd) == "" || (entry.HasWeakTaskTodoPath(hs.Cwd) && !entry.HasWeakTaskTodoPath(out.Cwd)) {
 		out.Cwd = hs.Cwd
 	}
+	if cls, reason, ok := entry.ExplicitAutomatedSessionOverride(hb, hs); ok {
+		out.SessionClass, out.StickyBy = cls, reason
+	}
 	return out
 }
 

@@ -254,6 +254,15 @@ func isExplicitSessionOverride(reason string) bool {
 	return sr == "explicit_override" || strings.HasPrefix(sr, "explicit_override:")
 }
 
+func ExplicitAutomatedSessionOverride(prev, next SessionQuoteHint) (SessionClass, string, bool) {
+	for _, h := range []SessionQuoteHint{prev, next} {
+		if isExplicitSessionOverride(h.StickyBy) && isManagedSessionClass(h.SessionClass) {
+			return h.SessionClass, h.StickyBy, true
+		}
+	}
+	return "", "", false
+}
+
 // ResolveSessionProvenance combines persisted session metadata and current-turn input
 // into one (SessionClass, reason, managed) judgment; unknown sessions fail closed.
 func ResolveSessionProvenance(savedClass SessionClass, savedReason string, savedByPersona bool, live SessionStructuralInput, rules *SessionProvenanceRules) (SessionClass, string, bool) {
