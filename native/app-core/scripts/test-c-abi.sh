@@ -14,6 +14,7 @@
 # forwarding (12), time forms (12) and tool input clipping (21 per encoder),
 # due groups (9 per reader, join and fallback + 9 waits), attention stats and policy (4 + 11), scrolls (9 x 2 + 6),
 # filed to-do counts (11), preference scope (9), file types (2 byte probes and extension checks),
+# rewind/edit (36 eligibility decisions, 26 points, 8 branch views),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -50,8 +51,9 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/reply_language_look_colors_manifest.json" \
   "$WORK/tests/injected_star_prompt_manifest.json" "$WORK/tests/sidebar_usage_manifest.json" \
   "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json" \
-  "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json")
-# Keep the first 21 arguments stable. A missing final manifest fails before fixture I/O.
+  "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json" \
+  "$WORK/tests/rewind_edit_manifest.json")
+# Keep the first 22 arguments stable. A missing final manifest fails before fixture I/O.
 status=0
 "$OUT/c_abi_smoke" "${args[@]}" >/dev/null 2>&1 || status=$?
 [[ $status == 2 ]] || { printf 'test-c-abi: FAIL missing final manifest returned %s\n' "$status" >&2; exit 1; }

@@ -79,6 +79,7 @@ SIGNATURES = {
     "coreProjectForward": [("input", "string")],
     "coreProjectTimeRule": [("input", "string")],
     "coreProjectInputClip": [("input", "string")],
+    "coreProjectRewindEdit": [("input", "string")],
     "coreProjectDueGroups": [("input", "string")],
     "coreProjectAttentionDecay": [("input", "string")],
     "coreProjectScreenInput": [("input", "string")],

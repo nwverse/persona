@@ -282,6 +282,8 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectTimeRule(input));
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
+  hooks.coreProjectRewindEdit = displayReplay(() => typeof native.coreProjectRewindEdit === 'function',
+    (input: string): string => native.coreProjectRewindEdit(input));
   hooks.coreProjectDueGroups = displayReplay(() => typeof native.coreProjectDueGroups === 'function',
     (input: string): string => native.coreProjectDueGroups(input));
   hooks.coreProjectAttentionDecay = displayReplay(() => typeof native.coreProjectAttentionDecay === 'function',
@@ -504,6 +506,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectForward) names.push('coreProjectForward');
   if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
   if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
+  if (hooks.coreProjectRewindEdit) names.push('coreProjectRewindEdit');
   if (hooks.coreProjectDueGroups) names.push('coreProjectDueGroups');
   if (hooks.coreProjectAttentionDecay) names.push('coreProjectAttentionDecay');
   if (hooks.coreProjectScreenInput) names.push('coreProjectScreenInput');

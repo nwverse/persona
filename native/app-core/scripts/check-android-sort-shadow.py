@@ -75,6 +75,8 @@ SHADOW_SYMBOLS = {
     "persona_core_project_time_rule": "relative time C replay",
     "Java_persona_core_rustcore_NativeBridge_projectInputClip": "tool input replay",
     "persona_core_project_input_clip": "tool input C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectRewindEdit": "rewind and edit replay",
+    "persona_core_project_rewind_edit": "rewind and edit C replay",
     "Java_persona_core_rustcore_NativeBridge_projectDueGroups": "due groups replay",
     "persona_core_project_due_groups": "due groups C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAttentionDecay": "attention decay replay",

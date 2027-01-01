@@ -186,6 +186,9 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInputClip(input: String): String
 
+    /** Off-thread host/debug rewind decisions and branch views. Failure is a non-null empty string. */
+    @JvmStatic external fun projectRewindEdit(input: String): String
+
     /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
     @JvmStatic external fun projectDueGroups(input: String): String
 

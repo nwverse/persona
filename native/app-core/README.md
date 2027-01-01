@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents`, `forward` / `time_rule` / `input_clip`, `due_groups` / `attention_decay` / `screen_input`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `due_groups` / `attention_decay` / `screen_input`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -143,6 +143,7 @@ emulator results never fill the physical-device column.
 | `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares names, subjects, commands and arguments; HarmonyOS reuses validated names and labels (#52404, #52602) | No device run |
 | `reply_language` / `look_colors` | [22 replies](../../spec/fixtures/reply-language/README.md), [five PNGs](../../spec/fixtures/look-colors/README.md), malformed inputs and bounded matrices | All 27 and 66 Kotlin offers, debug/test only | All 27, independent C11 client | | All 27 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52572) | No device run |
 | `forward` / `time_rule` / `input_clip` | [12 forward operations](../../spec/fixtures/forward/README.md), [12 time forms](../../spec/fixtures/time-rule/README.md), [21 arguments per encoder](../../spec/fixtures/input-clip/README.md) and bounded matrices | All 66 under CheckJNI, debug/test only | All 66, independent C11 client | | All 66 through both the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52736) | No device run |
+| `rewind_edit` | [36 edit decisions, 26 rewind points and 8 branch views](../../spec/fixtures/rewind-edit/README.md), bounded matrices and malformed inputs | All 70 under CheckJNI, plus Kotlin edit and branch comparisons | All 70, independent C11 client | | All 70 through the helper, optional hook and TypeScript fallback | Compile and declaration checks only | No production reader switch (#52822) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
@@ -988,6 +989,49 @@ runtime SDK's `clipInput` and the actual Go `clipJSON` through a test overlay:
 cargo test --locked -p persona-core --test message_projections differential_against_web_go_and_runtime -- --ignored --nocapture
 ```
 
+## Rewind and in-place editing (#52822)
+
+For maintainers comparing native decisions offline. Pass `{operation, input}` off the UI thread. `input` is the
+normalized request in the [shared fixtures](../../spec/fixtures/rewind-edit/README.md), not a full session or a
+fixture row. Results include explicit nulls. Neither a successful projection nor a failure authorizes a mutation.
+
+- `eligibility` separates the action label from availability. An idle Assistant may have no running process;
+  a starting one is busy. With a capability record, missing `send` denies access as on Go, Apple and Android.
+  A missing `rewind` never grants Assistant access. For legacy Agent terminals only, use an explicit driver
+  behavior or the original terminal heuristic. Unknown roles grant no access; unknown activity contributes no
+  busy signal. Supply normalized source and withdrawal flags so relayed or withdrawn text is not recalled.
+  Two guest combinations outside the shared cases differ across existing readers. Like Web and Apple, Rust
+  checks guest access before ownership and hides editing for image-only input. HarmonyOS checks ownership
+  first; Kotlin and Go offer Edit as new even for guest pictures. All refuse to rewind. The boundary tests
+  pin these choices separately from the common differential.
+- `rewind_points` uses the edit decision until `rewind_any_point` is advertised. With it, an explicit `rewind`
+  is still required. Running turns need a stop, waiting messages do not, and only owner text can be restored.
+- `branch_view` takes active items, feed, detached tails and a map of loaded payloads. An unloaded selection
+  leaves the active projection intact. A loaded one always locks the composer. Only the prefix through the
+  anchor and the recorded suffix are visible. An omitted payload anchor can come from the group. An explicit
+  empty anchor starts before the first message. An unparseable timestamp disables time-based placement, not
+  explicit card anchors. Merged versions take precedence over node-local numbering; a standalone snapshot
+  without counts stays read-only with no numbered banner. The output carries IDs, not message bodies.
+
+The [manifest](tests/rewind_edit_manifest.json) pins all 70 requests by name and order. Host JNI also calls
+Kotlin's `Rewind.evaluate` on all 62 message inputs and `BranchView.resolve` on the eight snapshots. Kotlin
+has no separate any-point reader. The local [differential](tests/rewind_edit_differential.mjs) compares all
+three projections plus bounded combinations against Web and HarmonyOS. From `native/app-core` with Node.js 24
+and the locked Web packages installed:
+
+```sh
+trace_dir=$(mktemp -d)
+PERSONA_REWIND_TRACE="$trace_dir/requests.json" cargo test --locked -p persona-core --test rewind_edit differential_against_web_and_harmony -- --ignored --nocapture
+../../android/gradlew -p ../../android :core:rustcore:test -PpersonaRewindTrace="$trace_dir/requests.json"
+```
+
+The trace contains the fixture and matrix requests only. Omit both trace options to run each suite separately.
+
+`persona_core_project_rewind_edit` returns an empty buffer on failure. `NativeBridge.projectRewindEdit` returns
+an empty string, never a successful decision. Neither symbol ships in Android Release. The HarmonyOS hook
+`coreProjectRewindEdit` is optional. `projectRewindEditOrFallback` runs the caller's pure TypeScript reader
+once on an unavailable hook, native failure or rejected result. No page uses this replay.
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1391,6 +1435,7 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 `persona_core_project_reply_language` for 22 replies and `persona_core_project_look_colors` for five decoded PNGs,
 `persona_core_project_forward` for 12 operations, `persona_core_project_time_rule` for 12 forms and
 `persona_core_project_input_clip` for 21 complete documents in each encoding,
+`persona_core_project_rewind_edit` for 36 eligibility decisions, 26 rewind points and eight branch views,
 `persona_core_project_due_groups` for 54 results, `persona_core_project_attention_decay` for 15 results and
 `persona_core_project_screen_input` for 24 results,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
@@ -1430,7 +1475,7 @@ Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
 file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
-injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, forwarding, relative
+injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, rewind/edit, forwarding, relative
 time, tool input clipping, filed to-do counts, preference scope, raw file probes, extension checks, due groups,
 attention statistics and policy, pixel scrolls, state and
 static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the
@@ -1714,7 +1759,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectPermissionTitle`, `coreProjectInjected`, `coreProjectStarPrompt`, `coreProjectModelNames`,
 `coreProjectFileKinds`, `coreProjectToolNames`, `coreProjectReplyLanguage`, `coreProjectLookColors`,
 `coreProjectNavigation`, `coreProjectUsageWindows`, `coreProjectAgentNames`,
-`coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`,
+`coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`, `coreProjectRewindEdit`,
 `coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,

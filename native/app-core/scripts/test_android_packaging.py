@@ -129,6 +129,7 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectForward', 'persona_core_project_forward',
                                'Java_persona_core_rustcore_NativeBridge_projectTimeRule', 'persona_core_project_time_rule',
                                'Java_persona_core_rustcore_NativeBridge_projectInputClip', 'persona_core_project_input_clip',
+                               'Java_persona_core_rustcore_NativeBridge_projectRewindEdit', 'persona_core_project_rewind_edit',
                                'Java_persona_core_rustcore_NativeBridge_projectDueGroups', 'persona_core_project_due_groups',
                                'Java_persona_core_rustcore_NativeBridge_projectAttentionDecay', 'persona_core_project_attention_decay',
                                'Java_persona_core_rustcore_NativeBridge_projectScreenInput', 'persona_core_project_screen_input',
