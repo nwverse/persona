@@ -12,14 +12,16 @@ type handoffLeader func(context.Context) string
 // Allows keeps the original explicit-source grant unless a direction was
 // needed. A rejected direction must never degrade into an unscoped read, and
 // unchanged is false once the todo no longer names the source it started with.
-func (live handoffLeader) Allows(ctx context.Context, unchanged, required bool, explicit, saved, resolved string) bool {
+// crossProject lets a projectless task use the same all-shared-project scope as
+// active worker search; source/owner/space checks in authorize still apply.
+func (live handoffLeader) Allows(ctx context.Context, unchanged, required, crossProject bool, explicit, saved, resolved string) bool {
 	if !unchanged {
 		return false
 	}
 	if required {
 		return resolved != "" && live(ctx) == resolved
 	}
-	return explicit != "" || saved != ""
+	return crossProject || explicit != "" || saved != ""
 }
 
 // HandoffLeader reads the current direction on each authorization attempt.

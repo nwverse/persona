@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,7 +66,8 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
-				if unchanged := agrees && todo.Origin == origin && todo.Project == initial.Project; !bound.Allows(ctx, unchanged, directionRequired, explicit, todo.Project, t.Project) {
+				crossProject := settings.BoolOn(s.settings(ctx).AgentMemoryCrossProject) && t.Project == ""
+				if unchanged := agrees && todo.Origin == origin && todo.Project == initial.Project; !bound.Allows(ctx, unchanged, directionRequired, crossProject, explicit, todo.Project, t.Project) {
 					return trace.Deny("binding_changed")
 				}
 			}
@@ -75,7 +77,9 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			return trace.Source(known && owner) && trace.Owner(s.notOwnerSession(ctx, machine, origin)) &&
 				trace.Space(s.conversationSpace(ctx, origin)) && trace.Role(t.OwnerStarted && explicit != "" || s.isMain(ctx, origin) || s.isLeader(ctx, origin))
 		}
-		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces)).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
+		a.Entries, recheck = kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithWorkerCrossProjectSearch(func(ctx context.Context) bool {
+			return settings.BoolOn(s.settings(ctx).AgentMemoryCrossProject)
+		})).PrepareTaskHandoff(ctx, trace, local, t.Title, t.Goal, t.Project, f.MemoryLang, authorize)
 	}
 	a.dispatch = memoryapp.NewDispatch(a.Entries, local, answerLanguage(s.hello(ctx).Locale), recheck).WithTodoStateIf(f.MemoryCheck, memoryapp.TodoStateLookup(s.store(), s.location))
 	a.project = t.Project

@@ -209,7 +209,7 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 	if versioned {
 		generation = source.MemorySourcesGeneration()
 	}
-	scope := workerScope{project: project}
+	scope := workerScope{project: project, all: project == "" && c.crossProjectSearch(ctx)}
 	entries, ok := c.readSharedFacts(ctx, query, scope)
 	if !ok || !authorize(ctx) || project != "" && !workerProject(e, project) || ctx.Err() != nil {
 		switch {
