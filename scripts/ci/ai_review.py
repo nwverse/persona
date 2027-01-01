@@ -41,6 +41,7 @@ FINGERPRINT_RE = re.compile(r"<!--\s*personaside-bot:fp:([0-9a-fA-F]{12,64})\s*-
 CHECK_RUN_NAME = "MA Review"
 BOT_LOGINS = frozenset({"personaside-bot", "personaside-bot[bot]"})
 DEFAULT_SKIP_LABEL = "ma-skip"
+DEFAULT_ARK_BETA_HEADER = "agentic-2026-06-01"
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 720.0
 DEFAULT_MAX_ANNOTATIONS = 50
@@ -86,6 +87,7 @@ class ReviewConfig:
     agent_byok: str
     agent_deepseek: str
     byok_model_key: str
+    ark_beta_header: str = DEFAULT_ARK_BETA_HEADER
     skip_label: str = DEFAULT_SKIP_LABEL
     github_api_base: str = "https://api.github.com"
     poll_timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS
@@ -182,6 +184,20 @@ def create_github_app_jwt(
             pass
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects so credentials are never forwarded across origins."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _urlopen_no_redirect(req: urllib.request.Request, timeout: float = 60.0):
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
 def http_request(
     method: str,
     url: str,
@@ -194,7 +210,7 @@ def http_request(
     accept_text: bool = False,
     secrets_to_mask: tuple[str, ...] = (),
 ) -> tuple[int, Any]:
-    """Perform an HTTP request, retrying only safe/idempotent methods unless explicitly allowed."""
+    """Perform an HTTP request without following redirects, retrying only safe/idempotent methods."""
     req_headers = dict(headers or {})
     data: bytes | None = None
     if isinstance(body, dict):
@@ -213,7 +229,7 @@ def http_request(
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(url, data=data, headers=req_headers, method=upper_method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen_no_redirect(req, timeout=timeout) as resp:
                 raw = resp.read()
                 status = getattr(resp, "status", 200)
                 if accept_text:
@@ -347,15 +363,42 @@ class GitHubAppClient:
     def get_pull_request(self, pr_number: int) -> dict[str, Any]:
         return self.rest("GET", f"repos/{self.repo}/pulls/{pr_number}")
 
-    def get_merge_base(self, base_sha: str, head_sha: str, *, pr_number: int | None = None) -> str:
-        """Resolve the actual merge-base SHA between base_sha and head_sha via GitHub Compare API."""
-        data = self.rest("GET", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
-        merge_base = str(((data.get("merge_base_commit") or {}).get("sha")) or "")
-        if not SHA_RE.match(merge_base):
-            raise ReviewError(
-                f"GitHub compare {base_sha[:12]}...{head_sha[:12]} did not return a valid merge_base_commit SHA"
-            )
-        return merge_base
+    def get_merge_base(
+        self,
+        base_sha: str,
+        head_sha: str,
+        *,
+        head_owner: str | None = None,
+        pr_number: int | None = None,
+    ) -> str:
+        """Resolve the actual merge-base SHA via GitHub Compare API, handling cross-repo fork PRs.
+
+        For fork PRs, GitHub Compare accepts `<base_sha>...<fork_owner>:<head_sha>` (as well as
+        `<base_sha>...refs/pull/<pr_number>/head` fallback) when raw `<head_sha>` is not directly
+        resolvable in the base repository.
+        """
+        candidates = [head_sha]
+        if head_owner and head_owner.lower() != self.owner.lower():
+            candidates.insert(0, f"{head_owner}:{head_sha}")
+        if pr_number is not None and pr_number > 0:
+            candidates.append(f"refs/pull/{pr_number}/head")
+
+        last_err: Exception | None = None
+        for head_spec in candidates:
+            encoded_spec = urllib.parse.quote(f"{base_sha}...{head_spec}", safe=".:/")
+            try:
+                data = self.rest("GET", f"repos/{self.repo}/compare/{encoded_spec}")
+            except ReviewError as err:
+                last_err = err
+                if "HTTP 404" in str(err):
+                    continue
+                raise
+            merge_base = str(((data.get("merge_base_commit") or {}).get("sha")) or "")
+            if SHA_RE.match(merge_base):
+                return merge_base
+        raise last_err or ReviewError(
+            f"GitHub compare {base_sha[:12]}...{head_sha[:12]} did not return a valid merge_base_commit SHA"
+        )
 
     def get_pull_request_diff(self, pr_number: int) -> str:
         return str(
@@ -511,11 +554,13 @@ class ArkClient:
         api_key: str,
         *,
         byok_model_key: str = "",
+        beta_header: str = DEFAULT_ARK_BETA_HEADER,
         request_fn: Callable[..., tuple[int, Any]] = http_request,
     ):
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._byok_model_key = byok_model_key
+        self._beta_header = beta_header.strip()
         self._request = request_fn
 
     def _headers(self, *, use_byok: bool = False) -> dict[str, str]:
@@ -523,6 +568,8 @@ class ArkClient:
             "Authorization": f"Bearer {self._api_key}",
             "User-Agent": "personaside-bot-ai-review",
         }
+        if self._beta_header:
+            headers["X-Ark-Beta"] = self._beta_header
         if use_byok and self._byok_model_key:
             headers["X-User-Model-Header-Authorization"] = f"Bearer {self._byok_model_key}"
         return headers
@@ -674,9 +721,16 @@ class ArkClient:
         timeout_seconds: float = DEFAULT_POLL_TIMEOUT_SECONDS,
         interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     ) -> dict[str, Any]:
+        """Poll until the submitted user turn has actually executed and settled.
+
+        Per `integrations/managed-agents/lib/map.js`, a `user.message` event before
+        `session.status_running` means the turn was accepted but has not started yet. Never exit
+        early on a fixed idle grace period before observing either `session.status_running`, an
+        `agent.message`, or a terminal `session.status_idle` / `session.status_terminated` event
+        after the latest `user.message`.
+        """
         deadline = time.monotonic() + timeout_seconds
         seen_running = False
-        start_time = time.monotonic()
         while time.monotonic() < deadline:
             session = self.get_session(session_id)
             status = str(session.get("status") or "").lower()
@@ -685,12 +739,15 @@ class ArkClient:
             elif status in TERMINAL_ERROR_STATUSES:
                 raise ReviewError(f"Ark session {session_id} ended with status={status}")
             elif status:
-                # Immediately after POST /events, status can briefly still read "idle" before switching to
-                # "running". Check whether an agent.message has already landed before accepting idle.
-                if seen_running or (time.monotonic() - start_time) >= max(interval_seconds * 2, 10.0):
+                events = self.list_events(session_id, order="desc", limit=20)
+                turn_state = _infer_turn_completion_from_desc_events(events)
+                if turn_state == "terminated":
+                    raise ReviewError(f"Ark session {session_id} terminated before producing a review")
+                if turn_state == "done":
                     return session
-                events = self.list_events(session_id, order="desc", limit=10)
-                if any(ev.get("type") == "agent.message" for ev in events):
+                if turn_state == "working":
+                    seen_running = True
+                elif seen_running and any(ev.get("type") == "agent.message" for ev in events):
                     return session
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -733,6 +790,34 @@ class ArkClient:
         except Exception as err:  # noqa: BLE001 - best-effort cleanup in finally
             if "HTTP 404" not in str(err):
                 log(f"Warning: failed to archive Ark session {session_id}: {err}", *self._secrets())
+
+
+def _infer_turn_completion_from_desc_events(events: list[dict[str, Any]]) -> str:
+    """Inspect newest-first session events since the latest `user.message` and classify turn state.
+
+    Returns one of:
+    - "done": an `agent.message` or `session.status_idle` (not `requires_action`) landed after the latest `user.message`.
+    - "working": the latest `user.message` is queued/running (no completion event after it yet).
+    - "terminated": a `session.status_terminated` landed after the latest `user.message`.
+    - "unknown": no relevant events observed yet.
+    """
+    saw_agent_message = False
+    for event in events:
+        etype = event.get("type")
+        if etype == "user.message":
+            return "done" if saw_agent_message else "working"
+        if etype == "session.status_terminated":
+            return "terminated"
+        if etype in ("session.status_running", "session.status_rescheduled"):
+            return "working"
+        if etype == "session.status_idle":
+            stop_reason = event.get("stop_reason") if isinstance(event.get("stop_reason"), dict) else {}
+            if stop_reason.get("type") == "requires_action":
+                return "working"
+            return "done"
+        if etype == "agent.message":
+            saw_agent_message = True
+    return "done" if saw_agent_message else "unknown"
 
 
 def select_agent(pr_number: int, agent_byok: str, agent_deepseek: str) -> tuple[str, bool]:
@@ -1357,7 +1442,7 @@ def render_summary_comment(
     if conclusion == "success":
         verdict_badge = "✅ **Pass** — patch looks correct"
     elif conclusion == "neutral":
-        verdict_badge = "ℹ️ **Inconclusive** — unanchored blocking finding(s) discarded; manual check advised"
+        verdict_badge = "ℹ️ **Inconclusive** — no actionable P0/P1 blocking finding confirmed; manual check advised"
     else:
         verdict_badge = "⚠️ **Action Required** — blocking issues found"
 
@@ -1452,6 +1537,7 @@ def build_private_repo_bundle(
     head_sha: str,
     token: str,
     *,
+    pr_number: int | None = None,
     merge_base_sha: str | None = None,
     remote_url: str | None = None,
     max_bytes: int = DEFAULT_BUNDLE_MAX_BYTES,
@@ -1461,12 +1547,12 @@ def build_private_repo_bundle(
     `git bundle create` cannot preserve shallow boundaries (`--depth=N`), so fetching a shallow
     history directly into a bundle fails with `did not send all necessary objects` when unpacked
     into an empty repository. Instead, we fetch only the exact `merge_base_sha` (falling back to
-    resolving `git merge-base` locally when not supplied, or `base_sha` if linear) and `head_sha`
-    trees, synthesize a clean self-contained two-commit history (`refs/review/base` as a root
-    commit with the merge-base tree, and `refs/review/head` as its child commit with `head_sha`'s
-    exact tree), and optionally also package `refs/review/target-base` when `base_sha` has
-    advanced past `merge_base_sha` so trusted review guides can always be read from the latest
-    trusted target base while `refs/review/base..refs/review/head` stays strictly the PR diff.
+    resolving `git merge-base` locally when not supplied, or `base_sha` if linear) and the PR
+    head (using `pull/<pr_number>/head` when `pr_number` is supplied so cross-repository fork PR
+    heads resolve reliably, then verifying the fetched commit matches `head_sha`), synthesize a
+    clean self-contained history (`refs/review/base` as a root commit with the merge-base tree,
+    `refs/review/head` as its child commit with `head_sha`'s exact tree, and
+    `refs/review/target-base` with the latest trusted base tree for reading review guides).
 
     Uses HTTP Basic auth passed via `GIT_CONFIG_*` env vars (never stored in git config, remote
     URLs, or argv) and never checks out or executes any file from the PR.
@@ -1478,6 +1564,7 @@ def build_private_repo_bundle(
     basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
     auth_header = f"AUTHORIZATION: basic {basic}"
     source_url = remote_url or f"https://github.com/{repo}.git"
+    head_fetch_ref = f"refs/pull/{pr_number}/head" if (pr_number is not None and pr_number > 0) else head_sha
 
     with tempfile.TemporaryDirectory(prefix="ai-review-bundle-") as tmp:
         repo_dir = Path(tmp) / "bare.git"
@@ -1529,9 +1616,14 @@ def build_private_repo_bundle(
                 "--filter=blob:none",
                 source_url,
                 f"{base_sha}:refs/fetched/target_base",
-                f"{head_sha}:refs/fetched/head",
+                f"+{head_fetch_ref}:refs/fetched/head",
                 with_auth=True,
             )
+            fetched_head = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/head")
+            if fetched_head != head_sha:
+                raise ReviewSkipped(
+                    f"PR head moved during bundle fetch (expected {head_sha[:12]}, got {fetched_head[:12]})"
+                )
             effective_merge_base = run_git(
                 "-C",
                 str(repo_dir),
@@ -1544,7 +1636,7 @@ def build_private_repo_bundle(
             # Now materialize trees/blobs for merge-base, target-base, and head.
             fetch_specs = [
                 f"{effective_merge_base}:refs/fetched/base",
-                f"{head_sha}:refs/fetched/head",
+                f"+{head_fetch_ref}:refs/fetched/head",
             ]
             if base_sha != effective_merge_base:
                 fetch_specs.append(f"{base_sha}:refs/fetched/target_base")
@@ -1561,7 +1653,7 @@ def build_private_repo_bundle(
         else:
             fetch_specs = [
                 f"{effective_merge_base}:refs/fetched/base",
-                f"{head_sha}:refs/fetched/head",
+                f"+{head_fetch_ref}:refs/fetched/head",
             ]
             if base_sha != effective_merge_base:
                 fetch_specs.append(f"{base_sha}:refs/fetched/target_base")
@@ -1574,6 +1666,12 @@ def build_private_repo_bundle(
                 source_url,
                 *fetch_specs,
                 with_auth=True,
+            )
+
+        fetched_head = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/head")
+        if fetched_head != head_sha:
+            raise ReviewSkipped(
+                f"PR head moved during bundle fetch (expected {head_sha[:12]}, got {fetched_head[:12]})"
             )
 
         base_tree = run_git("-C", str(repo_dir), "rev-parse", "refs/fetched/base^{tree}")
@@ -1661,15 +1759,15 @@ def build_review_prompt(
         )
     else:
         base_ref = guide_sha
-        fetch_shas = [base_sha, head_sha]
+        fetch_specs = [base_sha, f"+refs/pull/{pr_number}/head:refs/review/head"]
         if guide_sha != base_sha:
-            fetch_shas.append(guide_sha)
+            fetch_specs.append(guide_sha)
         fetch_instructions = (
             f"Clone and inspect the public repository `https://github.com/{repo}.git` strictly read-only:\n"
             "```bash\n"
             f"git clone --filter=blob:none --no-checkout --no-tags https://github.com/{repo}.git /workspace/repo\n"
             "cd /workspace/repo\n"
-            f"git fetch --no-tags --depth=1 origin {' '.join(fetch_shas)}\n"
+            f"git fetch --no-tags --depth=1 origin {' '.join(fetch_specs)}\n"
             f"git checkout -q --detach {head_sha}\n"
             "```\n"
             f"Then inspect the exact PR diff between merge-base `{base_sha}` and head `{head_sha}` "
@@ -1816,14 +1914,21 @@ def publish_review_outputs(
     )
     unanchored_blocking = [f for f in discarded_unanchored if f.priority in (0, 1)]
     effective_has_blocking = any(f.priority in (0, 1) for f in eligible_findings)
+    # P2/P3 findings are strictly non-blocking per REVIEW.md:25-26. If the model reports
+    # "patch is incorrect" with zero P0/P1 findings (neither eligible nor unanchored), treat
+    # the review as inconclusive (`neutral`) rather than turning P2/P3 into a merge blocker or
+    # falsely passing/clearing prior change requests.
+    inconsistent_no_blocking = (
+        not effective_has_blocking
+        and not unanchored_blocking
+        and review.overall_correctness == "patch is incorrect"
+    )
     if effective_has_blocking:
         effective_correctness = "patch is incorrect"
-    elif unanchored_blocking:
-        # Unanchored blocking findings are inconsistent review output: do not block with
-        # REQUEST_CHANGES, and do NOT convert to a passing approval or dismiss prior reviews.
+    elif unanchored_blocking or inconsistent_no_blocking:
         effective_correctness = "patch is incorrect"
     else:
-        effective_correctness = review.overall_correctness
+        effective_correctness = "patch is correct"
 
     effective_review = NormalizedReview(
         summary=review.summary,
@@ -1840,8 +1945,9 @@ def publish_review_outputs(
         unresolved_bot_threads,
         hunk_right_lines=hunk_right_lines,
     )
-    if not effective_has_blocking and unanchored_blocking:
-        # Fail closed without falsely passing or blocking on unverified locations.
+    if not effective_has_blocking and (unanchored_blocking or inconsistent_no_blocking):
+        # Fail closed as neutral: never block merge on P2-only or unanchored findings, and never
+        # falsely pass or dismiss prior bot change requests on an inconsistent verdict.
         conclusion = "neutral"
     else:
         conclusion = decide_check_conclusion(effective_review)
@@ -2033,9 +2139,11 @@ def run_review(
         config.ark_base_url,
         config.ark_api_key,
         byok_model_key=config.byok_model_key,
+        beta_header=config.ark_beta_header,
     )
     agent_id, use_byok = select_agent(config.pr_number, config.agent_byok, config.agent_deepseek)
     is_private = bool(((pr.get("base") or {}).get("repo") or {}).get("private"))
+    head_owner = str((((pr.get("head") or {}).get("repo") or {}).get("owner") or {}).get("login") or "")
     use_bundle = (
         config.bundle_mode == "always"
         or (config.bundle_mode == "auto" and is_private)
@@ -2044,9 +2152,14 @@ def run_review(
     uploaded_file_id: str | None = None
     session_id: str | None = None
     try:
-        # Resolve the true merge-base between pr.base.sha and pr.head.sha so advancing the base
-        # branch never makes the bundle or prompt diff reverse/include unrelated base commits.
-        review_base_sha = gh.get_merge_base(base_sha, head_sha)
+        # Resolve the true merge-base between pr.base.sha and pr.head.sha (using fork owner / PR
+        # pull ref fallback for cross-repository PRs) so advancing base never distorts the diff.
+        review_base_sha = gh.get_merge_base(
+            base_sha,
+            head_sha,
+            head_owner=head_owner or None,
+            pr_number=config.pr_number,
+        )
         resources: list[dict[str, Any]] = []
         bundle_mount_path: str | None = None
         if use_bundle:
@@ -2059,6 +2172,7 @@ def run_review(
                 base_sha,
                 head_sha,
                 gh.token,
+                pr_number=config.pr_number,
                 merge_base_sha=review_base_sha,
             )
             bundle_mount_path = f"pr-{config.pr_number}-{head_sha[:12]}.bundle"
@@ -2211,6 +2325,7 @@ def load_config_from_env(argv: list[str] | None = None) -> ReviewConfig | None:
         agent_byok=agent_byok,
         agent_deepseek=agent_deepseek,
         byok_model_key=byok_model_key,
+        ark_beta_header=os.environ.get("MA_REVIEW_ARK_BETA", DEFAULT_ARK_BETA_HEADER).strip(),
         skip_label=os.environ.get("MA_REVIEW_SKIP_LABEL", DEFAULT_SKIP_LABEL).strip(),
         github_api_base=os.environ.get("GITHUB_API_URL", "https://api.github.com").strip(),
         poll_timeout_seconds=float(os.environ.get("MA_REVIEW_POLL_TIMEOUT_SECONDS", str(DEFAULT_POLL_TIMEOUT_SECONDS))),
