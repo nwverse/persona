@@ -3070,10 +3070,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/secgate/tools/prepare.go).
 			CLIs map[string]string `json:"clis"`
 			// PluginSkills are the hub's plugins' skills (nil from a hub without plugins: those kept stay).
-			PluginSkills      []assistantskills.PluginSkill `json:"plugin_skills"`
-			WorkspaceBaseline string                        `json:"workspace_baseline,omitempty"`
-			WorkspaceRules    map[string]string             `json:"workspace_rules,omitempty"`
-			WorkspaceLanguage string                        `json:"workspace_language,omitempty"`
+			PluginSkills []assistantskills.PluginSkill `json:"plugin_skills"`
+			nodeproto.WorkspaceInstructions
 			// DenyDirs are the directories (relative to HOME, as Dir) of the tracks the assistant's other
 			// conversations' Read and Edit are denied, each with its track's slug (nodeproto.DenyDirs, healthdeny.go);
 			// nil from a manager that does not send them: the list kept stays.

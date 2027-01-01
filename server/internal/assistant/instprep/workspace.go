@@ -2,7 +2,6 @@ package instprep
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"time"
 
@@ -17,20 +16,19 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// Plugins keeps legacy inline instructions separate from opt-in skill excerpts.
-type Plugins struct {
-	Instructions      string                                    `json:"instructions"`
-	InstructionBlocks []assistantwire.ExtensionInstructionBlock `json:"instruction_blocks"`
-	Skills            json.RawMessage                           `json:"skills"`
+// Workspace scopes one preparation to the directory shared by its readers.
+// A zero workspace has no discovered tools or approved skill excerpts.
+type Workspace struct {
+	space, language string
+	binding         exttools.SpaceBinding
+	private         bool
+	connectors      []string
+	tools           []string
+	visibility      assistantwire.ToolVisibilityDecision
 }
 
-type Workspace struct {
-	Space, Language string
-	Binding         exttools.SpaceBinding
-	Private         bool
-	Connectors      []string
-	Tools           []string
-	visibility      assistantwire.ToolVisibilityDecision
+func NewWorkspace(space, language string, connectors []string, binding exttools.SpaceBinding, private bool) Workspace {
+	return Workspace{space: space, language: language, connectors: connectors, binding: binding, private: private}
 }
 
 // Discover intersects the live catalog with the policies of the readers of
@@ -38,22 +36,22 @@ type Workspace struct {
 // can likewise have a lead. No single session's grant may enlarge that set.
 func (w *Workspace) Discover(ctx context.Context, catalog func(context.Context, bool) []proto.Tool,
 	ext exttools.Provider, folding bool, sensitive string, policy *assistantwire.ToolVisibilityPolicies, known bool,
-	sessions []proto.Session, machine string, canonical func(string) string) {
-	w.Tools = nil
+	sessions []proto.Session, machine string, canonical func(string) string) []string {
+	w.tools = nil
 	w.visibility = assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityFailClosed}
 	if !known || policy == nil {
-		return
+		return nil
 	}
 	var session string
 	if len(sessions) > 0 {
 		session = sessions[0].SessionID
 	}
-	scope := connector.WithSpaceToolCallScope(ctx, true, w.Space, true, false, session, w.Binding)
+	scope := connector.WithSpaceToolCallScope(ctx, true, w.space, true, false, session, w.binding)
 	tools := catalog(scope, true)
-	call := exttools.NewSpaceCall(true, w.Space, true, session, false, false)
-	tools = exttools.FilterSpaceTools(ctx, tools, ext, call, w.Binding)
+	call := exttools.NewSpaceCall(true, w.space, true, session, false, false)
+	tools = exttools.FilterSpaceTools(ctx, tools, ext, call, w.binding)
 	role, scene := assistantwire.ToolRoleMain, toolfold.SceneMain
-	if w.Space != "" {
+	if w.space != "" {
 		role, scene = assistantwire.ToolRoleOrdinary, toolfold.SceneSpace
 	}
 	now := time.Now()
@@ -72,23 +70,24 @@ func (w *Workspace) Discover(ctx context.Context, catalog func(context.Context, 
 		tools = foldadapt.FilterBaseline(tools, scene, sensitive, sensitivity, decision.Allowlist)
 		tools = foldadapt.FilterBaseline(tools, toolfold.SceneLeader, sensitive, sensitivity, decision.Allowlist)
 	}
-	w.Tools = foldadapt.Names(tools)
+	w.tools = foldadapt.Names(tools)
+	return slices.Clone(w.tools)
 }
 
 // Assemble gives every runtime and fallback the same shared baseline. Only
 // the main directory may include package instructions, data or guide indexes.
-func (w Workspace) Assemble(mode string, plugins Plugins, full, work, views string, other nodeproto.AssistantInstructionVariants) VariantOutputs {
+func (w Workspace) Assemble(mode string, plugins assistantwire.WorkspacePlugins, full, work, views string, other nodeproto.AssistantInstructionVariants) VariantOutputs {
 	var ext PreparedExtensions
-	if w.Space == "" {
+	if w.space == "" {
 		ext = PrepareExtensionInstructions(mode, plugins.Instructions, plugins.InstructionBlocks)
 	}
-	shared := prompts.RenderWorkspaceRules(w.Language, w.Tools)
+	shared := prompts.RenderWorkspaceRules(w.language, w.tools)
 	ext.inlineText += shared
 	ext.claudeText += shared
 	ext.agentsText += shared
 	out := AssembleVariants(NewVariantInputs(full, work, views, other, true, ext))
 	out.guidesDigest = ext.GuidesDigest()
-	out.language, out.baseline = w.Language, shared
+	out.language, out.baseline = w.language, shared
 	out.digests, out.files, out.approved = w.skillInventory(plugins.Skills)
 	return out
 }
@@ -123,15 +122,15 @@ func (o VariantOutputs) AddParams(params map[string]any, features nodeproto.Work
 }
 
 func (w Workspace) admits(r *assistantwire.SkillRule) bool {
-	if w.Private || r == nil || r.Source == "" || (r.Tool == "") == (r.Command == "") {
+	if w.private || r == nil || r.Source == "" || (r.Tool == "") == (r.Command == "") {
 		return false
 	}
 	if r.Tool != "" {
-		return slices.Contains(w.Tools, r.Tool)
+		return slices.Contains(w.tools, r.Tool)
 	}
 	name := r.GateTool
 	if name == "" {
 		name = r.Command
 	}
-	return w.visibility.Allows(name) && (r.Connector == "" || slices.Contains(w.Connectors, r.Connector))
+	return w.visibility.Allows(name) && (r.Connector == "" || slices.Contains(w.connectors, r.Connector))
 }

@@ -21,16 +21,16 @@ func (workspaceOwner) ExtensionAssistantTool(name string) bool { return name == 
 
 func TestWorkspaceVisibilityAndRevocation(t *testing.T) {
 	p := &assistantwire.ToolVisibilityPolicies{Roles: map[assistantwire.ToolVisibilityRole]assistantwire.ToolVisibilityRule{}}
-	plugins := Plugins{Skills: json.RawMessage(`[
+	plugins := assistantwire.WorkspacePlugins{Skills: json.RawMessage(`[
 		{"plugin":"example","name":"search","digest":"d1","operating_rule":{"tool":"example_lookup","source":"first"}},
 		{"plugin":"example-chat","name":"chat","digest":"d2","operating_rule":{"command":"chat","gate_tool":"chat_read","connector":"messages","source":"second"}}
 	]`)}
-	w := Workspace{Language: "en", Connectors: []string{"messages"}}
+	w := NewWorkspace("", "en", []string{"messages"}, exttools.SpaceBinding{}, false)
 	run := func(known bool, want ...string) string {
 		t.Helper()
 		w.Discover(t.Context(), func(ctx context.Context, assistant bool) []proto.Tool {
 			space, resolved, _, guest, marked := connector.ToolCallSpaceOf(ctx)
-			if !assistant || !marked || !resolved || guest || space != w.Space {
+			if !assistant || !marked || !resolved || guest || space != w.space {
 				t.Fatalf("wrong scope %q", space)
 			}
 			return []proto.Tool{{Name: "example_lookup"}, {Name: "kb_search"}, {Name: "mail_send"}}
@@ -38,7 +38,20 @@ func TestWorkspaceVisibilityAndRevocation(t *testing.T) {
 		out := w.Assemble("", plugins, "base", "", "", nodeproto.AssistantInstructionVariants{})
 		params := map[string]any{}
 		out.AddParams(params, nodeproto.WorkGuideFeatures{})
-		got, _ := params["workspace_rules"].(map[string]string)
+		encoded, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var received struct {
+			nodeproto.WorkspaceInstructions
+		}
+		if err := json.Unmarshal(encoded, &received); err != nil {
+			t.Fatal(err)
+		}
+		got := received.WorkspaceRules
+		if received.WorkspaceBaseline == "" || len(want) != 0 && received.WorkspaceLanguage != "en" {
+			t.Fatal("workspace metadata lost in prepare")
+		}
 		if len(got) != len(want) {
 			t.Fatalf("approved %v, want %v", got, want)
 		}
@@ -55,23 +68,23 @@ func TestWorkspaceVisibilityAndRevocation(t *testing.T) {
 	}
 	initial := run(true, "search", "chat")
 	p.Roles[assistantwire.ToolRoleLeader] = assistantwire.ToolVisibilityRule{Denylist: []string{"example_lookup", "mail_send"}}
-	if run(true, "chat") == initial || slices.Contains(w.Tools, "mail_send") {
+	if run(true, "chat") == initial || slices.Contains(w.tools, "mail_send") {
 		t.Fatal("leader restriction ignored")
 	}
-	w.Space = "one"
+	w.space = "one"
 	delete(p.Roles, assistantwire.ToolRoleLeader)
 	run(true, "chat")
 	p.Sessions = []assistantwire.SessionToolVisibility{{AgentRef: wireids.AgentRef{Machine: "computer", Session: "lead"}, ToolVisibilityRule: assistantwire.ToolVisibilityRule{Denylist: []string{"chat_read"}}}}
 	run(true)
 	p.Sessions = nil
-	w.Connectors = nil
+	w.connectors = nil
 	run(true)
-	w.Connectors = []string{"messages"}
-	w.Private = true
+	w.connectors = []string{"messages"}
+	w.private = true
 	run(true)
-	w.Private = false
+	w.private = false
 	run(false)
-	w.Space = ""
+	w.space = ""
 	if run(true, "search", "chat") != initial {
 		t.Fatal("switch back failed")
 	}
@@ -79,9 +92,9 @@ func TestWorkspaceVisibilityAndRevocation(t *testing.T) {
 
 func TestWorkspaceMainAndSpaceVariants(t *testing.T) {
 	private := strings.Repeat("Main inbox and resumption policy. ", 24)
-	plugins := Plugins{Instructions: private, InstructionBlocks: []assistantwire.ExtensionInstructionBlock{{Extension: "sample", Content: private, Body: private}}}
+	plugins := assistantwire.WorkspacePlugins{Instructions: private, InstructionBlocks: []assistantwire.ExtensionInstructionBlock{{Extension: "sample", Content: private, Body: private}}}
 	for _, space := range []string{"", "one", "two", "health"} {
-		w := Workspace{Space: space, Language: "en", Tools: []string{"kb_get", "kb_search"}}
+		w := Workspace{space: space, language: "en", tools: []string{"kb_get", "kb_search"}}
 		out := w.Assemble("indexed", plugins, "full", "work", "views", nodeproto.AssistantInstructionVariants{Full: "other", WorkGuide: "other work", Views: "other views"})
 		for _, content := range []string{out.ClaudeMD(), out.WorkGuideMD(), out.ViewsGuideMD(), out.NonClaude().Full, out.NonClaude().WorkGuide, out.NonClaude().Views} {
 			if strings.Contains(content, private) != (space == "") || strings.Count(content, "meeting transcript") != 1 {

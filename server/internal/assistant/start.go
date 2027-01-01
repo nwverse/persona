@@ -23,6 +23,7 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -176,28 +177,28 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	if err := s.appCall(ctx, AppConnectors, ConnectorsSignedIn, map[string]any{}, &conns); err != nil {
 		return "", false, err
 	}
-	var plugins instprep.Plugins
+	var plugins assistantwire.WorkspacePlugins
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
 	var own, onDemand, viewsGuide, supervisionRef, promptProfile string
 	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
-	workspace := instprep.Workspace{Space: space, Language: string(s.lang(ctx)), Connectors: conns.Connectors}
+	var binding exttools.SpaceBinding
 	if space != "" {
-		workspace.Binding, _ = s.spaceExtensionBinding(ctx, space)
-		workspace.Private = s.trackPolicy(ctx, space).HidesFromExtensions()
+		binding, _ = s.spaceExtensionBinding(ctx, space)
 	}
+	workspace := instprep.NewWorkspace(space, string(s.lang(ctx)), conns.Connectors, binding, s.trackPolicy(ctx, space).HidesFromExtensions())
 	policy, known := s.toolVisibilityPolicies(ctx)
 	var readers []proto.Session
-	if workspace.Binding.Valid() || policy != nil && len(policy.Sessions) > 0 {
+	if binding.Valid() || policy != nil && len(policy.Sessions) > 0 {
 		readers, _ = s.nodeSessionsWhere(machine, func(c *proto.Session) bool {
 			return c.Assistant && !c.Archived && c.SessionID != "" && runSpace(*c) == space
 		})
 	}
-	workspace.Discover(ctx, s.mcpTools, s.ext, settings.Tools.Folds(), settings.Tools.SensitiveMode(), policy, known, readers, machine, s.canonical)
+	toolNames := workspace.Discover(ctx, s.mcpTools, s.ext, settings.Tools.Folds(), settings.Tools.SensitiveMode(), policy, known, readers, machine, s.canonical)
 	if tmpl == trackTemplateAssistant {
-		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings, workspace.Tools)
+		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings, toolNames)
 		workGuide := settings.Prompt.WorkGuide() || d.Direct // the direct instructions leave the rest to the persona-work skill
 		variants := instprep.RenderInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
