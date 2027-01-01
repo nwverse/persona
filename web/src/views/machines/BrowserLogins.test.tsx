@@ -6,10 +6,23 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // api() reads the token from localStorage, which this jsdom has none of
+const fake = vi.hoisted(() => ({ machines: [] as Machine[] }));
 vi.hoisted(() => {
   const kept = new Map<string, string>();
-  const g = globalThis as unknown as { localStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> };
+  const g = globalThis as unknown as {
+    localStorage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    matchMedia: () => { matches: boolean; addEventListener: () => void; removeEventListener: () => void };
+  };
   g.localStorage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
+  g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+});
+vi.mock("../../lib/store", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../lib/store")>();
+  return {
+    ...real,
+    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T) =>
+      select({ ...real.getState(), loaded: true, machines: fake.machines }),
+  };
 });
 
 const toasts = vi.hoisted(() => [] as { text: string; tone?: string }[]);
@@ -18,8 +31,13 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
   toast: (text: string, tone?: string) => void toasts.push({ text, tone }),
 }));
 
-import type { CookieSiteNow } from "../../lib/cookies";
+import type { Machine } from "../../lib/types";
+import {
+  browserCookieImportBody, browserCookiesPath, browserSigninsPath, isRemoteBrowserCookieProfile, parseBrowserSigninsHash,
+  type CookieSiteNow,
+} from "../../lib/cookies";
 import { BrowserLogins } from "./BrowserLogins";
+import { MachineDetail } from "./MachineDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,8 +62,9 @@ function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
 
 let host: HTMLDivElement;
 let root: Root;
+let scrollIntoView: ReturnType<typeof vi.fn>;
 const flush = async () => {
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const settle = async () => {
   await act(async () => { await new Promise((r) => setTimeout(r, 200)); }); // the search's settle time
@@ -64,6 +83,8 @@ const render = () => act(() => root.render(<BrowserLogins mid="mac" online />));
 beforeEach(() => {
   deletes = [];
   toasts.length = 0;
+  scrollIntoView = vi.fn();
+  Element.prototype.scrollIntoView = scrollIntoView as unknown as typeof Element.prototype.scrollIntoView;
   vi.stubGlobal("fetch", vi.fn(hub));
   host = document.createElement("div");
   document.body.append(host);
@@ -74,6 +95,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   document.body.innerHTML = "";
+  window.history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
 });
 
@@ -629,5 +651,137 @@ describe("BrowserLogins remote browser profiles", () => {
     await flush();
     expect(host.querySelector("select[data-browser-logins-profile-select]")).toBeTruthy();
     expect(listed()).toEqual(["core.example"]);
+  });
+});
+
+describe("browser cookie profiles", () => {
+  it("keeps the assistant browser on the legacy route and sends remote profiles to the profiles route", () => {
+    expect(browserCookiesPath("mac", "")).toBe("/machines/mac/browser/cookies");
+    expect(browserCookiesPath("mac", "remote_strict")).toBe("/machines/mac/browser/profiles/remote_strict/cookies");
+    expect(browserCookiesPath("mac", "remote_private_allowed")).toBe("/machines/mac/browser/profiles/remote_private_allowed/cookies");
+    expect(browserCookiesPath("my mac", "remote_strict")).toBe("/machines/my%20mac/browser/profiles/remote_strict/cookies");
+  });
+
+  it("omits the profile in the assistant import body and names it for remote profiles", () => {
+    const cookies = [{ name: "sid", value: "v", domain: "example.com" }];
+    expect(browserCookieImportBody("", cookies)).toEqual({ cookies });
+    expect(browserCookieImportBody("remote_strict", cookies)).toEqual({ profile: "remote_strict", cookies });
+    expect(browserCookieImportBody("remote_private_allowed", cookies)).toEqual({ profile: "remote_private_allowed", cookies });
+  });
+
+  it("accepts only the closed remote profile set", () => {
+    expect(isRemoteBrowserCookieProfile("remote_strict")).toBe(true);
+    expect(isRemoteBrowserCookieProfile("remote_private_allowed")).toBe(true);
+    for (const bad of ["", "assistant", "remote_strict ", "REMOTE_STRICT", null, undefined, 1]) {
+      expect(isRemoteBrowserCookieProfile(bad)).toBe(false);
+    }
+  });
+
+  it("links to the machine page with a remote profile preselected and parses only that hash", () => {
+    expect(browserSigninsPath("mac", "remote_strict")).toBe("/machines/mac/management#browser-signins=remote_strict");
+    expect(browserSigninsPath("mac", "remote_private_allowed")).toBe("/machines/mac/management#browser-signins=remote_private_allowed");
+    expect(parseBrowserSigninsHash("#browser-signins=remote_strict")).toBe("remote_strict");
+    expect(parseBrowserSigninsHash("#browser-signins=remote_private_allowed")).toBe("remote_private_allowed");
+    for (const bad of ["", "#agy-accounts", "#browser-signins=", "#browser-signins=assistant", "#browser-signins=remote_strict "]) {
+      expect(parseBrowserSigninsHash(bad)).toBeUndefined();
+    }
+  });
+});
+
+describe("MachineDetail remote browser sign-ins without the assistant browser", () => {
+  type Seen = { method: string; path: string; search: string };
+  const legacyPath = "/api/v1/machines/mac/browser/cookies";
+  const strictPath = "/api/v1/machines/mac/browser/profiles/remote_strict/cookies";
+  const privatePath = "/api/v1/machines/mac/browser/profiles/remote_private_allowed/cookies";
+  const browserInfo = { enabled: true, installed: true, set_up: true, ready: true, version: "0.6.2", imported: false, analytics: "off" };
+  let seen: Seen[] = [];
+  const machineSelect = () => host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]");
+  const optionValues = () => [...(machineSelect()?.options ?? [])].map((o) => o.value);
+  function serveBrowser(browser = browserInfo) {
+    seen = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub");
+      const method = init?.method ?? "GET";
+      seen.push({ method, path: url.pathname, search: url.search });
+      if (url.pathname === strictPath) return Promise.resolve(json({ sites: [{ domain: "strict.example", count: 2 }] }));
+      if (url.pathname === privatePath) return Promise.resolve(json({ sites: [{ domain: "private.example", count: 1 }] }));
+      if (url.pathname === legacyPath) return Promise.resolve(json({ sites: [{ domain: "assistant.example", count: 1 }] }));
+      if (url.pathname === "/api/v1/machines/mac/browser") return Promise.resolve(json(browser));
+      if (url.pathname.endsWith("/launchers")) return Promise.resolve(json({ launchers: [] }));
+      if (url.pathname.includes("/execution/health")) return Promise.resolve(json({ records: [] }));
+      return Promise.resolve(json({}));
+    }));
+  }
+
+  it("mounts #browser-signins and defaults to remote_strict with only remote profiles", async () => {
+    fake.machines = [{ id: "mac", name: "Demo Mac", online: true, remote_browser_cookies: true }];
+    serveBrowser();
+    window.history.replaceState(null, "", "/machines/mac/management");
+    act(() => root.render(<MachineDetail mid="mac" subview="management" onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("#browser-signins")).not.toBeNull();
+    expect(host.querySelector('[data-testid="browser-section"]')).toBeNull();
+    expect(optionValues()).toEqual(["remote_strict", "remote_private_allowed"]);
+    expect(machineSelect()?.value).toBe("remote_strict");
+    expect(host.querySelectorAll("[data-browser-logins-site]")).toHaveLength(1);
+    expect(seen).toContainEqual({ method: "GET", path: strictPath, search: "" });
+    expect(seen.some((r) => r.path === legacyPath)).toBe(false);
+    expect(seen.some((r) => r.method === "GET" && r.path === "/api/v1/machines/mac/browser")).toBe(false);
+  });
+
+  it("opens the hash-targeted strict profile and scrolls it into view", async () => {
+    fake.machines = [{ id: "mac", name: "Demo Mac", online: true, remote_browser_cookies: true }];
+    serveBrowser();
+    window.history.replaceState(null, "", "/machines/mac/management#browser-signins=remote_strict");
+    act(() => root.render(<MachineDetail mid="mac" subview="management" onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("#browser-signins")).not.toBeNull();
+    expect(machineSelect()?.value).toBe("remote_strict");
+    expect(optionValues()).toEqual(["remote_strict", "remote_private_allowed"]);
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(seen).toContainEqual({ method: "GET", path: strictPath, search: "" });
+    expect(seen.some((r) => r.path === legacyPath)).toBe(false);
+  });
+
+  it("opens a hash-targeted private-network profile without falling back to the assistant route", async () => {
+    fake.machines = [{ id: "mac", name: "Demo Mac", online: true, remote_browser_cookies: true }];
+    serveBrowser();
+    window.history.replaceState(null, "", "/machines/mac/management#browser-signins=remote_private_allowed");
+    act(() => root.render(<MachineDetail mid="mac" subview="management" onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(machineSelect()?.value).toBe("remote_private_allowed");
+    expect(seen).toContainEqual({ method: "GET", path: privatePath, search: "" });
+    expect(seen.some((r) => r.path === legacyPath)).toBe(false);
+  });
+
+  it("hides the unavailable assistant profile when the browser exists but setup is not done", async () => {
+    fake.machines = [{ id: "mac", name: "Demo Mac", online: true, remote_browser_cookies: true, browser: { ...browserInfo, set_up: false, ready: false } }];
+    serveBrowser({ ...browserInfo, set_up: false, ready: false });
+    window.history.replaceState(null, "", "/machines/mac/management");
+    act(() => root.render(<MachineDetail mid="mac" subview="management" onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("#browser-signins")).not.toBeNull();
+    expect(optionValues()).toEqual(["remote_strict", "remote_private_allowed"]);
+    expect(machineSelect()?.value).toBe("remote_strict");
+    expect(seen).toContainEqual({ method: "GET", path: strictPath, search: "" });
+    expect(seen.some((r) => r.path === legacyPath)).toBe(false);
+  });
+
+  it("keeps all three profiles with the assistant default when the browser is set up and remote profiles exist", async () => {
+    fake.machines = [{ id: "mac", name: "Demo Mac", online: true, remote_browser_cookies: true, browser: browserInfo }];
+    serveBrowser(browserInfo);
+    window.history.replaceState(null, "", "/machines/mac/management");
+    act(() => root.render(<MachineDetail mid="mac" subview="management" onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector('[data-testid="browser-section"]')).not.toBeNull();
+    expect(optionValues()).toEqual(["", "remote_strict", "remote_private_allowed"]);
+    expect(machineSelect()?.value).toBe("");
+    expect(seen).toContainEqual({ method: "GET", path: legacyPath, search: "" });
+    expect(seen.some((r) => r.path.startsWith("/api/v1/machines/mac/browser/profiles/"))).toBe(false);
   });
 });

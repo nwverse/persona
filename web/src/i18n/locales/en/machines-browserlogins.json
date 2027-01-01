@@ -65,5 +65,7 @@
   "import_note_remote": "These go into the selected browser on this computer. Clear them here when you no longer need them.",
   "privacy_remote": "Only sites and counts are listed, never cookie contents. An imported file is read in this page, and only the sites you check go through the Persona server straight to this computer. The Persona server doesn't keep them, and the assistant can't see or export them.",
   "clear_site_body_remote": "This site is signed out in the selected browser on this computer. Your own browser is not affected.",
-  "clear_sites_body_remote": "These sites are signed out in the selected browser on this computer. Your own browser is not affected."
+  "clear_sites_body_remote": "These sites are signed out in the selected browser on this computer. Your own browser is not affected.",
+  "layout_item_preview_signins": "Preview sign-ins",
+  "layout_item_preview_signins_desc": "Open this computer's Browser sign-ins from the remote URL preview."
 }

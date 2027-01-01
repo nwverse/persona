@@ -16,6 +16,7 @@ import {
   previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize, toPage, type PickedElement, type PreviewGrant,
   type PreviewMessage, type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers, type PreviewSize,
 } from "../../lib/preview";
+import { browserSigninsPath, type RemoteBrowserCookieProfile } from "../../lib/cookies";
 import { classifyLinkURL } from "../../lib/link-routing-engine";
 import { sessionCan } from "../../lib/format";
 import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
@@ -29,11 +30,10 @@ import { Icon } from "../../ui/icons";
 import { SelectListbox } from "../../ui/SelectListbox";
 import { hasKey, t } from "../../i18n";
 import { PanelHeader } from "../../ui/PanelHeader";
-import { FILE_PREVIEW_PORT, projectFilePreviewToolbar } from "./files/file-preview-toolbar-placements";
+import { FILE_PREVIEW_PORT, FILE_PREVIEW_SIGNINS, projectFilePreviewToolbar, type ProjectedFilePreviewToolbar } from "./files/file-preview-toolbar-placements";
 import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
 import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
-import { PreviewBrowserSignins } from "./PreviewBrowserSignins";
 import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
 import {
   nodePreviewWebRTCAdvertised, PreviewRTCClient, RTC_CONNECT_TIMEOUT_MS, rtcSignalPath,
@@ -265,10 +265,11 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
   ];
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
-  const previewPortVis = useMemo(
-    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular").previewPort,
+  const previewPlacement = useMemo(
+    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
+  const previewPortVis = previewPlacement.previewPort;
   const live = phase.kind === "live" ? phase : null;
   const livePortKey = live ? previewPortKey(mid, live.port) : "";
   const liveMode: PreviewMode = live
@@ -324,8 +325,14 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
         onClose={onClose}
         actions={
           <>
-            {remoteMode && machine?.remote_browser_cookies === true && (
-              <PreviewBrowserSignins mid={mid} profile={remotePrivateAllowed ? "remote_private_allowed" : "remote_strict"} onClose={onClose} />
+            {remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSignins && (
+              <PreviewBrowserSignins
+                data-ui-placement={FILE_PREVIEW_SIGNINS}
+                projected={previewPlacement}
+                mid={mid}
+                profile={remotePrivateAllowed ? "remote_private_allowed" : "remote_strict"}
+                onClose={onClose}
+              />
             )}
             {(options.length > 0 || live) && previewPortVis !== "hidden" && (
               previewPortVis === "more" ? (
@@ -1962,6 +1969,31 @@ function Stopped({ conn, port, machineName, onRetry, onGone }: { conn: Conn; por
         <Button icon="retry" onClick={onRetry}>{t("preview.retry")}</Button>
       } />;
   }
+}
+
+/** Direct entry from the remote URL preview to the target computer's Browser sign-ins settings. */
+function PreviewBrowserSignins({ projected, mid, profile, onClose }: {
+  "data-ui-placement"?: string;
+  projected: ProjectedFilePreviewToolbar;
+  mid: string;
+  profile: RemoteBrowserCookieProfile;
+  onClose: () => void;
+}) {
+  const openSettings = () => {
+    onClose();
+    navigate(browserSigninsPath(mid, profile));
+  };
+  return projected.showPreviewSignins && (
+    <span data-ui-placement={FILE_PREVIEW_SIGNINS} className="inline-flex shrink-0 items-center">
+      <IconButton
+        data-ui-placement={FILE_PREVIEW_SIGNINS}
+        icon="lock"
+        label={t("machines-browserlogins.title")}
+        onClick={openSettings}
+        testId="preview-browser-signins"
+      />
+    </span>
+  );
 }
 
 /** A line over the page: a link it wanted to open elsewhere, a load that failed, a dialog it is waiting on. */

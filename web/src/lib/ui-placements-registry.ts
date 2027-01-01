@@ -502,7 +502,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
         "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
-        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter",
+        "core/files.preview-signins"),
       migratedHosts: [
         "web/src/views/session/files/FileView.tsx",
         "web/src/views/session/PreviewPanel.tsx",

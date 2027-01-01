@@ -65,5 +65,7 @@
   "import_note_remote": "这些登录信息会导入到这台电脑上选中的浏览器中。不再需要时可随时在此清除。",
   "privacy_remote": "仅列出网站名称和数量，不显示 cookie 内容。导入的文件会在本页面解析，只有你勾选的网站才会经 Persona 服务器直接发送至这台电脑；Persona 服务器不会保存，助手也无法查看或导出。",
   "clear_site_body_remote": "该网站将在这台电脑上选中的浏览器中退出登录，不会影响你自己的浏览器。",
-  "clear_sites_body_remote": "这些网站将在这台电脑上选中的浏览器中退出登录，不会影响你自己的浏览器。"
+  "clear_sites_body_remote": "这些网站将在这台电脑上选中的浏览器中退出登录，不会影响你自己的浏览器。",
+  "layout_item_preview_signins": "预览登录状态",
+  "layout_item_preview_signins_desc": "从远程网址预览打开此计算机的浏览器登录状态。"
 }

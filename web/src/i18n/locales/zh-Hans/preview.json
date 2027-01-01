@@ -96,6 +96,5 @@
   "transport_label": "预览方式：{transport}",
   "transport_webrtc": "实时画面",
   "transport_connecting": "正在连接…",
-  "transport_cdp": "标准画面",
-  "browser_signins": "浏览器登录"
+  "transport_cdp": "标准画面"
 }

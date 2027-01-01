@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  browserCookieImportBody, browserCookiesPath, browserSigninsPath, isRemoteBrowserCookieProfile, parseBrowserSigninsHash,
-  parseCookies, picked, siteExpired, siteList, siteOf, sitesOf, siteSummary, SITES_IN_PLACE,
-} from "./cookies";
+import { parseCookies, picked, siteExpired, siteList, siteOf, sitesOf, siteSummary, SITES_IN_PLACE } from "./cookies";
 
 describe("parseCookies", () => {
   it("reads Netscape cookies.txt, with #HttpOnly_ lines", () => {
@@ -99,39 +96,5 @@ describe("the sites on a computer's page (#5821)", () => {
     expect(siteExpired(sites[2]!, now)).toBe(true);
     expect(siteExpired(sites[1]!, now)).toBe(false);
     expect(SITES_IN_PLACE).toBe(3);
-  });
-});
-
-describe("browser cookie profiles", () => {
-  it("keeps the assistant browser on the legacy route and sends remote profiles to the profiles route", () => {
-    expect(browserCookiesPath("mac", "")).toBe("/machines/mac/browser/cookies");
-    expect(browserCookiesPath("mac", "remote_strict")).toBe("/machines/mac/browser/profiles/remote_strict/cookies");
-    expect(browserCookiesPath("mac", "remote_private_allowed")).toBe("/machines/mac/browser/profiles/remote_private_allowed/cookies");
-    expect(browserCookiesPath("my mac", "remote_strict")).toBe("/machines/my%20mac/browser/profiles/remote_strict/cookies");
-  });
-
-  it("omits the profile in the assistant import body and names it for remote profiles", () => {
-    const cookies = [{ name: "sid", value: "v", domain: "example.com" }];
-    expect(browserCookieImportBody("", cookies)).toEqual({ cookies });
-    expect(browserCookieImportBody("remote_strict", cookies)).toEqual({ profile: "remote_strict", cookies });
-    expect(browserCookieImportBody("remote_private_allowed", cookies)).toEqual({ profile: "remote_private_allowed", cookies });
-  });
-
-  it("accepts only the closed remote profile set", () => {
-    expect(isRemoteBrowserCookieProfile("remote_strict")).toBe(true);
-    expect(isRemoteBrowserCookieProfile("remote_private_allowed")).toBe(true);
-    for (const bad of ["", "assistant", "remote_strict ", "REMOTE_STRICT", null, undefined, 1]) {
-      expect(isRemoteBrowserCookieProfile(bad)).toBe(false);
-    }
-  });
-
-  it("links to the machine page with a remote profile preselected and parses only that hash", () => {
-    expect(browserSigninsPath("mac", "remote_strict")).toBe("/machines/mac/management#browser-signins=remote_strict");
-    expect(browserSigninsPath("mac", "remote_private_allowed")).toBe("/machines/mac/management#browser-signins=remote_private_allowed");
-    expect(parseBrowserSigninsHash("#browser-signins=remote_strict")).toBe("remote_strict");
-    expect(parseBrowserSigninsHash("#browser-signins=remote_private_allowed")).toBe("remote_private_allowed");
-    for (const bad of ["", "#agy-accounts", "#browser-signins=", "#browser-signins=assistant", "#browser-signins=remote_strict "]) {
-      expect(parseBrowserSigninsHash(bad)).toBeUndefined();
-    }
   });
 });

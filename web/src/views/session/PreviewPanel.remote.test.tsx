@@ -19,32 +19,42 @@ interface MockSocket {
 
 const sockets = vi.hoisted(() => ({ list: [] as MockSocket[] }));
 const capability = vi.hoisted(() => ({ remoteBrowserCookies: true as boolean | undefined }));
+const placementState = vi.hoisted(() => ({ previewSignins: "hidden" as "hidden" | "pinned" }));
 let phoneScope = false;
 
-// Default production placements: the optional link-routing picker entry is hidden, with no override in either scope.
+// Default production placements: the optional link-routing picker and preview sign-ins entries are hidden.
+// Only an explicit user override turns the preview sign-ins shortcut on.
 vi.mock("../../lib/ui-placements-client", async (original) => {
   const real = await original<typeof import("../../lib/ui-placements-client")>();
-  const placements = {
+  const baseline = [
+    {
+      scope: "global",
+      region_id: "core/link-routing",
+      entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
+    },
+    {
+      scope: "global",
+      region_id: "core/files.preview-toolbar",
+      entries: [{ id: "core/files.preview-signins", visibility: "hidden", binding: { hosts: ["web"] } }],
+    },
+  ];
+  const makePlacements = () => ({
     layout: {
       owner: { kind: "hub_public", hub_scope: "hub-1", manager_id: "default" },
       revision: "rev-1",
-      baseline: [{
-        scope: "global",
-        region_id: "core/link-routing",
-        entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
+      baseline,
+      overrides: placementState.previewSignins === "hidden" ? [] : [{
+        scope: "web:regular",
+        region_id: "core/files.preview-toolbar",
+        entries: [{ id: "core/files.preview-signins", visibility: "pinned", binding: { hosts: ["web"] } }],
       }],
-      overrides: [],
     },
     recommendation: {
       digest: "digest-1",
-      baseline: [{
-        scope: "global",
-        region_id: "core/link-routing",
-        entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
-      }],
+      baseline,
     },
-  };
-  return { ...real, usePublicUIPlacements: () => placements };
+  });
+  return { ...real, usePublicUIPlacements: () => makePlacements() };
 });
 
 vi.mock("../../lib/api", async (original) => {
@@ -100,6 +110,7 @@ beforeEach(() => {
   sockets.list = [];
   phoneScope = false;
   capability.remoteBrowserCookies = true;
+  placementState.previewSignins = "hidden";
   window.history.replaceState(null, "", "/");
   sessionStorage.clear();
   localStorage.clear();
@@ -331,8 +342,18 @@ describe("PreviewPanel remote URL mode", () => {
     expect(sentTypes).toContain("features");
   });
 
+  it("hides the browser sign-ins entry under default production placements", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "hidden";
+    act(() => root.render(<PreviewPanel key="signins-default-hidden" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-signins"]')).toBeNull();
+  });
+
   it("hides the browser sign-ins entry when the machine does not advertise remote browser cookies", async () => {
     capability.remoteBrowserCookies = false;
+    placementState.previewSignins = "pinned";
     act(() => root.render(<PreviewPanel key="signins-missing" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
     await flush();
     expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
@@ -340,19 +361,22 @@ describe("PreviewPanel remote URL mode", () => {
 
   it("hides the browser sign-ins entry outside remote URL mode", async () => {
     capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "pinned";
     act(() => root.render(<PreviewPanel key="signins-port" mid="m1" sid="s1" cwd="" port={5173} path="/app" onClose={() => {}} />));
     await flush();
     expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
   });
 
-  it("opens the machine's browser sign-ins preselected to the strict remote profile", async () => {
+  it("opens the machine's browser sign-ins preselected to the strict remote profile when enabled by a user override", async () => {
     capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "pinned";
     let closed = 0;
     act(() => root.render(<PreviewPanel key="signins-strict" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => { closed++; }} />));
     await flush();
     const entry = host.querySelector<HTMLButtonElement>('[data-testid="preview-browser-signins"]');
     expect(entry).toBeTruthy();
-    expect(entry?.getAttribute("aria-label")).toBe(t("preview.browser_signins"));
+    expect(entry?.closest('[data-ui-placement="core/files.preview-signins"]')).not.toBeNull();
+    expect(entry?.getAttribute("aria-label")).toBe(t("machines-browserlogins.title"));
     act(() => entry!.click());
     await flush();
     expect(closed).toBe(1);
@@ -360,12 +384,14 @@ describe("PreviewPanel remote URL mode", () => {
     expect(location.hash).toBe("#browser-signins=remote_strict");
   });
 
-  it("opens the machine's browser sign-ins preselected to the private-network profile", async () => {
+  it("opens the machine's browser sign-ins preselected to the private-network profile when enabled by a user override", async () => {
     capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "pinned";
     act(() => root.render(<PreviewPanel key="signins-private" mid="m1" sid="s1" cwd="" url="http://127.0.0.1:8080/app" allowPrivateNetwork onClose={() => {}} />));
     await flush();
     const entry = host.querySelector<HTMLButtonElement>('[data-testid="preview-browser-signins"]');
     expect(entry).toBeTruthy();
+    expect(entry?.closest('[data-ui-placement="core/files.preview-signins"]')).not.toBeNull();
     act(() => entry!.click());
     await flush();
     expect(location.pathname).toBe("/machines/m1/management");
