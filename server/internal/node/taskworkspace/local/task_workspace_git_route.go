@@ -12,7 +12,10 @@ import (
 
 // BackendGit uses the real registered worktree and the standard Git RPC under
 // the same workspace lock as cleanup. A bare container is never a default repo.
-func (n *Service) BackendGit(ctx context.Context, verb string, raw json.RawMessage) (any, error) {
+func (n *Service) BackendGit(ctx context.Context, verb string, raw json.RawMessage, call GitCaller) (any, error) {
+	if call == nil {
+		return nil, taskworkspace.Failure("unsupported", "git", "", "", "")
+	}
 	var in struct {
 		Workspace string `json:"backend_workspace_id"`
 		Repo      string `json:"repo_id"`
@@ -56,7 +59,7 @@ func (n *Service) BackendGit(ctx context.Context, verb string, raw json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		return n.host.GitCall(ctx, verb, raw)
+		return call(ctx, verb, raw)
 	}
 	return nil, taskworkspace.Failure("not_found", "git", j.OperationID, in.Repo, "")
 }

@@ -4,7 +4,6 @@ package local
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,13 +52,6 @@ func (h *ownedWorktreeTestHost) Sessions(context.Context, bool) []proto.Session 
 func (h *ownedWorktreeTestHost) AgentCwd(context.Context, string, string) (string, bool) {
 	return "", false
 }
-func (h *ownedWorktreeTestHost) DesktopLauncher(string) bool { return false }
-func (h *ownedWorktreeTestHost) StartSession(context.Context, json.RawMessage) (*proto.Session, any, error) {
-	return nil, nil, nil
-}
-func (h *ownedWorktreeTestHost) GitCall(context.Context, string, json.RawMessage) (any, error) {
-	return nil, nil
-}
 func (h *ownedWorktreeTestHost) LocalStatus(ctx context.Context, path string) (proto.WorktreeStatus, error) {
 	repo, err := RepoAt(ctx, path)
 	if err != nil {
@@ -92,8 +84,6 @@ func (h *ownedWorktreeTestHost) RemoveWorktree(ctx context.Context, path string)
 	return proto.WorktreeRemoved{Removed: true}, nil
 }
 func (h *ownedWorktreeTestHost) WorktreeOpened(context.Context, host.Host, *host.Created) {}
-func (h *ownedWorktreeTestHost) Unsupported(host.Host) error                              { return nil }
-func (h *ownedWorktreeTestHost) PaneID(p string) string                                   { return p }
 
 func runOwnedGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -161,7 +151,7 @@ func TestOwnedWorktreeInventoryAndSafeReclaim(t *testing.T) {
 
 	th := &ownedWorktreeTestHost{home: home}
 	var state State
-	svc := New(&state, home, dataDir, nil, false, th)
+	svc := newTestService(&state, home, dataDir, nil, false, th)
 
 	report, err := svc.MachineGitStorage(ctx, struct{}{})
 	if err != nil {

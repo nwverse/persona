@@ -170,11 +170,11 @@ func TestDeletePreviewStoreStateMachineAndIsolation(t *testing.T) {
 
 	stateA := new(State)
 	stateA.SetDeletePreviewClock(func() time.Time { return now })
-	svcA := New(stateA, t.TempDir(), t.TempDir(), nil, false, testHost{})
+	svcA := newTestService(stateA, t.TempDir(), t.TempDir(), nil, false, testHost{})
 
 	stateB := new(State)
 	stateB.SetDeletePreviewClock(func() time.Time { return now })
-	svcB := New(stateB, t.TempDir(), t.TempDir(), nil, false, testHost{})
+	svcB := newTestService(stateB, t.TempDir(), t.TempDir(), nil, false, testHost{})
 
 	snap, err := InspectWorktreeDeletion(ctx, t.TempDir(), true)
 	if err != nil {

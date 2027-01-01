@@ -18,7 +18,6 @@ type linkedHomeHost struct {
 }
 
 func (linkedHomeHost) WorktreeOpened(context.Context, host.Host, *host.Created) {}
-func (linkedHomeHost) PaneID(s string) string                                   { return s }
 
 type fakeGeneratedWorktreeHost struct {
 	host.Host
@@ -68,12 +67,7 @@ func TestWorktreeCreateAutomaticRewritesLinkedHomeGitLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n := &Service{
-		state: new(State),
-		home:  linkHome,
-		dir:   filepath.Join(linkHome, ".persona"),
-		host:  linkedHomeHost{home: linkHome, real: realHome},
-	}
+	n := newTestService(new(State), linkHome, filepath.Join(linkHome, ".persona"), nil, false, linkedHomeHost{home: linkHome, real: realHome})
 	h := fakeGeneratedWorktreeHost{t: t, repo: repoDir, dest: dest, branch: "feat/generated"}
 
 	res, err := n.WorktreeCreateAutomatic(t.Context(), h, "ws-1", repo, "")

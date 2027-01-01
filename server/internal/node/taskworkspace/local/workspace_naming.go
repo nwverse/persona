@@ -44,7 +44,7 @@ func (n *Service) resolveRequestedWorkspacePlan(plan workspacenaming.Plan) works
 }
 
 func (n *Service) workspacePhysicalHome() string {
-	home, err := n.host.RealPath(filepath.Clean(n.home))
+	home, err := n.paths.RealPath(filepath.Clean(n.home))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return n.home
 	}
@@ -73,11 +73,11 @@ func (n *Service) ControlDir(name string) (string, error) {
 		if err := managedworkspace.NoLinks(base); err != nil {
 			return "", taskworkspace.Failure("path_symlink", "validation", "", "", "")
 		}
-		if err := n.host.OffLimitsResolved(base); err != nil {
+		if err := n.paths.OffLimitsResolved(base); err != nil {
 			return "", taskworkspace.Failure("base_scope_denied", "validation", "", "", "")
 		}
 	} else {
-		realBase, err := n.host.RealPath(filepath.Clean(base))
+		realBase, err := n.paths.RealPath(filepath.Clean(base))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", errors.New("workspace state path unavailable")
 		}
@@ -105,7 +105,7 @@ func (n *Service) legacyControlDir(name string) (string, bool) {
 	if err != nil || !separate || !isManagedWorkControl(name) {
 		return "", false
 	}
-	realState, err := n.host.RealPath(filepath.Clean(state))
+	realState, err := n.paths.RealPath(filepath.Clean(state))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", false
 	}
@@ -117,14 +117,14 @@ func (n *Service) legacyControlDir(name string) (string, bool) {
 }
 
 func (n *Service) workspacePathInScope(path, state string) bool {
-	real, err := n.host.RealPath(path)
+	real, err := n.paths.RealPath(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 	if real == "" {
 		real = filepath.Clean(path)
 	}
-	if n.host.OffLimitsResolved(real) != nil || workspacenaming.InPrivateState(real, state) {
+	if n.paths.OffLimitsResolved(real) != nil || workspacenaming.InPrivateState(real, state) {
 		return false
 	}
 	if workRoot, _, separate, err := n.resolveWorkRoot(); err != nil {
@@ -136,7 +136,7 @@ func (n *Service) workspacePathInScope(path, state string) bool {
 	if n.dir == "" || n.dir == standard {
 		return true
 	}
-	standard, err = n.host.RealPath(standard)
+	standard, err = n.paths.RealPath(standard)
 	return (err == nil || errors.Is(err, fs.ErrNotExist)) && !workspacenaming.InPrivateState(real, standard)
 }
 
@@ -184,7 +184,7 @@ func (n *Service) workspacePlanPathProblem(plan *workspacenaming.Plan) *workspac
 	if state == "" {
 		state = filepath.Join(n.home, ".persona")
 	}
-	state, err := n.host.RealPath(state)
+	state, err := n.paths.RealPath(state)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return scopeDenied("")
 	}

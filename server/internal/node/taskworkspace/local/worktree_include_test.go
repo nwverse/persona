@@ -308,7 +308,7 @@ func (includeTaskHost) ProcessBusy(context.Context, string) (bool, error) { retu
 func TestLocalTaskWorkspaceGetsLocalFiles(t *testing.T) {
 	home := workspaceTemp(t)
 	s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
-	s.host = includeTaskHost{}
+	bindTestHost(s, includeTaskHost{})
 	repo := initLocalTestRepo(t, "trunk")
 	includeWrite(t, repo, ".gitignore", ".env\n")
 	includeWrite(t, repo, WorktreeIncludeFile, ".env\n")

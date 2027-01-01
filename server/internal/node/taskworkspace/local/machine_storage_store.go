@@ -165,7 +165,7 @@ func (n *Service) removeEmptyStorage(ctx context.Context, target repository.Stor
 		result.SkipReason = "worktree_in_use"
 		return
 	}
-	if busy, err := n.host.ProcessBusy(ctx, path); err != nil {
+	if busy, err := n.isProcessBusy(ctx, path); err != nil {
 		result.SkipReason = "worktree_process_unobservable"
 		return
 	} else if busy {

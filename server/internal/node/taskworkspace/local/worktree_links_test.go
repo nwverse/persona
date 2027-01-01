@@ -34,7 +34,7 @@ func linkedHomeFixture(t *testing.T) (svc *Service, home, real, repo string) {
 	}
 	runPullGit(t, repo, "add", "app.txt")
 	runPullGit(t, repo, "commit", "-m", "first")
-	svc = New(new(State), home, filepath.Join(home, ".persona"), nil, false, linkedHomeHost{home: home, real: real})
+	svc = newTestService(new(State), home, filepath.Join(home, ".persona"), nil, false, linkedHomeHost{home: home, real: real})
 	return svc, home, real, repo
 }
 
@@ -198,7 +198,7 @@ func TestWorktreePrepareBranchRefusalMakesLinksPortable(t *testing.T) {
 		t.Skip("symlinked home test is unix-only")
 	}
 	svc, home, real, repo := linkedHomeFixture(t)
-	svc.host = linkedPrepareHost{linkedHomeHost{home: home, real: real}}
+	bindTestHost(svc, linkedPrepareHost{linkedHomeHost{home: home, real: real}})
 	at := filepath.Join(real, "left", "task-todo-x")
 	runPullGit(t, filepath.Join(real, "proj"), "worktree", "add", "-b", "task/todo_x", "--", at)
 	if !realSpelledLinks(t, real, at) {

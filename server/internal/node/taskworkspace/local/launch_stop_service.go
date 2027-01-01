@@ -21,7 +21,7 @@ func (n *Service) WithLaunchEvidence(runtime RuntimeLaunchSource, records Launch
 // safe to clear. Live holders, active app-server turns and ambiguous ownership
 // fail closed. The root only supplies runtime, record and Codex evidence.
 func (n *Service) LaunchStopped(ctx context.Context, root, id string, confirmedStarted, releasingTask bool) bool {
-	if n.launch == nil || n.launch.runtime == nil || n.launch.records == nil || n.host == nil {
+	if n.launch == nil || n.launch.runtime == nil || n.launch.records == nil || n.sessions == nil {
 		return false
 	}
 	rt, known, runtimeID := n.launch.runtime.Route(id)
@@ -92,7 +92,7 @@ func (n *Service) unregisteredRuntimeLaunchStopped(ctx context.Context, root, id
 
 func (n *Service) terminalLaunchStopped(ctx context.Context, root, id string, confirmedStarted, releasingTask bool) bool {
 	p := n.launch
-	if p == nil || p.records == nil || p.codex == nil || n.host == nil {
+	if p == nil || p.records == nil || p.codex == nil || n.sessions == nil {
 		return false
 	}
 	return EvaluateTerminalLaunchStopped(ctx, NewTerminalStopProbe(
@@ -105,7 +105,7 @@ func (n *Service) terminalLaunchStopped(ctx context.Context, root, id string, co
 		func(ctx context.Context, at int64) bool {
 			return p.codex.StopProof(ctx, id, true, at, false)
 		},
-		func(ctx context.Context) []proto.Session { return n.host.Sessions(ctx, false) },
+		func(ctx context.Context) []proto.Session { return n.sessions.Sessions(ctx, false) },
 		func(ctx context.Context, inWindow bool) bool {
 			return p.codex.StopProof(ctx, id, false, 0, inWindow)
 		},
@@ -125,12 +125,12 @@ func (n *Service) terminalLaunchStopped(ctx context.Context, root, id string, co
 // WorkspaceTerminalIn reports whether any terminal pane's working directory is
 // root or inside it. Pane directories are observations owned by the panes owner.
 func (n *Service) WorkspaceTerminalIn(root string) bool {
-	return AnyPathInside(n.host.WorkspacePaneCwds(), root)
+	return AnyPathInside(n.sessions.WorkspacePaneCwds(), root)
 }
 
 // CheckoutOwner formats the session or agent that owns a checkout directory.
 func (n *Service) CheckoutOwner(at string) string {
-	id, name := n.host.WorkspaceAgent(at)
+	id, name := n.sessions.WorkspaceAgent(at)
 	if name != "" {
 		return name + " (" + id + ")"
 	}

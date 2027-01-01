@@ -1971,7 +1971,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if verb, ok := strings.CutPrefix(method, methodGitBackendPrefix); ok {
-		return n.localWorkspace().BackendGit(ctx, verb, params)
+		return n.localWorkspace().BackendGit(ctx, verb, params, n.backendGitCall)
 	}
 	// Domain handlers registered through bindRequest own their method after the
 	// shared admission chain; they never fall through to the legacy switch.

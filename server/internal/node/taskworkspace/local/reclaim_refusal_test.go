@@ -34,7 +34,7 @@ func TestReclaimRefusedBeforeRemovalLeavesTheWorkspaceUsable(t *testing.T) {
 	if got := reclaimCall(t, s, "acquire", req); got.Error != nil {
 		t.Fatal(got.Error)
 	}
-	s.host = &lateBusyHost{busyAt: 3}
+	bindTestHost(s, &lateBusyHost{busyAt: 3})
 	req.Reclaim = &taskworkspace.ReclaimRequest{Attempt: 1, ReconcileLaunches: true}
 	got := reclaimCall(t, s, taskworkspace.ReclaimMethod, req)
 	if got.Error == nil || got.Error.Code != "worktree_busy_process" || got.State != "ready" || StoragePathMissing(ready.Plan.RootPath) {
@@ -66,7 +66,7 @@ func (h refreshFailHost) Refresh(context.Context) error { return h.err }
 func TestReclaimPreservesRefreshFailureReason(t *testing.T) {
 	s, _, ready, req := reclaimLocalFixture(t)
 	cause := errors.New("incomplete host inventory herdr: herdr: incomplete switch inventory")
-	s.host = refreshFailHost{err: cause}
+	bindTestHost(s, refreshFailHost{err: cause})
 	req.Reclaim = &taskworkspace.ReclaimRequest{Attempt: 1, ReconcileLaunches: true}
 	got := reclaimCall(t, s, taskworkspace.ReclaimMethod, req)
 	if got.Error == nil || got.Error.Code != "operation_unknown" || got.State != "ready" || StoragePathMissing(ready.Plan.RootPath) {
@@ -81,7 +81,7 @@ func TestReclaimPreservesRefreshFailureReason(t *testing.T) {
 func TestReclaimRefusedAfterARemovalKeepsTheCleanupRecord(t *testing.T) {
 	home := workspaceTemp(t)
 	s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
-	s.host = reclaimHost{}
+	bindTestHost(s, reclaimHost{})
 	req := taskworkspace.Request{WorkspaceID: "ws_two", OperationID: "op_two",
 		Plan: workspacePlan(t, home, repository.LayoutContainer, workspaceRemote(t, "main"), workspaceRemote(t, "main"))}
 	raw, err := json.Marshal(req)
@@ -96,7 +96,7 @@ func TestReclaimRefusedAfterARemovalKeepsTheCleanupRecord(t *testing.T) {
 		t.Fatalf("prepare: %+v", ready)
 	}
 
-	s.host = &lateBusyHost{busyAt: 4}
+	bindTestHost(s, &lateBusyHost{busyAt: 4})
 	req.Reclaim = &taskworkspace.ReclaimRequest{Attempt: 1, ReconcileLaunches: true}
 	got := reclaimCall(t, s, taskworkspace.ReclaimMethod, req)
 	if got.Error == nil || got.Error.Code != "worktree_busy_process" || !got.Repositories[0].Removed || got.Repositories[1].Removed {

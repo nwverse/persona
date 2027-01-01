@@ -109,7 +109,6 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 		Workspace string `json:"workspace_id"`
 		InPane    string `json:"in_pane"`
 		Task      string `json:"task_id"`
-		Launcher  string `json:"launcher"`
 		Async     bool   `json:"async"`
 		Readonly  bool   `json:"enforce_readonly"`
 	}
@@ -145,12 +144,12 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 			return taskworkspace.Record{Error: taskworkspace.Failure(code, "start", j.OperationID, repo.RepoID, repo.Path)}, nil
 		}
 	}
-	if !req.TaskDispatch && e.n.host.DesktopLauncher(in.Launcher) {
+	if e.n.starter == nil {
 		return problem("unsupported")
 	}
 	b := &Launch{executor: e, use: req.UseID, taskDispatch: req.TaskDispatch}
 	ctx = b.Context(ctx)
-	s, out, err := e.n.host.StartSession(ctx, params)
+	s, out, err := e.n.starter.StartSession(ctx, params)
 	if err != nil {
 		if p, ok := errors.AsType[*taskworkspace.Problem](err); ok {
 			return taskworkspace.Record{Error: p}, nil
@@ -264,7 +263,7 @@ func (e *Executor) ObservedLaunch(ctx context.Context) *proto.Session {
 			return nil
 		}
 		var match *proto.Session
-		for _, row := range e.n.host.Sessions(ctx, true) {
+		for _, row := range e.n.sessions.Sessions(ctx, true) {
 			if row.Assistant || row.Starting || row.Archived || row.StartError != "" || row.Cwd != e.journal.Plan.RootPath {
 				continue
 			}
@@ -291,12 +290,12 @@ func (e *Executor) ObservedLaunch(ctx context.Context) *proto.Session {
 		}
 		return nil
 	}
-	for _, row := range e.n.host.Sessions(ctx, true) {
+	for _, row := range e.n.sessions.Sessions(ctx, true) {
 		if row.SessionID != id || row.Starting || row.Archived || row.StartError != "" {
 			continue
 		}
 		if host.ParsePane(row.PaneID).Kind == host.Orca {
-			cwd, live := e.n.host.AgentCwd(ctx, id, row.PaneID)
+			cwd, live := e.n.sessions.AgentCwd(ctx, id, row.PaneID)
 			if !live {
 				continue
 			}

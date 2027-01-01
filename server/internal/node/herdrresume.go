@@ -409,7 +409,7 @@ func (n *Node) resolveClaudeResume(ctx context.Context, u herdr.Unreported, spec
 		if spec.Settings, err = n.isolatedSettingsFile(spec.ID, st.Cwd, spec.ConfigDir, spec.Settings, spec.Hooks == "", true); err != nil {
 			return spec, fmt.Errorf("visitor settings could not be prepared for %s: %w", spec.ID, err)
 		}
-	} else if spec.Settings, spec.AdditionalDirs, err = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, n.workspaceHost(), spaceLaunchSettings(n), st.Launcher, st.Cwd, spec.Settings, nil); err != nil {
+	} else if spec.Settings, spec.AdditionalDirs, err = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, n.workspacePathGuard(), spaceLaunchSettings(n), st.Launcher, st.Cwd, spec.Settings, nil); err != nil {
 		return spec, fmt.Errorf("Space isolation could not be restored for %s: %w", spec.ID, err)
 	}
 	if spec.DispatchReadonly && spec.Hooks == "" {

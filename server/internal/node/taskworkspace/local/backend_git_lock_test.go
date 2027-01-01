@@ -37,7 +37,7 @@ func TestBackendGitCannotChangeRepoWhileLocked(t *testing.T) {
 	s, _, ready, req := reclaimLocalFixture(t)
 	repo := ready.Repositories[0]
 	host := &gitLockHost{entered: make(chan struct{}), release: make(chan struct{})}
-	s.host = host
+	bindTestHost(s, host)
 
 	args, err := json.Marshal(map[string]any{
 		"backend_workspace_id": req.WorkspaceID,
@@ -48,7 +48,7 @@ func TestBackendGitCannotChangeRepoWhileLocked(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.BackendGit(context.Background(), "status", args)
+		_, err := s.BackendGit(context.Background(), "status", args, host.GitCall)
 		done <- err
 	}()
 	<-host.entered
@@ -70,7 +70,7 @@ func TestBackendGitCannotChangeRepoWhileLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.BackendGit(context.Background(), "status", other)
+	_, err = s.BackendGit(context.Background(), "status", other, host.GitCall)
 	var problem *taskworkspace.Problem
 	if !errors.As(err, &problem) || problem.Code != "operation_busy" {
 		t.Fatalf("a second repository changed the locked workspace: %v", err)

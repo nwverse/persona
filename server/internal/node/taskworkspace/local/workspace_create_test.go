@@ -19,7 +19,7 @@ import (
 func newCreateService(t *testing.T, home string) (*Service, a2Host) {
 	t.Helper()
 	host := newA2Host(home, filepath.Join(home, ".persona"))
-	svc := New(&State{}, home, filepath.Join(home, ".persona"), nil, false, host)
+	svc := newTestService(&State{}, home, filepath.Join(home, ".persona"), nil, false, host)
 	return svc, host
 }
 

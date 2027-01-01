@@ -40,7 +40,7 @@ func TestAgentWorktreeRemovalRefusalJSON(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &removalCheckHost{inUse: tc.inUse}
-			s := New(new(State), t.TempDir(), t.TempDir(), nil, false, host)
+			s := newTestService(new(State), t.TempDir(), t.TempDir(), nil, false, host)
 			err := s.CheckAgentWorktreeRemoval(tc.st, dir, tc.del, tc.force)
 			if err == nil {
 				t.Fatal("want error")
@@ -62,7 +62,7 @@ func TestAgentWorktreeRemovalRefusalJSON(t *testing.T) {
 		})
 	}
 	host := &removalCheckHost{}
-	s := New(new(State), t.TempDir(), t.TempDir(), nil, false, host)
+	s := newTestService(new(State), t.TempDir(), t.TempDir(), nil, false, host)
 	dirty := base
 	dirty.Dirty, dirty.Unmerged = 1, 2
 	if err := s.CheckAgentWorktreeRemoval(dirty, dir, true, true); err != nil {

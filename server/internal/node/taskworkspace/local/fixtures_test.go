@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -92,21 +94,63 @@ func testRepoIdentity(t *testing.T, name string) repository.Identity {
 	return id
 }
 
-type testHost struct{ Host }
+type testHost struct{}
 
-func (testHost) RealPath(path string) (string, error)           { return realPath(path), nil }
-func (testHost) OffLimits(string) error                         { return nil }
-func (testHost) OffLimitsResolved(string) error                 { return nil }
-func (testHost) AgentRunningIn(string) (string, string, bool)   { return "", "", false }
-func (testHost) WorkspacePaneCwds() []string                    { return nil }
-func (testHost) WorkspaceAgent(string) (string, string)         { return "", "" }
-func (testHost) Sessions(context.Context, bool) []proto.Session { return nil }
+func (testHost) RealPath(path string) (string, error) { return realPath(path), nil }
+func (testHost) OffLimits(string) error               { return nil }
+func (testHost) OffLimitsResolved(string) error       { return nil }
+func (testHost) GuardRepoPath(string, string) error   { return nil }
+func (testHost) GitIdentity(context.Context, string) (proto.RepositoryIdentity, error) {
+	return proto.RepositoryIdentity{}, nil
+}
+func (testHost) AgentRunningIn(string) (string, string, bool)            { return "", "", false }
+func (testHost) WorkspacePaneCwds() []string                             { return nil }
+func (testHost) WorkspaceAgent(string) (string, string)                  { return "", "" }
+func (testHost) Refresh(context.Context) error                           { return nil }
+func (testHost) RuntimeSessions() []proto.Session                        { return nil }
+func (testHost) Sessions(context.Context, bool) []proto.Session          { return nil }
+func (testHost) AgentCwd(context.Context, string, string) (string, bool) { return "", false }
+func (testHost) LocalStatus(context.Context, string) (proto.WorktreeStatus, error) {
+	return proto.WorktreeStatus{}, nil
+}
+func (testHost) RemoveWorktree(context.Context, string) (proto.WorktreeRemoved, error) {
+	return proto.WorktreeRemoved{}, nil
+}
+func (testHost) WorktreeOpened(context.Context, host.Host, *host.Created) {}
+
+func bindTestHost(s *Service, h any) *Service {
+	if p, ok := h.(PathGuard); ok {
+		s.paths = p
+	}
+	if o, ok := h.(SessionObserver); ok {
+		s.sessions = o
+	}
+	if w, ok := h.(WorktreeOps); ok {
+		s.worktrees = w
+	}
+	if st, ok := h.(SessionStarter); ok {
+		s.starter = st
+	}
+	if b, ok := h.(interface {
+		ProcessBusy(context.Context, string) (bool, error)
+	}); ok {
+		s.processBusy = b.ProcessBusy
+	} else {
+		s.processBusy = nil
+	}
+	return s
+}
+
+func newTestService(state *State, home, dir string, logger *log.Logger, sessionScoped bool, h any) *Service {
+	svc := &Service{state: state, home: home, dir: dir, logger: logger, sessionScoped: sessionScoped}
+	return bindTestHost(svc, h)
+}
+
 func testService(s *Service) *Service {
 	if s.state == nil {
 		s.state = new(State)
 	}
-	s.host = testHost{}
-	return s
+	return bindTestHost(s, testHost{})
 }
 
 func removeTestTree(t *testing.T, n *Service, dir string, deleteBranch, force bool) (proto.WorktreeRemoved, error) {

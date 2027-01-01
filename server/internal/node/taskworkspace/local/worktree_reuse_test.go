@@ -27,7 +27,7 @@ func newReuseFixture(t *testing.T) (*Service, string, string, proto.WorktreePrep
 	t.Helper()
 	repo := resolved(t, portRepo(t))
 	home := filepath.Dir(repo)
-	svc := New(new(State), home, filepath.Join(home, ".persona"), nil, false, reuseTestHost{})
+	svc := newTestService(new(State), home, filepath.Join(home, ".persona"), nil, false, reuseTestHost{})
 	prep := proto.WorktreePrepare{Root: repo, RepoName: "proj", Branch: "main", Path: svc.CheckoutsDir(nil, "proj")}
 	return svc, home, repo, prep
 }
@@ -111,14 +111,14 @@ func TestWorktreePrepareBranchRefusesOwnerAndRefreshFailure(t *testing.T) {
 	runPullGit(t, repo, "worktree", "add", "-b", "fix/reuse", "--", at)
 	ctx := i18n.With(t.Context(), i18n.Resolve("en"))
 
-	svc.host = reuseTestHost{owner: "writer-session"}
+	bindTestHost(svc, reuseTestHost{owner: "writer-session"})
 	_, err := svc.PrepareBranch(ctx, prep, "fix/reuse", false)
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != proto.CodeCheckoutInUse || !strings.Contains(err.Error(), at) || !strings.Contains(err.Error(), "writer-session") {
 		t.Fatalf("owner refusal = %v", err)
 	}
 
-	svc.host = reuseTestHost{refreshErr: errors.New("inventory incomplete")}
+	bindTestHost(svc, reuseTestHost{refreshErr: errors.New("inventory incomplete")})
 	_, err = svc.PrepareBranch(ctx, prep, "fix/reuse", false)
 	if !errors.As(err, &re) || re.Code != proto.CodeCheckoutUnverified || !strings.Contains(err.Error(), at) {
 		t.Fatalf("refresh failure refusal = %v", err)

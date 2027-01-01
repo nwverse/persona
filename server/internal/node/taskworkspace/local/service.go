@@ -36,14 +36,18 @@ type State struct {
 	scratchMu                 sync.Mutex
 }
 
-// Host supplies node policy, live observations and terminal operations.
-type Host interface {
+// PathGuard supplies node path security policy and repository identity checks.
+type PathGuard interface {
 	RealPath(string) (string, error)
 	OffLimits(string) error
 	OffLimitsResolved(string) error
 	GuardRepoPath(string, string) error
 	GitIdentity(context.Context, string) (proto.RepositoryIdentity, error)
-	ProcessBusy(context.Context, string) (bool, error)
+}
+
+// SessionObserver supplies read-only live terminal, agent and session
+// observations owned by the node root.
+type SessionObserver interface {
 	AgentRunningIn(string) (string, string, bool)
 	WorkspacePaneCwds() []string
 	WorkspaceAgent(at string) (id, name string)
@@ -51,15 +55,24 @@ type Host interface {
 	RuntimeSessions() []proto.Session
 	Sessions(context.Context, bool) []proto.Session
 	AgentCwd(context.Context, string, string) (string, bool)
-	DesktopLauncher(string) bool
-	StartSession(context.Context, json.RawMessage) (*proto.Session, any, error)
-	GitCall(context.Context, string, json.RawMessage) (any, error)
+}
+
+// WorktreeOps supplies node-owned worktree lifecycle callbacks.
+type WorktreeOps interface {
 	LocalStatus(context.Context, string) (proto.WorktreeStatus, error)
 	RemoveWorktree(context.Context, string) (proto.WorktreeRemoved, error)
 	WorktreeOpened(context.Context, host.Host, *host.Created)
-	Unsupported(host.Host) error
-	PaneID(string) string
 }
+
+// SessionStarter launches a backend session through the node's session.start
+// flow, returning the started session metadata alongside the raw JSON reply.
+type SessionStarter interface {
+	StartSession(context.Context, json.RawMessage) (*proto.Session, json.RawMessage, error)
+}
+
+// GitCaller invokes a registered git.<verb> RPC handler while BackendGit holds
+// the workspace lock.
+type GitCaller func(context.Context, string, json.RawMessage) (any, error)
 
 type Service struct {
 	state                *State
@@ -71,12 +84,51 @@ type Service struct {
 	legacyRepos          bool
 	logger               *log.Logger
 	sessionScoped        bool
-	host                 Host
+	paths                PathGuard
+	sessions             SessionObserver
+	worktrees            WorktreeOps
+	starter              SessionStarter
+	processBusy          func(context.Context, string) (bool, error)
 	launch               *launchPorts
 }
 
-func New(state *State, home, dir string, logger *log.Logger, sessionScoped bool, host Host) *Service {
-	return &Service{state: state, home: home, dir: dir, logger: logger, sessionScoped: sessionScoped, host: host}
+// New builds a local workspace service from its orthogonal node ports.
+func New(state *State, home, dir string, logger *log.Logger, sessionScoped bool, paths PathGuard, sessions SessionObserver, worktrees WorktreeOps) *Service {
+	return &Service{
+		state:         state,
+		home:          home,
+		dir:           dir,
+		logger:        logger,
+		sessionScoped: sessionScoped,
+		paths:         paths,
+		sessions:      sessions,
+		worktrees:     worktrees,
+	}
+}
+
+// WithSessionStarter binds the backend session.start bridge used by
+// Execute(session.start.backend, ...).
+func (n *Service) WithSessionStarter(starter SessionStarter) *Service {
+	if n != nil {
+		n.starter = starter
+	}
+	return n
+}
+
+// WithProcessBusy overrides the default ProcessCwdInside probe, primarily for
+// tests that isolate reclaim occupancy checks from host process scans.
+func (n *Service) WithProcessBusy(fn func(context.Context, string) (bool, error)) *Service {
+	if n != nil {
+		n.processBusy = fn
+	}
+	return n
+}
+
+func (n *Service) isProcessBusy(ctx context.Context, path string) (bool, error) {
+	if n != nil && n.processBusy != nil {
+		return n.processBusy(ctx, path)
+	}
+	return ProcessCwdInside(ctx, path)
 }
 
 // WithWorkDir sets an explicit work root override for scratch/, task-workspaces/, and repos/.
@@ -175,7 +227,7 @@ func (n *Service) logf(format string, args ...any) {
 	}
 }
 
-func (n *Service) agentRunsIn(dir string) bool { _, _, ok := n.host.AgentRunningIn(dir); return ok }
+func (n *Service) agentRunsIn(dir string) bool { _, _, ok := n.sessions.AgentRunningIn(dir); return ok }
 func realPath(p string) string                 { return localpath.ResolveExisting(p, filepath.EvalSymlinks) }
 func writeFileAtomic(path string, data []byte) error {
 	return localpath.WriteAtomic(path, bytes.NewReader(data))
