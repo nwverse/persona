@@ -89,9 +89,9 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 		logf = rh.logger.Printf
 	}
 	b := cursor.NewACPBridge(home, bridgeEnd, logf)
-	cursor.WireAssistantBridge(b, func() cursor.AssistantBridgeHost {
+	cursor.WireAssistantBridge(b, func() *cursor.AssistantBridgeBindings {
 		if n := rh.current(); n != nil {
-			return n.cursorBridgeHost()
+			return n.cursorBridgeBindings()
 		}
 		return nil
 	})

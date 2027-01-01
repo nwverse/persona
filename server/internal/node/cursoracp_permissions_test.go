@@ -42,8 +42,8 @@ func TestCursorProbeWireConnectsNodeInboxPolicy(t *testing.T) {
 		t.Fatal("LocalCommandAllowed allowed mutating rm")
 	}
 	n := &Node{home: home}
-	if _, ok := n.cursorBridgeHost().(cursor.ReadonlyPolicyHost); !ok {
-		t.Fatal("cursor bridge host does not expose the explicit readonly policy")
+	if p := n.cursorBridgeBindings().ReadonlyPolicy(); p == nil {
+		t.Fatal("cursor bridge bindings do not expose the explicit readonly policy")
 	}
 }
 

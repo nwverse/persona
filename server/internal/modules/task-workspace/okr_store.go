@@ -42,7 +42,7 @@ type okrStore struct {
 
 	// importMu guards the per-direction first-import single flight.
 	importMu      sync.Mutex
-	importFlights map[string]*importFlight
+	importFlights map[modapi.WorkspaceDirectionKey]*importFlight
 }
 
 // importFlight is the shared result of one in-process first import for a direction.
@@ -114,40 +114,40 @@ func okrTimeKey(t time.Time) string {
 	return t.UTC().Format(okrFixedNanoTimeLayout)
 }
 
-func okrActiveKey(direction, tenure string) string {
-	return "a/" + okrIDHash(direction) + "/" + okrIDHash(tenure)
+func okrActiveKey(direction modapi.WorkspaceDirectionKey, tenure string) string {
+	return "a/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure)
 }
 
-func okrActivePrefix(direction string) []byte {
-	return []byte("a/" + okrIDHash(direction) + "/")
+func okrActivePrefix(direction modapi.WorkspaceDirectionKey) []byte {
+	return []byte("a/" + okrIDHash(string(direction)) + "/")
 }
 
-func okrCycleKey(direction, tenure, cycle string) string {
-	return "c/" + okrIDHash(direction) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle)
+func okrCycleKey(direction modapi.WorkspaceDirectionKey, tenure, cycle string) string {
+	return "c/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle)
 }
 
-func okrCyclePrefix(direction, tenure string) []byte {
-	return []byte("c/" + okrIDHash(direction) + "/" + okrIDHash(tenure) + "/")
+func okrCyclePrefix(direction modapi.WorkspaceDirectionKey, tenure string) []byte {
+	return []byte("c/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure) + "/")
 }
 
-func okrDirectionCyclePrefix(direction string) []byte {
-	return []byte("c/" + okrIDHash(direction) + "/")
+func okrDirectionCyclePrefix(direction modapi.WorkspaceDirectionKey) []byte {
+	return []byte("c/" + okrIDHash(string(direction)) + "/")
 }
 
-func okrControlsKey(direction, tenure string) string {
-	return "p/" + okrIDHash(direction) + "/" + okrIDHash(tenure)
+func okrControlsKey(direction modapi.WorkspaceDirectionKey, tenure string) string {
+	return "p/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure)
 }
 
-func okrControlsPrefix(direction string) []byte {
-	return []byte("p/" + okrIDHash(direction) + "/")
+func okrControlsPrefix(direction modapi.WorkspaceDirectionKey) []byte {
+	return []byte("p/" + okrIDHash(string(direction)) + "/")
 }
 
-func okrObservationPrefix(direction, tenure, cycle string) []byte {
-	return []byte("o/" + okrIDHash(direction) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle) + "/")
+func okrObservationPrefix(direction modapi.WorkspaceDirectionKey, tenure, cycle string) []byte {
+	return []byte("o/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle) + "/")
 }
 
-func okrRollupPrefix(direction, tenure, cycle string) []byte {
-	return []byte("l/" + okrIDHash(direction) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle) + "/")
+func okrRollupPrefix(direction modapi.WorkspaceDirectionKey, tenure, cycle string) []byte {
+	return []byte("l/" + okrIDHash(string(direction)) + "/" + okrIDHash(tenure) + "/" + okrIDHash(cycle) + "/")
 }
 
 func okrDecode[T any](record *modapi.StorageRecord) (T, error) {
@@ -214,18 +214,20 @@ func (s *okrStore) scanAll(ctx context.Context, collection string, order modapi.
 	}
 }
 
-// managerTenure returns the authoritative manager-scoped tenure for a direction. A missing port is a record-only
-// deployment (the module stays on record discovery); a lookup failure is returned so a transient direction error can
-// never be mistaken for "no manager tenure".
-func (s *okrStore) managerTenure(ctx context.Context, direction string) (string, error) {
-	if s.directions == nil {
-		return "", nil
+// okrDirection is one direction as a single read of the manager told it. Records are kept by key, so they stay when
+// another conversation takes the direction over; id is what callers know it by and is in every answer, and tenure ranks
+// legacy sources. A caller's own id is never a key: it can name another direction by the time it is used.
+type okrDirection struct {
+	key        modapi.WorkspaceDirectionKey
+	id, tenure string
+}
+
+func okrDirectionOf(view modapi.WorkspaceDirection) (okrDirection, error) {
+	d := okrDirection{key: view.Key, id: string(view.ID), tenure: string(view.TenureID)}
+	if d.key == "" || d.id == "" {
+		return okrDirection{}, okrUnavailablef("direction %q has no identity", view.ID)
 	}
-	view, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(direction))
-	if err != nil {
-		return "", err
-	}
-	return string(view.TenureID), nil
+	return d, validateID("direction_id", string(d.key))
 }
 
 // Scope tiers rank existing OKR ownership records for a direction.

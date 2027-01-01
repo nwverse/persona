@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,7 +32,7 @@ func (m *memAdditiveUsageStore) AddUsage(context.Context, string, []proto.UsageB
 }
 func (m *memAdditiveUsageStore) RollupUsage(context.Context, time.Time) (int64, error) { return 0, nil }
 func (m *memAdditiveUsageStore) PruneUsage(context.Context, time.Time) (int64, error)  { return 0, nil }
-func (m *memAdditiveUsageStore) UsageSeries(context.Context, string, time.Time, time.Time, int) ([]db.UsageRow, error) {
+func (m *memAdditiveUsageStore) UsageSeries(context.Context, string, time.Time, time.Time, int) ([]usagestore.UsageRow, error) {
 	return nil, nil
 }
 

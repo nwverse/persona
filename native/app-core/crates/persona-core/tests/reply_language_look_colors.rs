@@ -247,6 +247,27 @@ fn prose_probes() -> Vec<(String, u64, ReplyLang)> {
 }
 
 #[test]
+fn bounded_stems_and_full_width_delimiters_keep_word_breaks() {
+    // Only one of the first three words is common. The final fragment decides
+    // whether there is enough evidence to identify English.
+    for stem in ["thanks", "thanKs", "sHoUlD", "İ’_", "12'I"] {
+        for tail in ["", "'x", "’123_", "’abc'longer"] {
+            assert_eq!(detect(&format!("the xyz xyz {stem}{tail}"), 0), English);
+        }
+    }
+    for suffix in ["thankss", "thanks7", "thanks_", "Ｔhe", "Ｘ the", "Ｘ  the"] {
+        assert_eq!(detect(&format!("the xyz xyz {suffix}"), 0), Unknown);
+    }
+    for suffix in ["Ｘ+the", "Ｘ\n the", "the１"] {
+        assert_eq!(detect(&format!("the xyz xyz {suffix}"), 0), English);
+    }
+    assert_eq!(
+        reply_language::project_json(r#"{"text":"thanks for the help"}"#).unwrap(),
+        r#"{"lang":"en","offer":{"en":false,"ja":true,"zh-Hans":true}}"#
+    );
+}
+
+#[test]
 fn stripping_clipping_and_unicode_boundaries() {
     for (text, size, lang) in prose_probes() {
         assert_eq!(detect(&text, size), lang, "{text:?}, size={size}");

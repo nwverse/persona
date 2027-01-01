@@ -4,14 +4,17 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
@@ -476,7 +479,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		})
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w-codex:p1" {
-				f.setScreen("w-codex:p1", codexStartError+" codex not found in PATH\n$ ")
+				f.setScreen("w-codex:p1", codexstart.StartErrorPrefix+" codex not found in PATH\n$ ")
 			}
 		})
 
@@ -560,7 +563,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 		f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		f.after(func(c herdrCall) {
 			if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w-codex-fc:p1" {
-				f.setScreen("w-codex-fc:p1", codexStartError+" codex not found in PATH\n$ ")
+				f.setScreen("w-codex-fc:p1", codexstart.StartErrorPrefix+" codex not found in PATH\n$ ")
 			}
 		})
 
@@ -696,19 +699,19 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 				t.Fatal("released without proof of a stopped writer", r)
 			}
 		}
-		n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
+		n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return true }}
 		blocked()
-		n.takeovers.lockHeld = nil
-		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+		n.writerSystem = nil
+		n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return []codexhandoff.Writer{{}}, nil }}
 		blocked()
-		n.takeovers.writers = nil
+		n.writerSystem = nil
 		complete = false
 		blocked()
 		complete = true
-		codexResumes.Store(startThread, now)
-		t.Cleanup(func() { codexResumes.Delete(startThread) })
+		codexhandoff.MarkUnconfirmed(startThread, now)
+		t.Cleanup(func() { codexhandoff.ClearUnconfirmed(startThread) })
 		blocked()
-		codexResumes.Delete(startThread)
+		codexhandoff.ClearUnconfirmed(startThread)
 		if r := workspaceCall(t, n, "release", req); r.Error != nil || r.Launch != nil {
 			t.Fatal("stopped Codex stage blocked rework", r.Error)
 		}

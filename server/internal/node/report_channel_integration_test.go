@@ -17,6 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/mcpserver"
@@ -120,7 +123,7 @@ func TestReadOnlyCodexTerminalStart(t *testing.T) {
 			}
 			want := slices.Clone(tc.argv)
 			if tc.mode == "plan" {
-				want = append(want, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+				want = append(want, codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...)
 				want = wantReadonlyReports(want, n.bin)
 			}
 			if !slices.Equal(ran, want) {
@@ -147,7 +150,7 @@ func wantReadonlyReports(argv []string, binary string) []string {
 
 func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode string) {
 	t.Helper()
-	if !readonlyreport.SupportedPlatform(runtime.GOOS) || n.bin == "" || !codexModeIsReadOnly(mode) {
+	if !readonlyreport.SupportedPlatform(runtime.GOOS) || n.bin == "" || !codex.ModeIsReadOnly(mode) {
 		if token != "" {
 			t.Fatal("a session without local read-only reporting received a grant")
 		}
@@ -307,9 +310,9 @@ func sweepNode(t *testing.T, look func(*Node)) (n *Node, row host.Agent, token, 
 	home = canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	n.hosts = host.NewRegistry(newSetHost(host.Orca), newSetHost(host.Botmux))
-	glob := rolloutGlob
-	t.Cleanup(func() { rolloutGlob = glob })
-	rolloutGlob = func(pattern string) ([]string, error) {
+	glob := codexhistory.RolloutGlob
+	t.Cleanup(func() { codexhistory.RolloutGlob = glob })
+	codexhistory.RolloutGlob = func(pattern string) ([]string, error) {
 		if strings.HasPrefix(pattern, home) {
 			look(n)
 		}
@@ -340,7 +343,7 @@ func TestReadonlySweepResolvesBeforeTheNodeLock(t *testing.T) {
 				}
 				n.mu.Unlock()
 				if looks == 1 { // found there, the thread is looked for again each time its row is resolved
-					writeFile(t, strings.Replace(rolloutPath(home, remoteOther), remoteOther, row.SessionID(), 1), "")
+					writeFile(t, strings.Replace(codexhistory.RolloutPath(home, remoteOther), remoteOther, row.SessionID(), 1), "")
 				}
 			})
 			if name != "scan" {
@@ -408,7 +411,7 @@ func TestReadonlyGrantOfAPaneBoundDuringAScanStays(t *testing.T) {
 	n, row, _, home := sweepNode(t, func(n *Node) {
 		n.panes.Promote(readonlyreport.NewPaneGrants(&n.reportGrants), w, thread, time.Now())
 	})
-	thread = n.codexPool.Register(home, remoteOther, rolloutPath(home, remoteOther))
+	thread = n.codexPool.Register(home, remoteOther, codexhistory.RolloutPath(home, remoteOther))
 	token, err := n.reports().Issue()
 	mustNoErr(t, err)
 	n.panes.AddWait(readonlyreport.NewPaneGrants(&n.reportGrants), w, token)
@@ -532,7 +535,7 @@ func TestReadOnlyCodexResume(t *testing.T) {
 			want := slices.Clone(tc.argv)
 			wantMode := ""
 			if tc.mode == "plan" || tc.mode == "" && tc.savedMode == "plan" {
-				want = append(want, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+				want = append(want, codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...)
 				want = wantReadonlyReports(want, n.bin)
 				wantMode = "plan"
 			}
@@ -579,7 +582,7 @@ func TestReadOnlyCodexLiveResumeCannotChangePermissions(t *testing.T) {
 		},
 		func() error {
 			// The thread can become live after start's initial check, before the resume lock is acquired.
-			_, err := n.resumeCodexSession(context.Background(), startThread, "codex", "Inspect the project", "plan")
+			_, err := n.handoff().Resume(context.Background(), startThread, "codex", "Inspect the project", "plan")
 			return err
 		},
 	} {
@@ -597,7 +600,7 @@ func TestReadOnlyCodexLiveResumeWithoutLocalRollout(t *testing.T) {
 	n, hh, oh := startNode(t)
 	cwd := t.TempDir()
 	seedLiveAgent(n, startThread, host.Agent{Agent: "codex", Cwd: cwd, PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
-	if path := n.codexPath(startThread); path != "" {
+	if path := n.identityReader().Path(startThread); path != "" {
 		t.Fatalf("fixture unexpectedly has a local rollout: %q", path)
 	}
 	_, err := n.start(context.Background(), cwd, "codex", "Inspect the project", startThread, "", "plan", "", "", "", "")
@@ -614,7 +617,7 @@ func TestReadOnlyCodexArgumentsKeepOptionValues(t *testing.T) {
 	n, _, _ := startNode(t)
 	n.bin = "/test/persona-node"
 	argv := []string{"codex", "--model", "-sample", "--config", "model_reasoning_effort=low"}
-	want := append(slices.Clone(argv), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+	want := append(slices.Clone(argv), codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...)
 	got, err := n.reportLaunch().CodexArgs("codex", argv, "plan")
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("a model value was treated as a permission flag: %q (%v)", got, err)
@@ -627,7 +630,7 @@ func TestReadOnlyCodexArgumentsKeepOptionValues(t *testing.T) {
 	}
 	n.setManaged([]proto.ManagedLauncher{{Name: "managed-codex", Agent: "codex", Args: []string{"--remote", "ws://127.0.0.1:4567"}}})
 	wrapper := []string{n.bin, "launch", "managed-codex"}
-	want = append(slices.Clone(wrapper), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
+	want = append(slices.Clone(wrapper), codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...)
 	got, err = n.reportLaunch().CodexArgs("managed-codex", wrapper, "plan")
 	if err != nil || !slices.Equal(got, want) || n.reportLaunch().UnavailableReason(runtime.GOOS, "managed-codex", got, "plan", false) == "" {
 		t.Fatalf("remote launcher received local reporting configuration: %q (%v)", got, err)

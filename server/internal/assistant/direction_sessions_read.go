@@ -528,5 +528,5 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 	if err := out.Deliveries(ctx, s.openTodoRepositories, s.listTaskLinks); err != nil {
 		return "", err
 	}
-	return out.Result(ctx, s.schedule(), s.location(ctx), private)
+	return out.Result(ctx, s.schedule().DirectionOverviewRoutines(s.location(ctx), private))
 }

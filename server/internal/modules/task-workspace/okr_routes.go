@@ -28,14 +28,14 @@ func okrRoutes(store *okrStore) []workspaceRoute {
 				if err != nil {
 					return nil, err
 				}
-				direction := string(directionID)
-				if _, err := store.requireDirection(r.Context(), direction); err != nil {
+				direction, err := store.requireDirection(r.Context(), string(directionID))
+				if err != nil {
 					return nil, err
 				}
 				if _, err := store.ensureLegacyImport(r.Context(), direction); err != nil {
 					return nil, err
 				}
-				in := okrGetInput{DirectionID: direction}
+				var in okrGetInput
 				query := r.URL.Query()
 				in.KRID = query.Get("kr_id")
 				in.MetricID = query.Get("metric_id")
@@ -47,7 +47,7 @@ func okrRoutes(store *okrStore) []workspaceRoute {
 					}
 					in.Limit = limit
 				}
-				return store.getOKR(r.Context(), in)
+				return store.getOKR(r.Context(), direction, in)
 			}),
 		},
 		{
@@ -59,24 +59,28 @@ func okrRoutes(store *okrStore) []workspaceRoute {
 				if err != nil {
 					return okrwire.Board{}, err
 				}
-				return store.legacyProjection(r.Context(), string(directionID))
+				direction, err := store.requireDirection(r.Context(), string(directionID))
+				if err != nil {
+					return okrwire.Board{}, err
+				}
+				return store.legacyProjection(r.Context(), direction)
 			}),
 		},
 	}
 }
 
-func (s *okrStore) requireDirection(ctx context.Context, direction string) (modapi.WorkspaceDirection, error) {
+func (s *okrStore) requireDirection(ctx context.Context, direction string) (okrDirection, error) {
 	if s.directions == nil {
-		return modapi.WorkspaceDirection{}, okrNotFoundf("direction %q does not exist", direction)
+		return okrDirection{}, okrNotFoundf("direction %q does not exist", direction)
 	}
 	view, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(direction))
 	if err != nil {
 		if isDirectionNotFound(err) {
-			return modapi.WorkspaceDirection{}, okrNotFoundf("direction %q does not exist", direction)
+			return okrDirection{}, okrNotFoundf("direction %q does not exist", direction)
 		}
-		return modapi.WorkspaceDirection{}, okrUnavailablef("load direction: %v", err)
+		return okrDirection{}, okrUnavailablef("load direction: %v", err)
 	}
-	return view, nil
+	return okrDirectionOf(view)
 }
 
 func okrPathDirection(r *http.Request, body okrwire.DirectionID) (okrwire.DirectionID, error) {

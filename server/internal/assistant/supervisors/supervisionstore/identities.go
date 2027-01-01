@@ -149,7 +149,8 @@ func readIdentities(ctx context.Context, tx pgx.Tx) (ids Identities, invalid, er
 	return ids, nil, nil
 }
 
-// Begun is the id of a direction that begins under id, one no direction had before.
+// Begun is the id of a direction created outside every conversation. Its seat is held under id, minted for it alone, and
+// never under the Agent it may refer to, so no earlier seat can name it otherwise, whatever that Agent led before.
 func Begun(id string) modapi.WorkspaceDirectionKey { return directionidadapt.Key(direction(id)) }
 
 // Identify makes an O of each direction list reads, by the conversation that leads it, and the id it keeps.

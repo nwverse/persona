@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -302,7 +305,7 @@ func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			thread := rolloutID(p)
+			thread := codexrewrite.RolloutID(p)
 			if thread == "" {
 				continue
 			}
@@ -310,7 +313,7 @@ func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly 
 			if err != nil || st.ModTime().UnixMilli() < q.Since.UnixMilli() {
 				continue
 			}
-			if meta := metaOf(home, p); meta.sub || identity.IsAssistantDir(meta.cwd) || readCodexOriginIn(p, nil).Exec() {
+			if meta := codexhistory.MetaOf(home, p); meta.Sub || identity.IsAssistantDir(meta.Cwd) || readCodexOriginIn(p, nil).Exec() {
 				continue
 			}
 			id := n.codexPool.PublicID(home, thread)
@@ -336,7 +339,7 @@ func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly 
 		s := proto.Session{
 			SessionID: c.id, Agent: "codex", SourceKind: "codex_history", SourceThreadID: c.thread, Status: proto.StatusOffline,
 			Cwd: m.cwd, Model: m.model, LastText: snippet(m.lastText), UpdatedAt: updated, Rev: c.st.Size(),
-			AgentSurface: m.surface, Title: threadTitle(c.home, c.thread), AgentName: filepath.Base(c.home),
+			AgentSurface: m.surface, Title: codexhistory.ThreadTitle(c.home, c.thread), AgentName: filepath.Base(c.home),
 			Archived: c.archived, Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		if m.surface == transcript.SurfaceT3Code {
