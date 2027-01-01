@@ -352,4 +352,111 @@ func TestPermissionPolicyRollingUpgradeAndLegacyMixedSafety(t *testing.T) {
 	}
 }
 
+func TestPermissionPolicyFullDocumentRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	st := &platformtest.MemStore{}
+	if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{Launcher: "claude"}); err != nil {
+		t.Fatal(err)
+	}
+	hub := newPermissionSettingsHub()
+	s := newPermissionManager(t, hub, st, "assistant")
+
+	strict, _ := permissionmodel.Preset(modelwire.PresetStrictControl)
+	dev, _ := permissionmodel.Preset(modelwire.PresetDeveloperVelocity)
+	custody, _ := permissionmodel.Preset(modelwire.PresetFullCustody)
+	custom := permissionmodel.DeveloperVelocityPreset()
+	custom.Trigger.AutomationRules = []modelwire.AutomationRuleSpec{{
+		ID: "r1", Source: "webhook", AllowedActions: []string{"read"}, TargetAllowlist: []string{"repo/*"},
+	}}
+	custom.Trigger.ExternalAllowedActions = []string{"send"}
+	custom.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{PerTransactionCapCents: 500, DailyCapCents: 1000,
+			AllowedMerchants: []string{"shop.example"}, AllowedRecipients: []string{"me@example.com"}}}
+	custom.Personal.HealthPrivacy = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"clinic.example"}}}
+	custom.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope,
+		Scope: modelwire.ScopeLimits{AllowedChannels: []string{"chat.example"}}}
+	custom.Credentials.PasswordsLogin = modelwire.CredentialDomainPolicy{Tier: modelwire.CredentialManagedVaultAutoFill,
+		AllowedVaultTargets: []string{"vault://login/*"}}
+	customEmpty := permissionmodel.DefaultPolicy()
+	customEmpty.Personal.MoneySpending = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalAutoWithinScope}
+	customEmpty.Personal.SpeakingAsOwner = modelwire.PersonalDomainPolicy{Tier: modelwire.PersonalFullDelegation}
+
+	stale := custom
+	stale.Trigger.AutomationRules = []modelwire.AutomationRuleSpec{{
+		ID: "stale", Source: "schedule", AllowedActions: []string{"write"}, TargetAllowlist: []string{"repo/stale"},
+	}}
+	stale.Trigger.ExternalAllowedActions = []string{"write"}
+	stale.Personal.MoneySpending.Scope.AllowedChannels = []string{"stale.example"}
+	stale.Personal.SpeakingAsOwner.Scope.AllowedRecipients = []string{"stale@example.com"}
+	stale.Credentials.PasswordsLogin.AllowedVaultTargets = []string{"vault://stale/*"}
+	staleRaw, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		policy modelwire.Policy
+		preset modelwire.PresetName
+	}{
+		{"strict_control", strict, modelwire.PresetStrictControl},
+		{"developer_velocity", dev, modelwire.PresetDeveloperVelocity},
+		{"full_custody", custody, modelwire.PresetFullCustody},
+		{"custom_scoped", custom, modelwire.PresetCustom},
+		{"custom_empty_scope", customEmpty, modelwire.PresetCustom},
+	} {
+		// Start from a destination with stale scope limits, rules, actions and vault targets.
+		putPolicyView(t, s, `{"permission_policy":`+string(staleRaw)+`,"confirm_autonomous":true}`, http.StatusOK)
+
+		raw, err := json.Marshal(tc.policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applied := putPolicyView(t, s, `{"permission_policy":`+string(raw)+`,"confirm_autonomous":true}`, http.StatusOK)
+		if applied == nil || !permissionmodel.EqualPolicy(applied.PermissionPolicy.Policy, tc.policy) ||
+			applied.PermissionPolicy.Preset != tc.preset {
+			t.Fatalf("%s: full document write over stale destination = %+v, want %+v", tc.name, applied, tc.policy)
+		}
+		requirePolicyParity(t, s)
+
+		// GET -> PUT roundtrip of the complete policy blocks returned by both endpoints.
+		view, _ := requirePolicyParity(t, s)
+		blocks, err := json.Marshal(view.PermissionPolicy.Policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip := putPolicyView(t, s, `{"permission_policy":`+string(blocks)+`}`, http.StatusOK)
+		if roundTrip == nil || !permissionmodel.EqualPolicy(roundTrip.PermissionPolicy.Policy, tc.policy) ||
+			roundTrip.PermissionPolicy.Preset != tc.preset {
+			t.Fatalf("%s: GET -> PUT roundtrip = %+v, want %+v", tc.name, roundTrip, tc.policy)
+		}
+		requirePolicyParity(t, s)
+
+		// persona_settings get -> set roundtrip of the complete policy document.
+		getRes := s.Tool(ctx, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1",
+			Arguments: json.RawMessage(`{"action":"get","key":"assistant.permission_policy"}`)})
+		if getRes.IsError {
+			t.Fatalf("%s: tool get: %s", tc.name, toolText(getRes))
+		}
+		var gotPolicy modelwire.Policy
+		if err := json.Unmarshal([]byte(toolText(getRes)), &gotPolicy); err != nil {
+			t.Fatalf("%s: tool get JSON: %v %s", tc.name, err, toolText(getRes))
+		}
+		if !permissionmodel.EqualPolicy(gotPolicy, tc.policy) {
+			t.Fatalf("%s: tool get = %+v, want %+v", tc.name, gotPolicy, tc.policy)
+		}
+		setRes := s.Tool(ctx, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1",
+			Arguments: json.RawMessage(`{"action":"set","key":"assistant.permission_policy","value":` + toolText(getRes) + `}`)})
+		if setRes.IsError {
+			t.Fatalf("%s: tool set roundtrip: %s", tc.name, toolText(setRes))
+		}
+		afterSet, _ := requirePolicyParity(t, s)
+		if !permissionmodel.EqualPolicy(afterSet.PermissionPolicy.Policy, tc.policy) ||
+			afterSet.PermissionPolicy.Preset != tc.preset {
+			t.Fatalf("%s: tool set roundtrip state = %+v, want %+v", tc.name, afterSet.PermissionPolicy, tc.policy)
+		}
+	}
+}
+
 func ptrBool(v bool) *bool { return &v }

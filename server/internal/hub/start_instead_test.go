@@ -17,7 +17,7 @@ import (
 // language (launcher_note), naming the engine, the computer and both launchers.
 func TestStartSessionSaysWhatTheEngineRanInstead(t *testing.T) {
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	h.store = &newAgentStore{memStore: newMemStore(), b: assistantwire.ModelBinding{Provider: "launcher.codex"}}
@@ -68,7 +68,7 @@ func TestStartSessionSaysWhatTheEngineRanInstead(t *testing.T) {
 
 func TestStartSessionForwardsImageOnlyPromptAndClientMessageID(t *testing.T) {
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	starts := make(chan map[string]any, 1)

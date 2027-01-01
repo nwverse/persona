@@ -22,7 +22,7 @@ func TestInboxPostSourceLabel(t *testing.T) {
 		`{"title":"Report","summary":"One result","reason":"Requested","source_label":"  Reports  "}`,
 		`{"title":"Report","summary":"Updated result","reason":"Requested"}`,
 	} {
-		if _, err := h.Service.toolInboxPost(ctx, "m1", "s1", json.RawMessage(args)); err != nil {
+		if _, err := h.Service.inbox.posts.Tool(ctx, "m1", "s1", json.RawMessage(args)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -31,7 +31,7 @@ func TestInboxPostSourceLabel(t *testing.T) {
 		t.Fatalf("repeated post should update the same assistant item: %+v", items)
 	}
 	args := `{"title":"Report","summary":"Result","reason":"Requested","source_label":"` + strings.Repeat("報", 25) + `"}`
-	if _, err := h.Service.toolInboxPost(ctx, "m1", "s2", json.RawMessage(args)); err == nil {
+	if _, err := h.Service.inbox.posts.Tool(ctx, "m1", "s2", json.RawMessage(args)); err == nil {
 		t.Fatal("post accepted a label longer than 24 characters")
 	}
 
@@ -111,7 +111,7 @@ func TestScheduledInboxDestination(t *testing.T) {
 	h.Service.schedule().NoteRound("server", "s2", task.ID, "", now)
 	h.f.setItems(proto.Item{ID: "request", Role: "user", Kind: proto.KindText, Source: schedule.TaskMessageSource(task), Text: task.Prompt, TS: now})
 	args := json.RawMessage(`{"title":"Report","summary":"One result","reason":"Scheduled"}`)
-	if _, err := h.Service.toolInboxPost(ctx, "server", "s2", args); err != nil {
+	if _, err := h.Service.inbox.posts.Tool(ctx, "server", "s2", args); err != nil {
 		t.Fatal(err)
 	}
 	items := postItems(h)
@@ -153,7 +153,7 @@ func TestScheduledInboxPostEveryDefaultsToScheduledTasks(t *testing.T) {
 	h := postHub(t)
 	setTasks(h.Service, schedule.Task{ID: "fu_report", Title: "Report", Inbox: schedule.InboxEvery, RunMachineID: "server", RunSessionID: "s1"})
 	h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Status: proto.StatusIdle, LastText: "Result"})
-	h.Service.inboxPostEvery(ctx, "server", "s1")
+	h.Service.inbox.posts.Every(ctx, "server", "s1")
 	items := postItems(h)
 	if len(items) != 1 || items[0].Source != "assistant" || items[0].SourceLabel != "定时任务" {
 		t.Fatalf("default scheduled source: %+v", items)
@@ -173,7 +173,7 @@ func TestScheduledInboxPostUsesTheRunInASharedChat(t *testing.T) {
 	sc.Runs = []schedule.ScheduleRun{{ID: "run_second", RefID: second.ID, SessionID: "s1", MachineID: "server", Status: schedule.RunOK}}
 	sc.Mu.Unlock()
 	h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Status: proto.StatusIdle, LastText: "Result"})
-	h.Service.inboxPostEvery(ctx, "server", "s1")
+	h.Service.inbox.posts.Every(ctx, "server", "s1")
 	items := postItems(h)
 	if len(items) != 1 || items[0].SourceLabel != "Second label" || items[0].Folder != "Reports" {
 		t.Fatalf("shared chat used the wrong destination: %+v", items)

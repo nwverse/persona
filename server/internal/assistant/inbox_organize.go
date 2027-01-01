@@ -58,10 +58,10 @@ func (h organizerHost) HiddenParent(ctx context.Context, id string) bool {
 func (h organizerHost) ReconcileStarts(ctx context.Context) { reconcileInboxAutoStarts(ctx, h.s) }
 
 func (h organizerHost) Quarantine(ctx context.Context, cfg *assistantwire.InboxVisibilityConfig) {
-	h.s.quarantineInboxVisibility(ctx, cfg)
+	h.s.inboxAccess().Quarantine(ctx, cfg)
 }
 func (h organizerHost) MayRead(ctx context.Context, id string) (bool, error) {
-	return h.s.inboxItemModelAllowed(ctx, id)
+	return h.s.inboxAccess().IDAllowed(ctx, id)
 }
 func (h organizerHost) Hello(ctx context.Context) assistantwire.Hello { return h.s.hello(ctx) }
 func (h organizerHost) Ask(ctx context.Context, purpose, system, input string, out any) error {
@@ -76,11 +76,11 @@ func (h organizerHost) Archived(ctx context.Context, id string) {
 	settleInboxSpawnedTodos(ctx, h.s, id, inboxcontext.TriggerArchived)
 }
 func (h organizerHost) Providers(cfg *assistantwire.InboxVisibilityConfig) map[string]bool {
-	return h.s.inboxVisibilityProviders(cfg)
+	return h.s.inboxAccess().Providers(cfg)
 }
 func (h organizerHost) PrivateItem(ctx context.Context, id string, cfg *assistantwire.InboxVisibilityConfig) bool {
-	return h.s.ownerStyleInboxItemIDExcluded(ctx, id, cfg, true)
+	return h.s.inboxAccess().ItemIDExcluded(ctx, id, cfg, true)
 }
 func (h organizerHost) PrivateSession(ctx context.Context, machine, sid string) bool {
-	return h.s.ownerStyleSessionBlocked(ctx, machine, sid, true)
+	return h.s.inboxAccess().SessionBlocked(ctx, machine, sid, true)
 }

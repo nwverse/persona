@@ -1504,7 +1504,7 @@ func (w historyWire) FollowHandoffEnded(c *db.LogicalConversation, op *db.Conver
 	w.followHandoffEnded(c, op, reason)
 }
 func (w historyWire) ManagerOriginDecision(ctx context.Context, machine, session, startOrigin string, newConversation bool) (string, bool) {
-	return w.managerOriginDecision(ctx, machine, session, startOrigin, newConversation)
+	return w.inboxAccess().ManagerOriginDecision(ctx, machine, session, startOrigin, newConversation)
 }
 func (w historyWire) NoteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) {
 	w.noteConversationSpaces(ctx, rows)

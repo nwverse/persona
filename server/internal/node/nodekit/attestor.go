@@ -12,8 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Attestor verifies the nearest process that owns a socket call. An empty
-// result is final, even if a more privileged ancestor could supply evidence.
+// Attestor verifies the nearest process that owns a socket call. An empty class with a
+// generation means the owner's mode was temporarily unavailable. Never try an ancestor.
 type Attestor interface {
 	Attest(pid int, session string) (class, generation string)
 }
@@ -45,6 +45,13 @@ func (o Owners) Proof(line []int, session, name string, args json.RawMessage) pr
 		}
 		if a != nil && pid > 0 && session != "" && SourceTool(name) {
 			class, gen := a.Attest(pid, session)
+			if class == "" && gen != "" && (name == "a2a_send" || name == "task_spawn" || name == "dispatch_start") {
+				again, current := a.Attest(pid, session)
+				if current != gen {
+					break
+				}
+				class = again
+			}
 			p := proto.SourcePermission{At: time.Now().UTC(), Session: session, Class: class, Generation: gen, Digest: proto.SourceCallDigest(name, args)}
 			if p.Valid() {
 				return p
@@ -87,8 +94,9 @@ func (c claude) Attest(pid int, session string) (string, string) {
 	if mark == "" || c.registered != nil && !c.registered(mark) {
 		return "", ""
 	}
-	class := PermissionClass(c.mode())
-	if class == "" || c.generation() != mark {
+	mode := c.mode()
+	class := PermissionClass(mode)
+	if mode != "" && class == "" || c.generation() != mark {
 		return "", ""
 	}
 	return class, fmt.Sprintf("%d/%s", pid, mark)
@@ -128,7 +136,7 @@ func (a antigravity) Attest(pid int, session string) (string, string) {
 	}
 	ack, row, inbox, ok := a.verify()
 	class := PermissionClass(ack)
-	if !ok || class == "" || inbox && class == "bypass" || row != "" && PermissionClass(row) != class {
+	if !ok || ack != "" && (class == "" || inbox && class == "bypass" || row != "" && PermissionClass(row) != class) {
 		return "", ""
 	}
 	mark := a.start
@@ -192,8 +200,15 @@ func (c codex) Attest(pid int, session string) (string, string) {
 		return "", ""
 	}
 	p, thread, turn, mode, ok := c.current()
-	if !ok || p.session != session || thread == "" || thread != p.thread || turn == "" || turn != p.turn || mode != p.mode || p.class == "" || c.mark(pid) != c.start {
+	if p.session != session || thread == "" || thread != p.thread || turn == "" || turn != p.turn || p.class == "" || c.mark(pid) != c.start {
 		return "", ""
 	}
-	return p.class, fmt.Sprintf("%d/%s", pid, c.start)
+	generation := fmt.Sprintf("%d/%s/%s/%s", pid, c.start, thread, turn)
+	if !ok && mode == "" {
+		return "", generation
+	}
+	if !ok || mode != p.mode {
+		return "", ""
+	}
+	return p.class, generation
 }

@@ -3222,5 +3222,25 @@
         "投稿"
       ]
     }
+  },
+  "demo-recorder": {
+    "en": {
+      "name": "Demo Recorder",
+      "description": "Record web page walkthroughs, at desktop or phone width, as short captioned videos. Write the steps and record them in the background with one command: no window opens and your signed-in browser is never used. Afterwards it lists text that may be private and makes a contact sheet to check. Needs Chromium or Chrome on the computer, and can download one.",
+      "tags": [
+        "Development",
+        "Video",
+        "Demo"
+      ]
+    },
+    "ja": {
+      "name": "デモ録画",
+      "description": "Web ページの操作を、デスクトップ幅でもスマートフォン幅でも、字幕付きの短い動画に録画します。手順を書けば、コマンド一つでバックグラウンド録画できます。ウィンドウは開かず、ログイン済みのブラウザーも使いません。録画後は機密の可能性がある文字を一覧にし、確認用の一覧画像を作ります。Chromium または Chrome が必要で、なければダウンロードできます。",
+      "tags": [
+        "開発",
+        "動画",
+        "デモ"
+      ]
+    }
   }
 }

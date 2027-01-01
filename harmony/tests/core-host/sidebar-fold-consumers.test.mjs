@@ -193,16 +193,32 @@ test('both sidebar readers preserve all 39 shared input rosters, including the f
   await matrix.end();
 });
 
-test('real sidebar contract distinguishes absent state, empty state, padded task and blank origin', async t => {
+test('real sidebar contract infers attention for blank state and uses task_chats only for a blank origin', async t => {
   const host = startCore();
   t.after(() => host.kill());
-  const one = fields => host.projection('sidebar_chats', { assistant: { machine_id: 'hub' },
+  const one = (fields, task_chats, show = false) => host.projection('sidebar_chats', {
+    assistant: { machine_id: 'hub', recent_task_chats: show }, task_chats,
     conversations: [{ machine_id: 'm', session_id: 'row', ...fields }] });
   const legacy = { status: 'blocked', pending_interactions: 1 };
   assert.deepEqual((await one(legacy)).waiting, ['row']);
-  assert.deepEqual((await one({ ...legacy, state: '' })).recent, ['row']);
-  assert.deepEqual((await one({ origin: ' task ' })).recent, []);
-  assert.deepEqual((await one({ origin: '  ' })).recent, ['row']);
+  assert.deepEqual((await one({ ...legacy, state: '' })).waiting, ['row']);
+  assert.deepEqual((await one({ ...legacy, state: 'idle' })).recent, ['row']);
+  for (const status of ['idle', 'working', 'blocked', 'done', 'offline', 'future']) {
+    for (const pending_interactions of [0, 1]) for (const turn_error of ['', 'failed']) {
+      const row = { status, pending_interactions, turn_error };
+      const missing = await one(row);
+      for (const state of [null, '', ' \t']) assert.deepEqual(await one({ ...row, state }), missing);
+    }
+  }
+  for (const origin of [undefined, null, '', '  ', ' task ', 'user', 'channel', 'future']) {
+    const trimmed = origin?.trim();
+    for (const membership of [undefined, null, [], ['other'], [' row ']]) {
+      for (const show of [false, true]) {
+        const hidden = !show && (trimmed === 'task' || (!trimmed && membership?.[0] === ' row '));
+        assert.deepEqual((await one({ origin }, membership, show)).recent, hidden ? [] : ['row']);
+      }
+    }
+  }
   await host.end();
 });
 

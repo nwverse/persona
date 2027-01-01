@@ -46,6 +46,10 @@ catch-up and the last round of a `before_seq` page carry neither verdict nor mar
 round failed, so the web now reads that from them, and shared cases hold both sides to one rule. The whole-page test had
 passed because its mock hub always sent a verdict. A mock must leave out what the real answer leaves out.
 
+When comparing a settled round across readers (#52221), check the hub's lock separately from its display mark.
+An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
+items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
+
 ## Inline HTML is not one Markdown node (#9420)
 
 An inline script or style can have its tags in separate raw HTML nodes and its body in ordinary text, emphasis or code-span nodes. Track the hidden element across nodes when building searchable prose, but keep literal code examples and ordinary preview formatting. Render separate source fields independently so an unclosed tag in one cannot hide text from another; test the real search index, not only the text helper.

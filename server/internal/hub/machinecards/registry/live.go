@@ -9,7 +9,7 @@ import (
 // LiveHost is the hub effect boundary for entries added or removed at runtime.
 type LiveHost interface {
 	Logf(format string, args ...any)
-	SetLeaving(id string, leaving bool)
+	ClearLeaving(id string)
 	DevicesConfigChanged()
 	MeshTouch()
 	RetireShareMachine(ctx context.Context, id string) error
@@ -32,7 +32,7 @@ func (s *service[M, C]) AddMachineLive(mc Entry) {
 	}
 	d.entries = append(d.entries, mc)
 	d.mu.Unlock()
-	h.SetLeaving(mc.ID, false)
+	h.ClearLeaving(mc.ID)
 	h.Logf("[%s] added (%s): the manager connects it", mc.ID, entryKind(mc.Kind))
 	h.DevicesConfigChanged()
 	h.MeshTouch()

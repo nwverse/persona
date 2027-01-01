@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
@@ -1180,7 +1181,7 @@ func TestOwnerStyleColdStartPrivacyAndCrossEntityIsolation(t *testing.T) {
 		}
 		botItem := &record.InboxItem{ID: "lark:f_bot_chat:1", Source: "lark", Kind: KindBot, Lark: &InboxLark{FeedID: "f_bot_chat", IsGroup: false, SenderID: "ou_bot_sender"}}
 		h.Service.inbox.Hold()
-		botTarget := h.Service.inbox.ownerStyleTargetLocked(botItem)
+		botTarget := access.TargetLocked(h.Service.inbox.sources, botItem)
 		h.Service.inbox.Release()
 		if !botTarget.IsDirect || !botTarget.IsBot || botTarget.ContactID != "" {
 			t.Fatalf("KindBot target = %+v, want isDirect=true isBot=true contactID=\"\"", botTarget)

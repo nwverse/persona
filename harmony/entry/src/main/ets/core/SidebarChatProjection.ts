@@ -11,9 +11,9 @@ export function clearSidebarChatsCore(): void {
   sidebar.clear();
 }
 
-/** Only the order of already eligible Recent rows is shared. An empty state is not an absent state in
- * Rust, and a blank origin can still name a scheduled run locally. Neither goes across this boundary:
- * the caller resolves history before sorting and applies its own running/attention budget afterwards. */
+/** Only the order of already eligible Recent rows is shared. Rust infers attention for blank states
+ * and consults task_chats only for blank origins. HarmonyOS also checks history for user/channel rows.
+ * Resolve history before sorting; use neutral activity here and apply the local budget afterwards. */
 export function coreSidebarOrder<T>(rows: readonly T[], order: readonly string[], idOf: (row: T) => string,
   activityOf: (row: T) => number | undefined): T[] | undefined {
   if (!sidebar.enabled || rows.length < 2 || rows.length > 128 || order.length > 128) return undefined;
