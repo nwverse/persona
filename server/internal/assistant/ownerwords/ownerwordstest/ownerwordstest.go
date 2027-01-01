@@ -8,11 +8,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -59,6 +61,11 @@ type Store struct {
 	counts        int
 	leaseRequests int
 	renewals      int
+}
+
+// Transaction fails: an empty database has no seats to read.
+func (s *Store) Transaction(context.Context, func(pgx.Tx) error) error {
+	return errors.New("ownerwordstest: no seats")
 }
 
 var (
