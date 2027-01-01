@@ -757,6 +757,10 @@ func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 	cancel()
 	if err != nil {
 		e.Launcher, e.Model = launcher, model
+		if isStartPlanRefusal(err) {
+			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: startRefusedClass, message: "Persona 服务端拒绝启动 Agent 会话：" + startPlanRefusal})
+			return true
+		}
 		d.finishStartError(ctx, t, att, err.Error(), "启动 Agent 会话失败：")
 		return true
 	}
@@ -855,6 +859,8 @@ func errorClassInWords(class string) string {
 		return "the model service's rate or usage limit was reached"
 	case "gateway_unreachable", "gateway_error":
 		return "the inference gateway was unavailable"
+	case startRefusedClass:
+		return "the Persona server refused to start the agent session"
 	case "model_unavailable":
 		return "the configured model was unavailable on that launcher"
 	case "machine_auth_error":
@@ -1970,7 +1976,7 @@ func (d *dispatcher) finish(ctx context.Context, t *Task, att Attempt, out outco
 	}
 	var retryable *bool
 	switch out.errClass {
-	case "rejected", "config_error", "auth_expired": // another attempt would fail the same way
+	case "rejected", "config_error", "auth_expired", startRefusedClass: // another attempt would fail the same way
 		no := false
 		retryable = &no
 	}

@@ -1438,8 +1438,9 @@ func (q *Queue) hasHealthyAlternateLocked(t *Task, failedMachine string, now tim
 }
 
 // isRetryableErrorClass: the classes another attempt can get past. Not among them: rejected (the task asks for
-// something that is not there), config_error (the configured model is unavailable) and auth_expired (the agent
-// is signed out): they fail the same way until the user changes something.
+// something that is not there), config_error (the configured model is unavailable), auth_expired (the agent
+// is signed out) and start_refused (the hub does not admit the start): they fail the same way until the user
+// changes something.
 func isRetryableErrorClass(errClass string) bool {
 	switch errClass {
 	case "infra_error", "timeout", "task_failed", "rate_limited", "lost", "machine_offline", "machine_repo_error", "gateway_unreachable", "gateway_error", "stream_interrupted", "empty_reply",

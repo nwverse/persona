@@ -126,6 +126,28 @@ func (e *hubAPIError) Error() string {
 	return fmt.Sprintf("%s %s: HTTP %d (%s) %s", e.Method, e.Path, e.Status, e.Code, e.Message)
 }
 
+// startRefusedClass is a start the hub's own admission refused. Nothing ran and no gateway was involved, so another
+// attempt or launcher would be refused the same way until the hub changes.
+const startRefusedClass = "start_refused"
+
+// startPlanRefusal is how a hub words a start whose resolved permissions go beyond the requested ones. Hubs that do
+// not limit a read-only start's plan_then answer it as an uncoded 502 while the owner's default is Full access.
+const startPlanRefusal = "start plan exceeds the requested permissions"
+
+// isStartPlanRefusal reads the refusal from the hub's answer. When the hub words the error in the owner's language,
+// its original text is in detail.
+func isStartPlanRefusal(err error) bool {
+	var refused *hubAPIError
+	if !errors.As(err, &refused) {
+		return false
+	}
+	var body struct {
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}
+	return json.Unmarshal(refused.Body, &body) == nil && (body.Error == startPlanRefusal || body.Detail == startPlanRefusal)
+}
+
 func sessionStartTimeout(agentType string) time.Duration {
 	if agentType != "" && agentType != AgentClaude {
 		// The hub waits up to 100 seconds for synchronous engines such as Codex.

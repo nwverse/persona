@@ -38,6 +38,8 @@ func failureWords(class, verdict string) string {
 		return "超时"
 	case "lost":
 		return "会话丢失"
+	case startRefusedClass:
+		return "Persona 服务端拒绝启动"
 	case "rejected":
 		return "任务本身有问题（仓库或 ref 不对）"
 	case "incomplete":
@@ -212,6 +214,8 @@ func pageFailureWords(class, verdict string) string {
 		return "做太久没做完，被停下了"
 	case "lost":
 		return "做到一半断开了"
+	case startRefusedClass:
+		return "Persona 没让它开工"
 	case "rejected":
 		return "项目文件夹或版本不对"
 	case "", "task_failed":
@@ -241,6 +245,8 @@ func failureNextStep(class, verdict string) string {
 		return "把这件事拆小一点再交给它，或者在「" + settingsPath + "」里把「一件事最多做多久」调长。"
 	case "lost":
 		return "点「再试一次」重新开始。"
+	case startRefusedClass:
+		return "先把 Persona 服务端更新到最新版，再点「再试一次」。"
 	case "rejected":
 		return "看看项目在不在允许的文件夹里、版本写得对不对，然后让助手重新交给它。"
 	case "", "task_failed":
