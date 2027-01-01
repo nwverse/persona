@@ -243,7 +243,9 @@ enum SettingsV2Registry {
         if state.startRequestedTasks == false || state.mainSupervisesOwnTasks == true || state.agentTasks == true {
             modified.insert(.automation)
         }
-        if let projection = state.permissionPolicy {
+        if let projection = state.permissionPolicy, state.permissionMigration?.source == .explicitPolicy {
+            // Only an explicitly stored policy is compared with the recommended preset; a legacy projection
+            // falls back to the legacy fields below so an untouched legacy profile is never marked modified.
             if projection.preset != .developerVelocity { modified.insert(.automation) }
         } else {
             if state.orchestrationPolicy == "autonomous" {

@@ -336,6 +336,7 @@ nonisolated enum PermissionPolicyCopy {
 
     static var savedOnServer: String { String(localized: "Saved on server [Agent Permissions]") }
     static var unsavedChanges: String { String(localized: "Unsaved changes [Agent Permissions]") }
+    static var needsConfirmation: String { String(localized: "Needs confirmation [Agent Permissions]") }
     static var unsavedBanner: String {
         String(localized: "You have unsaved changes. They are not active until you save them to the server. [Agent Permissions]")
     }

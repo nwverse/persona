@@ -356570,6 +356570,14 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "引导模式会逐步确认。完全自主会让日常计划、定时调度和外发消息无需确认卡直接执行；密码、登录和隐私空间边界仍会询问。" } },
         "ja": { "stringUnit": { "state": "translated", "value": "ガイドは各手順を確認します。フル自律では、通常の計画、スケジュール、外向きメッセージを確認カードなしで実行できますが、パスワード、ログイン、プライベート空間の境界は引き続き確認します。" } }
       }
+    },
+    "Needs confirmation [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Needs confirmation" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "需要确认" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "確認が必要" } }
+      }
     }
   },
   "version": "1.0"

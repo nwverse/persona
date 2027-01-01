@@ -373,6 +373,158 @@ final class PermissionPolicy3Plus1Tests: XCTestCase {
         XCTAssertTrue(hub.sent("PUT", "/api/v1/assistant").isEmpty, "Automation is a read-only derived display")
     }
 
+    // MARK: 4b. Pending reconciliation, cached refresh and modified baseline
+
+    func testPendingReconciliationAllowsSavingUnchangedPolicyAsExplicitDocument() async throws {
+        var migrated = PermissionPolicy.preset(.strictControl)!
+        migrated.trigger.externalTier = .readOnlyDraft
+        var storedMigration = PermissionMigrationView(
+            source: .legacyMixed, legacyMixed: true, reconciliationRequired: true,
+            reasons: ["legacy workspace fields disagree; the stricter reading wins"],
+            warnings: ["bypassPermissions without autonomous orchestration is a legacy mixed state"])
+        let explicit = PermissionMigrationView(source: .explicitPolicy, legacyMixed: false, reconciliationRequired: false)
+        var putBodies: [[String: Any]] = []
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant") { _ in
+            try self.assistantJSON(policy: migrated, preset: .custom, migration: storedMigration)
+        }
+        hub.on("GET", "/api/v1/model-config") { _ in
+            try JSONSerialization.data(withJSONObject: ["purposes": [], "providers": []])
+        }
+        hub.on("PUT", "/api/v1/assistant") { req in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any])
+            putBodies.append(body)
+            storedMigration = explicit
+            return try self.assistantJSON(policy: migrated, preset: .custom, migration: explicit)
+        }
+        let model = makeModel(hub, Recorder())
+        await model.load()
+
+        XCTAssertTrue(model.policySupported)
+        XCTAssertFalse(model.hasUnsavedPolicyChanges, "the migrated projection equals the saved draft")
+        XCTAssertTrue(model.policyReconciliationPending)
+        XCTAssertEqual(model.policyMigrationNotice, .legacyMixed)
+        XCTAssertTrue(model.policySaveEnabled, "pending reconciliation can be confirmed without an unrelated edit")
+
+        let saved = await model.savePolicyDraft()
+        XCTAssertTrue(saved)
+        let body = try XCTUnwrap(putBodies.last)
+        let written = try XCTUnwrap(body["permission_policy"] as? [String: Any])
+        XCTAssertEqual(Set(written.keys), ["trigger", "workspace", "personal", "credentials"])
+        XCTAssertNil(written["preset"], "an unchanged confirmation writes the complete explicit document")
+        XCTAssertNil(body["confirm_autonomous"])
+        XCTAssertFalse(model.policyReconciliationPending)
+        XCTAssertEqual(model.policyMigrationNotice, .none)
+        XCTAssertFalse(model.policySaveEnabled)
+        XCTAssertFalse(model.hasUnsavedPolicyChanges)
+
+        // Once confirmed, saving again is a no-op.
+        let again = await model.savePolicyDraft()
+        XCTAssertFalse(again)
+        XCTAssertEqual(putBodies.count, 1)
+    }
+
+    func testPendingReconciliationWithPresetMatchedLegacyStillWritesExplicitDocument() async throws {
+        let developer = PermissionPolicy.preset(.developerVelocity)!
+        let legacy = PermissionMigrationView(source: .legacyMigration, legacyMixed: false, reconciliationRequired: true,
+                                             reasons: ["workspace full_access preserved only from consistent legacy full-access state"],
+                                             warnings: ["legacy autonomous orchestration is not silently promoted to full delegation"])
+        let explicit = PermissionMigrationView(source: .explicitPolicy, legacyMixed: false, reconciliationRequired: false)
+        var storedMigration = legacy
+        var putBodies: [[String: Any]] = []
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant") { _ in
+            try self.assistantJSON(policy: developer, preset: .developerVelocity, migration: storedMigration)
+        }
+        hub.on("GET", "/api/v1/model-config") { _ in
+            try JSONSerialization.data(withJSONObject: ["purposes": [], "providers": []])
+        }
+        hub.on("PUT", "/api/v1/assistant") { req in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any])
+            putBodies.append(body)
+            storedMigration = explicit
+            return try self.assistantJSON(policy: developer, preset: .developerVelocity, migration: explicit)
+        }
+        let model = makeModel(hub, Recorder())
+        await model.load()
+
+        XCTAssertEqual(model.policyMigrationNotice, .reconciliationRequired)
+        XCTAssertTrue(model.policyReconciliationPending)
+        XCTAssertFalse(model.hasUnsavedPolicyChanges)
+        XCTAssertTrue(model.policySaveEnabled)
+
+        let saved = await model.savePolicyDraft()
+        XCTAssertTrue(saved)
+        let body = try XCTUnwrap(putBodies.last)
+        let written = try XCTUnwrap(body["permission_policy"] as? [String: Any])
+        XCTAssertEqual(Set(written.keys), ["trigger", "workspace", "personal", "credentials"])
+        XCTAssertNil(written["preset"])
+        XCTAssertFalse(model.policyReconciliationPending)
+        XCTAssertEqual(model.policyMigrationNotice, .none)
+    }
+
+    func testCachedProjectionSeedsDraftBeforeFailedRefreshAndRetryRecovers() async throws {
+        let developer = PermissionPolicy.preset(.developerVelocity)!
+        let data = try assistantJSON(policy: developer, preset: .developerVelocity)
+        let held = try JSON.decoder.decode(APIClient.AssistantState.self, from: data)
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant") { _ in throw APIError(status: 503, message: "Unavailable") }
+        hub.on("GET", "/api/v1/model-config") { _ in throw APIError(status: 503, message: "Unavailable") }
+        let recorder = Recorder()
+        let model = AgentPermissionsModel(deps: .init(
+            api: { hub.client },
+            hubFeatures: { [self.permissionsFeature] },
+            heldAssistant: { held },
+            savedAssistant: { recorder.saved.append($0) },
+            toast: { recorder.toasts.append($0) }))
+        await model.load()
+
+        XCTAssertTrue(model.policySupported)
+        XCTAssertEqual(model.draftPolicy, developer, "the cached projection seeds the draft before any network read")
+        XCTAssertEqual(model.draftPreset, .developerVelocity)
+        XCTAssertEqual(model.savedPolicy, developer)
+        XCTAssertFalse(model.hasUnsavedPolicyChanges)
+        XCTAssertNotNil(model.error, "a failed refresh keeps an error and retry path beside the cached policy")
+        XCTAssertEqual(model.policyMigrationNotice, .none)
+
+        // Retrying after the hub answers again clears the error and keeps the draft in sync.
+        hub.on("GET", "/api/v1/assistant", json: String(decoding: data, as: UTF8.self))
+        hub.on("GET", "/api/v1/model-config", json: #"{"purposes":[],"providers":[]}"#)
+        await model.load(fresh: true)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.draftPolicy, developer)
+        XCTAssertEqual(model.draftPreset, .developerVelocity)
+        XCTAssertEqual(model.savedPolicy, developer)
+    }
+
+    func testModifiedCategoriesUsesExplicitPolicyEvidenceNotRecommendedPreset() throws {
+        let strict = PermissionPolicy.preset(.strictControl)!
+        let developer = PermissionPolicy.preset(.developerVelocity)!
+        let legacyMigration = PermissionMigrationView(source: .legacyMigration, legacyMixed: false, reconciliationRequired: false)
+        let explicit = PermissionMigrationView(source: .explicitPolicy, legacyMixed: false, reconciliationRequired: false)
+        func state(policy: PermissionPolicy, preset: PermissionPreset, migration: PermissionMigrationView,
+                   extra: [String: Any] = [:]) throws -> APIClient.AssistantState {
+            let data = try assistantJSON(policy: policy, preset: preset, migration: migration, extra: extra)
+            return try JSON.decoder.decode(APIClient.AssistantState.self, from: data)
+        }
+
+        // An untouched legacy profile projects to custom; it must not be marked modified.
+        let untouchedLegacy = try state(policy: strict, preset: .custom, migration: legacyMigration,
+                                        extra: ["default_permission_mode": "default", "orchestration_policy": "guided"])
+        XCTAssertFalse(SettingsV2Registry.modifiedCategories(state: untouchedLegacy).contains(.automation))
+
+        // An explicit recommended preset is the baseline, not a modification; an explicit strict policy is.
+        let explicitRecommended = try state(policy: developer, preset: .developerVelocity, migration: explicit)
+        XCTAssertFalse(SettingsV2Registry.modifiedCategories(state: explicitRecommended).contains(.automation))
+        let explicitStrict = try state(policy: strict, preset: .strictControl, migration: explicit)
+        XCTAssertTrue(SettingsV2Registry.modifiedCategories(state: explicitStrict).contains(.automation))
+
+        // Legacy non-default fields still mark Automation modified through the legacy baseline.
+        let legacyAutonomous = try state(policy: developer, preset: .developerVelocity, migration: legacyMigration,
+                                         extra: ["orchestration_policy": "autonomous", "default_permission_mode": "bypassPermissions"])
+        XCTAssertTrue(SettingsV2Registry.modifiedCategories(state: legacyAutonomous).contains(.automation))
+    }
+
     // MARK: 5. Light and dark rendering evidence (PERSONA_SHOTS=<dir>)
 
     func testRenderPermissions3Plus1ScreenshotsWhenRequested() async throws {

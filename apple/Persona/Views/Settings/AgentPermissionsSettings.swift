@@ -330,6 +330,10 @@ import SwiftUI
         if !policyConfirmShown { policyConfirmation = nil }
         if !legacyOrchestrationConfirmShown { legacyOrchestrationConfirmation = nil }
         if assistant == nil { assistant = deps.heldAssistant() }
+        if draftPolicy == nil {
+            draftPolicy = policyProjection?.policy
+            draftPreset = policyProjection?.preset
+        }
         let draftWasDirty = hasUnsavedPolicyChanges
         defer { hasLoaded = true }
         guard let api else {
@@ -614,7 +618,14 @@ import SwiftUI
         guard let saved = savedPolicy, let draft = draftPolicy else { return false }
         return draft != saved
     }
-    var policySaveEnabled: Bool { policySupported && hasUnsavedPolicyChanges && !savingPolicy }
+    /// A legacy mixed or reconciliation-required projection is already the stricter server policy, but the
+    /// owner must confirm it once so the server persists an explicit policy document.
+    var policyReconciliationPending: Bool {
+        policySupported && policyMigrationNotice != .none
+    }
+    var policySaveEnabled: Bool {
+        policySupported && (hasUnsavedPolicyChanges || policyReconciliationPending) && !savingPolicy
+    }
 
     /// Read-only Automation view state derived from the saved server policy.
     var automationSummary: PermissionAutomationSummary {
@@ -686,11 +697,15 @@ import SwiftUI
     /// `permission_policy_confirmation_required` and opens the owner confirmation.
     @discardableResult
     func savePolicyDraft() async -> Bool {
-        guard let saved = savedPolicy, let draft = draftPolicy, draft != saved, !savingPolicy else { return false }
+        guard let saved = savedPolicy, let draft = draftPolicy, !savingPolicy else { return false }
+        let changed = draft != saved
+        guard changed || policyReconciliationPending else { return false }
         let write: PermissionPolicyWrite
-        if let preset = draftPreset, preset.isSelectable, PermissionPolicy.preset(preset) == draft {
+        if changed, let preset = draftPreset, preset.isSelectable, PermissionPolicy.preset(preset) == draft {
             write = .preset(preset)
         } else {
+            // An unchanged pending reconciliation writes the complete document so the server persists an
+            // explicit policy instead of leaving the legacy projection in place.
             write = .policy(draft)
         }
         return await sendPolicy(write, expected: draft, confirmed: false)
@@ -1492,15 +1507,18 @@ struct Permissions3Plus1Section: View {
 
     private var statusSection: some View {
         let dirty = model.hasUnsavedPolicyChanges
+        let needsConfirmation = model.policyReconciliationPending && !dirty
         let savedTitle = PermissionPolicyCopy.presetTitle(model.savedPreset ?? .custom)
+        let statusTitle = dirty ? PermissionPolicyCopy.unsavedChanges
+            : (needsConfirmation ? PermissionPolicyCopy.needsConfirmation : PermissionPolicyCopy.savedOnServer)
         return Section {
             HStack(alignment: .top, spacing: Theme.Space.s) {
-                ThemedIcon(dirty ? Theme.Icon.info : Theme.Icon.successFilled)
-                    .foregroundStyle(dirty ? Theme.cautionText : Theme.positive)
+                ThemedIcon(dirty || needsConfirmation ? Theme.Icon.info : Theme.Icon.successFilled)
+                    .foregroundStyle(dirty || needsConfirmation ? Theme.cautionText : Theme.positive)
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                    Text(dirty ? PermissionPolicyCopy.unsavedChanges : PermissionPolicyCopy.savedOnServer)
+                    Text(statusTitle)
                         .font(Theme.Font.bodyStrong)
-                        .foregroundStyle(dirty ? Theme.cautionText : .primary)
+                        .foregroundStyle(dirty || needsConfirmation ? Theme.cautionText : .primary)
                     Text(PermissionPolicyCopy.savedOnServer + " · " + savedTitle)
                         .font(Theme.Font.caption)
                         .foregroundStyle(.secondary)
@@ -1513,6 +1531,17 @@ struct Permissions3Plus1Section: View {
             if dirty {
                 NoticeBanner(text: PermissionPolicyCopy.unsavedBanner, tone: .caution, lineLimit: nil) { EmptyView() }
                     .accessibilityIdentifier("permission-policy.unsaved-banner")
+            }
+            if let error = model.error {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Label(error, systemImage: Theme.Icon.error)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(Theme.danger)
+                    Button(String(localized: "Reload [Lark Chat Pins View 7bdd5c]")) { Task { await model.load(fresh: true) } }
+                        .lineLimit(1)
+                        .accessibilityIdentifier("permission-policy.reload")
+                }
+                .accessibilityIdentifier("permission-policy.refresh-error")
             }
             if let error = model.policyError {
                 Label(error, systemImage: Theme.Icon.error)
