@@ -856,9 +856,9 @@ class ManualWorkflowTests(unittest.TestCase):
         required_job = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']['required']
         checkout = next(step for step in required_job['steps'] if step.get('id') == 'checkout')
         self.assertEqual(checkout['env']['CI_SHA'], '${{ github.sha }}')
-        self.assertIn('--depth=1', checkout['run'])
+        self.assertIn('fetch_opts=(--depth=2)', checkout['run'])
         self.assertIn('[ ! -s .git/objects/info/alternates ]', checkout['run'])
-        self.assertIn('filter_args=(--filter=blob:none)', checkout['run'])
+        self.assertIn('fetch_opts=(--depth=1 --filter=blob:none)', checkout['run'])
         self.assertIn('core.sparseCheckout true', checkout['run'])
         self.assertIn('/scripts/ci/required.py', checkout['run'])
         self.assertNotIn('git config --local http.', checkout['run'])
