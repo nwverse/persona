@@ -4925,4 +4925,173 @@ test('assistant worker sessionPid tracks worker.session across platforms, clears
     companion.live.delete(dupGiven)
     companion.runtime.sessionPid(dupGiven, 0)
   }
+
+  // 4) Concurrent same-ID visitor retry during post-bind rollback:
+  //    when a failed start deletes `live` and awaits closeSession before retiring its detached worker,
+  //    neither a dying process event nor retiring() from the old worker may clear a concurrent retry's
+  //    pre-bind sessionPid (during withTools) or already-bound live sessionPid/assistantPid.
+  {
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'linux' })
+
+    const retryHome = mkdtempSync(join(tmpdir(), 'persona-opencode-pid-retry-'))
+    t.after(() => rmSync(retryHome, { recursive: true, force: true }))
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    n.visitorRun = () => ['/usr/bin/env']
+    const db = fakeV1Db()
+    const acp = new FakeAcpClient()
+    let nextPid = 53000
+    let workerIdx = 0
+
+    let enteredClose1, releaseClose1
+    let enteredRetry1WithTools, releaseRetry1WithTools
+    let enteredClose2, releaseClose2
+
+    const makeDeferred = () => {
+      let resolve
+      const promise = new Promise((r) => { resolve = r })
+      return { promise, resolve }
+    }
+    const close1Entered = makeDeferred()
+    const close1Gate = makeDeferred()
+    enteredClose1 = close1Entered.promise
+    releaseClose1 = close1Gate.resolve
+
+    const retry1ToolsEntered = makeDeferred()
+    const retry1ToolsGate = makeDeferred()
+    enteredRetry1WithTools = retry1ToolsEntered.promise
+    releaseRetry1WithTools = retry1ToolsGate.resolve
+
+    const close2Entered = makeDeferred()
+    const close2Gate = makeDeferred()
+    enteredClose2 = close2Entered.promise
+    releaseClose2 = close2Gate.resolve
+    t.after(() => {
+      releaseClose1()
+      releaseRetry1WithTools()
+      releaseClose2()
+    })
+
+    const writeToolsPid = (mcpServers) => {
+      const env = mcpServers?.[0]?.env || []
+      const plain = env.find((e) => e.name === 'PERSONA_MCP_PLAIN')?.value
+      if (plain) writeFileSync(plain, `${process.pid}\n`)
+    }
+
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: retryHome,
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const child = new FakeAcpClient()
+        const idx = workerIdx++
+        child.nextId = idx * 10 + 1
+        if (idx === 0 || idx === 2) child.failModeSet = 'plan'
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        const origResume = child.resumeSession.bind(child)
+        child.resumeSession = async (params) => {
+          if (idx === 1) {
+            retry1ToolsEntered.resolve()
+            await retry1ToolsGate.promise
+          }
+          writeToolsPid(params.mcpServers)
+          return origResume(params)
+        }
+        const origClose = child.closeSession.bind(child)
+        child.closeSession = async (sessionId) => {
+          if (idx === 0) {
+            close1Entered.resolve()
+            await close1Gate.promise
+            // Simulate a dying process(0) emitted while closeSession finishes before discard().
+            child.emit('process', 0)
+          } else if (idx === 2) {
+            close2Entered.resolve()
+            await close2Gate.promise
+            child.emit('process', 0)
+          }
+          return origClose(sessionId)
+        }
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+        }
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    // 4a) Old post-bind failed start retires while concurrent retry is still pre-bind in withTools().
+    const retryPreBindId = 'opencode-01a20000-0000-7000-8000-0000000000d6'
+    const failedStart1 = n.peer.call('session.start', {
+      cwd: join(retryHome, '.persona', 'assistant'),
+      assistant: true,
+      session_id: retryPreBindId,
+      mode: 'plan',
+    })
+    await enteredClose1
+
+    const retryStart1 = n.peer.call('session.start', {
+      cwd: join(retryHome, '.persona', 'assistant'),
+      assistant: true,
+      session_id: retryPreBindId,
+    })
+    await enteredRetry1WithTools
+    await until('retry pre-bind sessionPid published', () => n.last('runtime.session_pids')?.pids?.[retryPreBindId] === 53002)
+
+    releaseClose1()
+    await assert.rejects(failedStart1)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      n.last('runtime.session_pids')?.pids?.[retryPreBindId],
+      53002,
+      'retiring a detached failed start must not clear a concurrent retry pre-bind sessionPid',
+    )
+
+    releaseRetry1WithTools()
+    await retryStart1
+    await until('retry bound sessionPid preserved', () => n.last('runtime.session_pids')?.pids?.[retryPreBindId] === 53002)
+    await until('retry bound assistantPid published', () => n.last('runtime.assistant_pids')?.pids?.[retryPreBindId] === 53002)
+
+    // 4b) If a concurrent retry races all the way to bind() before the old worker retires,
+    //     assistantWorkers.bind rejects with busy; both failed starts roll back cleanly with
+    //     zero leaked sessionPid/assistantPid and without disturbing unrelated live sessions.
+    const retryBusyId = 'opencode-01a20000-0000-7000-8000-0000000000e7'
+    const failedStart2 = n.peer.call('session.start', {
+      cwd: join(retryHome, '.persona', 'assistant'),
+      assistant: true,
+      session_id: retryBusyId,
+      mode: 'plan',
+    })
+    await enteredClose2
+
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: join(retryHome, '.persona', 'assistant'),
+        assistant: true,
+        session_id: retryBusyId,
+      }),
+      (err) => err.code === 'busy',
+    )
+
+    releaseClose2()
+    await assert.rejects(failedStart2)
+    await until('both failed starts leave no leaked sessionPid', () => !n.last('runtime.session_pids')?.pids?.[retryBusyId])
+    await until('both failed starts leave no leaked assistantPid', () => !n.last('runtime.assistant_pids')?.pids?.[retryBusyId])
+    assert.equal(n.last('runtime.session_pids')?.pids?.[retryPreBindId], 53002)
+    assert.equal(n.last('runtime.assistant_pids')?.pids?.[retryPreBindId], 53002)
+  }
 })

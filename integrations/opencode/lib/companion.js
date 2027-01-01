@@ -277,10 +277,10 @@ export function createOpencodeCompanion(options = {}) {
       const session = worker.session
       if (!session) {
         const startingId = worker.startingSessionId
-        if (startingId && !live.has(startingId)) rt.sessionPid(startingId, pid)
+        if (startingId && !live.has(startingId) && startingOwner(startingId) === worker) rt.sessionPid(startingId, pid)
         return
       }
-      if (session.worker !== worker) return
+      if (session.worker !== worker || live.get(session.id) !== session) return
       rt.assistantPid(session.id, pid)
       // The node tells by this process whose a request from below it is.
       rt.sessionPid(session.id, pid)
@@ -394,7 +394,9 @@ export function createOpencodeCompanion(options = {}) {
       gates.reset()
       if (!connected) return
       for (const worker of assistantWorkers?.workers ?? []) {
-        if (worker.session && !worker.retiring) rt.assistantPid(worker.session.id, worker.acp.pid)
+        if (worker.session && !worker.retiring && live.get(worker.session.id) === worker.session) {
+          rt.assistantPid(worker.session.id, worker.acp.pid)
+        }
       }
       if (assistantEnabled) void gates.refresh()
     },
@@ -447,8 +449,10 @@ export function createOpencodeCompanion(options = {}) {
         return
       }
       if (session.worker !== worker) return
-      rt.assistantPid(session.id, 0)
-      rt.sessionPid(session.id, 0)
+      const activeLive = live.get(session.id)
+      const replacedByLive = Boolean(activeLive && activeLive !== session)
+      if (!replacedByLive) rt.assistantPid(session.id, 0)
+      if (!replacedByLive && !startingOwner(session.id)) rt.sessionPid(session.id, 0)
       session.worker = null
       session.loadedGeneration = 0
       session.mcpRoute?.release()
@@ -1988,7 +1992,7 @@ export function createOpencodeCompanion(options = {}) {
           return
         }
         s.loadedGeneration = acp.generation
-        if (s.worker?.acp === acp && !s.worker.retiring) {
+        if (s.worker?.acp === acp && !s.worker.retiring && live.get(s.id) === s) {
           rt.assistantPid(s.id, acp.pid)
           rt.sessionPid(s.id, acp.pid)
         }
