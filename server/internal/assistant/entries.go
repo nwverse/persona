@@ -150,7 +150,7 @@ func (h *entrySourcesHost) RecallExtensionMemoryQuery(ctx context.Context, machi
 
 // DirectionKey maps a conversation or fixed id to the direction stable id the decision tag stores.
 func (h *entrySourcesHost) DirectionKey(ctx context.Context, id string) (string, error) {
-	return h.s.supervisors(ctx).DirectionKey(ctx, id)
+	return h.s.directionFixed(ctx, id)
 }
 
 // CardTodoScope is the card's to-do from the to-do book: the one it names, else the one active in the conversation,

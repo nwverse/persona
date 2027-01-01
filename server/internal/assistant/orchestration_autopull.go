@@ -18,13 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/directionid"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -137,24 +134,8 @@ func (s *Service) autopullCanonMachine(machine string) string {
 
 func (s *Service) autopullNow() time.Time { return s.autopull.Now() }
 
-// autopullKey resolves the direction bucket for an id that may be a direction lead, a main/ordinary conversation or an
-// origin: a non-direction id is kept as-is (KeyOrRaw); a mapping read failure is returned, never papered over.
-func (s *Service) autopullKey(ctx context.Context, id string) (string, error) {
-	return s.supervisors(ctx).KeyOrRaw(ctx, id)
-}
-
-func autopullFixedKey(ids supervisionstore.Identities, id string) string {
-	if id == "" {
-		return ""
-	}
-	if d := ids.Of(id); d != (directionid.ID{}) {
-		return directionidadapt.Store(d).ID
-	}
-	return id
-}
-
 func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID, todoID string) {
-	key, err := s.autopullKey(ctx, dirID)
+	key, err := s.directionFixed(ctx, dirID)
 	if err != nil {
 		s.logf("autopull replenish created: direction identities unavailable: %v", err)
 		return
@@ -166,19 +147,19 @@ func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo
 	var supervisor string
 	var supUpdated time.Time
 	if t.Supervision != nil {
-		key, err := s.autopullKey(ctx, t.Supervision.Supervisor)
+		key, err := s.directionFixed(ctx, t.Supervision.Supervisor)
 		if err != nil {
 			s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
 			return
 		}
 		supervisor, supUpdated = key, t.Supervision.UpdatedAt
 	}
-	directionID, err := s.autopullKey(ctx, t.DirectionID)
+	directionID, err := s.directionFixed(ctx, t.DirectionID)
 	if err != nil {
 		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
 		return
 	}
-	origin, err := s.autopullKey(ctx, t.Origin)
+	origin, err := s.directionFixed(ctx, t.Origin)
 	if err != nil {
 		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
 		return
@@ -414,7 +395,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 	}
 	activeSet := make(map[string]bool, len(dirs))
 	for _, d := range dirs {
-		activeSet[autopullFixedKey(identities, d.id)] = true
+		activeSet[identities.Fixed(d.id)] = true
 	}
 	s.autopull.PruneCooldowns(ctx, s.store(), s.logf, activeSet, now)
 	if len(dirs) == 0 {
@@ -460,7 +441,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			break
 		}
 		dir := dirs[idx]
-		dirKey := autopullFixedKey(identities, dir.id)
+		dirKey := identities.Fixed(dir.id)
 		if sweep.Woken() >= maxPerTick {
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullTickCap)
 			continue

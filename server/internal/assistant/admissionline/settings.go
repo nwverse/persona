@@ -346,19 +346,15 @@ func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName,
 	return DefaultDirectionCap
 }
 
-// RewriteDirectionCapKeys turns the id-or-name keys of a direction cap map into stable direction ids. resolve maps an
-// id to its fixed key and leaves a name or other non-direction key unchanged (KeyOrRaw). A mapping error aborts the
-// save; two keys ending on one id are rejected as duplicate entries were.
-func RewriteDirectionCapKeys(m map[string]int, resolve func(string) (string, error)) (map[string]int, error) {
+// RewriteDirectionCapKeys maps the id-or-name keys of a direction cap map to stable ids via resolve. resolve is the
+// pure Identities.Fixed mapping (non-direction keys are returned unchanged). Duplicate final keys are rejected.
+func RewriteDirectionCapKeys(m map[string]int, resolve func(string) string) (map[string]int, error) {
 	if len(m) == 0 {
 		return m, nil
 	}
 	out := make(map[string]int, len(m))
 	for key, cap := range m {
-		final, err := resolve(key)
-		if err != nil {
-			return nil, err
-		}
+		final := resolve(key)
 		if final == "" {
 			final = key
 		}

@@ -300,8 +300,7 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 				lead, _ := identities.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed}))
 				return lead
 			}
-			lead, _ := s.supervisors(ctx).DirectionLead(ctx, fixed)
-			return lead
+			return s.directionLeadOf(ctx, fixed)
 		}
 		if out.Direction != nil {
 			lead := leadFor(*out.Direction)
@@ -355,7 +354,11 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 	if entry, ok := s.directionEntries(records)[[2]string{machine, sid}]; ok && entry.live() && entry.Direction != "" {
 		// The book stores the fixed id; resolve the current lead for the space check. No lead means the direction can no
 		// longer be placed, but the archived session must stay hidden from extensions rather than be revealed.
-		lead, leadOK := s.supervisors(ctx).DirectionLead(ctx, entry.Direction)
+		ids, idErr := s.directionIdentities(ctx, []string{entry.Direction})
+		if idErr != nil {
+			return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
+		}
+		lead, leadOK := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: entry.Direction}))
 		if !leadOK {
 			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
 		}
@@ -641,28 +644,45 @@ func (s *Service) directionSessionRawRecords(ctx context.Context) (map[string]di
 // directionRecordsForLeads presents stored fixed ids as the lead conversations placement keys on. A mapping read
 // failure is returned: the caller must not treat a fixed id as a conversation. An entry whose direction has no current
 // lead becomes "", so placement skips it.
+func (s *Service) directionLeadOf(ctx context.Context, fixed string) string {
+	ids, err := s.directionIdentities(ctx, []string{fixed})
+	if err != nil {
+		s.logf("direction lead identities unavailable for %q: %v", fixed, err)
+		return ""
+	}
+	lead, _ := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: fixed}))
+	return lead
+}
+
 func (s *Service) directionRecordsForLeads(ctx context.Context, records map[string]directionFiling) (map[string]directionFiling, error) {
-	if len(records) == 0 {
-		return records, nil
+	out := make(map[string]directionFiling, len(records))
+	for key, record := range records {
+		out[key] = record
+	}
+	if len(out) == 0 {
+		return out, nil
 	}
 	known := []string{}
-	for _, e := range records {
+	for _, e := range out {
 		if e.Direction != "" {
 			known = append(known, e.Direction)
 		}
 	}
-	ids, err := s.supervisors(ctx).Identities(ctx, known)
+	ids, err := s.directionIdentities(ctx, known)
 	if err != nil {
 		return nil, err
 	}
-	leads := ids.LeadMap(known)
-	for k, e := range records {
+	for key, e := range out {
 		if e.Direction != "" {
-			e.Direction = leads[e.Direction]
-			records[k] = e
+			if lead, ok := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: e.Direction})); ok {
+				e.Direction = lead
+			} else {
+				e.Direction = ""
+			}
+			out[key] = e
 		}
 	}
-	return records, nil
+	return out, nil
 }
 
 func (s *Service) directionOrigins(ctx context.Context) (map[string]origins.Origin, error) {

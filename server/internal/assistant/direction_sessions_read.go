@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -321,7 +322,11 @@ func (s *Service) directionHeld(ctx context.Context, rules directionRules, recor
 	if err != nil {
 		return 0, err
 	}
-	lead, _ := s.supervisors(ctx).DirectionLead(ctx, direction)
+	ids, err := s.directionIdentities(ctx, []string{direction})
+	if err != nil {
+		return 0, err
+	}
+	lead, _ := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: direction}))
 	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == lead }, look)
 	if err != nil {
 		return 0, err

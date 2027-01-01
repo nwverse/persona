@@ -257,7 +257,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 	// Match rules on the direction's stable id; an ordinary/main conversation stays its own id (KeyOrRaw), while an
 	// identity read failure disables direction matching for this start rather than guessing.
 	if dirID != "" {
-		key, err := s.supervisors(ctx).KeyOrRaw(ctx, dirID)
+		key, err := s.directionFixed(ctx, dirID)
 		if err != nil {
 			s.logf("start defaults direction identities unavailable: %v", err)
 			dirID = ""

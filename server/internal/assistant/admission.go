@@ -138,6 +138,15 @@ func (s *Service) readAdmissionSettings(ctx context.Context) (AdmissionSettings,
 			return AdmissionSettings{}, err
 		}
 	}
+	// The stored map is keyed by stable ids; the in-memory cache and the public cap lookup use the lead conversations.
+	// Read the identities once for all entries. A failure returns an error so the last-good fallback is used.
+	if len(v.DirectionCapByDirection) > 0 {
+		ids, err := s.directionIdentities(ctx, slices.Collect(maps.Keys(v.DirectionCapByDirection)))
+		if err != nil {
+			return AdmissionSettings{}, err
+		}
+		v.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(v.DirectionCapByDirection), ids.Shown)
+	}
 	b.mu.Lock()
 	if b.gen == gen {
 		cp := v
@@ -196,18 +205,9 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 // direction's displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the
 // original gate shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes
 // a limit. The in-flight count keeps matching the supervising conversation (directionCountLocked).
-// directionCapUnavailable is a fail-closed cap sentinel when the direction identities cannot be read: the start is
-// denied and stays queued rather than being admitted against an unknown key.
-const directionCapUnavailable = -1
-
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	name, _ := s.directionDisplayName(ctx, direction)
-	key, err := s.supervisors(ctx).KeyOrRaw(ctx, direction)
-	if err != nil {
-		s.logf("direction cap identities unavailable for %q: %v", direction, err)
-		return directionCapUnavailable
-	}
-	return admissionline.DirectionCap(cfg, key, name, project)
+	return admissionline.DirectionCap(cfg, direction, name, project)
 }
 
 // directionDisplayName is the displayed name of a current leader conversation (the directions tree's name), so a
@@ -737,23 +737,13 @@ func (s *Service) placementViolationLocked(p *placement, machine, direction stri
 	if why := s.resourceLockViolationLocked(p, machine, lim.ResourceLock()); first == nil {
 		first = why
 	}
-	if direction != "" {
-		cap := lim.DirectionCap()
-		switch {
-		case cap == directionCapUnavailable:
-			why := admissionline.Message("assistant-tasks.admission_direction_full", i18n.Args{"running": 0, "limit": 0})
+	if direction != "" && lim.DirectionCap() > 0 {
+		running := s.directionCountLocked(direction) + s.admission.directionClaims[direction]
+		if running >= lim.DirectionCap() {
+			why := admissionline.Message("assistant-tasks.admission_direction_full", i18n.Args{"running": running, "limit": lim.DirectionCap()})
 			p.violation(machine, why)
 			if first == nil {
 				first = why
-			}
-		case cap > 0:
-			running := s.directionCountLocked(direction) + s.admission.directionClaims[direction]
-			if running >= cap {
-				why := admissionline.Message("assistant-tasks.admission_direction_full", i18n.Args{"running": running, "limit": cap})
-				p.violation(machine, why)
-				if first == nil {
-					first = why
-				}
 			}
 		}
 	}
@@ -923,7 +913,6 @@ func (s *Service) getAdmission(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	v.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(v.DirectionCapByDirection), func(k string) (string, bool) { return s.supervisors(ctx).DirectionLead(ctx, k) })
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return "", err
@@ -998,12 +987,16 @@ func (s *Service) compareAdmissionSetting(ctx context.Context, expected int64, i
 		return false, errors.New("the store cannot compare settings")
 	}
 	in.Revision = expected + 1
-	keys, err := admissionline.RewriteDirectionCapKeys(in.DirectionCapByDirection, func(k string) (string, error) { return s.supervisors(ctx).KeyOrRaw(ctx, k) })
+	ids, err := s.directionIdentities(ctx, slices.Collect(maps.Keys(in.DirectionCapByDirection)))
 	if err != nil {
 		return false, err
 	}
-	in.DirectionCapByDirection = keys
-	saved, err := cas.CompareSetting(ctx, admissionSettingsKey, expected, in)
+	stored := in
+	stored.DirectionCapByDirection, err = admissionline.RewriteDirectionCapKeys(maps.Clone(in.DirectionCapByDirection), ids.Fixed)
+	if err != nil {
+		return false, err
+	}
+	saved, err := cas.CompareSetting(ctx, admissionSettingsKey, expected, stored)
 	if err != nil {
 		return false, err
 	}
@@ -1059,11 +1052,9 @@ func (h admissionAPIHost) SaveAdmission(ctx context.Context, expected int64, raw
 // admissionView is GET's answer: the stored document with its revision, the built-in defaults and each computer's
 // effective lines at the scheduler's clock.
 func (s *Service) admissionView(ctx context.Context, cfg AdmissionSettings) assistantwire.AdmissionView {
-	shown := cfg
-	shown.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(cfg.DirectionCapByDirection), func(k string) (string, bool) { return s.supervisors(ctx).DirectionLead(ctx, k) })
 	out := assistantwire.AdmissionView{
-		Revision: shown.Revision,
-		Settings: shown,
+		Revision: cfg.Revision,
+		Settings: cfg,
 		Defaults: admissionline.DefaultAdmissionDefaults(),
 		Machines: []assistantwire.AdmissionMachineView{},
 	}

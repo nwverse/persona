@@ -22,7 +22,7 @@ func (s *Service) startDefaultsRoutes() {
 	s.handle("GET /api/v1/assistant/start-defaults", func(w http.ResponseWriter, r *http.Request) {
 		policy := s.settings(r.Context()).StartDefaults.InForce(time.Now().UTC())
 		policy = policy.DisplayDirectionKeys(func(key string) (string, bool) {
-			return s.supervisors(r.Context()).DirectionLead(r.Context(), key)
+			return s.directionShown(r.Context(), key)
 		})
 		apierr.WriteJSON(w, map[string]any{"start_defaults": policy})
 	})
@@ -73,7 +73,7 @@ func (s *Service) startDefaultsRoutes() {
 			saved = saved.WrittenBy(author)
 		}
 		saved, err = saved.RewriteDirectionKeys(func(key string) (string, error) {
-			return s.supervisors(r.Context()).KeyOrRaw(r.Context(), key)
+			return s.directionFixed(r.Context(), key)
 		})
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("direction identities unavailable"))
@@ -89,7 +89,7 @@ func (s *Service) startDefaultsRoutes() {
 		}
 		s.settingsChanged(r.Context())
 		shown := saved.DisplayDirectionKeys(func(key string) (string, bool) {
-			return s.supervisors(r.Context()).DirectionLead(r.Context(), key)
+			return s.directionShown(r.Context(), key)
 		})
 		apierr.WriteJSON(w, map[string]any{"start_defaults": shown})
 	})
