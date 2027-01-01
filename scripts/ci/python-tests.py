@@ -15,6 +15,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run import resolve, terminate
+from tempdir import preferred_temp_dir
 sys.path.insert(0, str(ROOT / "scripts" / "test"))
 from server_test_env import clean_environment
 
@@ -95,6 +96,23 @@ DEFAULT_JOBS = 6
 # with CI_PYTHON_SUITE_SECONDS. The whole launcher step is bounded separately
 # (scripts.sh gives python-tests 600 s) and suites run concurrently.
 SUITE_SECONDS = int(os.environ.get("CI_PYTHON_SUITE_SECONDS", "180"))
+
+
+def isolated_environment(source, home, caches):
+    """Cleaned suite environment with isolated HOME and a TMPDIR under the shard root.
+
+    ``source`` must be captured before the launcher clears its own environment. The root is
+    chosen by preferred_temp_dir (tmpfs on contended CI hosts); pointing TMPDIR at a dedicated
+    subdirectory keeps every suite's temp files inside the disposable root instead of the
+    runner's default temp disk.
+    """
+    environment = clean_environment(dict(source))
+    environment.update(caches)
+    environment["HOME"] = str(home)
+    tmp_dir = Path(home) / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    environment["TMPDIR"] = str(tmp_dir)
+    return environment
 
 
 def toolchain_homes(environment):
@@ -195,12 +213,13 @@ def main():
     # Resolve the caller's rustup home before the launcher replaces its own HOME; doing this in run_suite would be too late.
     homes = toolchain_homes(os.environ)
     failed = []
-    with tempfile.TemporaryDirectory(prefix="persona-ci-home-", dir=os.environ.get("TMPDIR")) as home:
-        cleaned = clean_environment(dict(os.environ))
+    # Short prefix keeps Unix socket paths under the 108-byte sun_path limit when the root is /dev/shm.
+    temp_root = preferred_temp_dir()
+    with tempfile.TemporaryDirectory(prefix="pci-", dir=temp_root) as home:
+        # Build from the live environment BEFORE clearing it, then replace it for the worker pool.
+        environment = isolated_environment(dict(os.environ), home, caches)
         os.environ.clear()
-        os.environ.update(cleaned)
-        os.environ.update(caches)
-        os.environ.update(HOME=home)
+        os.environ.update(environment)
         reservations = [socket.socket(), socket.socket()]
         try:
             for reservation in reservations:

@@ -30,6 +30,30 @@ PARTITIONS = RUNNER.go_partitions
 NODE = "./internal/node"  # the fixture module's one partitioned package
 
 
+def launcher_environment(tools, remote, profile):
+    """Whitelisted environment for the staged test-server.sh launcher.
+
+    The whitelist intentionally omits most parent variables, so the executor's
+    TMPDIR (a tmpfs root on contended CI hosts) must be carried explicitly; otherwise
+    the launcher and its staged checkout fall back to the runner's disk.
+    """
+    temp_dir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return {
+        "PATH": str(tools) + os.pathsep + os.environ["PATH"], "HOME": str(remote),
+        "TMPDIR": temp_dir,
+        "TMP": os.environ.get("TMP") or temp_dir,
+        "TEMP": os.environ.get("TEMP") or temp_dir,
+        "PERSONA_HOME": str(profile),
+        "PERSONA_CONFIG": str(profile / "production-config.json"), "PERSONA_TOKEN": "synthetic-live-token",
+        "PERSONA_DATABASE_URL": "postgres://example.invalid/production", "PERSONA_SOMETHING_NEW": "synthetic",
+        "PERSONA_TEST_DATABASE_URL": "postgres://example.invalid/not_test",
+        "CLAUDE_CONFIG_DIR": str(profile / "claude"), "CODEX_HOME": str(profile / "codex"),
+        "PGDATABASE": "persona", "PGHOST": "example.invalid", "PGPASSWORD": "synthetic-live-password",
+        "PGSERVICE": "live", "PGSERVICEFILE": str(profile / "service"),
+        "PGPASSFILE": str(profile / "passwords"), "PGOPTIONS": "synthetic", "PG_FUTURE_SETTING": "synthetic",
+    }
+
+
 class ServerTestEnvironmentTests(unittest.TestCase):
     def test_parent_proxy_routes_are_removed_without_changing_the_parent_or_build_inputs(self):
         proxies = {key: "http://proxy.example.invalid:8080" for key in (
@@ -48,6 +72,27 @@ class ServerTestEnvironmentTests(unittest.TestCase):
         # A fixture's explicit routing is set after launch and must remain usable.
         child["HTTPS_PROXY"] = "http://fixture.example.invalid:8080"
         self.assertEqual(child["HTTPS_PROXY"], "http://fixture.example.invalid:8080")
+
+    def test_launcher_environment_carries_the_executor_temp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {
+                    "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "HTTPS_PROXY": "http://proxy.example:8080"}):
+                env = launcher_environment(Path(tmp) / "tools", Path(tmp) / "remote", Path(tmp) / "profile")
+            self.assertEqual(env["TMPDIR"], tmp)
+            self.assertEqual(env["TMP"], tmp)
+            self.assertEqual(env["TEMP"], tmp)
+            self.assertTrue(env["PATH"].startswith(str(Path(tmp) / "tools") + os.pathsep))
+            self.assertEqual(env["HOME"], str(Path(tmp) / "remote"))
+            # The launcher whitelist keeps routing isolated from the parent.
+            self.assertNotIn("HTTPS_PROXY", env)
+
+    def test_launcher_environment_falls_back_to_system_tempdir(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TMPDIR", None)
+            os.environ.pop("TMP", None)
+            os.environ.pop("TEMP", None)
+            env = launcher_environment(Path("/tools"), Path("/remote"), Path("/profile"))
+            self.assertEqual(env["TMPDIR"], tempfile.gettempdir())
 
     def test_the_slow_tests_switch_passes_through_and_nothing_else_with_the_prefix(self):
         parent = {"PATH": "/usr/bin", "PERSONA_SLOW_TESTS": "1", "PERSONA_SLOW_TESTS_EXTRA": "1",
@@ -438,17 +483,7 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                  "assert (base/'scripts/deploy/db.sh').read_text()=='# synthetic db script\\n'\n"
                  "record(sdk_source=(sdk/'ext/fixture.go').read_text(),inbox_source=inbox_source)\n"
                  "sys.exit(int(os.environ.get('FAKE_GO_EXIT','0')))\n")
-            environment = {
-                "PATH": str(tools) + os.pathsep + os.environ["PATH"], "HOME": str(remote),
-                "PERSONA_HOME": str(profile),
-                "PERSONA_CONFIG": str(profile / "production-config.json"), "PERSONA_TOKEN": "synthetic-live-token",
-                "PERSONA_DATABASE_URL": "postgres://example.invalid/production", "PERSONA_SOMETHING_NEW": "synthetic",
-                "PERSONA_TEST_DATABASE_URL": "postgres://example.invalid/not_test",
-                "CLAUDE_CONFIG_DIR": str(profile / "claude"), "CODEX_HOME": str(profile / "codex"),
-                "PGDATABASE": "persona", "PGHOST": "example.invalid", "PGPASSWORD": "synthetic-live-password",
-                "PGSERVICE": "live", "PGSERVICEFILE": str(profile / "service"),
-                "PGPASSFILE": str(profile / "passwords"), "PGOPTIONS": "synthetic", "PG_FUTURE_SETTING": "synthetic",
-            }
+            environment = launcher_environment(tools, remote, profile)
             # The whole module runs through the staged go_test_partitioned.py: the other packages in one go test and
             # internal/node in go_partitions.py's -run partitions, as many as the hub's cap allows while the run holds
             # a go slot, all of them with the slots off. A -run passes through unchanged.
