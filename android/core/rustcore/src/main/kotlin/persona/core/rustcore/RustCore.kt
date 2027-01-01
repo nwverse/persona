@@ -232,4 +232,8 @@ internal object NativeBridge {
 
     /** Projects the viewed-image strip for the first represented work group in a lines input. Pure function. */
     @JvmStatic external fun projectViewedImages(input: String): String
+    /** Off-thread bot and Persona Link replays. Empty on rejection; no Android Release exports. */
+    @JvmStatic external fun projectAgentBots(input: String): String
+
+    @JvmStatic external fun projectAttention(input: String): String
 }

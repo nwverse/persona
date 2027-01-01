@@ -86,6 +86,9 @@ export interface CoreProjectionHooks {
   coreProjectTaskIndex?: (input: string) => string;
   coreProjectTurns?: (input: string) => string;
   coreProjectMarkdown?: (input: string) => string;
+  /** Optional off-thread replays. The manager still supplies live rows and counts. */
+  coreProjectAgentBots?: (input: string) => string;
+  coreProjectAttention?: (input: string) => string;
 }
 
 export type CoreProjectionHookName = keyof CoreProjectionHooks;
@@ -148,6 +151,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTaskIndex) next.coreProjectTaskIndex = source.coreProjectTaskIndex;
   if (source.coreProjectTurns) next.coreProjectTurns = source.coreProjectTurns;
   if (source.coreProjectMarkdown) next.coreProjectMarkdown = source.coreProjectMarkdown;
+  if (source.coreProjectAgentBots) next.coreProjectAgentBots = source.coreProjectAgentBots;
+  if (source.coreProjectAttention) next.coreProjectAttention = source.coreProjectAttention;
   return next;
 }
 
@@ -222,6 +227,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTaskIndex) merged.coreProjectTaskIndex = hooks.coreProjectTaskIndex;
   if (hooks.coreProjectTurns) merged.coreProjectTurns = hooks.coreProjectTurns;
   if (hooks.coreProjectMarkdown) merged.coreProjectMarkdown = hooks.coreProjectMarkdown;
+  if (hooks.coreProjectAgentBots) merged.coreProjectAgentBots = hooks.coreProjectAgentBots;
+  if (hooks.coreProjectAttention) merged.coreProjectAttention = hooks.coreProjectAttention;
   activeHooks = merged;
   clearCoreProjectionCaches();
   notifyConsumers();
@@ -394,6 +401,14 @@ export function projectInjectedOrFallback<T>(input: string, decode: (json: strin
 
 export function projectStarPromptOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectStarPrompt, input, decode, pureTS);
+}
+
+export function projectAgentBotsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentBots, input, decode, pureTS);
+}
+
+export function projectAttentionOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAttention, input, decode, pureTS);
 }
 
 /** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */
