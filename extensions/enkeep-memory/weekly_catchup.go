@@ -49,12 +49,12 @@ func nextWeek(week string) (string, time.Time) {
 	return curate.ISOWeek(monday.Format("2006-01-02")), monday
 }
 
-func (a *app) rerunTickDays(today string) (run, all []string, ok bool) {
+func (a *app) rerunTickDays(today string) (run, all, forced []string, ok bool) {
 	if !a.c.St.TryLock() {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	all = a.c.RerunPlan()
-	forced := slices.Clone(a.c.St.S.ForceReruns)
+	forced = slices.Clone(a.c.St.S.ForceReruns)
 	a.c.St.Unlock()
 	for i, day := range all {
 		if day >= today {
@@ -72,7 +72,80 @@ func (a *app) rerunTickDays(today string) (run, all []string, ok bool) {
 			run = append(run, day)
 		}
 	}
-	return run, all, true
+	return run, all, forced, true
+}
+
+type dailyGapPlan struct {
+	waiting  []string
+	inactive []string
+}
+
+// dailyGapPlan finds never-started days after the first known daily run.
+// Yesterday, pending days and manual claims keep their existing owners.
+func (a *app) dailyGapPlan(now time.Time, withOld bool) dailyGapPlan {
+	var out dailyGapPlan
+	if _, enabled := curate.ParseScheduleTime(a.c.Config().DailyAt, now, a.c.Loc); !enabled {
+		return out
+	}
+	today := now.Format("2006-01-02")
+	_, planned, forced, locked := a.rerunTickDays(today)
+	if !locked {
+		return out
+	}
+	excluded := slices.Concat(planned, forced, a.pendingUnfinishedDailyDays(now), a.owedDays())
+	claimed := make(map[string]bool, len(excluded))
+	for _, day := range excluded {
+		claimed[day] = true
+	}
+	done := map[string]bool{}
+	first := ""
+	if !a.withStateNonBlocking(func(s *store.State) {
+		for _, r := range s.Runs {
+			if r == nil || r.Kind != "daily" || r.Period >= today {
+				continue
+			}
+			if _, ok := a.validDailyFinishLocked(r, r.Period); !ok {
+				continue
+			}
+			done[r.Period] = true
+			if first == "" || r.Period < first {
+				first = r.Period
+			}
+		}
+	}) || first == "" {
+		return out
+	}
+	firstDay, err := time.Parse("2006-01-02", first)
+	if err != nil {
+		return out
+	}
+	cutoff := now.AddDate(0, 0, -curate.DefaultUnfinishedDailyMaxAgeDays)
+	missing := func(day string) bool {
+		return !done[day] && !claimed[day]
+	}
+	if withOld && firstDay.Before(cutoff) {
+		for d := firstDay; d.Before(cutoff); d = d.AddDate(0, 0, 1) {
+			if day := d.Format("2006-01-02"); missing(day) {
+				out.inactive = append(out.inactive, day)
+			}
+		}
+	}
+	if firstDay.Before(cutoff) {
+		firstDay = cutoff
+	}
+	yesterday := now.AddDate(0, 0, -1)
+	for d := firstDay; d.Before(yesterday); d = d.AddDate(0, 0, 1) {
+		day := d.Format("2006-01-02")
+		if !missing(day) {
+			continue
+		}
+		if _, failures, _ := a.dailyBackoffUntil(day); failures >= len(dailyBackoffSchedule) {
+			out.inactive = append(out.inactive, day)
+		} else {
+			out.waiting = append(out.waiting, day)
+		}
+	}
+	return out
 }
 
 func (a *app) weeklyDaysReady(week string, waiting map[string]bool) (bool, []string) {
