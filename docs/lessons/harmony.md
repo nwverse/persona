@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## A text prefix is not a text file (#52927)
+
+The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it
+examined, never the remaining bytes. Copy just that prefix from the supplied view before task transfer;
+a subarray still shares the caller's buffer. Test a changed suffix after an identical cached prefix.
+
 ## Pass the original instant and both calendar days (#52883)
 
 At 44,500 ms the client rounds to 45 seconds before selecting the form. The native reader still selects

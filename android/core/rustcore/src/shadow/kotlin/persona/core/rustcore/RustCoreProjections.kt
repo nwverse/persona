@@ -21,4 +21,7 @@ object RustCoreProjections {
     fun injected(input: String): String = NativeBridge.projectInjected(input)
     fun starPrompt(input: String): String = NativeBridge.projectStarPrompt(input)
     fun agentNames(input: String): String = NativeBridge.projectAgentNames(input)
+    fun rewindEdit(input: String): String = NativeBridge.projectRewindEdit(input)
+    fun forward(input: String): String = NativeBridge.projectForward(input)
+    fun timeRule(input: String): String = NativeBridge.projectTimeRule(input)
 }

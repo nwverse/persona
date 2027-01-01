@@ -53,7 +53,7 @@ export interface CoreProjectionHooks {
   coreProjectTokenCount?: (input: string) => string;
   /** Optional background tool naming. An empty string signals unavailability. */
   coreProjectToolNames?: (input: string) => string;
-  /** Off-thread replay only. A null language or a gray seed is a success, not a failed call. */
+  /** A validated family must match the hub hint. A null language or a gray seed is not a failed call. */
   coreProjectReplyLanguage?: (input: string) => string;
   coreProjectLookColors?: (rgba: Uint8Array) => string;
   /** Background reuse of the effective visibility mask and of window indices, never UI state. */
@@ -65,7 +65,7 @@ export interface CoreProjectionHooks {
   coreProjectForward?: (input: string) => string;
   coreProjectTimeRule?: (input: string) => string;
   coreProjectInputClip?: (input: string) => string;
-  /** Optional rewind/edit replay only. The hub still decides whether a rewind executes. */
+  /** Background decisions must agree with the original local readers. The hub still authorizes execution. */
   coreProjectRewindEdit?: (input: string) => string;
   /** Optional off-thread replays only. A missing hook leaves the caller's pure TS reader in control. */
   coreProjectGraphLayout?: (input: string) => string;
@@ -287,8 +287,9 @@ export function projectToolNamesOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
 }
 
-export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectReplyLanguage, input, decode, pureTS);
+export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectReplyLanguage), input, decode, pureTS);
 }
 
 export function projectForwardOrFallback<T>(input: string, decode: (json: string) => T | undefined,
@@ -305,8 +306,9 @@ export function projectInputClipOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(activeHooks.coreProjectInputClip, input, decode, pureTS);
 }
 
-export function projectRewindEditOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectRewindEdit, input, decode, pureTS);
+export function projectRewindEditOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectRewindEdit), input, decode, pureTS);
 }
 
 export function projectGraphLayoutOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -351,16 +353,18 @@ export function projectPrefScopeOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(activeHooks.coreProjectPrefScope, input, decode, pureTS);
 }
 
-export function projectFileTypesExtOrFallback(input: string, pureTS: () => boolean): boolean {
-  return replayOrFallback(activeHooks.coreProjectFileTypesExt, input, (json: string): boolean | undefined => {
+export function projectFileTypesExtOrFallback(input: string, pureTS: () => boolean, cache?: BackgroundProjection): boolean {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectFileTypesExt), input, (json: string): boolean | undefined => {
     const matched = JSON.parse(json) as boolean;
     return typeof matched === 'boolean' ? matched : undefined;
   }, pureTS);
 }
 
 /** An empty MIME string is a successful unknown result, unlike an empty native return. */
-export function projectFileTypesOrFallback(head: Uint8Array, pureTS: () => string): string {
-  return replayOrFallback(activeHooks.coreProjectFileTypes, head, (json: string): string | undefined => {
+export function projectFileTypesOrFallback(head: Uint8Array, pureTS: () => string,
+  cache?: BackgroundProjection<Uint8Array>, key: string = ''): string {
+  const read = cache ? (_: Uint8Array): string => cache.cached(key) : activeHooks.coreProjectFileTypes;
+  return replayOrFallback(read, head, (json: string): string | undefined => {
     const mime = JSON.parse(json) as string;
     return mime === 'text/typescript' || mime === 'video/mp2t' || mime === '' ? mime : undefined;
   }, pureTS);

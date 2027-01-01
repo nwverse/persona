@@ -1,5 +1,11 @@
 # Lessons: Android
 
+## Compare a relative time before formatting it (#52927)
+
+The chat and Agents readers floor elapsed units, even across midnight. The shared rule can choose a
+calendar date or round up instead. Pass both original instants, the viewing zone and the actual selected
+unit and count. Reconstructing the answer from a translated string or a second clock reading hides drift.
+
 ## Sample at the caller of a JVM-only reader (#52883)
 
 The same domain jar reaches Debug and Release. A callback in `injectedOf` would ship even when nobody
