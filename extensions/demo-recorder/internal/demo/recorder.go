@@ -79,6 +79,8 @@ type recorder struct {
 	pol  *policy
 	base string // address of the served directory
 
+	// Set while the browser is being prepared, when its events already arrive: written under mu, and read under it by
+	// whatever handles events.
 	page, enc string // sessions
 	pageID    string
 	mainFrame string
@@ -149,7 +151,10 @@ func (r *recorder) onEvent(e event) {
 		r.onRequest(e)
 		return
 	}
-	if e.Session == "" || e.Session != r.page {
+	r.mu.Lock()
+	page, mainFrame := r.page, r.mainFrame
+	r.mu.Unlock()
+	if e.Session == "" || e.Session != page {
 		return
 	}
 	var p struct {
@@ -187,7 +192,7 @@ func (r *recorder) onEvent(e event) {
 	}
 	switch e.Method {
 	case "Page.screencastFrame":
-		r.b.post(r.page, "Page.screencastFrameAck", map[string]any{"sessionId": p.Session})
+		r.b.post(page, "Page.screencastFrameAck", map[string]any{"sessionId": p.Session})
 		if raw, err := base64.StdEncoding.DecodeString(p.Data); err == nil {
 			r.onFrame(raw, p.Metadata.Timestamp)
 		}
@@ -210,7 +215,7 @@ func (r *recorder) onEvent(e event) {
 		clear(r.worlds)
 		r.mu.Unlock()
 	case "Page.frameStartedLoading", "Page.frameStoppedLoading":
-		if p.FrameID == r.mainFrame {
+		if p.FrameID == mainFrame {
 			r.mu.Lock()
 			r.loading = e.Method == "Page.frameStartedLoading"
 			r.mu.Unlock()
@@ -223,18 +228,18 @@ func (r *recorder) onEvent(e event) {
 			r.setFault(blocked(p.Frame.URL))
 		}
 	case "Page.javascriptDialogOpening":
-		r.b.post(r.page, "Page.handleJavaScriptDialog", map[string]any{"accept": p.Type == "beforeunload"})
+		r.b.post(page, "Page.handleJavaScriptDialog", map[string]any{"accept": p.Type == "beforeunload"})
 		if p.Type != "beforeunload" {
 			r.setFault(fail(exitStep, "dialog", "网页弹出了系统对话框，录不进画面：%s", quote(p.Message, 60)))
 		}
 	case "Network.requestWillBeSent":
-		if p.Type == "Document" && p.FrameID == r.mainFrame {
+		if p.Type == "Document" && p.FrameID == mainFrame {
 			r.mu.Lock()
 			r.document = p.RequestID
 			r.mu.Unlock()
 		}
 	case "Network.responseReceived":
-		if p.Type == "Document" && p.FrameID == r.mainFrame && p.Response.Status >= 400 {
+		if p.Type == "Document" && p.FrameID == mainFrame && p.Response.Status >= 400 {
 			r.setFault(fail(exitStep, "http_status", "网页返回错误 %d：%s", p.Response.Status, showURL(p.Response.URL)))
 		}
 	case "Network.loadingFailed":
@@ -293,7 +298,10 @@ func (r *recorder) onRequest(e event) {
 	if json.Unmarshal(e.Params, &p) != nil {
 		return
 	}
-	if e.Session == r.enc {
+	r.mu.Lock()
+	enc := r.enc
+	r.mu.Unlock()
+	if e.Session == enc {
 		r.b.post(e.Session, "Fetch.fulfillRequest", map[string]any{"requestId": p.ID, "responseCode": 200,
 			"responseHeaders": []map[string]string{{"name": "Content-Type", "value": "text/html; charset=utf-8"}},
 			"body":            base64.StdEncoding.EncodeToString([]byte("<!doctype html><title>encoder</title>"))})
@@ -402,7 +410,9 @@ func (r *recorder) prepare() error {
 	if err != nil {
 		return err
 	}
+	r.mu.Lock()
 	r.enc = enc
+	r.mu.Unlock()
 	if err := b.call(r.ctx, enc, "Fetch.enable", map[string]any{"patterns": []any{map[string]string{"urlPattern": "*"}}}, nil); err != nil {
 		return err
 	}
@@ -417,7 +427,9 @@ func (r *recorder) preparePage() error {
 	if err != nil {
 		return err
 	}
+	r.mu.Lock()
 	r.pageID, r.page = id, page
+	r.mu.Unlock()
 	locale := map[string]string{"zh": "zh-CN", "en": "en-US", "ja": "ja-JP"}[r.s.Lang]
 	var tree struct {
 		FrameTree struct {
@@ -429,7 +441,9 @@ func (r *recorder) preparePage() error {
 	if err := r.b.call(r.ctx, page, "Page.getFrameTree", nil, &tree); err != nil {
 		return err
 	}
+	r.mu.Lock()
 	r.mainFrame = tree.FrameTree.Frame.ID
+	r.mu.Unlock()
 	type command struct {
 		method string
 		params any
@@ -643,9 +657,12 @@ func (r *recorder) isLoading() bool { r.mu.Lock(); defer r.mu.Unlock(); return r
 
 // run performs every step. The video starts when the first page is ready, not while it is still blank.
 func (r *recorder) run() error {
+	// The reader is waited for: what it collected is used as soon as the steps are over.
 	ctx, cancel := context.WithCancel(r.ctx)
-	defer cancel()
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
 	go func() {
+		defer close(done)
 		t := time.NewTicker(400 * time.Millisecond)
 		defer t.Stop()
 		for {
