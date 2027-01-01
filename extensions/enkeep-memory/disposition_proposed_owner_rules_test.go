@@ -423,80 +423,89 @@ func TestCorrectionListProposedOwnerRules25KScale(t *testing.T) {
 		float64((fullAvg-baseAvg).Microseconds())/1000, last.ProposedRulesTotal)
 }
 
-func TestCorrectionListProposedOwnerRulesSkipsResolvedDispositionSuggestions(t *testing.T) {
-	discardTarget := dispRule("lr-discarded-target", ledger.StatusActive)
-	routeTarget := dispRule("lr-routed-target", ledger.StatusActive)
-	openTarget := dispRule("lr-open-target", ledger.StatusActive)
+func TestCorrectionListProposedOwnerRulesSuggestionSkipsInactiveAndResolved(t *testing.T) {
+	staleTarget := dispRule("lr-stale-target", ledger.StatusActive)
+	liveTarget := dispRule("lr-live-target", ledger.StatusActive)
 
-	eDiscarded := proposedTestEntry("e-res-discarded",
-		verifiedOwnerEv("2026-12-01", "chats/synth-a", "Verify synthetic checksum before release"),
-		verifiedOwnerEv("2026-12-02", "chats/synth-b", "Check synthetic checksum before release"),
-	)
-	eDiscarded.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: discardTarget.ID, Day: "2026-12-28"}
-	eDiscarded.Verdicts = []entry.Verdict{{
-		Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: "2026-12-28T10:00:00Z",
-		Disposition: &entry.DispositionRecord{OpID: "op-1", Action: "discard", PendingDay: "2026-12-28", Reason: "synthetic discard", At: "2026-12-28T10:00:00Z"},
-	}}
-
-	eRouted := proposedTestEntry("e-res-routed",
-		verifiedOwnerEv("2026-12-03", "chats/synth-c", "Always verify synthetic checksum before upload"),
-	)
-	eRouted.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: routeTarget.ID, Day: "2026-12-27"}
-	eRouted.Verdicts = []entry.Verdict{{
-		Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: "2026-12-27T10:00:00Z",
-		Disposition: &entry.DispositionRecord{OpID: "op-2", Action: "route", Destination: "project", Target: "synthetic", Landed: "updated page", PendingDay: "2026-12-27", At: "2026-12-27T10:00:00Z"},
-	}}
-
-	eOpen := proposedTestEntry("e-res-open",
-		verifiedOwnerEv("2026-12-04", "chats/synth-d", "Do not skip synthetic checksum verification"),
-	)
-	eOpen.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: openTarget.ID, Day: "2026-12-25"}
-
-	rMixed := safeProposedRule("lr-res-mixed", "Verify synthetic checksums before publishing.", eDiscarded.ID, eRouted.ID, eOpen.ID)
-
-	eAllDiscarded := proposedTestEntry("e-all-discarded",
-		verifiedOwnerEv("2026-12-01", "chats/synth-a", "Keep synthetic logs compact"),
-		verifiedOwnerEv("2026-12-02", "chats/synth-b", "Keep synthetic logs short"),
-	)
-	eAllDiscarded.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: discardTarget.ID, Day: "2026-12-28"}
-	eAllDiscarded.Verdicts = []entry.Verdict{{
-		Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: "2026-12-28T10:00:00Z",
-		Disposition: &entry.DispositionRecord{OpID: "op-3", Action: "discard", PendingDay: "2026-12-28", Reason: "synthetic discard", At: "2026-12-28T10:00:00Z"},
-	}}
-
-	eAllRouted := proposedTestEntry("e-all-routed",
-		verifiedOwnerEv("2026-12-03", "chats/synth-c", "Write brief synthetic logs"),
-	)
-	eAllRouted.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: routeTarget.ID, Day: "2026-12-27"}
-	eAllRouted.Verdicts = []entry.Verdict{{
-		Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: "2026-12-27T10:00:00Z",
-		Disposition: &entry.DispositionRecord{OpID: "op-4", Action: "route", Destination: "space", Target: "synthetic", Landed: "updated space", PendingDay: "2026-12-27", At: "2026-12-27T10:00:00Z"},
-	}}
-
-	rAllResolved := safeProposedRule("lr-res-all-done", "Keep synthetic build logs concise.", eAllDiscarded.ID, eAllRouted.ID)
-
-	a, _ := newDispositionApp(t, map[string]*entry.Entry{
-		eDiscarded.ID:    eDiscarded,
-		eRouted.ID:       eRouted,
-		eOpen.ID:         eOpen,
-		eAllDiscarded.ID: eAllDiscarded,
-		eAllRouted.ID:    eAllRouted,
-	}, discardTarget, routeTarget, openTarget, rMixed, rAllResolved)
-
-	got, _ := callCorrectionList(t, a, correctionListArgs{State: "pending", Limit: 50})
-	if got.ProposedRulesTotal != 2 || len(got.ProposedRules) != 2 {
-		t.Fatalf("proposed_rules = %+v, want 2 items", got.ProposedRules)
+	cases := []struct {
+		name   string
+		mutate func(*entry.Entry)
+	}{
+		{name: "deleted", mutate: func(e *entry.Entry) { e.Deleted = true }},
+		{name: "retired", mutate: func(e *entry.Entry) { e.Status = entry.Retired }},
+		{name: "merged", mutate: func(e *entry.Entry) { e.MergedInto = "e-merged-canonical" }},
+		{name: "expired", mutate: func(e *entry.Entry) { e.ValidTo = "2026-12-01" }},
+		{name: "marked_wrong", mutate: func(e *entry.Entry) {
+			e.Verdicts = []entry.Verdict{{Mark: "wrong", By: "user", At: "2026-12-28T10:00:00Z"}}
+		}},
+		{name: "discarded", mutate: func(e *entry.Entry) {
+			e.Verdicts = []entry.Verdict{{
+				Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: "2026-12-28T10:00:00Z",
+				Disposition: &entry.DispositionRecord{OpID: "op-disc", Action: "discard", PendingDay: "2026-12-28", Reason: "synthetic discard", At: "2026-12-28T10:00:00Z"},
+			}}
+		}},
+		{name: "routed", mutate: func(e *entry.Entry) {
+			e.Verdicts = []entry.Verdict{{
+				Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: "2026-12-28T10:00:00Z",
+				Disposition: &entry.DispositionRecord{OpID: "op-route", Action: "route", Destination: "project", Target: "synthetic", Landed: "updated page", PendingDay: "2026-12-28", At: "2026-12-28T10:00:00Z"},
+			}}
+		}},
 	}
-	byID := map[string]proposedRuleListItem{}
-	for _, item := range got.ProposedRules {
-		byID[item.RuleID] = item
+
+	makeThreeDayLive := func(id string) *entry.Entry {
+		return proposedTestEntry(id,
+			verifiedOwnerEv("2026-12-01", "chats/synth-a", "Verify synthetic checksum day 1"),
+			verifiedOwnerEv("2026-12-02", "chats/synth-b", "Verify synthetic checksum day 2"),
+			verifiedOwnerEv("2026-12-03", "chats/synth-c", "Verify synthetic checksum day 3"),
+		)
 	}
-	mixed := byID[rMixed.ID]
-	if mixed.Suggestion == nil || mixed.Suggestion["action"] != "merge" || mixed.Suggestion["rule_id"] != openTarget.ID {
-		t.Fatalf("mixed rule suggestion = %#v (reason=%q), want merge into %s", mixed.Suggestion, mixed.SuggestionReason, openTarget.ID)
-	}
-	allDone := byID[rAllResolved.ID]
-	if allDone.Suggestion != nil || allDone.SuggestionReason != "no existing destination suggestion" {
-		t.Fatalf("all-resolved rule suggestion = %#v reason=%q, want nil with no existing destination suggestion", allDone.Suggestion, allDone.SuggestionReason)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Rule 1: inactive or resolved entry with a newer MapSuggestion paired with a live entry with an older MapSuggestion.
+			eStale1 := proposedTestEntry("e-stale-"+tc.name, verifiedOwnerEv("2026-12-04", "chats/synth-d", "Stale synthetic quote"))
+			eStale1.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: staleTarget.ID, Day: "2026-12-28"}
+			tc.mutate(eStale1)
+
+			eLive1 := makeThreeDayLive("e-live-" + tc.name)
+			eLive1.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: liveTarget.ID, Day: "2026-12-25"}
+
+			rPaired := safeProposedRule("lr-paired-"+tc.name, "Verify synthetic checksums before publishing.", eStale1.ID, eLive1.ID)
+
+			// Rule 2: only the inactive/resolved entry carries a MapSuggestion (the live owner-day entry has none).
+			eStale2 := proposedTestEntry("e-only-stale-"+tc.name, verifiedOwnerEv("2026-12-04", "chats/synth-d", "Only stale synthetic quote"))
+			eStale2.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: staleTarget.ID, Day: "2026-12-28"}
+			tc.mutate(eStale2)
+
+			eLiveNoSug := makeThreeDayLive("e-nosug-" + tc.name)
+			rNone := safeProposedRule("lr-none-"+tc.name, "Keep synthetic build logs concise.", eStale2.ID, eLiveNoSug.ID)
+
+			a, _ := newDispositionApp(t, map[string]*entry.Entry{
+				eStale1.ID:    eStale1,
+				eLive1.ID:     eLive1,
+				eStale2.ID:    eStale2,
+				eLiveNoSug.ID: eLiveNoSug,
+			}, staleTarget, liveTarget, rPaired, rNone)
+
+			got, _ := callCorrectionList(t, a, correctionListArgs{State: "pending", Limit: 50})
+			byID := map[string]proposedRuleListItem{}
+			for _, item := range got.ProposedRules {
+				byID[item.RuleID] = item
+			}
+			paired, ok := byID[rPaired.ID]
+			if !ok {
+				t.Fatalf("paired rule %s missing from proposed_rules", rPaired.ID)
+			}
+			if paired.Suggestion == nil || paired.Suggestion["action"] != "merge" || paired.Suggestion["rule_id"] != liveTarget.ID {
+				t.Fatalf("%s paired suggestion = %#v (reason=%q), want merge into %s", tc.name, paired.Suggestion, paired.SuggestionReason, liveTarget.ID)
+			}
+			none, ok := byID[rNone.ID]
+			if !ok {
+				t.Fatalf("none-suggestion rule %s missing from proposed_rules", rNone.ID)
+			}
+			if none.Suggestion != nil || none.SuggestionReason != "no existing destination suggestion" {
+				t.Fatalf("%s all-unavailable suggestion = %#v reason=%q, want nil with no existing destination suggestion", tc.name, none.Suggestion, none.SuggestionReason)
+			}
+		})
 	}
 }
