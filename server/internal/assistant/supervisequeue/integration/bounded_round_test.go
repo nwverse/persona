@@ -296,7 +296,7 @@ func TestLargeGatherIsBounded(t *testing.T) {
 					}
 					r.gather(status, nil, signals...)
 					for range r.n {
-						time.Sleep(time.Minute)
+						<-time.After(time.Minute)
 						r.show(roundConversation, proto.StatusIdle)
 						r.show(roundConversation, proto.StatusWorking)
 					}
@@ -327,7 +327,7 @@ func (r *roundFixture) gather(status string, queue []any, signals ...map[string]
 	r.st.seedSetting(relaySettingKey, map[string]any{"supervise_pending": pending, "queue": map[string]any{roundConversation: queue}})
 	r.start(status)
 	r.show(roundConversation, status)
-	time.Sleep(5 * time.Minute)
+	<-time.After(5 * time.Minute)
 	synctest.Wait()
 }
 
@@ -385,7 +385,7 @@ func TestUncertainLargeRoundIsNotSplit(t *testing.T) {
 			}
 			r.show(roundConversation, proto.StatusIdle)
 			r.show(roundConversation, proto.StatusWorking)
-			time.Sleep(time.Minute)
+			<-time.After(time.Minute)
 		}
 		for _, send := range r.hub.snapshotSends() {
 			r.want("the retry", send.Text, span(0, r.n))
