@@ -1567,7 +1567,8 @@ What a list shows, what a row approves and what a batch approves are three uses 
 card said Approve on a kept row while Approve all left it out. Making the batch wider would have approved on the same stale row: derive
 both from one list (`trayApprovals`), and ask for the current word again right before each card is sent.
 Ask the whole question again, from the source: that a card was still listed let it go from behind an older one that had come in since, and
-what the page last drew can be behind the hub's cards (`trayApprovalsNow`). A flag that is true of one card was drawn on its whole row, too:
+what the page last drew can be behind (`trayApprovalsNow`). It stays behind for as long as the app is in the background, where nothing
+is collected with the lifecycle while a batch goes on: a test that never leaves the page does not see it. A flag that is true of one card was drawn on its whole row, too:
 closing every card of an Agent because one was closed took the words off the one the user had opened.
 
 ## A click is not always a touch (#50669)

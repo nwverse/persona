@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.TrayDraft
 import persona.core.designsystem.dense
 import persona.core.designsystem.text
@@ -784,17 +785,18 @@ private class ChatPageContext(
     fun offersInTray(offer: Pair<Interaction, Resolution>, pending: List<Interaction>): Boolean {
         val host = taskHost ?: return false
         val taskKeys = persona.core.domain.tasks.conversationTaskKeys(host.tasks.todos.value, key)
-        return offer in host.trayApprovalsNow(trayCards(host, host.tasks.mainConversation.value == key.sessionId, pending, taskKeys), pageRequests.passedUpFrom)
+        val from = pageRequests.passedUpFromNow(pending)
+        return offer in host.trayApprovalsNow(trayCards(host, host.tasks.mainConversation.value == key.sessionId, pending, taskKeys, from), from)
     }
 
     /** The cards of [host]'s tray: this conversation's, its tasks' and, in the main one, those passed up to the owner. */
     fun trayCards(host: AssistantTaskHost, isMainConversation: Boolean, pending: List<Interaction> = pageSources.allRequests.value,
-        taskKeys: Set<SessionKey> = pageRequests.taskKeys): List<Interaction> {
+        taskKeys: Set<SessionKey> = pageRequests.taskKeys, passedUpFrom: PassedUpFrom = pageRequests.passedUpFrom): List<Interaction> {
         val managerChoice = pageSources.managerChoice.value
         return persona.core.domain.tasks.trayRequests(
             key, pageRequests.taps.value.shown(pending), host.sessions, taskKeys,
             pageSession.session?.manager ?: managerChoice.shown, managerChoice.defaultId,
-            includeSessionlessOwnerCards = isMainConversation, passedUpFrom = pageRequests.passedUpFrom,
+            includeSessionlessOwnerCards = isMainConversation, passedUpFrom = passedUpFrom,
         )
     }
 

@@ -240,8 +240,8 @@ The entries sit in `AssistantTrayBar` (`AssistantTray.kt`, #15052): Glass render
 - **Pending:** orange dot/count; one row per decision, with Approve or Review and an Approve all header. Bulk approval
   takes only explicitly approvable permissions/plans, respects the session's approval capability and never chooses an
   answer to a question. It takes exactly the cards whose rows say Approve (`trayApprovals`), never one waiting behind them. Before each
-  it works the rows out again from the cards that wait by then, and leaves out one that its row no longer offers, such as when an older card has come in front;
-  the card in front is not sent in its place. An Agent's row kept from the last run offers Review only (#52029). Task plans awaiting Start and task acceptance decisions use their existing review/detail flows.
+  it works the rows out again from the cards that wait by then and from what is known of who asks, with the app in the background too, and leaves out one that its row
+  no longer offers, such as when an older card has come in front; the card in front is not sent in its place. An Agent's row kept from the last run offers Review only (#52029). Task plans awaiting Start and task acceptance decisions use their existing review/detail flows.
   Draft replies have a separate **Sent on your behalf · Only after you tap** group, with individual Send actions. An empty
   Pending action becomes gray; data-read failures must not be represented as an empty successful read.
 - **Progress:** blue dot and neutral count. Each task has **one row only**, from its planned slot through execution and

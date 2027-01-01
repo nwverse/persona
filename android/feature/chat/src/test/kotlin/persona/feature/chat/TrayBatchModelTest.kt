@@ -61,7 +61,8 @@ class TrayBatchModelTest {
     private val at = Instant.now().minusSeconds(3_600)
     /** Two Agents of one task, one by itself, and one whose cards were passed up to the owner and have a row each. */
     private val askers = listOf("w1", "w2", "solo", "up")
-    private val older = compareBy<Interaction>({ Instant.parse(it.createdAt!!) }, { it.id })
+    /** How a row has its cards: a task's go by its Agents in turn, and each Agent's by age. */
+    private val inRow = compareBy<Interaction>({ askers.indexOf(it.sessionId) }, { Instant.parse(it.createdAt!!) }, { it.id })
     private val rowOf = mapOf("w1" to "task", "w2" to "task", "solo" to "solo")
     private val rows = listOf(Session("hub", "main", assistant = true, manager = "assistant")) + askers.map {
         Session("box", it, title = "Title of $it", state = if (it == "up") "idle" else "needs_you", status = if (it == "up") "idle" else "blocked", manager = "assistant") }
@@ -142,7 +143,7 @@ class TrayBatchModelTest {
                 card.sessionId !in heard -> "not the hub's word"
                 row != "task" && card.sessionId in hidden -> "hidden by now"
                 card.kind != "permission" || card.delegating -> "not to be approved"
-                row != null && pending.any { it.machineId == box && rowOf[it.sessionId] == row && !it.delegating && older.compare(it, card) < 0 } -> "behind an older one"
+                row != null && pending.any { it.machineId == box && rowOf[it.sessionId] == row && !it.delegating && inRow.compare(it, card) < 0 } -> "behind another one"
                 else -> null
             }
         }
@@ -198,7 +199,7 @@ class TrayBatchModelTest {
             val short = cutDown(seed, steps, Rule.Offered)
             fail("seed $seed, $wrong\n$short: ${play(seed, short)}")
         }
-        for (what in listOf("goes", "behind an older one", "hidden by now", "changed", "answered elsewhere"))
+        for (what in listOf("goes", "behind another one", "hidden by now", "changed", "answered elsewhere"))
             assertTrue("hardly ever: $what, of $seen", (seen[what] ?: 0) >= 20)
     }
 

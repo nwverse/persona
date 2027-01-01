@@ -18,6 +18,10 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.compose.ui.test.assertTextEquals
 import kotlinx.coroutines.*
@@ -778,7 +782,12 @@ class AssistantTraysShotsTest {
     }
 
     /** Approve all goes card by card: one whose Agent the hub says is hidden by now is left alone, though the page still has its row. */
-    @Test fun aBatchLeavesOutWhatIsNoLongerOffered() {
+    @Test fun aBatchLeavesOutWhatIsNoLongerOffered() = oneIsHiddenMeanwhile(away = false)
+
+    /** The same with the app in the background, where the page does not hear of it. */
+    @Test fun aBatchThatGoesOnInTheBackgroundLeavesOutWhatIsHiddenByThen() = oneIsHiddenMeanwhile(away = true)
+
+    private fun oneIsHiddenMeanwhile(away: Boolean) {
         val given = MutableSharedFlow<List<Session>>(replay = 1)
         val byItself = Interaction("by-itself", machineId = manual.machineId, sessionId = manual.sessionId, kind = "permission", toolName = "Bash", summary = "Clear the crash logs")
         val fixture = Fixture(given).apply {
@@ -788,44 +797,67 @@ class AssistantTraysShotsTest {
             resolveGate = CompletableDeferred()
         }
         rule.mainClock.autoAdvance = false
-        rule.setContent { PersonaTheme(reduceMotion = true) {
+        rule.setContent { CompositionLocalProvider(LocalLifecycleOwner provides app) { PersonaTheme(reduceMotion = true) {
             ChatScreen(main, fixture.chats, fixture.sender, fixture.interactions, fixture.sessions, {},
                 chrome = ChatChromeBindings(tasks = fixture.tasks), renderStyle = ChatRenderStyle.Assistant, showTopBar = false)
-        } }
+        } } }
         settle()
         rule.onNodeWithTag("assistant-entry-needs").performClick(); settle()
         rule.onNodeWithTag("assistant-approve-all").assertDoesNotExist()
         assertTrue(given.tryEmit(fixture.sessionRows.value)); settle()
         rule.onNodeWithTag("assistant-approve-all").performClick(); settle()
         assertEquals(listOf("permission"), fixture.approvals.map { it.first })
+        if (away) leave()
         assertTrue(given.tryEmit(fixture.sessionRows.value.map { if (it.key == manual.key) it.copy(sessionHidden = true) else it })); settle()
         val _ = fixture.resolveGate!!.complete(Unit); settle()
         assertEquals("the other one is left alone", listOf("permission"), fixture.approvals.map { it.first })
         assertEquals(listOf(byItself), fixture.requests.value)
     }
 
+    private val app = object : LifecycleOwner {
+        override val lifecycle = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }
+    }
+    /** The app goes to the background: its work goes on, and its pages collect nothing until it is back. */
+    private fun leave() { rule.runOnUiThread { app.lifecycle.currentState = Lifecycle.State.CREATED }; settle() }
+    private fun comeBack() { rule.runOnUiThread { app.lifecycle.currentState = Lifecycle.State.RESUMED }; settle() }
+
     private fun asked(id: String, of: Session, minute: Int, kind: String = "permission") = Interaction(id, machineId = of.machineId, sessionId = of.sessionId, kind = kind,
         toolName = "Bash".takeIf { kind == "permission" }, summary = "Words of $id", createdAt = Instant.parse("2026-11-01T09:00:00Z").plusSeconds(minute * 60L).toString())
 
-    /** The page with a card each of two tasks and of an Agent by itself, and Approve all tapped once: [arriving] comes in while the first one is sent. */
-    private fun approveAllWhile(arriving: List<Interaction>) = Fixture().apply {
+    /**
+     * The page with a card each of two tasks and of an Agent by itself, and Approve all tapped once: [arriving] comes in while the first one
+     * is sent. [away]: the app is left meanwhile, until the batch is over.
+     */
+    private fun approveAllWhile(arriving: List<Interaction>, away: Boolean = false) = Fixture().apply {
         sessionRows.value = sessionRows.value.map { if (it.key == manual.key) it.copy(state = "needs_you", status = "blocked") else it }
         requests.value = listOf(asked("of-a-task", running, 10), asked("by-itself", manual, 20), asked("of-another-task", blocked, 30))
         drafts.value = emptyList()
         this.arriving = arriving
+        if (away) resolveGate = CompletableDeferred()
         rule.mainClock.autoAdvance = false
-        rule.setContent { PersonaTheme(reduceMotion = true) {
+        rule.setContent { CompositionLocalProvider(LocalLifecycleOwner provides app) { PersonaTheme(reduceMotion = true) {
             ChatScreen(main, chats, sender, interactions, sessions, {},
                 chrome = ChatChromeBindings(tasks = tasks), renderStyle = ChatRenderStyle.Assistant, showTopBar = false)
-        } }
+        } } }
         settle()
         rule.onNodeWithTag("assistant-entry-needs").performClick(); settle()
         rule.onNodeWithTag("assistant-approve-all").performClick(); settle()
+        resolveGate?.let { gate ->
+            leave()
+            val _ = gate.complete(Unit); settle()
+            assertEquals("the batch is over before the page is back", listOf("of-a-task"), approvals.map { it.first })
+            comeBack()
+        }
     }
 
     /** An older card takes the row in the middle of a batch: neither the one that was tapped for goes any more, nor the new one unseen. */
-    @Test fun aBatchLeavesOutACardThatIsNoLongerTheFirstOfItsRow() {
-        val fixture = approveAllWhile(listOf(asked("older", manual, 5), asked("older-question", blocked, 6, "question")))
+    @Test fun aBatchLeavesOutACardThatIsNoLongerTheFirstOfItsRow() = olderCardsTakeTheRows(away = false)
+
+    /** The same with the app in the background: the batch goes by the hub's cards, and not by the page, which has drawn none of them. */
+    @Test fun aBatchThatGoesOnInTheBackgroundLeavesItOutToo() = olderCardsTakeTheRows(away = true)
+
+    private fun olderCardsTakeTheRows(away: Boolean) {
+        val fixture = approveAllWhile(listOf(asked("older", manual, 5), asked("older-question", blocked, 6, "question")), away)
         assertEquals(listOf("of-a-task"), fixture.approvals.map { it.first })
         assertEquals(setOf("older", "older-question", "by-itself", "of-another-task"), fixture.requests.value.map { it.id }.toSet())
         for (id in listOf("older", "older-question")) rule.onNodeWithTag("assistant-decision-$id").performScrollTo().assertIsDisplayed()
