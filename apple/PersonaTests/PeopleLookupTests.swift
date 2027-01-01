@@ -373,4 +373,103 @@ struct PeopleLookupTests {
         presenter.promotePendingConversation()
         #expect(presenter.openedConversation == chat)
     }
+
+    @Test func transientStateFailureDoesNotWriteNegativeCacheAndImmediateRetryResolves() async {
+        let hub = FakeHub()
+        let clock = Clock()
+        var failState = true
+        hub.on("GET", PeopleLookupModel.statePath) { _ in
+            if failState {
+                failState = false
+                throw APIError(status: 503, message: "state temporarily unavailable")
+            }
+            return Data(Self.availableState.utf8)
+        }
+        hub.on("POST", PeopleLookupModel.resolvePath, json: #"{"matches":[{"query":"alice_lin","extension":"github","contribution":"github","id":"alice","name":"Alice Lin","source_label":"GitHub"}]}"#)
+
+        let model = makeModel(hub, clock: clock)
+
+        // 1. First `/state` throws a transient 503: must NOT write a 60s negative cache entry.
+        model.ask(["alice_lin"])
+        await model.settle()
+        #expect(hub.sent("GET", PeopleLookupModel.statePath).count == 1)
+        #expect(hub.sent("POST", PeopleLookupModel.resolvePath).isEmpty)
+        #expect(model.resolved("alice_lin") == nil)
+
+        // 2. Without advancing the clock, next `ask` retries `/state` (now available) and resolves immediately.
+        model.ask(["alice_lin"])
+        await model.settle()
+        #expect(hub.sent("GET", PeopleLookupModel.statePath).count == 2)
+        #expect(hub.sent("POST", PeopleLookupModel.resolvePath).count == 1)
+        #expect(model.resolved("alice_lin")?.name == "Alice Lin")
+    }
+
+    @Test func inflightStateProbeDeduplicatesSameQueryAcrossDebounceWindows() async {
+        let hub = FakeHub()
+        var releaseState: CheckedContinuation<Data, Error>?
+        hub.onAsync("GET", PeopleLookupModel.statePath) { _ in
+            try await withCheckedThrowingContinuation { continuation in
+                releaseState = continuation
+            }
+        }
+        hub.on("POST", PeopleLookupModel.resolvePath, json: #"{"matches":[{"query":"alice_lin","extension":"github","contribution":"github","id":"alice","name":"Alice Lin","source_label":"GitHub"}]}"#)
+
+        let client = hub.client
+        let model = PeopleLookupModel(deps: .init(
+            api: { client },
+            features: { [PeopleLookupModel.feature] },
+            now: { Date(timeIntervalSince1970: 1_800_000_000) },
+            language: { "en" },
+            debounce: .milliseconds(15)
+        ))
+
+        // First debounce window flushes and blocks inside `/state`.
+        model.ask(["alice_lin"])
+        for _ in 0..<20 where releaseState == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(releaseState != nil)
+
+        // Second debounce window asks for the same query while `/state` is still pending.
+        model.ask(["alice_lin"])
+        try? await Task.sleep(for: .milliseconds(35))
+
+        // Release `/state` and wait for all batches to complete: only 1 `/resolve` call must be sent.
+        releaseState?.resume(returning: Data(Self.availableState.utf8))
+        await model.settle()
+
+        #expect(hub.sent("GET", PeopleLookupModel.statePath).count == 1)
+        #expect(hub.sent("POST", PeopleLookupModel.resolvePath).count == 1)
+        #expect(model.resolved("alice_lin")?.name == "Alice Lin")
+    }
+
+    @Test func expiredPositiveCacheRemainsReadableForCardTapAndTriggersSilentRefresh() async {
+        let hub = FakeHub()
+        let clock = Clock()
+        var version = 1
+        hub.on("GET", PeopleLookupModel.statePath, json: Self.availableState)
+        hub.on("POST", PeopleLookupModel.resolvePath) { _ in
+            let name = version == 1 ? "Alice Lin" : "Alice Lin Updated"
+            return Data(#"{"matches":[{"query":"alice_lin","extension":"github","contribution":"github","id":"alice","name":"\#(name)","source_label":"GitHub","has_card":true}]}"#.utf8)
+        }
+
+        let model = makeModel(hub, clock: clock)
+        model.ask(["alice_lin"])
+        await model.settle()
+        #expect(model.resolved("alice_lin")?.name == "Alice Lin")
+        #expect(hub.sent("POST", PeopleLookupModel.resolvePath).count == 1)
+
+        // Advance past the 5-minute positive TTL: rendered pill remains visible and tappable.
+        clock.now = clock.now.addingTimeInterval(PeopleLookupModel.positiveTTL + 30)
+        version = 2
+        #expect(model.resolvedMap(for: ["alice_lin"])["alice_lin"]?.name == "Alice Lin")
+
+        let tapped = model.resolved("alice_lin", refreshIfExpired: true)
+        #expect(tapped?.name == "Alice Lin")
+
+        // Background silent refresh updates the cached summary once settled.
+        await model.settle()
+        #expect(hub.sent("POST", PeopleLookupModel.resolvePath).count == 2)
+        #expect(model.resolved("alice_lin")?.name == "Alice Lin Updated")
+    }
 }

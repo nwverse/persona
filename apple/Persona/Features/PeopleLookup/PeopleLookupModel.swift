@@ -359,7 +359,7 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
         var at: Date
     }
 
-    private struct StateCache {
+    private struct PeopleLookupStateCache {
         var value: PeopleLookupState
         var at: Date
     }
@@ -372,8 +372,8 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
     @ObservationIgnored private var asking: Set<String> = []
     @ObservationIgnored private var flushTask: Task<Void, Never>?
     @ObservationIgnored private var inflightTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var stateCache: StateCache?
-    @ObservationIgnored private var stateTask: Task<PeopleLookupState, Never>?
+    @ObservationIgnored private var stateCache: PeopleLookupStateCache?
+    @ObservationIgnored private var stateTask: Task<PeopleLookupState?, Never>?
     @ObservationIgnored private var generation = 0
 
     init(deps: Deps) {
@@ -384,22 +384,28 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
         deps.features().contains(Self.feature) && deps.api() != nil
     }
 
-    /// Return the currently fresh cached `ResolvedPerson` for `query`, or `nil` if unknown / expired / unmatched.
-    func resolved(_ query: String) -> ResolvedPerson? {
+    /// Return the last known cached `ResolvedPerson` for `query`, or `nil` if unknown / unmatched / invalidated.
+    /// Positive entries stay readable past `positiveTTL` so rendered pills remain visible and tappable until refreshed
+    /// or explicitly invalidated; pass `refreshIfExpired: true` from interactive handlers (such as tapping a pill) to
+    /// schedule a silent background re-resolve when the entry's TTL has elapsed.
+    func resolved(_ query: String, refreshIfExpired: Bool = false) -> ResolvedPerson? {
         _ = revision
-        let now = deps.now()
-        guard let entry = known[query], isFresh(entry, now: now) else { return nil }
-        return entry.person
+        guard let entry = known[query], let person = entry.person else { return nil }
+        if refreshIfExpired, !isFresh(entry, now: deps.now()) {
+            ask([query])
+        }
+        return person
     }
 
-    /// Return a map of `query -> ResolvedPerson` for the subset of `queries` currently resolved and fresh.
+    /// Return a map of `query -> ResolvedPerson` for the subset of `queries` currently known as matched people.
+    /// Keeps last valid summaries readable past `positiveTTL` so rendered pills never disappear on redraw before a
+    /// background refresh settles (mirrors `web/src/lib/people-lookup.ts`).
     func resolvedMap(for queries: [String]) -> [String: ResolvedPerson] {
         _ = revision
         guard !queries.isEmpty else { return [:] }
-        let now = deps.now()
         var out: [String: ResolvedPerson] = [:]
         for q in queries {
-            if let entry = known[q], isFresh(entry, now: now), let person = entry.person {
+            if let person = known[q]?.person {
                 out[q] = person
             }
         }
@@ -532,6 +538,10 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
         waitingSet.removeAll()
         guard !batchAll.isEmpty else { return }
 
+        // Reserve every flushed query in `asking` immediately so a second debounce window while `/state` is still
+        // in flight cannot enqueue and dispatch duplicate `/resolve` calls for the same query.
+        for q in batchAll { asking.insert(q) }
+
         let gen = generation
         let taskID = UUID()
         let task = Task { [weak self] in
@@ -542,16 +552,32 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
     }
 
     private func runBatches(_ batchAll: [String], generation gen: Int) async {
-        let available = await ensureAvailable(generation: gen)
+        var handedOff = false
+        defer {
+            if !handedOff {
+                releaseAsking(batchAll, generation: gen)
+            }
+        }
+
+        let availability = await ensureAvailable(generation: gen)
         guard !Task.isCancelled, gen == generation else { return }
-        if !available {
+        switch availability {
+        case .none:
+            // Transient `/state` error (timeout, 5xx, network failure, cancellation): do not poison negative cache.
+            return
+        case .some(false):
+            // Server explicitly confirmed `available: false` (or feature disabled): write short negative cache.
             let at = deps.now()
             for q in batchAll {
                 store(q, person: nil, at: at)
             }
             boundCache(now: at)
             return
+        case .some(true):
+            break
         }
+
+        handedOff = true
         var index = 0
         while index < batchAll.count {
             let end = min(index + Self.batchLimit, batchAll.count)
@@ -566,16 +592,20 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
         }
     }
 
-    private func ensureAvailable(generation gen: Int) async -> Bool {
+    /// Probes `GET /api/v1/people-lookup/state`:
+    /// - `true`: server confirmed providers are available.
+    /// - `false`: feature is off or server explicitly answered `available: false`.
+    /// - `nil`: transient network/server/cancellation failure (must not write negative cache).
+    private func ensureAvailable(generation gen: Int) async -> Bool? {
         guard hasFeature, let api = deps.api() else { return false }
         let now = deps.now()
         if let cached = stateCache, now.timeIntervalSince(cached.at) < Self.stateTTL {
             return cached.value.available
         }
         if let running = stateTask {
-            return await running.value.available
+            return (await running.value)?.available
         }
-        let task = Task<PeopleLookupState, Never> { [weak self] in
+        let task = Task<PeopleLookupState?, Never> { [weak self] in
             defer {
                 if let self, self.generation == gen {
                     self.stateTask = nil
@@ -584,26 +614,21 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
             do {
                 let res = try await api.get(Self.statePath, timeout: 10, as: PeopleLookupState.self)
                 if let self, !Task.isCancelled, self.generation == gen {
-                    self.stateCache = StateCache(value: res, at: self.deps.now())
+                    self.stateCache = PeopleLookupStateCache(value: res, at: self.deps.now())
                 }
                 return res
             } catch {
-                // Transient error: return unavailable for this attempt without poisoning long-term cache beyond a miss.
-                return .unavailable
+                // Transient error: leave `stateCache` untouched and return `nil` so callers retry immediately later.
+                return nil
             }
         }
         stateTask = task
-        return await task.value.available
+        return (await task.value)?.available
     }
 
     private func resolveBatch(_ queries: [String], generation gen: Int) async {
+        defer { releaseAsking(queries, generation: gen) }
         guard let api = deps.api() else { return }
-        for q in queries { asking.insert(q) }
-        defer {
-            if gen == generation {
-                for q in queries { asking.remove(q) }
-            }
-        }
         var matched: [String: ResolvedPerson]?
         do {
             let headers = Self.languageHeaders(deps.language())
@@ -639,6 +664,11 @@ private nonisolated struct MessagingDirectChatResponse: Decodable, Sendable {
         if changed {
             revision &+= 1
         }
+    }
+
+    private func releaseAsking(_ queries: [String], generation gen: Int) {
+        guard gen == generation else { return }
+        for q in queries { asking.remove(q) }
     }
 
     private func isFresh(_ entry: Entry, now: Date) -> Bool {

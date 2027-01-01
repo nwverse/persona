@@ -117,7 +117,7 @@ extension ChatView {
             file = FileRef(group: key.group, machineID: key.machineID, path: path, cwd: model.latest(key)?.cwd, line: line)
         }
         h.openPerson = { [model, personCard] query in
-            guard let person = model.peopleLookup.resolved(query) else { return }
+            guard let person = model.peopleLookup.resolved(query, refreshIfExpired: true) else { return }
             Haptics.tap()
             personCard.open(person)
         }
