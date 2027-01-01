@@ -114,13 +114,15 @@ type module struct {
 	answer  string
 	writing time.Duration
 	asked   int
-	seen    []modapi.OwnerMessage
+	seen    []modapi.OwnerMessage // what it was asked to answer
+	routed  []modapi.OwnerMessage
 	mu      sync.Mutex
 }
 
 func (m *module) RouteOwnerMessage(ctx context.Context, msg modapi.OwnerMessage) modapi.OwnerMessageRoute {
 	m.mu.Lock()
 	m.asked++
+	m.routed = append(m.routed, msg)
 	m.mu.Unlock()
 	select {
 	case <-time.After(m.routing):

@@ -3041,6 +3041,13 @@ switch, both off by default:
 - **What it reads.** The message (at most 2,000 characters), the last text and activity of the main conversation, and the
   leads that conversation may send to now without asking the owner: none in another space, on a computer that is away or at
   its usage limit, and none at all in Just me or when the dispatch policy bars the main conversation from sending to leads.
+- **What came just before.** It also reads what was answered or handed on in the last hour (at most four messages, 200
+  characters each, and a lead only while it may still be offered), so a follow-up goes where that subject went.
+- **Messages sent together** are one thought and get one decision. The Web names the message before one that was sent within
+  2 seconds of it (`front_lane_follows`), since the manager sees only when a message arrives and the Web sends one at a
+  time. The second message takes the first one's claim: the queue, the running turn or the same lead, and the queue when
+  that lead is no longer offered or the first one has no claim. After an answer it is decided about by itself. A message
+  that opens with a lead's name goes to that lead.
 - **What is counted.** Only the owner's own messages (not a shared link, another person's words or an automatic message),
   and a retry once. One `front_lane` or `front_lane_shadow` work event each, kept 30 days: what the conversation was
   doing, the outcome, what decided and the milliseconds. No text, no lead and no message id.

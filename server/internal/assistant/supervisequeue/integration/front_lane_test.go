@@ -333,10 +333,11 @@ func TestFrontLaneAnswers(t *testing.T) {
 			synctest.Wait()
 			return svc, asked
 		}
+		follows := map[string]any{"message-0003": "message-0002", "message-0006": "message-0005"}
 		send := func(svc *assistant.Service, id, text string) map[string]any {
 			t.Helper()
 			out, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "main-conv", Human: true, FrontLane: true,
-				Params: map[string]any{"text": text, "client_msg_id": id}})
+				Params: map[string]any{"text": text, "client_msg_id": id, assistantwire.FrontLaneFollowsParam: follows[id]}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -381,7 +382,7 @@ func TestFrontLaneAnswers(t *testing.T) {
 		if again := send(svc, "message-0002", "Start the next one"); again["text"] != out["text"] {
 			t.Errorf("the retry goes out as %q, the first try as %q", again["text"], out["text"])
 		}
-		if out := send(svc, "message-0003", "How many are left?"); taken(out) || out["text"] != "How many are left?" {
+		if out := send(svc, "message-0003", "How many are left?"); taken(out) || out[assistantwire.FrontLaneFollowsParam] != nil || out["text"] != "How many are left?" {
 			t.Errorf("an idle conversation gets %v", out)
 		}
 		// What the idle conversation was given is its own, also when the retry finds it working.
@@ -396,7 +397,10 @@ func TestFrontLaneAnswers(t *testing.T) {
 				t.Errorf("a correction goes out as %v", out)
 			}
 		}
-		if out := send(svc, "message-0006", "Then the second page"); out[interjects] == true {
+		if out := send(svc, "message-0006", "and only its first line"); out[interjects] != true || len(*asked) != 1 {
+			t.Errorf("the rest of it goes out as %v, and the front lane was asked %d times", out, len(*asked))
+		}
+		if out := send(svc, "message-0007", "Then the second page"); out[interjects] == true {
 			t.Errorf("other work goes out as %v", out)
 		}
 		if len(answers()) != 1 {

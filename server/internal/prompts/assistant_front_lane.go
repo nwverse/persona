@@ -1,11 +1,12 @@
 package prompts
 
 // FrontLaneInput is what the front lane's model reads (#52083): the owner's message, what the main conversation is
-// doing, and the leads the message may go to.
+// doing, the leads the message may go to, and what was answered or handed to a lead just before (Lead is then its id).
 type FrontLaneInput struct {
 	Message string
 	Doing   string
 	Leads   []RouteLeader
+	Earlier []FrontLaneAnswered
 }
 
 // RenderFrontLaneRoute is the system prompt that decides who takes an owner's message while the main conversation

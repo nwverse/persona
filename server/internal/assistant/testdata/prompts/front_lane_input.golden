@@ -5,5 +5,11 @@ Leads (id: name):
 - lead-1: Website (project site)
 - lead-2: Travel
 
+Just before:
+- Owner: Which one?
+  Answered: The blue one.
+- Owner: Move it up
+  Went to: lead-1
+
 Message:
 How far is the website?

@@ -2172,6 +2172,12 @@ describe("a message to an Agent whose computer is away", () => {
     expect(taken).toBe(true);
     expect(Object.values(getState().outbox).flat()).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble], [data-outbox]")).toHaveLength(0);
+    // the next one, sent right after, names it: the two are one thought
+    act(() => { sent = captured.onSend!({ text: "Synthetic rest of it", images: [] }); }); await flush();
+    await act(async () => void (await sent)); await flush();
+    const bodies = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith("/messages"))
+      .map(([, init]) => JSON.parse(String(init?.body)) as { client_msg_id: string; front_lane_follows?: string });
+    expect(bodies.map((b) => b.front_lane_follows)).toEqual([undefined, bodies[0].client_msg_id]);
   });
 
   it("one that stopped says why in red, with Retry and Delete on the held routes", async () => {

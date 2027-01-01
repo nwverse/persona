@@ -97,11 +97,24 @@ const started = new Set<(mid: string, sid: string, id: string) => void>();
 /** `start` hears of every message this page sends, a retry included, before it goes out; `change` whenever what is known
  *  of one changes. */
 export function onMessageSend(start: (mid: string, sid: string, id: string) => void, change: () => void) { started.add(start); listeners.add(change); }
+/** Messages sent this close together are one thought (#52083): the manager gives them to one taker. */
+const GROUP_MS = 2_000;
+const latest = new Map<string, { id: string; at: number; scope: string }>();
+/** The message that id was sent right after in this chat. A new try of a message follows none. */
+function sentAfter(chat: string, id: string, again: boolean): string | undefined {
+  const at = Date.now(), last = latest.get(chat);
+  if (again) return undefined;
+  if (latest.size >= 50) latest.delete(latest.keys().next().value!);
+  latest.set(chat, { id, at, scope: scope() });
+  return last && last.id !== id && last.scope === scope() && at - last.at < GROUP_MS ? last.id : undefined;
+}
+
 /** Capture the request owner before queuing, so quiet retries cannot move to another login or manager. */
 export function beginMessageSend(mid: string, sid: string, id: string, text?: string, opts?: { hasImages?: boolean }) {
   listenOwners();
   const k = key(mid, sid, id), previous = requests.get(k) ?? flights.get(k);
   if (previous) previous.retired = true;
+  const follows = sentAfter(JSON.stringify([mid, sid]), id, Boolean(previous));
   const e = create(mid, sid, id, flights.get(k) ?? previous);
   requests.set(k, e);
   e.text = text;
@@ -114,6 +127,7 @@ export function beginMessageSend(mid: string, sid: string, id: string, text?: st
   let pending = true;
   const isCurrent = () => pending && owned(e);
   return {
+    follows,
     current: isCurrent,
     echoed: () => Boolean(e.echoed),
     /** The hub tied a line to it, or it is over (withdrawn, read): a late error changes nothing. Words alone in the chat
@@ -387,7 +401,7 @@ export function observeMessageItems(mid: string, sid: string, items: Item[]) {
 /** Whether this page has seen the message go in: its line in the transcript, or for one still queued, the work after it. */
 export const messageWentIn = (mid: string, sid: string, id: string): boolean => scopedObservation(key(mid, sid, id))?.wentIn === true;
 export function resetMessageFeedback() {
-  managerGeneration++; requests.clear();
+  managerGeneration++; requests.clear(); latest.clear();
   observed.clear(); pages.clear(); claimedInputs.clear();
   for (const e of flights.values()) clearTimeout(e.timer);
   flights.clear();

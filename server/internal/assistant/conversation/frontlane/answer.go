@@ -31,6 +31,9 @@ func Answer(ctx context.Context, m modapi.OwnerMessage) string {
 		in.Leads = append(in.Leads, prompts.RouteLeader{Title: l.Title, Project: l.Project})
 	}
 	for _, e := range m.Earlier {
+		if e.Answer == "" {
+			continue
+		}
 		in.Earlier = append(in.Earlier, prompts.FrontLaneAnswered{Said: clip(e.Said, doingMost), Answer: clip(e.Answer, doingMost)})
 	}
 	for {

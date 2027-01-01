@@ -329,6 +329,10 @@ const FrontLaneTakenParam = "front_lane_taken"
 // FrontLaneTakenParam comes back.
 const FrontLaneBackParam = "front_lane_back"
 
+// FrontLaneFollowsParam names the client_msg_id of the owner's message that this one was sent right after: the two are one
+// thought, and whoever has the first one gets this one too.
+const FrontLaneFollowsParam = "front_lane_follows"
+
 // KeepUndeliveredParams is assistant.keep_undelivered's params. Params are the app's message as it came (text, images,
 // launcher, model; never what SendParams made of it): a retry runs SendParams again. Human is SendParams.Human for it;
 // Error the failure the owner is told, Code its code ("" for none).

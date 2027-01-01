@@ -55,6 +55,20 @@ describe("per-message hub feedback", () => {
     receiveMessageSend(event("processing")); expect(feedback()).toBe("sending");
     flight.finish("delivered"); expect(feedback()).toBe("processing");
   });
+  it("names the message before one that was sent right after it in the same chat (#52083)", () => {
+    vi.setSystemTime(new Date("2027-01-01T09:00:00Z"));
+    const follows = (sid: string, id: string) => beginMessageSend("m", sid, id).follows;
+    expect(follows("one", "a")).toBeUndefined();
+    vi.advanceTimersByTime(1_500);
+    expect(follows("two", "x")).toBeUndefined();
+    expect(follows("one", "b")).toBe("a");
+    vi.advanceTimersByTime(1_500);
+    expect(follows("one", "c")).toBe("b");
+    expect(follows("one", "a")).toBeUndefined(); // a new try
+    vi.advanceTimersByTime(2_000);
+    expect(follows("one", "d")).toBeUndefined();
+  });
+
   it("publishes local Sending and subscribes before the request starts", () => {
     const flight = beginMessageSend("example", "chat", "message");
     expect(feedback()).toBe("sending");

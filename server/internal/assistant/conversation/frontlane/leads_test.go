@@ -1,14 +1,17 @@
 package frontlane
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
@@ -192,10 +195,10 @@ func TestHandToLeadOnce(t *testing.T) {
 		retry bool
 	}{
 		"between the claim and the hand-over": {func(t *testing.T, st *memStore, d *desk, w *world) {
-			if _, err := st.ClaimFrontLane(t.Context(), w.lane.decide(t.Context(), message("m1", text), text, 0)); err == nil {
+			if _, err := st.ClaimFrontLane(t.Context(), w.lane.decide(t.Context(), message("m1", text), text, "", 0)); err == nil {
 				t.Fatal("a claim without a message was written")
 			}
-			c := w.lane.decide(t.Context(), message("m1", text), text, 0)
+			c := w.lane.decide(t.Context(), message("m1", text), text, "", 0)
 			c.Conversation, c.ClientMsgID, c.At = "main", "m1", testTime
 			if _, err := st.ClaimFrontLane(t.Context(), c); err != nil {
 				t.Fatal(err)
@@ -369,5 +372,91 @@ func TestTellOfALead(t *testing.T) {
 	}
 	if text := params["text"].(string); !strings.Contains(text, "Move the button up\n  Handed to: Website") || !strings.HasSuffix(text, "\nAnd the other thing") {
 		t.Errorf("the conversation is told %q", text)
+	}
+}
+
+// One thought sent as several messages has one taker, and is decided about once.
+func TestGroup(t *testing.T) {
+	next := func(id, follows, text string) assistantwire.SendParams {
+		p := message(id, text)
+		p.Params[assistantwire.FrontLaneFollowsParam] = follows
+		return p
+	}
+	for name, tc := range map[string]struct {
+		first  *module
+		change func(st *memStore, w *world)
+		second string
+		claim  string // of the second and the third
+		asked  int
+	}{
+		"after work for the conversation":      {first: &module{outcome: modapi.OwnerMessageMain}, claim: db.FrontLaneMain, asked: 1},
+		"after a lead's":                       {first: &module{outcome: modapi.OwnerMessageLeadTo}, claim: db.FrontLaneLead, asked: 1},
+		"after a correction":                   {first: &module{outcome: modapi.OwnerMessageSteer}, claim: db.FrontLaneSteer, asked: 1},
+		"after an answer, which takes no more": {first: &module{outcome: modapi.OwnerMessageAnswer, answer: "Two left."}, claim: db.FrontLaneFront, asked: 3},
+		"with a lead's name":                   {first: &module{outcome: modapi.OwnerMessageMain}, second: "Website: move the button", claim: db.FrontLaneMain, asked: 3},
+		"a lead that is not offered any more": {first: &module{outcome: modapi.OwnerMessageLeadTo}, claim: db.FrontLaneMain, asked: 1, change: func(_ *memStore, w *world) {
+			w.lane.message = func(_ context.Context, text string) modapi.OwnerMessage { return modapi.OwnerMessage{Text: text} }
+		}},
+		"a claim that is gone": {first: &module{outcome: modapi.OwnerMessageAnswer, answer: "a"}, claim: db.FrontLaneMain, asked: 1, change: func(st *memStore, _ *world) {
+			delete(st.rows, "main/m1")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, d, shown := newStore(), newDesk(), map[string]assistantwire.FrontLaneAnswer{}
+			w, _ := toLead(st, d, shown)
+			w.lane.router = tc.first
+			if _, err := w.lane.Take(t.Context(), message("m1", "About the button")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(st, w)
+			}
+			for i, id := range []string{"m2", "m3"} {
+				p := next(id, fmt.Sprintf("m%d", i+1), cmp.Or(tc.second, "on the first page"))
+				taken, err := w.lane.Take(t.Context(), p)
+				c, _, _ := st.FrontLaneClaim(t.Context(), "main", id)
+				if err != nil || c.Claim != tc.claim || taken != (tc.claim == db.FrontLaneFront || tc.claim == db.FrontLaneLead) {
+					t.Errorf("%s: claim %q, taken %v, %v; want %q", id, c.Claim, taken, err, tc.claim)
+				}
+				if _, left := p.Params[assistantwire.FrontLaneFollowsParam]; left {
+					t.Error("the request goes on with the message")
+				}
+				if tc.change != nil {
+					return
+				}
+			}
+			if tc.first.asked != tc.asked {
+				t.Errorf("asked %d times, want %d", tc.first.asked, tc.asked)
+			}
+			if want := map[bool]int{true: 3}[tc.claim == db.FrontLaneLead]; len(d.waiting) != want {
+				t.Errorf("%d wait for the lead, want %d", len(d.waiting), want)
+			}
+		})
+	}
+}
+
+// What was answered or handed on just before is there for the decision about a follow-up, with a lead only while it is
+// offered.
+func TestEarlierForTheDecision(t *testing.T) {
+	st, d := newStore(), newDesk()
+	w, m := toLead(st, d, map[string]assistantwire.FrontLaneAnswer{})
+	now := time.Now()
+	for i, c := range []db.FrontLaneClaim{
+		{Claim: db.FrontLaneLead, Said: "Yesterday's", Lead: "lead-1", At: now.Add(-2 * time.Hour)},
+		{Claim: db.FrontLaneFront, Said: "How many?", Answer: "Two.", At: now.Add(-3 * time.Minute)},
+		{Claim: db.FrontLaneLead, Said: "Book it", Lead: "lead-gone", At: now.Add(-2 * time.Minute)},
+		{Claim: db.FrontLaneLead, Said: "Move it", Lead: "lead-1", At: now.Add(-time.Minute)},
+	} {
+		c.Conversation, c.ClientMsgID = "main", fmt.Sprint("e", i)
+		if _, err := st.ClaimFrontLane(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.lane.Take(t.Context(), message("m1", "And up a bit")); err != nil {
+		t.Fatal(err)
+	}
+	want := []modapi.OwnerMessageAnswered{{Said: "How many?", Answer: "Two."}, {Said: "Move it", Lead: "lead-1"}}
+	if got := m.routed[0].Earlier; !slices.Equal(got, want) {
+		t.Errorf("earlier = %+v, want %+v", got, want)
 	}
 }

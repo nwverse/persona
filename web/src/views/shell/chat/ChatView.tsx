@@ -3368,6 +3368,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               steer: sendPlan.steer,
               edit_group_id: meta?.editGroupId || undefined,
               reuse_images_from_item_id: meta?.reuseImagesFromItemId || undefined,
+              front_lane_follows: assistant ? flight.follows : undefined,
             },
           });
         });
