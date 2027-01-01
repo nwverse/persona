@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-mod codec;
+pub(crate) mod codec;
 mod parse;
 mod route;
 mod vocabulary;

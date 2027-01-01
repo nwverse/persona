@@ -249,6 +249,41 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_forward(input: String) -> Result<String> {
+        persona_core::forward::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_time_rule(input: String) -> Result<String> {
+        persona_core::time_rule::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_input_clip(input: String) -> Result<String> {
+        persona_core::input_clip::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_todo_counts(input: String) -> Result<String> {
+        persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_pref_scope(input: String) -> Result<String> {
+        persona_core::pref_scope::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_file_types_ext(input: String) -> Result<String> {
+        persona_core::file_types::project_ext_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_file_types(head: Uint8ArraySlice<'_>) -> Result<String> {
+        persona_core::file_types::project_json(head.as_ref()).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_answer(input: String) -> Result<String> {
         let input: persona_core::answer::Input = from_json(&input)?;
         let transition = persona_core::answer::project(&input)

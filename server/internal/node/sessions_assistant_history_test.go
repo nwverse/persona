@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -44,11 +48,11 @@ func TestAssistantHistoryIncludesArchivedCodexAssistant(t *testing.T) {
 	for i := range 60 {
 		recordtest.Put(n.state, fmt.Sprintf("11111111-1111-4111-8111-%012x", i), recordtest.Row{Cwd: cwd, Launcher: "claude"})
 	}
-	ageDirs(t, n.codexHome())
-	perID, _ := countRolloutGlobs(t, n.codexHome())
+	codexapptest.AgeDirs(t, n.codexHome())
+	perID, _ := codexapptest.CountRolloutGlobs(t, n.codexHome())
 	since := time.Now().Add(-120 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)
 	ans := historyCall(t, n, map[string]any{"assistant": true, "since": since, "limit": 200})
-	expireRollouts(n.codexHome(), true)
+	codexhistory.Expire(n.codexHome(), true)
 	if n.codexAssistantsAtRestIn(map[string]bool{}, newListRound()); perID.Load() != 0 {
 		t.Fatalf("assistant history + at-rest scan triggered %d per-ID globs, want 0", perID.Load())
 	}

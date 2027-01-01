@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -219,7 +221,7 @@ func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey str
 	}
 	// Runtime and terminal-only sends can take paths that do not write to this transcript. Commands can succeed
 	// without a user line, and an unmatchable input cannot prove its own absence.
-	if _, _, runtime := n.runtimes.Belongs(id); runtime || isCodexWaitID(id) || n.isAssistantSession(id) ||
+	if _, _, runtime := n.runtimes.Belongs(id); runtime || codexask.IsWaitID(id) || n.isAssistantSession(id) ||
 		strings.HasPrefix(strings.TrimSpace(r.Text), "/") || len(echomatch.Words(r.Text)) == 0 && r.Images == 0 && r.Literal == "" {
 		return unknown
 	}
