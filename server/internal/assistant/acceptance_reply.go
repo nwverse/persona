@@ -638,7 +638,7 @@ func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a accepta
 	// check needs its answer saved here before it can authorize a follow-up.
 	idx := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend })
 	var taken acceptance.Ask
-	if a.Check != "" && !a.ByDefault && optionFollowUpMessage(&a, idx) != nil {
+	if a.Check != "" && !a.ByDefault && a.FollowUp(idx) != nil {
 		taken, err = s.accept.EndAnswered(ctx, id, asked, "", "", "", nil)
 		if err != nil {
 			return acceptResult{}, err
@@ -647,7 +647,11 @@ func (s *Service) takeDecision(ctx context.Context, id string, t Todo, a accepta
 		taken, ok = s.accept.Taken(ctx, id, asked, byDefault)
 	}
 	if ok {
-		s.issueCompositeOneShot(ctx, t, &a, idx, decisionID)
+		supervisor := ""
+		if t.Supervision != nil {
+			supervisor = strings.TrimSpace(t.Supervision.Supervisor)
+		}
+		a.IssueFollowUp(ctx, s, &s.oneShot, t.ID, strings.TrimSpace(t.Origin), supervisor, idx, decisionID)
 		a = taken
 	}
 	s.askChanged(ctx)

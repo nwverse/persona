@@ -292,7 +292,7 @@ func TestExtensionReadAuthorizationUsesCurrentAssistant(t *testing.T) {
 	a := connectGuardManager(t, h, srv.URL, builtin, answer(aToken, func() *extwire.Authorized { return legacy }))
 	bAnswer := answer(bToken, reply.Load)
 	b := connectGuardManager(t, h, srv.URL, trustManager, bAnswer)
-	if _, err := h.moveMachine(t.Context(), "mb", trustManager); err != nil {
+	if _, err := h.reg().MoveMachine(t.Context(), "mb", trustManager); err != nil {
 		t.Fatal(err)
 	}
 	for _, pair := range []struct {
@@ -301,7 +301,7 @@ func TestExtensionReadAuthorizationUsesCurrentAssistant(t *testing.T) {
 	}{{a, "ma"}, {b, "mb"}} {
 		id := pair.machine
 		pair.m.report(t, devicewire.State{Machine: proto.Machine{ID: id, Name: id}})
-		eventually(t, 5*time.Second, id+" in the hub", func() bool { return h.localMachine(id) != nil })
+		eventually(t, 5*time.Second, id+" in the hub", func() bool { return h.reg().MachineByID(id) != nil })
 		h.takeFleetSessions(assistantwire.FleetSessions{MachineID: wireids.MachineID(id), Sessions: []proto.Session{
 			{MachineID: id, SessionID: "regular", Title: "REGULAR", Cwd: "/work/project"},
 			{MachineID: id, SessionID: "track", Title: "TRACK-" + id, Space: "health"},

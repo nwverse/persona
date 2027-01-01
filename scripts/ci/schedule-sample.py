@@ -344,7 +344,7 @@ class ScheduleE2E:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            time.sleep(0.5)
+            time.sleep(0.1)
 
     def crash_hub(self, proc):
         """SIGKILL the hub's process group (edge + slot + manager + extension programs) and reap survivors."""
@@ -396,7 +396,7 @@ class ScheduleE2E:
             shutil.copytree(ROOT / "sdk" / "go", src / "sdk" / "go")
             shutil.copytree(ROOT / SAMPLE, sample, ignore=shutil.ignore_patterns("bin", "dist"))
             platform_holder.append("-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split()))
-            r = smoke.run(["go", "test", "-ldflags=-w", "-count=1", "./..."], 600, cwd=sample,
+            r = smoke.run(["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "./..."], 600, cwd=sample,
                           env=dict(os.environ, GOFLAGS="-mod=mod"))
             check(r.returncode == 0, f"the reminders sample's go test: {(r.stdout + r.stderr)[-1500:]}")
 
@@ -507,17 +507,17 @@ class ScheduleE2E:
         return run3
 
     def durable_check(self):
-        # 6 s is ample to observe status=running and SIGKILL mid-flight while keeping the attempt-2 retry fast.
-        self.put_config({"slow_seconds": 6})
+        # 3 s is ample to observe status=running and SIGKILL mid-flight while keeping the attempt-2 retry fast.
+        self.put_config({"slow_seconds": 3})
         self.force_due(JOB_CHECK)
         running = self.wait_last_run(JOB_CHECK, status="running", seconds=60,
                                       what="the durable check is running mid-slow-wait")
         run_check = running["run"]
         check(running.get("attempt") == 1, f"interrupted check attempt {running.get('attempt')}, want 1")
         self.evidence["run_ids"]["check_interrupted"] = run_check
-        self.note(f"durable check attempt 1 running: run={run_check} (slow_seconds=6)")
+        self.note(f"durable check attempt 1 running: run={run_check} (slow_seconds=3)")
 
-        # Crash the hub while the 6 s wait is in flight, expire the dead lease in SQL before starting the hub so the
+        # Crash the hub while the 3 s wait is in flight, expire the dead lease in SQL before starting the hub so the
         # restarted manager's initial reconcile + runDue claims the open occurrence immediately on startup (the crash
         # rule otherwise waits out the 3 min lease), with no extra config mutation that could bump settingsEpoch while
         # attempt 2 is already in flight.

@@ -58,12 +58,10 @@ func (mv *SourceMoves) lockSource(source string) func() {
 // hub checks it has that source and goes on to the release. When the import does not answer, the hub asks the new
 // one whether it has the source: yes, it goes on; no, the old one keeps it; no answer, errSourceInDoubt. When the
 // release fails both have it, and the error says so: moving it again releases it.
-func (mv *SourceMoves) Bind(managers sync.Locker, known func(context.Context, string) bool,
+func (mv *SourceMoves) Bind(withManagers func(func() (string, error)) (string, error), known func(context.Context, string) bool,
 	caller func(string) buswire.Caller, logf func(string, ...any), errUnknownManager, errMoveOffline, errSourceInDoubt error,
 ) func(context.Context, string, string, string) (string, error) {
-	return func(ctx context.Context, source, from, to string) (string, error) {
-		managers.Lock()
-		defer managers.Unlock()
+	move := func(ctx context.Context, source, from, to string) (string, error) {
 		defer mv.lockSource(source)()
 		if !known(ctx, from) || !known(ctx, to) {
 			return "", errUnknownManager
@@ -109,6 +107,9 @@ func (mv *SourceMoves) Bind(managers sync.Locker, known func(context.Context, st
 		}
 		logf("managers: source %s moved from %s to %s", clip(source, 80), from, to)
 		return cmp.Or(ref.Source, source), nil
+	}
+	return func(ctx context.Context, source, from, to string) (string, error) {
+		return withManagers(func() (string, error) { return move(ctx, source, from, to) })
 	}
 }
 

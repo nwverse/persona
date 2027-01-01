@@ -49,8 +49,8 @@ func TestBlockedHerdrSessionsPersistAndConfigure(t *testing.T) {
 	if !n.herdrSessionIDBlocked(sid) {
 		t.Fatal("live session in @agent pane should be remembered as blocked")
 	}
-	if !n.listBlockedIn(sid, "/work/repo", nil) || !n.restBlocked(sid, "/work/repo", nil) || !n.sessionBlocked(sid, "/work/repo") {
-		t.Fatal("listBlocked/restBlocked/sessionBlocked should block remembered session ID")
+	if !n.listBlockedIn(sid, "/work/repo", nil) || !n.restBlocked(sid, "/work/repo", nil) || !n.Blocked(sid, "/work/repo") {
+		t.Fatal("listBlocked/restBlocked/Blocked should block remembered session ID")
 	}
 
 	// Every list names the session again: that writes nothing and keeps the offline list. A new one does both.

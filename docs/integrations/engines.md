@@ -494,9 +494,9 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 ## Optional terminal drivers
 
 Maintainers can omit Tern and Rex from the node build. Both ship as trusted in-process drivers by default.
-Their CLI clients, `terncli` and `rexcli`, share a standalone Go 1.25 module in `server/extensions/engines-extra`
-and depend only on the standard library. The `ternhost` and `rexhost` adapters in `server/internal/modules/engines-extra`
-keep terminal access inside the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
+Their CLI clients (`terncli` and `rexcli`, depending only on the Go standard library) and trusted host adapters
+(`ternhost` and `rexhost`) live under `server/internal/modules/engines-extra`, keeping terminal access inside
+the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
 (`persona_without_engines_extra` and `persona_core_only`) omit the adapters and clients from server commands.
 Herdr and Orca remain available in both builds.
 
@@ -526,9 +526,9 @@ process-control methods.
 ## Tern
 
 [Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` CLI (#2154).
-The client in `server/extensions/engines-extra/terncli` uses only the Go standard library. Maintainers can build
-and test it offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/ternhost` uses the same client through the existing node registration.
+The client in `server/internal/modules/engines-extra/terncli` uses only the Go standard library and can be tested
+offline from `server/`. The trusted adapter in `server/internal/modules/engines-extra/ternhost` uses the same
+client through the existing node registration.
 
 The client looks for `tern` on PATH, then in `~/.local/bin`, then on macOS in the system or user Tern app bundle.
 This lets a node running under launchd or systemd find Tern even with only the system PATH.
@@ -558,9 +558,9 @@ This lets a node running under launchd or systemd find Tern even with only the s
 ## Rex
 
 Rex is a multiplexing terminal driven through its `rex` CLI and server control API (#12334). The client in
-`server/extensions/engines-extra/rexcli` uses only the Go standard library. Maintainers can build and test it
-offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/rexhost` uses that same client and keeps the terminal host contract inside the node.
+`server/internal/modules/engines-extra/rexcli` uses only the Go standard library and can be tested offline from
+`server/`. The trusted adapter in `server/internal/modules/engines-extra/rexhost` uses that same client and keeps
+the terminal host contract inside the node.
 
 The client looks for `rex` on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
@@ -731,7 +731,7 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   (`orchestration_v2_projection_threads`, falling back safely to the project root when absent or unreadable) and keeps newly launched
   worktree paths in memory until listed, so `session.cwd` reflects the real worktree directory while `space_id` keeps grouping under the
   parent T3 project.
-- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`, `t3codeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
+- **Calls from a thread** (`node/secgate/tools/agent.go`, `claudeCallerSession`, `T3CodeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
   `node/runtimecodex.go`, `t3codeCodexThreadOf`): a thread on Claude or Codex has no Persona MCP tools, so its Agent runs
   `personad tool <name>`, as terminal Codex does. For a Claude thread, its claude is in no pane and no Codex thread, and its Claude session
   is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The node binds such a call

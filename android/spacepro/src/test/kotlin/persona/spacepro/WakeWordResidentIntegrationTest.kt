@@ -160,7 +160,7 @@ class WakeWordResidentIntegrationTest {
         }
         fun voice(next: VoiceOrbState) { ui.value = ui.value.copy(voiceState = next) }
         override fun dispatchPrompt(text: String, hubGen: Long?) = prompts.add(text)
-        override fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean) { answers += action }
+        override fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean, entry: persona.core.domain.answer.AnswerEntry) { answers += action }
         override suspend fun fetchPending(hubGen: Long): List<Interaction>? = null
         override fun reconnectHub() = Unit
         override fun openOverview(context: Context) = Unit

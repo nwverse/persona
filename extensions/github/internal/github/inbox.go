@@ -378,7 +378,8 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 		if thing.Last == "" { // describe's newest comment or review names a PR's or issue's move; else the notification
 			thing.Last = stamp
 		}
-		thing.Tags = tagsOf(n, run, kind, thing.Sender)
+		// describe/describeCI may already carry tags of their own (a CI item's external PR URL); keep them.
+		thing.Tags = append(tagsOf(n, run, kind, thing.Sender), thing.Tags...)
 		seen[n.ID] = stamp
 		pending[thread] = &thing
 	}
@@ -760,12 +761,12 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 
 	t.Tier, t.Why = tierOf(n.Reason, it.User, moves)
 
-	var b strings.Builder
-	state := it.State
+	t.ThreadState = it.State
 	if it.Merged {
-		state = "merged"
+		t.ThreadState = "merged"
 	}
-	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, state, it.User)
+	var b strings.Builder
+	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, t.ThreadState, it.User)
 	if rv := logins(it.Reviewers); rv != "" {
 		fmt.Fprintf(&b, " · 等这些人 review：%s", rv)
 	}
@@ -815,9 +816,14 @@ func (c *Connector) Collect(context.Context) ([]connector.InboxThing, error) {
 	if c.dataDir != "" && !c.restoreInboxLocked() {
 		return []connector.InboxThing{}, nil
 	}
+	// The token's write scope is checked at collect time, not only when the detail was read: an item cached or
+	// restored from disk must stop offering Reply immediately after the token loses write access.
+	write := c.canWrite()
 	out := make([]connector.InboxThing, 0, len(st.things))
 	for _, t := range st.things {
-		out = append(out, c.stamped(*t))
+		thing := c.stamped(*t)
+		thing.CanReply = thing.CanReply && write
+		out = append(out, thing)
 	}
 	// Equal timestamps need a fixed order: the things live in a map, so without
 	// a tie-break Collect could hand the same inbox rows in different orders.

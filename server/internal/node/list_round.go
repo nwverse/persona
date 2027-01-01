@@ -2,11 +2,13 @@ package node
 
 import (
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
@@ -56,7 +58,7 @@ func newListRound() *listRound {
 		rolloutSnapshots: map[string]*rolloutSnapshot{}, paginated: map[string]map[string]appdb.Thread{},
 		looks: map[string]*missLook{}, titles: map[string]*codexhistory.TitleSnapshot{}}
 	codex := &codexRound{rollouts: rollouts, unavailable: map[string]bool{}, liveRows: map[string]proto.Session{},
-		desktop: map[string]bool{}, desktopQueue: map[string]string{}, desktopRun: map[string]bool{}, apps: map[string]*codexAppState{},
+		desktop: map[string]bool{}, desktopQueue: map[string]string{}, desktopRun: map[string]bool{}, apps: map[string]*codexdesktop.Sidebar{},
 		checkedRolloutPaths: map[string]bool{}, writerLockDirs: map[string]writerLockDirEntry{}}
 	return &listRound{fs: fs, rollouts: rollouts, codex: codex, claude: &claudeRound{}, agy: &agyRound{}}
 }
@@ -112,7 +114,7 @@ func (p *listRound) ownPersona(n *Node) ownPersona {
 		return n.ownPersonaOf()
 	}
 	if p.persona == nil {
-		homeReal := n.codexHomeAlias.Resolve(n.home, time.Now(), realHome)
+		homeReal := n.codexHomeAlias.Resolve(n.home, time.Now(), localpath.RealHome)
 		o := ownPersonaWithHome(n.home, homeReal, p.files(), sessionassistant.GuestPathFold(), n.dir, identity.DataDir(n.home))
 		p.persona = &o
 	}

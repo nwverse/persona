@@ -39,6 +39,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -635,19 +636,16 @@ func savedIMessageBuiltin() extension.Record {
 	}
 }
 
-// Run the production Manager over stdio under the real manifest. The synthetic
+// Run the standalone extensions/imessage binary over stdio under its real manifest. The synthetic
 // Darwin node records the launch and answers reader calls over the RPC pipe.
 func standardIMessagePackage(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile("../../extensions/imessage/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	bin, raw := imessagetest.BuildBinary(t)
 	m, err := extension.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	self, err := os.Executable()
+	binBytes, err := os.ReadFile(bin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,8 +656,7 @@ func standardIMessagePackage(t *testing.T) string {
 			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 				t.Fatal(err)
 			}
-			launcher := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=imessage exec %q \"$@\"\n", self)
-			if err := os.WriteFile(file, []byte(launcher), 0755); err != nil {
+			if err := os.WriteFile(file, binBytes, 0755); err != nil {
 				t.Fatal(err)
 			}
 		}

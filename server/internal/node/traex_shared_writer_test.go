@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,7 +151,7 @@ func TestTraexSharedAppServerTwoConversationsInOneProject(t *testing.T) {
 		if sC.PaneID != "" || sC.Status != proto.StatusOffline {
 			t.Fatalf("external shared-server thread became a live session or bound to a terminal: %+v", sC)
 		}
-		if fileExists(n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadC})) {
+		if fileExists(n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadC, ""))) {
 			t.Fatal("cold offline shared-server thread C was eagerly projected")
 		}
 		// Native herdr-core status required no screen reads.
@@ -569,7 +570,7 @@ func TestTraexCompletionMetadataAndStoppedThreadHistoryRefresh(t *testing.T) {
 		m[threadB].LastText != "Completed check B." || m[threadB].UpdatedAt.IsZero() {
 		t.Fatalf("phase 1 B: %+v", m[threadB])
 	}
-	coldProjected := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadCold})
+	coldProjected := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadCold, ""))
 	if fileExists(coldProjected) {
 		t.Fatal("phase 1 eagerly projected cold offline history")
 	}

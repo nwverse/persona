@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
@@ -406,7 +407,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.promiseCheckEnabled(ctx)), nil },
 			set: s.setPromiseCheck},
 		{Setting: settings.ManagerEntry("assistant.approval_mirror_main", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.approvalMirrorMain(ctx)), nil },
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(quietOn(s.settings(ctx).ApprovalMirrorMain)), nil
+			},
 			set: s.setApprovalMirrorMain},
 		s.offByDefaultBoolSetting(approvalPlainExplainKey, "assistant-settings_tool.change_approval_plain_explain", getSet,
 			func(v *Settings) **bool { return &v.ApprovalPlainExplain }),
@@ -1022,7 +1025,7 @@ func settingCardTitle(o ownSetting, l i18n.Lang) string {
 	return settings.OwnSettingCardTitle(o.Key, o.Title, o.cardTitle, l)
 }
 
-func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
+func (s *Service) BatchSettingsHooks(call ToolCall) settings.BatchHooks {
 	return settings.NewBatchHooks(
 		func(ctx context.Context, req settings.BatchRequest) (context.Context, error) {
 			ctx, err := settings.BeginBatch[Settings, storedSettings](models.WithOwnerProfilePlan(ctx), req, s.store(),
@@ -1129,13 +1132,13 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 
 func (s *Service) runBatchPersonaSettings(ctx context.Context, call ToolCall, req settings.BatchRequest) proto.ToolResult {
 	l := s.lang(ctx)
-	return settings.RunBatch(ctx, settingsHost{s, s}, call, req, l, "ix_"+randomHex(6), settingCardWait, s.batchSettingsHooks(call),
+	return settings.RunBatch(ctx, settingsHost{s, s}, call, req, l, "ix_"+randomHex(6), settingCardWait, s.BatchSettingsHooks(call),
 		func(card proto.Interaction, replacement, denied, unanswered string, plan *settings.BatchPlan) *approvalops.Durable {
 			rawBatch, err := settings.MarshalBatchDurable(req)
 			if err != nil {
 				return nil
 			}
-			return s.buildAssistantSettingDurable(call, settings.ToolName, settings.BatchAction, "", rawBatch, l, plan.Summary(), plan.Digest(), plan.Sensitive(), false, card, replacement, denied, unanswered)
+			return approvaldurable.BuildAssistantSetting(call, settings.ToolName, settings.BatchAction, "", rawBatch, l, plan.Summary(), plan.Digest(), plan.Sensitive(), false, card, replacement, denied, unanswered)
 		})
 }
 
@@ -1265,7 +1268,7 @@ func (s *Service) buildOwnSettingCardOp(ctx context.Context, call ToolCall, o ow
 	deniedText := "The user declined the change: nothing changed."
 	unansweredText := prompts.RenderSettingUnanswered()
 	v := s.settings(ctx)
-	op := approvalops.Operation{SettingKey: o.Key, NarrowsStanding: settings.NarrowsStandingAuthorizations(o.Key, action, value), KeepsTier: v.Permissions.KeepsTier(o.Key, action, value), LayoutRestore: change.layoutRestore, Replacement: replacement, Denied: deniedText, Unanswered: unansweredText, Durable: s.buildAssistantSettingDurable(call, toolName, action, o.Key, value, l, proposal, expectedDigest, sensitive, change.applyChecksProposal, card, replacement, deniedText, unansweredText), Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
+	op := approvalops.Operation{SettingKey: o.Key, NarrowsStanding: settings.NarrowsStandingAuthorizations(o.Key, action, value), KeepsTier: v.Permissions.KeepsTier(o.Key, action, value), LayoutRestore: change.layoutRestore, Replacement: replacement, Denied: deniedText, Unanswered: unansweredText, Durable: approvaldurable.BuildAssistantSetting(call, toolName, action, o.Key, value, l, proposal, expectedDigest, sensitive, change.applyChecksProposal, card, replacement, deniedText, unansweredText), Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 		if change.applyChecksProposal {
 			return change.apply(ctx)
 		}
@@ -1841,7 +1844,7 @@ func (s *Service) promptDirectSetting(actions []string) ownSetting {
 }
 
 func (s *Service) setApprovalMirrorMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.approvalMirrorMain, "assistant.approval_mirror_main is unchanged", settings.BoolChangeCard("change_approval_mirror_main"), func(v *Settings) **bool { return &v.ApprovalMirrorMain }, "assistant.approval_mirror_main is %v for new cards.")
+	return s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return quietOn(s.settings(ctx).ApprovalMirrorMain) }, "assistant.approval_mirror_main is unchanged", settings.BoolChangeCard("change_approval_mirror_main"), func(v *Settings) **bool { return &v.ApprovalMirrorMain }, "assistant.approval_mirror_main is %v for new cards.")
 }
 
 func (s *Service) setStartRequestedTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {

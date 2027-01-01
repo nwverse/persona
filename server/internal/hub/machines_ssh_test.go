@@ -118,7 +118,7 @@ func TestSSHSetupProbesBeforePublishing(t *testing.T) {
 				if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, original) {
 					t.Fatalf("hub config changed: %s (%v)", b, err)
 				}
-				if h.knownEntry(id) != nil || h.keptBy(id) != "" || len(h.machineList()) != 0 || (file != "" && len(ownListIDs(t, file)) != 0) {
+				if h.knownEntry(id) != nil || h.keptBy(id) != "" || len(h.reg().MachineList()) != 0 || (file != "" && len(ownListIDs(t, file)) != 0) {
 					t.Fatal("the probe changed a machine list")
 				}
 			}
@@ -146,7 +146,7 @@ func TestSSHSetupProbesBeforePublishing(t *testing.T) {
 				t.Fatalf("add did not re-test or return the computer's ID: %s, probes %d", w.Body.String(), probes.Load())
 			}
 			eventually(t, 5*time.Second, "SSH computer online through the built-in manager", func() bool {
-				m := h.machineByID(id)
+				m := h.reg().MachineByID(id)
 				return m != nil && m.snapshot().Online
 			})
 			mc := h.knownEntry(id)

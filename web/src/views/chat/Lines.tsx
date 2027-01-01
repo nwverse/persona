@@ -399,21 +399,26 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   refused?: RefusedTurn;
   onDismiss: () => void;
   /** When automatic deliveries to this conversation are paused after a safety refusal, renders one compact status line. */
-  pausedUpdates?: { session: Session; canEdit: boolean; offline: boolean } | null;
+  pausedUpdates?: { session: Session; canEdit: boolean; offline: boolean; accountRestricted?: boolean } | null;
 }) {
-  const pausedLine = pausedUpdates ? (
-    <Suspense fallback={null}>
-      <RefusalUpdatesPausedLine session={pausedUpdates.session} canEdit={pausedUpdates.canEdit} offline={pausedUpdates.offline} />
-    </Suspense>
-  ) : null;
   // the text-derived fix points at Persona's model settings: only for Persona's own conversations
   const own = useErrorFix(line.info.code, turnErrorCode, assistant ? { launcher } : undefined, fix);
+  const accountRestricted = line.info.code === ACCOUNT_RESTRICTED_CODE || turnErrorCode === ACCOUNT_RESTRICTED_CODE;
+  const pausedLine = pausedUpdates ? (
+    <Suspense fallback={null}>
+      <RefusalUpdatesPausedLine
+        session={pausedUpdates.session}
+        canEdit={pausedUpdates.canEdit}
+        offline={pausedUpdates.offline}
+        accountRestricted={Boolean(pausedUpdates.accountRestricted || accountRestricted)}
+      />
+    </Suspense>
+  ) : null;
   const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
   if (limitText) return <>{<UsageLimitLine text={limitText} onDismiss={onDismiss} />}{pausedLine}</>;
   // Image-limit (#13045) and context-too-long (#24951) failures share the Compact-and-send-again recovery: no Fix-it
   // or ordinary Retry, and the card's own localized title/body keyed by the kind.
   const compactKind = compactResendKind(line.info.code, turnErrorCode);
-  const accountRestricted = line.info.code === ACCOUNT_RESTRICTED_CODE || turnErrorCode === ACCOUNT_RESTRICTED_CODE;
   const f = compactKind || accountRestricted ? null : own.fix;
   // A fix-type error (sign-in, model route) keeps its own fix card: an exhausted marker never overrides it (#7824).
   // A safeguards refusal is no such error: why the other models failed too stays on its card.

@@ -14,6 +14,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// AllowOwnerContext reports whether a task may receive owner-scoped working rules or narrative context.
+// It fails closed on guest sessions, visitor trees, persisted Visitor() flags, outward origins, or unreadable origin state.
+func AllowOwnerContext(guest bool, visitor string, convs []string, notOwner func(string) (bool, bool)) bool {
+	if guest || visitor != "" {
+		return false
+	}
+	for _, conv := range convs {
+		if conv == "" {
+			continue
+		}
+		if nonOwner, known := notOwner(conv); nonOwner || !known {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device, cwd, project string, named []string, budget int, lookup time.Duration, prompt string) string {
 	var repo proto.RepositoryIdentity
 	if cwd != "" {

@@ -357,8 +357,8 @@ func (c claudeCLI) withdrawExclusions(_ clearSite, _ *sessionClearLaunch) {}
 
 func (c codexCLI) clearBusy(id string, current host.Agent) bool {
 	n := c.n
-	_, t, err := n.codexOwner(id)
-	return err == nil && t.turn != "" || n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, n.codexPath(id))
+	_, t, err := n.codexPool.Owner(id)
+	return err == nil && t.Turn() != "" || n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, n.codexPath(id))
 }
 
 func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionClearLaunch) error {
@@ -389,11 +389,11 @@ func (c codexCLI) prepareClear(ctx context.Context, site clearSite, p *sessionCl
 		var pendingModel, pendingEffort, threadModel, threadEffort string
 		var levels []string
 		haveLevels := false
-		if co, t, err := n.codexOwner(p.id); err == nil {
+		if co, t, err := n.codexPool.Owner(p.id); err == nil {
 			// Clearing starts a new thread, so carry forward the next turn's settings.
-			pendingModel, pendingEffort = n.pendingCodexSettings(p.id, co, t, nil).Values()
-			threadModel, threadEffort = t.model, t.effort
-			levels = co.efforts(cmp.Or(pendingModel, t.model, p.execution.Model))
+			pendingModel, pendingEffort = n.codexPool.PendingSettings(p.id, co, t, nil).Values()
+			threadModel, threadEffort = t.Model(), t.Effort()
+			levels = co.Efforts(cmp.Or(pendingModel, t.Model(), p.execution.Model))
 			haveLevels = true
 		} else if p.execution.Model != "" {
 			if entry, listed := codexModelEffortsIn(codexHomeOf(codexPath), p.execution.Model); listed {
@@ -472,8 +472,8 @@ func (c codexCLI) restoreClear(ctx context.Context, terminal *switchflow.Termina
 }
 
 func (c codexCLI) clearOldIdentity(_ clearSite, p *sessionClearLaunch, _ string) {
-	c.n.forgetCodexJoin(p.id)
-	c.n.setCodexPending(p.id, nil)
+	c.n.codexPool.ForgetJoin(p.id)
+	c.n.codexPool.SetPending(p.id, nil)
 }
 
 func (c codexCLI) finishSameID(_ clearSite, _ *sessionClearLaunch) {}

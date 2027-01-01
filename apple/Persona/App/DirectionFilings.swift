@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// The sidebar displays existing session filings (#11516, docs/apple/sidebar.md "Filed sessions and All ›").
 /// The Move To… menu was retired in #44826. For a move request, the hub decides and stores each

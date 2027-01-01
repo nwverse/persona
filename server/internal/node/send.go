@@ -5,9 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/localext"
 	"log"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/localext"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -130,8 +131,8 @@ func (n *Node) a2aInterruptBusy(ctx context.Context, id, kind string) error {
 	if h, _, ok := n.runtimes.belongs(id); ok && h != nil {
 		return n.assistantInterruptRuntime(ctx, id, "a2a_urgent", "urgent_delivery")
 	}
-	if n.codexJoined(id) || n.externalCodex(id) {
-		return n.interruptCodex(ctx, id)
+	if n.codexPool.Joined(id) || n.externalCodex(id) {
+		return n.codexPool.InterruptSession(ctx, id)
 	}
 	if n.isAssistantSession(id) {
 		return n.interruptAssistantTarget(id)
@@ -244,9 +245,9 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	}
 	msg := agentexec.Delivery{Text: text, Images: images}
 	if route, ok := sessionRouteFrom(ctx); ok && route.Kind == proto.SessionRouteAppServer {
-		return n.sendToCodexApp(ctx, id, msg, opts.Steer)
+		return telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, msg.Text, msg.Images, opts.Steer))
 	}
-	if handled, err := n.sendCreatedCodexApp(ctx, id, text, images, opts.Steer); handled {
+	if handled, err := n.codexPool.SendCreatedApp(ctx, id, text, images, opts.Steer); handled {
 		return telemetry.NodeSendOf(ctx).Via("codex_app").Handed(err)
 	}
 	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
@@ -254,10 +255,10 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			if n.codexResumableIn(ctx, id, nil) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return n.stoppedRefusal(id)
 			}
-			return n.sendToCodexApp(ctx, id, msg, opts.Steer)
+			return telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, msg.Text, msg.Images, opts.Steer))
 		}
 	}
-	selected, err := n.sessionSelectedSkills(ctx, id, text)
+	selected, err := n.Skills(ctx, id, text)
 	if err != nil {
 		return err
 	}
@@ -367,11 +368,6 @@ func (n *Node) paneOwner(m paneSend, a host.Agent) paneOwner {
 	return n.cli(m.kind).owner(m)
 }
 
-// sendToCodexApp hands the message to the app-server that runs the thread: a turn, or a steer of the running one.
-func (n *Node) sendToCodexApp(ctx context.Context, id string, msg agentexec.Delivery, steer bool) error {
-	return telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.sendCodexInput(ctx, id, msg.Text, msg.Images, codexInputOptions{steer: steer}))
-}
-
 // paneSend is one message on its way into the pane of an agent, a kind, after the admission every message shares.
 type paneSend struct {
 	n        *Node
@@ -442,7 +438,7 @@ func (n *Node) enterPane(ctx context.Context, id, pane, kind string, opts sendOp
 func (n *Node) withSkillsAndImages(ctx context.Context, id, text string, msg agentexec.Delivery, skills string) (string, error) {
 	if skills != "" {
 		// Recheck after pane readiness work; do not carry a selection across a changed environment.
-		if _, err := n.sessionSelectedSkills(ctx, id, msg.Text); err != nil {
+		if _, err := n.Skills(ctx, id, msg.Text); err != nil {
 			return "", err
 		}
 		text = skills + "\n\n" + text
@@ -569,7 +565,7 @@ func (n *Node) saveImages(images []proto.Image) ([]string, error) {
 const imagePathLine = "path:"
 
 func (n *Node) originalImages() workspace.OriginalImageValidator {
-	return workspace.NewOriginalImageValidator(n.dir, n.home, n.resolvePath, n.realPath)
+	return workspace.NewOriginalImageValidator(n.dir, n.home, n.resolvePath, n.pathGuard().RealPath)
 }
 
 func (n *Node) attachOriginalImageNotes(text string, images []proto.Image) string {

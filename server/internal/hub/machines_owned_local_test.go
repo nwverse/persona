@@ -4,17 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 )
 
 // devicesConfig is what the hub hands the manager now.
-func (h *Hub) devicesConfig() devicewire.Config { return h.devicesConfigFor(devicesOwner) }
+func (h *Hub) devicesConfig() devicewire.Config { return h.reg().ConfigForManager(devicesOwner) }
 
 type localOwnersStore struct {
 	*ownersStore
@@ -46,7 +50,7 @@ func localMachineHub(t *testing.T) (*Hub, *localOwnersStore) {
 	t.Helper()
 	h := newTestHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "primary-computer", Kind: "local"}, {ID: "other", Kind: "link"}}
-	h.devices.entries, h.devices.started = append([]MachineConfig(nil), h.cfg.Machines...), true
+	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
 	st := &localOwnersStore{ownersStore: &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"other":"m-abcdef"}`)}}}
 	h.bus.idents = st
 	raw, err := json.Marshal(h.cfg)
@@ -66,7 +70,7 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 		if h.cfgEntry("work-local") != nil {
 			t.Fatal("published before durable owner")
 		}
-		if len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+		if len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 			t.Fatal("owner got entry before persistence")
 		}
 	}
@@ -77,10 +81,10 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 	if !mc.OwnerRequired {
 		t.Fatal("missing durable owner requirement")
 	}
-	if got := h.devicesConfigFor("m-0b0b0b"); len(got.Machines) != 1 {
+	if got := h.reg().ConfigForManager("m-0b0b0b"); len(got.Machines) != 1 {
 		t.Fatalf("work config: %+v", got)
 	}
-	if h.entryOwner("primary-computer") != devicesOwner || h.entryOwner("other") != "m-abcdef" {
+	if h.reg().EntryOwner("primary-computer") != devicesOwner || h.reg().EntryOwner("other") != "m-abcdef" {
 		t.Fatal("existing owners changed")
 	}
 	for _, raw := range h.devicesConfig().Machines {
@@ -95,19 +99,19 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 	}
 	restarted := newTestHub(t)
 	restarted.cfg.Machines, restarted.bus.idents = disk.Machines, st
-	if err := restarted.loadMachineOwners(ctx); err != nil {
+	if err := restarted.reg().LoadOwners(ctx, restarted); err != nil {
 		t.Fatal(err)
 	}
-	if restarted.entryOwner(mc.ID) != "m-0b0b0b" {
+	if restarted.reg().EntryOwner(mc.ID) != "m-0b0b0b" {
 		t.Fatal("restart lost owner")
 	}
 	st.mu.Lock()
 	st.kept["managers.machines"] = json.RawMessage(`{}`)
 	st.mu.Unlock()
-	if err := restarted.loadMachineOwners(ctx); err != nil {
+	if err := restarted.reg().LoadOwners(ctx, restarted); err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.entryOwner(mc.ID); got != assignment.Unavailable {
+	if got := restarted.reg().EntryOwner(mc.ID); got != assignment.Unavailable {
 		t.Fatalf("missing owner fallback: %s", got)
 	}
 	for _, raw := range restarted.devicesConfig().Machines {
@@ -115,7 +119,7 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 			t.Fatal("missing owner sent to carrier")
 		}
 	}
-	if restarted.entryOwner("primary-computer") != devicesOwner {
+	if restarted.reg().EntryOwner("primary-computer") != devicesOwner {
 		t.Fatal("legacy owner changed")
 	}
 }
@@ -133,10 +137,10 @@ func TestOwnedLocalMachinePersistenceFailureDoesNotPublish(t *testing.T) {
 			if err := h.addOwnedLocalMachine(context.Background(), &MachineConfig{ID: "work", Kind: "local"}, "m-0b0b0b"); err == nil {
 				t.Fatal("failed persistence succeeded")
 			}
-			if h.devices.due {
+			if h.reg().ConfigDue() {
 				t.Fatal("failed persistence scheduled device config notification")
 			}
-			if h.cfgEntry("work") != nil || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+			if h.cfgEntry("work") != nil || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 				t.Fatal("failed creation published")
 			}
 			if got := st.owners(t); len(got) != 1 || got["other"] != "m-abcdef" {
@@ -184,7 +188,7 @@ func TestOwnedLocalMachineRollbackFailureCannotAssignOrdinaryMachine(t *testing.
 	if !errors.As(err, &refused) || refused.code != "ownership_reserved" {
 		t.Fatalf("ordinary machine accepted reservation: %v", err)
 	}
-	if h.cfgEntry("work") != nil || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+	if h.cfgEntry("work") != nil || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 		t.Fatal("ordinary machine was published to the reserved manager")
 	}
 	got, err := os.ReadFile(path)
@@ -198,34 +202,34 @@ func TestOwnedLocalMachineRollbackFailureCannotAssignOrdinaryMachine(t *testing.
 func TestMachineOwnersReadFailureWithholdsDedicatedMachineOnly(t *testing.T) {
 	h, st := localMachineHub(t)
 	ctx := context.Background()
-	if err := h.loadMachineOwners(ctx); err != nil {
+	if err := h.reg().LoadOwners(ctx, h); err != nil {
 		t.Fatal(err)
 	}
-	h.devices.entries = append(h.devices.entries, MachineConfig{ID: "dedicated", Kind: "local", OwnerRequired: true})
-	_ = h.devices.owners.Transfer(ctx, nil, "dedicated", "m-0b0b0b", "")
+	h.reg().SetConfigEntries(append(h.reg().StagedEntries(), MachineConfig{ID: "dedicated", Kind: "local", OwnerRequired: true}))
+	h.restoreOwner("dedicated", "m-0b0b0b")
 	if err := st.PutSetting(ctx, "managers.machines", map[string]string{"dedicated": "m-0b0b0b", "other": "m-abcdef"}); err != nil {
 		t.Fatal(err)
 	}
 	st.readFails = 1
-	if err := h.loadMachineOwners(ctx); err == nil {
+	if err := h.reg().LoadOwners(ctx, h); err == nil {
 		t.Fatal("read should fail")
 	}
-	if h.entryOwner("dedicated") != assignment.Unavailable || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+	if h.reg().EntryOwner("dedicated") != assignment.Unavailable || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 		t.Fatal("unread dedicated owner was sent to a manager")
 	}
-	if h.entryOwner("primary-computer") != devicesOwner || h.entryOwner("other") != "m-abcdef" {
+	if h.reg().EntryOwner("primary-computer") != devicesOwner || h.reg().EntryOwner("other") != "m-abcdef" {
 		t.Fatal("legacy ownership changed on failed read")
 	}
-	if len(h.devicesConfig().Machines) != 1 || len(h.devicesConfigFor("m-abcdef").Machines) != 1 {
+	if len(h.devicesConfig().Machines) != 1 || len(h.reg().ConfigForManager("m-abcdef").Machines) != 1 {
 		t.Fatal("legacy config changed on failed read")
 	}
-	if err := h.readOwnersMoving(ctx); err != nil {
-		t.Fatal(err)
+	if ownersRead, keptRead := h.reg().RetryAssignments(ctx); !ownersRead || !keptRead {
+		t.Fatalf("ownership retry failed: owners %v kept %v", ownersRead, keptRead)
 	}
-	if h.entryOwner("primary-computer") != devicesOwner || h.entryOwner("other") != "m-abcdef" {
+	if h.reg().EntryOwner("primary-computer") != devicesOwner || h.reg().EntryOwner("other") != "m-abcdef" {
 		t.Fatal("retry did not preserve owners")
 	}
-	if h.entryOwner("dedicated") != "m-0b0b0b" || len(h.devicesConfigFor("m-0b0b0b").Machines) != 1 {
+	if h.reg().EntryOwner("dedicated") != "m-0b0b0b" || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 1 {
 		t.Fatal("successful ownership retry did not restore the dedicated machine")
 	}
 }
@@ -234,7 +238,7 @@ func TestAdminCreatesOwnedLocalMachine(t *testing.T) {
 	h, _, mux := adminTestHub(t)
 	st := &localOwnersStore{ownersStore: &ownersStore{kept: map[string]json.RawMessage{}}}
 	h.bus.idents = st
-	h.devices.started = true
+	h.reg().SetStarted(true)
 	c := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")
 	code, out, _ := c.do("POST", "/api/v1/admin/machines", `{"kind":"local","id":"work-local","name":"Work","manager":"m-0b0b0b","config":{"codex_discovery":false,"codex_homes":["/isolated/codex"],"botmux":false}}`)
 	if code != 200 {
@@ -244,10 +248,10 @@ func TestAdminCreatesOwnedLocalMachine(t *testing.T) {
 	if mc == nil || !mc.OwnerRequired || len(mc.CodexHomes) != 1 || mc.CodexHomes[0] != "/isolated/codex" || mc.Botmux == nil || *mc.Botmux {
 		t.Fatalf("config not preserved: %+v", mc)
 	}
-	if len(h.devicesConfig().Machines) != 0 || len(h.devicesConfigFor("m-0b0b0b").Machines) != 1 {
+	if len(h.devicesConfig().Machines) != 0 || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 1 {
 		t.Fatal("first config went to wrong manager")
 	}
-	if _, err := h.moveMachine(context.Background(), "work-local", devicesOwner); err == nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "work-local", devicesOwner); err == nil {
 		t.Fatal("dedicated computer moved to carrier")
 	}
 	code, out, _ = c.do("POST", "/api/v1/admin/machines", `{"kind":"link","id":"ordinary","manager":"m-0b0b0b"}`)
@@ -256,15 +260,53 @@ func TestAdminCreatesOwnedLocalMachine(t *testing.T) {
 	}
 }
 
+func TestOwnershipReadFailureResponsesRemainDistinct(t *testing.T) {
+	t.Run("pairing owners unknown", func(t *testing.T) {
+		h, st := localMachineHub(t)
+		st.readFails = 1
+		err := h.addComputer(context.Background(), &MachineConfig{ID: "pair-new", Kind: "link"}, "m-0b0b0b", "test")
+		var refused *addMachineError
+		if !errors.As(err, &refused) || refused.status != http.StatusServiceUnavailable || refused.code != "owners_unknown" {
+			t.Fatalf("pairing error = %#v, want 503 owners_unknown", err)
+		}
+		if !errors.Is(err, registry.ErrOwnersUnknown) || !strings.Contains(err.Error(), "database restarting") {
+			t.Fatalf("pairing error lost the read cause: %v", err)
+		}
+		w := httptest.NewRecorder()
+		writeAddMachineErr(w, err)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"owners_unknown"`) {
+			t.Fatalf("pairing response = %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("admin dedicated local stays internal error", func(t *testing.T) {
+		h, st := localMachineHub(t)
+		st.readFails = 1
+		err := h.addOwnedLocalMachine(context.Background(), &MachineConfig{ID: "admin-new", Kind: "local"}, "m-0b0b0b")
+		if err == nil || errors.Is(err, registry.ErrOwnerStoreUnavailable) || !errors.Is(err, registry.ErrOwnersUnknown) || !strings.Contains(err.Error(), "database restarting") {
+			t.Fatalf("admin add error = %v, want wrapped read failure without missing-store identity", err)
+		}
+		admin, _, mux := adminTestHub(t)
+		failing := &localOwnersStore{ownersStore: &ownersStore{kept: map[string]json.RawMessage{}, readFails: 1}}
+		admin.bus.idents = failing
+		admin.reg().SetStarted(true)
+		c := signedIn(t, mux, ip4(192, 168, 1, 21)+":1")
+		code, out, recorder := c.do("POST", "/api/v1/admin/machines", `{"kind":"local","id":"admin-http-new","name":"Admin","manager":"m-0b0b0b"}`)
+		if code != http.StatusInternalServerError {
+			t.Fatalf("admin HTTP response = %d %v (%s), want 500", code, out, recorder.Body.String())
+		}
+	})
+}
+
 func TestOwnedLocalMachineCrashBeforeEntryIsHarmless(t *testing.T) {
 	h, st := localMachineHub(t)
 	st.mu.Lock()
 	st.kept["managers.machines"] = json.RawMessage(`{"other":"m-abcdef","work-not-published":"m-0b0b0b"}`)
 	st.mu.Unlock()
-	if err := h.loadMachineOwners(context.Background()); err != nil {
+	if err := h.reg().LoadOwners(context.Background(), h); err != nil {
 		t.Fatal(err)
 	}
-	if h.cfgEntry("work-not-published") != nil || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+	if h.cfgEntry("work-not-published") != nil || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 		t.Fatal("orphan reservation started a node")
 	}
 	if got := st.owners(t); len(got) != 1 || got["other"] != "m-abcdef" {
@@ -278,15 +320,15 @@ func TestRemovedManagerCannotRegainDedicatedMachine(t *testing.T) {
 	if err := h.addOwnedLocalMachine(ctx, &MachineConfig{ID: "work-local", Kind: "local"}, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
-	h.releaseMachines(ctx, "m-0b0b0b")
-	if h.entryOwner("work-local") != assignment.Unavailable || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+	h.reg().ReleaseMachines(ctx, "m-0b0b0b")
+	if h.reg().EntryOwner("work-local") != assignment.Unavailable || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 		t.Fatal("removed manager kept dedicated owner")
 	}
 	if got := st.owners(t); len(got) != 1 || got["other"] != "m-abcdef" {
 		t.Fatalf("owner map after removal: %v", got)
 	}
 	// The mock roster still recognizes the same ID, as a re-registration would.
-	if !h.knownManager(ctx, "m-0b0b0b") || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+	if !h.knownManager(ctx, "m-0b0b0b") || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 		t.Fatal("same manager ID recovered ownership")
 	}
 	for _, raw := range h.devicesConfig().Machines {
@@ -305,7 +347,7 @@ func TestDedicatedOwnerReleaseMustPersistBeforeManagerRevocation(t *testing.T) {
 	st.failWrite = true
 	revoked := false
 	err := h.removingManager(func() error {
-		if err := h.releaseManagerDedicatedMachines(ctx, "m-0b0b0b"); err != nil {
+		if err := h.reg().ReleaseManagerDedicatedMachines(ctx, "m-0b0b0b"); err != nil {
 			return err
 		}
 		revoked = true
@@ -314,14 +356,14 @@ func TestDedicatedOwnerReleaseMustPersistBeforeManagerRevocation(t *testing.T) {
 	if err == nil || revoked {
 		t.Fatal("manager removal ignored owner persistence failure")
 	}
-	if h.entryOwner("work-local") != "m-0b0b0b" {
+	if h.reg().EntryOwner("work-local") != "m-0b0b0b" {
 		t.Fatal("failed removal altered assignment")
 	}
 	st.failWrite = false
-	if err := h.releaseManagerDedicatedMachines(ctx, "m-0b0b0b"); err != nil {
+	if err := h.reg().ReleaseManagerDedicatedMachines(ctx, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
-	if h.entryOwner("work-local") != assignment.Unavailable || len(h.devicesConfigFor("m-0b0b0b").Machines) != 0 {
+	if h.reg().EntryOwner("work-local") != assignment.Unavailable || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
 		t.Fatal("successful removal left reusable owner")
 	}
 }
@@ -338,7 +380,7 @@ func TestOwnedLocalMachineReaddedAfterReject(t *testing.T) {
 	if _, err := removeMachineEntry(h.cfg.dir, id); err != nil {
 		t.Fatal(err)
 	}
-	h.removeMachineLive(id)
+	h.reg().RemoveMachineLive(id)
 	if err := h.addMachine(&MachineConfig{ID: id, Name: "Work", Kind: "local"}, "admin"); err != nil {
 		t.Fatalf("re-add after reject: %v", err)
 	}

@@ -82,7 +82,7 @@ func (n *Node) watchFor(parent context.Context, id string, since int) (err error
 			n.sendDeltaItem(id, text, itemID)
 		}
 	}()
-	_, dbHistory := n.codexSource(id)
+	_, dbHistory := n.codexPool.Source(id)
 	if !dbHistory {
 		_, dbHistory = n.traexThread(id)
 	}

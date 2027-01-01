@@ -446,9 +446,9 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			}
 			return machineEntriesHTTP(cfg.Machines), true
 		},
-		MachineList: h.machineList,
+		MachineList: h.reg().MachineList,
 		LocalMachine: func(id string) *httpauth.MachineDetail {
-			m := h.localMachine(id)
+			m := h.reg().MachineByID(id)
 			if m == nil {
 				return nil
 			}
@@ -464,7 +464,7 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			return &e
 		},
 		MachineByID: func(id string) *httpauth.MachineDetail {
-			m := h.machineByID(id)
+			m := h.reg().MachineByID(id)
 			if m == nil {
 				return nil
 			}
@@ -518,7 +518,7 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		WriteAddErr:  writeAddMachineErr,
 		MachineAudit: h.machineAudit,
 		Reconnect: func(id string) {
-			if m := h.localMachine(id); m != nil {
+			if m := h.reg().MachineByID(id); m != nil {
 				m.reconnect()
 			}
 		},

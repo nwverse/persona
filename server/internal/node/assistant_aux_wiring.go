@@ -291,7 +291,7 @@ func (n *Node) checkCacheWarm(ctx context.Context, c nodeassistant.WarmCheck, no
 	nodeassistant.EvaluateWarmCheck(
 		ctx, c, now, known, n.sessionFlags().Visitor(id), n.sessionFlags().Router(id),
 		launcher, n.executionFingerprint(c.Launcher(), modelExecution{}), current.Execution,
-		st, h != nil, h != nil && h.supervisionPolicy(), n.openingReferences,
+		st, h != nil, h != nil && h.supervisionPolicy(), n.preparations.OpeningReferences,
 		current.CacheKeepalive, activity,
 	)
 }

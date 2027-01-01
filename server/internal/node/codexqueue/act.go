@@ -8,6 +8,8 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -58,7 +60,7 @@ func (t Thread) read(ctx context.Context) ([]Entry, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, ListTimeout)
+	ctx, cancel := context.WithTimeout(ctx, codexcache.ListTimeout)
 	defer cancel()
 	entries, err := t.List(ctx)
 	if err != nil {
@@ -187,7 +189,7 @@ func (t Thread) pick(ctx context.Context, revision string, plan func(string, []E
 	}
 	want := ""
 	for _, entry := range entries {
-		if !Internal(entry.Text()) {
+		if !codexcache.Internal(entry.Text()) {
 			want = entry.Text()
 			break
 		}
@@ -251,7 +253,7 @@ func (e *Edit) Find(ctx context.Context, t Thread) (Entry, error) {
 	entries := make([]Entry, 0, len(all))
 	indexes := make([]int, 0, len(all))
 	for i, queued := range all {
-		if !Internal(queued.Text()) {
+		if !codexcache.Internal(queued.Text()) {
 			entries = append(entries, queued)
 			indexes = append(indexes, i)
 		}

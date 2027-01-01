@@ -32,8 +32,8 @@ func TestCodexSendNowReachableUnderLeasedAppServerRoute(t *testing.T) {
 		[]byte(`{"session_id":"`+id+`","expected_queue_revision":"`+terminalRevision("q1")+`"}`)); err != nil {
 		t.Fatalf("Send now must be reachable under the leased app_server route: %v", err)
 	}
-	if f.count("turn/steer") != 1 || f.count("thread/queue/delete") != 1 {
+	if f.Count("turn/steer") != 1 || f.Count("thread/queue/delete") != 1 {
 		t.Fatalf("want one steer and one delete, got steer=%d delete=%d",
-			f.count("turn/steer"), f.count("thread/queue/delete"))
+			f.Count("turn/steer"), f.Count("thread/queue/delete"))
 	}
 }

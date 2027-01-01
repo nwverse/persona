@@ -69,7 +69,7 @@ func TestHubAssistantSharingBindingIsolationAndAdminRevoke(t *testing.T) {
 	}
 
 	// Ensure devicesConfigFor supplies a routing handle even with zero machines.
-	handover := h.devicesConfigFor(devicesOwner)
+	handover := h.reg().ConfigForManager(devicesOwner)
 	if len(handover.ShareRoutingHandle) != 16 {
 		t.Fatalf("expected 16-byte ShareRoutingHandle with zero machines, got %d", len(handover.ShareRoutingHandle))
 	}
@@ -362,7 +362,7 @@ func TestHubDevicesConfigForWithoutManagerShareHandleStore(t *testing.T) {
 	}
 	h.cfg.Machines = []MachineConfig{{ID: "box-direct", Name: "Direct Box", Kind: "local"}}
 
-	cfg := h.devicesConfigFor(devicesOwner)
+	cfg := h.reg().ConfigForManager(devicesOwner)
 	got, ok := cfg.ShareAuthorities["box-direct"]
 	if !ok || got != auth {
 		t.Fatalf("ShareAuthorities[box-direct] = (%+v, %v), want (%+v, true)", got, ok, auth)

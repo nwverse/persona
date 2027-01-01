@@ -118,11 +118,11 @@ func TestClaudeQuestionResumeWithPairStillReadsTerminalResult(t *testing.T) {
 	path := writeQuestionTranscript(t, input, "toolu_paired", true)
 	pre := hookInput{HookEventName: "PreToolUse", SessionID: decidedSession, ToolName: "AskUserQuestion",
 		ToolUseID: "toolu_paired", ToolInput: input, TranscriptPath: path}
-	n.questions.Before(pre, time.Now())
+	n.toolGate.Questions().Before(pre, time.Now())
 	permission := questionHookInput("PermissionRequest", input, "", path)
 	var in hookInput
 	_ = json.Unmarshal(permission, &in)
-	n.questions.Pair(in, "a1", false, time.Now()) // replay restored Pre + Permission, but Post was lost
+	n.toolGate.Questions().Pair(in, "a1", false, time.Now()) // replay restored Pre + Permission, but Post was lost
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	out, err := n.handleHook(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true})

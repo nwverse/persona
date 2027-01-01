@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The iPhone's ChatGPT-style shell (docs/apple/ios.md「New shell」): no tab bar. Assistant (the Persona assistant) and Agents (the Agents
@@ -20,6 +21,8 @@ struct ShellView: View {
     /// Where the system puts its bars down the side (iPhone Duo's outer display, the inner one on its side): the top
     /// bars are the side rail there (`ShellSideRail`); nil on every other iPhone.
     @State private var railEdge: HorizontalEdge?
+    /// Shared sidebar UI state so the folded Duo Codex overlay right rail's Search button drives the drawer's presenters.
+    @State private var sidebarUI = AssistantSidebarUI()
     /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
     /// the Tab Bar at this width (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
@@ -39,7 +42,27 @@ struct ShellView: View {
         @Bindable var model = model
         AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen,
                               backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
-                              history: phoneChats, sidebar: { sidebar }, page: content)
+                              history: phoneChats, codexRailEdge: railEdge, sidebar: { sidebar }, page: content, codexRail: {
+                                  #if os(iOS)
+                                  DuoFoldedCodexRail(
+                                      close: {
+                                          Haptics.tap()
+                                          shell.drawer.close()
+                                      },
+                                      newConversation: {
+                                          Haptics.tap()
+                                          go(.newConversation)
+                                      },
+                                      openSettings: {
+                                          Haptics.tap()
+                                          shell.drawer.close()
+                                          model.shellSettings = true
+                                      },
+                                      sharedUI: sidebarUI,
+                                      onOpenExtension: { go(.extensionPage($0)) }
+                                  )
+                                  #endif
+                              })
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
@@ -188,7 +211,8 @@ struct ShellView: View {
                          openNewSpace: { go(.newSpace) },
                          openRecordingsPage: openRecordingsPage,
                          openStarred: openStarredPage,
-                         openPublishedPages: { go(.publishedPages) })
+                         openPublishedPages: { go(.publishedPages) },
+                         shared: sidebarUI)
             // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
             .stackSegment()
     }

@@ -11,6 +11,7 @@ import (
 
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -205,7 +206,7 @@ func TestAssistantLarkEnvLarkCLI(t *testing.T) {
 			if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.gateOwner().Existing().AsksLarkCLI(testThread) || strings.Contains(strings.Join(env, "\n"), "_TOKEN=") {
 				t.Error("unexpected Lark CLI lease or token")
 			}
-			if _, err := os.Lstat(filepath.Join(n.assistantBin(cwd), "lark-cli")); !os.IsNotExist(err) {
+			if _, err := os.Lstat(filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "lark-cli")); !os.IsNotExist(err) {
 				t.Errorf("unexpected lark-cli wrapper: %v", err)
 			}
 			if got, ok := lookupEnv(env, larkgate.LarkProfileEnvName); got != tc.profile || ok != (tc.profile != "") {
@@ -231,7 +232,7 @@ func TestAssistantLarkEnvWrapperCleanup(t *testing.T) {
 			n := &Node{dir: t.TempDir()}
 			n.setPolicy(proto.AssistantLark{CLI: tc.cli}, time.Now())
 			cwd := assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")
-			path := filepath.Join(n.assistantBin(cwd), "lark-cli")
+			path := filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "lark-cli")
 			writeFile(t, path, tc.content)
 			_, release := n.assistantLarkEnv(cwd, "")
 			release()

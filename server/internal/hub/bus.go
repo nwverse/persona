@@ -552,7 +552,7 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 				"does not open; update it", c.ident.ID, assistantwire.CapabilityConfigOwn)
 		}
 	}
-	devices := h.devicesHelloForConn(c.ident.ID, c, helloPending)
+	devices := h.reg().DevicesHelloForConn(c.ident.ID, c, helloPending)
 	helloPending = false
 	reply := busHelloReply{Name: c.ident.Name, Role: c.ident.Role, Managers: h.busManagers(ctx), Probation: probation, Hello: h.assistantHelloFor(ctx, c.ident.ID),
 		BusEpochHello:      assistantwire.BusEpochHello{BusEpoch: c.busEpoch.Load()},
@@ -647,7 +647,7 @@ func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (o
 	} else if c.ident.Role == bus.RoleManager {
 		p.tasksKernel = slices.Contains(p.Capabilities, assistantwire.CapabilityTaskKernelReady)
 		// Bind reports and disconnects to the accepted epoch before exposing the new connection.
-		h.beginDeviceConnection(c.ident.ID, epoch)
+		h.reg().BeginDeviceConnection(c.ident.ID, epoch)
 	}
 	putEntry(&h.bus.current, c.ident.ID, c)
 	h.bus.moduleHold.Clear(c.ident.ID)
@@ -851,14 +851,14 @@ func (h *Hub) dropProbationConn(id, reason string) {
 		prob.probation.Store(false)
 	}
 	cur := h.bus.current[id]
-	generation := h.deviceGeneration(id)
+	generation := h.reg().DeviceGeneration(id)
 	h.bus.mu.Unlock()
 	if prob != nil {
 		prob.close(websocket.StatusNormalClosure, reason)
 	}
 	if reason == "handover hold timed out" && cur == nil {
 		go func() {
-			h.devicesGone(id, generation)
+			h.reg().DevicesGone(id, generation, h)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			h.busSeen(ctx, id, nil)
@@ -1044,7 +1044,7 @@ func (h *Hub) busEnded(c *busConn) {
 		}
 		h.countsViewEnded(c) // the apps hear that its view stopped (counts_view.go); they keep the one they have
 		if c.ident.Role == bus.RoleManager {
-			go h.devicesGone(c.ident.ID, c.busEpoch.Load()) // its machines (devices_reports.go)
+			go h.reg().DevicesGone(c.ident.ID, c.busEpoch.Load(), h) // its machines (devices_reports.go)
 		}
 		h.busSeen(ctx, c.ident.ID, nil)
 		h.busRosterChanged(ctx, nil)
@@ -1203,7 +1203,7 @@ func (h *Hub) callBusAsIsDetail(ctx context.Context, id, method string, params, 
 		ctx = rpc.WithAfterDispatched(ctx, release)
 	}
 	// A handover wait can outlive the machine assignment used for send preparation.
-	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == devicewire.MethodCall && h.machineOwner(route.machine) != route.owner {
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == devicewire.MethodCall && h.reg().MachineOwner(route.machine) != route.owner {
 		return rpc.NotSent(h.sendOwnerChanged(ctx))
 	}
 	c := h.busConnOf(id)

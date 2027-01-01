@@ -98,6 +98,14 @@ struct ChromeCircleMetrics {
         )
     }
 
+    /// 48 pt vertical side-rail circle inside `CompactFloatingFoldedRail` on folded iPhone Duo.
+    static func compactFloatingRail(font: Font = Theme.Font.heading) -> ChromeCircleMetrics {
+        ChromeCircleMetrics(
+            geometry: ChromeCircleGeometry(diameter: Theme.Shell.systemBarItem, maxTypeSize: .xxLarge),
+            font: font
+        )
+    }
+
     /// Soft-tinted workspace shortcut circle inside `CompactFloatingTopCapsule`.
     static let compactFloatingTinted = ChromeCircleMetrics(
         geometry: ChromeCircleGeometry(diameter: Theme.Size.wellM, maxTypeSize: .xxLarge),

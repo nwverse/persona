@@ -115,6 +115,11 @@ func dispatchClaudeEnv(env map[string]any, aliases proto.ModelAliases, model, la
 		env[workflowSubagentModelEnv] = "inherit"
 	}
 	env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
+	// A structured refusal also ends the dispatch without a second attempt on the same model (#51986). An explicit
+	// value in the settings env (the launcher's own environment) is kept.
+	if _, set := env["CLAUDE_CODE_DISABLE_REFUSAL_RETRY"]; !set {
+		env["CLAUDE_CODE_DISABLE_REFUSAL_RETRY"] = "1"
+	}
 	return configured
 }
 

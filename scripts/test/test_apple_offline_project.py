@@ -113,6 +113,20 @@ class AppleOfflineProjectTests(unittest.TestCase):
             self.assertNotIn(name, self.result['targets'])
             self.assertNotIn(name, dependencies)
 
+    def test_wire_identity_and_extension_products_are_distinct_direct_dependencies(self):
+        for project in (self.base, self.result):
+            self.assertEqual(project['packages']['PersonaWire'], {'path': 'Packages/PersonaWire'})
+            for name in self.result['targets']:
+                deps = project['targets'][name]['dependencies']
+                self.assertEqual(deps.count({'package': 'PersonaWire'}), 1, name)
+                self.assertEqual(deps.count({'package': 'PersonaWire', 'product': 'PersonaExtensionWire'}), 1, name)
+        # The extension product's transitive dependency cannot replace an explicit import in either target.
+        for name in ('Persona', 'PersonaTests'):
+            changed = deepcopy(self.project)
+            changed['targets'][name]['dependencies'].remove({'package': 'PersonaWire'})
+            with self.assertRaisesRegex(ValueError, f'canonical {name} dependencies'):
+                apple_offline_project.filtered(changed)
+
     def test_app_core_is_linked_only_by_the_hosts_and_hosted_tests(self):
         for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
                                   (self.result, {'Persona', 'PersonaTests'})):

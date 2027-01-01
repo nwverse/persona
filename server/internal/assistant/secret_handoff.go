@@ -74,7 +74,7 @@ var secretRunCardWait = 10 * time.Minute
 func (s *Service) secretCards() *secrets.Component {
 	return assembly.NewSecrets(s, &s.storeApprovals, assembly.SecretsPorts{
 		AskSecretForm: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-			return s.ask(withCard(ctx, cardSecretForm), ix)
+			return s.Ask(withCard(ctx, cardSecretForm), ix)
 		},
 		HandoffApprover: func(id string) (string, bool) {
 			claim, ok := s.takeHandoffClaim(id)
@@ -267,7 +267,7 @@ func (s *Service) handoffApprove(ctx context.Context, convMachine, self string, 
 		Summary:     summary,
 		AlwaysLabel: i18n.T(l, "assistant-secret_handoff.always", i18n.Args{"launcher": h.launcher, "machine": h.machineName}),
 		CreatedAt:   now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(handoffCardWait)}
-	r, err := s.ask(withCard(ctx, cardSecretForm), ix)
+	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
 	claim, vouched := s.takeHandoffClaim(ix.ID)
 	push, pushed := s.takeHandoffPush(ix.ID)
 	if err != nil {

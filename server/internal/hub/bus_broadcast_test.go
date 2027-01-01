@@ -429,7 +429,7 @@ func TestMessageSendStateBroadcastIsHubOnly(t *testing.T) {
 			h, _, manager := pathsHub(t, quiet, quiet)
 			h.keepExtReport("m-0b0b0b", &extwire.Report{EventsDeclared: declared,
 				APIs: []extwire.APIPrefix{{Prefix: "fixture", Events: []string{"message_send_state", "hello"}}}})
-			requireThat(t, h.ownsRef("m-0b0b0b", "mb", "b1"), "fixture does not own the forged receipt's target")
+			requireThat(t, h.reg().OwnsRef("m-0b0b0b", "mb", "b1"), "fixture does not own the forged receipt's target")
 			app := wsApp(t, h)
 			got := broadcastsTo(t, app, manager,
 				`{"type":"message_send_state","machine_id":"mb","session_id":"b1","client_msg_id":"fixture-message","state":"processing","at":"2026-01-01T00:00:00Z","note":"FORGED_RECEIPT"}`,

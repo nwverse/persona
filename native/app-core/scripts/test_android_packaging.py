@@ -6,6 +6,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -17,7 +18,86 @@ runner = importlib.util.module_from_spec(RUNNER)
 RUNNER.loader.exec_module(runner)
 
 
+GUARD = importlib.util.spec_from_file_location('jni_guard', ROOT / 'native/app-core/scripts/check-android-sort-shadow.py')
+guard = importlib.util.module_from_spec(GUARD)
+GUARD.loader.exec_module(guard)
+
+
 class AndroidPackageReportTests(unittest.TestCase):
+    def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for abi in report.ABIS:
+                (root / abi).mkdir()
+                (root / abi / 'libpersona_core.so').touch()
+            symbols = ' '.join(guard.RELEASE_JNI)
+            with patch('sys.argv', ['guard', str(root), 'llvm-readelf']), patch.object(subprocess, 'check_output') as read:
+                read.return_value = symbols
+                guard.main()
+                self.assertEqual(read.call_count, 2)
+                for changed in (symbols + ' Java_persona_core_rustcore_NativeBridge_storageShadow',
+                                symbols + ' Java_persona_core_rustcore_NativeDiagnostics_enableDiagnostics',
+                                symbols.replace('Java_persona_core_rustcore_NativeBridge_drainLaunch', ''),
+                                symbols + ' persona_core_project_entries'):
+                    read.side_effect = [symbols, changed]
+                    with self.assertRaises(SystemExit):
+                        guard.main()
+                (root / report.ABIS[0] / 'libpersona_core.so').unlink()
+                with self.assertRaisesRegex(SystemExit, 'arm64-v8a and x86_64'):
+                    guard.main()
+
+    def test_only_attribution_accepts_the_instrumented_native_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory) / 'build'
+            apk = build / 'outputs/apk/androidTest/release/test.apk'
+            apk.parent.mkdir(parents=True)
+            for kind in ('releaseJni', 'attributionJni'):
+                for abi in report.ABIS:
+                    folder = build / 'native' / kind / abi
+                    folder.mkdir(parents=True)
+                    (folder / 'libpersona_core.so').write_bytes((kind + abi).encode())
+            for attribution in (False, True):
+                kind = 'attributionJni' if attribution else 'releaseJni'
+                with zipfile.ZipFile(apk, 'w') as package:
+                    for abi in report.ABIS:
+                        package.writestr(f'lib/{abi}/libpersona_core.so', (kind + abi).encode())
+                runner.verify_test_libraries(apk, attribution)
+                with self.assertRaisesRegex(ValueError, 'unexpected native library'):
+                    runner.verify_test_libraries(apk, not attribution)
+
+    def test_release_guard_rejects_sync_exports_in_either_abi_and_missing_abi(self):
+        guard_path = ROOT / 'native/app-core/scripts/check-android-sort-shadow.py'
+        valid = '\n'.join(sorted(guard.RELEASE_JNI)) + '\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            readelf = root / 'readelf'
+            readelf.write_text('#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\n" "$line"; done < "$3"\n')
+            readelf.chmod(0o700)
+            libs = [root / abi / 'libpersona_core.so' for abi in report.ABIS]
+
+            def run():
+                return subprocess.run(['python3', '-I', str(guard_path), str(root), str(readelf)], capture_output=True, text=True)
+
+            for lib in libs:
+                lib.parent.mkdir()
+                lib.write_text(valid)
+            self.assertEqual(run().returncode, 0)
+            for lib in libs:
+                for symbol in ('Java_persona_core_rustcore_NativeBridge_sync', 'persona_core_sync',
+                               'Java_persona_core_rustcore_NativeBridge_projectTriage', 'persona_core_project_triage',
+                               'Java_persona_core_rustcore_NativeBridge_projectSidebarChats',
+                               'persona_core_project_sidebar_chats',
+                               'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
+                               'persona_core_project_session_search',
+                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox'):
+                    lib.write_text(valid + symbol + '\n')
+                    result = run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(symbol, result.stdout)
+                lib.write_text(valid)
+            libs[0].unlink()
+            self.assertNotEqual(run().returncode, 0)
+
     def test_elf_machine_and_every_load_alignment_are_required(self):
         data = bytearray(0x100)
         data[:8] = b'\x7fELF\x02\x01\x01\x00'

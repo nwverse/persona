@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 nonisolated enum AgentCloseRules {
     static func needsConfirmation(_ session: Session) -> Bool {
