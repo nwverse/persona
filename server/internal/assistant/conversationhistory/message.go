@@ -25,7 +25,13 @@ func Message(it proto.Item) (assistantwire.AssistantMessage, bool) {
 // accepted directly from the owner (first turn, app sends, legacy ReplyInput, quiet relay carry, and Hub-authenticated
 // ChannelOwner sends) carry origin=human_direct and sender_kind=human across restarts without write side effects.
 func MessageWithReceipts(it proto.Item, receipts OwnerReceipts, allowFirstTurn bool) (assistantwire.AssistantMessage, bool) {
-	return projectMessage(it, receipts, allowFirstTurn, false)
+	return projectMessage(it, receipts, allowFirstTurn, false, "")
+}
+
+// MessageWithReceiptClaim projects one item after a whole-batch ReceiptBatch resolved an unambiguous fallback claim.
+// The claim digest is only honored for a user item that already passed every automated/relay/injection gate.
+func MessageWithReceiptClaim(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardAnswers bool, fallbackDigest string) (assistantwire.AssistantMessage, bool) {
+	return projectMessage(it, receipts, allowFirstTurn, cardAnswers, fallbackDigest)
 }
 
 // ownerCardAnswerText renders the owner's choice from an ask_answered/ask_todo_answered notice. The structured
@@ -61,8 +67,20 @@ func ownerCardAnswerText(it proto.Item) (string, bool) {
 	return strings.Join(lines, "\n"), true
 }
 
+// isAutomatedUserItem mirrors the provenance gates: anything with a non-owner source, an injected envelope, a native
+// loop id, a botmux trigger/bot sender, an automated structured origin, or an unclosed injected prompt is never
+// claimed as the owner's direct words.
+func isAutomatedUserItem(it proto.Item, origin assistantwire.AssistantMessageOrigin) bool {
+	return it.From != "" || it.Injected != nil ||
+		prompts.StructuredItemSource(it) != nil || prompts.ItemSource(it) != nil ||
+		it.NativeLoopID != "" ||
+		(it.Botmux != nil && (it.Botmux.Kind == proto.BotmuxTrigger || it.Botmux.SenderType == proto.BotmuxSenderBot)) ||
+		isAutomatedOrigin(origin) ||
+		(it.ClientMsgID == "" && !prompts.UserAuthoredContext(it.Text) && prompts.ParseInjected(it.Text) != nil)
+}
+
 // cardAnswers is true only on the assistant.messages read path (Options.ReadMessages).
-func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardAnswers bool) (assistantwire.AssistantMessage, bool) {
+func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardAnswers bool, fallbackDigest string) (assistantwire.AssistantMessage, bool) {
 	if it.Kind != proto.KindText {
 		return assistantwire.AssistantMessage{}, false
 	}
@@ -78,12 +96,7 @@ func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardA
 				return msg, true
 			}
 		}
-		automated := it.From != "" || it.Injected != nil ||
-			prompts.StructuredItemSource(it) != nil || prompts.ItemSource(it) != nil ||
-			it.NativeLoopID != "" ||
-			(it.Botmux != nil && (it.Botmux.Kind == proto.BotmuxTrigger || it.Botmux.SenderType == proto.BotmuxSenderBot)) ||
-			isAutomatedOrigin(origin) ||
-			(it.ClientMsgID == "" && !prompts.UserAuthoredContext(it.Text) && prompts.ParseInjected(it.Text) != nil)
+		automated := isAutomatedUserItem(it, origin)
 		if automated {
 			return msg, false
 		}
@@ -94,7 +107,8 @@ func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardA
 		// receipt for this message may refine a structured human sender.
 		verified := origin == assistantwire.AssistantMessageOriginChannelHuman &&
 			strictReceiptDigestMatches(it, receipts.byClientMsgID[it.ClientMsgID])
-		if verified || (it.Botmux == nil && origin == "" && senderKind == "" && receipts.Matches(it, allowFirstTurn)) {
+		exact := verified || (it.Botmux == nil && origin == "" && senderKind == "" && receipts.Matches(it, allowFirstTurn))
+		if exact || fallbackDigest != "" {
 			msg.Origin = assistantwire.AssistantMessageOriginHumanDirect
 			msg.SenderKind = assistantwire.AssistantMessageSenderHuman
 		}

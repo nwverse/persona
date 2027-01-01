@@ -22,6 +22,20 @@ type OwnerReceipts struct {
 	byItemID        map[string]string // item_id -> content_digest
 	firstTurnDigest string
 	hasFirstTurn    bool
+	// rows keeps every receipt in creation order with its timestamps, so a batch fallback matcher can run
+	// digest-and-time-window claims without mutating this lookup. The maps above keep their exact-match semantics.
+	rows          []ownerReceiptRow
+	clientRowIdx  map[string][]int // client_msg_id -> row indexes
+	itemRowIdx    map[string][]int // item_id -> row indexes
+	firstTurnRows []int
+}
+
+// ownerReceiptRow is one durable receipt as the fallback matcher needs it.
+type ownerReceiptRow struct {
+	clientMsgID string
+	itemID      string
+	digest      string
+	createdAt   time.Time
 }
 
 // NewOwnerReceipts builds an immutable OwnerReceipts lookup from persisted receipt rows.
@@ -32,11 +46,19 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 	}
 	var out OwnerReceipts
 	for _, r := range rows {
+		idx := len(out.rows)
+		out.rows = append(out.rows, ownerReceiptRow{
+			clientMsgID: r.ClientMsgID,
+			itemID:      r.ItemID,
+			digest:      r.ContentDigest,
+			createdAt:   r.CreatedAt,
+		})
 		if r.ClientMsgID == assistantshare.FirstTurnReceiptKey {
 			if !out.hasFirstTurn {
 				out.hasFirstTurn = true
 				out.firstTurnDigest = r.ContentDigest
 			}
+			out.firstTurnRows = append(out.firstTurnRows, idx)
 		} else if r.ClientMsgID != "" {
 			if out.byClientMsgID == nil {
 				out.byClientMsgID = map[string]string{}
@@ -44,6 +66,10 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			if _, exists := out.byClientMsgID[r.ClientMsgID]; !exists {
 				out.byClientMsgID[r.ClientMsgID] = r.ContentDigest
 			}
+			if out.clientRowIdx == nil {
+				out.clientRowIdx = map[string][]int{}
+			}
+			out.clientRowIdx[r.ClientMsgID] = append(out.clientRowIdx[r.ClientMsgID], idx)
 		}
 		if r.ItemID != "" {
 			if out.byItemID == nil {
@@ -52,6 +78,10 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			if _, exists := out.byItemID[r.ItemID]; !exists {
 				out.byItemID[r.ItemID] = r.ContentDigest
 			}
+			if out.itemRowIdx == nil {
+				out.itemRowIdx = map[string][]int{}
+			}
+			out.itemRowIdx[r.ItemID] = append(out.itemRowIdx[r.ItemID], idx)
 		}
 	}
 	return out
@@ -142,6 +172,8 @@ func receiptDigestMatches(it proto.Item, wantDigest string) bool {
 
 // ReadMessages reads up to limit projected messages from c starting after afterSeq, bounded by since/until and
 // scanning at most maxPages pages from the node. Owner direct input is verified from durable assistant_share_receipts.
+// All scanned items (including items skipped by since) feed one whole-call receipt batch, so a receipt consumed by an
+// older item is never claimed again across the time boundary.
 func (o Options) ReadMessages(
 	ctx context.Context,
 	store any,
@@ -152,7 +184,26 @@ func (o Options) ReadMessages(
 ) (assistantwire.AssistantMessagesResult, error) {
 	out := assistantwire.AssistantMessagesResult{Messages: []assistantwire.AssistantMessage{}}
 	receipts := o.LoadOwnerReceipts(ctx, store, c.MachineID, c.SessionID)
+	batch := receipts.NewReceiptBatch(true)
 	seenUserItem := after > 0
+	type pendingItem struct {
+		it             proto.Item
+		allowFirstTurn bool
+		claimIndex     int
+	}
+	var pending []pendingItem
+	flush := func() assistantwire.AssistantMessagesResult {
+		batch.Resolve()
+		for _, p := range pending {
+			claim := batch.FallbackDigest(p.claimIndex)
+			msg, ok := projectMessage(p.it, receipts, p.allowFirstTurn, true, claim)
+			if !ok {
+				continue
+			}
+			out.Messages = append(out.Messages, msg)
+		}
+		return out
+	}
 	for range maxPages {
 		var page struct {
 			Items     []proto.Item `json:"items"`
@@ -176,27 +227,34 @@ func (o Options) ReadMessages(
 				}
 			}
 			if !until.IsZero() && !it.TS.IsZero() && !it.TS.Before(until) {
-				return out, nil // in time order: nothing more in range
+				return flush(), nil // in time order: nothing more in range
 			}
-			if !since.IsZero() && it.TS.Before(since) {
+			inSince := since.IsZero() || !it.TS.Before(since)
+			claimIndex := batch.Observe(it, isFirstUser)
+			if !inSince {
 				continue
 			}
-			msg, ok := projectMessage(it, receipts, isFirstUser, true)
-			if !ok {
+			// The receipt only refines origin; inclusion is decided without it so the scan stops at the same limit.
+			if _, ok := projectMessage(it, receipts, isFirstUser, true, ""); !ok {
 				continue
 			}
-			out.Messages = append(out.Messages, msg)
-			if len(out.Messages) == limit {
+			pending = append(pending, pendingItem{it: it, allowFirstTurn: isFirstUser, claimIndex: claimIndex})
+			if len(pending) == limit {
+				result := flush()
 				next := after
-				out.NextSeq = &next
-				return out, nil
+				result.NextSeq = &next
+				return result, nil
 			}
 		}
 		if !more || len(page.Items) == 0 {
-			return out, nil
+			result := flush()
+			next := after // scanned as far as one call goes: more on the next
+			result.NextSeq = &next
+			return result, nil
 		}
 	}
+	result := flush()
 	next := after // scanned as far as one call goes: more on the next
-	out.NextSeq = &next
-	return out, nil
+	result.NextSeq = &next
+	return result, nil
 }

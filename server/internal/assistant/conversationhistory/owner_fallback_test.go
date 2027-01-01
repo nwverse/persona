@@ -1,0 +1,464 @@
+package conversationhistory_test
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistantshare"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+const fallbackText = "Please summarize the deployment notes."
+
+func fallbackReceipt(t *testing.T, clientMsgID, text string, created time.Time) db.AssistantShareReceipt {
+	t.Helper()
+	r := makeOwnerReceipt(t, "mac", "sess-1", clientMsgID, text)
+	r.CreatedAt = created
+	return r
+}
+
+func fallbackItem(seq int, ts time.Time, text string) proto.Item {
+	return proto.Item{Seq: seq, TS: ts, Role: "user", Kind: proto.KindText, Text: text}
+}
+
+// claimBatch runs the whole-batch matcher and projects every included message.
+func claimBatch(t *testing.T, receipts conversationhistory.OwnerReceipts, cardAnswers bool, items []proto.Item) []assistantwire.AssistantMessage {
+	t.Helper()
+	batch := receipts.NewReceiptBatch(cardAnswers)
+	idx := make([]int, len(items))
+	seenUser := false
+	for i, it := range items {
+		first := false
+		if it.Kind == proto.KindText && it.Role == "user" && !seenUser {
+			first = true
+			seenUser = true
+		}
+		idx[i] = batch.Observe(it, first)
+	}
+	batch.Resolve()
+	out := []assistantwire.AssistantMessage{}
+	for i, it := range items {
+		msg, ok := conversationhistory.MessageWithReceiptClaim(it, receipts, false, cardAnswers, batch.FallbackDigest(idx[i]))
+		if !ok {
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+func TestReceiptBatchFallbackOneToOneWindow(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	ts := created.Add(2 * time.Minute)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	items := []proto.Item{fallbackItem(1, ts, fallbackText)}
+
+	views := claimBatch(t, receipts, false, items)
+	if len(views) != 1 {
+		t.Fatalf("projected %d messages, want 1", len(views))
+	}
+	if views[0].Origin != assistantwire.AssistantMessageOriginHumanDirect ||
+		views[0].SenderKind != assistantwire.AssistantMessageSenderHuman {
+		t.Fatalf("origin/sender = (%q,%q), want human_direct/human", views[0].Origin, views[0].SenderKind)
+	}
+}
+
+func TestReceiptBatchFallbackFeishuMainConversation(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	ts := created.Add(90 * time.Second)
+	// A Feishu DM to the main conversation is a plain transcript item (Botmux nil) with a feishu- receipt.
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "feishu-om_owner_1", fallbackText, created),
+	})
+	items := []proto.Item{fallbackItem(1, ts, fallbackText)}
+	views := claimBatch(t, receipts, false, items)
+	if len(views) != 1 || views[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("feishu main claim = %+v, want human_direct", views)
+	}
+}
+
+func TestReceiptBatchFallbackRejectsOutsideWindowAndDigest(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		ts   time.Time
+		text string
+	}{
+		{"after 15m queue window", created.Add(15*time.Minute + time.Second), fallbackText},
+		{"before 30s clock slack", created.Add(-31 * time.Second), fallbackText},
+		{"different digest", created.Add(time.Minute), "A completely different sentence."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+				fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+			})
+			views := claimBatch(t, receipts, false, []proto.Item{fallbackItem(1, tc.ts, tc.text)})
+			if len(views) != 1 || views[0].Origin != "" || views[0].SenderKind != "" {
+				t.Fatalf("view = %+v, want no human origin", views)
+			}
+		})
+	}
+}
+
+func TestReceiptBatchFallbackRejectsTruncatedItem(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	it := fallbackItem(1, created.Add(time.Minute), fallbackText)
+	it.FullSize = 4096
+	views := claimBatch(t, receipts, false, []proto.Item{it})
+	if len(views) != 1 || views[0].Origin != "" {
+		t.Fatalf("truncated view = %+v, want unclaimed", views)
+	}
+}
+
+func TestReceiptBatchFallbackAmbiguityOneMessageTwoReceipts(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	ts := created.Add(time.Minute)
+	// The owner sent the same text twice under different ids; one ID-less historical item could match either.
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+		fallbackReceipt(t, "app-uuid-2", fallbackText, created.Add(10*time.Second)),
+	})
+	views := claimBatch(t, receipts, false, []proto.Item{fallbackItem(1, ts, fallbackText)})
+	if len(views) != 1 || views[0].Origin != "" {
+		t.Fatalf("one item/two receipts = %+v, want ambiguous and unclaimed", views)
+	}
+}
+
+func TestReceiptBatchFallbackAmbiguityTwoMessagesOneReceipt(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	items := []proto.Item{
+		fallbackItem(1, created.Add(time.Minute), fallbackText),
+		fallbackItem(2, created.Add(2*time.Minute), fallbackText),
+	}
+	views := claimBatch(t, receipts, false, items)
+	if len(views) != 2 {
+		t.Fatalf("projected %d, want 2", len(views))
+	}
+	for i, v := range views {
+		if v.Origin != "" {
+			t.Fatalf("item %d claimed despite two candidates in one receipt window: %+v", i, v)
+		}
+	}
+}
+
+func TestReceiptBatchExactOccupiedReceiptNotReclaimed(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	items := []proto.Item{
+		{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ClientMsgID: "app-uuid-1", Text: fallbackText},
+		{Seq: 2, TS: created.Add(2 * time.Minute), Role: "user", Kind: proto.KindText, Text: fallbackText},
+	}
+	views := claimBatch(t, receipts, false, items)
+	if len(views) != 2 {
+		t.Fatalf("projected %d, want 2", len(views))
+	}
+	if views[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("exact item origin = %q, want human_direct", views[0].Origin)
+	}
+	if views[1].Origin != "" {
+		t.Fatalf("second ID-less item claimed an occupied receipt: %+v", views[1])
+	}
+}
+
+func TestReceiptBatchFallbackRejectsAutomatedAndInjected(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	cases := []struct {
+		name string
+		it   proto.Item
+	}{
+		{"a2a From", proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, From: "peer-session", Text: fallbackText}},
+		{"botmux bot sender", proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: fallbackText, Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderBot}}},
+		{"system injection", proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: fallbackText, Injected: &proto.Injected{Kind: proto.InjectedSystem, State: "supervise"}}},
+		{"scheduled source", proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: fallbackText, Source: &proto.MessageSource{Kind: proto.SourceScheduledTask}}},
+		{"pure forward", proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: `<persona-context kind="email">forwarded body</persona-context>`}},
+		{"unclosed context tag", proto.Item{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: `<persona-context>unclosed\n` + fallbackText}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			views := claimBatch(t, receipts, false, []proto.Item{tc.it})
+			for _, v := range views {
+				if v.Origin == assistantwire.AssistantMessageOriginHumanDirect {
+					t.Fatalf("automated/forward item was claimed: %+v", v)
+				}
+			}
+		})
+	}
+}
+
+func TestReceiptBatchChannelHumanIsolation(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	channelItem := func(seq int) proto.Item {
+		return proto.Item{
+			Seq: seq, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: fallbackText,
+			Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser},
+		}
+	}
+
+	t.Run("group sender cannot claim an app receipt", func(t *testing.T) {
+		receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+			fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+		})
+		views := claimBatch(t, receipts, false, []proto.Item{channelItem(1)})
+		if len(views) != 1 || views[0].Origin != assistantwire.AssistantMessageOriginChannelHuman {
+			t.Fatalf("channel item view = %+v, want channel_human only", views)
+		}
+	})
+
+	t.Run("channel receipt unique match is claimed", func(t *testing.T) {
+		receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+			fallbackReceipt(t, "feishu-om_owner_1", fallbackText, created),
+		})
+		views := claimBatch(t, receipts, false, []proto.Item{channelItem(1)})
+		if len(views) != 1 || views[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+			t.Fatalf("channel receipt view = %+v, want human_direct", views)
+		}
+	})
+
+	t.Run("two group senders stay ambiguous", func(t *testing.T) {
+		receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+			fallbackReceipt(t, "feishu-om_owner_1", fallbackText, created),
+		})
+		items := []proto.Item{channelItem(1), channelItem(2)}
+		items[1].TS = created.Add(2 * time.Minute)
+		views := claimBatch(t, receipts, false, items)
+		for i, v := range views {
+			if v.Origin != assistantwire.AssistantMessageOriginChannelHuman {
+				t.Fatalf("group item %d origin = %q, want channel_human", i, v.Origin)
+			}
+		}
+	})
+}
+
+// TestReadMessagesFallbackAcrossSinceBoundary verifies an exact receipt consumed by an item skipped by `since` is
+// not reclaimed by a later in-range ID-less message.
+func TestReadMessagesFallbackAcrossSinceBoundary(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {fallbackReceipt(t, "app-uuid-1", fallbackText, created)},
+	}}
+	items := []proto.Item{
+		{Seq: 1, TS: created.Add(time.Minute), Role: "user", Kind: proto.KindText, ClientMsgID: "app-uuid-1", Text: fallbackText},
+		{Seq: 2, TS: created.Add(3 * time.Minute), Role: "user", Kind: proto.KindText, Text: fallbackText},
+	}
+	call := func(_ context.Context, machine, method string, params, out any) error {
+		if machine != "mac" || method != assistantwire.DeviceSessionItems {
+			t.Fatalf("unexpected call %s %s", machine, method)
+		}
+		p := params.(map[string]any)
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		for _, it := range items {
+			if it.Seq > p["after_seq"].(int) {
+				res.Items = append(res.Items, it)
+			}
+		}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	// since sits between the two timestamps: item 1 is scanned but not output.
+	since := created.Add(2 * time.Minute)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, since, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 {
+		t.Fatalf("messages = %d, want only the in-range item", len(res.Messages))
+	}
+	if res.Messages[0].Origin != "" {
+		t.Fatalf("in-range item reclaimed an occupied receipt: origin=%q", res.Messages[0].Origin)
+	}
+}
+
+// TestOwnerReceiptsBatchConcurrentReaders is the race-safety check: each goroutine owns its batch while sharing the
+// immutable OwnerReceipts maps and rows.
+func TestOwnerReceiptsBatchConcurrentReaders(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				batch := receipts.NewReceiptBatch(false)
+				idx := batch.Observe(fallbackItem(1, created.Add(time.Minute), fallbackText), false)
+				batch.Resolve()
+				if batch.FallbackDigest(idx) == "" {
+					t.Errorf("expected unique fallback claim")
+				}
+				msg, ok := conversationhistory.MessageWithReceipts(fallbackItem(1, created.Add(time.Minute), fallbackText), receipts, false)
+				if !ok || msg.Origin == "" {
+					t.Errorf("single-item exact path lost: %+v", msg)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// TestFallbackDigestIsNotA2AOrFirstTurn pins the reserved rows out of window claiming.
+func TestFallbackReservedReceiptsNotClaimed(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	firstTurn := fallbackReceipt(t, "", fallbackText, created) // "" normalizes to FirstTurnReceiptKey
+	a2a := fallbackReceipt(t, proto.A2ADeliveryPrefix+"relay-1", fallbackText, created)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{firstTurn, a2a})
+	views := claimBatch(t, receipts, false, []proto.Item{fallbackItem(1, created.Add(time.Minute), fallbackText)})
+	if len(views) != 1 || views[0].Origin != "" {
+		t.Fatalf("reserved receipts were claimed: %+v", views)
+	}
+	if firstTurn.ClientMsgID != assistantshare.FirstTurnReceiptKey {
+		t.Fatalf("test helper did not normalize first-turn key")
+	}
+}
+
+// TestReceiptByItemIDAfterEchoBackfill verifies that once session.echo writes the transcript line id onto the
+// receipt, a historical item without client_msg_id is verified precisely by item_id (the echo window expiry no longer
+// matters).
+func TestReceiptByItemIDAfterEchoBackfill(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	r := fallbackReceipt(t, "app-uuid-1", fallbackText, created)
+	r.ItemID = "line-abc" // echo backfill landed
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{r})
+
+	it := fallbackItem(1, created.Add(2*time.Hour), fallbackText)
+	it.ID = "line-abc" // node transcript item keeps its line id; client_msg_id is gone after 24h
+	msg, ok := conversationhistory.MessageWithReceipts(it, receipts, false)
+	if !ok || msg.Origin != assistantwire.AssistantMessageOriginHumanDirect ||
+		msg.SenderKind != assistantwire.AssistantMessageSenderHuman {
+		t.Fatalf("byItemID verification = (%+v, %v)", msg, ok)
+	}
+}
+
+// TestReceiptBatchDenseMultiTurnRegression models a long busy conversation after the 24h echo window: fifteen
+// distinct owner messages arrive in short bursts separated by cross-hour gaps, the transcript timestamps lag the
+// receipt entries by seconds to minutes under queue pressure, and every item has lost both client_msg_id and item_id.
+// Each message has exactly one matching receipt (distinct digest), so all fifteen are claimed one-to-one. The
+// interspersed A2A relay, scheduled/system injection, pure forward and another person's group-chat message must never
+// be claimed.
+func TestReceiptBatchDenseMultiTurnRegression(t *testing.T) {
+	// A fixed synthetic clock keeps the test independent of real time.
+	base := time.Date(2000, 1, 1, 9, 0, 0, 0, time.UTC)
+	texts := []string{
+		"Synthetic owner note: confirm the morning checklist before the standup.",
+		"Synthetic owner note: attach the release summary to the tracking page.",
+		"Synthetic owner note: ask the agent to rerun the bounded test set.",
+		"Synthetic owner note: keep the draft private until the review finishes.",
+		"Synthetic owner note: move the onboarding note to the shared folder.",
+		"Synthetic owner note: summarize the long thread into five bullets.",
+		"Synthetic owner note: schedule the follow-up for the next working day.",
+		"Synthetic owner note: verify the settings change on the test machine.",
+		"Synthetic owner note: archive the superseded proposal document.",
+		"Synthetic owner note: reply with the decision and the reason.",
+		"Synthetic owner note: prepare the weekly metrics snapshot.",
+		"Synthetic owner note: double-check the rollback steps before deploy.",
+		"Synthetic owner note: record the three open risks in the plan.",
+		"Synthetic owner note: merge the correction after the checks pass.",
+		"Synthetic owner note: close the resolved thread with a short note.",
+	}
+	// Four short intra-burst gaps, a long cross-hour gap, then the same pattern twice.
+	gaps := []time.Duration{
+		2 * time.Minute, 1 * time.Minute, 3 * time.Minute, 2 * time.Minute,
+		55 * time.Minute,
+		2 * time.Minute, 3 * time.Minute, 1 * time.Minute, 2 * time.Minute,
+		47 * time.Minute,
+		1 * time.Minute, 3 * time.Minute, 2 * time.Minute, 1 * time.Minute,
+	}
+	if len(gaps) != len(texts)-1 {
+		t.Fatalf("gaps = %d, want %d", len(gaps), len(texts)-1)
+	}
+
+	ownerTS := make([]time.Time, len(texts))
+	ownerTS[0] = base
+	for i := 1; i < len(texts); i++ {
+		ownerTS[i] = ownerTS[i-1].Add(gaps[i-1])
+	}
+
+	rows := make([]db.AssistantShareReceipt, 0, len(texts))
+	ownerItems := make([]proto.Item, 0, len(texts))
+	ownerSeq := map[int]bool{}
+	seq := 0
+	for i, text := range texts {
+		// Busy queue pressure: the transcript line lands seconds to a few minutes after the receipt entry.
+		lag := time.Duration(20+i%6*37) * time.Second
+		created := ownerTS[i].Add(-lag)
+		rows = append(rows, fallbackReceipt(t, fmt.Sprintf("app-synthetic-%02d", i+1), text, created))
+		seq++
+		ownerSeq[seq] = true
+		ownerItems = append(ownerItems, fallbackItem(seq, ownerTS[i], text))
+	}
+
+	// Interleave non-owner traffic at distinct timestamps. None of it may produce a human_direct claim.
+	noise := []proto.Item{
+		{Seq: seq + 1, TS: ownerTS[2].Add(45 * time.Second), Role: "user", Kind: proto.KindText, From: "synthetic-peer-session", Text: "Synthetic A2A relay summary from another conversation."},
+		{Seq: seq + 2, TS: ownerTS[5].Add(30 * time.Second), Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceScheduledTask}, Text: "Synthetic scheduled task reminder."},
+		{Seq: seq + 3, TS: ownerTS[8].Add(25 * time.Second), Role: "user", Kind: proto.KindText, Injected: &proto.Injected{Kind: proto.InjectedSystem, State: "supervise"}, Text: "Synthetic system snapshot."},
+		{Seq: seq + 4, TS: ownerTS[11].Add(40 * time.Second), Role: "user", Kind: proto.KindText, Text: `<persona-context kind="email">Synthetic forwarded message body.</persona-context>`},
+		{Seq: seq + 5, TS: ownerTS[3].Add(20 * time.Second), Role: "user", Kind: proto.KindText, Text: texts[3], Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser}},
+	}
+	all := append(append([]proto.Item{}, ownerItems...), noise...)
+	// Restore chronological order while keeping the sequence numbers already assigned.
+	sortItemsByTS(all)
+
+	receipts := conversationhistory.NewOwnerReceipts(rows)
+	views := claimBatch(t, receipts, false, all)
+
+	claimed := 0
+	for _, msg := range views {
+		if msg.Origin == assistantwire.AssistantMessageOriginHumanDirect {
+			if !ownerSeq[msg.Seq] {
+				t.Fatalf("non-owner item seq %d was claimed human_direct", msg.Seq)
+			}
+			claimed++
+		}
+	}
+	if claimed != len(texts) {
+		t.Fatalf("human_direct claims = %d, want %d", claimed, len(texts))
+	}
+	// The other person's group-chat message stays channel_human and must not claim the app receipt.
+	groupSeq := noise[4].Seq
+	foundGroup := false
+	for _, msg := range views {
+		if msg.Seq == groupSeq {
+			foundGroup = true
+			if msg.Origin != assistantwire.AssistantMessageOriginChannelHuman {
+				t.Fatalf("group sender origin = %q, want channel_human", msg.Origin)
+			}
+		}
+	}
+	if !foundGroup {
+		t.Fatalf("group-chat item seq %d was not projected", groupSeq)
+	}
+}
+
+// sortItemsByTS orders items by timestamp (stable for equal timestamps).
+func sortItemsByTS(items []proto.Item) {
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0 && items[j-1].TS.After(items[j].TS); j-- {
+			items[j-1], items[j] = items[j], items[j-1]
+		}
+	}
+}
