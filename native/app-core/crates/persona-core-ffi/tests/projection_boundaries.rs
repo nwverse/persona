@@ -151,6 +151,25 @@ fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
     unsafe { persona_core_bytes_free(empty) };
 }
 
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_deep_links_keeps_an_unsafe_url_distinct_from_invalid_input() {
+    use persona_core::persona_core_project_deep_links as links;
+    let request =
+        serde_json::json!({"operation":"parse", "url":"persona://open/%252e%252e/todos", "hubs":[], "desktop":true});
+    assert_eq!(
+        project(links, &request),
+        serde_json::json!({"page":null,"reason":"unsafe"})
+    );
+    for bad in [b"".as_slice(), b"\xff", b"{}", br#"{"operation":"parse","hubs":[]}"#] {
+        assert!(call(links, bad).is_none());
+    }
+    let empty = unsafe { links(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

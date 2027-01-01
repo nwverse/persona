@@ -41,6 +41,10 @@ export function hostInbox(input) {
   return project(12, 'inbox', input);
 }
 
+export function hostDeepLinks(input) {
+  return project(12, 'deep_links', input);
+}
+
 function project(command, kind, input) {
   if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.

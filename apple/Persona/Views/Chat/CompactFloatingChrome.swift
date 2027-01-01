@@ -224,6 +224,23 @@ nonisolated enum CompactFloatingFoldedRailLayout {
         guard containerTopPad.isFinite, containerTopPad >= 0 else { return topMin }
         return max(0, topMin - containerTopPad)
     }
+
+    /// Top padding applied by `AssistantDrawerLayout` above `page`.
+    /// When iPhone Duo's folded cover screen runs in compact floating vertical-rail mode (`foldedCompactRail == true`),
+    /// no horizontal top bar sits over the page, so the page starts flush at `0` (letting scrolled chat bubbles pass
+    /// cleanly to the physical top edge without a hard 24 pt clip band) while `duoFoldedCodexTopPad` receives `0` so
+    /// `topOffset(windowWidth:containerTopPad:)` keeps the closed vertical rail aligned pixel-for-pixel with
+    /// `DuoFoldedCodexRailOverlay` at `174 pt`. Classic non-compact mode, ordinary iPhones, and unfolded postures
+    /// preserve `SplitTopPadState.pad(...)` unchanged.
+    static func pageTopPad(
+        sideBars: Bool,
+        ownSafeTop: CGFloat,
+        minimum: CGFloat = SplitTopPadState.minimum,
+        foldedCompactRail: Bool
+    ) -> CGFloat {
+        guard !foldedCompactRail else { return 0 }
+        return SplitTopPadState.pad(sideBars: sideBars, listSafeTop: 0, own: ownSafeTop, minimum: minimum)
+    }
 }
 
 #if os(iOS)

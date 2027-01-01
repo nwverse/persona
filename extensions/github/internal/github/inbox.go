@@ -32,6 +32,7 @@ type inboxState struct {
 	fullAt         time.Time                        // start of the last full scan
 	ci             map[string]*ciMeta               // CI items, by thread (rules.go)
 	repos          map[string]repoMeta              // repositories' default branches (rules.go)
+	marks          map[string]*readMark             // by thread: whether its thing was read on GitHub (memory only)
 	billingAt      map[string]time.Time             // owner -> last emitted ci-billing notification time
 	billingThreads map[string]bool                  // original ci:repo@branch threads folded into ci-billing
 	messages       map[string]inboxMessageRecord
@@ -55,6 +56,7 @@ var (
 	forgetAfter       = 8 * 24 * time.Hour // things kept for the hub to settle its items, like its own inboxForget
 	contextMoves      = 8                  // newest comments / reviews in a thing's context
 	reviewPages       = 10                 // pages of a PR's reviews read (100 each)
+	readAfter         = 2                  // list reads in a row a thing must be missing from to count as read on GitHub
 )
 
 type notification struct {
@@ -128,7 +130,9 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 	optionsGen := st.optionsGen
 	hdr := http.Header{}
 	path := "/notifications?per_page=50"
-	full := st.lastPoll.IsZero() || started.Before(st.lastPoll) || started.Sub(st.fullAt) >= fullEvery
+	// A thing missing from the last list read is settled by the next one: read in full, not answered with a
+	// conditional window or a 304, so an offset shift or a failed page cannot hide it again.
+	full := st.lastPoll.IsZero() || started.Before(st.lastPoll) || started.Sub(st.fullAt) >= fullEvery || st.unsure()
 	if !full {
 		path += "&since=" + url.QueryEscape(st.lastPoll.Add(-pollOverlap).UTC().Format(time.RFC3339))
 		if st.lastModified != "" {
@@ -171,7 +175,7 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 
 	var moved, retry, moreDetails bool
 	if code != http.StatusNotModified {
-		moved, retry, moreDetails = c.applyNotifications(ctx, ns, full && complete, started, gen, optionsGen)
+		moved, retry, moreDetails = c.applyNotifications(ctx, ns, full, complete, started, gen, optionsGen)
 	}
 	st.mu.Lock()
 	if c.authGeneration() != gen || st.optionsGen != optionsGen {
@@ -207,7 +211,7 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 		return wait, false, nil
 	}
 	if code == http.StatusNotModified {
-		st.pruneInboxThings(started, nil, false)
+		st.pruneInboxThings(started, nil, false, false, time.Time{})
 	}
 	c.saveInboxLocked()
 	moved = moved || st.restored
@@ -262,13 +266,22 @@ func (c *Connector) acceptBillingNotification(gen, optionsGen uint64, owner stri
 	return thread, false
 }
 
-// applyNotifications reads the threads that moved (at most maxDetails, none while requests run low) and, when ns
-// is every unread notification (whole), marks those no longer unread as read elsewhere. A cursor store failure
-// leaves the round unpublished and asks poll to fetch the notifications again.
-func (c *Connector) applyNotifications(ctx context.Context, ns []notification, whole bool, now time.Time, gen, optionsGen uint64) (moved, retry, moreDetails bool) {
+// applyNotifications reads the threads that moved (at most maxDetails, none while requests run low) and, when the
+// list read was unfiltered (full), accounts for things missing from it. A complete list confirms a thing read on
+// GitHub; an incomplete list (pages capped or failed) confirms only things whose own newest notification is newer
+// than the oldest one read. A cursor store failure leaves the round unpublished and asks poll to fetch again.
+func (c *Connector) applyNotifications(ctx context.Context, ns []notification, full, complete bool, now time.Time, gen, optionsGen uint64) (moved, retry, moreDetails bool) {
 	st := &c.inbox
 	me := c.Status(ctx).Account
 	budget := maxDetails
+	// The oldest notification in the whole answer, filtered ones included: it is the watermark a partial list
+	// reaches, so a notification newer than it would have been on the pages read.
+	var oldest time.Time
+	for _, n := range ns {
+		if oldest.IsZero() || n.UpdatedAt.Before(oldest) {
+			oldest = n.UpdatedAt
+		}
+	}
 	unread := map[string]bool{}
 	seen := map[string]string{}
 	pending := map[string]*connector.InboxThing{}
@@ -277,23 +290,29 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 	billingThreads := map[string]bool{}
 	o, f := c.options(), c.inboxFilter()
 	for _, n := range ns {
-		if o.muted(n.Repository.FullName) {
-			continue
-		}
 		kind, label := classify(n)
-		if kind == "" || !f.lets(n.Repository.FullName, kind) {
-			continue
-		}
 		thread := threadOf(n)
 		var run ciRun
 		if kind == "ci_failed" {
 			var ok bool
-			if run, ok = parseCI(n.Subject.Title); !ok || o.ignoredBranch(run.branch) || o.ci() == CIOff {
+			run, ok = parseCI(n.Subject.Title)
+			if ok {
+				thread = ciThread(n.Repository.FullName, run.branch)
+			}
+			// Unread on GitHub, whatever the inbox makes of it below (a reason it leaves out, a muted repository).
+			unread[thread] = true
+			if !ok || o.ignoredBranch(run.branch) || o.ci() == CIOff {
 				continue
 			}
-			thread = ciThread(n.Repository.FullName, run.branch)
+		} else {
+			unread[thread] = true
 		}
-		unread[thread] = true
+		if o.muted(n.Repository.FullName) {
+			continue
+		}
+		if kind == "" || !f.lets(n.Repository.FullName, kind) {
+			continue
+		}
 		stamp := n.UpdatedAt.UTC().Format(time.RFC3339)
 		st.mu.Lock()
 		knownStamp, stagedSeen := seen[n.ID]
@@ -412,6 +431,21 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 	}
 	for thread, thing := range pending {
 		st.things[thread] = thing
+		m := st.marks[thread]
+		if m == nil {
+			if st.marks == nil {
+				st.marks = map[string]*readMark{}
+			}
+			m = &readMark{}
+			st.marks[thread] = m
+		}
+		// notified is the notification's updated_at (thing.At), not the thing's time: the CI follow-up moves a
+		// thing to later runs GitHub sent no notification of. A fresh notification only moves it forward and
+		// starts the missing count again.
+		if thing.At.After(m.notified) {
+			m.notified = thing.At
+		}
+		m.missing = 0
 	}
 	for thread, meta := range pendingCI {
 		if meta != nil {
@@ -437,10 +471,10 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 	}
 	moved = len(pending) != 0
 	st.dirty = st.dirty || moved
-	if whole {
+	if full && complete {
 		st.pruneInboxSeen(now, ns)
 	}
-	reconciled := st.pruneInboxThings(now, unread, whole)
+	reconciled := st.pruneInboxThings(now, unread, full, complete, oldest)
 	return moved || reconciled, false, moreDetails
 }
 
@@ -460,20 +494,72 @@ func (st *inboxState) pruneInboxSeen(now time.Time, ns []notification) {
 	}
 }
 
-func (st *inboxState) pruneInboxThings(now time.Time, unread map[string]bool, whole bool) (moved bool) {
+// readMark says whether a thing's notification is still in GitHub's unread list. It lives in memory only, like the
+// poll cursor: a thread restored from disk has no mark and is never inferred read.
+type readMark struct {
+	// notified is the updated_at of the newest notification the thing came from. The thing's At is not always
+	// that: the CI follow-up moves it to later runs GitHub sent no notification of. Zero is unknown: nothing is
+	// inferred.
+	notified time.Time
+	// missing counts the list reads in a row the thing was missing from while that notification would have been
+	// in them (missedAgain).
+	missing int
+}
+
+// missedAgain counts the unread list just read (newest first; oldest is its oldest notification) for t, the
+// thread's thing, gone from it (not in it, nor read or done already), and says whether t now counts as read on
+// GitHub: gone from readAfter list reads in a row that would have had its own newest notification, the whole list
+// being read (it ended on a short page) or reaching past that notification. GitHub pages by offset, not from a
+// snapshot: a notification read, or moved to the top by new activity, while the poll is between pages shifts the
+// rest, so one still unread can be on no page once (the next poll reads the list in full at once: unsure). A thing
+// the CI follow-up moved past its notification never counts: GitHub sent no notification of the later run, so
+// reading an earlier one says nothing of it. st.mu is held.
+func (m *readMark) missedAgain(t *connector.InboxThing, gone, complete bool, oldest time.Time) bool {
+	listed := complete || (!oldest.IsZero() && m.notified.After(oldest))
+	if !gone || !listed || m.notified.IsZero() || t.At.After(m.notified) {
+		m.missing = 0
+		return false
+	}
+	if m.missing++; m.missing < readAfter {
+		return false
+	}
+	m.missing = 0
+	return true
+}
+
+// unsure says whether a thing was missing from the last list read without counting as read yet (missedAgain), so
+// the next poll omits the conditional window and validator and reads the list in full. st.mu is held.
+func (st *inboxState) unsure() bool {
+	for _, m := range st.marks {
+		if m.missing > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneInboxThings accounts for things absent from the list read and forgets old ones. full means the request
+// carried no time window, complete that the list ended on a short page (or was empty), and oldest is the oldest
+// notification in the answer, filtered ones included. st.mu is held.
+func (st *inboxState) pruneInboxThings(now time.Time, unread map[string]bool, full, complete bool, oldest time.Time) (moved bool) {
 	for thread, t := range st.things {
-		if !t.Read && t.Done == "" && (!whole || unread[thread]) {
-			// An open item may predate retention. Only a full scan can confirm
-			// that its notification is gone.
+		open := !t.Read && t.Done == ""
+		if full {
+			if m := st.marks[thread]; m != nil &&
+				m.missedAgain(t, !unread[thread] && open, complete, oldest) {
+				t.Read, moved = true, true
+				st.dirty = true
+			}
+		}
+		if open && (!full || unread[thread] || !complete) {
+			// An open item may predate retention. Only a complete full scan can confirm that its notification
+			// is gone; a partial or time-windowed read keeps it.
 			continue
 		}
-		switch {
-		case now.Sub(t.At) > forgetAfter:
+		if now.Sub(t.At) > forgetAfter {
 			delete(st.things, thread)
+			delete(st.marks, thread)
 			delete(st.ci, thread)
-			st.dirty = true
-		case whole && !unread[thread] && !t.Read && t.Done == "":
-			t.Read, moved = true, true
 			st.dirty = true
 		}
 	}
