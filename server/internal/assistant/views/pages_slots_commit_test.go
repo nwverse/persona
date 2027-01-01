@@ -27,8 +27,13 @@ func (r failedRoutineTimes) Times(context.Context, string) (time.Time, time.Time
 	return r.failedAt, time.Time{}, r.failedAt, true
 }
 
-func (host failedRoutineHost) PageRoutines() PageRoutines {
-	return failedRoutineTimes{slotPageRoutines: slotPageRoutines{id: host.id}, failedAt: host.failedAt}
+func (host failedRoutineHost) newComponent() *Component {
+	return New(host,
+		WithPageRoutines(func() PageRoutines {
+			return failedRoutineTimes{slotPageRoutines: slotPageRoutines{id: host.id}, failedAt: host.failedAt}
+		}),
+		WithSchedule(func() ScheduleRefresh { return host }),
+	)
 }
 
 func markedSlotRun(t *testing.T, service *Component, database *db.DB, page *db.AssistantPageRow) (int64, *db.AssistantPageRow) {
@@ -60,7 +65,7 @@ func TestPageSlotReopenAfterBlockedWrite(t *testing.T) {
 	if current.ContentAt.Before(failed.failedAt) || current.UpdatedAt.Before(current.ContentAt) {
 		t.Error("write predates the failure it superseded")
 	}
-	view := mustPage(t, New(failed), page.ID, wire.UIRequest{}).View
+	view := mustPage(t, failed.newComponent(), page.ID, wire.UIRequest{}).View
 	if pageItem(view, "persona.status").Type != "" || pageItem(view, "persona.retry").Action != nil {
 		t.Error("reopening restored the old failure")
 	}

@@ -34,10 +34,9 @@ func TestBindAttestedWorkerEvictsStaleProcIdentityOnPIDReuse(t *testing.T) {
 	hello := runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Instance: "inst-reuse"}
 	hello.Caps.Assistant = true
 	hello.Caps.InboxPolicy = true
-	if _, _, err := dir.RegisterHello(h, hello, nil, nil); err != nil {
+	if _, _, err := dir.RegisterHello(h, hello, nil, &HelloClaim{builtin: true}); err != nil {
 		t.Fatal(err)
 	}
-	h.MarkAgy(true, false)
 
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
@@ -378,11 +377,11 @@ func TestRetireRevokesOwnershipAndRejectsInFlightWrites(t *testing.T) {
 		t.Fatal("live registrations rejected")
 	}
 
-	peers := dir.Peers()
-	if len(peers) != 1 || !dir.Retire(peers[0]) {
+	peers := dir.Candidates()
+	if len(peers) != 1 || !dir.RetireOutdated(peers[0]) {
 		t.Fatal("Retire failed on active peer")
 	}
-	if dir.Retire(peers[0]) {
+	if dir.RetireOutdated(peers[0]) {
 		t.Fatal("second Retire unexpectedly succeeded")
 	}
 
@@ -390,8 +389,8 @@ func TestRetireRevokesOwnershipAndRejectsInFlightWrites(t *testing.T) {
 		t.Fatal("retired assistant kept its tool authority")
 	}
 	// Selection & ownership views must immediately exclude the retired conn.
-	if len(dir.Peers()) != 0 || len(dir.Ready()) != 0 || dir.Runtime(opencodeRuntimeID) != nil {
-		t.Fatalf("retired conn remained visible: peers=%d ready=%d rt=%v", len(dir.Peers()), len(dir.Ready()), dir.Runtime(opencodeRuntimeID))
+	if len(dir.Candidates()) != 0 || len(dir.Ready()) != 0 || dir.Runtime(opencodeRuntimeID) != nil {
+		t.Fatalf("retired conn remained visible: peers=%d ready=%d rt=%v", len(dir.Candidates()), len(dir.Ready()), dir.Runtime(opencodeRuntimeID))
 	}
 	if dir.OwnerOf("s1") != nil || len(dir.RowsOfAgent(opencodeAgent)) != 0 || len(dir.CodexThreads()) != 0 || len(dir.AgyConversations()) != 0 {
 		t.Fatal("retired conn retained session/thread/conversation ownership")
@@ -472,12 +471,12 @@ func TestLateRegisterHelloRejectedAndEmptyInstanceAllowed(t *testing.T) {
 		t.Fatalf("first hello failed: %v", err)
 	}
 	// Replace h1 with h2.
-	stale, _, err := dir.RegisterHello(h2, runtimewire.Hello{Runtime: "rt", Instance: "i2"}, nil, func(runtimewire.Hello, bool) bool { return true })
+	stale, _, err := dir.RegisterHello(h2, runtimewire.Hello{Runtime: "rt", Instance: "i2"}, nil, &HelloClaim{replacements: dir.Candidates()})
 	if err != nil || len(stale) != 1 || stale[0] != h1 {
 		t.Fatalf("replacement failed: stale=%v err=%v", stale, err)
 	}
 	// Late hello on superseded h1 must fail and leave h2 in charge.
-	if _, _, err := dir.RegisterHello(h1, runtimewire.Hello{Runtime: "rt", Instance: "i1"}, nil, func(runtimewire.Hello, bool) bool { return true }); err == nil {
+	if _, _, err := dir.RegisterHello(h1, runtimewire.Hello{Runtime: "rt", Instance: "i1"}, nil, &HelloClaim{replacements: dir.Candidates()}); err == nil {
 		t.Fatal("late RegisterHello on superseded connection succeeded")
 	}
 	if dir.Runtime("rt") != h2 {
@@ -525,7 +524,7 @@ func TestDisconnectOrderSupersededNeverSavesStaleAwayOrUnlisted(t *testing.T) {
 				}), nil)
 
 			next := dir.Open(NewOpenConn(nil))
-			if _, _, err := dir.RegisterHello(next, runtimewire.Hello{Runtime: "rt", Instance: "i2"}, nil, func(runtimewire.Hello, bool) bool { return true }); err != nil {
+			if _, _, err := dir.RegisterHello(next, runtimewire.Hello{Runtime: "rt", Instance: "i2"}, nil, &HelloClaim{replacements: dir.Candidates()}); err != nil {
 				t.Fatal(err)
 			}
 			dir.SetCodexClaims(next, []codexclaims.Claim{{Home: "/next"}})
@@ -785,7 +784,7 @@ func TestRetireLeaseCleanup(t *testing.T) {
 		if b.OwnerOf("listed") != h || b.OwnerOf("history") != nil {
 			t.Fatal("expected one listed session and one historical claim")
 		}
-		if !b.Retire(b.Peers()[0]) || b.OwnerOf("listed") != nil {
+		if !b.RetireOutdated(b.Candidates()[0]) || b.OwnerOf("listed") != nil {
 			t.Fatal("retirement did not revoke owner")
 		}
 		if _, _, known := b.Belongs("listed"); known {

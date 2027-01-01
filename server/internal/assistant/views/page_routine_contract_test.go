@@ -93,16 +93,25 @@ type contractViewsHost struct {
 	routines        PageRoutines
 }
 
-func (h *contractViewsHost) AssistantID() string { return assistantwire.AssistantID }
 func (h *contractViewsHost) ViewSettings(context.Context) SettingsView {
 	return NewSettingsView(h.dashboards, false, "")
 }
-func (h *contractViewsHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
-	return nil, false, nil
-}
-func (h *contractViewsHost) OutwardReader(context.Context, string, string) bool { return h.outward }
-func (h *contractViewsHost) IsBackgroundSupervisor(context.Context, string) bool {
-	return false
+func (h *contractViewsHost) PageCallerBlock(_ context.Context, _, _ string, listing, full bool) PageCallerGuard {
+	var outward, startingRoutine, starting bool
+	if listing {
+		h.scopeCalls++
+		outward, startingRoutine, starting = h.startingOutward, h.startingRoutine, h.starting
+	}
+	if outward || !starting && h.outward {
+		return PageCallerOutward
+	}
+	if !full {
+		return PageCallerAllowed
+	}
+	if startingRoutine {
+		return PageCallerStartingRoutine
+	}
+	return PageCallerAllowed
 }
 func (h *contractViewsHost) MainChat(context.Context) (string, string) { return "server", "main-1" }
 func (h *contractViewsHost) SameMachine(a, b string) bool              { return a == b }
@@ -110,11 +119,12 @@ func (h *contractViewsHost) CanonicalMachine(machine string) string    { return 
 func (h *contractViewsHost) AgentCallerSpace(context.Context, string, string) string {
 	return ""
 }
-func (h *contractViewsHost) StartingPageScope(context.Context, string, string) (outward, routine, starting bool) {
-	h.scopeCalls++
-	return h.startingOutward, h.startingRoutine, h.starting
+func (h *contractViewsHost) newComponent() *Component {
+	return New(h,
+		WithAssistantID(func() string { return assistantwire.AssistantID }),
+		WithPageRoutines(func() PageRoutines { return h.routines }),
+	)
 }
-func (h *contractViewsHost) PageRoutines() PageRoutines { return h.routines }
 
 func TestStartingPageScopeExplicitContract(t *testing.T) {
 	ctx := context.Background()
@@ -130,7 +140,7 @@ func TestStartingPageScopeExplicitContract(t *testing.T) {
 			starting:        true,
 			routines:        routines,
 		}
-		c := New(h)
+		c := h.newComponent()
 		if c.WebPublishListed(ctx, "server", "conv-1") {
 			t.Fatal("starting outward conversation must not list web_publish")
 		}
@@ -152,7 +162,7 @@ func TestStartingPageScopeExplicitContract(t *testing.T) {
 			starting:        true,
 			routines:        routines,
 		}
-		c := New(h)
+		c := h.newComponent()
 		if !c.WebPublishListed(ctx, "server", "main-1") {
 			t.Fatal("starting owner conversation must keep web_publish")
 		}
@@ -170,7 +180,7 @@ func TestStartingPageScopeExplicitContract(t *testing.T) {
 			starting:        true,
 			routines:        routines,
 		}
-		c := New(h)
+		c := h.newComponent()
 		if _, err := c.PageCallerOf(ctx, "server", "conv-rt", true); err == nil || !strings.Contains(err.Error(), "scheduled routine") {
 			t.Fatalf("PageCallerOf(listing=true) = %v, want routine refusal", err)
 		}
@@ -204,7 +214,7 @@ func TestPauseAndResumeInvokeExplicitPageRoutinesAccessChanged(t *testing.T) {
 			dashboards: true,
 			routines:   routines,
 		}
-		c := New(h)
+		c := h.newComponent()
 
 		if _, err := c.PageUI(ctx, i18n.En, pageID, wire.UIRequest{Action: "persona.pause", Context: &wire.UIContext{UIVersion: 10}}, "phone"); err != nil {
 			t.Fatalf("persona.pause: %v", err)
@@ -235,7 +245,7 @@ func TestPauseAndResumeInvokeExplicitPageRoutinesAccessChanged(t *testing.T) {
 			dashboards: true,
 			routines:   routines,
 		}
-		c := New(h)
+		c := h.newComponent()
 		if _, err := c.PageUI(ctx, i18n.En, pageID, wire.UIRequest{Action: "persona.pause", Context: &wire.UIContext{UIVersion: 10}}, "phone"); err != nil {
 			t.Fatalf("persona.pause unbound: %v", err)
 		}
@@ -251,7 +261,7 @@ func TestPauseAndResumeInvokeExplicitPageRoutinesAccessChanged(t *testing.T) {
 			dashboards: true,
 			routines:   nil,
 		}
-		c := New(h)
+		c := h.newComponent()
 		defer func() {
 			if r := recover(); r == nil {
 				t.Fatal("expected fail-fast panic when PageRoutines() is nil on bound page pause")

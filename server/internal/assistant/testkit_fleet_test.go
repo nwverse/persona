@@ -1566,7 +1566,7 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 }
 
 func switchComponent(ft *fleetTest) *agentswitch.Component {
-	return agentswitch.New(agentSwitchHost{ft.s}, &ft.s.switchQ)
+	return ft.s.agentSwitch()
 }
 
 func listRows(s *Service, machine string, rows []proto.Session) {

@@ -230,7 +230,7 @@ func (s *Service) cachedDirectionTitle(cfg Settings, sid string, stored titleboo
 		return "", "", false
 	}
 	d, known, loaded := s.directions().Cached(sid)
-	if !loaded || d.Outside != nil {
+	if !loaded || !d.NamesConversation() {
 		return "", "", false
 	}
 	if known {

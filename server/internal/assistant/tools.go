@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
@@ -1191,11 +1190,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "agent_modes": // adjusts a running agent's model, effort, or permission mode (agent_modes.go, #17863)
 		return s.toolAgentModes(ctx, machine, self, args)
 	case "agent_switch": // moves a running agent to another launcher and goes on with it (agent_switch.go, #5973)
-		sw := agentswitch.New(agentSwitchHost{s}, &s.switchQ)
-		return sw.AgentSwitch(ctx, machine, self, args)
+		return s.agentSwitch().AgentSwitch(ctx, machine, self, args)
 	case "agents_switch": // moves many running agents to another launcher at once (agents_switch.go, #6008)
-		sw := agentswitch.New(agentSwitchHost{s}, &s.switchQ)
-		return sw.AgentsSwitch(ctx, machine, self, args)
+		return s.agentSwitch().AgentsSwitch(ctx, machine, self, args)
 	case "agent_interrupt":
 		return s.toolAgentInterrupt(ctx, machine, self, args) // agent_control.go
 	case "agent_supervise":
@@ -2903,7 +2900,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 					"e.g. herdr's bare resume after a restart, so not on %s; agent_switch to %s brings it back)", c.Launcher, c.Launcher)
 			}
 		}
-		if to := agentswitch.New(agentSwitchHost{s}, &s.switchQ).QueuedLauncher(r.m.ID, c.SessionID); to != "" { // agents_switch queued it for the end of its turn
+		if to := s.agentSwitch().QueuedLauncher(r.m.ID, c.SessionID); to != "" { // agents_switch queued it for the end of its turn
 			fmt.Fprintf(&b, " · switch_queued=%s", to)
 		}
 		if reset, ok := limitwait.UsageLimitReset(c); ok { // stopped on its subscription's usage limit (limitwait)

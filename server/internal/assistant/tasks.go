@@ -1570,7 +1570,7 @@ func budgetCtrl(s *Service) *workflowbudget.Controller {
 	if c := s.tasks.budget.Load(); c != nil {
 		return c
 	}
-	st, _ := s.store().(workflowbudget.Store)
+	st := workflowbudget.ResolveStore(s.store())
 	dst, _ := s.store().(workflowbudget.DigestStore)
 	c := workflowbudget.NewController(st, workflowbudget.WithDigest(dst, time.Hour))
 	if s.tasks.budget.CompareAndSwap(nil, c) {

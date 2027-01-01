@@ -372,37 +372,48 @@ func (s *Service) viewsComp() *views.Component {
 		return c
 	}
 	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace:      s.agentCallerSpace,
-		AssistantID:           func() string { return s.id },
-		BroadcastFeedItem:     s.broadcastFeedItem,
-		CanonicalMachine:      s.canonical,
-		ConfirmOutboundOrErr:  s.confirmOutboundOrErr,
-		ConversationAvailable: s.conversationAvailable,
-		ConversationEvent:     s.conversationEvent,
-		ConversationSpace:     s.conversationSpace,
-		DenyMainRead:          s.denyMainRead,
-		ExitRedacts:           s.exitRedacts,
-		GuestOf:               s.guestOf,
-		HandleModuleCardAction: func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in wire.ViewActionInput) bool {
-			if strings.HasPrefix(key, healthhost.CardPrefix) {
-				s.healthTell().CardAction(w, r, st, conversation, key, in)
-				return true
+		AgentCallerSpace: s.agentCallerSpace, BroadcastFeedItem: s.broadcastFeedItem, CanonicalMachine: s.canonical,
+		ConfirmOutboundOrErr: s.confirmOutboundOrErr, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
+		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
+			st, ok := s.store().(logicalhistory.LogicalConversationStore)
+			if !ok {
+				return nil, false, nil
 			}
-			if serve, ours := s.moduleRuntime.Current().Kernel().OwnerWordsProgress().Apply(conversation, key, in); ours {
-				serve(w, r)
-				return true
+			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{SessionID: conv.SessionID, Before: before, Limit: limit, LazyImages: true})
+			if err != nil {
+				return nil, false, err
 			}
-			return false
+			return page.Items, page.HasMore != nil && *page.HasMore, nil
 		},
-		IsBackgroundSupervisor: func(ctx context.Context, session string) bool {
-			return s.isBackground(ctx, s.supervisionHoldKey(ctx, session))
+		MainChat: s.mainChat, OpenTaskPlansForSession: s.openTaskPlansForSession,
+		PageCallerBlock: func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
+			if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
+				return views.PageCallerGuest
+			}
+			var outward, startingRoutine, starting bool
+			if listing {
+				start, known, _ := s.startingToolCatalog(ctx, machine, session)
+				outward = known && (start.Outward() || s.visitor(ctx, machine, session) != "")
+				startingRoutine, starting = start.Origin() == conversationhistory.OriginTask && known, known
+			}
+			switch {
+			case outward || !starting && s.outwardReader(ctx, machine, session):
+				return views.PageCallerOutward
+			case !full:
+				return views.PageCallerAllowed
+			case s.isBackground(ctx, s.supervisionHoldKey(ctx, session)):
+				return views.PageCallerBackgroundSupervisor
+			case startingRoutine:
+				return views.PageCallerStartingRoutine
+			default:
+				return views.PageCallerAllowed
+			}
 		},
-		TimelineHistory: func(ctx context.Context) views.TimelineHistoryStore {
-			return s.historyDB(ctx)
+		PageOwnerSpaceHidden: func(ctx context.Context, callerSpace, ownerRef string) bool {
+			sp, known := s.conversationSpace(ctx, ownerRef)
+			return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DeniesMainRead())
 		},
-		MainChat:                s.mainChat,
-		OpenTaskPlansForSession: s.openTaskPlansForSession,
-		OutwardReader:           s.outwardReader,
+		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PrepareOwnerSend: func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
 			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
 				return err
@@ -414,44 +425,37 @@ func (s *Service) viewsComp() *views.Component {
 			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, conversation)
 			return nil
 		},
-		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
-		PendingInteractionsForSession: s.pendingInteractionsForSession,
-		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
-			st, ok := s.store().(logicalhistory.LogicalConversationStore)
-			if !ok {
-				return nil, false, nil
+		RedactPageAlert: func(ctx context.Context, l i18n.Lang, ownerRef, title, body string) (string, string) {
+			if sp, known := s.conversationSpace(ctx, ownerRef); sp != "" && (!known || s.exitRedacts(ctx, title+"\n"+body, ownerRef, sp)) {
+				return s.redactedNotice(ctx, l, sp)
 			}
-			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{
-				SessionID:  conv.SessionID,
-				Before:     before,
-				Limit:      limit,
-				LazyImages: true,
-			})
-			if err != nil {
-				return nil, false, err
-			}
-			return page.Items, page.HasMore != nil && *page.HasMore, nil
+			return title, body
 		},
-		RedactedNotice: s.redactedNotice,
-		SameMachine:    s.sameMachine,
-		Schedule:       func() views.ScheduleRefresh { return s.schedule() },
-		SendOnce:       s.sendOnce,
-		ShowInSidebar:  s.showInSidebar,
-		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
-			start, known, _ := s.startingToolCatalog(ctx, machine, session)
-			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == conversationhistory.OriginTask && known, known
-		},
-		TimelineModels: func() views.TimelineModels { return s.models() },
+		SameMachine: s.sameMachine, SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
 		ViewSettings: func(ctx context.Context) views.SettingsView {
-			var v Settings
-			if cfg, ok := ctx.Value(&s.prefs.profile).(*Settings); ok {
-				v = *cfg
-			} else {
-				v, _ = s.settingsLastGood(ctx)
+			v, ok := ctx.Value(&s.prefs.profile).(*Settings)
+			if !ok {
+				lg, _ := s.settingsLastGood(ctx)
+				v = &lg
 			}
 			return views.NewSettingsView(v.Pages.Dashboards(), v.Features.On(featurechannel.FeatureTimelineHighlights()), v.Zone.Name())
 		},
-	}))
+	}, views.WithRuntimeConfig(
+		func() string { return s.id }, func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
+		func() views.ScheduleRefresh { return s.schedule() }, func() views.TimelineModels { return s.models() },
+		func(ctx context.Context) views.TimelineHistoryStore { return s.historyDB(ctx) },
+		func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in wire.ViewActionInput) bool {
+			if strings.HasPrefix(key, healthhost.CardPrefix) {
+				s.healthTell().CardAction(w, r, st, conversation, key, in)
+				return true
+			}
+			if serve, ours := s.moduleRuntime.Current().Kernel().OwnerWordsProgress().Apply(conversation, key, in); ours {
+				serve(w, r)
+				return true
+			}
+			return false
+		},
+	)))
 	return s.viewsComponent.Load()
 }
 

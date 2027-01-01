@@ -317,6 +317,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectInputClip(input));
   hooks.coreProjectRewindEdit = displayReplay(() => typeof native.coreProjectRewindEdit === 'function',
     (input: string): string => native.coreProjectRewindEdit(input));
+  hooks.coreProjectGraphLayout = displayReplay(() => typeof native.coreProjectGraphLayout === 'function',
+    (input: string): string => native.coreProjectGraphLayout(input));
+  hooks.coreProjectMinutesWait = displayReplay(() => typeof native.coreProjectMinutesWait === 'function',
+    (input: string): string => native.coreProjectMinutesWait(input));
+  hooks.coreProjectPromptCache = displayReplay(() => typeof native.coreProjectPromptCache === 'function',
+    (input: string): string => native.coreProjectPromptCache(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -534,6 +540,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
   if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
   if (hooks.coreProjectRewindEdit) names.push('coreProjectRewindEdit');
+  if (hooks.coreProjectGraphLayout) names.push('coreProjectGraphLayout');
+  if (hooks.coreProjectMinutesWait) names.push('coreProjectMinutesWait');
+  if (hooks.coreProjectPromptCache) names.push('coreProjectPromptCache');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');

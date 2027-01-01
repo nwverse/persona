@@ -240,8 +240,9 @@ import { useAssistantTokenSpeed } from "../../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "../../chat/latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "../../chat/chat-context";
 import { addFreshWords, resetFreshWords } from "../../chat/fresh-words";
-import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../../lib/workflow-reads";
+import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, hasBlockingBackgroundCommand, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../../lib/workflow-reads";
 import { backgroundTurn, waitingOnSubagents } from "../../../lib/background-work";
+import { isPureBackgroundWait } from "../../../lib/conversation-subtask-status";
 import { doneOverviewSubagentsAsk, doneSubagentLink, doneSubagentPanelAsk, splitSubagentLink, useOverviewSubagentsAsk, useSubagentLink, useSubagentPanelAsk } from "../../../lib/subagent-link";
 import { childCall, childCardKey, childOfCall, childPlaces, childRefOfCall, exchangeStarts, placeChildren, type ChildPlace } from "../../../lib/child-cards";
 import { useChildRow, useChildSessions } from "../../../lib/use-child-sessions";
@@ -1385,12 +1386,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // A follow-up that joined the running turn opens its own segment, so its tools can sit in an earlier one.
   const toolPending = useMemo(() => foregroundToolPending(segs), [segs]);
   const foregroundThinking = activeForeground?.steps.some((step) => step.kind === "thinking");
-  const foregroundActive = Boolean(replyPreview || activeForeground?.answer || foregroundThinking || toolPending);
-  // A new tool call or unanswered thought after a turn boundary is foreground work even while the session row
-  // still reports background work. Older unresolved tools and thoughts stay outside this check.
-  const foregroundWorkPending = Boolean(toolPending ||
-    (lastSeg?.foregroundBoundary && foregroundThinking && !activeForeground?.answer));
-  const pickupState = pickupStateForWait(state, session?.background_working, foregroundActive);
+  // A completed answer can leave a historical segment's thinking steps in place. Only thinking without an answer is a
+  // live foreground turn when there is no boundary; boundary-based work is already covered by foregroundTurnActive.
+  const liveReplyPreview = Boolean(replyPreview) && !streamEnded;
+  const currentTurnActivity = Boolean(
+    liveReplyPreview || outgoing > 0 || toolPending || (foregroundThinking && !activeForeground?.answer),
+  );
+  const pickupState = pickupStateForWait(state, session?.background_working, currentTurnActivity);
   const waitInput = activeForeground?.input;
   const inputKey = waitInput ? `${mid}/${sid}/${waitInput.id}` : undefined;
   const status = {
@@ -1450,6 +1452,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const stopped = Boolean(stoppedTurn && stoppedTurn === waitInput?.id);
   const canShowPreview = state !== "offline" && !stopped && !turnFailure;
   const streaming = Boolean(replyPreview) && !streamEnded && (state === "working" || canShowPreview);
+  // One downstream source for whether the current turn is still live. `awaiting` is derived from pickupState above.
+  const foregroundTurnActive = Boolean(currentTurnActivity || streaming || awaiting);
   const compacting = session?.compaction?.state === "running";
   // Compaction can report a working session before there is a reply to show.
   const compactingOnly = compacting && !streaming;
@@ -3870,15 +3874,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // any run's card inside it) instead of keeping the turn's "Working…" clock going: first a workflow (#3434), then
   // background subagents (#5030), commands that only wait (#6045), and finally a real background command or Monitor
   // (#7341). A message of yours on its way, streaming, or an answer being written is a turn again.
-  const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting, foregroundPending: foregroundWorkPending });
+  const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting, foregroundPending: foregroundTurnActive });
   const backgroundOnly = backgroundState !== null;
   const isAssistantMode = Boolean(assistant || rawSession?.assistant);
   const roundInput = segs.findLast((seg) => seg.user)?.user;
   const backgroundRound = isAssistantMode && outgoing === 0 && !awaiting &&
     Boolean(roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item)));
   // Only the session's activity can settle a turn. An injected source changes how the owner's follow-up is sent.
-  const backgroundEnded = !foregroundWorkPending && (backgroundOnly ||
-    Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background")));
+  const backgroundEnded = !foregroundTurnActive && (backgroundOnly ||
+    Boolean(session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background")));
   const foreground = !backgroundEnded && !backgroundRound;
   const foregroundWorking = !withdrawnTail && ((state === "working" && foreground) || awaiting);
   const canInterrupt = Boolean(!connOffline && sessionCan(session, "interrupt"));
@@ -5192,8 +5196,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const harness = session && !assistant ? sessionAgentName(session) : undefined;
   // Streaming makes the turn live again, but an Agent's existing wait / subagent bar stays as it was while the answer
   // streams. Only the new command line is withheld there; in a quiet turn the four-kind order decides the bar.
-  const commandQueueHeld = session?.agent === "agy" && session.background_waiting === true;
-  const wait = commandQueueHeld || (streaming && !outgoing && !awaiting) ? backgroundWaitLine(session) : backgroundState?.kind === "waiting" ? backgroundState.line : null;
+  const commandQueueHeld = session?.agent === "agy" &&
+    session.background_waiting === true &&
+    hasBlockingBackgroundCommand(session);
+  // The stale wait flag can outlive the turn. Hide only the background-only presentation; once the foreground turn is
+  // active again, keep the normal dock and live status.
+  const taskOnlyWait = Boolean(session && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session));
+  const backgroundOnlyTaskWait = taskOnlyWait && backgroundEnded;
+  const backgroundWait = commandQueueHeld || (streaming && !outgoing && !awaiting) ? backgroundWaitLine(session) : backgroundState?.kind === "waiting" ? backgroundState.line : null;
+  const wait = taskOnlyWait ? null : backgroundWait;
   const subtasks = streaming ? waitingOnSubagents(session, subagents) && !outgoing && !awaiting : backgroundState?.kind === "subtasks";
   const command = backgroundState?.kind === "command" ? backgroundState.line : null;
   // In a Persona conversation the message stream already carries the turn's state for its whole life — the sending /
@@ -5204,7 +5215,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // phase (not on the live line being mounted) keeps the bar out even while a transcript loads or a state push is in flight.
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
-  const dockBarShown = !compactingOnly && (!isAssistantMode || backgroundOnly);
+  const dockBarShown = !compactingOnly && (isAssistantMode ? backgroundOnly && !backgroundOnlyTaskWait : !backgroundOnlyTaskWait);
   const assistantTokenSpeed = useAssistantTokenSpeed();
   const assistantSpeedShown = !compactingOnly && isAssistantMode && !backgroundOnly && assistantTokenSpeed;
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
@@ -5894,7 +5905,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} session={session} manager={skillManager} working={runningWorking} done={done} withdrawn={withdrawnTail}
+      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
         startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
         showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
         items={assistantSpeedShown ? tr.items : undefined}
@@ -6440,6 +6451,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const persistentStatus = (isMain || isNonMainAssistant) && !embedded && !notFound && (
     <PersistentAssistantStatus sid={sid} manager={session?.manager ?? assistantManager}
       direction={isNonMainAssistant ? session : undefined} section={section?.kind === "auto" ? section.ordinal : undefined}
+      foregroundActive={foregroundTurnActive}
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 
