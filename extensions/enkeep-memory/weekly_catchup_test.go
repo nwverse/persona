@@ -142,6 +142,31 @@ func TestWeeklyCatchupFinishesOverviewBeforeNextWeek(t *testing.T) {
 	}
 }
 
+func TestCatchupWeeklyReportPushesOnceAcrossRestart(t *testing.T) {
+	a, pid, _ := overviewApp(t)
+	h := &notifyHub{}
+	a.hubAPI = h
+	a.hubLoc = time.UTC
+	now := time.Date(2027, 1, 4, 9, 0, 0, 0, time.UTC)
+	for _, week := range []string{"2026-W52", "2026-W53"} {
+		a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun(week))
+		_ = a.ov.Update(func(s *overview.State) (bool, error) {
+			s.Weeks[week] = &overview.Run{Period: week, Changed: []string{pid}}
+			return true, nil
+		})
+		if err := a.weeklyTick(context.Background(), now, week); err != nil {
+			t.Fatal(err)
+		}
+		a.tried = nil
+		if err := a.weeklyTick(context.Background(), now, week); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(h.sent) != 2 {
+		t.Fatalf("sent %d reports, want one for each week", len(h.sent))
+	}
+}
+
 func TestWeekAfterSundayIsDecemberMonthMonday(t *testing.T) {
 	next, after, ok := nextWeek("2026-W53")
 	if !ok || next != "2027-W01" || after.Format("2006-01-02") != "2027-01-04" {

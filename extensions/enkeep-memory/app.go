@@ -1919,7 +1919,7 @@ func (a *app) tick(ctx context.Context) {
 		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil { log.Printf("enkeep-memory: weekly report: %v", err) }
 	}
 	if weeklyEnabled {
-		nextDue := next <= lastWeek &&
+		nextDue := next <= lastWeek && (done == "" || a.overviewSettled(done)) &&
 			(next != lastWeek || now.Weekday() != time.Monday || !now.Before(weeklyAt))
 		if nextDue && !pressureBlocked && !a.isDraining() && !a.closing.Load() && tickCtx.Err() == nil {
 			if yesterdayPending {
