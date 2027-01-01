@@ -113,6 +113,7 @@ tasks.withType<Test>().configureEach {
         jvmArgumentProviders.add(FileContentProperty("persona.core.library", files(buildHostCore.flatMap { it.library })))
     }
     if (name == "test") {
+        jvmArgs("-Xcheck:jni")
         inputs.file(coreWorkspace.file("tests/entries_manifest.json"))
             .withPropertyName("entriesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/triage_manifest.json"))
@@ -121,6 +122,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("sidebarChatsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/fold_summary_manifest.json"))
             .withPropertyName("foldSummaryManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/background_fold_manifest.json"))
+            .withPropertyName("backgroundFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/session_search_manifest.json"))
             .withPropertyName("sessionSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/chat_search_manifest.json"))
@@ -129,8 +132,22 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("inboxManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/deep_links_manifest.json"))
             .withPropertyName("deepLinksManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/side_fold_manifest.json"))
+            .withPropertyName("sideFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/counts_manifest.json"))
+            .withPropertyName("countsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        // The optional cross-reader differential supplies requests, never fixture answers.
+        providers.gradleProperty("personaCountsTrace").orNull?.let { trace ->
+            jvmArgumentProviders.add(FileContentProperty("persona.counts.trace", files(trace)))
+        }
         inputs.file(coreWorkspace.file("tests/card_actions_manifest.json"))
             .withPropertyName("cardActionsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/link_routing_permission_title_manifest.json"))
+            .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
+            .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/reply_language_look_colors_manifest.json"))
+            .withPropertyName("replyLanguageLookColorsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

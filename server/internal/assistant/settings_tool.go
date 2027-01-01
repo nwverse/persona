@@ -464,9 +464,6 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.idleCompactNumber(idlecompact.AgyMinutesKey, getSet),
 		s.idleCompactNumber(idlecompact.AgyTokensKey, getSet),
 		s.idleCompactNumber(idlecompact.ReleaseKey, getSet),
-		{Setting: settings.ManagerEntry(readonlyModeKey, getSet),
-			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Readonly(), nil },
-			set: s.setReadonlyMode},
 		{Setting: settings.ManagerEntry(permissions.PermissionTierKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Tier(), nil },
 			set: s.setPermissionTier},
@@ -1317,7 +1314,7 @@ func (s *Service) eligibleInternalCaller(ctx context.Context, machine, session s
 	return cardpolicy.FleetCallerEligible(cardpolicy.NewFleetCallerInput(
 		true, machine, session,
 		s.machineTrust(ctx, machine), s.schedule().IsUnattended(ctx, machine, session),
-		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, ""),
+		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.inboxAccess().IsModelCall(ctx, machine, session, ""),
 		s.isAsideModelCall(ctx, machine, session, ""), s.meetingHooks().TurnNow(machine, session), space,
 	))
 }

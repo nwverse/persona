@@ -68,7 +68,7 @@ func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
 	// Use an existing inventory only. A refusal must not start engines or shell discovery.
 	list := mprobe.DefaultDiscovery.List()
 	if n.runtimes != nil {
-		list = n.runtimes.withShell(n.runtimes.launchers(), list)
+		list = n.runtimes.WithShell(n.runtimes.Launchers(), list)
 	}
 	list = append(list, n.managed.Infer()...)
 	names := proto.SupervisionLauncherNames(list)

@@ -154,12 +154,12 @@ func TestReviewLaunchParams(t *testing.T) {
 	if err := prepare(); err != nil {
 		t.Fatal(err)
 	}
-	if params["model"] != "requested" || params["channel"] != "gateway" || params["enforce_readonly"] != true || !strings.Contains(params["prompt"].(string), "Verify checklist") {
+	if params["model"] != "requested" || params["channel"] != "gateway" || params["enforce_readonly"] != nil || !strings.Contains(params["prompt"].(string), "Verify checklist") {
 		t.Fatal(params)
 	}
-	r.ReadonlyMode = "prompt"
+	r.Capability = "workspace"
 	if prepare() == nil {
-		t.Fatal("accepted prompt-only restriction")
+		t.Fatal("accepted non-readonly capability")
 	}
 }
 

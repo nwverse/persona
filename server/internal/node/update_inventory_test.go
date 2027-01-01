@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -22,7 +24,7 @@ func updateInventoryFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarg
 	n.machineID, n.uid = "fixture-machine", "fixture-uid"
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	n.configured()
 	off := false
 	n.eng.botmux = &off
@@ -43,7 +45,7 @@ func TestUpdateInventoryReadsThisNodesOwners(t *testing.T) {
 		"state never came": func(n *Node) { n.stateReady = make(chan struct{}) },
 		"scoped":           func(n *Node) { n.sessionScope = &nodeSessionScope{} },
 		"starting":         func(n *Node) { n.starts.m = map[string]*startRec{"s": {}} },
-		"runtime":          func(n *Node) { n.runtimes.conns = map[int]*runtimeConn{1: {}} },
+		"runtime":          func(n *Node) { n.runtimes.Open(runtimeowner.OpenConn{}) },
 		"no runtimes":      func(n *Node) { n.runtimes = nil },
 		"no hosts":         func(n *Node) { n.hosts = nil },
 		"host choice":      func(n *Node) { n.eng.botmux = nil },
@@ -119,10 +121,7 @@ func TestUpdateInventoryExemptsUpdateOnlyExternalAgyConnections(t *testing.T) {
 	if err := extPeer.Call(ctx, "runtime.package", map[string]any{"name": agyPackage}, nil); err != nil {
 		t.Fatalf("update-only runtime.package: %v", err)
 	}
-	n.runtimes.mu.Lock()
-	connCount := len(n.runtimes.conns)
-	n.runtimes.mu.Unlock()
-	if connCount != 1 {
+	if connCount := n.runtimes.ConnCount(); connCount != 1 {
 		t.Fatalf("expected 1 open update-only conn in registry, got %d", connCount)
 	}
 	out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus)
@@ -131,28 +130,24 @@ func TestUpdateInventoryExemptsUpdateOnlyExternalAgyConnections(t *testing.T) {
 	}
 
 	// Unregistered non-update-only connections (pre-hello) and ready connections still fail closed.
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1<<20] = &runtimeConn{}
-	n.runtimes.mu.Unlock()
+	preHello := n.runtimes.Open(runtimeowner.OpenConn{})
 	if out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatalf("pre-hello connection alongside update-only conn became complete: %+v", out)
 	}
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1<<20] = &runtimeConn{ready: true, updateOnly: true}
-	n.runtimes.mu.Unlock()
+	n.runtimes.Remove(preHello)
+	readyUpdateOnly := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "ready-update-only"})
+	if n.runtimes.GrantUpdateOnly(readyUpdateOnly, runtimewire.Hello{Runtime: "ready-update-only", Package: &runtimewire.HelloPackage{Name: agyPackage}}) {
+		t.Fatal("ready connection accepted grantUpdateOnly")
+	}
 	if out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatalf("ready connection with updateOnly flag became complete: %+v", out)
 	}
-	n.runtimes.mu.Lock()
-	delete(n.runtimes.conns, 1<<20)
-	n.runtimes.mu.Unlock()
+	n.runtimes.Remove(readyUpdateOnly)
 
 	// Once the companion restarts on the matching hash and registers, the fail-closed gate applies again.
 	_ = extConn.Close()
 	waitFor(t, "update-only conn removed", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return len(n.runtimes.conns) == 0
+		return n.runtimes.ConnCount() == 0
 	})
 	matchedPeer, _ := dialAgyPeer(t, ctx, host)
 	if err := matchedPeer.Call(ctx, "runtime.hello", map[string]any{

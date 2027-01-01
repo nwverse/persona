@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::ids_wire::{ConversationID, InteractionID, MachineID, SessionID, TodoID};
-pub(super) use crate::todo::{ReviewState, SessionKey as Key};
+pub(super) use crate::projection_input::SessionKey as Key;
+pub(super) use crate::todo::ReviewState;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -338,13 +339,13 @@ impl Input {
         {
             return Err("empty excluded space identity");
         }
-        let mut ids = HashSet::new();
+        let mut ids = HashSet::with_capacity(self.todos.len());
         for t in &self.todos {
             if t.id.as_str().trim().is_empty() || !ids.insert(&t.id) || t.agents.iter().any(|a| !a.key.valid()) {
                 return Err("invalid or duplicate task identity");
             }
         }
-        let mut keys = HashSet::new();
+        let mut keys = HashSet::with_capacity(self.sessions.len());
         for s in &self.sessions {
             let missing_state = s.view.is_none() && s.state.is_none() && s.status.is_none();
             if !s.key.valid() || !keys.insert(&s.key) || missing_state {
@@ -354,7 +355,7 @@ impl Input {
         if self.plans.iter().any(|(id, p)| id.trim().is_empty() || *id != p.id) {
             return Err("invalid plan identity");
         }
-        let mut cards = HashSet::new();
+        let mut cards = HashSet::with_capacity(self.interactions.len());
         for c in &self.interactions {
             if c.id.as_str().trim().is_empty() || c.kind.trim().is_empty() || !c.key.valid() || !cards.insert(&c.id) {
                 return Err("invalid or duplicate interaction");

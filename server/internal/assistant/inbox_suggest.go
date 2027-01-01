@@ -320,7 +320,7 @@ func (x *suggesting) instructed(ctx context.Context) (string, error) {
 		return instruction.ID, nil
 	}
 	policy, before := x.cfg.ReplyPolicy, x.v
-	category, classifyErr := x.s.classifyReplyPolicyInput(ctx, policy, prompts.InboxReplyPolicyInput{
+	category, classifyErr := x.s.inbox.replyPolicy.ClassifyInput(ctx, policy, prompts.InboxReplyPolicyInput{
 		Text: x.in.Text, Original: x.it.Context + "\n\nOwner draft instruction:\n" + instruction.Detail, Edit: true,
 	})
 	cfg, err := x.s.inboxConfigFresh(ctx)
@@ -351,7 +351,7 @@ func (x *suggesting) judged(ctx context.Context) (snap *record.InboxReplyPolicyS
 		asked = asked.WithInstruction(instruction)
 	}
 	policy := x.policy
-	snap, gateErr := x.s.gateReplyPolicySuggestion(ctx, policy, asked, record.CloneReplyPolicySnapshot(x.it.ReplyPolicy), x.in.Text)
+	snap, gateErr := x.s.inbox.replyPolicy.GateSuggestion(ctx, policy, asked, record.CloneReplyPolicySnapshot(x.it.ReplyPolicy), x.in.Text)
 	cfg, err := x.s.inboxConfigFresh(ctx)
 	if err != nil {
 		return nil, "", record.ErrReplyPolicyBlocked

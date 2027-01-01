@@ -10,10 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -43,7 +43,7 @@ func (n *Node) switchingFor(opts inputwire.SendOptions) switchflow.Flow {
 	b := n.books()
 	flow := switchflow.New(b.Switches(), b.Picks(), n.state, &n.panes, n.execution(), switchSessions{n}, switchTerminals{n, opts},
 		switchConnection{n}, stopWait, n.logf)
-	return flow.WithEdits(modelpool.NewTerminalEdits(terminalEditPort{n}, flow, b.Picks(), switchflow.MaxAge))
+	return flow.WithEdits(n.terminalEditsWith(flow))
 }
 
 // switchConnection is what this connection's list shows of a switch.
@@ -219,7 +219,7 @@ func (n *Node) launcherRuntime(ctx context.Context, launcher string) (string, er
 		return "", sessionexec.Refusal(proto.CodeSwitchLauncherMissing, fmt.Sprintf("launcher %s is not on this computer", launcher), nil)
 	}
 	if h, _ := n.startRuntime(launcher); h != nil {
-		return h.id(), nil
+		return h.ID(), nil
 	}
 	return "", nil
 }
@@ -259,14 +259,14 @@ func (n *Node) checkRuntimeModesLauncher(ctx context.Context, id, launcher, from
 				return true, sessionexec.RouteUnavailable(route)
 			}
 			in.RouteResolved, in.TargetID = true, targetID
-			row, _ := rh.row(targetID)
+			row, _ := rh.Row(targetID)
 			in.RouteLauncher = row.Launcher
 			id = targetID
 			if st, ok := n.state.Get(id); ok && st.Launcher() != "" {
 				in.RecordLauncher = st.Launcher()
 			}
 		default:
-			_, _, in.BelongsKnown = n.runtimes.belongs(id)
+			_, _, in.BelongsKnown = n.runtimes.Belongs(id)
 		}
 	}
 	if in.RecordLauncher == "" {
@@ -321,7 +321,7 @@ func (n *Node) launcherModes(ctx context.Context, id, launcher, from, model, mod
 func (s switchSessions) Held(id string) switchflow.Held {
 	n, held := s.n, 0
 	guest, _, _, _, _ := n.guests(nil).Resolve(id, "")
-	h, _, known := n.runtimes.belongs(id)
+	h, _, known := n.runtimes.Belongs(id)
 	_, unread := n.terminalOnly(id)
 	for fact, is := range map[int]bool{
 		switchflow.HeldByAssistant: n.isAssistantSession(id) || n.runtimeAssistant(id),
@@ -374,7 +374,7 @@ func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, e
 		}
 	}
 	kind := host.ParsePane(a.PaneID).Kind
-	if _, runtime := engineRuntimes[kind]; runtime || kind == host.Botmux {
+	if runtime := runtimeowner.IsEngine(kind); runtime || kind == host.Botmux {
 		return none, errors.New(kind + " runs this agent itself")
 	}
 	h, ref, err := n.paneHost(a.PaneID)

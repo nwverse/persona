@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,9 +41,10 @@ func TestOfflineCodexAssistantRejectsUnprovenOwnership(t *testing.T) {
 		{name: "external resume", alter: func(_ *testing.T, n *Node, _ string) {
 			recordtest.Edit(n.state, id, func(st *recordtest.Row) bool { st.ExternalResume = true; return true })
 		}},
-		{name: "runtime owner", alter: func(_ *testing.T, n *Node, _ string) {
-			n.runtimes = newRuntimeRegistry()
-			n.runtimes.owner[id] = n.runtimes.add(nil)
+		{name: "runtime owner", alter: func(t *testing.T, n *Node, _ string) {
+			n.runtimes = newRuntimeDir()
+			h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "rt"})
+			n.runtimes.SetSessions(h, []proto.Session{{SessionID: id}})
 		}},
 		{name: "stored runtime owner", alter: func(_ *testing.T, n *Node, _ string) {
 			recordtest.Edit(n.state, id, func(st *recordtest.Row) bool { st.EngineRuntime = proto.EnginePaseo; return true })

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,10 +91,9 @@ func TestFolderSpaceAgyRuntimeConversationJoinsTheHerdrWorkspace(t *testing.T) {
 	}
 	linked := filepath.Join(link, "code", "app")
 	conversation := "agy-" + agyOtherTestID
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	readyAs(rt, agyAgent, "")
-	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
 		{SessionID: conversation, Agent: agyAgent, Cwd: app, Status: proto.StatusIdle, Title: "on the runtime", SpaceID: app, SpaceName: "app"},
 	}))
 	herdr.reply("session.snapshot", snapshot(

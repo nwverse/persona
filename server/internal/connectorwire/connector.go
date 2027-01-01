@@ -114,6 +114,12 @@ type Action struct {
 	Format  string `json:"format,omitempty"`
 	// Preview is the optional canonical outbound message preview (proto.ApprovalMessagePreview).
 	Preview *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+	// OutboundReviewState is the connector or extension's optional declaration of the write's outbound review
+	// state: proto.OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete,
+	// OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy or
+	// OutboundReviewStateUnknown. The server authenticates it and resolves the final state; absent or
+	// unrecognized values fail closed.
+	OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 }
 
 // FormatMarkdown is the one Action.Format a card draws as Markdown (proto.Interaction.Format's "markdown"); any other

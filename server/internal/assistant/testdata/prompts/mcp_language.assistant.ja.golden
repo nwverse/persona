@@ -2477,7 +2477,7 @@
   },
   {
     "name": "kb_update",
-    "description": "dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2565,7 +2565,7 @@
             },
             "target": {
               "type": "string",
-              "description": "YYYY-MM-DD"
+              "format": "date"
             },
             "state": {
               "type": "string",
@@ -2609,7 +2609,7 @@
           "items": {
             "type": "string"
           },
-          "description": "replace; [] clears"
+          "description": "replace"
         },
         "status": {
           "type": "string",
@@ -2630,7 +2630,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people; \"\" clears"
+          "description": "\"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2693,6 +2693,12 @@
           }
         },
         "dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_dirs": {
           "type": "array",
           "items": {
             "type": "string"

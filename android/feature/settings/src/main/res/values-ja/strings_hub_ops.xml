@@ -54,6 +54,8 @@
     <string name="settings_hub_ops_backup_purpose_local_managers">ローカル Manager の設定、所有情報、更新状態、およびデータベースダンプと対になる鍵です。</string>
     <string name="settings_hub_ops_backup_purpose_assistant_workspace">Manager が準備した内蔵アシスタントの指示・スキル・ワークスペース状態です。</string>
     <string name="settings_hub_ops_backup_purpose_manager_assistant_workspace">このコンピューター上の別 Manager のアシスタントワークスペースです。</string>
+    <string name="settings_hub_ops_backup_purpose_assistant_tmp">アシスタントタスクが作成した一時作業ファイルやリポジトリのクローンです。再生成または再取得できます。</string>
+    <string name="settings_hub_ops_backup_purpose_manager_assistant_tmp">別 Manager のアシスタントワークスペースにある一時作業ファイルやリポジトリのクローンです。再生成または再取得できます。</string>
     <string name="settings_hub_ops_backup_purpose_assistant_tracks">Manager が参照するアシスタントトラックの指示・履歴・ファイルです。</string>
     <string name="settings_hub_ops_backup_purpose_manager_tracks">このコンピューター上の別 Manager のトラックワークスペースです。</string>
     <string name="settings_hub_ops_backup_purpose_assistant_settings">インストール済みツールが読み込むアシスタントのフックと設定です。</string>

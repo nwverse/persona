@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
@@ -285,7 +286,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.LauncherDefaultModel, t.StartPermission, t.PermissionSource, t.ExecutionDecisionID = false, "", "", ""
 		t.PermissionConfirmation, t.PermissionDeferred, t.NativePermission, t.RetryFromAgent, t.RetryFromAllowAll = nil, false, "", "", false
-		t.normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+		t.normalizeReadonlyPermission()
 		if _, err := s.previewRolePlan(ctx, *t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -752,7 +753,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		reuseSpace = &callerSpace
 	}
 	dups := s.planDuplicates(ctx, a.Tasks, reuseSpace) // before the plan's own todos exist
-	reuse := reuseHintText("task_plan", s.planReuseHints(ctx, sessionID, a.Tasks))
+	reuse := duphints.ReuseText(duphints.ReusePlan(), s.planReuseHints(ctx, sessionID, a.Tasks))
 	conflictHints := s.planWriteScopeConflicts(ctx, a.Tasks)
 	if len(policyWarnings) > 0 {
 		conflictHints += "\n" + strings.Join(policyWarnings, "\n")
@@ -1611,6 +1612,46 @@ func (s *Service) callerCapabilityCeiling(ctx context.Context, machine, sessionI
 	trusted := (len(assistantEntry) > 0 && assistantEntry[0] && !s.dispatchedAgent(ctx, machine, sessionID)) || s.isMain(ctx, sessionID) || s.supervisionRoleOf(ctx, sessionID).IsLeader() || ok && c.Assistant
 	return permconfirm.CallerCapabilityCeiling(sessionID, resOK, resolved.Capability, resolved.LegacyMode, roErr != nil, readonly, proof.Valid() && proof.Session == sessionID, proof.Class, trusted, c.PermissionMode)
 }
+
+// deriveLaunch fills only the draft. The original arguments remain the replay key.
+func (s *Service) deriveLaunch(ctx context.Context, machine, session, tool string, args json.RawMessage, d *assistantwire.LaunchDraftInput) (caller assistantwire.LaunchCallerInput, bc *proto.BoundaryConstraints, err error) {
+	machine = s.canonical(machine)
+	parent, readonly, err := s.childCaller(ctx, machine, session)
+	if err != nil {
+		return caller, nil, fmt.Errorf("cannot verify the caller's permission limit: %w", err)
+	}
+	proof := devicewire.SourcePermissionFrom(ctx)
+	if proof.Valid() && !proof.Matches(session, tool, args) {
+		return caller, nil, errors.New("permission observation belongs to a different call")
+	}
+	launch, _ := s.resolvedLaunchFor(ctx, machine, session)
+	roleReadonly := false
+	if d.Preset != "" || s.collaborationRolesEnabled(ctx) {
+		_, role, found, err := s.models().RolePolicy(ctx, d.Preset)
+		if err != nil {
+			return caller, nil, err
+		}
+		roleReadonly = found && role.Readonly
+	}
+	bc, cwd := s.sessionBoundaryContext(ctx, machine, session)
+	tier := ""
+	if tool == "dispatch_start" && !bc.Active() {
+		tier = s.settings(ctx).Permissions.SavedTier()
+	}
+	caller, err = permconfirm.ChildDraft(machine, parent, launch, readonly, proof, roleReadonly, tier, d)
+	if err != nil {
+		return caller, nil, err
+	}
+	if bc != nil && len(bc.WritableRoots) > 0 {
+		m, _ := s.machineByName(ctx, machine)
+		if !s.sameMachine(machine, d.Machine) || d.Branch != "" {
+			return caller, nil, errors.New("cannot transfer local writable_roots to another checkout or computer")
+		}
+		bc, err = gates.LaunchBoundary(bc, m.Home, cwd, d.Workdir)
+	}
+	return caller, bc, err
+}
+
 func (s *Service) planCallerCapabilityCeiling(ctx context.Context, machine, sessionID string) int {
 	level, _ := s.callerCapabilityCeiling(ctx, machine, sessionID, true)
 	return dispatchcap.PlanCeilingRank(level)
@@ -1758,8 +1799,8 @@ func (t *PlanTask) checkReplacementParams(params map[string]any) error {
 // Some runtimes omit the native mode. Interrupt a contradictory receipt
 // before publishing the worker. Custody already records late responses.
 func (s *Service) checkStartedPermission(ctx context.Context, t *PlanTask, machine string, sess proto.Session, live bool) error {
-	if t == nil || t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" || dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability) ||
-		permconfirm.MatchesWorkerMode(t.Permission, t.Capability, sess.PermissionMode, live) {
+	if t == nil || !t.spawnedSubagent && (t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" || dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)) ||
+		t.spawnedSubagent && t.Resolved != nil && !s.models().TaskNamesMode(ctx, *t.Resolved, t.Permission, t.Capability, t.Readonly) || permconfirm.MatchesWorkerMode(t.Permission, t.Capability, sess.PermissionMode, live) {
 		return nil
 	}
 	if sess.SessionID != "" {

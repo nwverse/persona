@@ -385,8 +385,6 @@ type Service struct {
 	logf     func(format string, args ...any)
 	// runWorkerOutcome overrides asynchronous outcome startup in tests; nil uses a goroutine.
 	runWorkerOutcome func(func())
-	// runRetry is how long after a failed run the retry goes (0: runRetryDelay; tests shorten it).
-	runRetry time.Duration
 	// taskRetry is how long a task waits before its one retry after a dropped link (0: taskStartRetryDelay; tests
 	// shorten it).
 	taskRetry time.Duration
@@ -1452,7 +1450,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
-	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw}
+	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw, Backfill: devicewire.IsBackfillCall(ctx, wireMethod)}
 	if devicewire.IsSessionStart(p.Method) {
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
 			d := del

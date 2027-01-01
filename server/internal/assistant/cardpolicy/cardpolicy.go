@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // AskUserDecisionClass maps validated ask_user owner arguments to their trusted DecisionClass.
@@ -39,7 +40,7 @@ func AskUserDecisionClass(whyOwner, ownerAction string) proto.DecisionClass {
 // owner. When nobody reviewed it the owner finds it in the app, able to answer, but it never rings the phone; a
 // sign-in link is the owner's to open whatever its scope says.
 func InternalQuestion(ix proto.Interaction) bool {
-	return ix.ToolName == "ask_user" && QuestionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() && !OwnerAuthLinkQuestion(ix)
+	return toolcaps.ForQuestion(ix.ToolName).Ask() && QuestionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() && !OwnerAuthLinkQuestion(ix)
 }
 
 // QuestionOwnerSource reads decision rights at the ask_user source. The metadata is kept in ToolInput so asynchronous
@@ -187,7 +188,7 @@ func DecisionClassCardSource(class proto.DecisionClass) string {
 
 // PushLevelForSource derives a card's push level from its source, category (1..6 for owner decisions), and interaction.
 func PushLevelForSource(source string, cat int, ix proto.Interaction) string {
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		if source == "decision_direction" {
 			var rights struct {
 				WhyOwner string `json:"why_owner"`

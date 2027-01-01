@@ -895,7 +895,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 			protectUpdate(u, &p.Tagging, le)
 			p.Aliases = addUnique(p.Aliases, u.Aliases...)
-			p.Dirs = addUnique(p.Dirs, u.Dirs...)
+			p.Dirs = addProjectDirs(p.Dirs, u.Dirs)
 			if _, err := e.Store.createProjectEntity(p, uu.OpID, uu.replayPayload); err != nil {
 				return "", err
 			}
@@ -964,7 +964,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 		protectUpdate(u, &p.Tagging, le)
 		p.Aliases = addUnique(p.Aliases, u.Aliases...)
-		p.Dirs = addUnique(p.Dirs, u.Dirs...)
+		p.Dirs = addProjectDirs(p.Dirs, u.Dirs)
 		if !keyed {
 			p.People = addUnique(p.People, u.People...)
 			le.linked(&p.Tagging, "people", u.People...)
@@ -1023,6 +1023,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			p.askRewrite()
 		}
 		p.Aliases = removeStrings(p.Aliases, u.RemoveAliases)
+		p.Dirs = removeProjectDirs(p.Dirs, u.RemoveDirs)
 		if keyed {
 			if uu.hasTreeEdit() {
 				tree := treeFields{Parent: p.Parent, Milestones: p.Milestones, LockedFields: p.LockedFields}
@@ -1533,27 +1534,6 @@ func (e *Engine) projectForUpdate(id string, update UserUpdate, now time.Time) (
 		return existing, nil
 	}
 	return &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}, nil
-}
-
-// ProjectsForDir returns the projects whose code directories contain dir on machine (Agents working there).
-func (e *Engine) ProjectsForDir(machine, dir string) []*Project {
-	var out []*Project
-	for _, p := range e.Store.Projects() {
-		if !p.Live() {
-			continue
-		}
-		for _, d := range p.Dirs {
-			m, path, ok := strings.Cut(d, ":")
-			if !ok {
-				m, path = "", d
-			}
-			if (m == "" || m == machine) && (dir == path || strings.HasPrefix(dir, strings.TrimRight(path, "/")+"/")) {
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	return out
 }
 
 // entries names and ranks linked entities (at most 30 chats and 30 people).

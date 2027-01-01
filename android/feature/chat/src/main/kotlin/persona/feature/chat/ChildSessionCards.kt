@@ -213,7 +213,13 @@ internal fun rememberChatChildren(
         if (top != null) sideChildren(folded, key) else childSessions(folded, key, sides = sideFold)
     }
     val sides = remember(folded, key, top, sideFold) { if (sideFold && top == null) sideSessions(folded, key) else emptyList() }
-    val rollup = remember(parent, sides, folded) { if (sideFold && top == null) sideRollup(parent, sides, folded) else SideRollup() }
+    val rollup = remember(parent, sides, folded) {
+        val local = if (sideFold && top == null) sideRollup(parent, sides, folded) else SideRollup()
+        if (persona.core.data.ProjectionAdapters.enabled && sideFold && top == null) {
+            persona.core.data.ProjectionAdapters.sidePanel(parent, folded, sides, local)
+        }
+        local
+    }
     val hasChildren = forceRead || (homeRow?.children?.total ?: 0) > 0 || folded.isNotEmpty()
     val latestParent by rememberUpdatedState(homeRow)
     val latestLocal by rememberUpdatedState(local)

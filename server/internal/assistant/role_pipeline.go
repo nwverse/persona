@@ -398,8 +398,8 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 	if err != nil {
 		return resolved, nil, err
 	}
-	if d.ReadonlyWork { // its message says so; a role that is only limited to plan is not told, so nothing loosens it
-		resolved = rolepipeline.TaskReadonlyMode(resolved, func() bool { return s.ownerApprovedTodo(ctx, t) }, func() string { return s.followupReadonlyMode(ctx, t) })
+	if d.ReadonlyWork {
+		resolved = rolepipeline.TaskReadonlyMode(resolved, func() bool { return s.ownerApprovedTodo(ctx, t) }, func() string { return "" })
 	}
 	tp := agentdelivery.CopyOrZero(pick)
 	if err := rolepipeline.CheckResolvedWorker(d, &resolved, fit.SupportsPermissionMode, permconfirm.ErrExecutionPermissionChanged, func() error {

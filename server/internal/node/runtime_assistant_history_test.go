@@ -38,7 +38,7 @@ func TestRuntimeAssistantHistorySurvivesRediscovery(t *testing.T) {
 		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "runtime snapshot", func() bool { return len(n.runtimes.appendSessions(nil)) == len(rows) })
+		waitFor(t, "runtime snapshot", func() bool { return len(n.runtimes.AppendSessions(nil)) == len(rows) })
 	}
 	check := func() {
 		t.Helper()
@@ -85,7 +85,7 @@ func TestRuntimeAssistantHistorySurvivesRediscovery(t *testing.T) {
 	if err := host.conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime disconnected", func() bool { return n.runtimes.ownerOf("assistant-session") == nil })
+	waitFor(t, "runtime disconnected", func() bool { return n.runtimes.OwnerOf("assistant-session") == nil })
 	host = dialRuntime(t, n, hello)
 	publish(host)
 	check()

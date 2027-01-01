@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -21,6 +22,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -78,12 +81,12 @@ func (n *Node) sessionListIncomplete(pass *listRound, recordLog bool) bool {
 
 func (n *Node) sessionListIncompleteWithWriters(pass *listRound, recordLog, writersIncomplete bool) bool {
 	unavailableHomes := 0
-	var snap runtimeListSnapshot
+	var snap runtimeowner.ListSnapshot
 	if pass != nil {
 		unavailableHomes = pass.codex.missingHomes()
 		snap = pass.runtimeSnap
 	}
-	unlistedName, unlistedRuntime := n.runtimes.incompleteSince(snap)
+	unlistedName, unlistedRuntime := n.runtimes.IncompleteSince(snap)
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
@@ -167,18 +170,18 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// Runtimes (runtimes.go): listed as they say, appended straight into the list and dropped there when already seen.
 	from := len(out)
 	if pass != nil {
-		out, pass.runtimeSnap = n.runtimes.appendSessionsWithState(out)
+		out, pass.runtimeSnap = n.runtimes.AppendSessionsWithState(out)
 	} else {
-		out = n.runtimes.appendSessions(out)
+		out = n.runtimes.AppendSessions(out)
 	}
 	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agy_desktop_pids.go)
 	if pass != nil {
-		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
+		pass.runtimes = n.runtimes.CodexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
-	agyClaims := n.runtimes.agyConversations() // conversations that are Antigravity CLI runs here: listed once (runtimeagy.go)
-	var agyCompanion map[string]agyCompanionRow
+	agyClaims := n.runtimes.AgyConversations() // conversations that are Antigravity CLI runs here: listed once (runtimeagy.go)
+	var agyCompanion map[string]runtimewire.AgyCompanionRow
 	if len(agyClaims) > 0 {
-		agyCompanion = n.runtimes.agyCompanionRows()
+		agyCompanion = n.runtimes.AgyCompanionRows()
 	}
 	peak := len(out)
 	j := from
@@ -222,7 +225,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 						rowIDs[out[k].SessionID] = true
 					}
 				}
-				aliases := n.aliasesOf(s.SessionID, t, n.runtimes.earlierOf(s.SessionID), func(id string) bool { return rowIDs[id] })
+				aliases := n.aliasesOf(s.SessionID, t, n.runtimes.EarlierOf(s.SessionID), func(id string) bool { return rowIDs[id] })
 				for _, a := range aliases {
 					seen[a] = true
 				}
@@ -294,8 +297,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	out = append(out, n.ompOfflineRows(seen)...)
 	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
 	// and the ones a Cursor pane runs are seen already.
-	n.cursorPanes.SetLinked(linkedCursorPanes(rows))
-	out = append(out, n.cursorOfflineRows(seen)...)
+	n.cursor.SetLinkedPanes(linkedCursorPanes(rows))
+	out = append(out, n.cursor.OfflineRows(n.home, seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
 		n.markStoppedIn(&out[i], pass) // read-only (stopped.go, #4754)
@@ -393,7 +396,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	}
 	for i := range out {
 		s := &out[i]
-		if s.Capabilities != nil && s.Capabilities.IdleCompactIfFull && !n.eligibleAgyCompact(n.runtimes.ownerOf(s.SessionID), *s) {
+		if s.Capabilities != nil && s.Capabilities.IdleCompactIfFull && !n.eligibleAgyCompact(n.runtimes.OwnerOf(s.SessionID), *s) {
 			caps := *s.Capabilities // runtime rows share immutable capabilities
 			caps.IdleCompactIfFull = false
 			s.Capabilities = &caps
@@ -599,10 +602,10 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 		s.Compaction = st.Compaction()
 		s.SetEngineHistory(st.EngineHistory()) // sessionexec/switchflow/move.go
 	}
-	pc, _ := n.ccPlugins.compaction(s.SessionID)
-	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, ccPluginCompactionTTL, func() { n.ccPlugins.endCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
+	pc, _ := n.ccPlugins.Compaction(s.SessionID)
+	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
 	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
-	n.decorateAssistantExitError(s)
+	n.processes.DecorateExitError(s)
 	if hasState && st.TaskExecution() {
 		classifyTaskTurnFailure(s)
 	}
@@ -803,52 +806,18 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 	return revs
 }
 
-var (
-	sessionGateLogEvery = 30 * time.Second
-	sessionGateWarnAt   = 30 * time.Second
-)
-
-func (n *Node) sessionGateReason() string {
-	switch {
-	case n.sessionListingPending.Load():
-		return "sessionListingPending"
-	case n.botmuxPending():
-		return "botmuxPending"
-	case n.personaStartedSessionsOnly.Load() && n.state.IsLoading():
-		return "persona_state_loading"
-	default:
-		return "gate_closed"
-	}
-}
-
 func (n *Node) noteSessionGateDrop(source string) {
 	now := time.Now()
-	reason := n.sessionGateReason()
-	n.mu.Lock()
-	if n.gateClosedSince.IsZero() {
-		n.gateClosedSince = now
+	reason := "gate_closed"
+	switch {
+	case n.sessionListingPending.Load():
+		reason = "sessionListingPending"
+	case n.botmuxPending():
+		reason = "botmuxPending"
+	case n.personaStartedSessionsOnly.Load() && n.state.IsLoading():
+		reason = "persona_state_loading"
 	}
-	n.gateDropCount++
-	if !n.gateDropLogAt.IsZero() && now.Sub(n.gateDropLogAt) < sessionGateLogEvery {
-		n.mu.Unlock()
-		return
-	}
-	dropped := n.gateDropCount
-	closedFor := now.Sub(n.gateClosedSince)
-	n.gateDropCount = 0
-	n.gateDropLogAt = now
-	n.gateLoggedDrop = true
-	n.mu.Unlock()
-	if n.logger == nil {
-		return
-	}
-	if closedFor >= sessionGateWarnAt {
-		n.logger.Printf("WARNING: session list publish blocked for %s (%s; source=%s, dropped=%d): hub cache may lag until node.configure or sessions.list opens the gate",
-			closedFor.Round(time.Millisecond), reason, source, dropped)
-		return
-	}
-	n.logger.Printf("session list publish deferred while gate pending (%s; source=%s, dropped=%d, closed=%s)",
-		reason, source, dropped, closedFor.Round(time.Millisecond))
+	n.listingDrops.Drop(now, source, reason, n.logger)
 }
 
 func (n *Node) canPublishSessionList() bool {
@@ -860,16 +829,8 @@ func (n *Node) sessionConfigReceived() {
 		if n.sessionConfigReady != nil {
 			close(n.sessionConfigReady)
 		}
-		n.mu.Lock()
-		logged := n.gateLoggedDrop
-		closedFor := time.Since(n.gateClosedSince)
-		dropped := n.gateDropCount
-		n.gateLoggedDrop = false
-		n.gateDropCount = 0
-		n.mu.Unlock()
-		if logged && n.logger != nil {
-			n.logger.Printf("session list gate opened after %s (suppressed=%d)", closedFor.Round(time.Millisecond), dropped)
-		}
+		n.listingDrops.Open(time.Now(), n.logger)
+
 	}
 }
 
@@ -967,15 +928,13 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 }
 
 func (n *Node) agyRuntimeSubagentStopped(s *proto.Session, conversation string) bool {
-	h := n.runtimes.ownerOf(s.SessionID)
+	h := n.runtimes.OwnerOf(s.SessionID)
 	localAgy := localAgyCompactionRuntime(h)
 	var active, known, lockFreeOrMissing bool
 	if localAgy && !agyStopped(s.Status) && !s.Starting && !isAgyDesktopRow(*s) {
-		h.mu.Lock()
-		active, known = h.agyACPActive[s.SessionID]
-		h.mu.Unlock()
+		active, known = h.ACPActive(s.SessionID)
 		if known && !active {
-			root := h.agyDataDir()
+			root := h.AgyDataDir()
 			if !agyHasConversation(root, conversation) {
 				root = n.agyRootKnownFor(conversation)
 			}

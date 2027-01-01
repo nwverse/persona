@@ -293,30 +293,29 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+				{"action": "set", "key": "assistant.start_requested_tasks", "value": false},
 				{"action": "set", "key": "assistant.leader_acceptance_prompt", "value": guidance},
 				{"action": "set", "key": "assistant.max_rework_rounds", "value": 4},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "Work Box", "directory": "~/projects/demo/"}},
 				{"action": "remove", "key": "tasks.trust", "value": map[string]any{"machine": "RETIRED-NODE", "directory": "/srv/old/app/"}},
 			},
-			"reason":     "Use prompt-only read-only tasks and update workspace trust",
-			"user_quote": "switch read-only tasks to prompt and update trust list",
+			"reason":     "Disable direct start and update workspace trust",
+			"user_quote": "disable direct start and update trust list",
 		})
 	}()
 
 	card := awaitBatchCard(t, hub)
-	if card.ToolName != "persona_settings" || card.DecisionClass != proto.DecisionInPerson {
+	if card.ToolName != "persona_settings" || card.DecisionClass != proto.DecisionDirection {
 		t.Fatalf("unexpected card metadata: tool=%q class=%q", card.ToolName, card.DecisionClass)
 	}
 	for _, want := range []string{
 		"Apply 5 setting changes:",
 		"1. ", "2. ", "3. ", "4. ", "5. ",
-		"sandbox → prompt",
 		guidance,
 		"Work Box", "/srv/dev/projects/demo",
 		"retired-node", "/srv/old/app",
-		"Use prompt-only read-only tasks and update workspace trust",
-		"switch read-only tasks to prompt and update trust list",
+		"Disable direct start and update workspace trust",
+		"disable direct start and update trust list",
 	} {
 		if !strings.Contains(card.Summary, want) {
 			t.Errorf("batch card summary missing %q:\n%s", want, card.Summary)
@@ -351,7 +350,7 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 		key  string
 		want string
 	}{
-		{"assistant.readonly_mode", "prompt"},
+		{"assistant.start_requested_tasks", "false"},
 		{"assistant.leader_acceptance_prompt", guidance},
 		{"assistant.max_rework_rounds", "4"},
 	} {
@@ -445,7 +444,7 @@ func TestPersonaSettingsBatchPartialFailureRejectsAll(t *testing.T) {
 	)
 	s := newBatchService(t, hub, store)
 
-	validFirst := map[string]any{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"}
+	validFirst := map[string]any{"action": "set", "key": "assistant.start_requested_tasks", "value": false}
 	cases := []struct {
 		name      string
 		sessionID string
@@ -458,7 +457,7 @@ func TestPersonaSettingsBatchPartialFailureRejectsAll(t *testing.T) {
 		{"missing offline trust remove", "main-session", map[string]any{"action": "remove", "key": "tasks.trust", "value": map[string]any{"machine": "retired", "directory": "/srv/old/missing"}}},
 		{"unknown non-managed setting", "main-session", map[string]any{"action": "set", "key": "inbox.rules", "value": "x"}},
 		{"non-main standing authorizations", "side-session", map[string]any{"action": "set", "key": "assistant.standing_authorizations", "value": map[string]any{"revision": 0, "authorizations": []any{}}}},
-		{"conflicting duplicate key", "main-session", map[string]any{"action": "set", "key": "assistant.readonly_mode", "value": "sandbox"}},
+		{"conflicting duplicate key", "main-session", map[string]any{"action": "set", "key": "assistant.start_requested_tasks", "value": true}},
 	}
 
 	for _, tc := range cases {
@@ -468,9 +467,9 @@ func TestPersonaSettingsBatchPartialFailureRejectsAll(t *testing.T) {
 		if !res.IsError || hub.pendingCardCount() != 0 {
 			t.Fatalf("%s: expected error and 0 cards, got res=%+v cards=%d", tc.name, res, hub.pendingCardCount())
 		}
-		got := callSettingsTool(ctx, s, "main-session", map[string]any{"action": "get", "key": "assistant.readonly_mode"})
-		if got.Content[0].Text != "sandbox" {
-			t.Fatalf("%s: partial write leaked! readonly_mode=%q", tc.name, got.Content[0].Text)
+		got := callSettingsTool(ctx, s, "main-session", map[string]any{"action": "get", "key": "assistant.start_requested_tasks"})
+		if got.Content[0].Text != "true" {
+			t.Fatalf("%s: partial write leaked! start_requested_tasks=%q", tc.name, got.Content[0].Text)
 		}
 	}
 
@@ -503,7 +502,7 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+				{"action": "set", "key": "assistant.start_requested_tasks", "value": false},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "box", "directory": "~/repo"}},
 			},
 		})
@@ -514,8 +513,8 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content[0].Text, "declined") {
 		t.Fatalf("declined batch result = %+v", res)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "sandbox" {
-		t.Fatalf("declined batch changed readonly_mode: %q", got.Content[0].Text)
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.start_requested_tasks"}); got.Content[0].Text != "true" {
+		t.Fatalf("declined batch changed start_requested_tasks: %q", got.Content[0].Text)
 	}
 	if got := readStoredTrust(t, store); !slices.Equal(got, []string{"retired|/srv/old/app|edit"}) {
 		t.Fatalf("declined batch changed tasks.trust: %v", got)
@@ -526,7 +525,7 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+				{"action": "set", "key": "assistant.start_requested_tasks", "value": false},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "box", "directory": "~/repo"}},
 			},
 		})
@@ -540,8 +539,8 @@ func TestPersonaSettingsBatchDeclineAndStaleAtomicity(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content[0].Text, "fresh approval") {
 		t.Fatalf("expected stale fresh-approval message, got %+v", res)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "sandbox" {
-		t.Fatalf("stale batch partially wrote readonly_mode: %q", got.Content[0].Text)
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.start_requested_tasks"}); got.Content[0].Text != "true" {
+		t.Fatalf("stale batch partially wrote start_requested_tasks: %q", got.Content[0].Text)
 	}
 	if got := readStoredTrust(t, store); slices.Contains(got, "box|/srv/dev/repo|edit") {
 		t.Fatalf("stale batch partially wrote tasks.trust: %v", got)
@@ -672,7 +671,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+				{"action": "set", "key": "assistant.start_requested_tasks", "value": false},
 				{"action": "add", "key": "tasks.trust", "value": map[string]any{"machine": "box", "directory": "~/app"}},
 			},
 		})
@@ -692,8 +691,8 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	if stateAfter, _, _, _, _, _ := store.GetPreparedApproval(ctx, card.ID); stateAfter != db.PreparedApprovalCompleted {
 		t.Fatalf("durable batch approval final state = %q, want %q", stateAfter, db.PreparedApprovalCompleted)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "prompt" {
-		t.Fatalf("durable batch did not apply readonly_mode: %+v", got)
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.start_requested_tasks"}); got.Content[0].Text != "false" {
+		t.Fatalf("durable batch did not apply start_requested_tasks: %+v", got)
 	}
 	if got := readStoredTrust(t, store.MemStore); !slices.Equal(got, []string{"box|/srv/dev/app|edit"}) {
 		t.Fatalf("durable batch did not apply tasks.trust: %v", got)
@@ -704,8 +703,8 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	go func() {
 		doneSingle <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"action": "set",
-			"key":    "assistant.readonly_mode",
-			"value":  "sandbox",
+			"key":    "assistant.start_requested_tasks",
+			"value":  true,
 		})
 	}()
 	singleCard := awaitBatchCard(t, hub)
@@ -714,7 +713,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	if singleRes.IsError {
 		t.Fatalf("single-key set failed: %+v", singleRes)
 	}
-	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.readonly_mode"}); got.Content[0].Text != "sandbox" {
+	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.start_requested_tasks"}); got.Content[0].Text != "true" {
 		t.Fatalf("single-key set did not apply: %+v", got)
 	}
 
@@ -729,7 +728,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 				"input": map[string]any{
 					"action": "batch",
 					"changes": []map[string]any{
-						{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+						{"action": "set", "key": "assistant.start_requested_tasks", "value": false},
 					},
 				},
 			},
@@ -904,7 +903,7 @@ func TestPersonaSettingsBatchNotes(t *testing.T) {
 			go func() {
 				done <- callSettingsTool(ctx, s, "c1", json.RawMessage(`{"action":"batch","changes":[
 				{"action":"set","key":"assistant.notes","value":"  new notes  "},
-				{"action":"set","key":"assistant.readonly_mode","value":"prompt"}]}`))
+				{"action":"set","key":"assistant.start_requested_tasks","value":false}]}`))
 			}()
 			var card proto.Interaction
 			select {
@@ -927,12 +926,13 @@ func TestPersonaSettingsBatchNotes(t *testing.T) {
 			got := <-done
 			var saved assistant.Settings
 			revs, err := st.SettingsWithRevisions(ctx, map[string]any{"assistant": &saved})
-			wantNotes, wantMode, wantText := "new notes", "prompt", "Applied 2 setting changes"
+			wantNotes, wantStart, wantText := "new notes", false, "Applied 2 setting changes"
 			if stale {
-				wantNotes, wantMode, wantText = "concurrent", "sandbox", "fresh approval"
+				wantNotes, wantStart, wantText = "concurrent", true, "fresh approval"
 			}
-			if err != nil || revs["assistant"] != 1 || saved.Notes == nil || *saved.Notes != wantNotes || saved.Permissions.Readonly() != wantMode || !strings.Contains(toolResultText(got), wantText) {
-				t.Fatalf("notes=%v mode=%q revs=%v err=%v result=%s", saved.Notes, saved.Permissions.Readonly(), revs, err, toolResultText(got))
+			gotStart := saved.StartRequestedTasks == nil || *saved.StartRequestedTasks
+			if err != nil || revs["assistant"] != 1 || saved.Notes == nil || *saved.Notes != wantNotes || gotStart != wantStart || !strings.Contains(toolResultText(got), wantText) {
+				t.Fatalf("notes=%v start_requested_tasks=%v revs=%v err=%v result=%s", saved.Notes, gotStart, revs, err, toolResultText(got))
 			}
 		})
 	}
@@ -954,7 +954,7 @@ func TestPersonaSettingsBatchChatRelay(t *testing.T) {
 			go func() {
 				done <- callSettingsTool(ctx, s, "c1", json.RawMessage(`{"action":"batch","changes":[
 				{"action":"set","key":"assistant.chat_reply_relay","value":false},
-				{"action":"set","key":"assistant.readonly_mode","value":"prompt"}]}`))
+				{"action":"set","key":"assistant.start_requested_tasks","value":false}]}`))
 			}()
 			card := awaitBatchCard(t, h)
 			if conflict {

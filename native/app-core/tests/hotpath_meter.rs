@@ -98,7 +98,8 @@ pub(super) fn bench(name: &str, n: usize, mut sample: impl FnMut(usize, &mut Met
         calls: 0,
         bytes: 0,
     };
-    for (pass, count) in [(Pass::Warm, 100), (Pass::Time, n), (Pass::Count, n)] {
+    // Real disk batches use fewer samples than the in-memory projections.
+    for (pass, count) in [(Pass::Warm, n.min(100)), (Pass::Time, n), (Pass::Count, n)] {
         meter.pass = pass;
         for i in 0..count {
             sample(i, &mut meter);

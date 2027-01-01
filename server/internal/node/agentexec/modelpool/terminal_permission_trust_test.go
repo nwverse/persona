@@ -2,35 +2,26 @@ package modelpool
 
 import (
 	"context"
-	"errors"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
-// trustDialogPortFake implements only the TerminalPort methods terminalDialog
-// touches; the embedded interface stays nil and is never called on this path.
+// trustDialogPortFake implements only the TerminalPaneHost and
+// TerminalSessionGate methods terminalDialog touches; the embedded interfaces
+// stay nil and are never called on this path.
 type trustDialogPortFake struct {
-	TerminalPort
-	paneText   string
-	awaiting   bool
-	refused    bool
-	refusalErr error
+	TerminalPaneHost
+	TerminalSessionGate
+	paneText string
+	awaiting bool
 }
 
 func (f *trustDialogPortFake) ReadPane(context.Context, string, string, int) (string, error) {
 	return f.paneText, nil
 }
 
-func (f *trustDialogPortFake) PaneGone(error) bool { return false }
-
 func (f *trustDialogPortFake) AwaitingInput(string) bool { return f.awaiting }
-
-func (f *trustDialogPortFake) DialogRefusal(string) error {
-	f.refused = true
-	if f.refusalErr != nil {
-		return f.refusalErr
-	}
-	return errors.New("dialog open")
-}
 
 // TestTerminalDialogTrustPhraseInTranscriptDoesNotRefuse pins the P2 follow-up
 // to #39730: a live working session whose visible output merely quotes the
@@ -46,13 +37,10 @@ func TestTerminalDialogTrustPhraseInTranscriptDoesNotRefuse(t *testing.T) {
 	}
 	for _, text := range transcripts {
 		p := &trustDialogPortFake{paneText: text}
-		edits := NewTerminalEdits(p, nil, &TerminalPicks{}, 0)
+		edits := NewTerminalEdits(p, p, nil, nil, nil, &TerminalPicks{}, nil, nil, nil, 0)
 		held, err := edits.terminalDialog(context.Background(), "s1", "p1")
 		if err != nil {
 			t.Fatalf("transcript %q: terminalDialog returned error %v, want nil (no DialogRefusal)", text, err)
-		}
-		if p.refused {
-			t.Fatalf("transcript %q: DialogRefusal was called for phrase-only output", text)
 		}
 		if held {
 			t.Fatalf("transcript %q: terminalDialog held=true, want false for plain working output", text)
@@ -73,16 +61,16 @@ func TestTerminalDialogRealTrustPromptStillRefused(t *testing.T) {
 	}
 	for _, text := range prompts {
 		p := &trustDialogPortFake{paneText: text}
-		edits := NewTerminalEdits(p, nil, &TerminalPicks{}, 0)
+		edits := NewTerminalEdits(p, p, nil, nil, nil, &TerminalPicks{}, nil, nil, nil, 0)
 		held, err := edits.terminalDialog(context.Background(), "s1", "p1")
 		if err == nil {
 			t.Fatalf("prompt %q: terminalDialog returned no error, want DialogRefusal", text)
 		}
+		if editErrorCode(err) != screen.DialogOpen {
+			t.Fatalf("prompt %q: error code = %q, want %q (%v)", text, editErrorCode(err), screen.DialogOpen, err)
+		}
 		if held {
 			t.Fatalf("prompt %q: terminalDialog held=true with error, want false", text)
-		}
-		if !p.refused {
-			t.Fatalf("prompt %q: DialogRefusal was not called for a rendered trust prompt", text)
 		}
 	}
 }
@@ -95,13 +83,10 @@ func TestTerminalDialogHalfDrawnTrustFrameNotRefusedWithoutCursor(t *testing.T) 
 	text := "Trust this repository?\n/home/alice/work/my-repo\n\n" +
 		"  No, exit\n  Yes, I trust this repository\n"
 	p := &trustDialogPortFake{paneText: text}
-	edits := NewTerminalEdits(p, nil, &TerminalPicks{}, 0)
+	edits := NewTerminalEdits(p, p, nil, nil, nil, &TerminalPicks{}, nil, nil, nil, 0)
 	held, err := edits.terminalDialog(context.Background(), "s1", "p1")
 	if err != nil {
 		t.Fatalf("half-drawn frame: unexpected refusal error %v", err)
-	}
-	if p.refused {
-		t.Fatal("half-drawn frame: DialogRefusal called without a locatable cursor")
 	}
 	if held {
 		t.Fatal("half-drawn frame: held=true, want false")

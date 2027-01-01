@@ -478,8 +478,6 @@ type fakeCodexCommandDeps struct {
 	gotModel string
 }
 
-func (f *fakeCodexCommandDeps) BaseEnv() []string                    { return nil }
-func (f *fakeCodexCommandDeps) ClearEnv(env, _ []string) []string    { return env }
 func (f *fakeCodexCommandDeps) NodeDir() string                      { return "/tmp/node" }
 func (f *fakeCodexCommandDeps) LauncherForScript(name string) string { return name }
 func (f *fakeCodexCommandDeps) ManagedLauncher(name string) (proto.ManagedLauncher, bool) {
@@ -497,15 +495,8 @@ func (f *fakeCodexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args [
 	}
 	return append(prefix, args...)
 }
-func (f *fakeCodexCommandDeps) EnvClearFor(proto.ManagedLauncher) []string                 { return nil }
-func (f *fakeCodexCommandDeps) OtherSpelling(string) []string                              { return nil }
-func (f *fakeCodexCommandDeps) ShellEnvCarriers([]string) ([]string, []string)             { return nil, nil }
-func (f *fakeCodexCommandDeps) ShellFlag(string) string                                    { return "-c" }
-func (f *fakeCodexCommandDeps) WithOpGuardEnv(env []string, _ string) []string             { return env }
-func (f *fakeCodexCommandDeps) PowerShellCodexCommand(c string, _ []string, _ bool) string { return c }
-func (f *fakeCodexCommandDeps) PowerShellProcessScript(c string) string                    { return c }
-func (f *fakeCodexCommandDeps) PowerShellManagedEnvironment([]string) string               { return "" }
-func (f *fakeCodexCommandDeps) AppServerScript(name string) string                         { return name }
+func (f *fakeCodexCommandDeps) ShellFlag(string) string            { return "-c" }
+func (f *fakeCodexCommandDeps) AppServerScript(name string) string { return name }
 
 func TestCodexAssistantCommandPicksCatalogDefault(t *testing.T) {
 	provider := proto.ManagedLauncher{

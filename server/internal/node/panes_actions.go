@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,7 +48,7 @@ func (n *Node) listedPane(ctx context.Context, pane string) (host.Agent, error) 
 // hold the sessions of several apps (folderspace.go): a client that takes the space's kind from one of its sessions
 // (claude_desktop, codex_app, a runtime's) still means the terminal workspace the space is.
 func spaceHostKind(kind string) string {
-	if _, engine := engineRuntimes[kind]; engine || slices.Contains(host.Kinds, kind) {
+	if engine := runtimeowner.IsEngine(kind); engine || slices.Contains(host.Kinds, kind) {
 		return kind
 	}
 	return ""

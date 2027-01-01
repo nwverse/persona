@@ -3,7 +3,6 @@ package agymodels
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,9 +12,8 @@ import (
 )
 
 func TestModelRunAgyColdOptionalEffortRetry(t *testing.T) {
-	if _, err := exec.LookPath("zsh"); err != nil {
-		t.Skip("no zsh")
-	}
+	skipPOSIXOnWindows(t, "agy cold runs a POSIX shell launcher")
+	shell, rcName, rcEnvVar := fixtureLoginShell(t)
 	home := t.TempDir()
 	binDir := filepath.Join(home, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -51,12 +49,16 @@ printf '\n'
 	if err := os.WriteFile(fakeAgyBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
+	rcPath := filepath.Join(home, rcName)
+	if err := os.WriteFile(rcPath, []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("SHELL", shell)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	if rcEnvVar != "" {
+		t.Setenv(rcEnvVar, rcPath)
+	}
 
 	n := newTestNode(home)
 	n.host.bin = fakeAgyBin

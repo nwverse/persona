@@ -217,8 +217,7 @@ func (s *settingStore) writePresetProfile(ctx context.Context, edit settings.Pro
 
 func presetProfileField(key string) (string, bool) {
 	switch assistantwire.OnboardPresetKey(key) {
-	case assistantwire.OnboardPresetKeyReadOnlyMode,
-		assistantwire.OnboardPresetKeyWorkspacePreference,
+	case assistantwire.OnboardPresetKeyWorkspacePreference,
 		assistantwire.OnboardPresetKeySupervisionMode,
 		assistantwire.OnboardPresetKeyAutopullIdle:
 		return strings.TrimPrefix(key, "assistant."), true

@@ -1069,9 +1069,9 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		h.dropRevokedToken(from, a.Hash)
 		out = map[string]any{}
 	case extwire.HubMachinesPairLink:
-		out, err = h.hubMachinesPairLink(ctx, from, a.Extension, a.Request)
+		out, err = h.enrollment().PairLink(ctx, extensionPairing{h}, from, a.Extension, a.Request)
 	case extwire.HubMachinesStatus:
-		out, err = h.hubMachinesStatus(from, a.Request)
+		out, err = h.enrollment().Status(from, a.Request)
 	case extwire.HubViewLinkMint:
 		out, err = h.hubViewLinkMint(ctx, p.Params)
 	case extwire.HubMachinesExec:

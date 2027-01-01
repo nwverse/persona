@@ -235,29 +235,33 @@ func writeStorageHTTPError(w http.ResponseWriter, r *http.Request, err error) {
 	writeExtensionResponseError(w, r, status, code, i18n.Err("extension-storage."+key))
 }
 
-func (h *Manager) displayNameRecovery() *recovery.Handler {
-	backend, _ := h.store.(recovery.Store)
+// mountStorageRecovery mounts composition-root-registered extension recovery routes behind one.
+func (h *Manager) mountStorageRecovery(mux *http.ServeMux, one func(func(http.ResponseWriter, *http.Request, *extensions, *extension.Extension)) http.HandlerFunc) {
 	var registry recovery.Registry
 	if h.extensions != nil && h.extensions.reg != nil {
 		registry = h.extensions.reg
 	}
-	return recovery.NewHandler(mailID, backend, registry, h.withMailNameRuntime)
+	recovery.Mount(mux, func(next http.HandlerFunc) http.HandlerFunc {
+		return one(func(w http.ResponseWriter, r *http.Request, _ *extensions, _ *extension.Extension) { next(w, r) })
+	}, h.store, registry, h.WithExtensionStopped)
 }
 
-func (h *Manager) withMailNameRuntime(ctx context.Context, restore func() error) error {
+// WithExtensionStopped stops the named extension process around a durable storage mutation and
+// rebuilds only the process that was running; the manager interprets no extension-specific data.
+func (h *Manager) WithExtensionStopped(ctx context.Context, id string, restore func() error) error {
 	ps := h.extensions
 	ps.packageMu.Lock()
 	defer ps.packageMu.Unlock()
-	current := ps.runtimeAt(mailID)
+	current := ps.runtimeAt(id)
 	hadProcess := current != nil && current.proc != nil
 	if hadProcess {
-		ps.finishBeforeRestart(ctx, mailID, current)
+		ps.finishBeforeRestart(ctx, id, current)
 	}
-	unlockRuntime := ps.lockRuntime(mailID)
+	unlockRuntime := ps.lockRuntime(id)
 	defer unlockRuntime()
-	current = ps.runtimeAt(mailID)
+	current = ps.runtimeAt(id)
 	hadProcess = current != nil && current.proc != nil
-	ch := h.connectorChange(mailID)
+	ch := h.connectorChange(id)
 	ch.mu.Lock()
 	if hadProcess {
 		current.stop()
@@ -266,8 +270,8 @@ func (h *Manager) withMailNameRuntime(ctx context.Context, restore func() error)
 	ch.mu.Unlock()
 	if hadProcess {
 		// The runtime lock excludes a newer runtime. Rebuild only the process we stopped; a previously absent or
-		// inactive Mail installation stays inactive until its normal sign-in/enable flow starts it.
-		ps.applyRuntime(ps.storageRuntimeContext(), mailID, nil)
+		// inactive installation stays inactive until its normal sign-in/enable flow starts it.
+		ps.applyRuntime(ps.storageRuntimeContext(), id, nil)
 	}
 	return err
 }

@@ -15,16 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// LauncherReadonlyCompatible reports whether a launcher entry can safely run an enforced read-only task.
+// LauncherReadonlyCompatible reports whether a launcher entry can run a read-only task.
+// Hard read-only enforcement is retired; every non-external launcher is eligible with prompt constraints.
 func LauncherReadonlyCompatible(l assistantwire.ConfiguredLauncher) bool {
-	if l.ReadonlyUnsupported || isExternalAdapterLauncher(l.Launcher) {
-		return false
-	}
-	agent := cmp.Or(l.AgentType, namedAgent(l.Name, l.Agent), "claude")
-	if ReplacementReadonlyCompatible(l.Name, agent, l.Source) && (agent == "claude" || agent == "codex") {
-		return true
-	}
-	return enforcesReadonlyLauncher(l.Name, agent, l.Source, l.EnforceReadonly, l.ReadonlyUnsupported)
+	return !isExternalAdapterLauncher(l.Launcher)
 }
 
 func mergeConfiguredLaunchers(list []proto.Launcher, overrides []assistantwire.ConfiguredLauncher) []proto.Launcher {

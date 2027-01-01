@@ -33,15 +33,15 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 	for _, r := range n.Assistants().PIDRoots() {
 		roots.AddProcess(r)
 	}
-	n.cursor.roots.CollectCallerRoots(n.cursorACPEnabled(), func(pid int, sid, cwd, start string) {
+	n.cursor.CollectCallerRoots(n.cursorACPEnabled(), func(pid int, sid, cwd, start string) {
 		if start == "" || procStartMarkOf(pid) == start {
 			roots.PutIfAbsent(pid, sid, cwd)
 		}
 	})
-	for _, w := range n.runtimes.allAssistantWorkers() {
-		lineageOK := slices.Contains(pids, w.pid) && w.identity().Valid(parentPID)
-		bound := !w.closed && !w.revoked && lineageOK && n.assistantCallers().RuntimeWorkerBoundToSession(w.host, w.session)
-		roots.AddRuntimeWorker(w.pid, w.session, lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.session) })
+	for _, w := range n.runtimes.AllAssistantWorkers() {
+		lineageOK := slices.Contains(pids, w.PID()) && w.Identity().Valid(parentPID)
+		bound := !w.Closed() && !w.Revoked() && lineageOK && n.assistantCallers().RuntimeWorkerBoundToSession(w.Host(), w.Session())
+		roots.AddRuntimeWorker(w.PID(), w.Session(), lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.Session()) })
 	}
 	return roots.Resolve(pids, session, func(key string) string {
 		return n.canonicalAssistantSession(n.resolveAssistantKey(key))

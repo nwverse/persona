@@ -33,7 +33,7 @@ type busNode struct {
 }
 
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
-	if b.h.isRevokedID(b.id) {
+	if b.h.machineAccess().RevokedID(b.id) {
 		return rpc.NotSent(&rpc.Error{Code: "machine_revoked", Message: "machine is revoked"})
 	}
 	owner := b.h.reg().MachineOwner(b.id)
@@ -56,7 +56,14 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	if err != nil {
 		return rpc.NotSent(err)
 	}
-	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion, ContentTaintAttested: contentTaintAttested(ctx)}
+	p := devicewire.NodeCall{
+		MachineID:            b.id,
+		Method:               method,
+		Params:               raw,
+		StreamVersion:        streamVersion,
+		ContentTaintAttested: contentTaintAttested(ctx),
+		Backfill:             method == "session.items" && devicewire.IsBackfillRead(ctx),
+	}
 	if method == "session.interrupt" {
 		attachNodeCaller(ctx, &p)
 	}

@@ -139,8 +139,8 @@ func (h Host) Report(ctx context.Context, ref Ref, a assistantwire.WorkerReportA
 }
 
 func LaunchParams(params map[string]any, r assistantwire.ResolvedLaunchWire, entry prompts.TaskHandoff, language, title, prompt, extra, cwd, inputID string, criteria []string, boundary *proto.BoundaryConstraints) error {
-	if !r.EnforcesReadonly() {
-		return errors.New("review requires enforced read-only access")
+	if r.Capability != "readonly" {
+		return errors.New("review requires read-only capability")
 	}
 	entry.Readonly, entry.Language = true, language
 	parts := []string{prompt, extra}
@@ -151,7 +151,8 @@ func LaunchParams(params map[string]any, r assistantwire.ResolvedLaunchWire, ent
 		parts = append(parts, prompts.RenderTaskHandoff(entry))
 	}
 	params["prompt"] = prompts.WithReadonlyTaskConstraint(strings.Join(parts, "\n\n"), language, true)
-	params["cwd"], params["tab_name"], params["enforce_readonly"] = cwd, title, true
+	params["cwd"], params["tab_name"] = cwd, title
+	delete(params, "enforce_readonly")
 	params["client_msg_id"] = inputID
 	if boundary != nil {
 		params[proto.ParamBoundaryConstraints] = boundary.Clone()

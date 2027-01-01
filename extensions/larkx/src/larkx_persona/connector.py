@@ -103,6 +103,12 @@ CATCH_UP_MESSAGES = 50
 FEED_SYNC_LIMIT = 500
 # Gaps closed per connection, direct chats first; what is left over is closed on the next one.
 FEED_GAP_CHATS = 100
+FEED_GROUPS_MOST = 20
+FEED_GROUP_NAME_MOST = 100
+FEED_GROUPS_REFRESH_MIN = 60
+FEED_GROUPS_REFRESH_DEFAULT = 300
+FEED_GROUPS_REFRESH_MAX = 3600
+TAG_FEED_GROUP = "feed_group"
 HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MOST = 200
 HISTORY_CHATS_CACHE_SECONDS = 60
@@ -754,6 +760,8 @@ class Connector:
         self._outbound_lock = threading.RLock()
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
+        self.inbox_triage_feed_groups = ()
+        self.inbox_triage_feed_groups_refresh_seconds = FEED_GROUPS_REFRESH_DEFAULT
         self.inbox_exclude_chats = frozenset()
         self.inbox_chat_hints = []
         self.reaction_trigger_hints = []
@@ -847,6 +855,7 @@ class Connector:
         # command sent during a disconnect window still counts as new for the catch-up path.
         self._signed_in_at = 0.0
         self._reaction_failure = None
+        self._unpushed_backoff = {}
         self._recent_history = {}
         self._unreachable = False
         self._last_event = 0.0
@@ -856,6 +865,8 @@ class Connector:
         self._prune_lock = threading.Lock()
         self._mute_lock = threading.Lock()
         self._settle_lock = threading.Lock()
+        self._feed_group_lock = threading.Lock()
+        self._feed_group_state = _empty_feed_group_state()
         self._archived_seq = _parse_int(store.get_meta(META_ARCHIVE_SEQ))
         self._last_archive_at = _parse_float(store.get_meta(META_ARCHIVE_AT))
         self._meta_archive_seq = self._archived_seq
@@ -996,11 +1007,13 @@ class Connector:
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
+            self._feed_group_state = _empty_feed_group_state()
         self._clear_guest_progress()
         if self.messaging and not self.store.get_meta("messaging_owner"):
             self.store.set_meta("messaging_owner", self._account_id)
         self._stop.set()
         self._stop = threading.Event()
+        stop = self._stop
         self._linked.clear()
         self._dirty.set()
         if self.guest_pace is not None:
@@ -1011,8 +1024,13 @@ class Connector:
         self._recover_pending_agent_handovers(account["id"], generation)
         if not self._closed:
             threading.Thread(
-                target=self._listen, args=(self._stop, generation), name="larkx-listen", daemon=True,
+                target=self._listen, args=(stop, generation), name="larkx-listen", daemon=True,
             ).start()
+            if self.inbox_triage_feed_groups:
+                self._start_worker(
+                    lambda: self._feed_group_refresh_loop(stop, generation),
+                    "larkx-feed-groups",
+                )
         self._linked.wait(LINK_WAIT_SECONDS)
 
     def drain(self, params):
@@ -1641,7 +1659,10 @@ class Connector:
                     return
                 if chat.get("kind") == "group":
                     self._record_mute(chat["id"], info)
-                self._fetch_gap(chat["id"], info, generation=generation)
+                if self._fetch_gap(chat["id"], info, generation=generation) and chat.get("kind") == "group":
+                    note_fn = getattr(self.store, "note_unpushed_checked", None)
+                    if note_fn:
+                        note_fn([(chat["id"], time.time(), int(info.get("last_position") or 0))])
             except Exception as e:
                 self._log("catching up failed: %s" % type(e).__name__)
 
@@ -1649,6 +1670,8 @@ class Connector:
         """Populate known conversations from Feishu's feed and close the gaps it shows: chats the store has messages
         of, muted ones included, and unread chats it has nothing of, so a freshly signed-in account sees existing unread
         DMs and mentions right away and a reconnect also brings chats that wrote for the first time while down."""
+        if self.inbox_triage_feed_groups:
+            self._refresh_feed_groups(generation=generation)
         feed_fn = getattr(self.backend, "feed_cards", None)
         if not feed_fn or not self._signed_in or not self._generation_active(generation):
             return
@@ -1665,15 +1688,18 @@ class Connector:
         if valid_chats:
             self.store.upsert_feed_chats(valid_chats, now)
         behind = []
+        checked_unpushed = []
         for item in valid_chats:
             if self._catch_stop.is_set() or not self._generation_active(generation):
                 return
             last_pos = int(item.get("last_position") or 0)
             known = self.store.newest_position(item["id"])
             if last_pos <= known:
+                if item.get("kind") == "group" and known > 0:
+                    checked_unpushed.append((item["id"], now, max(last_pos, known)))
                 continue
             unread = int(item.get("unread") or 0)
-            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats)
+            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or self._is_triage_opted_in(item["id"]))
             if known:
                 behind.append((item, known + 1, last_pos))
             elif unread > 0 and wanted and not item.get("done"):
@@ -1690,6 +1716,13 @@ class Connector:
                     self._ingest_catch_up_message(m, generation=generation)
             except Exception as e:
                 self._log("fetching a gap failed: %s" % type(e).__name__)
+            else:
+                if item.get("kind") == "group":
+                    checked_unpushed.append((item["id"], now, last_pos))
+        if checked_unpushed and not self._catch_stop.is_set() and self._generation_active(generation):
+            note_fn = getattr(self.store, "note_unpushed_checked", None)
+            if note_fn:
+                note_fn(checked_unpushed)
         # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
         # last, and never for a chat that was behind: one whose gap is still open would look complete ever after.
         gaps = {item["id"] for item, _, _ in behind}
@@ -1701,17 +1734,135 @@ class Connector:
         if chats:
             self._dirty.set()
 
+    def _feed_group_refresh_loop(self, stop, generation):
+        """Low-frequency background refresh for personal custom feed groups; never blocks live message handling."""
+        interval = normalize_feed_groups_refresh_seconds(self.inbox_triage_feed_groups_refresh_seconds)
+        while not stop.wait(interval):
+            if self._closed or not self._generation_active(generation):
+                return
+            if not self.inbox_triage_feed_groups:
+                return
+            self._refresh_feed_groups(generation=generation, wait=False)
+
+    def _refresh_feed_groups(self, generation=None, *, wait=True):
+        """Refresh personal feed-group membership via the backend's read-only SDK call.
+
+        Fails closed on errors or incomplete pages: preserves the previous complete snapshot for the same
+        (generation, account) and never widens scope. Account switches discard stale snapshots.
+        When wait=True (connect/reconnect), waits for any in-flight refresh to finish instead of skipping so
+        a new account or reconnect never starts with an empty snapshot until the next poll interval.
+        """
+        wanted = self.inbox_triage_feed_groups
+        if not wanted:
+            with self._lock:
+                self._feed_group_state = _empty_feed_group_state()
+            return False
+        feed_groups_fn = getattr(self.backend, "feed_groups", None)
+        if not feed_groups_fn:
+            return False
+        with self._lock:
+            if not self._signed_in:
+                return False
+            if generation is None:
+                generation = self._account_gen
+            elif self._account_gen != generation:
+                return False
+            account = self._account_id
+        if not account:
+            return False
+        if not self._feed_group_lock.acquire(blocking=wait):
+            return False
+        try:
+            with self._lock:
+                if self._closed or not self._session_is(generation, account):
+                    return False
+            try:
+                result = feed_groups_fn(wanted)
+            except Exception as e:
+                self._log("refreshing personal feed groups failed: %s" % type(e).__name__)
+                with self._lock:
+                    if self._session_is(generation, account):
+                        self._feed_group_state["last_error"] = type(e).__name__
+                return False
+            if not isinstance(result, dict) or result.get("complete") is not True:
+                reason = (result.get("reason") if isinstance(result, dict) else "invalid_result") or "incomplete"
+                self._log("refreshing personal feed groups incomplete: %s" % reason)
+                with self._lock:
+                    if self._session_is(generation, account):
+                        self._feed_group_state["last_error"] = str(reason)
+                return False
+            raw_groups = result.get("groups")
+            if not isinstance(raw_groups, dict):
+                return False
+            group_to_chats = {}
+            chat_map = {}
+            for raw_name, raw_ids in raw_groups.items():
+                gname = str(raw_name or "").strip()
+                if not gname or not isinstance(raw_ids, (set, frozenset, list, tuple)):
+                    continue
+                clean_ids = frozenset(str(cid).strip() for cid in raw_ids if str(cid).strip())
+                group_to_chats[gname] = clean_ids
+                for cid in clean_ids:
+                    chat_map.setdefault(cid, set()).add(gname)
+            chat_to_groups = {cid: tuple(sorted(names)) for cid, names in chat_map.items()}
+            changed = False
+            with self._lock:
+                if not self._session_is(generation, account):
+                    return False
+                prev = self._feed_group_state
+                changed = (prev.get("generation") != generation or prev.get("account") != account
+                           or prev.get("chat_to_groups") != chat_to_groups)
+                self._feed_group_state = {
+                    "generation": generation,
+                    "account": account,
+                    "complete": True,
+                    "group_to_chats": group_to_chats,
+                    "chat_to_groups": chat_to_groups,
+                    "refreshed_at": time.time(),
+                    "last_error": "",
+                }
+            if changed:
+                self._dirty.set()
+            return True
+        finally:
+            self._feed_group_lock.release()
+
+    def _feed_groups_for_chat(self, chat_id):
+        """Return sorted matched personal feed group names for chat_id in the current signed-in session."""
+        cid = str(chat_id or "").strip()
+        if not cid or not self.inbox_triage_feed_groups or self._is_excluded(cid, "group"):
+            return ()
+        with self._lock:
+            if not self._signed_in or not self._account_id:
+                return ()
+            state = self._feed_group_state
+            if (not state.get("complete")
+                    or state.get("generation") != self._account_gen
+                    or state.get("account") != self._account_id):
+                return ()
+            return state.get("chat_to_groups", {}).get(cid, ())
+
+    def _is_triage_opted_in(self, chat_id):
+        """Whether ordinary group messages in chat_id are opted into inbox triage (manual union feed groups, exclude wins)."""
+        cid = str(chat_id or "").strip()
+        if not cid or self._is_excluded(cid, "group"):
+            return False
+        return (cid in self.inbox_triage_chats) or bool(self._feed_groups_for_chat(cid))
+
     def _fetch_gap(self, chat, info, generation=None):
         """Fetches what the store lacks of a chat up to the newest position its chat info reports, the newest
         CATCH_UP_MESSAGES at most. A chat the store has nothing of is left alone: its history is not backfilled."""
-        newest = (info or {}).get("last_position") or 0
+        if self._catch_stop.is_set() or not self._generation_active(generation):
+            return False
+        newest = int((info or {}).get("last_position") or 0)
         known = self.store.newest_position(chat)
-        if known and newest > known:
+        if known > 0 and newest > known:
             first = max(known + 1, newest - CATCH_UP_MESSAGES + 1)
             for m in self.backend.history(chat, list(range(first, newest + 1))):
                 if self._catch_stop.is_set() or not self._generation_active(generation):
-                    return
+                    return False
                 self._ingest_catch_up_message(m, generation=generation)
+        return not self._catch_stop.is_set() and self._generation_active(generation)
 
     def _fetch_unpushed(self, chat, info, generation=None):
         """Closes the gap of a group whose chat info the mute refresh just read. The long connection does not deliver
@@ -1719,9 +1870,10 @@ class Connector:
         on a reconnect over the CATCH_UP_CHATS newest chats, so such a message never reached the store. The refresh
         already holds the newest position, so this costs a request only when something is missing."""
         try:
-            self._fetch_gap(chat, info, generation=generation)
+            return bool(self._fetch_gap(chat, info, generation=generation))
         except Exception as e:
             self._log("fetching unpushed messages failed: %s" % type(e).__name__)
+            return False
 
     def _ingest_catch_up_message(self, m, generation=None):
         """Store one message fetched by feed sync, gap pull or unpushed recovery, and hand over a fresh own /agent
@@ -4520,7 +4672,7 @@ class Connector:
             self.store.mute_chat(chat_id, mute, time.time() if now is None else now)
 
     def _refresh_mutes(self, chats, now=None):
-        """Refreshes stale or unknown group mute states in one bounded batch (or per-chat fallback)."""
+        """Refreshes stale or unknown group mute states and recovers unpushed group messages in one bounded batch."""
         if not self._signed_in or not chats:
             return
         now = time.time() if now is None else now
@@ -4529,7 +4681,8 @@ class Connector:
                 return
             with self._lock:
                 generation = self._account_gen
-            due, seen = [], set()
+                backoff = dict(self._unpushed_backoff)
+            candidates, seen = [], set()
             for chat in chats:
                 if not chat:
                     continue
@@ -4538,44 +4691,138 @@ class Connector:
                     continue
                 seen.add(cid)
                 row = self.store.chat(cid)
-                if row is None or row.get("kind") != "group":
+                if row is None or row.get("kind") != "group" or self._is_excluded(cid, "group"):
                     continue
-                if now - (row.get("checked_at") or 0) >= MUTE_REFRESH_SECONDS:
-                    due.append(row)
+                candidates.append(row)
+            if not candidates:
+                return
+            newest_fn = getattr(self.store, "newest_positions", None)
+            if newest_fn:
+                known_by_chat = newest_fn([r["id"] for r in candidates])
+            elif hasattr(self.store, "newest_position"):
+                known_by_chat = {r["id"]: self.store.newest_position(r["id"]) for r in candidates}
+            else:
+                known_by_chat = {}
+
+            due = []
+            for row in candidates:
+                cid = row["id"]
+                mute_at = float(row.get("checked_at") or 0)
+                unpushed_at = float(row.get("unpushed_checked_at") or 0)
+                known = int(known_by_chat.get(cid) or 0)
+                last_pos = int(row.get("last_position") or 0)
+                checked_pos = int(row.get("unpushed_checked_pos") or 0)
+
+                mute_due = now - mute_at >= MUTE_REFRESH_SECONDS
+                unpushed_due = known > 0 and (now - unpushed_at >= MUTE_REFRESH_SECONDS)
+                lag_due = (
+                    known > 0
+                    and last_pos > known
+                    and last_pos > checked_pos
+                    and now >= backoff.get(cid, 0)
+                )
+                if not (mute_due or unpushed_due or lag_due):
+                    continue
+                if mute_due and unpushed_due:
+                    stale_at = min(mute_at, unpushed_at)
+                elif unpushed_due or lag_due:
+                    stale_at = unpushed_at
+                else:
+                    stale_at = mute_at
+                due.append((row, lag_due, stale_at))
             if not due:
                 return
-            # Unknown states first, then longest-unchecked, breaking ties by newest activity.
-            due.sort(key=lambda r: (r.get("mute") != "unknown", r.get("checked_at") or 0, -(r.get("last_at") or 0)))
-            target_ids = [r["id"] for r in due[:MUTE_REFRESH_MOST]]
+            # Unknown states first, then known unpushed gaps, then longest-unchecked, breaking ties by newest activity.
+            due.sort(key=lambda item: (
+                item[0].get("mute") != "unknown",
+                not item[1],
+                item[2],
+                -(item[0].get("last_at") or 0),
+            ))
+            targets = [item[0] for item in due[:MUTE_REFRESH_MOST]]
+            target_ids = [r["id"] for r in targets]
+            local_last = {r["id"]: int(r.get("last_position") or 0) for r in targets}
+            note_fn = getattr(self.store, "note_unpushed_checked", None)
+
+            def set_backoff(cid):
+                with self._lock:
+                    if self._session_is(generation):
+                        self._unpushed_backoff[cid] = now + MUTE_REFRESH_SECONDS
+
+            def clear_backoff(cid):
+                with self._lock:
+                    if self._session_is(generation):
+                        self._unpushed_backoff.pop(cid, None)
+
             batch_lookup = getattr(self.backend, "chat_infos", None)
             if batch_lookup:
                 try:
                     infos = batch_lookup(target_ids) or {}
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
+                    if not self._generation_active(generation):
+                        return
                     for cid in target_ids:
+                        set_backoff(cid)
                         self.store.mute_chat(cid, "unknown", now)
                     return
+                if not self._generation_active(generation):
+                    return
+                checked_rows = []
                 for cid in target_ids:
-                    mute = (infos.get(cid) or {}).get("mute") or "unknown"
+                    if not self._generation_active(generation):
+                        break
+                    raw_info = infos.get(cid)
+                    info_dict = raw_info if isinstance(raw_info, dict) else {}
+                    mute = info_dict.get("mute") or "unknown"
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                     self.store.mute_chat(cid, mute, now)
-                    self._fetch_unpushed(cid, infos.get(cid), generation=generation)
+                    remote_pos = int(info_dict.get("last_position") or 0)
+                    target_pos = max(local_last.get(cid, 0), remote_pos)
+                    fetch_info = dict(info_dict, last_position=target_pos) if target_pos > remote_pos else raw_info
+                    if self._fetch_unpushed(cid, fetch_info, generation=generation):
+                        clear_backoff(cid)
+                        checked_rows.append((cid, now, target_pos))
+                    elif self._generation_active(generation):
+                        set_backoff(cid)
+                if checked_rows and note_fn and self._generation_active(generation):
+                    note_fn(checked_rows)
                 return
+
+            checked_rows = []
             for cid in target_ids:
+                if not self._generation_active(generation):
+                    break
                 # A failed check is unknown for this cycle and backs off until the next refresh window.
                 mute = "unknown"
                 info = None
+                lookup_ok = False
                 try:
                     info = self.backend.chat_info(cid) or {}
+                    lookup_ok = True
                     mute = info.get("mute") or "unknown"
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
+                if not self._generation_active(generation):
+                    break
                 self.store.mute_chat(cid, mute, now)
-                self._fetch_unpushed(cid, info, generation=generation)
+                if not lookup_ok:
+                    set_backoff(cid)
+                    continue
+                info_dict = info if isinstance(info, dict) else {}
+                remote_pos = int(info_dict.get("last_position") or 0)
+                target_pos = max(local_last.get(cid, 0), remote_pos)
+                fetch_info = dict(info_dict, last_position=target_pos) if target_pos > remote_pos else info
+                if self._fetch_unpushed(cid, fetch_info, generation=generation):
+                    clear_backoff(cid)
+                    checked_rows.append((cid, now, target_pos))
+                elif self._generation_active(generation):
+                    set_backoff(cid)
+            if checked_rows and note_fn and self._generation_active(generation):
+                note_fn(checked_rows)
 
     def _next_prune_wait(self):
         now = time.time()
@@ -6450,7 +6697,8 @@ class Connector:
             read_pos = int(chat.get("read_position") or 0)
             if chat.get("done") or (read_pos > 0 and read_pos >= last["position"]):
                 return self._ruled({"thread": thread, "kind": kind, "done": "read", "why": "飞书里已读"}, "fyi")
-        opted_in = chat["id"] in self.inbox_triage_chats
+        feed_groups = self._feed_groups_for_chat(chat["id"]) if kind == "group" else ()
+        opted_in = self._is_triage_opted_in(chat["id"])
         if kind == "group" and not opted_in and chat.get("mute") == "muted":
             return None
         title = _title(chat)
@@ -6479,6 +6727,8 @@ class Connector:
             thing["last_text"] = last["text"][:LAST_TEXT_MOST]
         if last["sender"]:
             thing["tags"].append({"key": "sender", "value": last["sender"], "name": last["sender_name"]})
+        for gname in feed_groups:
+            thing["tags"].append({"key": TAG_FEED_GROUP, "value": gname, "name": gname})
         if kind == "group" and not opted_in and chat.get("mute") != "normal":
             # Unknown mute state keeps the old fixed fold. Confirmed normal groups use model triage instead.
             thing["tier"], thing["why"] = "noise", "规则：群消息，没有 @ 你"
@@ -6575,7 +6825,7 @@ class Connector:
                 unanswered = _unanswered(recent)
                 mentioned = any(m.get("at_me") for m in unanswered)
                 if (row.get("kind") != "dm" and not mentioned and mute == "muted"
-                        and chat not in self.inbox_triage_chats):
+                        and not self._is_triage_opted_in(chat)):
                     settled[thread] = "muted"
             return {"settled": settled}
         finally:
@@ -7369,6 +7619,8 @@ class Connector:
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
+            self._unpushed_backoff.clear()
+            self._feed_group_state = _empty_feed_group_state()
             if clear_reactions:
                 self.store.clear_owner_reactions()
 
@@ -7561,7 +7813,67 @@ def inbox_chat_hints(config, triage_chats, exclude_chats):
     if not triage_chats.isdisjoint(exclude_chats):
         hints.append("inbox_triage_chats 和 inbox_exclude_chats 里有相同的会话 ID，排除优先。"
                      "请用 larkx_chats 核对精确的会话 ID，只在一处保留。")
+    raw_feed_groups = config.get("inbox_triage_feed_groups")
+    if isinstance(raw_feed_groups, (list, tuple)):
+        bad = [
+            entry for entry in raw_feed_groups
+            if not isinstance(entry, str) or not entry.strip() or len(entry.strip()) > FEED_GROUP_NAME_MOST
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in entry)
+        ]
+        if bad:
+            hints.append("inbox_triage_feed_groups 里有空白、超长或含控制字符的分组项，已忽略无效项。")
     return hints
+
+
+def _empty_feed_group_state():
+    return {
+        "generation": -1,
+        "account": "",
+        "complete": False,
+        "group_to_chats": {},
+        "chat_to_groups": {},
+        "refreshed_at": 0.0,
+        "last_error": "",
+    }
+
+
+def normalize_triage_feed_groups(raw):
+    """Normalize configured personal feed group names/IDs; invalid entries are dropped safely."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        clean = item.strip()
+        if not clean or len(clean) > FEED_GROUP_NAME_MOST:
+            continue
+        if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in clean):
+            continue
+        key = clean.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(clean)
+        if len(out) >= FEED_GROUPS_MOST:
+            break
+    return tuple(out)
+
+
+def normalize_feed_groups_refresh_seconds(value):
+    """Clamp personal feed group refresh interval to [FEED_GROUPS_REFRESH_MIN, FEED_GROUPS_REFRESH_MAX]."""
+    if isinstance(value, bool) or value is None:
+        return FEED_GROUPS_REFRESH_DEFAULT
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return FEED_GROUPS_REFRESH_DEFAULT
+    if n < FEED_GROUPS_REFRESH_MIN:
+        return FEED_GROUPS_REFRESH_MIN
+    if n > FEED_GROUPS_REFRESH_MAX:
+        return FEED_GROUPS_REFRESH_MAX
+    return n
 
 
 def normalize_auto_react_emoji(value):

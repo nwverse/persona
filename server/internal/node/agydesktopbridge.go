@@ -18,6 +18,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -224,22 +226,19 @@ var agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agy
 }
 
 // isAgyDesktopRuntimeHello reports whether hello is an Antigravity Desktop companion runtime.
-func isAgyDesktopRuntimeHello(hello runtimeHello) bool {
-	return hello.Runtime == agyDesktopRuntimeID || hello.Agent == agyDesktopRuntimeID
-}
 
 // admit: an external desktop companion takes over from the built-in one, and the rows that one listed go with it.
-func (b *agyDesktopBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, hello runtimeHello) (a companionAdmission, err error) {
-	if h.isDaemon() || !isAgyDesktopRuntimeHello(hello) {
+func (b *agyDesktopBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeowner.Conn, hello runtimewire.Hello) (a companionAdmission, err error) {
+	if h.IsDaemon() || !runtimeowner.IsAgyDesktopRuntimeHello(hello) {
 		return a, nil
 	}
 	named, instance := hello.Runtime == agyDesktopRuntimeID, rh.builtinAgyDesktopInstance()
-	builtin := named && instance != "" && hello.Instance == instance && h.startedAs(rh.builtinAgyDesktopPID())
+	builtin := named && instance != "" && hello.Instance == instance && h.StartedAs(rh.builtinAgyDesktopPID())
 	if instance != "" && !builtin {
 		if named {
 			a.replaces = replacesInstance(instance)
 		}
-		err = a.takeOver(ctx, "antigravity-desktop", &b.takeover, func() (*runtimeConn, bool) { return rh.agyDesktopPeers(instance) }, cmp.Or(b.yieldGrace, agyDesktopYieldGrace), func(old *runtimeConn, drain context.Context) { _ = old.peer.WaitPending(drain) })
+		err = a.takeOver(ctx, "antigravity-desktop", &b.takeover, func() (*runtimeowner.Conn, bool) { return rh.agyDesktopPeers(instance) }, cmp.Or(b.yieldGrace, agyDesktopYieldGrace), func(old *runtimeowner.Conn, drain context.Context) { _ = old.Peer().WaitPending(drain) })
 	}
 	yielded := a.yielded
 	a.registered = func() []string {
@@ -249,12 +248,12 @@ func (b *agyDesktopBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtim
 		if yielded == nil {
 			return nil
 		}
-		return rh.reg.purgeReplacedDesktop(yielded)
+		return rh.reg.PurgeReplacedDesktop(yielded)
 	}
 	return a, err
 }
 
-func (b *agyDesktopBridge) joined(rh *RuntimeHost, h *runtimeConn, _ runtimeHello) {
+func (b *agyDesktopBridge) joined(rh *RuntimeHost, h *runtimeowner.Conn, _ runtimewire.Hello) {
 	if !b.left(rh, h) {
 		return
 	}
@@ -263,18 +262,12 @@ func (b *agyDesktopBridge) joined(rh *RuntimeHost, h *runtimeConn, _ runtimeHell
 	}
 }
 
-func (b *agyDesktopBridge) left(rh *RuntimeHost, h *runtimeConn) bool {
-	if !h.isAgyDesktopRuntime() {
+func (b *agyDesktopBridge) left(rh *RuntimeHost, h *runtimeowner.Conn) bool {
+	if !h.IsAgyDesktopRuntime() {
 		return false
 	}
 	rh.wakeAgyDesktopBridge()
 	return true
-}
-
-func (h *runtimeConn) isAgyDesktopRuntime() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.daemon == "" && isAgyDesktopRuntimeHello(h.hello)
 }
 
 func (rh *RuntimeHost) agyDesktopConnected() bool {
@@ -302,21 +295,6 @@ type agyDesktopRun struct {
 	exit      string // the process's exit status, set once it ran and exited by itself
 }
 
-func evictRuntimeConn(conn *runtimeConn, reason string) {
-	if conn == nil {
-		return
-	}
-	conn.mu.Lock()
-	drop := conn.drop
-	conn.mu.Unlock()
-	if conn.peer != nil {
-		conn.peer.Close(errors.New(reason))
-	}
-	if drop != nil {
-		drop()
-	}
-}
-
 func (rh *RuntimeHost) runAgyDesktopBridge(ctx context.Context, hub agyDesktopHub, wake <-chan struct{}) (agyDesktopRun, error) {
 	run, err := agy.DesktopBridgeRun(rh.desktopBridgeDeps(), ctx, agy.DesktopBridgeHub{
 		Dir: hub.Dir, PID: hub.PID, HTTPPort: hub.HTTPPort,
@@ -330,43 +308,18 @@ func (rh *RuntimeHost) runAgyDesktopBridge(ctx context.Context, hub agyDesktopHu
 	}, err
 }
 
-func (rh *RuntimeHost) agyDesktopPeers(instance string) (builtin *runtimeConn, external bool) {
-	if rh.reg == nil {
-		return nil, false
-	}
-	rh.reg.mu.Lock()
-	defer rh.reg.mu.Unlock()
-	for _, conn := range rh.reg.conns {
-		if conn.peer != nil {
-			select {
-			case <-conn.peer.Done():
-				continue
-			default:
-			}
+func (rh *RuntimeHost) agyDesktopPeers(instance string) (builtin *runtimeowner.Conn, external bool) {
+	builtin, external, _ = runtimeowner.SplitPeers(rh.reg.Peers(), func(p runtimeowner.Peer) int {
+		hello := p.Hello()
+		named := hello.Runtime == agyDesktopRuntimeID
+		switch {
+		case p.Daemon() && !named || !p.Daemon() && !runtimeowner.IsAgyDesktopRuntimeHello(hello):
+			return runtimeowner.UnrelatedPeer
+		case !p.Daemon() && named && instance != "" && hello.Instance == instance:
+			return runtimeowner.BuiltinPeer
 		}
-		conn.mu.Lock()
-		ready, hello, isDaemon := conn.ready, conn.hello, conn.daemon != ""
-		conn.mu.Unlock()
-		if !ready {
-			continue
-		}
-		if isDaemon {
-			if hello.Runtime == agyDesktopRuntimeID {
-				external = true
-			}
-			continue
-		}
-		if !isAgyDesktopRuntimeHello(hello) {
-			continue
-		}
-		if hello.Runtime == agyDesktopRuntimeID && instance != "" && hello.Instance == instance {
-			if builtin == nil || conn.serial > builtin.serial {
-				builtin = conn
-			}
-		} else {
-			external = true
-		}
-	}
+		return runtimeowner.ExternalPeer
+	})
 	return builtin, external
 }
 
@@ -396,14 +349,14 @@ func (p desktopBridgeProcess) StateString() string {
 
 // desktopBridgeConn adapts a runtimeConn to the agy peer drain port.
 type desktopBridgeConn struct {
-	c *runtimeConn
+	c *runtimeowner.Conn
 }
 
-func (p desktopBridgeConn) SuspendCalls() { p.c.peer.SuspendCalls() }
+func (p desktopBridgeConn) SuspendCalls() { p.c.Peer().SuspendCalls() }
 
-func (p desktopBridgeConn) Pending() int { return p.c.peer.Pending() }
+func (p desktopBridgeConn) Pending() int { return p.c.Peer().Pending() }
 
-func (p desktopBridgeConn) ResumeCalls() { p.c.peer.ResumeCalls() }
+func (p desktopBridgeConn) ResumeCalls() { p.c.Peer().ResumeCalls() }
 
 // desktopBridgeDeps binds the live package vars, host state and root helpers the
 // supervisor engine reads. Timing/clock vars are read through closures so test
@@ -500,7 +453,7 @@ func (rh *RuntimeHost) desktopBridgeDeps() agy.DesktopBridgeDeps {
 			if conn == nil {
 				return
 			}
-			evictRuntimeConn(conn.(desktopBridgeConn).c, reason)
+			conn.(desktopBridgeConn).c.End(errors.New(reason))
 		},
 	}
 }

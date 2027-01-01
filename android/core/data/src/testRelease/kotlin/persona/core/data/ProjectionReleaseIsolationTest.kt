@@ -7,9 +7,16 @@ import org.junit.Test
 class ProjectionReleaseIsolationTest {
     @Test fun noWorkerAdaptersNativeWrappersOrRuntimeSwitch() {
         assertFalse(ProjectionAdapters.enabled)
+        val stub = ProjectionAdapters::class.java.getResourceAsStream("ProjectionAdapters.class")!!.use { it.readBytes() }
+        assertFalse(stub.toString(Charsets.ISO_8859_1).contains("persona/core/navigation/"))
         assertFalse(BuildConfig::class.java.declaredFields.any { it.name == "COMPARE_PROJECTIONS" })
         for (name in listOf("persona.core.data.ShadowNeedsYouAdapter", "persona.core.data.ShadowSessionSearchAdapter",
-            "persona.core.data.ShadowInboxAdapter", "persona.core.data.ShadowProjectionWorker",
+            "persona.core.data.ShadowInboxAdapter", "persona.core.data.ShadowEntriesAdapter",
+            "persona.core.data.ShadowTriageAdapter", "persona.core.data.ShadowDeepLinksAdapter",
+            "persona.core.data.ShadowSideFoldAdapter", "persona.core.data.ShadowCardActionsAdapter",
+            "persona.core.data.ShadowModelNamesAdapter", "persona.core.data.ShadowModelNamesAdapter\$Sample",
+            "persona.core.data.ShadowTaskSnapshotKt", "persona.core.data.ShadowProjectionWorker",
+            "persona.core.data.ProjectionKind", "persona.core.data.ProjectionRule",
             "persona.core.data.ProjectionDiagnostic", "persona.core.rustcore.RustCoreProjections")) {
             assertTrue(name, runCatching { Class.forName(name, false, javaClass.classLoader) }.exceptionOrNull() is ClassNotFoundException)
         }

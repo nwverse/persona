@@ -5,9 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // WorkCard constructs the question interaction for a work state waiting on the user.
@@ -204,7 +204,7 @@ func HTTPSLink(u string) bool {
 // manager-raised rule work card that only the user can resolve, to be verified off-lock against the session's
 // work state.
 func MayBeRuleUserWorkCard(ix proto.Interaction) bool {
-	return !ix.Private && ix.Kind == proto.IxQuestion && ix.ToolName == assistantwire.WorkCardTool && len(ix.Questions) > 0
+	return !ix.Private && ix.Kind == proto.IxQuestion && toolcaps.ForQuestion(ix.ToolName).Work() && len(ix.Questions) > 0
 }
 
 var ruleUserWorkHeaders = []string{
@@ -265,14 +265,14 @@ func RuleUserWorkCardFor(ix proto.Interaction, canonicalMachine string, lookup f
 // that only states what its agent waits for goes up too: its supervisor can act on it, and the ladder holds and
 // reminds, where handNonOwnerCard would hold it until it expires. A custody chain keeps Routable.
 func LadderRoutable(ix proto.Interaction, asksForInput bool) bool {
-	return Routable(ix, asksForInput) || ix.Kind == proto.IxQuestion && ix.ToolName == assistantwire.WorkCardTool && len(ix.Questions) > 0
+	return Routable(ix, asksForInput) || ix.Kind == proto.IxQuestion && toolcaps.ForQuestion(ix.ToolName).Work() && len(ix.Questions) > 0
 }
 
 // AsksForInput reports whether ix actually asks something. An agent's own question (AskUserQuestion, a Codex
 // request) waits for input by itself. A card the manager made from a stopped turn's text (WorkCardTool) asks only
 // when one of its questions has a question mark or at least two non-canned options.
 func AsksForInput(ix proto.Interaction, isCanned func(string) bool) bool {
-	if ix.ToolName != assistantwire.WorkCardTool {
+	if !toolcaps.ForQuestion(ix.ToolName).Work() {
 		return true
 	}
 	for _, q := range ix.Questions {

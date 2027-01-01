@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- Passing the token examples did not show that the readers disagreed at `1005` and `Int64.max` (#52479).
+  Send integer request text to every reader before parsing it in JavaScript: converting it to `Number` can move a
+  value across a decimal rounding boundary before the formatter runs. Check ties on both sides of zero.
+
 - In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
   If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
   preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
@@ -810,6 +814,13 @@ Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture check
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
+## Compare the common contract and known policy differences separately (#52421)
+
+An offline link check needs the same fake resolver as the Go fixture. The node blocks more metadata addresses
+than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
+result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
+lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
+
 ## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
 
 Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.
@@ -1581,6 +1592,20 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
 - Presence tests wait for the existing state notification or report-request counter before checking the result (#2820). A negative observation keeps its entire window and fails immediately on an early result; it does not prove an unobservable internal wait has started. A wall-clock-seeded connection number needs a bounded check of that actual clock boundary, not a fixed startup delay.
 
 - A hosted test can install its app and establish the test-manager session yet never receive a PID from the app-launch request (#2671). Keep that distinct from a test assertion or a later shutdown error. Compare launch options with a passing run before changing them: `wait_for_debugger=1` also occurs in successful XCTest launches. Capture only the owned synthetic app and simulator's launch metadata within the original readiness window, with bounded time and output. An empty or unavailable diagnostic does not establish a cause, and adding diagnostics does not prove the launch fault is repaired.
+
+## A byte differential can agree on two refusals (#52526)
+
+- Count successful generated requests separately for each projection. A missing session state made a whole
+  search corpus return the same empty buffer on both builds. Check original fixture answers independently,
+  distinguish empty buffers from valid empty JSON and URL refusals, and fail if too few generated inputs succeed.
+
+## Measuring a storage backlog on a worker thread (#52280)
+
+- A thread-local allocator on the dispatching thread misses the worker's allocations. Queue a fixed burst first and
+  run the real worker on the metered thread. Separately race live producers against a disk reader. Count actual
+  replacements and syncs, not requests: consecutive saves can replace a pending value even without group commit.
+  Check that competing writers really completed syncs. To reproduce slow storage, delay the real sync calls rather
+  than replacing them, and keep the original queue timeout.
 
 ## Warm allocation measurements need one processor (2026-11-10, #3390)
 

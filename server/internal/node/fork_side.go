@@ -18,27 +18,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Side chats (#19005; docs/protocol/protocol.md "Side chats"): a question asked beside an Agent session, the way the
-// Claude app's side chat works. The side knows the session's conversation, works in its folder with its agent,
-// launcher, model and permission mode, and never writes to it: the session's own transcript and a turn it is running
-// are left alone. The side is a session of its own, linked to the session it was opened from (record.View.SideOf),
-// which the list names as its parent_agent_id, so the managers fold it under that session as a side (folded_as "side")
-// and the clients' Side sessions panels show it.
-//
-// Two ways, the first that works:
-//   - a native fork (fork.go): a copy of the whole conversation under a new id (Claude Code's transcript, or a runtime
-//     with caps.fork: Antigravity, Paseo, pi, the runtime SDK), when the session can fork and is not mid-turn;
-//   - otherwise a new session of the same agent in the same folder whose first message carries a read-only record of
-//     the session's conversation, built by the engine-switch handoff's code (agentexec/modelswitch/handoff.go, no model call).
-// Either way the question goes in behind a side-chat note (prompts.SideChat), which every client draws as one
-// collapsed context row.
+// Side chats (#19005; docs/protocol/protocol.md "Side chats"): a question asked beside an Agent session without
+// mutating it. The side links to its source (record.View.SideOf -> parent_agent_id) so managers fold it as "side".
+// Uses a native fork when available and not mid-turn; otherwise starts a new session with a read-only handoff record.
 
-// sideTextCap bounds the question, in runes.
-const sideTextCap = 32000
-
-// sideItemsLimit is how many of the session's latest items a record built from the node's own read covers, for a
-// session the handoff readers do not know (a runtime's other than Antigravity).
-const sideItemsLimit = 400
+const (
+	sideTextCap    = 32000 // bounds the question, in runes
+	sideItemsLimit = 400   // latest items read when handoff readers do not know the session
+)
 
 // sideResult is what session.fork with side answers: the side's id, and when the question could not be delivered
 // after the side was made (a fork whose first message failed), why; the side is listed and folded either way.
@@ -78,7 +65,7 @@ func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID strin
 		id, err := n.fork(ctx, parent.SessionID, "")
 		switch {
 		case err == nil:
-			n.markSide(id, parent.SessionID)
+			n.markSide(id, parent.SessionID, "")
 			note.Forked = true
 			res := sideResult{SessionID: id}
 			if err := n.sideSend(ctx, id, prompts.RenderSideChat(note), clientMsgID, images); err != nil {
@@ -95,7 +82,7 @@ func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID strin
 	if err != nil {
 		return sideResult{}, err
 	}
-	n.markSide(id, parent.SessionID)
+	n.markSide(id, parent.SessionID, "")
 	return sideResult{SessionID: id}, nil
 }
 
@@ -115,9 +102,8 @@ func (n *Node) sideParent(ctx context.Context, id string) (proto.Session, bool) 
 	return proto.Session{}, false
 }
 
-// markSide records that session id is a side chat of parent, with a record when the session has none yet (a
-// runtime's fork the node keeps no state for).
-func (n *Node) markSide(id, parent string) {
+// markSide records that id is a side chat of parent, merging restrictions from parent and optional source.
+func (n *Node) markSide(id, parent, source string) {
 	if id == "" || id == parent {
 		return
 	}
@@ -126,6 +112,10 @@ func (n *Node) markSide(id, parent string) {
 		cwd = n.sessionCwd(id)
 	}
 	ro, bc := n.isDispatchReadonly(parent), n.sessionBoundaryConstraints(parent)
+	if source != "" && source != parent && source != id {
+		ro = ro || n.isDispatchReadonly(source)
+		bc = proto.MergeBoundaryConstraints(bc, n.sessionBoundaryConstraints(source))
+	}
 	n.state.LinkSide(id, parent, cwd, ro, bc, time.Now().UTC())
 	n.notifySessions()
 }

@@ -192,8 +192,9 @@ func TestDirectHumanSourceClass(t *testing.T) {
 		{"", "asks/2026-12-12", entry.SrcAsk},
 		{entry.SrcChat, "chats/lark-dm-1", entry.SrcChat},
 		{entry.SrcChat, "chats/larksync-grp-1", entry.SrcChat},
-		{entry.SrcChat, "chats/openwechat-room-1", entry.SrcChat},
+		{entry.SrcChat, "chats/whatsapp-room-1", entry.SrcChat},
 		{entry.SrcChat, "chats/wechat-dm-1", entry.SrcChat},
+		{entry.SrcChat, "chats/customwechat-room-1", entry.SrcChat},
 		{entry.SrcChat, "chats/imessage-1", entry.SrcChat},
 		{"", "chats/lark-dm-2", entry.SrcChat},
 		// Rejected channels: S3 agents, code hosting, mail, ledger, unknown.
@@ -204,6 +205,7 @@ func TestDirectHumanSourceClass(t *testing.T) {
 		{entry.SrcChat, "chats/gh-org-repo-42", ""},
 		{entry.SrcChat, "chats/mail-inbox-1", ""},
 		{entry.SrcChat, "chats/moments-1", ""},
+		{entry.SrcChat, "chats/wechatbot-1", ""},
 		{entry.SrcChat, "chats/unknown-feed-1", ""},
 		{entry.SrcChat, "chats/lark", ""},
 		{entry.SrcLedger, "ledger/2026-12-12", ""},

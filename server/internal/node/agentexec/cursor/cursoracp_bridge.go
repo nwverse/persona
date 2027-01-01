@@ -45,6 +45,7 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 
 type cursorACPBridge struct {
 	home                          string
+	readonlyPolicy                ReadonlyPolicy
 	conn                          io.ReadWriteCloser
 	peer                          *rpc.Peer
 	logf                          func(format string, args ...any)
@@ -984,6 +985,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	if s.acpMode == "" {
 		s.acpMode = "agent"
 	}
+	s.updateContextUsageLocked(b.contextWindowLookup)
 	s.mu.Unlock()
 
 	// Apply requested ACP mode (e.g., plan mode) before the first turn.
@@ -2150,6 +2152,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 			// Truthfully report what Cursor ACP is actually running instead of showing stale values.
 			s.mu.Lock()
 			s.syncModelFromConfigLocked()
+			s.updateContextUsageLocked(b.contextWindowLookup)
 			s.mu.Unlock()
 		} else {
 			s.mu.Lock()
@@ -2448,6 +2451,8 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 	uuid := s.uuid
 	modelConfigID := s.modelConfigID
 	modelValues := slices.Clone(s.modelValues)
+	prevACPModel := s.acpModel
+	prevACPContext := s.acpContext
 	s.mu.Unlock()
 
 	// Parameterized ACP mode (real cursor-agent acp with _meta.parameterizedModelPicker=true):
@@ -2536,6 +2541,11 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 		}
 
 		s.mu.Lock()
+		if s.acpModel != prevACPModel || !strings.EqualFold(s.acpContext, prevACPContext) {
+			// Clear any stale PreCompact window from a previous model/context tier so the
+			// newly active ACP context option (e.g. 300k vs 1m) takes effect immediately.
+			s.recordedWindow = 0
+		}
 		if usedParamModel && s.acpModel != "" {
 			// Derive canonical s.model & s.effort directly from ACP's authoritative ConfigOptions
 			// so App display, persisted state, and respawn --model always match Cursor's real runtime state.
@@ -2548,6 +2558,7 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 				s.effort = normalizeCursorACPEffort(eff)
 			}
 		}
+		s.updateContextUsageLocked(b.contextWindowLookup)
 		s.modelGen++
 		s.rev++
 		s.mu.Unlock()
@@ -2566,6 +2577,7 @@ func (b *cursorACPBridge) applySessionModelAndEffort(ctx context.Context, s *cur
 		}
 	}
 	s.mu.Lock()
+	s.updateContextUsageLocked(b.contextWindowLookup)
 	s.modelGen++
 	s.mu.Unlock()
 	return nil
@@ -2625,7 +2637,7 @@ func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSess
 
 	for _, p := range pending {
 		readonlyBound := b.isReadonlyReportBound(bind, p.verifiedPersonaMCP)
-		if cursorACPAutoApproveWithPolicy(mode, p.toolName, p.toolInput, p.cwd, b.home, readonlyBound) {
+		if cursorACPAutoApproveWithPolicy(mode, p.toolName, p.toolInput, p.cwd, b.home, readonlyBound, b.readonlyPolicy) {
 			p.approve()
 		}
 	}
@@ -3843,11 +3855,11 @@ func (b *cursorACPBridge) askPermissionCard(
 	readonlyBound := b.isReadonlyReportBound(bind, verifiedPersonaMCP)
 
 	s.mu.Lock()
-	if s.mode == modeSnap && cursorACPAutoApproveWithPolicy(s.mode, toolName, toolInput, cwd, b.home, readonlyBound) {
+	if s.mode == modeSnap && cursorACPAutoApproveWithPolicy(s.mode, toolName, toolInput, cwd, b.home, readonlyBound, b.readonlyPolicy) {
 		s.mu.Unlock()
 		return proto.Resolution{Allow: proto.Bool(true)}, nil
 	}
-	if s.mode != modeSnap && cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home) {
+	if s.mode != modeSnap && cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home, b.readonlyPolicy) {
 		s.mu.Unlock()
 		return proto.Resolution{Allow: proto.Bool(true)}, nil
 	}

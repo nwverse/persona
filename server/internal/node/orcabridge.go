@@ -174,7 +174,7 @@ func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runti
 func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
 func (l orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef)    { l.OfBots(c, l.runtime.tellOrcaBots) }
 func (local orcaBridgeLocal) Watched(id string) bool {
-	_, ok := local.runtime.reg.watches.Load().Watched(id)
+	_, ok := local.runtime.reg.Book().Watched(id)
 	return ok
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }

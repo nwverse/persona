@@ -28,7 +28,7 @@ func TestGateBindsALiteralDollarBodyButNotAnExpandedOne(t *testing.T) {
 	}, notifyOK)
 	n := h.n
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	base, release, err := openGate(n, "ex", "")
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestGateBindsALiteralDollarBodyButNotAnExpandedOne(t *testing.T) {
 	confirm := func(t *testing.T, cmd string) {
 		t.Helper()
 		ix := proto.Interaction{SessionID: "s1", ExpiresAt: time.Now().Add(time.Minute)}
-		if d, reason, err := n.larkCheck(context.Background(), "s1", cwd, cmd, ix); err != nil || d != "allow" {
+		if d, reason, err := n.commandGate().Check(context.Background(), "s1", cwd, cmd, ix); err != nil || d != "allow" {
 			t.Fatalf("%s: %s %q %v", cmd, d, reason, err)
 		}
 	}
@@ -93,7 +93,7 @@ func TestGateBindsALiteralDollarBodyButNotAnExpandedOne(t *testing.T) {
 func TestGateBodyNumbersCompareByExactValue(t *testing.T) {
 	api := newFakeAPI(t)
 	n, _ := gateNode(t, api.URL)
-	p := n.gates()
+	p := n.commandLink().Proxy()
 	base, release, err := openGate(n, "ex", "")
 	if err != nil {
 		t.Fatal(err)

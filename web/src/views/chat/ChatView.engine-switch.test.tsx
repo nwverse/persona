@@ -4,7 +4,7 @@
 // transcript has no older page, read only; each later stretch opens with its switch divider.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Session } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -44,10 +44,12 @@ let asked: string[] = [];
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  await vi.dynamicImportSettled();
   for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 /** Until `ok` (the stretches' module loads with the chat; a loaded machine takes a few turns), at most about a second. */
 const until = async (ok: () => boolean) => {
+  await vi.dynamicImportSettled();
   for (let i = 0; i < 200 && !ok(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 5)); });
 };
 /** Opens the chat as a page does: the transcript loading, then its first page in (the chat lands at the end first). */
@@ -63,6 +65,12 @@ const reading = () =>
   [...host.querySelectorAll("[data-bubble-text], [data-answer], [data-engine-switch]")].map((el) =>
     el.hasAttribute("data-engine-switch") ? `⇄ ${el.getAttribute("data-engine-switch")}` : (el.textContent ?? "").trim(),
   );
+
+beforeAll(async () => {
+  // Preload lazy EngineSwitchDivider and EarlierStretches chunks outside individual tests so cold
+  // parallel Vitest transforms under core-only CI load cannot lag behind open()'s flush().
+  await Promise.all([import("./EngineSwitchDivider"), import("./EarlierStretches")]);
+}, 60_000);
 
 beforeEach(() => {
   localStorage.clear();
@@ -89,8 +97,9 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(() => {
+afterEach(async () => {
   act(() => root.unmount());
+  await vi.dynamicImportSettled();
   host.remove();
   reset();
   vi.restoreAllMocks();
@@ -105,6 +114,7 @@ describe("a conversation across engines", () => {
     transcript.hasMore = true;
     transcript.loadEarlier = async () => { older++; return undefined; };
     await open("b", [user("b", 1, 11, `${block("claude", "codex")}Now add the tests.`), said("b", 2, 12, "Tests added.")]);
+    await until(() => host.querySelector("[data-engine-switch]") !== null);
     // B still has older pages: they come first, and nothing of A is asked for
     expect(older).toBeGreaterThan(0);
     expect(asked).toEqual([]);
@@ -128,7 +138,7 @@ describe("a conversation across engines", () => {
       user("a", 1, 1, "Build a login page."), said("a", 2, 2, "The login page is in."),
       user("a", 3, 21, `${block("codex", "claude", true)}Review the tests.`), said("a", 4, 22, "They look right."),
     ]);
-    await until(() => host.querySelector("[data-engine-stretch='a']") !== null);
+    await until(() => host.querySelector("[data-engine-stretch='a']") !== null && host.querySelector("[data-engine-switch]") !== null);
     expect(asked).toEqual(["b"]);
     expect(reading()).toEqual(["Build a login page.", "The login page is in.", "⇄ summary", "Now add the tests.", "Tests added.", "⇄ resumed", "Review the tests.", "They look right."]);
     expect([...host.querySelectorAll("[data-engine-stretch]")].map((el) => el.getAttribute("data-engine-stretch"))).toEqual(["a", "b"]);
@@ -181,6 +191,7 @@ describe("a conversation across engines", () => {
     pages.b = [];
     vi.mocked(fetch).mockImplementation(() => new Promise((resolve) => { hold = () => resolve(new Response(JSON.stringify({ items: [] }), { status: 200 })); }));
     await open("a", [user("a", 1, 1, "Build a login page."), user("a", 3, 21, `${block("codex", "claude", true)}Review the tests.`)]);
+    await until(() => host.querySelector("[data-engine-switch]") !== null);
     expect(reading()).toEqual(["⇄ resumed", "Review the tests."]);
     hold();
   });

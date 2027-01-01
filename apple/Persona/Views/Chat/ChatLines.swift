@@ -326,6 +326,13 @@ struct ChatLines {
         style == .assistant && reading && shellChat && !backgroundActivity && !viewingChild && !inSpace && !history
     }
 
+    /// Main Chat and its read-only Background Activity sheet share the same silent-round split whenever the
+    /// phone Conversation-first trial is active, including iPhone Duo's folded rail and unfolded split.
+    static func usesPhoneActivity(style: ChatStyle, isMain: Bool, viewingChild: Bool, history: Bool,
+                                  inSpace: Bool, usesPhoneChats: Bool, shellPhoneChats: Bool = false) -> Bool {
+        style == .assistant && isMain && !viewingChild && !history && !inSpace && (usesPhoneChats || shellPhoneChats)
+    }
+
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
     static func foldsBackground(assistant: Bool, conversation: String, main: String?, on: Bool,

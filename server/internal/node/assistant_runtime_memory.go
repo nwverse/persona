@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func (n *Node) recordedRuntimeSessionCwd(session string) string {
 		}
 	}
 	if n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(session); ok && row.Cwd != "" {
+		if row, _, ok := n.runtimes.RowOf(session); ok && row.Cwd != "" {
 			return row.Cwd
 		}
 	}
@@ -43,7 +44,7 @@ func (n *Node) sessionAllowsMemoryTools(session string) (string, bool) {
 	if n == nil || session == "" {
 		return "", false
 	}
-	return nodeassistant.SessionAllowsMemoryTools(w123MemoryDeps{n}, session)
+	return nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, session)
 }
 
 // localMemoryOff applies the owner's assistant.auto_memory switch.
@@ -52,11 +53,11 @@ func (n *Node) localMemoryOff(ctx context.Context, cwd string) bool {
 }
 
 func (n *Node) sharedMemoryOff(ctx context.Context) bool {
-	return n.assistantLark(ctx).AutoMemoryOff
+	return n.commandLink().Config(ctx).AutoMemoryOff
 }
 
 func (n *Node) primaryMemoryWriter(ctx context.Context) bool {
-	return n.assistantLark(ctx).PrimaryMemoryWriter
+	return n.commandLink().Config(ctx).PrimaryMemoryWriter
 }
 
 func (n *Node) memoryTools() []proto.Tool {
@@ -67,56 +68,56 @@ func (n *Node) assistantMemoryTool(_ context.Context, tool, session string, raw 
 	if n == nil || session == "" {
 		return proto.TextResult("Memory tools require an assistant session", true)
 	}
-	return nodeassistant.AssistantMemoryTool(w123MemoryDeps{n}, tool, session, raw)
+	return nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, tool, session, raw)
 }
 
-// w123MemoryDeps adapts the node stores and memory mutex to the
+// memoryToolsDeps adapts the node stores and memory mutex to the
 // node/assistant MemoryDeps port.
-type w123MemoryDeps struct{ n *Node }
+type memoryToolsDeps struct{ n *Node }
 
-func (d w123MemoryDeps) OriginInbox(session string) bool {
+func (d memoryToolsDeps) OriginInbox(session string) bool {
 	return d.n.assistantOrigin(session) == originInbox
 }
 
-func (d w123MemoryDeps) IsVisitor(session string) bool {
+func (d memoryToolsDeps) IsVisitor(session string) bool {
 	return d.n.sessionFlags().Visitor(session)
 }
 
-func (d w123MemoryDeps) IsGuest(session string) bool {
+func (d memoryToolsDeps) IsGuest(session string) bool {
 	isGuest, _, _, _, _ := d.n.guests(nil).Resolve(session, "")
 	return isGuest
 }
 
-func (d w123MemoryDeps) RecordedCwd(session string) string {
+func (d memoryToolsDeps) RecordedCwd(session string) string {
 	return d.n.recordedRuntimeSessionCwd(session)
 }
 
-func (d w123MemoryDeps) AutoMemoryOff() bool {
+func (d memoryToolsDeps) AutoMemoryOff() bool {
 	return d.n.sharedMemoryOff(context.Background())
 }
 
-func (d w123MemoryDeps) Mode(session string) string {
+func (d memoryToolsDeps) Mode(session string) string {
 	mode, _ := d.n.modesOf(session)
 	return mode
 }
 
-func (d w123MemoryDeps) LockMemory()   { d.n.memoryOwner().Lock() }
-func (d w123MemoryDeps) UnlockMemory() { d.n.memoryOwner().Unlock() }
+func (d memoryToolsDeps) LockMemory()   { d.n.memoryOwner().Lock() }
+func (d memoryToolsDeps) UnlockMemory() { d.n.memoryOwner().Unlock() }
 
-func (d w123MemoryDeps) MergedMemoryDir(cwd string) string {
+func (d memoryToolsDeps) MergedMemoryDir(cwd string) string {
 	return d.n.memoryOwner().MergedDir(cwd)
 }
 
-func (d w123MemoryDeps) OpenFile(root *os.Root, name string) (*os.File, error) {
+func (d memoryToolsDeps) OpenFile(root *os.Root, name string) (*os.File, error) {
 	return localpath.OpenNoBlockInRoot(root, name)
 }
 
-func (d w123MemoryDeps) ValidName(name string) bool {
+func (d memoryToolsDeps) ValidName(name string) bool {
 	return assistantmemory.ValidName(name)
 }
 
-func (d w123MemoryDeps) InboxWriteRefusal() string {
-	return inboxMemoryWriteRefusal
+func (d memoryToolsDeps) InboxWriteRefusal() string {
+	return hooks.InboxMemoryWriteRefusal
 }
 
 // memoryHost is the narrow adapter between the memory owner and node-root facts. The owner never imports the root

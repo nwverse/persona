@@ -89,7 +89,6 @@ function installMockObservers() {
 const defaultProfile = {
   manager: "assistant",
   default_permission_mode: "default",
-  readonly_mode: "sandbox",
   approval_mirror_main: true,
   approval_inline_preview: false,
   owner_reply_approval: false,
@@ -309,7 +308,7 @@ describe("Settings v2 PermissionsPage expert disclosure", () => {
     expectOwnerOpen(false);
   });
 
-  it("keeps a manual fold through an unrelated refresh and read-only protection save", async () => {
+  it("keeps a manual fold through an unrelated refresh and approval mirror save", async () => {
     const writes = installApi();
     await renderPermissions();
     await expandOwner();
@@ -320,13 +319,13 @@ describe("Settings v2 PermissionsPage expert disclosure", () => {
     await flush();
     expectOwnerOpen(false);
 
-    const readonly = host.querySelector<HTMLSelectElement>('[data-settings-row="readonly-mode"] select')!;
+    expect(host.querySelector('[data-settings-row="readonly-mode"]')).toBeNull();
+    const mirrorSwitch = host.querySelector<HTMLButtonElement>('[data-settings-row="approval-mirror-main"] button[role="switch"]')!;
     await act(async () => {
-      readonly.value = "prompt";
-      readonly.dispatchEvent(new Event("change", { bubbles: true }));
+      mirrorSwitch.click();
     });
     await flush();
-    expect(writes).toContainEqual({ readonly_mode: "prompt" });
+    expect(writes).toContainEqual({ approval_mirror_main: false });
     expectOwnerOpen(false);
   });
 
@@ -461,10 +460,9 @@ describe("Settings v2 PermissionsPage expert disclosure", () => {
     });
     await renderPermissions();
 
-    const select = host.querySelector<HTMLSelectElement>('[data-settings-row="readonly-mode"] select')!;
+    const mirrorSwitch = host.querySelector<HTMLButtonElement>('[data-settings-row="approval-mirror-main"] button[role="switch"]')!;
     await act(async () => {
-      select.value = "prompt";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
+      mirrorSwitch.click();
     });
     await flush();
 
@@ -516,7 +514,7 @@ describe("Settings v2 PermissionsPage expert disclosure", () => {
 
     expect(host.querySelector('[role="alert"]')).toBeNull();
     expect(
-      host.querySelector<HTMLSelectElement>('[data-settings-row="readonly-mode"] select'),
+      host.querySelector<HTMLButtonElement>('[data-settings-row="approval-mirror-main"] button[role="switch"]'),
     ).not.toBeNull();
   });
 

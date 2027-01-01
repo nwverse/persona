@@ -22,6 +22,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -127,23 +129,23 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 		}
 		return buildAgyChannelSpec(launcher, agyChannelEnvHash(env)+":"+agyProfileBinding(identity, signedIn), env), nil
 	}
-	if n == nil || launcher == "" || shellLauncherNames()[launcher] {
+	if n == nil || launcher == "" || runtimeowner.ShellLauncherNames()[launcher] {
 		return nil, nil
 	}
 	return n.launcherConfig().AgyChannel(ctx, launcher, n)
 }
 
 // agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
-func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
+func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeowner.Conn, launcher string) (*agyChannelSpec, error) {
 	var ch *agyChannelSpec
 	var err error
 	if strings.HasPrefix(launcher, agyProfilePrefix) {
-		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime() {
+		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.LocalAgyRuntime() {
 			return nil, errors.New("agy-profile: a local Antigravity companion is required")
 		}
 		ch, err = n.agyChannelFor(ctx, launcher)
 	} else if env, ok := launchers.DiscoveredAgyWrapperEnv(launcher); ok {
-		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
+		if h == nil || h != n.runtimes.DiscoveredAgyAssistant() {
 			return nil, nil
 		}
 		ch = buildAgyChannelSpec(launcher, "", env)
@@ -153,7 +155,7 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 	if err != nil || ch == nil {
 		return ch, err
 	}
-	if src := sourceproxy.SourceFrom(ctx); src.Role != "" && h.supportsChannelScope() {
+	if src := sourceproxy.SourceFrom(ctx); src.Role != "" && h.SupportsChannelScope() {
 		return panebind.ApplyChannelSource(n.sourceProxyLazy(), ch, src), nil
 	}
 	return ch, nil
@@ -434,7 +436,7 @@ func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wai
 			return agyBridgeProbeEvery
 		}
 		var again time.Duration
-		if left, _ := rh.agyPeers(state.Instance); left != nil && left.agyBusy() {
+		if left, _ := rh.agyPeers(state.Instance); left != nil && left.AgyBusy() {
 			again = agyBridgeProbeEvery // at work: replaced once it is idle
 		} else if left == nil {
 			again = agyYieldGrace - time.Since(began) // not back yet: it may be in the middle of a turn
@@ -608,23 +610,23 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	watch := agy.NewSupervisorWatch(b.watchHooks)
 	// idleRestart restarts the companion once no turn is at work on it and no call waits on it: admissions are
 	// suspended while it checks again, so no turn racing in is cut.
-	samePeer := func(peer *runtimeConn) bool {
+	samePeer := func(peer *runtimeowner.Conn) bool {
 		if !c.slotAdopted {
 			return true
 		}
 		current, _ := rh.agyPeers(instance)
-		return current == peer && peer.listedSessions()
+		return current == peer && peer.ListedSessions()
 	}
-	idleRestart := func(builtin *runtimeConn) bool {
+	idleRestart := func(builtin *runtimeowner.Conn) bool {
 		if builtin == nil {
 			return true
 		}
-		if builtin.agyBusy() {
+		if builtin.AgyBusy() {
 			return false
 		}
-		builtin.peer.SuspendCalls()
-		if !samePeer(builtin) || builtin.agyBusy() {
-			builtin.peer.ResumeCalls()
+		builtin.Peer().SuspendCalls()
+		if !samePeer(builtin) || builtin.AgyBusy() {
+			builtin.Peer().ResumeCalls()
 			return false
 		}
 		return true
@@ -634,7 +636,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			rh.logger.Printf("agy runtime: yielding to external agy runtime")
 			stopChild()
 			return true, nil
-		} else if builtin != nil && builtin.quarantined() {
+		} else if builtin != nil && builtin.Quarantined() {
 			rh.logger.Printf("agy runtime: liveness quarantined (pid %d); restarting companion", c.pid())
 			stopChild()
 			return false, errors.New("agy companion liveness quarantined")
@@ -649,8 +651,8 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 		case <-wake:
 			if watch.PackageDraining() {
 				builtin, external := rh.agyPeers(instance)
-				if !external && (builtin == nil || !builtin.quarantined()) && (!c.slotAdopted || builtin.listedSessions()) {
-					restart, draining := watch.EvaluatePackage(rh.logger, c.pkgHash, builtinAgyPackageHash(), agyBridgeDrainMax, func() bool { return samePeer(builtin) }, func() bool { return idleRestart(builtin) }, builtin.suspendCalls)
+				if !external && (builtin == nil || !builtin.Quarantined()) && (!c.slotAdopted || builtin.ListedSessions()) {
+					restart, draining := watch.EvaluatePackage(rh.logger, c.pkgHash, builtinAgyPackageHash(), agyBridgeDrainMax, func() bool { return samePeer(builtin) }, func() bool { return idleRestart(builtin) }, builtin.SuspendCalls)
 					b.pkgDraining.Store(draining)
 					if restart {
 						stopChild()
@@ -671,15 +673,15 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 		case <-probe.C:
 			watch.NoteProbe()
 			builtin, _ := rh.agyPeers(instance)
-			if c.slotAdopted && !builtin.listedSessions() {
+			if c.slotAdopted && !builtin.ListedSessions() {
 				continue
 			}
 			liveCutover := func(now agyBinary) bool {
-				if builtin == nil || !builtin.agyBusy() || now.Path == "" || !builtin.supportsBinaryUpdate() {
+				if builtin == nil || !builtin.AgyBusy() || now.Path == "" || !builtin.SupportsBinaryUpdate() {
 					return false
 				}
 				cutCtx, cutCancel := context.WithTimeout(ctx, 5*time.Second)
-				err := builtin.peer.Call(cutCtx, "runtime.binary_update", map[string]any{"path": now.Path}, nil)
+				err := builtin.Peer().Call(cutCtx, "runtime.binary_update", map[string]any{"path": now.Path}, nil)
 				cutCancel()
 				if err != nil {
 					rh.logger.Printf("agy runtime: live binary cutover failed (%v); restarting once idle", err)
@@ -695,7 +697,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 				b.mu.Unlock()
 				return true
 			}
-			restart, draining := watch.Probe(rh.logger, bin, statAgy(findAgyExecutable()), proxySig, agyProxySignature(ctx), c.pkgHash, builtinAgyPackageHash(), agyBridgeDrainMax, func() bool { return samePeer(builtin) }, func() bool { return idleRestart(builtin) }, liveCutover, builtin.suspendCalls)
+			restart, draining := watch.Probe(rh.logger, bin, statAgy(findAgyExecutable()), proxySig, agyProxySignature(ctx), c.pkgHash, builtinAgyPackageHash(), agyBridgeDrainMax, func() bool { return samePeer(builtin) }, func() bool { return idleRestart(builtin) }, liveCutover, builtin.SuspendCalls)
 			b.pkgDraining.Store(draining)
 			if restart {
 				stopChild()
@@ -733,12 +735,12 @@ func statAgy(path string) agyBinary { return agy.StatBinary(path) }
 
 // maybeWakeAgyPackageDrain wakes the bridge supervisor when a draining built-in
 // companion turns idle; steady state performs only an atomic load.
-func (rh *RuntimeHost) maybeWakeAgyPackageDrain(h *runtimeConn) {
-	if rh == nil || h == nil || !rh.agy().pkgDraining.Load() || h.isDaemon() {
+func (rh *RuntimeHost) maybeWakeAgyPackageDrain(h *runtimeowner.Conn) {
+	if rh == nil || h == nil || !rh.agy().pkgDraining.Load() || h.IsDaemon() {
 		return
 	}
 	if inst := rh.builtinAgyInstance(); inst != "" {
-		if builtin, _ := rh.agyPeers(inst); builtin == h && !h.agyWorking() {
+		if builtin, _ := rh.agyPeers(inst); builtin == h && !h.AgyWorking() {
 			rh.wakeAgyBridge()
 		}
 	}
@@ -761,13 +763,12 @@ func builtinAgyPackageHash() string {
 // as the node's user; it is the default agy runtime, not a custom runtime id (another agy directory or wrapper,
 // docs/integrations/runtimes.md "Antigravity CLI") nor a remote-agent instance; it runs this node's own companion
 // package; and the agy directory it declares (data_dir) is the node's.
-func (rh *RuntimeHost) localAgyAccount(h *runtimeConn, hello runtimeHello) bool {
+func (rh *RuntimeHost) localAgyAccount(h *runtimeowner.Conn, hello runtimewire.Hello) bool {
 	if hello.Runtime != agyRuntimeID || hello.Caps.RemoteAgent || !filepath.IsAbs(hello.DataDir) {
 		return false
 	}
-	h.mu.Lock()
-	local := h.daemon == "" && h.pid > 0 && h.sameUser
-	h.mu.Unlock()
+	at := h.Facts()
+	local := at.Daemon() == "" && at.PID() > 0 && at.SameUser()
 	if !local {
 		return false
 	}
@@ -784,7 +785,7 @@ func (rh *RuntimeHost) localAgyAccount(h *runtimeConn, hello runtimeHello) bool 
 }
 
 // A missing hash identifies a legacy external companion; only compare when a built-in package is available.
-func (rh *RuntimeHost) outdatedExternalAgy(hello runtimeHello) bool {
+func (rh *RuntimeHost) outdatedExternalAgy(hello runtimewire.Hello) bool {
 	builtinHash := builtinAgyPackageHash()
 	if !runtimeextras.IsOutdatedExternalAgy(hello.CompanionHash, builtinHash) {
 		return false
@@ -795,46 +796,41 @@ func (rh *RuntimeHost) outdatedExternalAgy(hello runtimeHello) bool {
 
 // admit verifies the companion this node started, refuses an outdated external one (or only lets it fetch its update),
 // and has any other external one take over. What it verified stays with the connection until its next hello.
-func (b *agyBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, hello runtimeHello) (a companionAdmission, err error) {
+func (b *agyBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeowner.Conn, hello runtimewire.Hello) (a companionAdmission, err error) {
 	builtin := false
 	a.registered = func() []string {
 		if builtin {
 			rh.noteAgyHello(hello.Instance)
 		}
 		local := !builtin && rh.localAgyAccount(h, hello)
-		h.mu.Lock()
-		h.builtinAgy, h.localAgy = builtin, local
-		h.mu.Unlock()
+		h.MarkAgy(builtin, local)
 		return nil
 	}
-	if h.isDaemon() || hello.Runtime != agyRuntimeID {
+	if h.IsDaemon() || hello.Runtime != agyRuntimeID {
 		return a, nil
 	}
 	instance := rh.builtinAgyInstance()
-	builtin = instance != "" && hello.Instance == instance && h.startedAs(rh.builtinAgyPID())
+	builtin = instance != "" && hello.Instance == instance && h.StartedAs(rh.builtinAgyPID())
 	if builtin {
-		a.replaces = func(old *runtimeConn, _ runtimeHello) bool {
-			old.mu.Lock()
-			previous := old.hello
-			old.mu.Unlock()
-			return previous.Instance != instance && !old.isDaemon() && rh.outdatedExternalAgy(previous)
+		a.replaces = func(previous runtimewire.Hello, daemon bool) bool {
+			return previous.Instance != instance && !daemon && rh.outdatedExternalAgy(previous)
 		}
 		return a, nil
 	}
 	if rh.autoCompanions || instance != "" {
 		if builtinHash := builtinAgyPackageHash(); runtimeextras.IsOutdatedExternalAgy(hello.CompanionHash, builtinHash) {
-			if hello.Package != nil && runtimeextras.CanSelfUpdateExternalAgy(hello.Package.Name, hello.Package.Hash, builtinHash, agyPackage) && h.grantUpdateOnly(hello) {
-				runtimeextras.LogRuntime(rh.logger.Printf, "update_only_accept", hello.Runtime, h.serial, hello.CompanionHash, nil)
+			if hello.Package != nil && runtimeextras.CanSelfUpdateExternalAgy(hello.Package.Name, hello.Package.Hash, builtinHash, agyPackage) && rh.reg.GrantUpdateOnly(h, hello) {
+				runtimeextras.LogRuntime(rh.logger.Printf, "update_only_accept", hello.Runtime, h.Serial(), hello.CompanionHash, nil)
 				a.updateOnly = true
 				return a, nil
 			}
-			runtimeextras.LogRuntime(rh.logger.Printf, "preempt_outdated", hello.Runtime, h.serial, hello.CompanionHash, nil)
+			runtimeextras.LogRuntime(rh.logger.Printf, "preempt_outdated", hello.Runtime, h.Serial(), hello.CompanionHash, nil)
 			return a, &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; builtin takes precedence"}
 		}
 	}
 	if instance != "" && hello.Instance != instance {
 		a.replaces = replacesInstance(instance)
-		err = a.takeOver(ctx, "agy", &b.takeover, func() (*runtimeConn, bool) { return rh.agyPeers(instance) }, cmp.Or(b.yieldGrace, agyYieldGrace), (*runtimeConn).waitAgyIdle)
+		err = a.takeOver(ctx, "agy", &b.takeover, func() (*runtimeowner.Conn, bool) { return rh.agyPeers(instance) }, cmp.Or(b.yieldGrace, agyYieldGrace), (*runtimeowner.Conn).WaitAgyIdle)
 		a.yielded = nil // it has the same runtime id: registering h ends it
 	}
 	return a, err
@@ -842,66 +838,42 @@ func (b *agyBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, 
 
 // builtinCompanionLocked is the one word on whether h is the companion this node started, on which a guest's isolation,
 // an Inbox conversation and model.run rest: admit verified it, for this runtime id and on the socket. Callers hold h.mu.
-func (h *runtimeConn) builtinCompanionLocked() bool {
-	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID
-}
 
 // grantUpdateOnly lets a connection that is not registered yet fetch the update of hello's package.
-func (h *runtimeConn) grantUpdateOnly(hello runtimeHello) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.ready {
-		return false
-	}
-	h.updateOnly, h.updatePackage, h.updateRuntime = true, hello.Package.Name, hello.Runtime
-	return true
-}
 
-func (b *agyBridge) joined(rh *RuntimeHost, h *runtimeConn, hello runtimeHello) {
+func (b *agyBridge) joined(rh *RuntimeHost, h *runtimeowner.Conn, hello runtimewire.Hello) {
 	b.left(rh, h)
-	if r, ok := rh.current().(interface{ rememberAgyRoot(string) }); ok && !h.isDaemon() && !hello.Caps.RemoteAgent && hello.DataDir != "" && h.agent() == agyAgent {
+	if r, ok := rh.current().(interface{ rememberAgyRoot(string) }); ok && !h.IsDaemon() && !hello.Caps.RemoteAgent && hello.DataDir != "" && h.Agent() == agyAgent {
 		r.rememberAgyRoot(hello.DataDir)
 	}
 }
 
-func (b *agyBridge) left(rh *RuntimeHost, h *runtimeConn) bool {
-	if h.id() != agyRuntimeID {
+func (b *agyBridge) left(rh *RuntimeHost, h *runtimeowner.Conn) bool {
+	if h.ID() != agyRuntimeID {
 		return false
 	}
 	rh.wakeAgyBridge()
 	return true
 }
 
-func (rh *RuntimeHost) agyPeers(instance string) (builtin *runtimeConn, external bool) {
-	rh.reg.mu.Lock()
-	defer rh.reg.mu.Unlock()
-	for _, conn := range rh.reg.conns {
-		select {
-		case <-conn.peer.Done():
-			continue
-		default:
+func (rh *RuntimeHost) agyPeers(instance string) (builtin *runtimeowner.Conn, external bool) {
+	builtin, external, outdated := runtimeowner.SplitPeers(rh.reg.Peers(), func(p runtimeowner.Peer) int {
+		hello := p.Hello()
+		switch {
+		case hello.Runtime != agyRuntimeID:
+			return runtimeowner.UnrelatedPeer
+		case instance != "" && hello.Instance == instance:
+			return runtimeowner.BuiltinPeer
+		case !p.Daemon() && rh.outdatedExternalAgy(hello):
+			return runtimeowner.OutdatedPeer
 		}
-		conn.mu.Lock()
-		ready, hello := conn.ready, conn.hello
-		conn.mu.Unlock()
-		if ready && hello.Runtime == agyRuntimeID {
-			if instance == "" || hello.Instance != instance {
-				if !conn.isDaemon() && rh.outdatedExternalAgy(hello) {
-					conn.mu.Lock()
-					conn.ready = false
-					drop := conn.drop
-					conn.mu.Unlock()
-					conn.peer.Close(errors.New("outdated external agy companion"))
-					if drop != nil {
-						drop()
-					}
-					continue
-				}
-				external = true
-			} else if builtin == nil || conn.serial > builtin.serial {
-				builtin = conn
-			}
+		return runtimeowner.ExternalPeer
+	})
+	for _, p := range outdated {
+		if !rh.reg.Retire(p) {
+			return rh.agyPeers(instance) // it left or said another hello since: look again
 		}
+		p.Conn().End(errors.New("outdated external agy companion"))
 	}
 	return builtin, external
 }
@@ -909,39 +881,9 @@ func (rh *RuntimeHost) agyPeers(instance string) (builtin *runtimeConn, external
 // waitAgyIdle waits until no call to the companion is pending and agyWorking is false, the companion's connection
 // ends, or ctx does: the external-runtime handoff bounds it by its yield grace, so background work that runs longer is
 // cut then, as a long turn is.
-func (h *runtimeConn) waitAgyIdle(ctx context.Context) {
-	if h.peer.WaitPending(ctx) != nil {
-		return
-	}
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for h.agyWorking() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-h.peer.Done():
-			return
-		case <-tick.C:
-		}
-	}
-}
 
 // agyBusy: the companion has a session at work, or the node waits on a call to it (a start, a check), without waiting.
-func (h *runtimeConn) agyBusy() bool {
-	return h.peer.Pending() > 0 || h.agyWorking()
-}
-
-func (h *runtimeConn) suspendCalls() {
-	if h != nil && h.peer != nil {
-		h.peer.SuspendCalls()
-	}
-}
 
 // agyWorking: one of the companion's sessions has a turn in flight, or its turn ended while finite background work it
 // started still runs in the companion's `agy acp` (agyFiniteBackground, #17200): stopping the companion now would cut
 // either one.
-func (h *runtimeConn) agyWorking() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return panebind.CompanionWorking(h.sessions)
-}

@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -86,13 +87,12 @@ const daemonMaxMessage = 64 << 20
 
 // daemonCaps are the capabilities a daemon may declare; anything a later protocol adds is off for daemons until it is
 // allowed here on purpose.
-var daemonCaps = []string{"start", "send", "interrupt", "rename", "close", "execution", "history"}
+var daemonCaps = []string{"start", "send", "interrupt", "rename", "close", "archive", "execution", "history"}
 
 // daemonMethods are the node → runtime calls a link forwards to its daemon.
 var daemonMethods = map[string]bool{"session.items": true, "session.image": true, "session.item": true, "session.visualization": true,
-	"session.watch":   true,
-	"session.unwatch": true, "session.send": true, "session.interrupt": true, "session.rename": true, "session.close": true,
-	"session.start": true, "session.execution": true, "sessions.history": true}
+	"session.watch": true, "session.unwatch": true, "session.send": true, "session.interrupt": true, "session.rename": true, "session.close": true,
+	"session.archive": true, "session.unarchive": true, "session.start": true, "session.execution": true, "sessions.history": true}
 
 // daemonConfig is one daemon in daemons.json.
 type daemonConfig struct {
@@ -139,7 +139,7 @@ func (c *daemonConfig) validate() error {
 	if (c.Token == "") == (c.TokenFile == "") {
 		return fmt.Errorf("daemon %s: give one of token and token_file", c.ID)
 	}
-	if c.Agent = strings.TrimSpace(c.Agent); c.Agent != "" && !runtimeIDRe.MatchString(c.Agent) {
+	if c.Agent = strings.TrimSpace(c.Agent); c.Agent != "" && !runtimeowner.ValidID(c.Agent) {
 		return fmt.Errorf("daemon %s: bad agent %q", c.ID, c.Agent)
 	}
 	if c.Launcher = strings.TrimSpace(c.Launcher); c.Launcher != "" && !daemonLauncherRe.MatchString(c.Launcher) {
@@ -516,25 +516,25 @@ type daemonLink struct {
 // outer is the id the hub sees for the daemon's session id: "<daemon>.<id>"; false when either is not a valid id.
 // A subagent of one of its sessions, "<id>@<child>", becomes "<daemon>.<id>@<child>".
 func (l *daemonLink) outer(id string) (string, bool) {
-	if parent, child, ok := splitRuntimeChild(id); ok {
+	if parent, child, ok := runtimeowner.SplitRuntimeChild(id); ok {
 		out, ok := l.outer(parent)
 		return out + "@" + child, ok
 	}
-	if !runtimeIDRe.MatchString(id) {
+	if !runtimeowner.ValidID(id) {
 		return "", false
 	}
 	out := l.cfg.ID + "." + id
-	return out, runtimeIDRe.MatchString(out)
+	return out, runtimeowner.ValidID(out)
 }
 
 // inner is the daemon's own id for a session id the hub uses; false when it is not this daemon's.
 func (l *daemonLink) inner(id string) (string, bool) {
-	if parent, child, ok := splitRuntimeChild(id); ok {
+	if parent, child, ok := runtimeowner.SplitRuntimeChild(id); ok {
 		in, ok := l.inner(parent)
 		return in + "@" + child, ok
 	}
 	rest, ok := strings.CutPrefix(id, l.cfg.ID+".")
-	if !ok || !runtimeIDRe.MatchString(rest) {
+	if !ok || !runtimeowner.ValidID(rest) {
 		return "", false
 	}
 	return rest, true

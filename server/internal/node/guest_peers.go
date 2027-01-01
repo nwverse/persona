@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"iter"
 	"net"
 	"slices"
@@ -116,23 +117,20 @@ func (n *Node) visitorOrigins() assistantguest.Origins {
 		return origins
 	}
 	for id, st := range n.state.Visitors() {
-		row, h, found := n.runtimes.rowOf(id)
+		row, h, found := n.runtimes.RowOf(id)
 		listed := found && row.Status != proto.StatusOffline
 		var runtime string
 		var supported bool
 		var pid int
 		if listed {
-			runtime = h.id()
+			runtime = h.ID()
 			supported = n.runtimeSupportsGuest(h)
 			pid, _ = n.runtimes.HostStatus(h)
 		}
-		if origins.Isolated(listed, supported, runtime, func() (alone bool) {
-			n.runtimes.VisitorsStart(func(p *nodekit.SessionProcesses, id string) { alone = p.Alone(id) }, id)
-			return alone
-		}) {
+		if origins.Isolated(listed, supported, runtime, func() bool { return n.runtimes.VisitorRunsAlone(id) }) {
 			continue
 		}
-		origins.Track(id, n.runtimes.RunsIn(id, st.VisitorProcess()), runtime, listed, pid, n.runtimes.pidOf)
+		origins.Track(id, n.runtimes.RunsIn(id, st.VisitorProcess()), runtime, listed, pid, n.runtimes.PIDOf)
 		if !origins.Live() {
 			_, runs := n.agent(id)
 			origins.ObserveLocal(runs || n.localSessionProc(id) != nil, nodekit.Ended(st.StopCause()), func() bool { return n.isAssistantSession(id) })
@@ -173,8 +171,8 @@ func (n *Node) sessionsInLine(line []int) iter.Seq2[string, bool] {
 }
 
 func (n *Node) sessionOfProcess(pid int) (string, int) {
-	session, runtime := n.runtimes.ownerOfProcess(pid)
-	return assistantguest.ProcessSession(n.state, session, n.runtimes.strayOf(session)), runtime
+	session, runtime := n.runtimes.OwnerOfProcess(pid)
+	return assistantguest.ProcessSession(n.state, session, n.runtimes.StrayOf(session)), runtime
 }
 
 // bindRequest binds a socket tool request to the visitor session its peer process belongs to, rewriting the request in
@@ -193,16 +191,16 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 
 // runtimeMayAsk reports whether runtime h may ask for tools as session: inside a visitor session, only as that one; and
 // not for a session it does not run, or none, while it runs a visitor's (unnamed: that is asked too).
-func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string, unnamed bool) bool {
+func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeowner.Conn, session string, unnamed bool) bool {
 	if n.awaitStateLoaded(ctx) != nil {
 		return false
 	}
 	pid, _ := n.runtimes.HostStatus(h)
 	id, unsure := n.visitorIn(toolgate.Lineage(pid, parentPID), 0, pid)
-	if !assistantguest.CanAsk(id, unsure, session, func(id string) bool { return n.runtimes.owns(h, id) }) {
+	if !assistantguest.CanAsk(id, unsure, session, func(id string) bool { return n.runtimes.Owns(h, id) }) {
 		return false
 	}
-	return n.visitorOrigins().MayAsk(pid, unnamed, func() bool { return n.runtimes.owns(h, session) })
+	return n.visitorOrigins().MayAsk(pid, unnamed, func() bool { return n.runtimes.Owns(h, session) })
 }
 
 func (n *Node) visitorCommandSource(ctx context.Context) (string, func(string) bool, error) {

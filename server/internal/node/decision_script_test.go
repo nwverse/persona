@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +36,7 @@ func TestDecisionScriptSocketStrictEnvelope(t *testing.T) {
 	}
 	for _, tail := range []string{"{}", "null", "!"} {
 		req := sockRequest{Kind: assistantwire.MethodDecisionRaise, Input: json.RawMessage(`{` + field + `}` + tail)}
-		if reply := hub.n.handleDecision(t.Context(), req); reply.Code != "invalid_decision" {
+		if reply := hooks.NewScripts(hub.n.peer, &hub.n.hookOut, hub.n).Decision(t.Context(), req, true); reply.Code != "invalid_decision" {
 			t.Errorf("accepted trailing input %q", tail)
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -60,7 +61,7 @@ func (s *Service) inboxHandoffRoutes() {
 			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
 			return
 		}
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		in, err := inboxcontext.DecodeDraftAgentRequest(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -94,7 +95,7 @@ func (s *Service) inboxHandoffRoutes() {
 	})
 	s.handle("POST /api/v1/inbox/{id}/handoff", func(w http.ResponseWriter, r *http.Request) {
 		var in handoffReq
-		if !inboxItemUp(s, w, r) || !inboxcontext.DecodeHandoffBody(w, r, &in) {
+		if !s.inboxAccess().ItemUp(w, r) || !inboxcontext.DecodeHandoffBody(w, r, &in) {
 			return
 		}
 		in.reused = new(bool)
@@ -156,7 +157,7 @@ func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (record
 			return record.InboxItem{}, SessionRef{}, i18n.Err("assistant-owner_promise.covered")
 		}
 	}
-	allowed, err := s.inboxRefModelAllowed(ctx, r)
+	allowed, err := s.inboxAccess().RefAllowed(ctx, r)
 	if err != nil {
 		return record.InboxItem{}, SessionRef{}, err
 	}
@@ -211,7 +212,7 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 	now := time.Now().UTC()
 	var linked ledger.HandoffTask
 	if link := h.Link(); link.Allowed() && inboxreconcile.HandoffGenerationAllowed(h.Generation(), in.reviewGeneration, in.durable) {
-		if allowed, err := s.inboxRefModelAllowed(ctx, r); err == nil && allowed {
+		if allowed, err := s.inboxAccess().RefAllowed(ctx, r); err == nil && allowed {
 			todo, title := s.resolveAndPersistHandoffTask(ctx, id, "", in.Kind == "agent", to, in.targetSess, link.Source(), link.Title(), link.URL(), link.Provider(), now)
 			linked = ledger.NewHandoffTask(todo, title, in.markDone)
 		}
@@ -344,7 +345,7 @@ func (s *Service) tellHandoff(ctx context.Context, id, title string, to SessionR
 		if !found {
 			return
 		}
-		allowed, err := s.inboxRefModelAllowed(cctx, r)
+		allowed, err := s.inboxAccess().RefAllowed(cctx, r)
 		if err != nil || !allowed {
 			if err != nil {
 				s.logf("inbox: tell %s about %s: fresh visibility: %v", short(to.SessionID), id, err)
@@ -411,7 +412,7 @@ func (s *Service) confirmHandedAgent(ctx context.Context, r ledger.Ref, g *recor
 // draftable is a copy of the item when a reply may be drafted for it, held to vis when checked.
 func (s *Service) draftable(id string, vis *assistantwire.InboxVisibilityConfig, checked bool) (*record.InboxItem, error) {
 	it, err := s.inbox.DraftableItem(id, vis, checked)
-	if err == nil && checked && !s.inboxVisibilityProviderAllowed(vis, it.Source) {
+	if err == nil && checked && !s.inboxAccess().ProviderAllowed(vis, it.Source) {
 		err = record.ErrCannotReply
 	}
 	return &it, err
@@ -438,7 +439,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	}
 	item, source, title := b.sorter.PromptItemIn(it, language), record.SuggestionReplyTarget(it), clip(oneLine(it.Title), 80)
 	generation := it.ExternalReviewGen
-	ref, styleTarget := b.sorter.AgentSourceRef(it, b.larkDefault()), b.ownerStyleTargetLocked(it)
+	ref, styleTarget := b.sorter.AgentSourceRef(it, b.larkDefault()), access.TargetLocked(b.sources, it)
 	styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, in.Instruction())
 	draftSnap, policyApplied := b.richContextSnapshotLocked(it, styleTarget.KbChat), policy.AppliesTo(it)
 	var policyItem record.ReplyPolicySubject
@@ -446,7 +447,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	if policyApplied {
 		policyItem, existingSnap = record.ReplyPolicySubjectOf(it), record.CloneReplyPolicySnapshot(it.ReplyPolicy)
 	}
-	if allowed, vErr := s.inboxVisibilityModelAllowed(ctx, it); vErr != nil {
+	if allowed, vErr := s.inboxAccess().ItemAllowed(ctx, it); vErr != nil {
 		return record.InboxItem{}, SessionRef{}, record.ErrReplyPolicyDenied
 	} else if !allowed {
 		return record.InboxItem{}, SessionRef{}, record.ErrCannotReply
@@ -456,7 +457,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 		return record.InboxItem{}, SessionRef{}, ledger.ErrNoItem
 	}
 	if policyApplied {
-		if _, err := s.gateReplyPolicySuggestion(ctx, policy, policyItem, existingSnap, in.Instruction()); err != nil {
+		if _, err := s.inbox.replyPolicy.GateSuggestion(ctx, policy, policyItem, existingSnap, in.Instruction()); err != nil {
 			return record.InboxItem{}, SessionRef{}, record.ErrReplyPolicyBlocked
 		}
 	}
@@ -469,7 +470,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	policyChanged := liveErr == nil && freshPolicy.Enabled() && freshPolicy.AppliesTo(live) && (!policyApplied || !reflect.DeepEqual(initialCfg.ReplyPolicy, freshCfg.ReplyPolicy))
 	if liveErr != nil {
 		if errors.Is(liveErr, record.ErrCannotReply) {
-			s.quarantineInboxVisibility(ctx, freshCfg.Visibility)
+			s.inboxAccess().Quarantine(ctx, freshCfg.Visibility)
 		}
 		return record.InboxItem{}, SessionRef{}, liveErr
 	}
@@ -537,7 +538,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 			inboxautoagent.NewHardBrakeTarget(id, "self_replied", sess.MachineID, sess.SessionID, "", ""),
 		})
 		if errors.Is(err, record.ErrCannotReply) && postErr == nil {
-			s.quarantineInboxVisibility(ctx, postCfg.Visibility)
+			s.inboxAccess().Quarantine(ctx, postCfg.Visibility)
 		}
 		return record.InboxItem{}, SessionRef{}, err
 	}
@@ -572,7 +573,7 @@ func (s *Service) handoffView(ctx context.Context, cfg Settings) inboxreconcile.
 		background := s.backgroundMatcher(ctx, machine)
 		return func(row *proto.Session) bool {
 			return row.SessionID == cfg.Main || row.SessionID == cfg.BackgroundSupervisor || background.matches(row) ||
-				spaceOf(*row) != "" || s.isInboxModelCall(ctx, machine, row.SessionID, row.Origin)
+				spaceOf(*row) != "" || s.inboxAccess().IsModelCall(ctx, machine, row.SessionID, row.Origin)
 		}
 	})
 }

@@ -4,6 +4,7 @@ Requests arrive on stdin; credentials and command output never go into the recei
 Run `python3 webdev.py verify BACKUP` to verify a retained recovery point offline.
 """
 from collections import defaultdict
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 import contextlib
 import ctypes
 import ctypes.util
@@ -17,6 +18,7 @@ import json
 import os
 import posixpath
 from pathlib import Path, PurePosixPath
+import queue
 import re
 import ntpath
 import shutil
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import NamedTuple, Optional
 import zlib
@@ -71,6 +74,17 @@ PROTOCOL_CONST_LINE = re.compile(
 BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "integrations", "scripts",
                "schema/extension", "schema/configuration", "spec/fixtures")
 PROGRESS_INTERVAL = 0.75
+# Web development builds overlap at most two Go targets. The Node heap cap keeps
+# the two independent web processes from exhausting a workstation that also runs agents.
+BUILD_TARGET_WORKERS = 2
+NODE_HEAP_LIMIT_MB = 6144
+# The TypeScript and Vite steps each peak around 4-5 GiB RSS, so low-memory hosts serialize them and
+# defer Go targets until the Web build finishes. Unknown memory uses the conservative policy.
+WEB_OVERLAP_MIN_MEMORY_GB = 24
+# internal/hub embeds the generated web dist, while internal/runtimepkg embeds generated runtime
+# packages. persona-node and persona-manager never import internal/hub, so they can start as soon as
+# runtime generation finishes, overlapping the web build. personad and persona-hub wait for web assets.
+WEB_EMBEDDED_PROGRAMS = frozenset({"personad", "persona-hub"})
 
 
 class RuntimePathSpec(NamedTuple):
@@ -83,7 +97,13 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 12
+BACKUP_POLICY_VERSION = 13
+HISTORY_GZIP = "files.tar.gz"
+HISTORY_ZSTD = "files.tar.zst"
+ZSTD = ("zstd", "-q", "-1", "-T6", "-c")
+DUMP_ZSTD = "--compress=zstd:1"
+# Stream mode copies its pending buffer on each tar header and file chunk.
+TAR_BUFFER = 128 * 1024
 SNAPSHOT_FILE_SPEC = RuntimePathSpec("stage1-snapshot.json.gz", "excluded", False, False, "snapshot_file",
                                      "The compressed snapshot is omitted while rollback files are kept.")
 PREVIOUS_WEB = "web.prev/"
@@ -124,6 +144,8 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("data/", "state", True, True, "knowledge_base", "The default knowledge base, including history, attachments and committed source event receipts referenced by the Manager."),
     RuntimePathSpec("uploads/", "state", True, True, "uploads", "Persisted conversation and task files referenced by Hub or Manager state."),
     RuntimePathSpec("artifacts/", "excluded", False, False, "published_artifacts", "Content-addressed static site blobs for published web pages survive Hub upgrades in place."),
+    RuntimePathSpec("assistant/tmp/", "excluded", False, False, "assistant_tmp", "Temporary Agent working files and repository clones inside the built-in Assistant workspace are disposable and can be fetched again."),
+    RuntimePathSpec("assistant" + MANAGER_ID_SUFFIX + "tmp/", "excluded", False, False, "manager_assistant_tmp", "Temporary Agent working files and repository clones inside another Manager's Assistant workspace are disposable and can be fetched again."),
     RuntimePathSpec("extensions/cache/", "excluded", False, False, "extension_cache", "Downloaded extension packages can be fetched again."),
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
     RuntimePathSpec("extensions/machine-tools/", "excluded", False, False, "extension_machine_tools", "Links to host-installed tools used by extensions are recreated on launch."),
@@ -381,18 +403,25 @@ def interrupt(*_):
     raise Cancelled()
 
 
-def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None):
+def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None, processes=None, probe=False):
     # Do not echo argv: Git credentials, database URLs and hooks can be private.
     process = None
+    # signal.signal is only available in the main thread. Parallel build workers are managed by
+    # ProcessRegistry, which terminates their process groups on failure or cancellation.
+    main_thread = threading.current_thread() is threading.main_thread()
+    cancellation = defer_cancellation() if main_thread else contextlib.nullcontext(None)
     with contextlib.ExitStack() as stack:
         try:
             # A cancellation during Popen must reach the cleanup below once the
             # child group exists and its leader is available to signal and reap.
-            with defer_cancellation() as pending:
+            with cancellation as pending:
                 try:
                     process = stack.enter_context(subprocess.Popen(
                         argv, cwd=cwd, env=env, start_new_session=True,
-                        stdout=subprocess.PIPE if output else None, text=output))
+                        stdin=subprocess.DEVNULL if probe else None,
+                        stdout=subprocess.DEVNULL if probe else subprocess.PIPE if output else None, text=output))
+                    if processes is not None:
+                        processes.add(process)
                 except FileNotFoundError as exc:
                     if cwd is not None and not Path(cwd).is_dir():
                         raise
@@ -412,7 +441,12 @@ def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None):
         except BaseException:
             if process is None:
                 raise
-            with defer_cancellation():
+            cleanup_cancellation = (
+                defer_cancellation()
+                if threading.current_thread() is threading.main_thread()
+                else contextlib.nullcontext(None)
+            )
+            with cleanup_cancellation:
                 # Signal the whole child group, first allowing hook cleanup.
                 # Timeout and cancellation share the same bounded escalation.
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
@@ -434,10 +468,355 @@ def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None):
                     except ProcessLookupError:
                         break
                     time.sleep(max(0, deadline - time.monotonic()))
+            if processes is not None:
+                processes.discard(process)
             raise
         if process.returncode:
+            if processes is not None:
+                processes.discard(process)
             raise subprocess.CalledProcessError(process.returncode, argv)
+        if processes is not None:
+            processes.discard(process)
         return stdout
+
+
+class ProcessRegistry:
+    """Track process groups started by parallel build workers for bounded cancellation."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._processes = set()
+
+    def add(self, process):
+        with self._lock:
+            self._processes.add(process)
+
+    def discard(self, process):
+        with self._lock:
+            self._processes.discard(process)
+
+    def terminate(self):
+        with self._lock:
+            processes = list(self._processes)
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if all(process.poll() is not None for process in processes):
+                break
+            time.sleep(0.05)
+        for process in processes:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        for process in processes:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+timing_lock = threading.Lock()
+
+
+def log_timing(label, seconds, status="completed"):
+    with timing_lock:
+        print(f"development build timing: {label} {seconds:.3f}s {status}", flush=True)
+
+
+def run_timed(label, argv, **kwargs):
+    started = time.monotonic()
+    try:
+        result = run(argv, **kwargs)
+    except BaseException:
+        log_timing(label, time.monotonic() - started, "failed")
+        raise
+    log_timing(label, time.monotonic() - started)
+    return result
+
+
+@contextlib.contextmanager
+def timed(label):
+    started = time.monotonic()
+    try:
+        yield
+    except BaseException:
+        log_timing(label, time.monotonic() - started, "failed")
+        raise
+    log_timing(label, time.monotonic() - started)
+
+
+def node_build_environment(env):
+    # heap.mjs preserves an existing cap, so normalize it to the development-build limit.
+    options = re.sub(r"(?:^|\s)--max-old-space-size(?:=|\s+)\d+", "", env.get("NODE_OPTIONS", ""))
+    options = (options + f" --max-old-space-size={NODE_HEAP_LIMIT_MB}").strip()
+    return dict(env, NODE_OPTIONS=options)
+
+
+def web_build_environment(env, web):
+    # npm scripts add node_modules/.bin to PATH; invoking their individual steps directly must do the same.
+    web_env = node_build_environment(env)
+    bin_dir = str(Path(web) / "node_modules" / ".bin")
+    web_env["PATH"] = bin_dir + os.pathsep + web_env.get("PATH", "")
+    return web_env
+
+
+def physical_memory_bytes():
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+        except OSError:
+            pass
+    return None
+
+
+def web_build_overlaps():
+    memory = physical_memory_bytes()
+    return memory is not None and memory >= WEB_OVERLAP_MIN_MEMORY_GB * (1024 ** 3)
+
+
+def target_worker_count():
+    # Two target workers is the intended ceiling; small CPUs or memory leave headroom for the hub and agents.
+    cores = os.cpu_count() or 1
+    workers = max(1, min(BUILD_TARGET_WORKERS, cores // 4))
+    memory = physical_memory_bytes()
+    if memory is not None:
+        memory_workers = max(1, min(BUILD_TARGET_WORKERS, int((memory / (1024 ** 3) - 12) // 8)))
+        workers = min(workers, memory_workers)
+    return workers
+
+
+def go_package_jobs(workers):
+    cores = os.cpu_count() or 1
+    return max(1, min(4, cores // max(1, workers)))
+
+
+class TargetBuildPool:
+    def __init__(self, targets, server, env, tags, ldflags, request, root, artifacts,
+                 progress, workers, package_jobs, processes, overlap_web_go=True):
+        self.targets = targets
+        self.server = server
+        self.env = env
+        self.tags = tags
+        self.ldflags = ldflags
+        self.request = request
+        self.root = root
+        self.artifacts = artifacts
+        self.progress = progress
+        self.workers = workers
+        self.package_jobs = package_jobs
+        self.processes = processes
+        self.overlap_web_go = overlap_web_go
+        self.runtime_ready = threading.Event()
+        self.web_ready = threading.Event()
+        self.failed = threading.Event()
+        self.error = None
+        self.results = {}
+        self.skipped = []
+        self.completed = 0
+        self.active = set()
+        self._state_lock = threading.Lock()
+        self._progress_started = False
+        self._threads = []
+        self._early = queue.Queue()
+        self._late = queue.Queue()
+        for target in targets:
+            if target[0] in WEB_EMBEDDED_PROGRAMS:
+                self._late.put(target)
+            else:
+                self._early.put(target)
+
+    def start(self):
+        for _ in range(max(1, self.workers)):
+            thread = threading.Thread(target=self._worker, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def fail(self, error):
+        with self._state_lock:
+            if self.error is None:
+                self.error = error
+        self.failed.set()
+        self.processes.terminate()
+
+    def mark_go_step_started(self):
+        with self._state_lock:
+            self._progress_started = True
+            self._emit_locked()
+
+    def _emit_locked(self):
+        label = ""
+        if self.active:
+            program, platform = sorted(self.active)[0]
+            if GO_TARGET.fullmatch(platform):
+                label = f"{program} ({platform})"
+        self.progress.update(force=True, item_done=self.completed,
+                             item_total=len(self.targets), item_label=label)
+
+    def tick(self):
+        with self._state_lock:
+            if self._progress_started:
+                self.progress.emit()
+
+    def _worker(self):
+        try:
+            if not self.overlap_web_go:
+                while not self.web_ready.wait(0.1):
+                    if self.failed.is_set():
+                        return
+            self._drain(self._early, wait_runtime=True)
+            while not self.web_ready.wait(0.1):
+                if self.failed.is_set():
+                    return
+            self._drain(self._late, wait_runtime=False)
+        except BaseException as exc:
+            self.fail(exc)
+
+    def _drain(self, jobs, *, wait_runtime):
+        if wait_runtime:
+            while not self.runtime_ready.wait(0.1):
+                if self.failed.is_set():
+                    return
+        while not self.failed.is_set():
+            try:
+                target = jobs.get_nowait()
+            except queue.Empty:
+                return
+            self.build_target(target)
+
+    def build_target(self, target):
+        program, platform, goos, arch = target
+        key = (program, platform)
+        binary = self.root / binary_name(program, platform)
+        archive = self.artifacts / (binary.name + ".gz")
+        build_env = dict(self.env, GOOS=goos, GOARCH=arch)
+        argv = ["go", "build", "-tags", self.tags, "-trimpath", "-p", str(self.package_jobs),
+                "-ldflags", self.ldflags, "-o", str(binary), "./cmd/" + program]
+        started = time.monotonic()
+        with self._state_lock:
+            self.active.add(key)
+            if self._progress_started:
+                self._emit_locked()
+        try:
+            run_timed(f"go_build:{binary.name}", argv, cwd=self.server, env=build_env,
+                      on_tick=self.tick, processes=self.processes)
+        except subprocess.CalledProcessError as exc:
+            if self.failed.is_set():
+                raise
+            if platform in PLATFORMS:
+                self.fail(exc)
+                raise
+            print(f"development build: {program} unavailable for {platform}", flush=True)
+            log_timing(f"target:{binary.name}", time.monotonic() - started, "skipped")
+            with self._state_lock:
+                self.skipped.append(key)
+                self.active.discard(key)
+                self.completed += 1
+                if self._progress_started:
+                    self._emit_locked()
+            return
+        except BaseException as exc:
+            self.fail(exc)
+            raise
+
+        try:
+            if sys.platform == "darwin" and goos == "darwin":
+                runtime = Path(self.request["runtime"])
+                hub = Path(self.request["installed_hub_binary"])
+                installed = hub if program == "personad" else hub.parent / program
+                if not installed.is_file():
+                    packaged = hub.parent / "nodes" / binary.name
+                    if packaged.is_file():
+                        installed = packaged
+                run_timed(f"macsign:{binary.name}",
+                          [sys.executable, str(self.root / "macsign.py"), "binary", str(binary), str(installed),
+                           str(runtime), program, "--fallback", str(hub)],
+                          processes=self.processes)
+
+            compress_started = time.monotonic()
+            with binary.open("rb") as source:
+                native = compress_program(source, archive)
+            log_timing(f"compress:{archive.name}", time.monotonic() - compress_started)
+            digest_started = time.monotonic()
+            archive_sha = digest(archive)
+            log_timing(f"digest:{archive.name}", time.monotonic() - digest_started)
+            entry = {"name": archive.name, "size": archive.stat().st_size,
+                     "sha256": archive_sha, "binary_sha256": native}
+        except BaseException as exc:
+            self.fail(exc)
+            raise
+
+        with self._state_lock:
+            self.results[key] = entry
+            self.active.discard(key)
+            self.completed += 1
+            if self._progress_started:
+                self._emit_locked()
+        log_timing(f"target:{binary.name}", time.monotonic() - started)
+
+    def join(self):
+        for thread in self._threads:
+            thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def close(self):
+        self.failed.set()
+        self.processes.terminate()
+        for thread in self._threads:
+            thread.join(timeout=30)
+
+
+def run_web_build(web, web_env, processes, pool, *, parallel):
+    errors = []
+
+    def run_step(label, argv):
+        try:
+            run_timed(label, argv, cwd=web, env=web_env, processes=processes)
+        except BaseException as exc:
+            errors.append(exc)
+            pool.fail(exc)
+
+    def raise_if_failed():
+        if pool.error is not None:
+            raise pool.error
+        if errors:
+            raise errors[0]
+
+    def run_pake_and_vite():
+        run_step("web_pake", ["npm", "run", "pake:build"])
+        raise_if_failed()
+        run_step("web_vite", ["node", "scripts/heap.mjs", "vite", "build",
+                              "--mode", "development-update"])
+
+    if parallel:
+        typecheck = threading.Thread(target=lambda: run_step(
+            "web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"]), daemon=True)
+        main_build = threading.Thread(target=run_pake_and_vite, daemon=True)
+        typecheck.start()
+        main_build.start()
+        typecheck.join()
+        main_build.join()
+        raise_if_failed()
+    else:
+        run_step("web_pake", ["npm", "run", "pake:build"])
+        raise_if_failed()
+        run_step("web_typecheck", ["node", "scripts/typecheck.mjs", "--src-only"])
+        raise_if_failed()
+        run_step("web_vite", ["node", "scripts/heap.mjs", "vite", "build",
+                              "--mode", "development-update"])
+        raise_if_failed()
+    run_step("web_subapps", ["node", "scripts/build-subapps.mjs"])
+    raise_if_failed()
 
 
 def digest(path, on_read=None):
@@ -452,6 +831,17 @@ def stream_digest(stream, on_read=None):
         if on_read is not None:
             on_read(len(chunk))
     return h.hexdigest()
+
+
+class HashWriter:
+    def __init__(self, stream):
+        self.stream = stream
+        self.hash = hashlib.sha256()
+
+    def write(self, data):
+        written = self.stream.write(data)
+        self.hash.update(data)
+        return written
 
 
 def compress_program(source, archive):
@@ -660,10 +1050,14 @@ def build(request, progress=None):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("development build requires a full commit")
     root = Path(request["work"])
+    build_started = time.monotonic()
     with (root.parent / "repo-cache.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        fetch_started = time.monotonic()
         ancestors = prepare_source(root, commit)
+        log_timing("fetch", time.monotonic() - fetch_started)
         artifacts = build_artifacts(request, progress)
+    log_timing("build_total", time.monotonic() - build_started)
     return {"ancestors": ancestors, "artifacts": str(artifacts)}
 
 
@@ -673,31 +1067,13 @@ def build_artifacts(request, progress):
     artifacts.mkdir()
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", CGO_ENABLED="0")
     privacy_env = dict(env, GIT_INDEX_FILE=str(root / "build-inputs.index"))
-    run(["git", "add", "--force", "."], source, privacy_env)
+    run_timed("git_add", ["git", "add", "--force", "."], cwd=source, env=privacy_env)
     web, server = source / "web", source / "server"
-    progress.step("npm_install")
-    run(["npm", "ci", "--no-audit", "--no-fund"], web, env)
-    progress.step("web_build")
-    run(["npm", "run", "build:development"], web, privacy_env)
-    shutil.copytree(web / "dist", server / "internal/hub/webdist", dirs_exist_ok=True)
-    progress.step("runtime_packages")
-    run(["go", "run", "./internal/webasset/precompress", "internal/hub/webdist"], server, env)
-    # Runtime assets are build inputs, not a test or release pipeline.
-    run(["go", "generate", "./internal/runtimepkg"], server, env)
-    flags = (f'-s -w -X main.version={request["version"]} -X main.channel=release '
-             f'-X main.build={request["build"]} -X main.commit={selected["commit"]}')
-    if selected.get("updated_at"):
-        flags += " -X " + shlex.quote("main.commitTime=" + selected["updated_at"])
-    if request.get("release_url"):
-        flags += " -X " + shlex.quote("main.updateURL=" + request["release_url"])
-    tags = (server / "build-tags.txt").read_text().strip()
-    manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
-                "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
-    progress.step("go_build")
-    # Only targets from the Go toolchain may become paths, env values or labels.
     if request["platform"] not in PLATFORMS:
         raise ValueError("unsupported Hub platform")
-    dist = run(["go", "tool", "dist", "list"], server, env, output=True)
+    tags = (server / "build-tags.txt").read_text().strip()
+    # Only targets from the Go toolchain may become paths, env values or labels.
+    dist = run_timed("go_tool_dist_list", ["go", "tool", "dist", "list"], cwd=server, env=env, output=True)
     available = {p.replace("/", "-") for p in dist.splitlines() if re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", p)}
     managers = set(request.get("manager_platforms", ())) | {request["platform"]}
     targets = []
@@ -707,53 +1083,96 @@ def build_artifacts(request, progress):
             programs.append("persona-manager")
         if platform == request["platform"]:
             programs.append("persona-hub")
-        targets.extend((program, platform) for program in programs)
-    for i, (program, platform) in enumerate(targets):
         goos, arch = platform.split("-")
-        label = f"{program} ({platform})" if GO_TARGET.fullmatch(platform) else ""
-        progress.update(force=i == 0, item_done=i, item_total=len(targets), item_label=label)
-        binary = root / binary_name(program, platform)
+        targets.extend((program, platform, goos, arch) for program in programs)
+
+    flags = (f'-s -w -X main.version={request["version"]} -X main.channel=release '
+             f'-X main.build={request["build"]} -X main.commit={selected["commit"]}')
+    if selected.get("updated_at"):
+        flags += " -X " + shlex.quote("main.commitTime=" + selected["updated_at"])
+    if request.get("release_url"):
+        flags += " -X " + shlex.quote("main.updateURL=" + request["release_url"])
+    manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
+                "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
+
+    processes = ProcessRegistry()
+    web_overlap = web_build_overlaps()
+    workers = target_worker_count()
+    package_jobs = go_package_jobs(workers)
+    pool = TargetBuildPool(targets, server, env, tags, flags, request, root, artifacts,
+                           progress, workers, package_jobs, processes, web_overlap)
+    pool.start()
+
+    runtime_error = []
+
+    def generate_runtime_packages():
         try:
-            run(["go", "build", "-tags", tags, "-trimpath", "-ldflags", flags,
-                 "-o", str(binary), "./cmd/" + program], server, dict(env, GOOS=goos, GOARCH=arch),
-                on_tick=progress.emit if progress.send is not None else None)
-        except subprocess.CalledProcessError:
-            if platform in PLATFORMS:
-                raise
-            # Some third-party dependencies support fewer ports than Go. An
-            # unbuilt optional program stays absent from the published manifest.
-            print(f"development build: {program} unavailable for {platform}", flush=True)
-            continue
-        if sys.platform == "darwin" and goos == "darwin":
-            runtime = Path(request["runtime"])
-            hub = Path(request["installed_hub_binary"])
-            installed = hub if program == "personad" else hub.parent / program
-            if not installed.is_file():
-                packaged = hub.parent / "nodes" / binary.name
-                if packaged.is_file():
-                    installed = packaged
-            run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed),
-                 str(runtime), program, "--fallback", str(hub)])
-        archive = artifacts / (binary.name + ".gz")
-        with binary.open("rb") as src:
-            native = compress_program(src, archive)
-        entry = {"name": archive.name, "size": archive.stat().st_size,
-                 "sha256": digest(archive), "binary_sha256": native}
-        if program == "personad":
-            manifest["files"][platform] = entry
-        elif program == "persona-node":
-            manifest["nodes"][program][platform] = entry
-        else:
-            manifest["programs"].setdefault(program, {})[platform] = entry
-    if targets:
-        progress.update(force=True, item_done=len(targets), item_label="")
-    progress.step("manifest")
-    candidate = root / binary_name("personad", request["platform"])
-    declaration = json.loads(run([str(candidate), "hub", "preflight", "--export"], root, {}, output=True, timeout=10))
-    for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
-        manifest[field] = declaration[field]
-    write_json(artifacts / "manifest.json", manifest)
-    return artifacts
+            run_timed("runtimepkg_generate", ["go", "generate", "./internal/runtimepkg"],
+                      cwd=server, env=env, processes=processes)
+            pool.runtime_ready.set()
+        except BaseException as exc:
+            runtime_error.append(exc)
+            pool.fail(exc)
+
+    runtime_thread = threading.Thread(target=generate_runtime_packages, daemon=True)
+    runtime_thread.start()
+
+    try:
+        npm_env = node_build_environment(env)
+        progress.step("npm_install")
+        run_timed("npm_install", ["npm", "ci", "--no-audit", "--no-fund"],
+                  cwd=web, env=npm_env, processes=processes)
+
+        web_env = web_build_environment(privacy_env, web)
+        progress.step("web_build")
+        with timed("web_build"):
+            run_web_build(web, web_env, processes, pool, parallel=web_overlap)
+
+        with timed("runtime_packages"):
+            progress.step("runtime_packages")
+            runtime_thread.join()
+            if runtime_error:
+                raise runtime_error[0]
+            pool.runtime_ready.set()
+            with timed("web_copy"):
+                shutil.copytree(web / "dist", server / "internal/hub/webdist", dirs_exist_ok=True)
+            run_timed("web_precompress",
+                      ["go", "run", "./internal/webasset/precompress", "internal/hub/webdist"],
+                      cwd=server, env=env, processes=processes)
+        # Every web-embedding program waits for this event; node and manager builds can already have finished.
+        pool.web_ready.set()
+
+        progress.step("go_build")
+        pool.mark_go_step_started()
+        pool.join()
+        if targets:
+            progress.update(force=True, item_done=len(targets), item_label="")
+
+        for program, platform, _, _ in targets:
+            entry = pool.results.get((program, platform))
+            if entry is None:
+                continue
+            if program == "personad":
+                manifest["files"][platform] = entry
+            elif program == "persona-node":
+                manifest["nodes"][program][platform] = entry
+            else:
+                manifest["programs"].setdefault(program, {})[platform] = entry
+
+        progress.step("manifest")
+        candidate = root / binary_name("personad", request["platform"])
+        declaration = json.loads(run_timed(
+            "manifest_preflight", [str(candidate), "hub", "preflight", "--export"],
+            cwd=root, env={}, output=True, timeout=10, processes=processes))
+        for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
+            manifest[field] = declaration[field]
+        write_json(artifacts / "manifest.json", manifest)
+        return artifacts
+    except BaseException:
+        pool.fail(sys.exc_info()[1])
+        pool.close()
+        runtime_thread.join(timeout=30)
+        raise
 
 
 def native_digest(path):
@@ -779,8 +1198,8 @@ def read_manifest(path, *, directory=None):
         if path.is_symlink() or not path.is_dir():
             raise ValueError("not an owned snapshot directory")
         file = path / "manifest.json"
-        if file.is_symlink():
-            raise ValueError("linked snapshot manifest")
+        if not stat.S_ISREG(file.lstat().st_mode):
+            raise ValueError("invalid snapshot manifest file")
         m = json.loads(file.read_text())
     else:
         with browse_file(directory, "manifest.json") as stream:
@@ -826,7 +1245,7 @@ def read_manifest(path, *, directory=None):
         raise ValueError("invalid snapshot file checksums")
     if m["databases"] > len(files):
         raise ValueError("snapshot database count exceeds its inventory")
-    expected = {"files.tar.gz", "effective-databases.json"} | {f"database-{i}.dump" for i in range(m["databases"])}
+    expected = {history_name(files), "effective-databases.json"} | {f"database-{i}.dump" for i in range(m["databases"])}
     for field, prefix in (("programs", "program-"), ("nodes", "node-")):
         entries = m[field]
         if not isinstance(entries, dict):
@@ -846,6 +1265,12 @@ def read_manifest(path, *, directory=None):
     if set(files) != expected:
         raise ValueError("snapshot artifacts do not match their recovery inventory")
     return m
+
+
+def history_name(files):
+    # Older readers require the exact gzip inventory. The policy version
+    # describes the capture scope, not the codec, and cannot gate old readers.
+    return HISTORY_ZSTD if HISTORY_ZSTD in files else HISTORY_GZIP
 
 
 def declared_backup_scope():
@@ -924,16 +1349,62 @@ def history_members(archive, roots):
     return members
 
 
-def verify(path, progress=None):
+@contextlib.contextmanager
+def zstd_pipe(argv, stdin):
+    # The main thread owns the child, even when a worker is blocked feeding
+    # its pipe. Kill it before joining workers on cancellation or a failed dump.
+    process = None
+    with contextlib.ExitStack() as stack:
+        try:
+            with defer_cancellation() as pending:
+                try:
+                    process = stack.enter_context(subprocess.Popen(
+                        argv, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True))
+                except FileNotFoundError as exc:
+                    raise MissingProgram("zstd") from exc
+            if pending:
+                signal.raise_signal(pending[0])
+            yield process
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, argv)
+        except BaseException:
+            if process is not None and process.returncode is None:
+                with defer_cancellation(), contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
+@contextlib.contextmanager
+def open_history(stream, name):
+    if name == HISTORY_GZIP:
+        with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+            yield archive
+        return
+    with zstd_pipe(["zstd", "-q", "-d", "-c"], stream) as process:
+        with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=TAR_BUFFER) as archive:
+            yield archive
+        # A tar end marker may precede the frame checksum and padding. Drain
+        # to EOF and require a successful decoder exit, even for header scans.
+        while process.stdout.read(1024 * 1024):
+            pass
+
+
+def snapshot_inventory(path):
     manifest = read_manifest(path)
     files = manifest["files"]
     if {p.name for p in path.iterdir()} != set(files) | {"manifest.json"}:
         raise ValueError("snapshot contains unowned entries")
-    items = [(path / name, expected) for name, expected in files.items()]
-    if any(item.is_symlink() or not item.is_file() for item, _ in items):
+    stats = {name: (path / name).lstat() for name in files}
+    if any(not stat.S_ISREG(info.st_mode) or not info.st_size for info in stats.values()):
         raise ValueError("snapshot checksum mismatch")
+    return manifest, stats
+
+
+def verify(path, progress=None, *, members=None):
+    manifest, stats = snapshot_inventory(path)
+    items = [(path / name, expected) for name, expected in manifest["files"].items()]
     if progress is not None:
-        progress.update(force=True, bytes_done=0, bytes_total=sum(item.stat().st_size for item, _ in items),
+        progress.update(force=True, bytes_done=0, bytes_total=sum(info.st_size for info in stats.values()),
                         item_done=0, item_total=len(items))
     for i, (item, expected) in enumerate(items, 1):
         if digest(item, progress.add_bytes if progress is not None else None) != expected:
@@ -944,20 +1415,28 @@ def verify(path, progress=None):
         if native_digest(path / program["file"]) != program["sha256"]:
             raise ValueError("recovery program checksum mismatch")
     try:
-        with tarfile.open(path / "files.tar.gz", "r:gz") as archive:
-            history_members(archive, manifest["roots"])
-    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+        name = history_name(manifest["files"])
+        with (path / name).open("rb") as stream, open_history(stream, name) as archive:
+            checked = history_members(archive, manifest["roots"])
+            if members is not None:
+                members.extend(checked)
+    except MissingProgram:
+        raise
+    except (tarfile.TarError, OSError, EOFError, zlib.error, subprocess.CalledProcessError) as exc:
         raise ValueError("invalid history archive") from exc
     return manifest
 
 
 def extract_history(path, destination):
     # Operator-only, offline extraction. Apply backup never calls this path.
-    manifest = verify(path)
+    # Use only verified names, offsets and lengths. Regular members are
+    # already in stream order, so extraction never has to seek backwards.
+    members = []
+    manifest = verify(path, members=members)
     if destination.is_symlink() or (destination.exists() and (not destination.is_dir() or any(destination.iterdir()))):
         raise ValueError("recovery destination must be an empty directory")
-    with tarfile.open(path / "files.tar.gz", "r:gz") as archive:
-        members = history_members(archive, manifest["roots"])
+    name = history_name(manifest["files"])
+    with (path / name).open("rb") as stream, open_history(stream, name) as archive:
         destination.mkdir(mode=0o700, exist_ok=True)
         destination.chmod(0o700)
         # All supported Pythons use the same restricted writer. Do not delegate
@@ -1067,16 +1546,10 @@ def database_dump_baseline(store, database_count):
         if not NAME.fullmatch(path.name) or path.is_symlink():
             continue
         try:
-            manifest = read_manifest(path)
+            manifest, stats = snapshot_inventory(path)
             if manifest["databases"] != database_count:
                 continue
-            total = 0
-            for name in manifest["files"]:
-                info = (path / name).lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("snapshot artifact is not a regular file")
-                if name in dumps:
-                    total += info.st_size
+            total = sum(stats[name].st_size for name in dumps)
             if total > 0:
                 return total
         except (ValueError, OSError, KeyError, TypeError):
@@ -1342,8 +1815,26 @@ def database_environment(database):
     return env
 
 
-def dump_database(target, env, progress, before):
+def compression_options(env):
+    # Probe the actual tools before capture. Never retry a failed live dump
+    # or a failed compressor with another codec.
+    try:
+        run(["pg_dump", "--format=custom", DUMP_ZSTD, "--schema-only", "--exclude-schema=*",
+             "--no-password", "--no-sync", "--file", os.devnull], env=env, timeout=30, probe=True)
+        compression = DUMP_ZSTD
+    except subprocess.CalledProcessError:
+        compression = "--compress=1"
+    try:
+        run(ZSTD, timeout=10, probe=True)
+        history = HISTORY_ZSTD
+    except (MissingProgram, subprocess.CalledProcessError):
+        history = HISTORY_GZIP
+    return compression, history
+
+
+def dump_database(target, env, progress, before, compression, check_archive):
     def report_size():
+        check_archive()
         try:
             size = target.stat().st_size
         except FileNotFoundError:
@@ -1352,14 +1843,14 @@ def dump_database(target, env, progress, before):
 
     # pg_dump writes directly to disk. Sample the file while it runs without
     # reading its output or relying on a database size or compression estimate.
-    run(["pg_dump", "--format=custom", "--no-owner", "--no-acl", "--file", str(target)],
-        env=env, on_tick=report_size if progress.send is not None else None)
+    run(["pg_dump", "--format=custom", compression, "--no-owner", "--no-acl", "--file", str(target)],
+        env=env, on_tick=report_size)
     size = target.stat().st_size
     progress.update(bytes_done=before + size)
     with target.open("rb") as stream:
         if size < 5 or stream.read(5) != b"PGDMP":
             raise BackupValidationError("dump", "database dump is incomplete")
-    run(["pg_restore", "--list", str(target)], output=True)
+    run(["pg_restore", "--list", str(target)], output=True, on_tick=check_archive)
     return size
 
 
@@ -1767,7 +2258,8 @@ def backup_entries(request):
     with browse_directory(store.parent.resolve(), (store.name, ident)) as directory:
         manifest = read_manifest(store / ident, directory=directory)
         roots = manifest["roots"]
-        with browse_file(directory, "files.tar.gz") as stream, tarfile.open(fileobj=stream, mode="r:gz") as archive:
+        name = history_name(manifest["files"])
+        with browse_file(directory, name) as stream, open_history(stream, name) as archive:
             members = history_members(archive, roots)
         runtime = archived_runtime(request, roots, members)
         entries, labels = archived_browse_tree(parts, members, roots, runtime)
@@ -1786,10 +2278,12 @@ def backup_entries(request):
 
 
 class HistoryReader:
-    def __init__(self, source, progress):
-        self.source, self.progress = source, progress
+    def __init__(self, source, progress, stop):
+        self.source, self.progress, self.stop = source, progress, stop
 
     def read(self, size):
+        if self.stop.is_set():
+            raise Cancelled()
         chunk = self.source.read(size)
         self.progress.add_bytes(len(chunk))
         return chunk
@@ -1815,13 +2309,15 @@ def write_history_symlinks(archive, links, by_name):
         archive.addfile(info)
 
 
-def archive_history(scope, excluded, target, progress):
+def archive_history(scope, excluded, stream, progress, stop):
     # The metadata-only pass skips the same subtrees as the archive pass.
     # Counters track regular files and uncompressed bytes entering the archive.
     declared = declared_runtime_paths(scope.runtime) if scope.runtime is not None else {}
     size = count = 0
     linked_inodes = set()
     for _, _, info in history_entries(scope, excluded, declared):
+        if stop.is_set():
+            raise Cancelled()
         if stat.S_ISREG(info.st_mode):
             if info.st_nlink > 1:
                 inode = (info.st_dev, info.st_ino)
@@ -1835,8 +2331,11 @@ def archive_history(scope, excluded, target, progress):
     by_name = {}
     links = {}
     root_paths = {f"root-{i}": str(root).rstrip("/") + "/" for i, root in enumerate(scope.roots)}
-    with tarfile.open(target, "w:gz", compresslevel=zlib.Z_BEST_SPEED, dereference=False, copybufsize=1024 * 1024) as archive:
+    with tarfile.open(fileobj=stream, mode="w|", bufsize=TAR_BUFFER, dereference=False,
+                      copybufsize=TAR_BUFFER) as archive:
         for path, name, _ in history_entries(scope, excluded, declared):
+            if stop.is_set():
+                raise Cancelled()
             info = archive.gettarinfo(str(path), name)
             if info is None:
                 continue
@@ -1882,7 +2381,7 @@ def archive_history(scope, excluded, target, progress):
                 continue
             if info.isfile():
                 with path.open("rb") as source:
-                    archive.addfile(info, HistoryReader(source, progress))
+                    archive.addfile(info, HistoryReader(source, progress, stop))
                 written += 1
                 progress.update(item_done=written)
             else:
@@ -1999,14 +2498,81 @@ def archive_programs(sources, temporary, manifest):
         else:
             if compare_host:
                 source.seek(0)
-            native = compress_program(source, artifact)
-            manifest["files"][artifact.name] = digest(artifact)
+            with artifact.open("xb") as stream:
+                output = HashWriter(stream)
+                native = compress_program(source, output)
+            manifest["files"][artifact.name] = output.hash.hexdigest()
         if program_stamp(source) != stamp:
             raise ValueError("installed program changed during backup")
         entry = {"file": artifact.name, "sha256": native}
         if not node:
             entry["target"] = source.name
         manifest[field][name] = entry
+
+
+def capture(scope, excluded, temporary, database_envs, expected_dump_bytes, options, progress):
+    compression, name = options
+    stop = threading.Event()
+    show_files = threading.Event()
+
+    # Preserve the existing ordered progress contract. While dumps run the
+    # archive tracks its own counters, then reports its actual head start.
+    def report_files(event):
+        if show_files.is_set() and progress.send is not None:
+            progress.send(event)
+
+    files = Progress("backing_up", report_files)
+    files.started = progress.started
+    files.step("archive_files")
+    dump_total = {"bytes_total": expected_dump_bytes} if expected_dump_bytes else {}
+    progress.step("database_dump", item_done=0, item_total=len(database_envs), bytes_done=0, **dump_total)
+
+    def pack():
+        with (compressor.stdin if compressor else gzip.GzipFile(fileobj=output, mode="wb",
+                                                               compresslevel=zlib.Z_BEST_SPEED)) as stream:
+            archive_history(scope, excluded, stream, files, stop)
+
+    def drain():
+        with compressor.stdout as stream:
+            shutil.copyfileobj(stream, output, 1024 * 1024)
+
+    def check_archive():
+        try:
+            if compressor and compressor.poll():
+                raise subprocess.CalledProcessError(compressor.returncode, ZSTD)
+            for job in jobs:
+                if job.done():
+                    job.result()
+        except Exception:
+            if not show_files.is_set():
+                progress.step("archive_files")
+            raise
+
+    codec = zstd_pipe(ZSTD, subprocess.PIPE) if name == HISTORY_ZSTD else contextlib.nullcontext()
+    with (temporary / name).open("xb") as target, ThreadPoolExecutor(max_workers=2) as workers, codec as compressor:
+        output = HashWriter(target)
+        try:
+            print("development backup: configuration and history files", flush=True)
+            jobs = [workers.submit(drain)] if compressor else []
+            jobs.append(workers.submit(pack))
+            dumped = 0
+            for i, database_env in enumerate(database_envs):
+                check_archive()
+                print(f"development backup: database {i}", flush=True)
+                # Parsed libpq fields go in the environment, never argv or the receipt.
+                path = temporary / f"database-{i}.dump"
+                dumped += dump_database(path, database_env, progress, dumped, compression, check_archive)
+                if i + 1 < len(database_envs):
+                    progress.update(item_done=i + 1)
+            progress.update(force=True, item_done=len(database_envs), bytes_done=dumped, bytes_total=dumped)
+            progress.step("archive_files")
+            show_files.set()
+            wait(jobs, return_when=FIRST_EXCEPTION)
+            check_archive()
+            files.emit(force=True)
+        finally:
+            stop.set()
+    return name, output.hash.hexdigest()
 
 
 def snapshot(request, progress=None):
@@ -2018,6 +2584,7 @@ def snapshot(request, progress=None):
     # wait may have taken place since the early preflight released it.
     with backup_preflight(request) as (scope, databases, database_envs, store, resolved_store, retain):
         expected_dump_bytes = database_dump_baseline(store, len(database_envs))
+        options = compression_options(database_envs[0])
         coordination = store / "coordination-pending.json"
         ident = "snapshot-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S%f") + "-" + request["candidate"]["commit"][:12]
         if not NAME.fullmatch(ident):
@@ -2058,24 +2625,9 @@ def snapshot(request, progress=None):
                     refuse_store_around_roots(scope, resolved_store)
                 # Hooks must stop every DB/file writer in this snapshot's scope,
                 # including independent managers, before returning successfully.
-                dump_total = {"bytes_total": expected_dump_bytes} if expected_dump_bytes else {}
-                progress.step("database_dump", item_done=0, item_total=len(database_envs),
-                              bytes_done=0, **dump_total)
-                dumped = 0
-                for i, database_env in enumerate(database_envs):
-                    print(f"development backup: database {i}", flush=True)
-                    target = temporary / f"database-{i}.dump"
-                    # Parsed libpq fields go in the environment, never argv or the receipt.
-                    dumped += dump_database(target, database_env, progress, dumped)
-                    if i + 1 < len(database_envs):
-                        progress.update(item_done=i + 1)
-                # All dumps have passed pg_restore --list; report the real total.
-                progress.update(force=True, item_done=len(database_envs),
-                                bytes_done=dumped, bytes_total=dumped)
-                progress.step("archive_files")
-                # Exclude the store in either spelling, even within a collected tree.
-                print("development backup: configuration and history files", flush=True)
-                archive_history(scope, {store, resolved_store}, temporary / "files.tar.gz", progress)
+                name, checksum = capture(scope, {store, resolved_store}, temporary, database_envs,
+                                         expected_dump_bytes, options, progress)
+                manifest["files"][name] = checksum
                 # Effective environment overrides can differ from hub.json. Keep
                 # restore DSNs only in this private backup, never in its manifest/API.
                 write_json(temporary / "effective-databases.json", databases)
@@ -2121,10 +2673,10 @@ def snapshot(request, progress=None):
             archive_programs(sources, temporary, manifest)
             handles.close()
             progress.step("verify_snapshot")
-            # Hash the immutable dumps and history after releasing live writers.
-            for path in temporary.iterdir():
-                if path.name not in manifest["files"]:
-                    manifest["files"][path.name] = digest(path)
+            # pg_dump seeks back to fill the custom archive's table of contents.
+            # Hash those finalized bytes only after releasing live writers.
+            for name in ["effective-databases.json", *(f"database-{i}.dump" for i in range(len(databases)))]:
+                manifest["files"][name] = digest(temporary / name)
             write_json(temporary / "manifest.json", manifest)
             for member in temporary.iterdir():
                 sync_dir(member)
@@ -2135,13 +2687,18 @@ def snapshot(request, progress=None):
             progress.emit(force=True)
             print("development backup: verified " + ident, flush=True)
         pruned = []
-        owned = []
+        owned = [published]
         for path in store.iterdir():
-            if NAME.fullmatch(path.name) and not path.is_symlink():
+            if path != published and NAME.fullmatch(path.name):
                 try:
-                    verify(path)
-                    owned.append(path)
-                except (ValueError, OSError, json.JSONDecodeError):
+                    # Publication writes the manifest last and renames the
+                    # directory. Leave subsequently edited files for inspection.
+                    _, stats = snapshot_inventory(path)
+                    marker = (path / "manifest.json").stat()
+                    if (marker.st_ctime_ns <= path.stat().st_ctime_ns and
+                            all(info.st_ctime_ns <= marker.st_ctime_ns for info in stats.values())):
+                        owned.append(path)
+                except (ValueError, OSError):
                     pass  # Unknown/damaged data is retained for inspection.
         for old in sorted(owned)[:-retain]:
             print("development backup: cleaning " + old.name, flush=True)

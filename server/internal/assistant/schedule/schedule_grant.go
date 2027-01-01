@@ -354,7 +354,7 @@ func (c *Component) ScheduledBriefingTurn(ctx context.Context, machine, session 
 	if !ok || !round.briefing {
 		return false
 	}
-	items, ok := c.host.LastTurnItems(ctx, machine, session)
+	items, ok := c.lastTurnItems(ctx, machine, session)
 	if !ok {
 		return false
 	}
@@ -475,7 +475,7 @@ func (c *Component) scheduledRoundFor(ctx context.Context, machine, session stri
 	if !ok {
 		return Task{}, false
 	}
-	items, read := c.host.LastTurnItems(ctx, machine, session)
+	items, read := c.lastTurnItems(ctx, machine, session)
 	if !read {
 		return Task{}, false
 	}

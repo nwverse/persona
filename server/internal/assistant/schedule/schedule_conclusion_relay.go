@@ -72,7 +72,7 @@ func (c *Component) exclusiveRun(items []proto.Item, run ScheduleRun, key string
 func (c *Component) evaluateDetachedConclusion(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session, verifiedItems []proto.Item, main string, known bool) scheduledrun.DetachedEval {
 	items, itemsOK := verifiedItems, len(verifiedItems) > 0
 	if !itemsOK {
-		items, itemsOK = c.host.LastTurnItems(ctx, machine, run.SessionID)
+		items, itemsOK = c.lastTurnItems(ctx, machine, run.SessionID)
 	}
 	var cur proto.Session
 	var curOK bool
@@ -138,7 +138,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 				rawConclusion = scheduledrun.ConclusionText(verifiedItems, true, "")
 			}
 		} else {
-			items, itemsOK := c.host.LastTurnItems(ctx, machine, run.SessionID)
+			items, itemsOK := c.lastTurnItems(ctx, machine, run.SessionID)
 			if requireProvenance {
 				if itemsOK && c.exclusiveRun(items, run, t.StateRunKey) {
 					rawConclusion = scheduledrun.ConclusionText(items, true, "")

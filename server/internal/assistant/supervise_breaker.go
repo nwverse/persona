@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Circuit breaker and backoff for the background supervisor (#12650). The state and its rules live in
@@ -73,6 +74,10 @@ func (s *Service) noteAssistantDenied(ctx context.Context, machine, session, too
 	s.background.Denied(time.Now, tool, short(session), backgroundHost{s})
 }
 
+func backgroundToolProgress(call ToolCall, result string) bool {
+	return supervisepure.BackgroundToolProgress(toolcaps.ForTool(call.Name).BackgroundProgress(), result)
+}
+
 // noteBackgroundToolProgress records the receipt of a tool call that started at ref and made progress.
 func (s *Service) noteBackgroundToolProgress(ctx context.Context, ref background.RoundRef, call ToolCall) {
 	var a struct {
@@ -82,7 +87,7 @@ func (s *Service) noteBackgroundToolProgress(ctx context.Context, ref background
 	}
 	_ = json.Unmarshal(call.Arguments, &a)
 	todoID := a.TodoID
-	if todoID == "" && call.Name == "agent_send" && a.SessionID != "" {
+	if todoID == "" && toolcaps.ForTool(call.Name).ProgressUsesSession() && a.SessionID != "" {
 		if m, ok := s.machineByName(ctx, a.Machine); ok {
 			todoID = s.ActiveTodoOf(m.ID, a.SessionID)
 		} else if a.Machine != "" {

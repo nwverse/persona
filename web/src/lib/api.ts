@@ -20,6 +20,7 @@ import { settleSidebarConversationTreeMigration } from "./sidebar-conversation-t
 import { thumbEpoch } from "./thumb-epoch";
 
 export { CLIENT_FEATURES, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, MIN_HUB_PROTOCOL, READ_TIMEOUT_MS } from "./early-contract";
+export const OP_HEADER = "X-Persona-Op-Id";
 
 export type ClientCompatCode = "app_too_old" | "hub_too_old";
 export interface ClientCompatRefusal {
@@ -847,13 +848,20 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     onResponse?.(res.headers, res.status);
     return (await (readBlob ? readBlob(res, init.signal) : res.blob().catch((e: unknown) => { throw isAbort(e) ? e : unreachable(e); }))) as T;
   }
-  const { text, readFailed } = await bodyText(res);
+  const admission = method.toUpperCase() === "POST" && isTurnAdmission(path, init.json);
+  const { text, readFailed } = await bodyText(res, admission);
   const { data, isJson } = parseResponseBody(text);
   if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && intercepted(res, isJson)) {
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   noteHubResponseRecovered(res, { notModified, isJson, readFailed, allowHtmlResponse, owner, token: init.token, isAuthContextCurrent });
-  if (!res.ok && !notModified) {
+  if (readFailed && admission && (res.ok || res.status >= 500)) {
+    // The missing body may have confirmed delivery or ruled out retry. Only the receipt can settle it.
+    data.delivered = "unknown";
+    const id = headers.get(OP_HEADER);
+    if (id) data.operation_id = id;
+  }
+  if (readFailed || (!res.ok && !notModified)) {
     throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token, isAuthContextCurrent);
   }
   noteObservedSelfToken(method, path, owner, data);
@@ -918,7 +926,7 @@ export function isAbort(e: unknown): e is DOMException {
 /** Whether the request may not have reached a running hub: fetch failed, or something in front of it answered 502/503/504. */
 export function isTransient(e: unknown): boolean {
   if (isNetworkFailure(e)) return true; // fetch: the connection failed (an abort is a DOMException); a page bug is no gap
-  if (!(e instanceof ApiError) || ![502, 503, 504].includes(e.status)) return false;
+  if (!(e instanceof ApiError) || e.bodyReadFailed || ![502, 503, 504].includes(e.status)) return false;
   if (!e.isJson) return true;
   if (e.code || e.body.delivered !== undefined) return false;
   return !errorObjectIsNonRetryable(e.body) && !errorObjectHasTerminalStop(e.body);
@@ -973,13 +981,21 @@ function unreachable(e: unknown): unknown {
   return e instanceof TypeError && !(e instanceof HubUnreachableError) ? new HubUnreachableError(e) : e;
 }
 
-/** Keep a received 4xx status even if its body was lost, without mistaking it for an empty reply. */
-async function bodyText(res: Response): Promise<{ text: string; readFailed: boolean }> {
+function isTurnAdmission(path: string, json: unknown): boolean {
+  const route = path.split("?")[0];
+  return /^\/sessions\/[^/]+\/[^/]+\/messages$/.test(route) || route === "/assistant/conversations"
+    || /^\/inbox\/[^/]+\/handoff\/queue$/.test(route)
+    || (route === "/sessions" && !!json && typeof json === "object" && ("client_msg_id" in json || "prompt" in json));
+}
+
+/** Preserve 4xx statuses and interrupted turn admissions without treating a lost body as an empty reply. */
+async function bodyText(res: Response, admission = false): Promise<{ text: string; readFailed: boolean }> {
   try {
     return { text: await res.text(), readFailed: false };
   } catch (e) {
-    if (res.status >= 400 && res.status < 500 && !isAbort(e)) return { text: "", readFailed: true };
-    throw isAbort(e) ? e : unreachable(e);
+    if (isAbort(e)) throw e;
+    if (admission || (res.status >= 400 && res.status < 500)) return { text: "", readFailed: true };
+    throw unreachable(e);
   }
 }
 

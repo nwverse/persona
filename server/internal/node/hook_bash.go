@@ -39,17 +39,17 @@ func (g bashGate) OnePassword(in hookInput, command string) string {
 
 // Taint goes by the hook's permission mode; the assistant's check goes by the session's (larkCheckOutcomeWithMode).
 func (g bashGate) Taint(ctx context.Context, in hookInput, command string, ix proto.Interaction) (hooks.Decision, error) {
-	out, _, err := g.n.taintPivotOutcome(ctx, string(in.SessionID), in.Cwd, command, in.PermissionMode, ix)
-	return hooks.ParseDecision(out.decision, out.reason), err
+	out, _, err := g.n.commandGate().Pivot(ctx, string(in.SessionID), in.Cwd, command, in.PermissionMode, ix)
+	return hooks.ParseDecision(out.Decision(), out.Reason()), err
 }
 func (g bashGate) DocumentRedirect(ctx context.Context, in hookInput, command string) (string, bool) {
-	return g.n.docWriteRedirect(ctx, string(in.SessionID), in.Cwd, command, "")
+	return g.n.commandGate().DocWriteRedirect(ctx, string(in.SessionID), in.Cwd, command, "")
 }
 func (g bashGate) WriteBoundary(ctx context.Context, in hookInput, ix proto.Interaction) (hooks.Decision, error) {
 	return g.n.hookWriteBoundary(ctx, in, ix, json.RawMessage(in.ToolInput))
 }
 func (g bashGate) AssistantBash(ctx context.Context, in hookInput, ix proto.Interaction) (hooks.Decision, error) {
-	return g.n.larkGateWithEdit(ctx, in, ix)
+	return g.n.commandGate().ReviewEdit(ctx, in, ix)
 }
 
 // preToolOutput alone puts a hooks.Decision on the wire, its error as it came. A call left to the CLI has a nil output.
