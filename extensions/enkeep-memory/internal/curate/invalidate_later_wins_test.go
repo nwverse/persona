@@ -106,6 +106,7 @@ func TestSupersedeDispatchedOwnerDateUsesUnifiedResolution(t *testing.T) {
 			b.Evidence[0].Who = entry.WhoSelf
 			b.Evidence[0].Authority = entry.AuthDirectSelfCorrection
 			b.Evidence[0].SessionClass = entry.SessionDirectHuman
+			a.ID, b.ID = "e-ai", "e-owner"
 			c.St.S.Entries["e-ai"] = a
 			c.St.S.Entries["e-owner"] = b
 			c.St.S.SeenSessions = map[string]*store.SeenSession{
