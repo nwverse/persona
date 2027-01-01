@@ -804,6 +804,8 @@ go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core
 go server/internal/dialogwire core
+go server/internal/directionid core
+go server/internal/directionid/directionidadapt core
 go server/internal/domainkit/clock core
 go server/internal/domainkit/clock/clocktest core
 go server/internal/domainkit/defect core

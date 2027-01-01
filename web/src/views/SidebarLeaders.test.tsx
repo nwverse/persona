@@ -153,8 +153,8 @@ describe("the leader conversations in the sidebar", () => {
 
   it("shows pinned directions in hub order, followed by Recent and its history footer", async () => {
     await renderSidebar();
+    await vi.waitFor(() => expect(headings()).toEqual([t("sidebar.directions"), t("sidebar.recent_chats")]), { timeout: 5000 });
     expect(rowIds()).toEqual(["lead-a", "lead-b", "newest", "mine"]);
-    expect(headings()).toEqual([t("sidebar.directions"), t("sidebar.recent_chats")]);
     expect(t("sidebar.directions")).toBe("方向");
     expect(t("sidebar.recent_chats")).toBe("最近");
     expect(row("lead-a").textContent).toContain("Product");

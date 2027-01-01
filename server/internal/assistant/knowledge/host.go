@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -22,98 +23,68 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// Host is what the knowledge base takes from the rest of the assistant: the platform's base, and the few things it
-// asks of the other parts, each declared here by what it needs (docs/server/architecture.md "The assistant root
-// package"). The root's knowledge_wire.go implements it.
+// Host is what the knowledge base takes from the rest of the assistant: platform.Base plus the narrow methods
+// implemented by the root's knowledge_wire.go (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 
-	// HandleFallback serves an internal path-only fallback the hub does not relay, which the kernel's Route takes
-	// no pattern for (module.go). The routes the hub relays go through the kernel instead.
-	HandleFallback(pattern string, fn http.HandlerFunc)
-
-	// Connected: the assistant is connected to the hub now (true for a hub that cannot tell).
-	Connected() bool
-	// EventPublisher is the hub's publisher of the typed kb events; nil for a hub that has none (in-process embedders).
-	EventPublisher() EventPublisher
-
-	// Owner is the owner's name for the models' prompts.
-	Owner(ctx context.Context) string
-	// OwnerLanguage is the owner's language, for a recording that says none.
-	OwnerLanguage() i18n.Lang
-	// SavedZone is the user's time zone from the saved settings; false while they cannot be read.
-	SavedZone(ctx context.Context) (*time.Location, bool)
-	// SavedOwnerAliases are the owner's aliases from the saved settings; false while they cannot be read.
-	SavedOwnerAliases(ctx context.Context) ([]string, bool)
-	// TopicsNow: the topics lane is on.
-	TopicsNow() bool
-	// ModuleSwitch is the modules row as the provider seams read it.
-	ModuleSwitch() moduleswitch.Set
-	// PurposeModel is the model client of a purpose (the models' part).
+	SavedProfile(ctx context.Context) (SavedProfileView, bool)
+	RecordingRetention() RecordingRetentionView
 	PurposeModel(id string) *ai.Client
-
-	// ExtensionGrant is what extension ext was granted of the owner's information.
 	ExtensionGrant(ctx context.Context, ext string) DocGrant
-
-	// OpenTodoProjects are the project slugs unfinished to-dos are filed under; an error while the to-dos cannot be
-	// read.
 	OpenTodoProjects(ctx context.Context) ([]string, error)
-	// InboxOfKBChat are the Inbox's items of a knowledge-base chat.
 	InboxOfKBChat(ctx context.Context, c *kb.Chat) []ChatInboxItem
-
-	// The recording module's part (recording_host.go and the meeting files).
-	AttendResume(e *kb.Engine)
-	DaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error)
 	EveningClock() (int, int)
 	FinalPasses(ctx context.Context)
-	HubSweep(e *kb.Engine)
-	MeetingRoomsSweep(ctx context.Context, e *kb.Engine)
-	MinutesDaysNow() int
-	RecordingAudioDaysNow() int
-	RecordingHook(e *kb.Engine)
-	// RecordingModuleOn is the module's switch when the assistant started; RecordingOn is whether recording is there now.
-	RecordingModuleOn() bool
-	RecordingOn() bool
-	RecordingTextDaysNow() int
-	RecordingWait(d time.Duration)
 	TranscriptionReadyCached() bool
-	// TaskLessonSources returns the lesson switch and, for the given source to-do ids, their titles while present.
 	TaskLessonSources(ctx context.Context, todoIDs []string) (enabled bool, titles map[string]string)
-
-	// HistoryNotice pushes the knowledge history import's notice to the owner, counted as the import's card
-	// (knowledge_ui.go; the root's card_layers.go).
 	HistoryNotice(ctx context.Context, title, body string)
-	// OutageNotice sends and records a P1 notice about a sustained model failure.
 	OutageNotice(ctx context.Context, id, title, body string) error
 }
 
-// EventPublisher publishes the typed kb events (assistantwire.EventKBChanged, EventKBForgotten) to the hub; they never
-// enter the public ws.broadcast path.
+// SavedProfileView holds the saved settings knowledge reads when a stale value is unsafe (time zone and aliases).
+type SavedProfileView struct {
+	zone         *time.Location
+	ownerAliases []string
+}
+
+func NewSavedProfileView(zone *time.Location, ownerAliases []string) SavedProfileView {
+	return SavedProfileView{zone: zone, ownerAliases: ownerAliases}
+}
+
+// RecordingRetentionView holds the last-good recording retention days (text, audio, minutes; 0 keeps forever).
+type RecordingRetentionView struct {
+	textDays    int
+	audioDays   int
+	minutesDays int
+}
+
+func NewRecordingRetentionView(textDays, audioDays, minutesDays int) RecordingRetentionView {
+	return RecordingRetentionView{textDays: textDays, audioDays: audioDays, minutesDays: minutesDays}
+}
+
+// EventPublisher publishes typed kb events (EventKBChanged, EventKBForgotten) to the hub.
 type EventPublisher interface {
 	KBEvent(event string, params any) error
 }
 
-// DocGrant is what an extension was granted of the owner's information (Host.ExtensionGrant), as the assistant's usage
-// rules read it. nil is no grant at all: every sensitive document is hidden from it.
+// DocGrant decides whether a sensitive document is hidden from an extension (nil hides every sensitive document).
 type DocGrant interface {
-	// Hides says whether a sensitive document (DocSensitive) of this sensitivity and category is hidden from the
-	// extension.
 	Hides(sensitive bool, category string) bool
 }
 
-// Options is where the assistant keeps the knowledge base.
+// Options configures the knowledge base and its direct collaborators wired at construction.
 type Options struct {
-	// Dir is the data directory (~/.persona/data, the hub's own when the assistant runs beside it); "": none.
-	Dir string
-	// KeyDir holds handles.key, the key of the senders' identity hints (kb/handles.go); "": none are kept.
-	KeyDir string
-	// ResidentSpace answers for track-owned recordings in the resident phone-sync routes; nil when unavailable.
-	ResidentSpace ResidentSpaceHost
-	// RecordingNowConnections lists recording ids with an active audio socket for ?now=1 when no legacy writer handler
-	// is registered; nil reports recording_active_unavailable.
-	RecordingNowConnections func(context.Context) (map[string]bool, error)
-	// BroadcastEvent publishes a settings-change notification to connected clients; nil skips the notification.
-	BroadcastEvent func(context.Context, any)
+	Dir                     string                                         // data directory (~/.persona/data); "": none
+	KeyDir                  string                                         // handles.key directory; "": none kept
+	ModuleSwitch            moduleswitch.Set                               // modules row fixed at startup
+	HandleFallback          func(pattern string, fn http.HandlerFunc)      // path-only HTTP fallbacks; nil skips
+	Connected               func() bool                                    // hub connectivity probe; nil defaults to true
+	EventPublisher          func() EventPublisher                          // typed kb event publisher; nil disables
+	RecordingRuntime        func() *meetingbook.RecordingRuntime           // recording runtime collaborator; nil means absent
+	ResidentSpace           ResidentSpaceHost                              // track-owned recordings in phone-sync routes
+	RecordingNowConnections func(context.Context) (map[string]bool, error) // active audio sockets for ?now=1
+	BroadcastEvent          func(context.Context, any)                     // settings-change broadcast; nil skips
 }
 
 // Component is the assistant's knowledge base: its engine, loop, routes and bus methods, with the state that was the
@@ -138,6 +109,16 @@ type Component struct {
 	historyHost    func(context.Context) (context.Context, context.CancelFunc, knowledgeuihost.Installation, error)
 	memoryRetainer MemoryRetainer
 	workspaces     WorkspaceProvider
+
+	moduleSwitch     moduleswitch.Set
+	handleFallbackFn func(pattern string, fn http.HandlerFunc)
+	connectedFn      func() bool
+	eventPublisherFn func() EventPublisher
+	recordingRuntime func() *meetingbook.RecordingRuntime
+	// daySentHook, topicsOnHook and ownerLangHook are package-internal test overrides; nil in production.
+	daySentHook   func(context.Context, *kb.Engine, assistantwire.KBDayParams) (assistantwire.KBDayResult, error)
+	topicsOnHook  func() bool
+	ownerLangHook func() i18n.Lang
 
 	// recordingResidentMu guards the old writer's ?now=1 handler and per-id first-upload gates used by the resident
 	// phone-sync endpoints (recording_routes_c5c2.go).
@@ -171,6 +152,11 @@ func New(h Host, o Options) *Component {
 	c.kb.chatCompression.writer = &chatCompressionWriter{builtin: true}
 	c.kbHistoryInit()
 	c.kb.dir, c.kb.keyDir = o.Dir, o.KeyDir
+	c.moduleSwitch = o.ModuleSwitch
+	c.handleFallbackFn = o.HandleFallback
+	c.connectedFn = o.Connected
+	c.eventPublisherFn = o.EventPublisher
+	c.recordingRuntime = o.RecordingRuntime
 	c.residentSpace = o.ResidentSpace
 	c.recordingNowConnections = o.RecordingNowConnections
 	c.broadcastEvent = o.BroadcastEvent
