@@ -67,6 +67,10 @@ export interface CoreProjectionHooks {
   coreProjectInputClip?: (input: string) => string;
   /** Optional rewind/edit replay only. The hub still decides whether a rewind executes. */
   coreProjectRewindEdit?: (input: string) => string;
+  /** Optional off-thread replays only. A missing hook leaves the caller's pure TS reader in control. */
+  coreProjectGraphLayout?: (input: string) => string;
+  coreProjectMinutesWait?: (input: string) => string;
+  coreProjectPromptCache?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -127,6 +131,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTimeRule) next.coreProjectTimeRule = source.coreProjectTimeRule;
   if (source.coreProjectInputClip) next.coreProjectInputClip = source.coreProjectInputClip;
   if (source.coreProjectRewindEdit) next.coreProjectRewindEdit = source.coreProjectRewindEdit;
+  if (source.coreProjectGraphLayout) next.coreProjectGraphLayout = source.coreProjectGraphLayout;
+  if (source.coreProjectMinutesWait) next.coreProjectMinutesWait = source.coreProjectMinutesWait;
+  if (source.coreProjectPromptCache) next.coreProjectPromptCache = source.coreProjectPromptCache;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -198,6 +205,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTimeRule) merged.coreProjectTimeRule = hooks.coreProjectTimeRule;
   if (hooks.coreProjectInputClip) merged.coreProjectInputClip = hooks.coreProjectInputClip;
   if (hooks.coreProjectRewindEdit) merged.coreProjectRewindEdit = hooks.coreProjectRewindEdit;
+  if (hooks.coreProjectGraphLayout) merged.coreProjectGraphLayout = hooks.coreProjectGraphLayout;
+  if (hooks.coreProjectMinutesWait) merged.coreProjectMinutesWait = hooks.coreProjectMinutesWait;
+  if (hooks.coreProjectPromptCache) merged.coreProjectPromptCache = hooks.coreProjectPromptCache;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -295,6 +305,18 @@ export function projectInputClipOrFallback<T>(input: string, decode: (json: stri
 
 export function projectRewindEditOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectRewindEdit, input, decode, pureTS);
+}
+
+export function projectGraphLayoutOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectGraphLayout, input, decode, pureTS);
+}
+
+export function projectMinutesWaitOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMinutesWait, input, decode, pureTS);
+}
+
+export function projectPromptCacheOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPromptCache, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {
