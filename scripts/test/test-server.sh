@@ -16,6 +16,8 @@ rsync -a --delete --exclude bin server/ "$H":"$D/server/"
 rsync -a --delete sdk/go/ "$H":"$D/sdk/go/"
 # Go's local Messages rollback-reader replacement must keep the same sibling path as in this checkout.
 rsync -a --delete extensions/imessage/ "$H":"$D/extensions/imessage/"
+# Building the standalone extensions/imessage test binary also resolves its ../../pluginkit module replacement.
+rsync -a --delete pluginkit/ "$H":"$D/pluginkit/"
 # Manifest example tests parse the extension templates' persona-extension.json (../../../sdk/templates).
 rsync -a --delete sdk/templates/ "$H":"$D/sdk/templates/"
 # The extension page tests bundle guest code with Bun straight from the TypeScript SDK's sources (denohost's adapter.ts
