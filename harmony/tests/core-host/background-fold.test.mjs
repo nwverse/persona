@@ -19,6 +19,12 @@ const rounds = cases.map(({ name, items, folds, lock = extra[name], marked }) =>
   name, input: { items }, expected: { folds, ...(lock && { lock }), ...(marked && { marked }) },
 }));
 
+const ambiguous = JSON.stringify({ items: [rounds[0].input.items[0], {
+  role: 'assistant', kind: 'tool_use', seq: 2, id: 'use', tool_name: 'persona_tool_call', tool_use_id: 'call',
+  tool_input: 'envelope',
+}, { role: 'user', kind: 'tool_result', seq: 3, id: 'result', tool_use_id: 'call', text: '{}' }] })
+  .replace('"envelope"', '{"name":"ask_user","name":"read_file"}');
+
 test('ArkTS host: 20/20 background rounds, settled locks and marked items', async t => {
   const host = startCore();
   t.after(() => host.kill());
@@ -30,6 +36,7 @@ test('ArkTS host: 20/20 background rounds, settled locks and marked items', asyn
   for (const bad of [[], {}, { items: [] }, { items: [[]] }, cases[0]]) {
     await assert.rejects(host.projection('background_fold', bad), /background_fold:/);
   }
+  await assert.rejects(host.projectionJSON(`{"kind":"background_fold","input":${ambiguous}}`), /background_fold:/);
   await host.end();
 });
 
@@ -63,6 +70,7 @@ test('NativeCore: optional background hook replays 20/20 and leaves the TS reade
     assert.deepEqual(JSON.parse(raw), expected, name);
   }
   assert.equal(hook('{}'), '');
+  assert.equal(hook(ambiguous), '', 'a duplicate dispatcher key must reach the decoder');
   native.coreProjectBackgroundFold = () => { throw new Error('module unavailable'); };
   assert.equal(hook(JSON.stringify(input)), '');
   assert.deepEqual(project(), { folds: false });

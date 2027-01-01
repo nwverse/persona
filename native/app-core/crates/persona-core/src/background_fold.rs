@@ -64,6 +64,10 @@ enum Origin {
     Supervision,
     Conversation,
     ScheduledTask,
+    // These are automated for display marks too, but this replay does not classify their folds.
+    Reaction,
+    Notice,
+    Extension,
     #[serde(other)]
     Unknown,
 }
@@ -109,6 +113,7 @@ struct Item {
     queued: Option<bool>,
     tool_use_id: Option<ToolId>,
     tool_name: Option<String>,
+    #[serde(default, deserialize_with = "tools::tool_input")]
     tool_input: Option<Value>,
     full_size: Option<u64>,
     stored: Option<Record<Stored>>,
@@ -145,20 +150,27 @@ impl Item {
             && self.task.is_none()
     }
 
+    fn owner_input(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true))
+            || self.injected.as_ref().and_then(|i| i.level.as_deref()) == Some("user")
+            || crate::turns::protects_user(self.text())
+    }
+
+    // FormalReplies marks automated stretches even when the source alone cannot authorize folding.
+    fn automated(&self) -> bool {
+        !self.owner_input()
+            && (self.injected.is_some() || self.source.as_ref().is_some_and(|s| s.kind != Origin::Unknown))
+    }
+
     fn origin(&self) -> Result<Origin, Lock> {
         let injected = self.injected.as_deref();
         let state = injected.and_then(|i| i.state.as_deref());
         let text = self.text().trim();
         let leading = &text[..text.len() - crate::turns::leading_context_stripped(text).len()];
-        if self
-            .source
-            .as_ref()
-            .is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true))
-            || injected.and_then(|i| i.level.as_deref()) == Some("user")
-            || crate::turns::protects_user(text)
-            // A historical relay can carry the owner's quote only in its leading context blocks.
-            || leading.contains("kind=\"owner-request\"")
-        {
+        // A historical relay can carry the owner's quote only in its leading context blocks.
+        if !self.automated() || leading.contains("kind=\"owner-request\"") {
             return Err(Lock::OwnerContent);
         }
         let origin = match self.source.as_deref() {
@@ -183,7 +195,7 @@ impl Item {
             {
                 Err(Lock::Unknown)
             }
-            Origin::Unknown => Err(Lock::Unknown),
+            Origin::Reaction | Origin::Notice | Origin::Extension | Origin::Unknown => Err(Lock::Unknown),
             _ => Ok(origin),
         }
     }
@@ -305,7 +317,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
     // FormalReplies marks a closing answer before considering the last failure. A pre-existing
     // promotion is never removed, including on a non-automated input.
-    let mark = visible.or(failure).filter(|_| origin.is_ok()).max(promoted);
+    let mark = visible.or(failure).filter(|_| first.automated()).max(promoted);
     Ok(Projection {
         folds: facts.lock.is_none(),
         lock: facts.lock,

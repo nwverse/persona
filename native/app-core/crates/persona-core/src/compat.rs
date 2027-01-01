@@ -3,8 +3,7 @@
 
 pub(crate) const CONTEXT_TAGS: [&str; 2] = ["persona-context", "jarvis-context"];
 
-/// Context and file wrappers share the same protocol namespace in each generation.
-#[cfg(feature = "chat-search")]
+/// Context, file wrappers and recorded tool names share a protocol namespace in each generation.
 pub(crate) fn message_namespaces() -> [&'static str; CONTEXT_TAGS.len()] {
     CONTEXT_TAGS.map(|tag| tag.strip_suffix("-context").expect("context tag namespace"))
 }

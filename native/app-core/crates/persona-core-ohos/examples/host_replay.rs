@@ -426,7 +426,19 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
                 persona_core::sidebar_chats::project(&snapshot).map_err(|e| format!("sidebar_chats: {e}"))?;
             serde_json::to_string(&sections).map_err(|e| e.to_string())
         }
-        "background_fold" => persona_core::background_fold::project_json(&input.to_string()).map_err(str::to_owned),
+        "background_fold" => {
+            // Keep duplicate dispatcher keys observable, just as on the NAPI entry point.
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request<'a> {
+                #[serde(rename = "kind")]
+                _kind: &'a str,
+                #[serde(borrow)]
+                input: &'a serde_json::value::RawValue,
+            }
+            let request: Request = serde_json::from_slice(bytes).map_err(|_| "background_fold: invalid request")?;
+            persona_core::background_fold::project_json(request.input.get()).map_err(str::to_owned)
+        }
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;
             let hits = persona_core::session_search::project(&input).map_err(|e| format!("session_search: {e}"))?;

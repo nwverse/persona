@@ -43,7 +43,9 @@ export function hostInbox(input) {
 
 function project(command, kind, input) {
   if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
-  const payload = Buffer.from(JSON.stringify({kind, input: JSON.parse(input)}));
+  // Validate a single JSON document without discarding duplicate keys in the raw host replay.
+  JSON.parse(input);
+  const payload = Buffer.from(`{"kind":${JSON.stringify(kind)},"input":${input}}`);
   const frame = Buffer.alloc(5);
   frame.writeUInt32LE(payload.length + 1, 0);
   frame[4] = command;

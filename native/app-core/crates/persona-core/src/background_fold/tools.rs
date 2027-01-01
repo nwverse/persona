@@ -14,17 +14,23 @@ pub(super) struct Call<'a> {
 }
 
 fn bare(name: &str) -> &str {
-    // A tool of the same name on another server has no authority to close a round.
-    for prefix in ["mcp__persona__", "mcp__plugin_persona__", "persona.", "plugin_persona."] {
-        if let Some(tool) = name.strip_prefix(prefix) {
-            return tool;
-        }
+    // PersonaToolName accepts both generations, but not an identically named tool on another server.
+    let namespaces = crate::compat::message_namespaces();
+    if let Some((server, tool)) = name
+        .strip_prefix("mcp__")
+        .and_then(|s| s.rsplit_once("__"))
+        .or_else(|| name.split_once('.'))
+        && namespaces.contains(&server.strip_prefix("plugin_").unwrap_or(server))
+    {
+        return tool;
     }
-    // CanonicalMCPToolName also accepts a runtime registration hash, but not another server's suffix.
     let scoped = |s: &str| (8..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
     let candidate = name.trim();
     let candidate = candidate.strip_prefix("default_api:").unwrap_or(candidate);
-    if let Some(rest) = candidate.strip_prefix("mcp_persona_") {
+    if let Some((server, rest)) = candidate.strip_prefix("mcp_").and_then(|s| s.split_once('_'))
+        && namespaces.contains(&server)
+        && !rest.starts_with("a2a_")
+    {
         return rest
             .split_once('_')
             .filter(|(scope, _)| scoped(scope))
@@ -34,7 +40,10 @@ fn bare(name: &str) -> &str {
         .strip_prefix("mcp(")
         .and_then(|s| s.strip_suffix(')'))
         .and_then(|s| s.split_once('/'))
-        && (server == "persona" || server.strip_prefix("persona_").is_some_and(scoped))
+        && (namespaces.contains(&server)
+            || server
+                .split_once('_')
+                .is_some_and(|(ns, suffix)| namespaces.contains(&ns) && scoped(suffix)))
     {
         return tool;
     }
@@ -149,6 +158,8 @@ impl<'a> Call<'a> {
             }
             _ if failed => (), // A failed tool is not a failed turn.
             "task_review" => self.review(body, facts),
+            // This is alert evidence for silent completion, not a live pending-plan lookup.
+            "task_plan" if plan_needs_start(body) => facts.promoted_or_failed = true,
             "notify_user" if self.input["push_level"] != "P1" => facts.block(Lock::Pending),
             "ask_escalate" if !internal_escalation(body) => {
                 facts.block(Lock::Pending);
@@ -161,7 +172,7 @@ impl<'a> Call<'a> {
     fn review(&self, body: &str, facts: &mut Evidence) {
         // An explicit escalation is positive evidence even when another receipt key is repeated.
         // Proof of an internal close is stricter: never let a duplicate grant permission to hide it.
-        let strict = strict_receipt(body);
+        let strict = strict_object(body);
         let ambiguous = strict.is_none();
         let receipt = strict.unwrap_or_else(|| serde_json::from_str(body).unwrap_or_default());
         let escalated = receipt["needs_user"] == true
@@ -221,7 +232,7 @@ fn receipt_body(mut text: &str) -> &str {
 
 // Successful close receipts must be whole objects. In particular, deserializing to Value first
 // would lose duplicate keys, including unknown ones that a future peer might act on.
-fn strict_receipt(body: &str) -> Option<Value> {
+fn strict_object(body: &str) -> Option<Value> {
     struct Fields;
     impl<'de> serde::de::Visitor<'de> for Fields {
         type Value = Value;
@@ -247,6 +258,30 @@ fn strict_receipt(body: &str) -> Option<Value> {
     Some(value)
 }
 
+fn plan_needs_start(body: &str) -> bool {
+    let body = body.trim();
+    if body.starts_with("Plan ") && body.contains(" needs the user's Start") {
+        return true;
+    }
+    body.starts_with('{')
+        && serde_json::from_str::<Value>(body).is_ok_and(|r| r["needs_start"] == true || r["state"] == "open")
+}
+
+// Capture the original argument object before Value can collapse duplicate dispatcher keys.
+// Non-object arguments still need the old unknown-verdict path for direct review calls.
+pub(super) fn tool_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    use serde::de::Error;
+    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let value = if raw.get().starts_with('{') {
+        strict_object(raw.get()).ok_or_else(|| D::Error::custom("ambiguous tool input"))?
+    } else {
+        serde_json::from_str(raw.get()).map_err(|_| D::Error::custom("invalid tool input"))?
+    };
+    Ok(Some(value))
+}
+
 fn no_error(receipt: &Value) -> bool {
     receipt
         .get("error")
@@ -254,7 +289,7 @@ fn no_error(receipt: &Value) -> bool {
 }
 
 fn quiet_receipt(body: &str) -> bool {
-    strict_receipt(body).is_some_and(|r| {
+    strict_object(body).is_some_and(|r| {
         r["quiet"] == true
             && no_error(&r)
             && r.get("ok").is_none_or(|ok| ok == true)
@@ -269,7 +304,7 @@ fn quiet_receipt(body: &str) -> bool {
 // just the phrase: an appended owner request must never count as an internal escalation.
 fn internal_escalation(body: &str) -> bool {
     if body.trim_start().starts_with('{') {
-        return strict_receipt(body).is_some_and(|r| {
+        return strict_object(body).is_some_and(|r| {
             r["background"] == true
                 && r.as_object().is_some_and(|fields| {
                     fields
@@ -297,4 +332,47 @@ fn internal_escalation(body: &str) -> bool {
         && count.bytes().all(|c| c.is_ascii_digit())
         && valid(task, ',')
         && valid(chat, ',')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bare;
+
+    #[test]
+    fn legacy_tool_namespaces_are_exact_and_survive_scoped_registration() {
+        let servers = crate::compat::message_namespaces();
+        assert_ne!(servers[0], servers[1]);
+        for server in servers {
+            let input = serde_json::json!({"items":[
+                {"id":"u", "seq":1, "ts":"2026-02-28T08:00:00Z", "role":"user", "kind":"text", "source":{"kind":"supervision"}},
+                {"id":"c", "seq":2, "role":"assistant", "kind":"tool_use", "tool_use_id":"a", "tool_name":format!("mcp__{server}__supervision_finish")},
+                {"id":"r", "seq":3, "role":"user", "kind":"tool_result", "tool_use_id":"a", "text":r#"{"visibility":"user"}"#}
+            ]});
+            let output = crate::background_fold::project_json(&input.to_string()).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+                serde_json::json!({"folds":false,"lock":"owner_content"})
+            );
+            for tool in ["supervision_finish", "task_review", "persona_tool_call"] {
+                for name in [
+                    format!("mcp__{server}__{tool}"),
+                    format!("mcp__plugin_{server}__{tool}"),
+                    format!("{server}.{tool}"),
+                    format!("plugin_{server}.{tool}"),
+                    format!("mcp_{server}_{tool}"),
+                    format!("mcp_{server}_01234567_{tool}"),
+                    format!("default_api:mcp({server}_01234567/{tool})"),
+                ] {
+                    assert_eq!(bare(&name), tool, "{name}");
+                }
+                for other in [
+                    format!("mcp__{server}_a2a__{tool}"),
+                    format!("mcp_{server}_a2a_{tool}"),
+                    format!("mcp__{server}__other__{tool}"),
+                ] {
+                    assert_ne!(bare(&other), tool);
+                }
+            }
+        }
+    }
 }

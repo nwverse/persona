@@ -395,6 +395,76 @@ fn cutoffs_are_anchored_and_prose_is_not_an_error() {
 }
 
 #[test]
+fn legacy_plan_start_evidence_vetoes_only_the_silent_noise_exception() {
+    for (text, alert) in [
+        (r#"{"needs_start":true}"#, true),
+        (r#"{"state":"open"}"#, true),
+        ("Plan sample needs the user's Start to continue.", true),
+        (
+            "Created At: 2026-02-28T08:00:00Z\nCompleted At: 2026-02-28T08:00:01Z\nOutput:\n{\"state\":\"open\"}",
+            true,
+        ),
+        (r#"{"state":"started"}"#, false),
+        (r#"{"needs_start":false}"#, false),
+        ("The log says Plan sample needs the user's Start.", false),
+    ] {
+        let mut work = vec![
+            call("a", "mcp__persona__task_plan", json!({})),
+            result("a", text, false),
+        ];
+        check(&round("supervision", work.clone()), verdict(None, None));
+        work.extend([
+            call("b", "supervision_finish", json!({"visibility":"silent"})),
+            result("b", r#"{"visibility":"silent"}"#, false),
+            answer(NOISE, true),
+        ]);
+        check(
+            &round("supervision", work.clone()),
+            if alert {
+                verdict(Some(FAILURE), Some(6))
+            } else {
+                verdict(None, None)
+            },
+        );
+        work[0]["tool_name"] = json!("Read");
+        check(&round("supervision", work), verdict(None, None));
+    }
+}
+
+#[test]
+fn legacy_untitled_followup_marks_the_answer_even_when_it_cannot_fold() {
+    for (failed, reason) in [(true, FAILURE), (false, OWNER)] {
+        let mut input = round("followup", vec![answer("Report.", failed)]);
+        input["items"][0]["source"] = json!({"kind":"followup"});
+        check(&input, verdict(Some(reason), Some(2)));
+        input["items"][0]["source"]["owner_quoted"] = json!(true);
+        check(&input, verdict(Some(OWNER), None));
+    }
+}
+
+#[test]
+fn legacy_dispatcher_rejects_duplicate_keys_before_value_projection() {
+    let input = round(
+        "supervision",
+        vec![
+            call("a", "persona_tool_call", json!("envelope")),
+            result("a", "{}", false),
+            call("b", "supervision_finish", json!({"visibility":"silent"})),
+            result("b", r#"{"visibility":"silent"}"#, false),
+            answer(NOISE, true),
+        ],
+    );
+    for envelope in [
+        r#"{"name":"ask_user","name":"read_file"}"#,
+        r#"{"name":"ask_user","n\u0061me":"read_file"}"#,
+        r#"{"name":"supervision_finish","arguments":{"visibility":"user"},"arguments":{}}"#,
+    ] {
+        let raw = input.to_string().replace("\"envelope\"", envelope);
+        assert!(project_json(&raw).is_err(), "accepted ambiguous dispatch: {raw}");
+    }
+}
+
+#[test]
 fn malformed_or_ambiguous_rounds_never_authorize_folding() {
     for raw in [
         "",
