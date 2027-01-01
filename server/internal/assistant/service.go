@@ -1310,9 +1310,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				source = prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
 			}
 			roundKind = prompts.BackgroundRoundKind(text, source)
-			if method == DeviceAssistantSend {
-				s.conversationAttention().TrackBackgroundSource(ctx, device, id, roundKind, source)
-			}
+			s.conversationAttention().TrackBackgroundSource(ctx, device, id, roundKind, source)
 			if source != nil {
 				p["message_source"], p["text"] = source, prompts.MessageSourceText(text, source)
 			}
