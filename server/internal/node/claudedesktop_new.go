@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -171,7 +172,7 @@ func (n *Node) newDesktopSession(ctx context.Context, p runtimeStartParams) (*pr
 	}
 	id := newUUID()
 	s := desktop.NewSession(id, dir, filepath.Base(dir), model, p.Effort, time.Now())
-	s.StartedByPersona, s.Capabilities = true, claudeDesktopCapabilities(claudeDesktopOpens)
+	s.StartedByPersona, s.Capabilities = true, desktopws.Capabilities(claudeDesktopOpens)
 	launch := localws.LaunchFrom(ctx)
 	if launch != nil {
 		if err := launch.BeforeDispatch(id); err != nil {
@@ -233,7 +234,7 @@ func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (
 		return nil, desktop.UnknownSession()
 	}
 	s := desktop.NewSession(id, cmp.Or(about.Cwd, st.Cwd()), about.Title, model, p.Effort, time.Now())
-	s.StartedByPersona, s.Capabilities = known, claudeDesktopCapabilities(claudeDesktopOpens)
+	s.StartedByPersona, s.Capabilities = known, desktopws.Capabilities(claudeDesktopOpens)
 	if err := desktop.CheckProject(p.DesktopProjectID, s.Cwd, n.home); err != nil {
 		return nil, err
 	}

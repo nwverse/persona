@@ -833,6 +833,30 @@ func TestBackgroundTasks(t *testing.T) {
 	}
 }
 
+func TestTaskNotificationMultipleIDs(t *testing.T) {
+	meta := Meta{
+		Background: []proto.BackgroundTask{
+			{ID: "b1", Kind: "shell"}, {ID: "b2", Kind: "shell"}, {ID: "w1", Kind: "workflow"},
+			{ID: "__orphan_summary__:shell", Kind: "shell"}, {ID: "m1", Kind: "monitor"},
+		},
+		Workflows: []proto.Workflow{{TaskID: "w1", Running: true, Status: proto.WorkflowRunning}},
+	}
+	end := time.Unix(100, 0)
+	meta.taskFinished(`<task-notification><task-id>m1</task-id><task-id>b2</task-id>
+		<summary>Monitor event: "Build"</summary><output-file>build.log</output-file></task-notification>`, end)
+	if len(meta.Background) != 5 || meta.Background[4].OutputFile != "build.log" || meta.Background[1].OutputFile != "" {
+		t.Fatalf("monitor event should only update m1: %+v", meta.Background)
+	}
+	meta.taskFinished(`<task-notification><task-id>b1</task-id><task-id>__orphan_summary__:shell</task-id>
+		<task-id> b2 </task-id><task-id>w1</task-id><status>stopped</status></task-notification>`, end)
+	if len(meta.Background) != 2 || meta.Background[0].ID != "__orphan_summary__:shell" || meta.Background[1].ID != "m1" {
+		t.Errorf("expected only the marker and monitor to remain: %+v", meta.Background)
+	}
+	if run := meta.Workflows[0]; run.Running || run.Status != proto.WorkflowKilled {
+		t.Errorf("workflow did not stop: %+v", run)
+	}
+}
+
 func TestBackgroundTaskOutcomeRetention(t *testing.T) {
 	start := time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC)
 	end := start.Add(93 * time.Second)

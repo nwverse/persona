@@ -161,7 +161,7 @@ func (n *Service) removeEmptyStorage(ctx context.Context, target repository.Stor
 		return
 	}
 	path := item.Path
-	if n.host.WorkspaceTerminalIn(path) || n.agentRunsIn(path) {
+	if n.WorkspaceTerminalIn(path) || n.agentRunsIn(path) {
 		result.SkipReason = "worktree_in_use"
 		return
 	}

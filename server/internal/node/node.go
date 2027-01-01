@@ -1127,7 +1127,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		return false
 	}
 	n.agyQuota.Restore(res.AgyIdleQuotas, n.peer, n.logger)
-	res.Sessions.MarkBackend(n.backendOrcaStart)
+	res.Sessions.MarkBackend(n.localWorkspace().BackendOrcaStart)
 	n.state.Reconcile(res.Sessions, n.resident.StateDirty(), resident.StateMatchesRemote,
 		func(id string, v record.Saved, ver, epoch uint64) {
 			_ = n.notifyStateVer(id, v, ver, epoch)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -55,7 +56,7 @@ func TestClaudeDesktopExplicitEnvironmentRefusesBeforeCreationOrResume(t *testin
 		"claude-environment:other-profile:aaaaaaaa-0000-4000-8000-000000000001",
 		"codex-project:profile:project-id",
 		"unknown-project",
-		"claude-project:" + codexdesktop.FolderKey(t.TempDir()),
+		"claude-project:" + localpath.FolderKey(t.TempDir()),
 	} {
 		for _, resume := range []string{"", id} {
 			dir := filepath.Join(t.TempDir(), "must-not-be-created")
@@ -84,7 +85,7 @@ func TestClaudeDesktopLegacyDirectoryProjectMatchesActualSessionDirectory(t *tes
 	shellLaunchers(t)
 	root := t.TempDir()
 	dir := filepath.Join(root, "child")
-	projectID := "claude-project:" + codexdesktop.FolderKey(root)
+	projectID := "claude-project:" + localpath.FolderKey(root)
 	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": claudeDesktopLauncher, "desktop_project_id": projectID})
 	if err != nil || s.Cwd != dir || len(app.seeded()) != 1 {
 		t.Fatalf("matching legacy directory project: %+v, %v", s, err)

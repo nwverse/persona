@@ -300,7 +300,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		n.backgroundWatch.Settle(&s, n.backgroundClaudes)
 		s.Subagents = n.subagentsInPass(id, pass.files())
 		if source == proto.SourceClaudeDesktop {
-			n.decorateClaudeDesktop(&s, index, projects)
+			n.desktopWorkspace().DecorateSession(&s, index, projects)
 		}
 		n.decorateIn(&s, pass)
 		out = append(out, s)

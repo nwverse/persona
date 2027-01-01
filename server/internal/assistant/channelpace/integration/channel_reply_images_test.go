@@ -280,7 +280,7 @@ func TestChannelReplySendsPicturesFromThisComputer(t *testing.T) {
 				refPath = filepath.Join(home, ".persona", c.dir, "tmp-img") + "/../tmp-img/" + c.fileName
 			}
 
-			var anchors channelroute.Anchors
+			var anchors channel.Anchors
 			if c.legacyJSON {
 				if err := json.Unmarshal([]byte(`{"server/m1":{"contribution":"examplechat","reply_to":"msg-1","sequence":1}}`), &anchors); err != nil {
 					t.Fatal(err)
@@ -291,7 +291,7 @@ func TestChannelReplySendsPicturesFromThisComputer(t *testing.T) {
 				if c.forcePrivate {
 					private = true
 				}
-				anchors = channelroute.Anchors(nil).With(machine, "m1", assistantwire.ChannelAnchor{
+				anchors = channel.Anchors(nil).With(machine, "m1", assistantwire.ChannelAnchor{
 					Contribution: "examplechat",
 					ReplyTo:      "msg-1",
 					ChatID:       assistantwire.ChannelChatID(c.chatID),
@@ -436,7 +436,7 @@ func TestChannelDeliveryPersistsAnchorPrivacyAndGuidesChannelReply(t *testing.T)
 			}
 
 			var saved struct {
-				ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+				ChannelAnchor channel.Anchors `json:"channel_anchor"`
 			}
 			deadline := time.Now().Add(10 * time.Second)
 			ticker := time.NewTicker(10 * time.Millisecond)
