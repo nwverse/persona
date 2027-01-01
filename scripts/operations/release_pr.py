@@ -478,16 +478,28 @@ def published_stable_releases(repository, target_version, *, limit=DEFAULT_SUPER
 
 
 def previous_manifest_supersedes(repository, tag, *, gh="gh", runner=subprocess.check_output):
-    """Read optional supersedes pins carried by a published stable release's latest.json."""
+    """Read optional supersedes pins carried by a published stable release's latest.json.
+
+    Only a confirmed absent latest.json asset returns []; authentication, rate-limit,
+    network, or server errors fail closed so inherited pins are never silently dropped.
+    """
     if not tag or not STABLE.fullmatch(tag):
         return []
+    kwargs = {"text": True, "timeout": 120, "encoding": "utf-8"}
+    if runner is subprocess.check_output:
+        kwargs["stderr"] = subprocess.PIPE
     try:
         raw = runner(
             [gh, "release", "download", tag, "--repo", repository, "--pattern", "latest.json", "--output", "-"],
-            text=True, timeout=120, encoding="utf-8",
+            **kwargs,
         )
-    except subprocess.CalledProcessError:
-        return []
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or "") + "\n" + (exc.output or "")).strip()
+        if re.search(r"no assets match|asset .* not found", detail, re.I):
+            return []
+        raise ReleaseError(
+            f"could not read latest.json from published release {tag}: {detail or f'exit {exc.returncode}'}"
+        ) from exc
     try:
         manifest = json.loads(raw)
     except ValueError as exc:
@@ -546,14 +558,39 @@ def _commit_files(commit, *, cwd=None, runner=subprocess.run):
     return {line.strip() for line in (res.stdout or "").splitlines() if line.strip()}
 
 
-def _patch_reverse_applies(commit, target_commit, files, *, cwd=None, runner=subprocess.run):
+def _patch_id_u0(commit, *, reverse=False, cwd=None, runner=subprocess.run):
+    parent = _git_run(["rev-parse", "--verify", "--quiet", f"{commit}^"], cwd=cwd, runner=runner)
+    if parent.returncode != 0:
+        return None
+    diff_args = ["git", "diff", "-U0", "--no-renames"]
+    if reverse:
+        diff_args.extend([commit, f"{commit}^"])
+    else:
+        diff_args.extend([f"{commit}^", commit])
+    diff_res = runner(diff_args, cwd=cwd, capture_output=True, timeout=120)
+    if diff_res.returncode != 0 or not diff_res.stdout:
+        return None
+    pid_res = runner(["git", "patch-id", "--stable"], cwd=cwd, input=diff_res.stdout,
+                     capture_output=True, timeout=120)
+    if pid_res.returncode != 0:
+        return None
+    first = (pid_res.stdout.decode("utf-8", errors="replace").strip().splitlines() or [""])[0]
+    parts = first.split()
+    return parts[0] if parts and SHA.fullmatch(parts[0]) else None
+
+
+def _patch_applies_to_target(commit, target_commit, files, *, reverse=True, zero_context_ws=False,
+                             cwd=None, runner=subprocess.run):
     parent = _git_run(["rev-parse", "--verify", "--quiet", f"{commit}^"], cwd=cwd, runner=runner)
     if parent.returncode != 0:
         return False
-    patch_res = runner(
-        ["git", "diff", "--no-renames", "--binary", f"{commit}^", commit],
-        cwd=cwd, capture_output=True, timeout=120,
-    )
+    diff_args = ["git", "diff", "--no-renames"]
+    if zero_context_ws:
+        diff_args.append("-U0")
+    else:
+        diff_args.append("--binary")
+    diff_args.extend([f"{commit}^", commit])
+    patch_res = runner(diff_args, cwd=cwd, capture_output=True, timeout=120)
     if patch_res.returncode != 0 or not patch_res.stdout:
         return False
     with tempfile.TemporaryDirectory(prefix="persona-supersedes-check-") as tmp:
@@ -571,35 +608,77 @@ def _patch_reverse_applies(commit, target_commit, files, *, cwd=None, runner=sub
             dest = root / rel_path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(blob.stdout)
-        applied = runner(
-            ["git", "apply", "--reverse", "--check", "-"],
-            cwd=root, input=patch_res.stdout, capture_output=True, timeout=120,
-        )
+        apply_args = ["git", "apply", "--check"]
+        if reverse:
+            apply_args.append("--reverse")
+        if zero_context_ws:
+            apply_args.extend(["--ignore-space-change", "--unidiff-zero"])
+        apply_args.append("-")
+        applied = runner(apply_args, cwd=root, input=patch_res.stdout, capture_output=True, timeout=120)
         return applied.returncode == 0
 
 
-def _commit_equivalently_incorporated(commit, pin_commit, target_commit, cherry_equivalent, *,
+def _patch_reverse_applies(commit, target_commit, files, *, cwd=None, runner=subprocess.run):
+    return (
+        _patch_applies_to_target(commit, target_commit, files, reverse=True, zero_context_ws=False,
+                                 cwd=cwd, runner=runner)
+        or _patch_applies_to_target(commit, target_commit, files, reverse=True, zero_context_ws=True,
+                                    cwd=cwd, runner=runner)
+    )
+
+
+def _was_reverted_in_target(commit, merge_base, target_commit, files, *, cwd=None, runner=subprocess.run):
+    """Return True if commit's change was reverted or cleanly un-applied on the path to target_commit."""
+    commit_pid = _patch_id_u0(commit, cwd=cwd, runner=runner)
+    if commit_pid is None:
+        return False
+    rev_res = _git_run(
+        ["rev-list", "--no-merges", f"{merge_base}..{target_commit}", "--", *sorted(files)],
+        cwd=cwd, runner=runner,
+    )
+    if rev_res.returncode != 0:
+        return False
+    for sha in (line.strip() for line in (rev_res.stdout or "").splitlines() if line.strip()):
+        if _patch_id_u0(sha, reverse=True, cwd=cwd, runner=runner) == commit_pid:
+            return True
+    # If the original patch forward-applies cleanly onto target_commit's current tree (and does not
+    # reverse-apply), the target tree no longer carries the fix.
+    if (
+        not _patch_reverse_applies(commit, target_commit, files, cwd=cwd, runner=runner)
+        and _patch_applies_to_target(commit, target_commit, files, reverse=False, zero_context_ws=False,
+                                     cwd=cwd, runner=runner)
+    ):
+        return True
+    return False
+
+
+def _commit_equivalently_incorporated(commit, pin_commit, merge_base, target_commit, cherry_equivalent, *,
                                       cwd=None, runner=subprocess.run):
     """Verify via objective Git evidence that off-main commit is already represented in target_commit."""
-    if commit in cherry_equivalent:
-        return True
     files = _commit_files(commit, cwd=cwd, runner=runner)
     if not files:
         return True
-    body_res = _git_run(["log", "-1", "--format=%B", commit], cwd=cwd, runner=runner)
-    if body_res.returncode == 0:
-        for match in CHERRY_PICK_TRAILER.finditer(body_res.stdout or ""):
-            source_sha = match.group(1).lower()
-            anc = _git_run(["merge-base", "--is-ancestor", source_sha, target_commit], cwd=cwd, runner=runner)
-            if anc.returncode == 0:
-                source_files = _commit_files(source_sha, cwd=cwd, runner=runner)
-                if files.issubset(source_files):
-                    return True
+    if commit in cherry_equivalent:
+        return not _was_reverted_in_target(commit, merge_base, target_commit, files, cwd=cwd, runner=runner)
     same_tree = _git_run(["diff", "--quiet", pin_commit, target_commit, "--", *sorted(files)],
                          cwd=cwd, runner=runner)
     if same_tree.returncode == 0:
         return True
-    return _patch_reverse_applies(commit, target_commit, files, cwd=cwd, runner=runner)
+    if _patch_reverse_applies(commit, target_commit, files, cwd=cwd, runner=runner):
+        return True
+    body_res = _git_run(["log", "-1", "--format=%B", commit], cwd=cwd, runner=runner)
+    if body_res.returncode == 0:
+        commit_pid = _patch_id_u0(commit, cwd=cwd, runner=runner)
+        for match in CHERRY_PICK_TRAILER.finditer(body_res.stdout or ""):
+            source_sha = match.group(1).lower()
+            anc = _git_run(["merge-base", "--is-ancestor", source_sha, target_commit], cwd=cwd, runner=runner)
+            if anc.returncode != 0:
+                continue
+            source_pid = _patch_id_u0(source_sha, cwd=cwd, runner=runner)
+            if commit_pid is not None and source_pid == commit_pid:
+                if _patch_reverse_applies(source_sha, target_commit, files, cwd=cwd, runner=runner):
+                    return True
+    return False
 
 
 def discover_required_supersedes(repository, target_version, target_commit, *,
@@ -693,7 +772,7 @@ def discover_required_supersedes(repository, target_version, target_commit, *,
                     cherry_equivalent.add(line[2:].strip())
         missing_commits = [
             sha for sha in off_main
-            if not _commit_equivalently_incorporated(sha, pin_sha, target_commit, cherry_equivalent,
+            if not _commit_equivalently_incorporated(sha, pin_sha, merge_base, target_commit, cherry_equivalent,
                                                      cwd=cwd, runner=git_runner)
         ]
         if not missing_commits or pair in explicit_pairs:
