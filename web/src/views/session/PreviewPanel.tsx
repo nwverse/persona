@@ -35,7 +35,7 @@ import { LineBox } from "./files/LineComment";
 import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
 import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
 import {
-  nodePreviewWebRTCAdvertised, PreviewRTCClient, rtcSignalPath,
+  nodePreviewWebRTCAdvertised, PreviewRTCClient, RTC_CONNECT_TIMEOUT_MS, rtcSignalPath,
   type RTCFallbackReason, type RTCSignal, type RTCState,
 } from "../../lib/preview-rtc";
 
@@ -1085,7 +1085,9 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       session: rtcSession.session,
       tab: rtcSession.tab,
       capable: true,
-      sendSignal: (signal: RTCSignal) => api<unknown>(rtcSignalPath(mid), { method: "POST", json: signal }),
+      sendSignal: (signal: RTCSignal, abortSignal: AbortSignal) => api<unknown>(rtcSignalPath(mid), {
+        method: "POST", json: signal, signal: abortSignal, timeout: RTC_CONNECT_TIMEOUT_MS,
+      }),
       onState: (state, _reason, fallback) => {
         setRtcState((prev) => (prev.state === state && prev.fallback === fallback ? prev : { state, fallback }));
         if (state === "degraded_cdp" || state === "closed") setVideoStream((prev) => (prev === null ? prev : null));

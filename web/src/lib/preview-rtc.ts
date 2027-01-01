@@ -886,7 +886,7 @@ export interface PreviewRTCClientOptions {
   tab?: string;
   /** False when the node advertises no preview_webrtc_v1 or the browser cannot use WebRTC; stays on CDP. */
   capable?: boolean;
-  sendSignal: (signal: RTCSignal) => Promise<unknown>;
+  sendSignal: (signal: RTCSignal, abortSignal: AbortSignal) => Promise<unknown>;
   onState?: (state: RTCState, reason: string, fallback: RTCFallbackReason | "") => void;
   onTrack?: (stream: MediaStream | null) => void;
   createPeerConnection?: (config: RTCConfiguration) => RTCPeerConnection;
@@ -905,7 +905,7 @@ export class PreviewRTCClient {
   readonly machine: RTCMachine;
   private readonly session: string;
   private readonly tab: string;
-  private readonly sendSignal: (signal: RTCSignal) => Promise<unknown>;
+  private readonly sendSignal: (signal: RTCSignal, abortSignal: AbortSignal) => Promise<unknown>;
   private readonly onState?: (state: RTCState, reason: string, fallback: RTCFallbackReason | "") => void;
   private readonly onTrack?: (stream: MediaStream | null) => void;
   private readonly createPC?: (config: RTCConfiguration) => RTCPeerConnection;
@@ -922,6 +922,7 @@ export class PreviewRTCClient {
   private generation = 0;
   private signalQueue: SignalTask[] = [];
   private signalPumping = false;
+  private signalAbort: AbortController | null = null;
   private pendingCandidates: RTCCandidate[] = [];
   private offerAccepted = false;
   private pc: RTCPeerConnection | null = null;
@@ -1073,10 +1074,14 @@ export class PreviewRTCClient {
             task.reject(new Error("stale signaling epoch"));
             continue;
           }
+          const abort = new AbortController();
+          this.signalAbort = abort;
           try {
-            task.resolve(await this.sendSignal(task.signal));
+            task.resolve(await this.sendSignal(task.signal, abort.signal));
           } catch (error) {
             task.reject(error);
+          } finally {
+            if (this.signalAbort === abort) this.signalAbort = null;
           }
         }
       } finally {
@@ -1086,13 +1091,17 @@ export class PreviewRTCClient {
     })();
   }
 
-  /** Drops every unsent candidate and queued signal on teardown, degradation or reconnect. */
+  /** Drops every unsent candidate and queued signal on teardown, degradation or reconnect, and aborts the one
+   *  request currently on the wire so a hung POST cannot hold the queue (and a queued degrade) behind it. */
   private clearSignalQueue(): void {
     this.offerAccepted = false;
     this.pendingCandidates = [];
     const queued = this.signalQueue;
     this.signalQueue = [];
     for (const task of queued) task.reject(new Error("rtc signaling cancelled"));
+    const abort = this.signalAbort;
+    this.signalAbort = null;
+    abort?.abort();
   }
 
   /** Posts the locally gathered candidates that waited for the offer to be accepted, in arrival order. */

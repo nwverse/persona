@@ -214,14 +214,14 @@ function recorder() {
 
 function makeClient(
   overrides: Partial<PreviewRTCClientOptions> = {},
-  reply: (signal: RTCSignal) => Promise<unknown> = async (signal) => (signal.kind === "offer" ? OFFER_REPLY : { ok: true, routed: true, accepted: true }),
+  reply: (signal: RTCSignal, abortSignal: AbortSignal) => Promise<unknown> = async (signal) => (signal.kind === "offer" ? OFFER_REPLY : { ok: true, routed: true, accepted: true }),
 ) {
   const rec = recorder();
   const timers = manualTimers();
   FakePeerConnection.created = [];
-  const sendSignal = async (signal: RTCSignal) => {
+  const sendSignal = async (signal: RTCSignal, abortSignal: AbortSignal) => {
     rec.signals.push(signal);
-    return reply(signal);
+    return reply(signal, abortSignal);
   };
   const client = new PreviewRTCClient({
     session: "sess-1",
@@ -812,6 +812,37 @@ describe("PreviewRTCClient serial signaling queue", () => {
     expect(rec.signals[1].generation).toBeGreaterThan(rec.signals[0].generation);
     expect(rec.signals.some((s) => s.kind === "candidate")).toBe(false);
     expect(rec.signals).toHaveLength(2);
+  });
+
+  it("aborts a hung in-flight offer POST on the 4s ICE timeout so the queued degrade posts", async () => {
+    let offerAborted = false;
+    const { client, rec, timers } = makeClient({}, (signal, abortSignal) => {
+      if (signal.kind === "offer") {
+        return new Promise((_resolve, reject) => {
+          abortSignal.addEventListener("abort", () => {
+            offerAborted = abortSignal.aborted;
+            reject(new Error("offer POST aborted"));
+          }, { once: true });
+        });
+      }
+      return Promise.resolve({ ok: true, accepted: true, routed: true, state: "degraded_cdp", transport: "cdp" });
+    });
+    client.start();
+    await flush();
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer"]);
+    expect(offerAborted).toBe(false);
+    expect(timers.pending.size).toBe(1);
+
+    timers.fireAll();
+    await flush();
+    expect(offerAborted).toBe(true);
+    expect(client.state()).toBe("degraded_cdp");
+    expect(client.fallbackReason()).toBe("ice_timeout");
+    expect(rec.signals.map((s) => s.kind)).toEqual(["offer", "degrade"]);
+    expect(rec.signals[1].degrade?.reason).toBe("ice_timeout");
+    expect(rec.signals[1].epoch).toBe(rec.signals[0].epoch);
+    expect(rec.signals[1].generation).toBeGreaterThan(rec.signals[0].generation);
+    for (const signal of rec.signals) expect(() => validateRTCSignal(signal)).not.toThrow();
   });
 
   it("drops buffered candidates on close while the offer is still in flight", async () => {
