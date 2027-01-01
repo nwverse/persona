@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -257,7 +258,7 @@ func TestDevicesForegroundImageDoesNotStarveInteractiveItems(t *testing.T) {
 	go func() {
 		_, handled, err := d.Request(context.Background(), devicewire.MethodCall, imgReq)
 		if err == nil && !handled {
-			t.Errorf("session.image request was not handled")
+			err = errors.New("session.image request was not handled")
 		}
 		imgDone <- err
 	}()
@@ -284,7 +285,7 @@ func TestDevicesForegroundImageDoesNotStarveInteractiveItems(t *testing.T) {
 	go func() {
 		_, handled, err := d.Request(context.Background(), devicewire.MethodCall, bgRelayReq)
 		if err == nil && !handled {
-			t.Errorf("backfill relay request was not handled")
+			err = errors.New("backfill relay request was not handled")
 		}
 		bgRelayDone <- err
 	}()
