@@ -19,6 +19,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -203,10 +205,8 @@ func dshLikeHello() map[string]any {
 		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "assistant": true}}
 }
 
-func daemonConn(rh *RuntimeHost, id string) *runtimeConn {
-	rh.reg.mu.Lock()
-	defer rh.reg.mu.Unlock()
-	return rh.reg.byRuntime(id)
+func daemonConn(rh *RuntimeHost, id string) *runtimeowner.Conn {
+	return rh.reg.Runtime(id)
 }
 
 func TestDaemonConfigIsChecked(t *testing.T) {
@@ -297,16 +297,14 @@ func TestDaemonIsARuntimeUnderTheConfigNames(t *testing.T) {
 		t.Fatalf("an invalid id was listed: %v", listed(t, n))
 	}
 	h := daemonConn(rh, "acme")
-	if h == nil || len(h.resumeArgv("acme.s1")) != 0 || rh.reg.sessionInPane("w1:p1", func(p string) string { return p }) != "" {
+	if h == nil || len(h.ResumeArgv("acme.s1")) != 0 || rh.reg.SessionInPane("w1:p1", func(p string) string { return p }) != "" {
 		t.Fatal("a daemon's resume_argv or pane was kept")
 	}
-	h.mu.Lock()
-	hello := h.hello
-	h.mu.Unlock()
+	hello := h.Facts().Hello()
 	if hello.Runtime != "acme" || hello.Name != "Acme" || hello.Launcher != "acme" || hello.LauncherModel != "Model X" || !hello.Caps.Start || hello.Caps.Rename {
 		t.Fatalf("hello %+v", hello)
 	}
-	if hello.Caps.Assistant || h.assistant() || hello.Instance != "daemon:acme" {
+	if hello.Caps.Assistant || h.Assistant() || hello.Instance != "daemon:acme" {
 		t.Fatalf("a daemon ran the assistant, or chose its own instance: %+v", hello)
 	}
 	res, _, _ := d.hellod()
@@ -425,7 +423,7 @@ func TestDaemonStaysInItsCorner(t *testing.T) {
 	if len(d.got("session.items")) != 0 {
 		t.Fatal("the daemon was asked about a session id that is not its own")
 	}
-	if h, _, _ := n.runtimes.belongs("0a1b2c3d-unknown"); h != nil {
+	if h, _, _ := n.runtimes.Belongs("0a1b2c3d-unknown"); h != nil {
 		t.Fatal("a daemon claimed a session that is not its own")
 	}
 	// Its own old session (not listed now) is still asked about, under its own id.
@@ -591,7 +589,7 @@ func TestDaemonIDsAreReserved(t *testing.T) {
 	_ = taken.conn.Close() // it leaves: the daemon gets its id on a later dial
 	waitFor(t, "the daemon in", func() bool {
 		h := daemonConn(rh, "late")
-		return h != nil && h.isDaemon()
+		return h != nil && h.IsDaemon()
 	})
 	if d2.connections() < 2 {
 		t.Fatalf("connections %d", d2.connections())
@@ -658,7 +656,7 @@ func TestDaemonConfigReloads(t *testing.T) {
 
 	writeDaemons(t, dir, map[string]any{"id": "acme", "name": "Two", "url": d.url(), "token": "tok"})
 	waitFor(t, "reconnected", func() bool { return d.connections() == 2 })
-	waitFor(t, "renamed", func() bool { h := daemonConn(rh, "acme"); return h != nil && h.label() == "Two" })
+	waitFor(t, "renamed", func() bool { h := daemonConn(rh, "acme"); return h != nil && h.Label() == "Two" })
 
 	_ = os.Remove(filepath.Join(dir, "daemons.json"))
 	waitFor(t, "gone", func() bool { return daemonConn(rh, "acme") == nil && len(listed(t, n)) == 0 })

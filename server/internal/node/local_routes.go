@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
@@ -349,7 +350,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			callerCwd := n.mcpCallerCwd(c, session)
 			detectedGuest, _, guestKind, guestTools, _ := n.guests(nil).Resolve(session, callerCwd)
 			guest := req.Guest || detectedGuest
-			if detectedGuest && (!assistant || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || (rt != nil && (!runtimeSessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, session)))) {
+			if detectedGuest && (!assistant || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || (rt != nil && (!runtimeowner.SessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.Owns(rt, session)))) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
@@ -456,7 +457,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			var (
 				session   string
 				assistant bool
-				rt        *runtimeConn
+				rt        *runtimeowner.Conn
 				sid       string
 			)
 			var readScopeSession string
@@ -534,7 +535,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			guest := req.Guest || detectedGuest
 			paneGuestAgent := !assistant && req.SessionID == "" && req.Pane != "" && sid != "" &&
 				sid == n.PaneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
-			if detectedGuest && ((!assistant && !paneGuestAgent) || !assistantguest.ToolAllowed(guestKind, guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
+			if detectedGuest && ((!assistant && !paneGuestAgent) || !assistantguest.ToolAllowed(guestKind, guestTools, req.Name) || (rt != nil && (!runtimeowner.SessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.Owns(rt, sid)))) {
 				resp = toolgate.Denied()
 				break
 			}

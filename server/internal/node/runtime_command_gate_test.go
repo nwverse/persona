@@ -60,7 +60,7 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "runtime row mode "+mode, func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == mode
 		})
 	}
@@ -246,8 +246,8 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "both sessions listed", func() bool {
-		_, _, a := n.runtimes.rowOf(sid)
-		_, _, b := n.runtimes.rowOf("session-regular")
+		_, _, a := n.runtimes.RowOf(sid)
+		_, _, b := n.runtimes.RowOf("session-regular")
 		return a && b
 	})
 
@@ -450,7 +450,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "row permission_mode plan updated", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == "plan"
 		})
 		resetAsked()
@@ -466,7 +466,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			{SessionID: "session-regular", Title: "Regular Agent", Cwd: regularDir, Status: proto.StatusIdle},
 		}})
 		waitFor(t, "row permission_mode reset", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == ""
 		})
 	})
@@ -479,7 +479,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "row permission_mode bypass updated", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == proto.ModeBypass
 		})
 		t.Cleanup(func() {
@@ -726,7 +726,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 				_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 					{SessionID: sid2, Title: "Main Assistant", Cwd: cwd2, Status: proto.StatusIdle},
 				}})
-				waitFor(t, "listed", func() bool { _, _, ok := n2.runtimes.rowOf(sid2); return ok })
+				waitFor(t, "listed", func() bool { _, _, ok := n2.runtimes.RowOf(sid2); return ok })
 
 				allow := true
 				hub2.mu.Lock()
@@ -769,7 +769,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: spaceSid, Title: "Health", Cwd: healthDir, Space: "health", Status: proto.StatusIdle},
 		}})
-		waitFor(t, "space session listed", func() bool { _, _, ok := n2.runtimes.rowOf(spaceSid); return ok })
+		waitFor(t, "space session listed", func() bool { _, _, ok := n2.runtimes.RowOf(spaceSid); return ok })
 		n2.noteModes(spaceSid, proto.ModeBypass, "")
 		gp := n2.gates()
 		if gp.SpaceSession(spaceSid) {
@@ -810,7 +810,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: "session-blocked", Title: "Secret Bot", Cwd: blockedDir, Status: proto.StatusIdle},
 		}})
-		waitFor(t, "blocked session listed", func() bool { _, _, ok := n2.runtimes.rowOf("session-blocked"); return ok })
+		waitFor(t, "blocked session listed", func() bool { _, _, ok := n2.runtimes.RowOf("session-blocked"); return ok })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -838,8 +838,8 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		_ = host3.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: "session-nil-state", Title: "Plain", Cwd: t.TempDir(), Status: proto.StatusIdle},
 		}})
-		waitFor(t, "nil-state session listed", func() bool { _, _, ok := n3.runtimes.rowOf("session-nil-state"); return ok })
-		h3, _, ok := n3.runtimes.belongs("session-nil-state")
+		waitFor(t, "nil-state session listed", func() bool { _, _, ok := n3.runtimes.RowOf("session-nil-state"); return ok })
+		h3, _, ok := n3.runtimes.Belongs("session-nil-state")
 		if !ok || h3 == nil {
 			t.Fatal("missing runtime conn for session-nil-state")
 		}
@@ -931,7 +931,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "assistant session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "assistant session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		ask := func(toolUseID, command string) (proto.Resolution, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1291,7 +1291,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "relay session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "relay session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1368,7 +1368,7 @@ func TestRuntimeAssistantLarkPendingAndDenyPropagation(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+	waitFor(t, "session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 	ask := func(toolUseID, command string) proto.Resolution {
 		t.Helper()

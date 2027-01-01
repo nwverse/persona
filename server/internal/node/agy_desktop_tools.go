@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 )
@@ -28,13 +29,13 @@ var (
 // detectAgyDesktopLineage reports whether process lineage line descends from an Antigravity Desktop host process.
 // When isDesktop is true and conn is nil, a verified live Desktop host PID was found in line but no local
 // antigravity-desktop companion is currently connected to vouch for conversations.
-func (n *Node) detectAgyDesktopLineage(line []int) (conn *runtimeConn, runtimeIdx int, isDesktop bool) {
+func (n *Node) detectAgyDesktopLineage(line []int) (conn *runtimeowner.Conn, runtimeIdx int, isDesktop bool) {
 	if n == nil || len(line) < 2 {
 		return nil, -1, false
 	}
 	if n.runtimes != nil {
-		if h, idx := n.runtimes.localIn(line); h != nil && idx > 0 {
-			if h.isAgyDesktopRuntime() {
+		if h, idx := n.runtimes.LocalIn(line); h != nil && idx > 0 {
+			if h.IsAgyDesktopRuntime() {
 				return h, idx, true
 			}
 			return nil, -1, false
@@ -49,7 +50,7 @@ func (n *Node) detectAgyDesktopLineage(line []int) (conn *runtimeConn, runtimeId
 		return nil, -1, false
 	}
 	if n.runtimes != nil {
-		if h, idx := n.runtimes.localAgyDesktopIn(line, hosts); h != nil && idx > 0 {
+		if h, idx := n.runtimes.LocalAgyDesktopIn(line, hosts); h != nil && idx > 0 {
 			return h, idx, true
 		}
 	}
@@ -72,29 +73,29 @@ func (n *Node) logDesktopToolDecision(sessionID, tool, transport, tier, outcome 
 		short(sessionID), tool, transport, tier, outcome)
 }
 
-func (n *Node) canonicalDesktopSessionCandidate(h *runtimeConn, rawOrID string) string {
+func (n *Node) canonicalDesktopSessionCandidate(h *runtimeowner.Conn, rawOrID string) string {
 	var uniqueLive func(string) string
 	if n.runtimes != nil {
-		uniqueLive = func(suffix string) string { return n.runtimes.uniqueLiveSessionWithSuffix(h, suffix) }
+		uniqueLive = func(suffix string) string { return n.runtimes.UniqueLiveSessionWithSuffix(h, suffix) }
 	}
-	return runtimeextras.CanonicalDesktopSessionCandidate(rawOrID, sessionassistant.UUIDPattern.MatchString, runtimeSessionID, uniqueLive)
+	return runtimeextras.CanonicalDesktopSessionCandidate(rawOrID, sessionassistant.UUIDPattern.MatchString, runtimeowner.SessionID, uniqueLive)
 }
 
 // desktopToolConn adapts a root runtimeConn to the agy connection port.
 type desktopToolConn struct {
-	c *runtimeConn
+	c *runtimeowner.Conn
 }
 
-func (a desktopToolConn) Generation() uint64 { return a.c.profileGeneration() }
+func (a desktopToolConn) Generation() uint64 { return a.c.ProfileGeneration() }
 
-func (a desktopToolConn) SupportsVerifySession() bool { return a.c.supportsVerifySession() }
+func (a desktopToolConn) SupportsVerifySession() bool { return a.c.SupportsVerifySession() }
 
-func (a desktopToolConn) SupportsResolveCall() bool { return a.c.supportsResolveCall() }
+func (a desktopToolConn) SupportsResolveCall() bool { return a.c.SupportsResolveCall() }
 
-func (a desktopToolConn) HasPeer() bool { return a.c.peer != nil }
+func (a desktopToolConn) HasPeer() bool { return a.c.Peer() != nil }
 
 func (a desktopToolConn) PeerCall(ctx context.Context, method string, params any, out any) error {
-	return a.c.peer.Call(ctx, method, params, out)
+	return a.c.Peer().Call(ctx, method, params, out)
 }
 
 // desktopToolDeps binds the node registry, environment and message helpers the
@@ -119,13 +120,13 @@ func (n *Node) desktopToolDeps() agy.DesktopToolDeps {
 			if n.runtimes == nil {
 				return false
 			}
-			return n.runtimes.ownsLive(conn.(desktopToolConn).c, sessionID)
+			return n.runtimes.LiveOwner(conn.(desktopToolConn).c, sessionID)
 		},
 		OwnsLiveAtGen: func(conn agy.DesktopToolConn, sessionID string, gen uint64) bool {
 			if n.runtimes == nil {
 				return false
 			}
-			return n.runtimes.ownsLiveAtGen(conn.(desktopToolConn).c, sessionID, gen)
+			return n.runtimes.OwnsLiveAtGen(conn.(desktopToolConn).c, sessionID, gen)
 		},
 		PublishDone: func() <-chan struct{} {
 			if n.peer == nil {
@@ -149,7 +150,7 @@ func (n *Node) desktopToolDeps() agy.DesktopToolDeps {
 	}
 }
 
-func (n *Node) waitForDesktopLiveOwnership(ctx context.Context, h *runtimeConn, sessionID string) bool {
+func (n *Node) waitForDesktopLiveOwnership(ctx context.Context, h *runtimeowner.Conn, sessionID string) bool {
 	if n == nil || n.runtimes == nil || h == nil || sessionID == "" {
 		return false
 	}
@@ -163,22 +164,22 @@ func (n *Node) syncDesktopPublishedSessions(ctx context.Context) {
 	agy.DesktopToolSyncPublished(n.desktopToolDeps(), ctx)
 }
 
-func (n *Node) confirmDesktopSessionLiveAtGen(ctx context.Context, h *runtimeConn, sid string, gen uint64, wasOwned bool) bool {
+func (n *Node) confirmDesktopSessionLiveAtGen(ctx context.Context, h *runtimeowner.Conn, sid string, gen uint64, wasOwned bool) bool {
 	if n == nil || n.runtimes == nil || h == nil {
 		return false
 	}
 	return agy.DesktopToolConfirmLiveAtGen(n.desktopToolDeps(), ctx, desktopToolConn{c: h}, sid, gen, wasOwned)
 }
 
-func (n *Node) verifyDesktopSessionLive(ctx context.Context, h *runtimeConn, sessionID string) (string, bool) {
+func (n *Node) verifyDesktopSessionLive(ctx context.Context, h *runtimeowner.Conn, sessionID string) (string, bool) {
 	if n == nil || n.runtimes == nil || h == nil || sessionID == "" {
 		return "", false
 	}
 	return agy.DesktopToolVerifySession(n.desktopToolDeps(), ctx, desktopToolConn{c: h}, sessionID)
 }
 
-func (n *Node) resolveDesktopCall(ctx context.Context, h *runtimeConn, kind, toolName string, args json.RawMessage) (string, uint64, bool) {
-	if n == nil || n.runtimes == nil || h == nil || h.peer == nil || !h.supportsResolveCall() {
+func (n *Node) resolveDesktopCall(ctx context.Context, h *runtimeowner.Conn, kind, toolName string, args json.RawMessage) (string, uint64, bool) {
+	if n == nil || n.runtimes == nil || h == nil || h.Peer() == nil || !h.SupportsResolveCall() {
 		return "", 0, false
 	}
 	return agy.DesktopToolResolveCall(n.desktopToolDeps(), ctx, desktopToolConn{c: h}, kind, toolName, args)

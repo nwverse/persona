@@ -218,12 +218,8 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if pattern == "GET /api/v1/machines/{mid}/launchers/{name}/start-options" {
 			next := relay
 			relay = h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
-				if h.isRevokedID(m.cfg.ID) {
-					writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
-					return
-				}
-				if h.machineUntrusted(m.cfg.ID) {
-					writeErrCode(w, http.StatusConflict, "machine_pending", errors.New("Confirm this computer before starting a session."))
+				if err := h.machineAccess().StartError(m.cfg.ID, errors.New("Confirm this computer before starting a session.")); err != nil {
+					writeErrCode(w, err.Status(), err.Code(), err.Unwrap())
 					return
 				}
 				next(w, r)
@@ -406,7 +402,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			list := []assistantwire.Device{}
 			others := []string{} // ids the hub knows that are not listed: untrusted for now, or absorbed by another entry
 			for _, m := range h.reg().MachinesNow() {
-				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.reg().MachineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
+				if h.machineAccess().Blocked(m.cfg.ID) || h.reg().MachineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
 					others = append(others, m.cfg.ID)
 					continue
 				}
@@ -430,7 +426,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			// complete: the list is every machine there is (from reported its own and the pending computers were
 			// read), so an id in neither it nor others was removed.
 			return json.Marshal(map[string]any{"devices": list, "phone_online": h.phoneClient() != nil,
-				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
+				"complete": h.devicesUpFor(from) && !h.trust.Unknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
 			cards, _ := h.reported.cards.Snapshot()
@@ -444,7 +440,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		}
 	}
 	m := h.reg().MachineByID(p.Device)
-	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
+	if m == nil || h.machineAccess().Blocked(m.cfg.ID) {
 		return nil, rpc.NotSent(noDevice(p.Device))
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move

@@ -428,6 +428,84 @@ class StableSupersedesTests(unittest.TestCase):
             bound = release.bind_cli_web(plan_path, downloads)
             self.assertEqual(bound["supersedes"], [f"0.30.0={c1}"])
 
+    def test_reverted_cherry_pick_hotfix_fails_closed(self):
+        base = self.repo.commit("base", {
+            "netaddr.go": "line1\nline2\nold_literal\nline4\nline5\n",
+        })
+        self.repo.commit("feat: unrelated", {"other.txt": "x\n"})
+        main_fix = self.repo.commit("fix(netaddr): canonical metadata IPv4", {
+            "netaddr.go": "line1\nline2\nnew_octets\nline4\nline5\n",
+        })
+
+        # Cut v0.30.0 off-main with cherry-pick -x of main_fix.
+        self.repo.checkout(base, new_branch="release/v0.30.0-pin")
+        self.repo.git("cherry-pick", "-x", main_fix)
+        v30 = self.repo.git("rev-parse", "HEAD")
+        self.repo.tag("v0.30.0", v30)
+
+        # Now main reverts main_fix! Both git-cherry and cherry-pick trailer MUST fail closed.
+        self.repo.checkout("main")
+        self.repo.git("revert", "--no-edit", main_fix)
+        v31_reverted = self.repo.git("rev-parse", "HEAD")
+
+        with self.assertRaisesRegex(release.ReleaseError, r"v0\.30\.0.*not verified"):
+            release.discover_required_supersedes(
+                "nwverse/persona", "0.31.0", v31_reverted,
+                releases=[("v0.30.0", v30)],
+                cwd=self.repo.root,
+            )
+
+        # Even if a later commit rewrites the file after the revert, the reverted hotfix still fails closed.
+        self.repo.checkout("main")
+        v31_rewritten = self.repo.commit("refactor: rewrite netaddr differently", {
+            "netaddr.go": "line1\nline2\ncompletely_different_code\nline4\nline5\n",
+        })
+        with self.assertRaisesRegex(release.ReleaseError, r"v0\.30\.0.*not verified"):
+            release.discover_required_supersedes(
+                "nwverse/persona", "0.31.0", v31_rewritten,
+                releases=[("v0.30.0", v30)],
+                cwd=self.repo.root,
+            )
+
+        # A shifted-context cherry-pick trailer whose fix was later rewritten away on main also fails closed.
+        self.repo.checkout(base, new_branch="release/v0.30.1-pin")
+        v30_1 = self.repo.commit(
+            f"fix(netaddr): canonical metadata IPv4\n\n(cherry picked from commit {main_fix})",
+            {"netaddr.go": "line1\nline2_pin\nnew_octets\nline4\nline5\n"},
+        )
+        self.repo.tag("v0.30.1", v30_1)
+        self.repo.checkout("main")
+        with self.assertRaisesRegex(release.ReleaseError, r"v0\.30\.1.*not verified"):
+            release.discover_required_supersedes(
+                "nwverse/persona", "0.31.0", v31_rewritten,
+                releases=[("v0.30.1", v30_1)],
+                cwd=self.repo.root,
+            )
+
+    def test_previous_manifest_supersedes_fails_closed_on_download_errors(self):
+        # Confirmed absent latest.json asset returns [].
+        absent = subprocess.CalledProcessError(
+            1, ["gh"], output="", stderr="no assets match the pattern \"latest.json\"",
+        )
+        self.assertEqual(
+            release.previous_manifest_supersedes(
+                "nwverse/persona", "v0.31.0", runner=lambda *a, **kw: (_ for _ in ()).throw(absent),
+            ),
+            [],
+        )
+        # Transient/auth/rate-limit/server errors must fail closed instead of dropping inherited pins.
+        for err_msg in (
+            "HTTP 403: API rate limit exceeded",
+            "HTTP 502: Bad Gateway",
+            "authentication required",
+            "connection reset by peer",
+        ):
+            exc = subprocess.CalledProcessError(1, ["gh"], output="", stderr=err_msg)
+            with self.subTest(err_msg=err_msg), self.assertRaisesRegex(release.ReleaseError, "could not read latest.json"):
+                release.previous_manifest_supersedes(
+                    "nwverse/persona", "v0.31.0", runner=lambda *a, **kw: (_ for _ in ()).throw(exc),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,13 @@ var movedClusters = []struct {
 	// runner_handover.go owns the concrete RecordStore singleton, assistant.go uses Owner, and
 	// resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
 	{"node", "node/resident", nil, nil},
+	// Runtime connection identity, cross-connection session ownership, read-only start windows, worker attestation,
+	// and per-runtime presence/claims state (#33387). The root package talks to Directory and Conn solely through
+	// exported methods and value snapshots; the old unexported registry/conn types and runtimes_registry.go stay out.
+	{"node", "node/resident/runtimeowner", []string{"runtimes_registry"}, []string{
+		"Directory", "Conn", "runtimeConn", "runtimeRegistry",
+		"runtimeHello", "runtimeLauncher", "runtimeWorkspace", "runtimeTraits",
+	}},
 	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
 	// UsageReader, HookInstaller, Checkpointer, Restorer, …). node root consumes them through eleven files (modelrun.go
@@ -411,7 +418,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
 		"agent_naming_tool", "desktop_start_naming"}, nil},
 	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
-	// tone adaptation. inbox_visibility.go keeps the accessor and the inbox's visibility rules, and kernel/assembly
+	// tone adaptation. inbox_visibility.go keeps the accessor, and inbox/assist/access owns the item visibility rules; kernel/assembly
 	// supplies the Host and registers the tone route through kernel/seam; neither matches a prefix. The root's
 	// integration tests of both keep their files' names.
 	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
@@ -1208,8 +1215,8 @@ var movedClusters = []struct {
 	// library inboxsend. The root keeps lowercase forwarders (legacyReplyPolicyConfig,
 	// replyPolicyConfigOf, validReplyRoute, validReplyPolicyConfig, strictReplyPolicyCategory,
 	// strictReplyPolicyClassifierOutput, compileReplyPolicy and replyRoute's legacy branch) so
-	// call sites and root white-box/integration tests stay untouched; inbox_reply_policy.go
-	// remains and matches no file prefix. The root's historical ReplyRoute* constants stay as
+	// call sites and root white-box/integration tests stay untouched; the gates now live in
+	// inbox/assist/reply_policy.go and match no prefix here. The root's historical ReplyRoute* constants stay as
 	// the wire-value aliases and are not in the list.
 	{"assistant", "assistant/inboxsend", nil, []string{
 		"LegacyReplyRouteOwnerDraft", "LegacyReplyRouteBot", "LegacyReplyRouteOwnerOnly", "LegacyReplyRouteNoReply",

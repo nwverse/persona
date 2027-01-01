@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 )
 
 // devicesConfig is what the hub hands the manager now.
@@ -76,7 +78,7 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 		}
 	}
 	mc := &MachineConfig{ID: "work-local", Kind: "local", CodexHomes: []string{"/isolated/codex"}}
-	if err := h.addOwnedLocalMachine(ctx, mc, "m-0b0b0b"); err != nil {
+	if err := h.enrollment().AddOwnedLocal(ctx, mc, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	if !mc.OwnerRequired {
@@ -135,7 +137,7 @@ func TestOwnedLocalMachinePersistenceFailureDoesNotPublish(t *testing.T) {
 			} else {
 				st.failWrite = true
 			}
-			if err := h.addOwnedLocalMachine(context.Background(), &MachineConfig{ID: "work", Kind: "local"}, "m-0b0b0b"); err == nil {
+			if err := h.enrollment().AddOwnedLocal(context.Background(), &MachineConfig{ID: "work", Kind: "local"}, "m-0b0b0b"); err == nil {
 				t.Fatal("failed persistence succeeded")
 			}
 			if h.reg().ConfigDue() {
@@ -154,7 +156,7 @@ func TestOwnedLocalMachineRejectsInvalidAndExistingTargets(t *testing.T) {
 	for _, tc := range []struct{ id, owner string }{{"primary-computer", "m-0b0b0b"}, {"work", ""}, {"work", devicesOwner}, {"work", "unknown"}, {"work", "m-111111"}} {
 		h, st := localMachineHub(t)
 		st.pending = "m-111111"
-		if err := h.addOwnedLocalMachine(context.Background(), &MachineConfig{ID: tc.id, Kind: "local"}, tc.owner); err == nil {
+		if err := h.enrollment().AddOwnedLocal(context.Background(), &MachineConfig{ID: tc.id, Kind: "local"}, tc.owner); err == nil {
 			t.Fatalf("accepted %+v", tc)
 		}
 		if got := st.owners(t); len(got) != 1 || got["other"] != "m-abcdef" {
@@ -175,7 +177,7 @@ func TestOwnedLocalMachineRollbackFailureCannotAssignOrdinaryMachine(t *testing.
 	}
 	// Let the reservation persist, then fail both the config write and rollback.
 	st.beforeWrite = func(map[string]string) { st.failWrite = true }
-	if err := h.addOwnedLocalMachine(context.Background(), &MachineConfig{ID: "work", Kind: "local"}, "m-0b0b0b"); err == nil {
+	if err := h.enrollment().AddOwnedLocal(context.Background(), &MachineConfig{ID: "work", Kind: "local"}, "m-0b0b0b"); err == nil {
 		t.Fatal("failed config and rollback succeeded")
 	}
 	if got := st.owners(t); got["work"] != "m-0b0b0b" || got["other"] != "m-abcdef" {
@@ -184,9 +186,9 @@ func TestOwnedLocalMachineRollbackFailureCannotAssignOrdinaryMachine(t *testing.
 	if err := os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	err = h.addMachine(&MachineConfig{ID: "work", Kind: "link"}, "admin")
-	var refused *addMachineError
-	if !errors.As(err, &refused) || refused.code != "ownership_reserved" {
+	err = h.enrollment().Add(&MachineConfig{ID: "work", Kind: "link"}, "admin")
+	var refused *trust.Refusal
+	if !errors.As(err, &refused) || refused.Code() != "ownership_reserved" {
 		t.Fatalf("ordinary machine accepted reservation: %v", err)
 	}
 	if h.cfgEntry("work") != nil || len(h.reg().ConfigForManager("m-0b0b0b").Machines) != 0 {
@@ -264,10 +266,11 @@ func TestAdminCreatesOwnedLocalMachine(t *testing.T) {
 func TestOwnershipReadFailureResponsesRemainDistinct(t *testing.T) {
 	t.Run("pairing owners unknown", func(t *testing.T) {
 		h, st := localMachineHub(t)
-		st.readFails = 1
-		err := h.addComputer(context.Background(), &MachineConfig{ID: "pair-new", Kind: "link"}, "m-0b0b0b", "test")
-		var refused *addMachineError
-		if !errors.As(err, &refused) || refused.status != http.StatusServiceUnavailable || refused.code != "owners_unknown" {
+		st.managerStore = newMemPairTrustStore()
+		h.bus.idents = &startupOwnershipStore{ownersStore: st.ownersStore, failures: map[string]int{"managers.machines": 1}, reads: map[string][]time.Time{}}
+		_, _, err := h.enrollment().ComputerFor(context.Background(), "", &httpauth.MachineAddRequest{ID: "pair-new", Manager: "m-alpha"}, false, "test")
+		var refused *trust.Refusal
+		if !errors.As(err, &refused) || refused.Status() != http.StatusServiceUnavailable || refused.Code() != "owners_unknown" {
 			t.Fatalf("pairing error = %#v, want 503 owners_unknown", err)
 		}
 		if !errors.Is(err, registry.ErrOwnersUnknown) || !strings.Contains(err.Error(), "database restarting") {
@@ -283,7 +286,7 @@ func TestOwnershipReadFailureResponsesRemainDistinct(t *testing.T) {
 	t.Run("admin dedicated local stays internal error", func(t *testing.T) {
 		h, st := localMachineHub(t)
 		st.readFails = 1
-		err := h.addOwnedLocalMachine(context.Background(), &MachineConfig{ID: "admin-new", Kind: "local"}, "m-0b0b0b")
+		err := h.enrollment().AddOwnedLocal(context.Background(), &MachineConfig{ID: "admin-new", Kind: "local"}, "m-0b0b0b")
 		if err == nil || errors.Is(err, registry.ErrOwnerStoreUnavailable) || !errors.Is(err, registry.ErrOwnersUnknown) || !strings.Contains(err.Error(), "database restarting") {
 			t.Fatalf("admin add error = %v, want wrapped read failure without missing-store identity", err)
 		}
@@ -318,7 +321,7 @@ func TestOwnedLocalMachineCrashBeforeEntryIsHarmless(t *testing.T) {
 func TestRemovedManagerCannotRegainDedicatedMachine(t *testing.T) {
 	h, st := localMachineHub(t)
 	ctx := context.Background()
-	if err := h.addOwnedLocalMachine(ctx, &MachineConfig{ID: "work-local", Kind: "local"}, "m-0b0b0b"); err != nil {
+	if err := h.enrollment().AddOwnedLocal(ctx, &MachineConfig{ID: "work-local", Kind: "local"}, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	h.reg().ReleaseMachines(ctx, "m-0b0b0b")
@@ -342,7 +345,7 @@ func TestRemovedManagerCannotRegainDedicatedMachine(t *testing.T) {
 func TestDedicatedOwnerReleaseMustPersistBeforeManagerRevocation(t *testing.T) {
 	h, st := localMachineHub(t)
 	ctx := context.Background()
-	if err := h.addOwnedLocalMachine(ctx, &MachineConfig{ID: "work-local", Kind: "local"}, "m-0b0b0b"); err != nil {
+	if err := h.enrollment().AddOwnedLocal(ctx, &MachineConfig{ID: "work-local", Kind: "local"}, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	st.failWrite = true
@@ -375,14 +378,14 @@ func TestOwnedLocalMachineReaddedAfterReject(t *testing.T) {
 	h, _ := localMachineHub(t)
 	ctx := context.Background()
 	const id = "work-local"
-	if err := h.addOwnedLocalMachine(ctx, &MachineConfig{ID: id, Kind: "local"}, "m-0b0b0b"); err != nil {
+	if err := h.enrollment().AddOwnedLocal(ctx, &MachineConfig{ID: id, Kind: "local"}, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := removeMachineEntry(h.cfg.dir, id); err != nil {
+	if _, err := httpauth.RemoveMachineEntry(h.cfg.dir, id); err != nil {
 		t.Fatal(err)
 	}
 	h.reg().RemoveMachineLive(id)
-	if err := h.addMachine(&MachineConfig{ID: id, Name: "Work", Kind: "local"}, "admin"); err != nil {
+	if err := h.enrollment().Add(&MachineConfig{ID: id, Name: "Work", Kind: "local"}, "admin"); err != nil {
 		t.Fatalf("re-add after reject: %v", err)
 	}
 }

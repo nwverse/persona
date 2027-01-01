@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -79,7 +80,7 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 		}
 		rows := []proto.Session{{SessionID: "sample", LastText: text, Rev: rev, Subagents: children}}
 		rh.event(h, "runtime.sessions", mustJSON(map[string]any{"sessions": rows}))
-		s := onlyRow(t, rh.reg.appendSessions(nil), "sample")
+		s := onlyRow(t, rh.reg.AppendSessions(nil), "sample")
 		if s.Rev != rev || len(s.Subagents) != 2 {
 			t.Fatalf("got revision %d with %d children, want %d with two children", s.Rev, len(s.Subagents), rev)
 		}
@@ -101,10 +102,9 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
 	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
-	other := rh.reg.add(nil)
-	other.hello, other.ready = runtimeHello{Runtime: "other"}, true
+	other := linkRuntime(t, rh.reg, nil, 0, runtimewire.Hello{Runtime: "other"})
 	rh.event(other, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"BOTMUX_NOTHING_TO_SEND","subagents":[{"id":"child","last_text":"BOTMUX_NOTHING_TO_SEND"}]}]}`))
-	s := onlyRow(t, rh.reg.appendSessions(nil), "sample")
+	s := onlyRow(t, rh.reg.AppendSessions(nil), "sample")
 	if s.SourceInstanceID != "other" || s.LastText != "" || len(s.Subagents) != 1 || s.Subagents[0].LastText != "" {
 		t.Errorf("new owner's preview: got owner %q, text %q, children %+v", s.SourceInstanceID, s.LastText, s.Subagents)
 	}
@@ -499,7 +499,7 @@ func TestRuntimeItemsAndDeltasReachTheHub(t *testing.T) {
 	if err := json.Unmarshal(hub.items[0], &pushed); err != nil || !pushed.Update {
 		t.Fatalf("in-place update flag lost: %s (%v)", hub.items[0], err)
 	}
-	if got := n.runtimes.watches.Load().Cursor("session-4"); got != 7 {
+	if got := n.runtimes.Book().Cursor("session-4"); got != 7 {
 		t.Fatalf("watched seq %d", got)
 	}
 }
@@ -747,11 +747,8 @@ func TestPollAgentsPublishesWithoutHerdr(t *testing.T) {
 	defer cancel()
 	go n.pollAgents(ctx)
 	// The host's list changes without a runtime.sessions push reaching publish directly: the poll has to carry it.
-	h := n.runtimes.add(nil)
-	h.mu.Lock()
-	h.ready, h.hello.Runtime = true, "dsh"
-	h.mu.Unlock()
-	n.runtimes.setSessions(h, []proto.Session{{SessionID: "session-poll", Status: proto.StatusIdle, Agent: "dsh"}})
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "dsh"})
+	n.runtimes.SetSessions(h, []proto.Session{{SessionID: "session-poll", Status: proto.StatusIdle, Agent: "dsh"}})
 	waitFor(t, "a list pushed by the poll with herdr missing", func() bool {
 		for _, s := range hub.lastList() {
 			if s.SessionID == "session-poll" {
@@ -841,7 +838,7 @@ func TestRuntimeSubagentsAndBackground(t *testing.T) {
 
 	// An id that only looks like a subagent's is no runtime's.
 	for _, id := range []string{"session-7@", "@child-1", "session-7@a/b"} {
-		if h, _, _ := n.runtimes.belongs(id); h != nil {
+		if h, _, _ := n.runtimes.Belongs(id); h != nil {
 			t.Fatalf("%q belongs to a runtime", id)
 		}
 	}
@@ -1161,8 +1158,11 @@ func TestRuntimeSendLogsUnexpectedCompanionError(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "one"}); err == nil {
 		t.Fatal("expected busy error")
 	}
-	if got := logs.String(); got != "" {
-		t.Fatalf("unexpected log for coded refusal: %q", got)
+	// Send timing is recorded for both successful and refused calls.
+	for line := range strings.Lines(logs.String()) {
+		if !strings.HasPrefix(line, "send_timing trace=") {
+			t.Fatalf("unexpected log for coded refusal: %q", line)
+		}
 	}
 
 	// Uncoded companion exception must be logged with runtime, method, session, and redacted error text.
@@ -1459,12 +1459,11 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 	hub.mu.Unlock()
 
 	// Lightweight node with n.state == nil and n.modes == nil must never panic on plan approval or mode.set.
-	light := &Node{runtimes: newRuntimeRegistry(), home: n.home}
-	lightConn := light.runtimes.add(nil)
-	readyAs(lightConn, agyRuntimeID, agyAgent)
-	light.runtimes.setSessions(lightConn, []proto.Session{{SessionID: extID, Agent: agyAgent}})
-	lightConn.notePendingPlanMode(extID, "acceptEdits", nil)
-	if !light.applyAgyPlanApprovedMode(lightConn, extID, pendingPlanMode{requested: "acceptEdits"}, "acceptEdits") {
+	light := &Node{runtimes: newRuntimeDir(), home: n.home}
+	lightConn := linkRuntime(t, light.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
+	light.runtimes.SetSessions(lightConn, []proto.Session{{SessionID: extID, Agent: agyAgent}})
+	lightConn.NotePendingPlanMode(extID, "acceptEdits", nil)
+	if !light.applyAgyPlanApprovedMode(lightConn, extID, runtimewire.PendingPlanMode{Requested: "acceptEdits"}, "acceptEdits") {
 		t.Fatal("lightweight node applyAgyPlanApprovedMode returned false")
 	}
 }

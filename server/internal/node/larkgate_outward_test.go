@@ -162,7 +162,7 @@ func TestRuntimeAskStripsSpoofedConnectorMetadata(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime session registered", func() bool { return n.runtimes.ownerOf("s-spoof") != nil })
+	waitFor(t, "runtime session registered", func() bool { return n.runtimes.OwnerOf("s-spoof") != nil })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

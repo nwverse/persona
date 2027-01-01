@@ -123,16 +123,10 @@ func init() {
 	})
 	// A service machine's credential goes only to the manager that carries it (ownership.go).
 	handleTypedBus(devicewire.ConnectorCredMethod, "", func(h *Hub, ctx context.Context, c *busConn, p devicewire.ConnectorCredRequest) (devicewire.ConnectorCred, error) {
-		if err := h.reg().OwnsMachine(c, p.MachineID); err != nil {
-			return devicewire.ConnectorCred{}, err
-		}
-		return h.connectorCred(ctx, p.MachineID)
+		return h.connectors().Credential(ctx, c, p.MachineID)
 	})
 	handleTypedBus(devicewire.ConnectorPairedMethod, "", func(h *Hub, ctx context.Context, c *busConn, p devicewire.ConnectorCred) (buswire.None, error) {
-		if err := h.reg().OwnsMachine(c, p.MachineID); err != nil {
-			return buswire.None{}, err
-		}
-		return buswire.None{}, h.keepConnectorCred(ctx, p)
+		return buswire.None{}, h.connectors().Keep(ctx, c, p)
 	})
 }
 

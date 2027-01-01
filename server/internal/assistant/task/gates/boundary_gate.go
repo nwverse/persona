@@ -641,3 +641,19 @@ func MatchArchivedRerunPrompt(original, todoNotes string, hasOwnerRequest, reqTr
 	}
 	return ""
 }
+
+// LaunchBoundary anchors relative grants to the original session before changing directories.
+func LaunchBoundary(bc *proto.BoundaryConstraints, home, cwd, target string) (*proto.BoundaryConstraints, error) {
+	if !hubDestWithinWritableRoots(target, home, cwd, bc.WritableRoots) {
+		return nil, fmt.Errorf("child directory is outside the caller's writable_roots")
+	}
+	out := bc.Clone()
+	for i, root := range out.WritableRoots {
+		resolved, ok := normalizeHubRoot(root, home, cwd)
+		if !ok {
+			return nil, fmt.Errorf("cannot verify the caller's writable_roots")
+		}
+		out.WritableRoots[i] = resolved
+	}
+	return out, nil
+}

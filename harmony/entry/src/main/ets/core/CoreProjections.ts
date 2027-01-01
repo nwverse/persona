@@ -19,6 +19,8 @@ export interface CoreProjectionHooks {
   /** Optional unfolded-run replays. Empty string is failure, never a summary with no matches. */
   coreProjectFoldChanges?: (input: string) => string;
   coreProjectFoldSources?: (input: string) => string;
+  /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
+  coreProjectBackgroundFold?: (input: string) => string;
   /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
   coreProjectSessionSearch?: (input: string) => string;
   /** Optional per-item replay. An empty string signals failure, not an item with no fields. */
@@ -61,6 +63,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
   if (source.coreProjectFoldChanges) next.coreProjectFoldChanges = source.coreProjectFoldChanges;
   if (source.coreProjectFoldSources) next.coreProjectFoldSources = source.coreProjectFoldSources;
+  if (source.coreProjectBackgroundFold) next.coreProjectBackgroundFold = source.coreProjectBackgroundFold;
   if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
   if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
   if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
@@ -109,6 +112,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
   if (hooks.coreProjectFoldChanges) merged.coreProjectFoldChanges = hooks.coreProjectFoldChanges;
   if (hooks.coreProjectFoldSources) merged.coreProjectFoldSources = hooks.coreProjectFoldSources;
+  if (hooks.coreProjectBackgroundFold) merged.coreProjectBackgroundFold = hooks.coreProjectBackgroundFold;
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
   if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
@@ -155,6 +159,19 @@ export function projectSideFoldOrFallback<T>(input: string, decode: (json: strin
     }
   }
   return pureTS();
+}
+
+/** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */
+export function projectBackgroundFoldOr(input: string, pureTS: () => string): string {
+  const hook = activeHooks.coreProjectBackgroundFold;
+  if (!hook) return pureTS();
+  let result: string;
+  try {
+    result = hook(input);
+  } catch (_) {
+    return pureTS();
+  }
+  return result || pureTS();
 }
 
 export function hasCoreProjection(name: CoreProjectionHookName): boolean {

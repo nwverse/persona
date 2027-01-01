@@ -39,7 +39,7 @@ func (n *Node) ownLauncher(id string) (string, bool) {
 	if st, ok := n.state.Get(id); ok && st.Launcher() != "" {
 		return st.Launcher(), true
 	}
-	if s, _, listed := n.runtimes.rowOf(id); listed && s.Launcher != "" {
+	if s, _, listed := n.runtimes.RowOf(id); listed && s.Launcher != "" {
 		return s.Launcher, true
 	}
 	if l := n.inferLauncher(id); l != "" {

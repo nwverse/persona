@@ -153,14 +153,14 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string,
 	_, waking := s.activeExternalWatchWake(canon, session, time.Now())
 	_, meetingRefused := s.meetingRefuses(ctx, canon, session, settings.ToolName, true)
 	meetingRunning, meetingErr := s.meetingHooks().TurnRunning(ctx, canon, session)
-	inboxAgent, inboxErr := s.inboxHasAgentSession(ctx, session)
+	inboxAgent, inboxErr := s.inboxAccess().HasAgentSession(ctx, session)
 	outward := isOutwardReader(ctx) || s.outwardReader(ctx, canon, session)
 	if outward && len(ownerChannel) > 0 && ownerChannel[0] {
 		if o, _ := s.origins().Of(ctx, session); o.Noted() && autonomy.OwnerChannelTaskPlanEligible(o.NotedBy(), o.Kind(), o.Visitor(), o.VisitorTree(), s.visitor(ctx, canon, session), o.OnMachine(canon, s.sameMachine), s.sessionSpacePolicyBlocked(ctx, canon, session)) {
 			outward = false
 		}
 	}
-	extOrigin := meetingRefused || outward || s.isInboxModelCall(ctx, canon, session, "") || s.isInboxAgent(session) || inboxAgent ||
+	extOrigin := meetingRefused || outward || s.inboxAccess().IsModelCall(ctx, canon, session, "") || s.isInboxAgent(session) || inboxAgent ||
 		s.isInboxOrigin(ctx, canon, session, true) || s.isAsideModelCall(ctx, canon, session, "") || s.isPageRoutineConversation(ctx, canon, session)
 	extDataTurn := meetingRunning || s.meetingHooks().TurnNow(canon, session) || s.meetingHooks().JustMeNow(canon, session) ||
 		autonomy.IsExternalDataTurnContext(ctx) || s.autonomyEngine().HasExternalDataTurn(canon, session, time.Now())

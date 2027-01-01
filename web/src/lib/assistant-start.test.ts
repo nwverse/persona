@@ -116,6 +116,45 @@ describe("starting a conversation (#1382)", () => {
 describe("interactive turn receipt errors", () => {
   beforeEach(() => { hub.features = [START_OPS_FEATURE]; });
 
+  it.each(["start", "inbox"].flatMap(kind => [202, 502].map(status => ({ kind, status }))))("checks the exact $kind receipt after an unreadable $status", async ({ kind, status }) => {
+    const { enqueueInboxTurn } = await import("./assistant-turn");
+    const res = new Response(null, { status });
+    vi.spyOn(res, "text").mockRejectedValue(new TypeError("connection lost"));
+    const fetch = vi.fn().mockResolvedValueOnce(res).mockResolvedValue(response({ operation_id: OP, state: "done", session: SESSION }));
+    vi.stubGlobal("fetch", fetch);
+    const started = kind === "start" ? startConversation({ prompt: "hello" }, undefined, OP)
+      : enqueueInboxTurn("/inbox/mail:example/handoff/queue", { client_id: OP }, OP);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(started).resolves.toMatchObject({ session: SESSION });
+    expect(fetch.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["POST", "GET"]);
+    expect(fetch.mock.calls[1][0]).toBe(`/api/v1/assistant/turns/${OP}`);
+  });
+
+  it("rejects another operation's session after losing the start response", async () => {
+    const res = new Response(null, { status: 202, headers: { "X-Request-Id": "start-1" } });
+    vi.spyOn(res, "text").mockRejectedValue(new TypeError("connection lost"));
+    const fetch = vi.fn().mockResolvedValueOnce(res).mockResolvedValueOnce(response({ operation_id: "other", state: "done", session: SESSION }));
+    vi.stubGlobal("fetch", fetch);
+    const retry: StartRetry = { current: null };
+    await expect(startConversation({ prompt: "hello" }, undefined, OP, retry)).rejects.toMatchObject({
+      status: 202, requestId: "start-1", bodyReadFailed: true, code: "assistant_in_doubt", body: { delivered: "unknown", operation_id: OP },
+    });
+    expect(retry.current?.id).toBe(OP);
+  });
+
+  it.each([404, 405, 502])("does not fall back to a legacy handoff after a lost %i queue response and missing receipt", async (status) => {
+    const { enqueueInboxTurn } = await import("./assistant-turn");
+    const res = new Response(null, { status, headers: { "X-Request-Id": "queue-1" } });
+    vi.spyOn(res, "text").mockRejectedValue(new TypeError("connection lost"));
+    const fetch = vi.fn().mockResolvedValueOnce(res).mockResolvedValueOnce(response({}, 404));
+    vi.stubGlobal("fetch", fetch);
+    await expect(enqueueInboxTurn("/inbox/mail:example/handoff/queue", { client_id: OP }, OP)).rejects.toMatchObject({
+      status, requestId: "queue-1", bodyReadFailed: true, code: "assistant_in_doubt", body: { delivered: "unknown", operation_id: OP },
+    });
+    expect(fetch.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["POST", "GET"]);
+  });
+
   it("shows the computer's localized explanation and keeps the receipt details when the outcome is unknown", async () => {
     const receiptError = {
       code: "node_unreachable", delivered: "none", user_message: ` ${t("lib-api.computer_offline")} `,
