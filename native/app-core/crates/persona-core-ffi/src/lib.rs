@@ -839,6 +839,16 @@ pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, lengt
     unsafe { replay_json(input, length, persona_core_domain::input_clip::project_json) }
 }
 
+/// Project edit eligibility, a rewind point or a branch view without changing the conversation.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_rewind_edit(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::rewind_edit::project_json) }
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

@@ -442,7 +442,7 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 		}
 	}
 
-	launcher, saved := s.host.SavedLauncher(ctx)
+	launcher, saved := s.savedLauncher(ctx)
 	if saved {
 		addRef(launcher, "assistant.settings")
 	} else {

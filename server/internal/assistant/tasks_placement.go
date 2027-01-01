@@ -271,7 +271,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
-	ctx = context.WithValue(ctx, placementKey{}, p)
+	ctx = withPlacement(ctx, p)
 	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
 	t.deferredStart, t.dispatchTarget = nil, nil
@@ -616,11 +616,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.rememberKind { // "start these directly": the machine and repository that run, now that admission fixed them
 		t.rememberKind = false
 		s.trustKinds(ctx, []PlanTask{*t})
-	}
-	if t.grantSchedule != "" { // "let this scheduled task start these": the same kind, the schedule's own (#8045)
-		id := t.grantSchedule
-		t.grantSchedule = ""
-		s.grantScheduleKind(ctx, id, *t)
 	}
 	effectiveAgyMode := ""
 	if t.AgyMode != nil {

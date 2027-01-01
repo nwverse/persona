@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -154,7 +153,13 @@ func TestProseReplyFreshRunStillWaitsForRealApproval(t *testing.T) {
 	if !s.schedule().SessionBusy(t.Context(), "server", done.SessionID) {
 		t.Fatal("real approval is not busy")
 	}
-	if _, err := runNow(t, s, "routine"); !errors.Is(err, schedule.ErrTaskBusy) {
-		t.Fatalf("fresh run bypassed real approval: %v", err)
+	// The unanswered approval card no longer stalls a fresh-each-run task: the occurrence starts in a new
+	// conversation, while the old card stays pending and is never answered on the owner's behalf.
+	next, err := runNow(t, s, "routine")
+	if err != nil || next.SessionID == "" || next.SessionID == done.SessionID {
+		t.Fatalf("fresh run should start a new conversation past the pending approval: %+v %v", next, err)
+	}
+	if _, ok := s.pendingIx("real-approval"); !ok {
+		t.Fatal("the old approval card must remain pending after the rerun")
 	}
 }

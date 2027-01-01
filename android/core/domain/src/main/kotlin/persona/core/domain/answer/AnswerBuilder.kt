@@ -103,8 +103,14 @@ internal object KotlinAnswerBuilder {
         if (context.state != "pending" || context.sending) return blocked()
         // Outward cards (U1-V1/V2): no approval-equivalent action may resolve Allow, Always or an owner approval
         // reply without a canonical body (`message_preview` or non-blank `editable_text`); missing bodies fail closed.
-        if (interaction.isOutboundCard && !interaction.hasCanonicalOutboundBody &&
+        // Rule 1 message indicators always need a canonical body; otherwise a declared `external_operation_complete`
+        // with a non-blank summary may approve on the full card, and every other declared state fails closed; a
+        // legacy card without `outbound_review_state` keeps the existing outward-card body floor.
+        if (interaction.blocksFullCardOutboundApproval &&
             action in listOf(AnswerAction.Allow, AnswerAction.Always, AnswerAction.OwnerReply)) return blocked()
+        // A declared non-message outbound review state never grants a persistent session Always; only a one-shot
+        // full-card Allow is allowed (defense in depth behind offersAlways).
+        if (action == AnswerAction.Always && interaction.blocksAlwaysForOutboundReviewState) return blocked()
         if (interaction.isSecretHandoff) {
             when (action) {
                 AnswerAction.Allow, AnswerAction.Always -> {
@@ -207,8 +213,9 @@ internal object KotlinAnswerBuilder {
             action in listOf(AnswerAction.Allow, AnswerAction.Always) &&
             context.entry != AnswerEntry.Conversation) return blocked()
         // Outward cards (U1-V1/V2): no quick entry may accept Allow or Always without a full body review, and an
-        // outward card without any canonical body (`message_preview` or non-blank `editable_text`) fails closed.
-        if (interaction.requiresFullPreviewReview &&
+        // outward card without any canonical body (`message_preview` or non-blank `editable_text`) fails closed. Any
+        // declared `outbound_review_state` likewise allows Allow/Always only from the full conversation card; Deny stays.
+        if ((interaction.requiresFullPreviewReview || interaction.outboundReviewState != null) &&
             action in listOf(AnswerAction.Allow, AnswerAction.Always) &&
             context.entry != AnswerEntry.Conversation) return blocked()
         // Cards with sender_options or voice-lint hard_blocks never allow blind quick-allow outside the conversation,

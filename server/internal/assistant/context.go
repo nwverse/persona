@@ -85,11 +85,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	snapshot := ""
 	var revision int64
 	var injectedMemories []proto.TurnMemoryInjection
-	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
 	dedup := memrecall.NewTurnDedup()
+	// A fingerprint-verified owner schedule's own run conversation omits the live snapshot (chat, inbox and other
+	// agents' content), which the transcript scan cannot see. Persisted task/run state makes this restart-consistent.
+	cleanRound := s.schedule().OwnerRunOmitsSnapshot(ctx, p.MachineID, p.SessionID)
 	if firstAfterClear {
 		snapshot = s.directionClearSnapshotWith(ctx, p.MachineID, p.SessionID, dedup)
-	} else if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
+	} else if !cleanRound {
 		track, suppressMain, mainKnown := s.contextSpace(ctx, p, background)
 		ctx = memoryapp.WithTurnKnown(ctx, track, track != "" || mainKnown, p.Query)
 		if track != "" || suppressMain {

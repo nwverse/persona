@@ -52,7 +52,7 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 					}
 					method, path := "POST", "/api/v1/assistant/tasks"
 					if tc.old != (ModelBinding{}) {
-						setTasks(s, granted(schedule.Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true}))
+						setTasks(s, schedule.Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
 						if err := st.PutSetting(ctx, models.ModelRecordKey("task.job"), models.ModelRecord{Revision: 7, Binding: tc.old}); err != nil {
 							t.Fatal(err)
 						}
@@ -115,9 +115,6 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 					stored, _ := taskByID(restarted, id)
 					if stored.ExecutionMachineID != "server" || stored.Title != "Edited after failure" {
 						t.Errorf("computer pin missing after restart: %+v", stored)
-					}
-					if stored.StartGrant != nil {
-						t.Errorf("pinning the computer retained the old start grant: %+v", stored.StartGrant)
 					}
 					// Assert at the real outbound RPC, including a strict resume on the second run.
 					sends := 0
