@@ -222,8 +222,6 @@
   "!chat-lines.bg_group_many_other",
   "!chat-lines.bg_group_running_one",
   "!chat-lines.bg_group_running_other",
-  "!chat-lines.model_changed",
-  "!chat-lines.model_refused",
   "chat-messageactions.add_to_outline",
   "chat-messageactions.context_title",
   "chat-messageactions.copy",
