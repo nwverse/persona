@@ -711,7 +711,7 @@ Grep counts are across `apple/` without tests; they are leads to read, not each 
 
 - `apple/Persona/Views/Chats/ChatsView.swift:4344`: every scroll frame writes `header.scrolled`, which `AgentsFoldingField` observes, so that field's `body` runs every frame, folded or not.
 - `apple/Persona/App/AppModel.swift:1868-1872`: each `screen` event sets three observed properties with no pacing (who reads them not yet checked).
-- Good: stream deltas are paced (`apple/Persona/App/DeltaPacer.swift`, 200 ms) and prepared off the main actor; between them only `StreamingText` redraws, a few characters a frame while text waits (`StreamRevealClock`, #6651); session lists coalesce for 25 ms; chat scroll values go to unobserved `ChatScratch`.
+- Good: stream deltas are paced (`apple/Packages/PersonaAppCore/Sources/PersonaAppCore/DeltaPacer.swift`, 200 ms) and prepared off the main actor; between them only `StreamingText` redraws, a few characters a frame while text waits (`StreamRevealClock`, #6651); session lists coalesce for 25 ms; chat scroll values go to unobserved `ChatScratch`.
 
 **P6: list identity**
 

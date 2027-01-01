@@ -5,8 +5,9 @@ let package = Package(
     name: "PersonaAppCore",
     platforms: [.iOS(.v18), .macOS(.v15), .visionOS(.v26)],
     products: [.library(name: "PersonaAppCore", targets: ["PersonaAppCore"])],
+    dependencies: [.package(path: "../PersonaWire")],
     targets: [
-        .target(name: "PersonaAppCore"),
-        .testTarget(name: "PersonaAppCoreTests", dependencies: ["PersonaAppCore"]),
+        .target(name: "PersonaAppCore", dependencies: ["PersonaWire"]),
+        .testTarget(name: "PersonaAppCoreTests", dependencies: ["PersonaAppCore", "PersonaWire"]),
     ]
 )

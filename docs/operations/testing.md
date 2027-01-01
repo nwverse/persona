@@ -1662,10 +1662,16 @@ in `PersonaTests`: only the host can test an unqualified link against live group
 Build the full offline test graph before selecting suites, then check the whole project, core-only, Vision and lean
 separately. See [the package gates](../apple/package-slices.md#gate-for-every-slice) for the cross-worktree cache comparison.
 
-**PersonaAppCore** (`apple/Packages/PersonaAppCore`, #49263): the iOS and Vision apps share refresh scheduling. The lean
-build includes it; the watch and extensions do not. Run `swift test --package-path apple/Packages/PersonaAppCore -Xswiftc
--warnings-as-errors` for the pure tests. Run `SessionRefreshTests` and `SessionHintsInSightTests` in `PersonaTests` for
-list integration and `TodoCacheTests` for publication after writes and hub changes.
+**PersonaAppCore** (`apple/Packages/PersonaAppCore`, #49263, #52190): the iOS and Vision apps share refresh scheduling
+and stream pacing. The lean build includes it; Watch and extensions do not. `DeltaPacer` uses `PersonaWire`'s `SessionKey`
+and caller-supplied time. Run `swift test --package-path apple/Packages/PersonaAppCore -c debug -j 2 --no-parallel
+-Xswiftc -warnings-as-errors -Xswiftc -strict-concurrency=complete` and repeat with `-c release` on Linux or macOS.
+`DeltaPacerTests` check the 200 ms interval, replacement, clearing, dropping and independent clocks across hub groups.
+
+Build the full offline test target before selecting hosted suites. Keep `StreamPacingTests` for prewarming and Live
+Activity updates, `AgentLiveReplyTests` for transcript handoff and `WakeReplyOrderTests` for wake ordering. Run
+`SessionRefreshTests` and `SessionHintsInSightTests` for list integration and `TodoCacheTests` for publication after
+writes and hub changes.
 
 **PersonaCore** (`apple/Packages/PersonaCore`, #6871): the iOS-only binding of the shared Rust continuity core. Run
 `native/app-core/scripts/build-apple.sh` before XcodeGen / package resolution, then `xcrun swift test --package-path

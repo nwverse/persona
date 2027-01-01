@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Code that moved out of the Apple host into a Swift package does not flow back (#7891, #7895, #49263, #49264, #50042, #49348, #49349, #51112, #50641).
+"""Code that moved out of the Apple host into a Swift package does not flow back (#7891, #7895, #49263, #49264, #50042, #49348, #49349, #51112, #50641, #52190).
 
 Each group of files that moves adds its names here: the file may not reappear in its original directory,
 and no Swift file in the app or extensions may define the moved types again.
@@ -21,9 +21,9 @@ APPLE = ROOT / "apple"
 MOVED = {
     ("PersonaAppCore", "PersonaAppCore"): (
         "Persona/App",
-        ["CoalescedRefresh.swift", "HintWindow.swift"],
+        ["CoalescedRefresh.swift", "HintWindow.swift", "DeltaPacer.swift"],
         [],
-        ["CoalescedRefresh", "HintWindow"],
+        ["CoalescedRefresh", "HintWindow", "DeltaPacer"],
     ),
     ("PersonaAssistant", "PersonaAssistant"): (
         "Persona/Views/Assistant",
@@ -241,6 +241,41 @@ class MovedCodeStaysMoved(unittest.TestCase):
             hosted = blank((APPLE / 'PersonaTests' / f'{suite}.swift').read_text())
             self.assertIn('@testable import Persona', hosted.splitlines(), suite)
             self.assertIn(f'func {case}(', hosted, suite)
+
+    def test_only_delta_pacer_value_cases_move_out_of_the_host(self):
+        host = APPLE / 'PersonaTests'
+        package = APPLE / 'Packages/PersonaAppCore/Tests/PersonaAppCoreTests'
+        pure = blank((package / 'DeltaPacerTests.swift').read_text())
+        self.assertFalse((host / 'DeltaPacerTests.swift').exists())
+        self.assertIn('struct DeltaPacerTests', pure)
+        self.assertCountEqual(re.findall(r'\bimport\s+([\w. ]+)', pure),
+                              ['Foundation', 'PersonaAppCore', 'struct PersonaWire.SessionKey', 'Testing'])
+        self.assertNotRegex(pure, r'@testable\b|@_exported\b|\b(?:AppModel|ChatStore|LiveActivityController|Task)\b')
+        self.assertIn('DeltaPacer()', pure)
+        stream = blank((host / 'StreamPacingTests.swift').read_text())
+        self.assertNotIn('DeltaPacer', stream)
+        self.assertIn('StreamChunks.split(', stream)
+        self.assertIn('LiveActivityController.worthUpdating(', stream)
+        for name in ('drawsAtMostFiveTimesASecond', 'aDroppedTextNeverComesBack', 'aClearedStreamIsImmediate',
+                     'chatsArePacedApart', 'pendingTextIsConsumedOncePerHubGroup'):
+            self.assertRegex(pure, rf'@Test\s+func\s+{name}\(')
+            self.assertNotIn(f'func {name}(', stream)
+        for suite, cases in (
+            ('StreamPacingTests', ('thePrewarmKeyIsTheTail', 'theActivityIsNotRedrawnWithTheSame')),
+            ('AgentLiveReplyTests', ('theRowTakesOverFromTheLiveCopyWithoutAGapOrADouble', 'leavingTheChatForgetsItsLiveText')),
+            ('WakeReplyOrderTests', ('aWokenReplyStaysOnScreenWhateverOrderItsLastEventsComeIn', 'aShortWokenReplyStaysOnScreenToo')),
+        ):
+            self.assertFalse((package / f'{suite}.swift').exists())
+            hosted = blank((host / f'{suite}.swift').read_text())
+            self.assertIn('@testable import Persona', hosted.splitlines())
+            self.assertIn(f'struct {suite}', hosted)
+            for case in cases:
+                self.assertRegex(hosted, rf'@Test\s+func\s+{case}\(')
+                self.assertNotIn(f'func {case}(', pure)
+            if suite != 'StreamPacingTests':
+                self.assertIn('import PersonaAppCore', hosted.splitlines())
+                self.assertIn('DeltaPacer()', hosted)
+                self.assertIn('ChatStore(', hosted)
 
     def test_only_the_pure_refresh_suite_moved_to_the_package(self):
         host = APPLE / 'PersonaTests'

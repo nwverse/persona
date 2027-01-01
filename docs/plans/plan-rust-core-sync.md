@@ -74,7 +74,7 @@ All paths are relative to the repository root. Line numbers refer to the sources
 | `filling: Set<SessionKey>` | `AppModel.swift:1643`; used at `:2085` | Collapses concurrent `fill` for one chat. |
 | `unfolding: [String: Task]` | `AppModel.swift:2124` | Collapses concurrent `unfold` per `(chat, fold)`. |
 | `ConnectionStatus` phase + `awaiting` parts + `catchUpIDs` | `apple/Persona/App/ConnectionStatus.swift:8-62` | The "Updating…" barrier. |
-| `DeltaPacer` (`pending`, `drawn`) | `apple/Persona/App/DeltaPacer.swift:8`; owned at `AppModel.swift:2323` | Coalesces streamed text at 5/s (`every = 0.2`). |
+| `DeltaPacer` (`pending`, `drawn`) | `apple/Packages/PersonaAppCore/Sources/PersonaAppCore/DeltaPacer.swift` (moved in #52190); owned by `AppModel.deltas` | Coalesces streamed text at 5/s (`every = 0.2`). |
 | `AgentSync`: `known`, `revReads`, `synced`, `queue`, `running`, `lastPull`, `failed`, `replanAt` | `AgentSync.swift:24-41` | Background prefetch of recent chats. |
 | `AgentSync` stall tracking: `lastCatchUp`, `caughtUpFor`, `stallChecks`, `catchingUp` | `AgentSync.swift:163-166` | On-screen stalled-subscription catch-up. |
 | `AgentSyncPacing.RevReads { moves, read, movedAt }` | `AgentSyncPacing.swift:84` | Whether the session rev moved past what the chat's reads cover. |
@@ -130,7 +130,7 @@ All paths are relative to the repository root. Line numbers refer to the sources
 | Background failure retry | 30 s → 300 s | `AgentSyncPacing.swift:26-27`. |
 | Stall quiet / pull-every / slack | 4 s / 10 s / 1 s | `AgentSyncPacing.swift:77-80`. |
 | AgentSync plan coalescing | 300 ms | `AgentSync.swift:99`. |
-| Delta pacer | 0.2 s (5/s) | `DeltaPacer.swift:9`. |
+| Delta pacer | 0.2 s (5/s) | `DeltaPacer.every` in `PersonaAppCore`. |
 | Live-text clear fallback | 5 s | `ChatStore.swift:913`. |
 | Chat-cache save debounce | 2 s | `ChatStore.swift:1044`. |
 | Op retry through a gap | 0.5/1/2/4 s, 60 s cap | `Reconnect.swift:112-115`. |

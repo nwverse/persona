@@ -39,8 +39,10 @@ Files mentioning each type after stripping comments and string text with `script
   It imports only Foundation and os. The device idiom and hello dictionary stay in the host. The iOS, visionOS and
   watchOS apps, both share extensions and three widget targets consume the same product. Notification extensions do
   not need it. `PersonaWire` keeps its existing contracts. `PersonaCore` remains the Rust binding, **not** the app layer.
-- Second cut (#49263): `PersonaAppCore` owns only refresh scheduling. The iOS and visionOS apps and `PersonaTests`
-  link it directly. It imports only Foundation. The host decides which hub, query and mutation revision may publish.
+- Scheduling (#49263, #52190): the iOS and visionOS apps and `PersonaTests` link `PersonaAppCore` directly.
+  `CoalescedRefresh` and `HintWindow` still use only Foundation. `DeltaPacer` imports just `SessionKey` from
+  `PersonaWire`. The host supplies the time, schedules the delayed draw, and discards pending text when the
+  transcript catches up or the subscription ends. It still decides which hub, query and mutation revision may publish.
 - Settings (#49264, #50042): the iOS and visionOS hosts share `PersonaSettings`. Field conversion imports only
   Foundation. Chart geometry imports only `PersonaExtensionWire`, a product of the `PersonaWire` package. The hosts
   still import that product directly for the chart inputs. Watch, widgets and shares do not link `PersonaSettings`.
@@ -68,7 +70,7 @@ for `AppModel` to move. Package and target names are proposals until their slice
 | 6. Assistant start | Assistant host → `PersonaAssistant` (logic target): move `AssistantStartDecision`. Feed generation, operation and outcome in; perform navigation and haptics in the caller. | Split stale completion cases from `DictationControlRequestTests`; leave routing and real pending-state tests there. |
 | 7. Conversation order | `Persona`, `PersonaVision` and `PersonaTests` → `PersonaAssistant` → Foundation (#51112). `ConversationOrder` sorts generic rows and moves IDs. `ConversationArrange.swift` keeps the `Session` overload and optimistic writes to the hub. | SwiftPM `ConversationOrderTests` cover sorting, moves, filtered steps and drop offsets. The hosted suite checks `sessionID`, Recent and wire encoding. `ConversationArrangeTests` cover concurrent writes and rollback. |
 | 8. Identity | Host and tests → `PersonaWire` for `MachineRef` and `SessionKey` together. Keep `AppModel` lookups out of the values. | `SessionIdentityTests` pin default and grouped paths, Codable bytes and legacy cache keys. `MultiHubTests`, `AgentsTabNavigationTests` and `PhoneChatsTests` keep routing and restoration in the app. |
-| 9. Stream pacing | `PersonaAppCore` → `PersonaWire` for keys. Move `DeltaPacer` with its clock inputs; keep transport, observation and publication inside the app. | Move pure `StreamPacingTests` cases, retain live reply and wake-order coverage. |
+| 9. Stream pacing | `Persona`, `PersonaVision` and `PersonaTests` → `PersonaAppCore` → `PersonaWire` for `SessionKey` (#52190). `DeltaPacer` takes a `Date` on `offer` and `due`. Transport, timers, observation and publication stay in the host. | SwiftPM `DeltaPacerTests` check the 200 ms window and per-key pending text. `StreamPacingTests` keep prewarming and Live Activity checks; `AgentLiveReplyTests` and `WakeReplyOrderTests` replay real host events. |
 | 10. Shared presentation | Apps and both share extensions → `PersonaDesign` → Swift standard library (#50991). `SidebarMetrics` holds the unscaled values. Keep `Theme.Sidebar` in the host until `Theme` can move. Pass style and preference values down, never a singleton. | Pin the seven values in SwiftPM. Keep token and isolation scans covering the new paths. Check watch availability, Dynamic Type and light/dark parity. |
 | 11. Settings UI | Host → Settings UI → Settings logic + design. Start with one extension-field editor; pass values, bindings and actions. Keep catalog, routing and resources in the host. | Existing field tests plus host save/cancel, localization and screenshots. |
 | 12. Chat UI | Host → Chat UI → Chat logic + design. Start with an advisory row, not the whole composer. Host owns sends, focus, sheets and critical prompts. | Check priority, accessibility, unchanged composer behavior and optimized typing/scroll measurements. |

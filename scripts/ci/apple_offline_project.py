@@ -93,14 +93,18 @@ WIRE_PRODUCTS = (
     {"package": "PersonaWire"},
     {"package": "PersonaWire", "product": "PersonaExtensionWire"},
 )
+# Both the app and the live-reply tests drive DeltaPacer with SessionKey. Keep both products direct.
+HOST_PRODUCTS = (
+    *WIRE_PRODUCTS,
+    {"package": "PersonaClientInfo"},
+    {"package": "PersonaAppCore"},
+)
 DEPENDENCIES = {
     "Persona": [
         {"target": "PersonaWatch"},
         {"target": "PersonaShare"},
         {"sdk": "LiveCommunicationKit.framework", "weak": True},
-        *WIRE_PRODUCTS,
-        {"package": "PersonaClientInfo"},
-        {"package": "PersonaAppCore"},
+        *HOST_PRODUCTS,
         # The host renders charts; the geometry suite runs in SwiftPM, not in PersonaTests.
         {"package": "PersonaSettings"},
         {"package": "PersonaChat"},
@@ -121,9 +125,7 @@ DEPENDENCIES = {
         {"package": "TasksKernel", "product": "TaskWorkspace"},
     ],
     "PersonaTests": [
-        *WIRE_PRODUCTS,
-        {"package": "PersonaClientInfo"},
-        {"package": "PersonaAppCore"},
+        *HOST_PRODUCTS,
         {"package": "PersonaAssistant"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},

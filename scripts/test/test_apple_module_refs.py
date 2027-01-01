@@ -228,36 +228,62 @@ class AppleModuleRefsTests(unittest.TestCase):
         self.assertEqual(shrunk, [], "fewer module references than the baseline: run "
                          "python3 scripts/test/test_apple_module_refs.py --update and commit the baseline")
 
-    def test_app_core_scheduling_is_a_leaf(self):
+    def test_app_core_depends_only_on_the_local_wire_product(self):
         package = ROOT / 'apple/Packages/PersonaAppCore'
-        manifest = (package / 'Package.swift').read_text()
-        self.assertNotRegex(blank(manifest), r'\.\s*package\s*\(')
+        manifest = apple_comments.strip((package / 'Package.swift').read_text())
+        dependencies = re.findall(r'\.\s*package\s*\(([^)]*)\)', manifest)
+        self.assertEqual(len(dependencies), 1)
+        self.assertRegex(dependencies[0], r'^\s*path\s*:\s*"\.\./PersonaWire"\s*$')
+        self.assertNotRegex(blank(manifest), r'\.\s*(?:binaryTarget|systemLibrary|plugin)\s*\(|\bresources\s*:')
         targets = parse_manifest(str(package), 'Package.swift', manifest)
-        self.assertEqual({t.name: t.deps for t in targets},
-                         {'PersonaAppCore': [], 'PersonaAppCoreTests': ['PersonaAppCore']})
+        self.assertEqual({t.name: t.deps for t in targets}, {
+            'PersonaAppCore': ['PersonaWire'], 'PersonaAppCoreTests': ['PersonaAppCore', 'PersonaWire'],
+        })
+        self.assertNotIn('PersonaAppCore', apple_comments.strip((package.parent / 'PersonaWire/Package.swift').read_text()))
+
+    def test_app_core_scheduling_is_a_leaf(self):
+        # The refresh schedulers still import only Foundation. Only the pacer needs a wire key.
+        package = ROOT / 'apple/Packages/PersonaAppCore'
+        pacer = package / 'Sources/PersonaAppCore/DeltaPacer.swift'
         scanned = set(swift_files())
         for source in (package / 'Sources').rglob('*.swift'):
             self.assertIn(source.relative_to(ROOT), scanned)
             code = blank(source.read_text())
-            for module in re.findall(r'\bimport\s+(\w+)', code):
-                self.assertEqual(module, 'Foundation', source)
-            self.assertNotRegex(code, r'\bAppModel\b')
+            imports = [item.strip() for item in re.findall(r'\bimport\s+([^;\n]+)', code)]
+            expected = ['Foundation', 'struct PersonaWire.SessionKey'] if source == pacer else ['Foundation']
+            self.assertCountEqual(imports, expected, source)
+            self.assertNotRegex(code, r'@_exported\b|\b(?:AppModel|ChatStore|Theme|SwiftUI|UIKit|AppKit)\b', source)
         for name in ('CoalescedRefresh', 'HintWindow'):
             source = package / 'Sources/PersonaAppCore' / f'{name}.swift'
             self.assertRegex(blank(source.read_text()), rf'@MainActor\s+public final class {name}\b')
+        code = blank(pacer.read_text())
+        self.assertRegex(code, r'public nonisolated struct DeltaPacer\b')
+        self.assertNotRegex(code, r'\b(?:MainActor|Observable|Task|Timer|DispatchQueue|URLSession|LiveConnection)\b'
+                                  r'|\.now\b|\bDate\s*\(\s*\)')
+        for method in ('offer', 'due'):
+            self.assertRegex(code, rf'public mutating func {method}\(_ key: SessionKey, [^)]*now: Date\)')
 
     def test_app_core_consumers_import_it_directly(self):
-        # The pairing coordinator and TodoStore extensions call methods on inferred scheduler types.
-        uses = re.compile(r'\b(?:CoalescedRefresh|HintWindow|snapshotRefresh|PersonaAppCore)\b')
+        # Include hosted tests and the inferred receivers on the pairing coordinator, subscriptions and TodoStore.
+        uses = re.compile(r'\b(?:CoalescedRefresh|HintWindow|snapshotRefresh|DeltaPacer|PersonaAppCore)\b'
+                          r'|\bdeltas\s*\.\s*(?:offer|due|pendingText|drop)\b')
         todo_reads = re.compile(r'\breads\s*\.\s*(?:invalidate|refresh|reset)\b')
-        for path in swift_files():
-            text = (ROOT / path).read_text()
+        owner = ROOT / 'apple/Packages/PersonaAppCore/Sources/PersonaAppCore/DeltaPacer.swift'
+        for filename in apple_comments.sources():
+            if not filename.endswith('.swift'):
+                continue
+            path = Path(filename)
+            text = path.read_text()
             if not uses.search(text) and 'TodoStore' not in text:
                 continue
             code = blank(text)
-            self.assertNotRegex(code, r'@_exported\s+import\s+PersonaAppCore\b', path)
-            if 'Packages' not in path.parts and (uses.search(code) or ('TodoStore' in code and todo_reads.search(code))):
-                self.assertRegex(code, r'(?m)^import PersonaAppCore\s*$', path)
+            self.assertNotRegex(code, r'@_exported\s+import\s+(?:\w+\s+)?`?PersonaAppCore\b', path)
+            if path != owner:
+                self.assertNotRegex(code, r'\b(?:struct|class|actor|enum|protocol|typealias)\s+`?DeltaPacer\b', path)
+            if 'Packages' in path.relative_to(ROOT).parts and 'PersonaAppCore' not in path.parts:
+                self.assertNotRegex(code, uses, path)
+            if owner.parent not in path.parents and (uses.search(code) or ('TodoStore' in code and todo_reads.search(code))):
+                self.assertEqual(code.splitlines().count('import PersonaAppCore'), 1, path)
 
     def test_wire_identity_is_in_the_leaf_product(self):
         package = ROOT / 'apple/Packages/PersonaWire'
@@ -287,25 +313,28 @@ class AppleModuleRefsTests(unittest.TestCase):
             if not uses.search(text) and '@_exported' not in text:
                 continue
             code = blank(text)
-            self.assertNotRegex(code, r'@_exported\s+import\s+PersonaWire\b', path)
+            self.assertNotRegex(code, r'@_exported\s+import\s+(?:\w+\s+)?`?PersonaWire\b', path)
             if path == owner:
                 continue
-            self.assertNotRegex(code, r'\b(?:struct|class|actor|enum|protocol|typealias)\s+(?:MachineRef|SessionKey)\b', path)
+            self.assertNotRegex(code, r'\b(?:struct|class|actor|enum|protocol|typealias)\s+`?(?:MachineRef|SessionKey)\b', path)
             if owner.parent in path.parents:
                 continue  # Other files in the same Swift module need no import.
-            visible = [False]
+            visible = [set()]
             for number, line in enumerate(code.splitlines(), 1):
                 line = line.strip()
                 if line.startswith('#if'):
-                    visible.append(visible[-1])
+                    visible.append(visible[-1].copy())
                 elif line.startswith('#else'):
-                    visible[-1] = visible[-2]
+                    visible[-1] = visible[-2].copy()
                 elif line.startswith('#endif'):
                     visible.pop()
                 elif line == 'import PersonaWire':
-                    visible[-1] = True
-                elif uses.search(line):
-                    self.assertTrue(visible[-1], f'{path}:{number} needs import PersonaWire')
+                    visible[-1].update(('MachineRef', 'SessionKey', 'machineRef.path'))
+                elif line == 'import struct PersonaWire.SessionKey':
+                    visible[-1].add('SessionKey')
+                else:
+                    for use in uses.findall(line):
+                        self.assertIn(use, visible[-1], f'{path}:{number} needs import PersonaWire for {use}')
 
     def test_settings_depends_only_on_the_extension_wire_product(self):
         package = ROOT / 'apple/Packages/PersonaSettings'

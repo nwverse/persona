@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaAppCore
 import PersonaKit
 import SwiftUI
 import UIKit

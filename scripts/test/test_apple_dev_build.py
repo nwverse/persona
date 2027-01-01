@@ -424,6 +424,9 @@ class LeanBuildNoteTests(unittest.TestCase):
     def test_app_core_is_built_in_lean_mode_and_needs_no_watch_or_share_note(self):
         self.write('apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift', 'new\n')
         self.assertEqual(self.note(), '')
+        self.write('apple/Packages/PersonaAppCore/Sources/PersonaAppCore/DeltaPacer.swift', 'new\n')
+        self.commit('stream pacing')
+        self.assertEqual(self.note(), '')
 
     def test_a_settings_package_change_needs_no_watch_or_share_build(self):
         self.write('apple/Packages/PersonaSettings/Sources/PersonaSettings/ExtensionFieldValues.swift', 'new\n')

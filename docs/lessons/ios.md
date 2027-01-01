@@ -165,6 +165,10 @@ archives), and give each value the App cannot work without a release check that 
   Map both spellings of the macOS `/var` and `/tmp` aliases for the worktree, external build and package directories
   in Swift and Clang. Check hits from a second clean worktree, not from reusing DerivedData
   (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
+- **Count Swift cache replays by parent task, not by filename or log line** (#52190). Match the exact input path
+  relative to the measured worktree. A `SwiftCompile` line without `Compiling` can be a file detail or a pathless
+  child of `SwiftEmitModule … Emitting`. Neither starts a batch. Attribute the replay diagnostic to the parent and
+  check the totals against Xcode's build timing summary.
 - **A slice-only framework in the worktree breaks the next build for another platform.** After `sim.sh` asked for the
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves

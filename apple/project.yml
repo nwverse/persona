@@ -68,7 +68,7 @@ packages:
   # Bundle version and request headers shared by apps, share extensions and widgets (#48778).
   PersonaClientInfo:
     path: Packages/PersonaClientInfo
-  # Refresh scheduling for the iOS and Vision hosts and the hosted tests, not the watch or extensions (#49263).
+  # Refresh scheduling and stream pacing for iOS, Vision and hosted tests, not Watch or extensions (#49263, #52190).
   PersonaAppCore:
     path: Packages/PersonaAppCore
   # Only the iOS and Vision hosts render extension fields and charts (#49264, #50042).

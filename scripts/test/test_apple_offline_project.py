@@ -146,6 +146,17 @@ class AppleOfflineProjectTests(unittest.TestCase):
             linked = {name for name, target in project['targets'].items()
                       if any(d.get('package') == 'PersonaAppCore' for d in target.get('dependencies', []))}
             self.assertEqual(linked, expected)
+            for name in expected:
+                deps = project['targets'][name]['dependencies']
+                self.assertEqual(deps.count({'package': 'PersonaAppCore'}), 1, name)
+                self.assertEqual(deps.count({'package': 'PersonaWire'}), 1, name)
+
+    def test_stream_pacing_products_cannot_be_transitive_in_the_offline_host_or_tests(self):
+        for name in ('Persona', 'PersonaTests'):
+            changed = deepcopy(self.project)
+            changed['targets'][name]['dependencies'].remove({'package': 'PersonaAppCore'})
+            with self.assertRaisesRegex(ValueError, f'canonical {name} dependencies'):
+                apple_offline_project.filtered(changed)
 
     def test_only_hosts_rendering_fields_and_charts_link_settings(self):
         for project, hosts in ((self.base, {'Persona', 'PersonaVision'}), (self.result, {'Persona'})):
@@ -445,6 +456,10 @@ class AppleOfflineProjectTests(unittest.TestCase):
             self.assertIn('DataChartSelectionTests.swift', tests)
             self.assertIn('SidebarMetricsTests.swift', tests)
             self.assertNotIn('ExtensionChartGeometryTests.swift', tests)
+            self.assertNotIn('DeltaPacer.swift', pbx)
+            self.assertNotIn('DeltaPacerTests.swift', pbx)
+            self.assertTrue({'AppModel.swift', 'ChatSubscriptionManager.swift'} <= host)
+            self.assertTrue({'StreamPacingTests.swift', 'AgentLiveReplyTests.swift', 'WakeReplyOrderTests.swift'} <= tests)
             scheme = (project / 'xcshareddata/xcschemes/PersonaOfflineUnitTests.xcscheme').read_text()
             self.assertIn('BuildableName = "Persona.app"', scheme)
             self.assertIn('BuildableName = "PersonaTests.xctest"', scheme)

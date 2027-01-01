@@ -1,4 +1,5 @@
 import Foundation
+import PersonaAppCore
 import Testing
 @testable import Persona
 import PersonaWire
