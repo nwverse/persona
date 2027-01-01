@@ -137,6 +137,8 @@ fn body(text: &str, reader: ReceiptReader) -> &str {
 
 pub(super) fn evidence(call: &Block, result: &Block, reader: ReceiptReader) -> Evidence {
     let mut out = Evidence::default();
+    // A scoped decision namespace is not enough to promote a supervision round. The
+    // single-underscore and call-style MCP adapters accept lower-case tool names only.
     let raw = call.tool_name.as_str();
     let mut name = bare(raw);
     let mut input = call.tool_input.as_ref().unwrap_or(&Value::Null);

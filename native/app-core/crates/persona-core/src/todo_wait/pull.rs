@@ -65,8 +65,12 @@ pub(super) struct Pull {
 impl Row {
     pub(super) fn open_pull(&self, now: Time) -> Option<&Pull> {
         let current = normalized_pr(&self.pr_url);
-        let fresh =
-            |pr: &Pull| pr.state == State::Open && !pr.draft && (0..15 * MINUTE).contains(&(now.0 - pr.checked_at.0));
+        let fresh = |pr: &Pull| {
+            pr.state == State::Open
+                && !pr.draft
+                && pr.checked_at != super::GO_ZERO
+                && (0..15 * MINUTE).contains(&(now.0 - pr.checked_at.0))
+        };
         self.pr_status
             .as_deref()
             .filter(|p| !current.is_empty() && current == normalized_pr(&p.url) && fresh(p))

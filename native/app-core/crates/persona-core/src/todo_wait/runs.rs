@@ -17,6 +17,12 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    pub(super) fn prior(&self, session: Option<&Session>) -> bool {
+        self.dismissed_at.is_none()
+            && self.start_error.is_empty()
+            && session.is_none_or(|s| !s.starting && s.start_error.is_empty())
+    }
+
     pub(super) fn active(&self) -> bool {
         self.released_at.is_none() && self.dismissed_at.is_none() && self.start_error.is_empty()
     }
@@ -71,15 +77,20 @@ pub(super) struct Session {
     #[serde(default)]
     starting: bool,
     #[serde(default)]
+    start_error: String,
+    #[serde(default)]
     background_working: bool,
     #[serde(default)]
     awaits_reply: bool,
+    #[serde(default, deserialize_with = "super::instant")]
     state_since: Option<Time>,
+    #[serde(default, deserialize_with = "super::instant")]
     updated_at: Option<Time>,
     #[serde(default)]
     turn_error: String,
     #[serde(default, deserialize_with = "optional_word")]
     turn_error_kind: Option<Stop>,
+    #[serde(default, deserialize_with = "super::instant")]
     turn_error_resets_at: Option<Time>,
     work: Option<Record<Work>>,
 }
@@ -117,11 +128,33 @@ pub(super) struct Work {
     line: String,
     #[serde(default)]
     then: String,
+    #[serde(default, deserialize_with = "super::instant")]
     wake_at: Option<Time>,
+    #[serde(default, deserialize_with = "super::instant")]
     turn_at: Option<Time>,
+    #[serde(default, deserialize_with = "super::instant")]
     resets_at: Option<Time>,
+    #[serde(default)]
+    deferred: bool,
+    closeout: Option<Record<Report>>,
     agent: Option<Record<Agent>>,
     ci: Option<Record<Check>>,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    #[serde(deserialize_with = "word")]
+    status: Closeout,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Closeout {
+    Done,
+    NotDone,
+    Blocked,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +169,7 @@ struct Check {
     repo: String,
     #[serde(default)]
     number: i64,
+    #[serde(default, deserialize_with = "super::instant")]
     fallback_at: Option<Time>,
 }
 
@@ -173,14 +207,25 @@ impl Session {
                 if self.turn_error_kind == Some(Stop::UsageLimit) && reset.is_none_or(|t| now.0 < t.0 + 10 * MINUTE) {
                     return Run::Limited(reset);
                 }
-                return Run::Active;
+                if !work.is_some_and(|w| w.deferred) {
+                    return Run::Active;
+                }
             }
             if self.awaits_reply {
                 return Run::Active;
             }
-            if state == State::Unread {
-                return Run::Finished;
-            }
+        }
+        let report = work.and_then(|w| w.closeout.as_ref()).map(|r| r.status);
+        if report == Some(Closeout::Done) {
+            return Run::Finished;
+        }
+        // Unread rules out blockedOn even when the agent reported not_done or blocked.
+        if state == State::Unread {
+            return if matches!(report, Some(Closeout::NotDone | Closeout::Blocked)) {
+                Run::Idle
+            } else {
+                Run::Finished
+            };
         }
         if let Some(work) = work.filter(|w| w.phase == Phase::Blocked) {
             match work.on {

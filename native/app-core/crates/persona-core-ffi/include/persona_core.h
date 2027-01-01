@@ -169,7 +169,8 @@ PersonaCoreBytes persona_core_project_file_types_ext(const uint8_t *input, size_
 // A non-null, zero-length probe is text. Null or oversized inputs return the empty failure buffer.
 PersonaCoreBytes persona_core_project_file_types(const uint8_t *head, size_t length);
 // Off-thread host replays, not Android Release exports. Input and output are UTF-8 JSON.
-// {items, pending_tool_use_ids?, starred_item_ids?} or {inputs, stars} for one cold session -> {inputs}.
+// {items, pending_tool_use_ids?, starred_item_ids?, receipt_reader?} or {inputs, stars} -> {inputs}.
+// Optional origin_format: display (default) or wire. Only the cold overlay accepts raw saved stars.
 PersonaCoreBytes persona_core_project_timeline_highlights(const uint8_t *input, size_t length);
 // {now, todo, sessions?, steps?} -> waiting reason or the four bytes null. An empty buffer is an error.
 PersonaCoreBytes persona_core_project_todo_wait(const uint8_t *input, size_t length);

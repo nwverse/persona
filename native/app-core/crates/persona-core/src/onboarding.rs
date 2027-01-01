@@ -210,6 +210,8 @@ impl Progress {
     }
 
     /// Restart replaces the entire state from its serialized bytes and produces no reply.
+    /// `writes` is cumulative across owners. Disabling hides progress and adds no writes;
+    /// it does not reset the counter or discard existing receipts.
     pub fn apply(&mut self, enabled: bool, op: &Operation) -> Result<Option<Reply>, &'static str> {
         let (owner, mutation) = match &*op.0 {
             Event::Restart {} => {

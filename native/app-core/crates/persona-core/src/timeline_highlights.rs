@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::background_fold::{Kind, Role, tools};
 use crate::ids_wire::{ClientMsgID, MachineID, SessionID};
 use crate::projection_input::{Record, optional_word, present, word};
-use origins::{Automation, Injection, Origin, Source};
+use origins::{Automation, EncodedOrigin, Injection, Origin, OriginFormat, Source};
 
 const INVALID: &str = "timeline_highlights: invalid request";
 const MAX_SEQ: u32 = i32::MAX as u32 - 1;
@@ -129,6 +129,8 @@ enum ReceiptReader {
 #[serde(deny_unknown_fields)]
 struct Request {
     #[serde(default, deserialize_with = "word")]
+    origin_format: OriginFormat,
+    #[serde(default, deserialize_with = "word")]
     receipt_reader: ReceiptReader,
     #[serde(default, deserialize_with = "present")]
     items: Option<Vec<Record<Block>>>,
@@ -153,7 +155,7 @@ struct Position<'a> {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     marks: BTreeSet<Mark>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<Origin>,
+    origin: Option<EncodedOrigin>,
 }
 
 #[derive(Serialize)]
@@ -177,9 +179,11 @@ fn classify<'a>(
     pending: &[ToolId],
     stars: &[ItemId],
     reader: ReceiptReader,
+    format: OriginFormat,
 ) -> Vec<Position<'a>> {
     let pending: HashSet<_> = pending.iter().collect();
-    let stars: HashSet<_> = stars.iter().filter(|id| positional_prefix(&id.0).is_none()).collect();
+    // These are already resolved IDs, not raw saved stars. Proof checks belong to the cold overlay.
+    let stars: HashSet<_> = stars.iter().collect();
     let mut stems = HashMap::new();
     let mut groups = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -257,7 +261,7 @@ fn classify<'a>(
             id: &turn[0].id,
             seq: turn[0].seq,
             marks,
-            origin: group.origin,
+            origin: group.origin.map(|origin| EncodedOrigin(origin, format)),
         });
     }
     inputs.reverse();
@@ -277,6 +281,10 @@ fn positional_prefix(id: &str) -> Option<&str> {
     (decimal(line) && decimal(block)).then_some(&id[..id.len() - source.len()])
 }
 
+fn star_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..") && id.len() <= 512 && !id.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
 impl Star {
     fn reusable_numeric_slot(&self) -> bool {
         self.conversation == Some(Conversation::Agent)
@@ -290,7 +298,11 @@ impl Star {
     }
 }
 
-fn overlay<'a>(rows: &'a [Record<Existing>], stars: &[Record<Star>]) -> Result<Vec<Position<'a>>, &'static str> {
+fn overlay<'a>(
+    rows: &'a [Record<Existing>],
+    stars: &[Record<Star>],
+    format: OriginFormat,
+) -> Result<Vec<Position<'a>>, &'static str> {
     let mut by_id = HashMap::new();
     let mut inputs = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
@@ -309,18 +321,24 @@ fn overlay<'a>(rows: &'a [Record<Existing>], stars: &[Record<Star>]) -> Result<V
             id: &row.id,
             seq: row.seq,
             marks,
-            origin: Origin::normalize(&row.origin),
+            origin: Origin::normalize(&row.origin).map(|origin| EncodedOrigin(origin, format)),
         });
     }
     for star in stars {
         if star.machine_id != stars[0].machine_id
             || star.session_id != stars[0].session_id
             || star.machine_id.is_some() != star.session_id.is_some()
+            || star
+                .machine_id
+                .as_ref()
+                .is_some_and(|m| !star_id(m.as_str()) || m.as_str().contains('/'))
+            || star.session_id.as_ref().is_some_and(|s| !star_id(s.as_str()))
+            || !star_id(&star.item_id.0)
+            || star.seq.is_some_and(|seq| seq > MAX_SEQ)
         {
             return Err(INVALID);
         }
-        if star.item_id.0.is_empty() || star.reusable_numeric_slot() || star.conversation == Some(Conversation::Unknown)
-        {
+        if star.reusable_numeric_slot() || star.conversation == Some(Conversation::Unknown) {
             continue;
         }
         let proof = &star.source_fingerprint;
@@ -372,6 +390,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
             request.pending_tool_use_ids.as_deref().unwrap_or_default(),
             request.starred_item_ids.as_deref().unwrap_or_default(),
             request.receipt_reader,
+            request.origin_format,
         ),
         (None, Some(rows), Some(stars))
             if request.receipt_reader == ReceiptReader::Hub
@@ -379,7 +398,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
                 && request.starred_item_ids.is_none()
                 && ordered(rows.iter().map(|p| (&p.id, p.seq))) =>
         {
-            overlay(rows, stars)?
+            overlay(rows, stars, request.origin_format)?
         }
         _ => return Err(INVALID),
     };

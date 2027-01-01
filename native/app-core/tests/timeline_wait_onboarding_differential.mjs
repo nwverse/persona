@@ -33,14 +33,13 @@ try {
   const { normalizeHighlightOrigin, classifyItemsTimelineHighlights, applyStarSeqOverlay } =
     await import('../../../harmony/entry/src/main/ets/core/TimelineHighlights.ts');
   const { rowSummary, detailLines } = await import('../../../harmony/entry/src/main/ets/core/TodoWaitText.ts');
-  const harmony = [];
-  for (const [i, row] of input.timeline.entries()) {
-    // Only the origin spelling differs at the display boundary. Compare every mark and identity unchanged.
-    const display = pos => pos.origin ? { ...pos, origin: normalizeHighlightOrigin(pos.origin) } : pos;
-    timeline[i].inputs = timeline[i].inputs.map(display);
+  const harmony = [], display = [];
+  for (const row of input.timeline) {
     const read = row.items ? classifyItemsTimelineHighlights(row.items, row.pending_tool_use_ids, row.starred_item_ids)
       : applyStarSeqOverlay(row.inputs, row.stars);
-    harmony.push({ inputs: read.map(display) });
+    // Preserve both original wire outputs. The display projection has a separate, real TS oracle.
+    harmony.push({ inputs: read });
+    display.push({ inputs: read.map(pos => pos.origin ? { ...pos, origin: normalizeHighlightOrigin(pos.origin) } : pos) });
   }
   // HarmonyOS renders a manager-projected wait, never computes the filing. Exercise both readers
   // independently on Rust output and Go output. JSON equality is checked again by the Rust caller.
@@ -56,7 +55,7 @@ try {
       }
     }
   }
-  process.stdout.write(JSON.stringify({ timeline, harmony, waits, traces }));
+  process.stdout.write(JSON.stringify({ timeline, harmony, display, waits, traces }));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

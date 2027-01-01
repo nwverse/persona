@@ -10,11 +10,19 @@ pub(super) struct Supervision {
     #[serde(default, deserialize_with = "word")]
     pub state: ReviewState,
     pub parked: Option<Record<Park>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::records")]
     reviews: Vec<Record<Review>>,
 }
 
 impl Supervision {
+    pub(super) fn cancelled_after(&self, failed: Time) -> bool {
+        self.state == ReviewState::Cancelled
+            && self
+                .reviews
+                .last()
+                .is_some_and(|r| r.verdict == ReviewState::Cancelled && r.at >= failed)
+    }
+
     pub(super) fn accepted(&self) -> bool {
         self.reviews.last().is_some_and(|r| r.verdict == ReviewState::Accepted)
     }
@@ -43,7 +51,9 @@ enum WaitingOn {
 pub(super) struct Park {
     #[serde(default)]
     reason: String,
+    #[serde(default, deserialize_with = "super::instant")]
     until: Option<Time>,
+    #[serde(default, deserialize_with = "super::instant")]
     follow_up_at: Option<Time>,
     #[serde(default, deserialize_with = "word")]
     waiting_on: WaitingOn,
@@ -95,7 +105,11 @@ pub(super) struct Contact {
     channel: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     sender: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::instant",
+        skip_serializing_if = "Option::is_none"
+    )]
     sent_at: Option<Time>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     url: String,
@@ -135,6 +149,8 @@ fn zero(n: &i64) -> bool {
 
 #[derive(Deserialize, Serialize)]
 struct Check {
+    #[serde(skip_serializing)]
+    park_at: Option<Time>,
     machine: MachineID,
     command: String,
     interval_s: i64,
@@ -155,7 +171,11 @@ struct Check {
 
 #[derive(Deserialize, Serialize)]
 struct Observation {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::instant",
+        skip_serializing_if = "Option::is_none"
+    )]
     checked_at: Option<Time>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Record<Reading>>,
@@ -229,7 +249,9 @@ impl Park {
         if out.kind == Reason::Date {
             d.wake_at = self.until;
         }
-        d.since = review.filter(|r| r.verdict == ReviewState::Parked).map(|r| r.at);
+        d.since = review
+            .filter(|r| r.verdict == ReviewState::Parked && r.at != super::GO_ZERO)
+            .map(|r| r.at);
         if let Some(h) = &self.handoff {
             d.waiting_on = h.title.trim().into();
             d.wake_condition = h.check.trim();
@@ -243,7 +265,9 @@ impl Park {
             {
                 d.watch = Some(Watch {
                     check,
-                    park_at: review?.at,
+                    // A legacy watch can predate its review. The required field then keeps its
+                    // original value (Go's zero time when absent); never invent a review or wake.
+                    park_at: review.map(|r| r.at).or(check.park_at).unwrap_or(super::GO_ZERO),
                     observation: self.watch_observation.as_deref(),
                     stopped: self.watch_stopped,
                 });

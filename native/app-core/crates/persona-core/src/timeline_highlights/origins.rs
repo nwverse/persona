@@ -18,6 +18,28 @@ pub(super) enum Origin {
     System,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OriginFormat {
+    #[default]
+    Display,
+    Wire,
+}
+
+/// The five display origins have two historical wire spellings. Keep the choice at serialization,
+/// not in turn membership or in the reference reader used by the differential.
+pub(super) struct EncodedOrigin(pub Origin, pub OriginFormat);
+
+impl Serialize for EncodedOrigin {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match (self.0, self.1) {
+            (Origin::Scheduled, OriginFormat::Wire) => s.serialize_str("scheduled_task"),
+            (Origin::Relay, OriginFormat::Wire) => s.serialize_str("conversation"),
+            (value, _) => value.serialize(s),
+        }
+    }
+}
+
 impl Origin {
     pub(super) fn normalize(raw: &str) -> Option<Self> {
         match raw.trim() {

@@ -84,6 +84,14 @@ test('ArkTS host frames: all 7+3 timeline cases, 14 waits and 8 resumable setup 
   assert.equal(reasons.size, 9);
   assert.equal(traces.flatMap(t => t.input.operations).length, 34);
   assert.equal(traces.flatMap(t => t.expected).length, 31);
+  for (const [source, wire] of [['patrol', 'scheduled_task'], ['side_conversation', 'conversation']]) {
+    const input = { items: [{ id: 'line1#0', seq: 1, role: 'user', kind: 'text', text: 'Check', source: { kind: source } }],
+      starred_item_ids: ['line1#0'] };
+    const original = timeline(input);
+    assert.equal(original.inputs[0].origin, wire);
+    assert.deepEqual(await host.projection('timeline_highlights', { ...input, origin_format: 'wire' }), original);
+    assert.equal((await host.projection('timeline_highlights', input)).inputs[0].origin, normalizeHighlightOrigin(wire));
+  }
   const marks = ['error', 'changed_files', 'decision', 'interrupted', 'conclusion', 'starred', 'delivered', 'needs_you'];
   for (const origin of ['supervision', 'conversation', 'scheduled_task', 'extension', 'system']) {
     const inputs = [{ id: 'u', seq: 1, marks, changed_files: 3, origin }];

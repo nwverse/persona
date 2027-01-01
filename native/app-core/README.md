@@ -1091,14 +1091,18 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
   `{inputs, stars}` for one cold session (up to 8 MiB). Both return `{inputs}` with compact positions only.
   Text and image blocks share an entry stem. A hidden exchange still ends the preceding turn. Only live calls,
   stars and owner answers introduce marks. Existing `conclusion` marks survive normalization; obsolete marks and
-  `changed_files` do not. Origins use the client's `scheduled` and `relay` spellings. Stable star IDs match before
-  sequence numbers. Positional IDs need a 32-hex proof with the same segment prefix and a sequence on a cold node.
+  `changed_files` do not. The default `origin_format: "display"` uses `scheduled` and `relay`; `"wire"` emits
+  the original `scheduled_task` and `conversation` spellings. Both are checked separately. The transcript classifier
+  accepts the host's already resolved `starred_item_ids`; only the cold overlay consumes raw star records.
+  Stable star IDs match before sequence numbers. Positional IDs need a 32-hex proof with the same segment prefix and a sequence on a cold node.
   This is not the manager's durable fingerprint lookup, historical interaction lookup, model judgment or density cap.
   `receipt_reader` defaults to `hub`. Use `harmony` only to reproduce the TypeScript decision reader's handling of
   timestamp headers and bracketed prefixes. It trims before stripping headers, so a wrapped empty `Output:` can count
   as an answer for a question or plan. The differential pins both answers instead of pre-trimming the source data.
 - `todo_wait` takes `{now, todo, sessions?, steps?}` (up to 4 MiB) and returns the reason itself or JSON `null`.
-  It reads the waiting facts in the shared cases, not a complete list or board. Parent ties favor the parent;
+  It reads the waiting facts in the shared cases, not a complete list or board. The input `todo.phase` gates
+  only `wait_state`, as in Go. It is a runtime report, not a filed phase. Independent live work, a park or a
+  leading step can change placement. Parent ties favor the parent;
   child ties use creation time, then ID. An open pull request must have a matching observation less than 15 minutes
   old. A usage reset has ten minutes of grace. Dates are absolute UTC instants, never local labels or relative timers.
   Watch commands are data only. No probe, link or wake runs here.

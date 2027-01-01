@@ -20,6 +20,12 @@ use runs::{Binding, Run, Session};
 
 const INVALID: &str = "todo_wait: invalid facts";
 const MINUTE: i128 = 60_000_000_000;
+// A Go time.Time value at year one is the zero value, not a Unix epoch timestamp.
+const GO_ZERO: Time = Time(-62_135_596_800_000_000_000);
+
+fn instant<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Time>, D::Error> {
+    Ok(Option::<Time>::deserialize(d)?.filter(|at| *at != GO_ZERO))
+}
 
 /// Reasons the supported facts can produce. Other input words cannot introduce a new wire kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -100,22 +106,30 @@ struct Request {
     steps: Vec<Record<Row>>,
 }
 
+// Nil child slices on old snapshots are empty; the outer inventory must still be an array.
+fn records<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<Record<T>>, D::Error> {
+    Ok(Option::<Vec<Record<T>>>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct Row {
     id: TodoID,
     title: String,
     part_of: Option<TodoID>,
     created_at: Option<Time>,
+    updated_at: Option<Time>,
     done_at: Option<Time>,
     #[serde(default)]
-    start_error: String,
+    done_by: String,
     #[serde(default)]
+    start_error: String,
+    #[serde(default, deserialize_with = "records")]
     agents: Vec<Record<Binding>>,
     supervision: Option<Record<Supervision>>,
     #[serde(default)]
     pr_url: String,
     pr_status: Option<Record<Pull>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "records")]
     other_prs: Vec<Record<Pull>>,
     #[serde(default, deserialize_with = "optional_word")]
     phase: Option<Phase>,
@@ -194,6 +208,7 @@ struct Runtime {
     wait_target: Record<Target>,
     #[serde(default)]
     reason: String,
+    #[serde(default, deserialize_with = "instant")]
     until: Option<Time>,
 }
 
@@ -288,18 +303,29 @@ enum Placement<'a> {
 impl Row {
     fn place<'a>(&'a self, sessions: &HashMap<&SessionKey, &'a Session>, now: Time) -> Placement<'a> {
         use Placement::*;
-        if self.done_at.is_some() || self.phase == Some(Phase::Done) {
+        let sv = self.supervision.as_deref();
+        if let Some(at) = self.done_at
+            && (self.start_error.is_empty() || self.done_by.is_empty() && sv.is_some_and(|s| s.cancelled_after(at)))
+        {
             return Closed;
         }
-        let sv = self.supervision.as_deref();
+        if !self.start_error.is_empty() && !self.agents.iter().any(|a| a.prior(sessions.get(&a.key).copied())) {
+            // A failed first launch retains done_at as its failure time, not as evidence of closing.
+            let failed = self.done_at.or(self.updated_at).unwrap_or(GO_ZERO);
+            return if now.0 < failed.0 + 48 * 60 * MINUTE {
+                Active
+            } else {
+                Idle
+            };
+        }
         let review = sv.map(|s| s.state).unwrap_or_default();
         let ask = self
             .ask
             .as_ref()
             .filter(|a| !a.verdict.is_empty() && a.asked_at.is_some());
-        if self.phase.as_ref().is_some_and(|p| *p != Phase::Waiting)
-            || !self.start_error.is_empty() && !self.agents.iter().any(|a| a.active())
-            || matches!(review, ReviewState::NeedsUser | ReviewState::PendingReview)
+        // Row.phase is a runtime report, not a filed list phase. Only the structured wait
+        // below reads it. Independent park, PR and child evidence can still decide the row.
+        if matches!(review, ReviewState::NeedsUser | ReviewState::PendingReview)
             || ask.is_some_and(|a| matches!(a.outcome, Some(Outcome::Decide | Outcome::Cannot)))
             || self.delivery.as_ref().is_some_and(|d| d.owner)
         {

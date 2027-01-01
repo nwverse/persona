@@ -290,8 +290,35 @@ fn star_matrix() -> Vec<Value> {
     rows
 }
 
+fn entry_edges() -> Vec<Value> {
+    let mut rows = vec![
+        json!({"items":[{"id":"line1#0","seq":1,"role":"user","kind":"text","text":"Hi"}],"starred_item_ids":["line1#0"]}),
+        json!({"inputs":[{"id":"a","seq":1,"marks":["starred"],"origin":"conversation"},
+            {"id":"b","seq":2,"marks":["needs_you"],"origin":"scheduled_task"}],"stars":[]}),
+    ];
+    assert_eq!(timeline(&rows[0])["inputs"][0]["marks"], json!(["starred"]));
+    assert_eq!(timeline(&rows[1])["inputs"][0]["origin"], "relay");
+    for (tool, decision) in [
+        ("mcp__persona_hub__AskUserQuestion", true),
+        ("mcp__persona_hub__ExitPlanMode", true),
+        ("mcp__persona__AskUserQuestion", true),
+        ("mcp_persona_AskUserQuestion", false),
+        ("mcp(persona/ExitPlanMode)", false),
+        ("mcp__other__notify_user", false),
+        ("mcp__other__ask_user", false),
+    ] {
+        let row = json!({"items":[{"id":"u","seq":1,"role":"user","kind":"text","text":"Hi"},
+            {"id":"t","seq":2,"role":"assistant","kind":"tool_use","tool_name":tool,"tool_use_id":"q"},
+            {"id":"r","seq":3,"role":"user","kind":"tool_result","tool_use_id":"q","text":"The user answered: yes"}]});
+        assert_eq!(timeline(&row)["inputs"][0].get("marks").is_some(), decision, "{tool}");
+        rows.push(row);
+    }
+    rows
+}
+
 #[test]
 fn deterministic_turns_and_half_open_intervals() {
+    assert_eq!(entry_edges().len(), 9);
     assert_eq!(turn_matrix().len(), 320);
     assert_eq!(answer_matrix().len(), 200);
     assert_eq!(star_matrix().len(), 1040);
@@ -635,15 +662,88 @@ fn wait_matrix() -> Vec<Value> {
     rows
 }
 
+fn wait_edges() -> Vec<Value> {
+    let mut rows = Vec::new();
+    // A runtime report is not a filed phase. It gates wait_state, not the independently
+    // recorded park, or a step pulling its otherwise idle parent into Waiting.
+    for phase in [
+        "preparing",
+        "working",
+        "reviewing",
+        "needs_you",
+        "ready",
+        "todo",
+        "someday",
+        "done",
+        "future",
+        "waiting",
+    ] {
+        let mut input = json!({"now":NOW,"todo":{"id":"p","title":"Parent","phase":phase,"wait_state":{
+            "waiting_on":"date","wait_target":{"kind":"time","ref":"Window"},"reason":"wait","until":LATER}}});
+        assert_eq!(wait(&input).is_object(), phase == "waiting");
+        rows.push(input.clone());
+        input["todo"]["supervision"] = parked("someone_else");
+        assert_eq!(wait(&input)["kind"], "person_reply");
+        rows.push(input.clone());
+        input["todo"].as_object_mut().unwrap().remove("supervision");
+        input["steps"] = json!([{"id":"a","part_of":"p","title":"Step","supervision":parked("date")}]);
+        assert_eq!(wait(&input).get("step").is_some(), phase != "waiting");
+        rows.push(input);
+    }
+    for (failed, old) in [
+        ("2026-11-16T10:00:00.000000001Z", false),
+        ("2026-11-16T10:00:00Z", true),
+        ("2026-11-16T09:59:00Z", true),
+    ] {
+        for stored in [false, true] {
+            let mut task = json!({"id":"a","title":"Failed start","start_error":"failed","updated_at":failed,"waiting_kind":"external","waiting_on":"Job"});
+            if stored {
+                task["done_at"] = json!(failed);
+                task["updated_at"] = json!(NOW);
+            }
+            let input = json!({"now":NOW,"todo":task});
+            assert_eq!(wait(&input).is_object(), old);
+            rows.push(input);
+            task["part_of"] = json!("p");
+            let parent =
+                json!({"now":NOW,"todo":{"id":"p","title":"Parent","supervision":parked("date")},"steps":[task]});
+            assert_eq!(wait(&parent).is_object(), old);
+            rows.push(parent);
+        }
+    }
+    let mut watch = cases("todo_wait", WAITS, 14).pop().unwrap()["input"].take();
+    watch["todo"]["supervision"]["reviews"] = json!([]);
+    for time in [None, Some(NOW)] {
+        if let Some(at) = time {
+            watch["todo"]["supervision"]["parked"]["evidence"]["watch"]["park_at"] = json!(at);
+        }
+        let got = wait(&watch);
+        assert_eq!(got["kind"], "external_event");
+        assert_eq!(got["watch"]["park_at"], time.unwrap_or("0001-01-01T00:00:00Z"));
+        assert!(got.get("since").is_none());
+        rows.push(watch.clone());
+    }
+    for state in ["idle", "unread"] {
+        for status in ["not_done", "blocked", "done"] {
+            for deferred in [false, true] {
+                let input = json!({"now":NOW,"todo":{"id":"t","title":"Task","agents":[{"machine_id":"m","session_id":"s"}]},
+                    "sessions":[{"machine_id":"m","session_id":"s","state":state,"turn_error":"503","updated_at":NOW,
+                        "work":{"phase":"blocked","on":"agent","wait":"Dependency","deferred":deferred,"closeout":{"status":status}}}]});
+                assert_eq!(
+                    wait(&input).is_object(),
+                    state == "idle" && deferred && status != "done"
+                );
+                rows.push(input);
+            }
+        }
+    }
+    rows
+}
+
 #[test]
 fn precedence_step_ranking_and_half_open_time_bounds() {
     assert_eq!(wait_matrix().len(), 644);
-    for phase in ["working", "needs_you", "ready", "todo", "someday", "done", "future"] {
-        assert_eq!(
-            wait(&json!({"now":NOW,"todo":{"id":"t","title":"Task","phase":phase,"supervision":parked("date")}})),
-            Value::Null
-        );
-    }
+    assert_eq!(wait_edges().len(), 56);
 }
 
 /// Original inputs plus deterministic matrices. The extra view corpus exercises the absence
@@ -656,6 +756,7 @@ fn differential_against_go_and_harmony() {
         .chain(cases("star_seq", STARS, 3))
         .map(|mut row| row["input"].take())
         .collect();
+    turns.extend(entry_edges());
     turns.extend(turn_matrix());
     turns.extend(answer_matrix());
     turns.extend(star_matrix());
@@ -664,6 +765,7 @@ fn differential_against_go_and_harmony() {
         .map(|mut r| r["input"].take())
         .collect();
     waits.extend(wait_matrix());
+    waits.extend(wait_edges());
     let views: Value = serde_json::from_str(VIEWS).unwrap();
     let views = views["cases"].as_array().unwrap();
     assert_eq!(views.len(), 73);
@@ -701,16 +803,20 @@ fn differential_against_go_and_harmony() {
     let go: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(go["timeline"].as_array().unwrap().len(), turns.len());
     assert_eq!(go["harmony"].as_array().unwrap().len(), turns.len());
+    assert_eq!(go["display"].as_array().unwrap().len(), turns.len());
     let mut header_differences = 0;
     for (i, row) in turns.iter().enumerate() {
-        let hub = timeline(row);
-        assert_eq!(hub, go["timeline"][i], "turns {i}: {row}");
         let mut request = row.clone();
+        request["origin_format"] = json!("wire");
+        let hub = timeline(&request);
+        assert_eq!(hub, go["timeline"][i], "Go wire {i}: {row}");
         if row.get("items").is_some() {
             request["receipt_reader"] = json!("harmony");
         }
         let legacy = timeline(&request);
-        assert_eq!(legacy, go["harmony"][i], "HarmonyOS {i}: {row}");
+        assert_eq!(legacy, go["harmony"][i], "HarmonyOS wire {i}: {row}");
+        request["origin_format"] = json!("display");
+        assert_eq!(timeline(&request), go["display"][i], "HarmonyOS display {i}: {row}");
         if legacy != hub {
             assert!(row["items"][3]["text"].as_str().unwrap().ends_with("Output:\r\n"));
             header_differences += 1;
@@ -756,6 +862,12 @@ fn fail_closed_at_the_foreign_boundary() {
         r#"{"inputs":[{"id":"u","seq":2147483647}],"stars":[]}"#,
         r#"{"inputs":[{"id":"u","seq":1,"marks":[{"decision":null}]}],"stars":[]}"#,
         r#"{"items":[{"id":"u","seq":1,"role":{"user":null},"kind":"text"}]}"#,
+        r#"{"inputs":[],"stars":[{"item_id":"a","machine_id":"","session_id":""}]}"#,
+        r#"{"inputs":[],"stars":[{"item_id":"a","machine_id":"m/n","session_id":"s"}]}"#,
+        r#"{"inputs":[],"stars":[{"item_id":"a","machine_id":"m","session_id":" "}]}"#,
+        r#"{"inputs":[],"stars":[{"item_id":"a","seq":2147483647}]}"#,
+        r#"{"items":[],"receipt_reader":{"hub":null}}"#,
+        r#"{"items":[],"origin_format":{"display":null}}"#,
         r#"{"inputs":[],"stars":[{"item_id":"a","machine_id":"m","session_id":"x"},{"item_id":"a","machine_id":"m","session_id":"y"}]}"#,
     ] {
         assert!(timeline_highlights::project_json(bad).is_err(), "{bad}");
