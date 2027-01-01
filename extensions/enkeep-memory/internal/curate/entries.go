@@ -2017,7 +2017,7 @@ func (c *Curator) supersede(oldID, newerID, day, run string) error {
 		c.logf("supersede %s/%s skipped: missing quote date", oldID, newerID)
 		return fmt.Errorf("%w: %s vs %s", errMissingQuoteDate, oldID, newerID)
 	}
-	if (own[1] != "" && own[0] > own[1]) || (own[1] == "" && all[0] > all[1]) {
+	if old.Live() && ((own[1] != "" && own[0] > own[1]) || (own[1] == "" && all[0] > all[1])) {
 		old, newer, all[0], day = newer, old, all[1], firstNonEmpty(own[0], all[0])
 	}
 	day = max(firstNonEmpty(day, own[1], all[1]), all[0])

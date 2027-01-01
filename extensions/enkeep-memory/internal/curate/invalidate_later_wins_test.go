@@ -173,8 +173,89 @@ func TestSupersedeOwnerQuoteBeatsLaterAIQuote(t *testing.T) {
 	})
 }
 
+func TestSupersedeBothOwnerQuotesIgnoreLaterAIEvidence(t *testing.T) {
+	setup := func(t *testing.T) (*Curator, string, string) {
+		t.Helper()
+		c := lockedCurator(t)
+		// Entry A has an earlier owner quote (12-20) plus a later AI quote (12-30).
+		clsA := c.create(&entry.Entry{Facet: entry.World, Grain: entry.Class, Text: "project-x uses mode-a",
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}}, "t")
+		mOwner := c.Observe(act(entry.World, "project-x mode-a owner", "chats/u1", "2026-12-20", "use mode-a"), "t")
+		mAI := c.Observe(aiAct(entry.World, "project-x mode-a ai repeat", "chats/ai1", "2026-12-30", "assistant repeated mode-a"), "t")
+		if err := c.File(mOwner, clsA.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.File(mAI, clsA.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		// Entry B has a later owner quote (12-24) with no later AI evidence.
+		bID := c.Observe(act(entry.World, "project-x uses mode-b", "chats/u2", "2026-12-24", "switch to mode-b"), "t")
+		return c, clsA.ID, bID
+	}
+
+	assertBKept := func(t *testing.T, c *Curator, aID, bID string) {
+		t.Helper()
+		a, b := c.St.S.Entries[aID], c.St.S.Entries[bID]
+		if !b.Live() || b.ValidTo != "" || b.ValidFrom != "2026-12-24" {
+			t.Fatalf("later owner-quote B must stay live without pushing ValidFrom: %+v", b)
+		}
+		if a.Live() || a.Deleted || a.ValidTo != "2026-12-30" || !slices.Contains(a.Flags, flagSupersededBy+bID) {
+			t.Fatalf("earlier owner-quote A (with later AI) must be superseded by B with ValidTo >= 12-30: %+v", a)
+		}
+	}
+
+	t.Run("earlier_owner_existing_then_later_owner_incoming", func(t *testing.T) {
+		c, aID, bID := setup(t)
+		if err := c.supersede(aID, bID, "2026-12-24", "t"); err != nil {
+			t.Fatal(err)
+		}
+		assertBKept(t, c, aID, bID)
+	})
+
+	t.Run("later_owner_existing_then_earlier_owner_incoming", func(t *testing.T) {
+		c, aID, bID := setup(t)
+		if err := c.supersede(bID, aID, "2026-12-30", "t"); err != nil {
+			t.Fatal(err)
+		}
+		assertBKept(t, c, aID, bID)
+	})
+}
+
+func TestSupersedeNonLiveExistingNeverReverses(t *testing.T) {
+	cases := []struct {
+		name string
+		kill func(e *entry.Entry)
+	}{
+		{name: "deleted", kill: func(e *entry.Entry) { e.Deleted = true }},
+		{name: "marked_wrong", kill: func(e *entry.Entry) { e.Verdicts = []entry.Verdict{{Mark: "wrong", At: "2026-12-30", By: "user"}} }},
+		{name: "invalidated", kill: func(e *entry.Entry) { e.ValidTo = "2026-12-30" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := lockedCurator(t)
+			oldID := c.Observe(act(entry.World, "project-x dead-later-"+tc.name, "chats/c2", "2026-12-30", "quote-dead"), "t")
+			newID := c.Observe(act(entry.World, "project-x live-earlier-"+tc.name, "chats/c1", "2026-12-20", "quote-live"), "t")
+			tc.kill(c.St.S.Entries[oldID])
+			if c.St.S.Entries[oldID].Live() {
+				t.Fatalf("fixture old entry must not be live")
+			}
+			if err := c.supersede(oldID, newID, "2026-12-20", "t"); err != nil {
+				t.Fatal(err)
+			}
+			newer := c.St.S.Entries[newID]
+			if !newer.Live() || newer.ValidTo != "" || newer.ValidFrom != "2026-12-20" ||
+				slices.ContainsFunc(newer.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) }) {
+				t.Fatalf("incoming live entry must stay live and not be superseded by non-live old: %+v", newer)
+			}
+		})
+	}
+}
+
 func TestSupersedeIncomingWithoutOwnerQuoteComparesAllEvidence(t *testing.T) {
-	t.Run("old_owner_1210_vs_new_tool_1224_keeps_new", func(t *testing.T) {
+	// Intentional asymmetry: when incoming has no owner quote (e.g. daily tool/AI update),
+	// supersede compares all-evidence dates so newer operational evidence can replace an older
+	// owner statement; backfill of older evidence is still blocked by the reverse branch.
+	t.Run("old_owner_1210_vs_new_tool_1224_keeps_new_intentional", func(t *testing.T) {
 		c := lockedCurator(t)
 		oldID := c.Observe(act(entry.World, "task-x is in progress", "chats/u1", "2026-12-10", "working on task-x"), "t")
 		newID := c.Observe(toolAct(entry.World, "task-x is completed", "tools/t1", "2026-12-24", "task-x marked done"), "t")
@@ -639,6 +720,128 @@ func TestCardEndsRespectsLaterQuoteDate(t *testing.T) {
 		if oldLine == nil || oldLine.Live() || oldLine.Deleted || oldLine.ValidTo != "2026-11-05" ||
 			!slices.Contains(oldLine.Flags, flagSupersededBy+existing.ID) {
 			t.Fatalf("earlier incoming card line should be superseded by later existing: %+v", oldLine)
+		}
+		if run.Counts["cards_facts_ended"] != 0 {
+			t.Fatalf("reverse supersede must not increment cards_facts_ended: counts=%v", run.Counts)
+		}
+	})
+
+	t.Run("reverse_order_overall_skips_invalidated_line_and_situation", func(t *testing.T) {
+		c := cardCurator(t)
+		newAct := cardAct(c, pA, entry.PartFact, "role", "role-new", "chats/g2", "2026-11-05", pA, false)
+		lineRole := c.create(&entry.Entry{Facet: entry.People, Grain: entry.Class, Person: pA, Part: entry.PartFact,
+			Type: "role", Text: "leads team-beta", Flags: []string{people.FlagCard, flagNoAutoMerge}}, "t")
+		if err := c.File(newAct, lineRole.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		projAct := cardAct(c, pA, entry.PartFact, "project", "proj-1", "chats/g3", "2026-11-03", pA, false)
+		lineProj := c.create(&entry.Entry{Facet: entry.People, Grain: entry.Class, Person: pA, Part: entry.PartFact,
+			Type: "project", Text: "owns project-x", Flags: []string{people.FlagCard, flagNoAutoMerge}}, "t")
+		if err := c.File(projAct, lineProj.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		styleAct := cardAct(c, pA, entry.PartFact, "style", "style-1", "chats/g4", "2026-11-04", pA, false)
+		lineStyle := c.create(&entry.Entry{Facet: entry.People, Grain: entry.Class, Person: pA, Part: entry.PartFact,
+			Type: "style", Text: "prefers async review", Flags: []string{people.FlagCard, flagNoAutoMerge}}, "t")
+		if err := c.File(styleAct, lineStyle.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		cardAct(c, pA, entry.PartFact, "role", "role-old", "chats/g1", "2026-11-02", pA, false)
+		m := cardsAnswer(func(in map[string]any) any {
+			it, ls := cardIDs(in)
+			return map[string]any{
+				"lines": []any{
+					map[string]any{"line": "", "key": "k-old", "part": "fact", "dim": "role", "text": "leads team-alpha",
+						"items": []string{it["role-old"]}, "ends": ls["leads team-beta"]},
+				},
+				"skip":   []string{},
+				"advice": "",
+				"overall": map[string]any{
+					"text":    "collaborates directly via async reviews",
+					"default": "schedules formal sync meetings",
+					"lines":   []string{ls["leads team-beta"], ls["owns project-x"], ls["prefers async review"], "k-old"},
+					"situations": []any{
+						map[string]any{"name": "project_work", "lines": []string{ls["leads team-beta"], ls["owns project-x"]}},
+						map[string]any{"name": "code_review", "lines": []string{ls["prefers async review"]}},
+						map[string]any{"name": "legacy_role", "lines": []string{"k-old"}},
+					},
+				},
+			}
+		})
+		run := newRunT()
+		c.RunCards(context.Background(), m, "2026-11-08", run)
+		if run.Counts["cards_facts_ended"] != 0 {
+			t.Fatalf("reverse supersede must not increment cards_facts_ended: counts=%v", run.Counts)
+		}
+		deadLineID := EntryID(entry.People, entry.Class, "leads team-alpha", pA)
+		if dead := c.St.S.Entries[deadLineID]; dead == nil || dead.Live() {
+			t.Fatalf("expected reverse-superseded line to be non-live: %+v", dead)
+		}
+		var overall *entry.Entry
+		for _, e := range c.St.S.Entries {
+			if e.Facet == entry.People && e.Grain == entry.Abstract && e.Person == pA && e.Type == "overall" && e.Live() {
+				overall = e
+			}
+		}
+		if overall == nil {
+			t.Fatalf("expected overall entry to be created from live lines, counts=%v", run.Counts)
+		}
+		if slices.Contains(overall.Members, deadLineID) {
+			t.Fatalf("overall.Members must not contain invalidated line %s: %+v", deadLineID, overall.Members)
+		}
+		if slices.Contains(overall.Situations, "legacy_role") {
+			t.Fatalf("overall.Situations must not contain situation backed only by invalidated line: %+v", overall.Situations)
+		}
+		if !slices.Contains(overall.Situations, "project_work") || !slices.Contains(overall.Situations, "code_review") {
+			t.Fatalf("expected live situations kept in overall.Situations: %+v", overall.Situations)
+		}
+	})
+
+	t.Run("reverse_order_overall_blocked_when_second_situation_only_has_invalidated_line", func(t *testing.T) {
+		c := cardCurator(t)
+		newAct := cardAct(c, pA, entry.PartFact, "role", "role-new", "chats/g2", "2026-11-05", pA, false)
+		lineRole := c.create(&entry.Entry{Facet: entry.People, Grain: entry.Class, Person: pA, Part: entry.PartFact,
+			Type: "role", Text: "leads team-beta", Flags: []string{people.FlagCard, flagNoAutoMerge}}, "t")
+		if err := c.File(newAct, lineRole.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		projAct := cardAct(c, pA, entry.PartFact, "project", "proj-1", "chats/g3", "2026-11-03", pA, false)
+		lineProj := c.create(&entry.Entry{Facet: entry.People, Grain: entry.Class, Person: pA, Part: entry.PartFact,
+			Type: "project", Text: "owns project-x", Flags: []string{people.FlagCard, flagNoAutoMerge}}, "t")
+		if err := c.File(projAct, lineProj.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		styleAct := cardAct(c, pA, entry.PartFact, "style", "style-1", "chats/g4", "2026-11-04", pA, false)
+		lineStyle := c.create(&entry.Entry{Facet: entry.People, Grain: entry.Class, Person: pA, Part: entry.PartFact,
+			Type: "style", Text: "prefers async review", Flags: []string{people.FlagCard, flagNoAutoMerge}}, "t")
+		if err := c.File(styleAct, lineStyle.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		cardAct(c, pA, entry.PartFact, "role", "role-old", "chats/g1", "2026-11-02", pA, false)
+		m := cardsAnswer(func(in map[string]any) any {
+			it, ls := cardIDs(in)
+			return map[string]any{
+				"lines": []any{
+					map[string]any{"line": "", "key": "k-old", "part": "fact", "dim": "role", "text": "leads team-alpha",
+						"items": []string{it["role-old"]}, "ends": ls["leads team-beta"]},
+				},
+				"skip":   []string{},
+				"advice": "",
+				"overall": map[string]any{
+					"text":    "collaborates directly via async reviews",
+					"default": "schedules formal sync meetings",
+					"lines":   []string{ls["leads team-beta"], ls["owns project-x"], ls["prefers async review"], "k-old"},
+					"situations": []any{
+						map[string]any{"name": "project_work", "lines": []string{ls["leads team-beta"], ls["owns project-x"], ls["prefers async review"]}},
+						map[string]any{"name": "legacy_role", "lines": []string{"k-old"}},
+					},
+				},
+			}
+		})
+		run := newRunT()
+		c.RunCards(context.Background(), m, "2026-11-08", run)
+		if run.Counts["cards_overall_blocked_situations"] != 1 || run.Counts["cards_overall_new"] != 0 {
+			t.Fatalf("expected overall blocked on situations when second situation only cites invalidated line: counts=%v", run.Counts)
 		}
 	})
 }
