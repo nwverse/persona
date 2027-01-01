@@ -20,6 +20,14 @@ func aiAct(f entry.Facet, text, ref, day, quote string) *entry.Entry {
 	}
 }
 
+func toolAct(f entry.Facet, text, ref, day, quote string) *entry.Entry {
+	return &entry.Entry{
+		Facet: f, Grain: entry.Action, Text: text, Domain: entry.Work,
+		Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
+		Evidence: []entry.Evidence{{Source: entry.SrcTools, Ref: ref, Day: day, N: 1, Role: "assistant", Quote: quote}},
+	}
+}
+
 func TestSupersedeLaterWinsBothOrders(t *testing.T) {
 	t.Run("old_then_new", func(t *testing.T) {
 		c := lockedCurator(t)
@@ -95,7 +103,7 @@ func TestInvalidateRemainsPureExecution(t *testing.T) {
 	}
 }
 
-func TestSupersedeOwnerQuoteBeatsLaterAIQuoteBothOrders(t *testing.T) {
+func TestSupersedeOwnerQuoteBeatsLaterAIQuote(t *testing.T) {
 	t.Run("ai_then_owner", func(t *testing.T) {
 		c := lockedCurator(t)
 		aID := c.Observe(aiAct(entry.World, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a"), "t")
@@ -112,81 +120,149 @@ func TestSupersedeOwnerQuoteBeatsLaterAIQuoteBothOrders(t *testing.T) {
 		}
 	})
 
-	t.Run("owner_then_ai", func(t *testing.T) {
+	t.Run("consolidate_ai_then_owner", func(t *testing.T) {
 		c := lockedCurator(t)
-		bID := c.Observe(act(entry.World, "project-x switched to mode-b", "chats/user", "2026-12-24", "switch to mode-b"), "t")
-		aID := c.Observe(aiAct(entry.World, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a"), "t")
-		if err := c.supersede(bID, aID, "2026-12-30", "t"); err != nil {
+		ctx := context.Background()
+		aEntry := aiAct(entry.Tools, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a")
+		bEntry := act(entry.Tools, "project-x switched to mode-b", "chats/user", "2026-12-24", "switch to mode-b")
+		c.Observe(aEntry, "r1")
+		mFirst := &funcModel{answer: func(step string, in map[string]any) any {
+			its, _ := items(in)
+			return map[string]any{"decisions": []any{map[string]any{
+				"item": its[0]["id"], "action": "new", "reason": "start",
+				"new": map[string]any{"key": "k1", "type": "mode", "text": aEntry.Text},
+			}}}
+		}}
+		if err := c.Consolidate(ctx, mFirst, "2026-12-31", newRunT()); err != nil {
 			t.Fatal(err)
 		}
-		a, b := c.St.S.Entries[aID], c.St.S.Entries[bID]
-		if !b.Live() || b.ValidTo != "" || b.ValidFrom != "2026-12-24" {
-			t.Fatalf("owner quote B must stay live when AI-only A arrives later: %+v", b)
+		c.Observe(bEntry, "r2")
+		mReplace := &funcModel{answer: func(step string, in map[string]any) any {
+			its, _ := items(in)
+			cands := its[0]["candidates"].([]any)
+			if len(cands) == 0 {
+				t.Fatalf("expected existing tools class candidate for %q", bEntry.Text)
+			}
+			return map[string]any{"decisions": []any{map[string]any{
+				"item": its[0]["id"], "action": "replaces", "entry": cands[0], "reason": "changed mode",
+			}}}
+		}}
+		if err := c.Consolidate(ctx, mReplace, "2026-12-31", newRunT()); err != nil {
+			t.Fatal(err)
 		}
-		if a.Live() || a.Deleted || a.ValidTo != "2026-12-30" || !slices.Contains(a.Flags, flagSupersededBy+bID) {
-			t.Fatalf("AI-only A must be superseded with ValidTo >= its last day: %+v", a)
+		var liveClasses, superseded []*entry.Entry
+		for _, e := range c.St.S.Entries {
+			if e.Facet != entry.Tools {
+				continue
+			}
+			if e.Grain == entry.Class && e.Live() {
+				liveClasses = append(liveClasses, e)
+			}
+			if slices.ContainsFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) }) {
+				superseded = append(superseded, e)
+			}
+		}
+		if len(liveClasses) != 1 || liveClasses[0].Text != bEntry.Text ||
+			(liveClasses[0].ValidFrom != "" && liveClasses[0].ValidFrom != "2026-12-24") {
+			t.Fatalf("want owner B live class without pushed ValidFrom, got %+v", liveClasses)
+		}
+		if len(superseded) != 1 || superseded[0].Deleted || superseded[0].Live() ||
+			superseded[0].Text != aEntry.Text || superseded[0].ValidTo != "2026-12-30" {
+			t.Fatalf("want AI-only A superseded on 2026-12-30, got %+v", superseded)
+		}
+	})
+}
+
+func TestSupersedeIncomingWithoutOwnerQuoteComparesAllEvidence(t *testing.T) {
+	t.Run("old_owner_1210_vs_new_tool_1224_keeps_new", func(t *testing.T) {
+		c := lockedCurator(t)
+		oldID := c.Observe(act(entry.World, "task-x is in progress", "chats/u1", "2026-12-10", "working on task-x"), "t")
+		newID := c.Observe(toolAct(entry.World, "task-x is completed", "tools/t1", "2026-12-24", "task-x marked done"), "t")
+		if err := c.supersede(oldID, newID, "2026-12-24", "t"); err != nil {
+			t.Fatal(err)
+		}
+		oldE, newE := c.St.S.Entries[oldID], c.St.S.Entries[newID]
+		if !newE.Live() || newE.ValidTo != "" || newE.ValidFrom != "2026-12-24" {
+			t.Fatalf("later tool-only entry must stay live: %+v", newE)
+		}
+		if oldE.Live() || oldE.Deleted || oldE.ValidTo != "2026-12-24" || !slices.Contains(oldE.Flags, flagSupersededBy+newID) {
+			t.Fatalf("earlier owner entry should be superseded by later tool evidence: %+v", oldE)
 		}
 	})
 
-	t.Run("consolidate_both_orders", func(t *testing.T) {
-		runOrder := func(t *testing.T, ownerFirst bool) {
-			t.Helper()
-			c := lockedCurator(t)
-			ctx := context.Background()
-			aEntry := aiAct(entry.Tools, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a")
-			bEntry := act(entry.Tools, "project-x switched to mode-b", "chats/user", "2026-12-24", "switch to mode-b")
-			first, second := aEntry, bEntry
-			if ownerFirst {
-				first, second = bEntry, aEntry
+	t.Run("old_all_1230_vs_new_tool_1224_keeps_old", func(t *testing.T) {
+		c := lockedCurator(t)
+		cls := c.create(&entry.Entry{Facet: entry.Tools, Grain: entry.Class, Text: "task-x still open",
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}}, "t")
+		m1 := c.Observe(act(entry.Tools, "task-x started Dec 10", "chats/u1", "2026-12-10", "started task-x"), "t")
+		m2 := c.Observe(toolAct(entry.Tools, "task-x checked Dec 30", "tools/t2", "2026-12-30", "still open on Dec 30"), "t")
+		if err := c.File(m1, cls.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.File(m2, cls.ID, "t"); err != nil {
+			t.Fatal(err)
+		}
+		newID := c.Observe(toolAct(entry.Tools, "task-x done Dec 24", "tools/t1", "2026-12-24", "done on Dec 24"), "t")
+		if err := c.supersede(cls.ID, newID, "2026-12-24", "t"); err != nil {
+			t.Fatal(err)
+		}
+		oldE, newE := c.St.S.Entries[cls.ID], c.St.S.Entries[newID]
+		if !oldE.Live() || oldE.ValidTo != "" || oldE.ValidFrom != "2026-12-10" {
+			t.Fatalf("existing entry with later all-evidence (12-30) must stay live without pushing ValidFrom: %+v", oldE)
+		}
+		if newE.Live() || newE.Deleted || newE.ValidTo < "2026-12-24" || !slices.Contains(newE.Flags, flagSupersededBy+cls.ID) {
+			t.Fatalf("earlier tool-only incoming entry must be superseded by 12-30 existing: %+v", newE)
+		}
+	})
+
+	t.Run("consolidate_owner_1210_then_tool_1224_keeps_new", func(t *testing.T) {
+		c := lockedCurator(t)
+		ctx := context.Background()
+		oldEntry := act(entry.Tools, "task-x is in progress", "chats/u1", "2026-12-10", "working on task-x")
+		newEntry := toolAct(entry.Tools, "task-x is completed", "tools/t1", "2026-12-24", "task-x marked done")
+		c.Observe(oldEntry, "r1")
+		mFirst := &funcModel{answer: func(step string, in map[string]any) any {
+			its, _ := items(in)
+			return map[string]any{"decisions": []any{map[string]any{
+				"item": its[0]["id"], "action": "new", "reason": "start",
+				"new": map[string]any{"key": "k1", "type": "status", "text": oldEntry.Text},
+			}}}
+		}}
+		if err := c.Consolidate(ctx, mFirst, "2026-12-31", newRunT()); err != nil {
+			t.Fatal(err)
+		}
+		c.Observe(newEntry, "r2")
+		mReplace := &funcModel{answer: func(step string, in map[string]any) any {
+			its, _ := items(in)
+			cands := its[0]["candidates"].([]any)
+			if len(cands) == 0 {
+				t.Fatalf("expected existing tools class candidate")
 			}
-			c.Observe(first, "r1")
-			mFirst := &funcModel{answer: func(step string, in map[string]any) any {
-				its, _ := items(in)
-				return map[string]any{"decisions": []any{map[string]any{
-					"item": its[0]["id"], "action": "new", "reason": "start",
-					"new": map[string]any{"key": "k1", "type": "mode", "text": first.Text},
-				}}}
-			}}
-			if err := c.Consolidate(ctx, mFirst, "2026-12-31", newRunT()); err != nil {
-				t.Fatal(err)
+			return map[string]any{"decisions": []any{map[string]any{
+				"item": its[0]["id"], "action": "replaces", "entry": cands[0], "reason": "completed",
+			}}}
+		}}
+		if err := c.Consolidate(ctx, mReplace, "2026-12-31", newRunT()); err != nil {
+			t.Fatal(err)
+		}
+		var liveClasses, superseded []*entry.Entry
+		for _, e := range c.St.S.Entries {
+			if e.Facet != entry.Tools {
+				continue
 			}
-			c.Observe(second, "r2")
-			mReplace := &funcModel{answer: func(step string, in map[string]any) any {
-				its, _ := items(in)
-				cands := its[0]["candidates"].([]any)
-				if len(cands) == 0 {
-					t.Fatalf("expected existing tools class candidate for %q", second.Text)
-				}
-				return map[string]any{"decisions": []any{map[string]any{
-					"item": its[0]["id"], "action": "replaces", "entry": cands[0], "reason": "changed mode",
-				}}}
-			}}
-			if err := c.Consolidate(ctx, mReplace, "2026-12-31", newRunT()); err != nil {
-				t.Fatal(err)
+			if e.Grain == entry.Class && e.Live() {
+				liveClasses = append(liveClasses, e)
 			}
-			var liveClasses, superseded []*entry.Entry
-			for _, e := range c.St.S.Entries {
-				if e.Facet != entry.Tools {
-					continue
-				}
-				if e.Grain == entry.Class && e.Live() {
-					liveClasses = append(liveClasses, e)
-				}
-				if slices.ContainsFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) }) {
-					superseded = append(superseded, e)
-				}
-			}
-			if len(liveClasses) != 1 || liveClasses[0].Text != bEntry.Text ||
-				(liveClasses[0].ValidFrom != "" && liveClasses[0].ValidFrom != "2026-12-24") {
-				t.Fatalf("ownerFirst=%v: want owner B live class without pushed ValidFrom, got %+v", ownerFirst, liveClasses)
-			}
-			if len(superseded) != 1 || superseded[0].Deleted || superseded[0].Live() ||
-				superseded[0].Text != aEntry.Text || superseded[0].ValidTo != "2026-12-30" {
-				t.Fatalf("ownerFirst=%v: want AI-only A superseded on 2026-12-30, got %+v", ownerFirst, superseded)
+			if slices.ContainsFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) }) {
+				superseded = append(superseded, e)
 			}
 		}
-		runOrder(t, false)
-		runOrder(t, true)
+		if len(liveClasses) != 1 || liveClasses[0].Text != newEntry.Text {
+			t.Fatalf("want later tool entry live class, got %+v", liveClasses)
+		}
+		if len(superseded) != 1 || superseded[0].Deleted || superseded[0].Live() || superseded[0].Text != oldEntry.Text {
+			t.Fatalf("want earlier owner class superseded, got %+v", superseded)
+		}
 	})
 }
 
