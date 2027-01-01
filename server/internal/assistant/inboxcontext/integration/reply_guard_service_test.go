@@ -198,7 +198,7 @@ func TestReplyGuardRefusesReplacedSuggestion(t *testing.T) {
 
 func TestReplyGuardRefusesNonReplySuggestion(t *testing.T) {
 	for name, edit := range map[string]func(*record.InboxItem){
-		"conclusion": func(it *record.InboxItem) { it.Suggestion.Kind = assistant.SuggestConclusion },
+		"conclusion": func(it *record.InboxItem) { it.Suggestion.Kind = record.SuggestConclusion },
 		"handback":   func(it *record.InboxItem) { it.Suggestion.Handback = true },
 		"pending":    func(it *record.InboxItem) { it.Suggestion.ReplyPublicationPending = true },
 		"none":       func(it *record.InboxItem) { it.Suggestion = nil },

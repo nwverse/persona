@@ -1765,13 +1765,9 @@ func boolSetting(s *Service, key, changeKey string, actions []string, current fu
 	}
 }
 
-// conversationTopicsContextOn reports whether open conversation topics are added to the model's context (#24589).
-func (s *Service) conversationTopicsContextOn(ctx context.Context) bool {
-	return s.settings(ctx).Topics.Context()
-}
-
-func (s *Service) conversationTopicsAutoOn(ctx context.Context) bool {
-	return s.settings(ctx).Topics.Auto()
+// conversationTopicsSettings reads the conversation topics switches in one settings read (#24589).
+func (s *Service) conversationTopicsSettings(ctx context.Context) topics.TopicSettings {
+	return s.settings(ctx).Topics
 }
 
 const approvalPlainExplainKey = "assistant.approval_plain_explain"

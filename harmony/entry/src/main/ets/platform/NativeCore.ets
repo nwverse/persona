@@ -44,6 +44,9 @@ import { bindToolNamesCore, clearToolNamesCore } from '../core/ToolNamesProjecti
 import { bindNavigationCore, clearNavigationCore } from '../core/NavigationProjection';
 import { bindUsageWindowsCore, clearUsageWindowsCore } from '../core/UsageWindowsProjection';
 import { bindFileKindsCore, clearFileKindsCore } from '../core/FileKindsProjection';
+import { bindForwardCore, clearForwardCore } from '../core/ForwardProjection';
+import { bindTimeRuleCore, clearTimeRuleCore } from '../core/TimeRuleProjection';
+import { bindAgentNamesCore, clearAgentNamesCore } from '../core/AgentNamesProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -155,6 +158,33 @@ function projectFileKinds(input: string): string {
   }
 }
 
+@Concurrent
+function projectForward(input: string): string {
+  try {
+    return native.coreProjectForward(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectTimeRule(input: string): string {
+  try {
+    return native.coreProjectTimeRule(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectAgentNames(input: string): string {
+  try {
+    return native.coreProjectAgentNames(input);
+  } catch (_) {
+    return '';
+  }
+}
+
 function optionalWorker(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
   try {
     return available() ? project : undefined;
@@ -214,6 +244,9 @@ function ensureProjectionTargetsAttached(): void {
     bindNavigationCore(projectionWorker(hooks.coreProjectNavigation));
     bindUsageWindowsCore(projectionWorker(hooks.coreProjectUsageWindows));
     bindFileKindsCore(projectionWorker(hooks.coreProjectFileKinds));
+    bindForwardCore(projectionWorker(hooks.coreProjectForward));
+    bindTimeRuleCore(projectionWorker(hooks.coreProjectTimeRule));
+    bindAgentNamesCore(projectionWorker(hooks.coreProjectAgentNames));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -232,6 +265,9 @@ function ensureProjectionTargetsAttached(): void {
     clearNavigationCore();
     clearUsageWindowsCore();
     clearFileKindsCore();
+    clearForwardCore();
+    clearTimeRuleCore();
+    clearAgentNamesCore();
   });
 }
 
@@ -274,12 +310,9 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
   hooks.coreProjectNavigation = optionalWorker(() => typeof native.coreProjectNavigation === 'function', projectNavigation);
   hooks.coreProjectUsageWindows = optionalWorker(() => typeof native.coreProjectUsageWindows === 'function', projectUsageWindows);
-  hooks.coreProjectAgentNames = displayReplay(() => typeof native.coreProjectAgentNames === 'function',
-    (input: string): string => native.coreProjectAgentNames(input));
-  hooks.coreProjectForward = displayReplay(() => typeof native.coreProjectForward === 'function',
-    (input: string): string => native.coreProjectForward(input));
-  hooks.coreProjectTimeRule = displayReplay(() => typeof native.coreProjectTimeRule === 'function',
-    (input: string): string => native.coreProjectTimeRule(input));
+  hooks.coreProjectAgentNames = optionalWorker(() => typeof native.coreProjectAgentNames === 'function', projectAgentNames);
+  hooks.coreProjectForward = optionalWorker(() => typeof native.coreProjectForward === 'function', projectForward);
+  hooks.coreProjectTimeRule = optionalWorker(() => typeof native.coreProjectTimeRule === 'function', projectTimeRule);
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
   hooks.coreProjectRewindEdit = displayReplay(() => typeof native.coreProjectRewindEdit === 'function',

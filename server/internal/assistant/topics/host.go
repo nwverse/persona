@@ -19,33 +19,29 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/memorybridge"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is what the topics take from the rest of the assistant: the platform's base and routes, and what they ask of
-// the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly's topics Host adapter implements it.
+// the root Service (docs/server/architecture.md "The assistant root package"). Direct subpackage collaborators
+// (logicalhistory, models, meetingbook) are wired at construction via WithCollaborators.
 type Host interface {
 	platform.Base
 	platform.Routes
 
-	// ConversationLink is the assistant's link to a conversation, which a topic's source link extends
-	// (logicalhistory.Component.ConversationLink).
-	ConversationLink(session, machine string) string
-	// AutoOn says whether the topics are organized after settled turns (Service.conversationTopicsAutoOn).
-	AutoOn(ctx context.Context) bool
-	// ContextOn says whether the open topics go into <persona-context> and compaction recovery
-	// (Service.conversationTopicsContextOn).
-	ContextOn(ctx context.Context) bool
+	// Settings returns the conversation topics switches (auto-organization and context injection).
+	Settings(ctx context.Context) TopicSettings
 	// ConversationEvent tells the apps that watch conversation what changed in it (Service.conversationEvent).
 	ConversationEvent(ctx context.Context, conversation string, ev any)
 	// HistoryEligible says whether durable history keeps machine's conversation sid (Service.historyEligible).
@@ -54,32 +50,12 @@ type Host interface {
 	HistorySession(ctx context.Context, machine string, sid string) (proto.Session, bool)
 	// IsBackgroundSession says whether id is a background conversation (Service.isBackgroundSession).
 	IsBackgroundSession(ctx context.Context, id string) bool
-	// IsGuest says whether machine's session is a guest's (Service.isGuest).
-	IsGuest(ctx context.Context, machine string, session string) bool
-	// KnowledgeModel provides the configured knowledge model for automatic organization.
-	KnowledgeModel() JSONModel
-	// LogicalChanged tells the logical conversations' readers that one changed (Service.logicalChanged).
-	LogicalChanged()
-	// LogicalConversationSpace is the space logical conversation c runs in; false when it is not known
-	// (Service.logicalConversationSpace).
-	LogicalConversationSpace(ctx context.Context, c *db.LogicalConversation) (string, bool)
-	// LogicalFullItem is one item of logical conversation c in full (Service.logicalFullItem).
-	LogicalFullItem(ctx context.Context, c *db.LogicalConversation, method string, p durablehistory.Params) (json.RawMessage, error)
-	// LogicalHistoryPage is a page of logical conversation c's history, read through st
-	// (Service.logicalHistoryPage).
-	LogicalHistoryPage(ctx context.Context, st LogicalStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error)
 	// NoteSpace notes the space machine's conversation id runs in, from its listed row or as the main
 	// conversation's; false when it is neither (Service.conversationTopicNoteSpace).
 	NoteSpace(ctx context.Context, machine string, id string, row proto.Session, listed bool) bool
 	// Persistent says whether the board of machine's conversation id outlives the conversation
 	// (Service.conversationTopicBoardPersistent).
 	Persistent(ctx context.Context, machine string, id string) bool
-	// PhysicalAliases lists all ids for the physical machine (Service.physicalAliases).
-	PhysicalAliases(machine string) []string
-	// PhysicalHistoryCall is a history call to machine (Service.PhysicalHistoryCall).
-	PhysicalHistoryCall(ctx context.Context, machine string, method string, p any, out any) error
-	// PhysicalSameMachine says whether two machine ids name one physical machine (Service.physicalSameMachine).
-	PhysicalSameMachine(a string, b string) bool
 	// RecoverySpace is the space a compaction recovery hook belongs to; false when the topics stay out of it
 	// (Service.conversationTopicsRecoverySpace).
 	RecoverySpace(ctx context.Context, p assistantwire.ContextParams) (string, bool)
@@ -98,34 +74,10 @@ type Host interface {
 	TodoOpen(ctx context.Context, todoID string) bool
 	// TodoViews are the views of the to-dos the topics link, by id (Service.conversationTopicTodoViews).
 	TodoViews(ctx context.Context, topics []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection
-	// WithRequestDeviceMemo is ctx with a device list memo of its own, for one request (the root's
-	// withRequestDeviceMemo).
-	WithRequestDeviceMemo(ctx context.Context) context.Context
 }
 
-// LogicalStore is the logical conversation store the Host's history reads take, method for method the root's
-// logicalConversationStore (logical_devices.go), so a store the topics hold is one those reads accept. It goes once
-// that interface moves to a package both can name.
-type LogicalStore interface {
-	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
-	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
-	AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error
-	AcquireConversationLease(context.Context, db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error)
-	RenewConversationLease(context.Context, *db.ConversationLease, time.Duration) (time.Time, error)
-	ReleaseConversationLease(context.Context, *db.ConversationLease) error
-	CheckConversationEpoch(context.Context, string, string, int64) (*db.LogicalConversation, error)
-	BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error
-	PrepareConversationSegment(context.Context, string, string, string, logwire.Segment, db.SegmentRoute, int) error
-	ActivateConversationSegment(context.Context, string, string, string, int64) error
-	ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error)
-	ObserveConversationSource(context.Context, string, string, string) error
-	ObserveConversationRevision(context.Context, string, string, int64) error
-	ConversationSegmentClosed(context.Context, string) error
-	EnqueueConversationInput(context.Context, string, string, string, int64, json.RawMessage) error
-	ConversationInputReceipt(context.Context, string, string, string, json.RawMessage) (string, error)
-	ClaimConversationInput(context.Context, string, string, int64) (*db.ConversationInput, error)
-	ResolveConversationInput(context.Context, string, string, string, string) error
-}
+// LogicalStore is the logical conversation store the topics' history reads take.
+type LogicalStore = ports.LogicalConversationStore
 
 // Component is the topics on a Host, with the state the Service held before the move: the change events waiting to
 // be told, the organization's workers, and the model a test may supply.
@@ -134,6 +86,10 @@ type Component struct {
 	bridge      *memorybridge.Service
 	spaceDomain func(context.Context, string) string
 	outward     func(context.Context, string, string) bool
+	logicalOf   func() *logicalhistory.Component
+	modelsOf    func() *models.Component
+	guestsOf    func() *meetingbook.Port
+	assistantID func() string
 	feedbackSem chan struct{}
 	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
 	// production never waits on it from a request path.
@@ -145,6 +101,14 @@ type Component struct {
 	conversationTopicJSON JSONModel
 	// conversationTopicWorkers are the organization's jobs, follow-ups and backoffs (conversation_topics_worker.go).
 	conversationTopicWorkers ConversationTopicWorkerBook
+
+	// Package-internal test overrides; nil in production.
+	logicalSpaceHook  func(context.Context, *db.LogicalConversation) (string, bool)
+	logicalPageHook   func(context.Context, LogicalStore, *db.LogicalConversation, durablehistory.Params) (durablehistory.Page, error)
+	logicalItemHook   func(context.Context, *db.LogicalConversation, string, durablehistory.Params) (json.RawMessage, error)
+	physicalAliasHook func(string) []string
+	linkHook          func(string, string) string
+	knowledgeHook     func() JSONModel
 }
 
 // New is the topics on h, with no job running and no change waiting to be told, as the Service's fields were.
@@ -160,6 +124,23 @@ func New(h Host, opts ...BridgeOption) *Component {
 		bridge:      newMemoryBridge(h, cfg),
 		spaceDomain: cfg.spaceDomain,
 		outward:     cfg.outwardReader,
+		logicalOf:   cfg.logicalOf,
+		modelsOf:    cfg.modelsOf,
+		guestsOf:    cfg.guestsOf,
+		assistantID: cfg.assistantID,
 		feedbackSem: make(chan struct{}, feedbackConcurrentMost),
+	}
+}
+
+// WithCollaborators wires direct subpackage collaborators (logicalhistory, models, meetingbook, and assistant id)
+// onto Component at construction without routing their methods through Host.
+func WithCollaborators(
+	logical func() *logicalhistory.Component,
+	modelsOf func() *models.Component,
+	guests func() *meetingbook.Port,
+	assistantID func() string,
+) BridgeOption {
+	return func(cfg *bridgeConfig) {
+		cfg.logicalOf, cfg.modelsOf, cfg.guestsOf, cfg.assistantID = logical, modelsOf, guests, assistantID
 	}
 }

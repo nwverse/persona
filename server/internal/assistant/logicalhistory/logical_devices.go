@@ -248,6 +248,9 @@ func (d *logicalDevices) QueryNodeTraces(ctx context.Context, q assistantwire.Tr
 }
 
 func (c *Component) PhysicalDevices() ports.Devices {
+	if c == nil || c.devices == nil {
+		return nil
+	}
 	if d, ok := c.devices.DeviceLayer().(*LogicalDevices); ok {
 		return d.Devices
 	}
