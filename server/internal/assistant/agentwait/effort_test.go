@@ -86,6 +86,29 @@ func TestValidateSendEffortGuards(t *testing.T) {
 	}
 }
 
+func TestUnsupportedEffort(t *testing.T) {
+	c := proto.Session{
+		SessionID: "s1",
+		Status:    proto.StatusIdle,
+		Efforts:   []string{"low", "high"},
+		Capabilities: &proto.SessionCapabilities{
+			Send:  true,
+			Modes: proto.CanModes(true),
+			Model: proto.Bool(true),
+		},
+	}
+	if got := UnsupportedEffort(c, "Codex", "Studio", ""); got != "" {
+		t.Fatalf("empty effort = %q, want empty", got)
+	}
+	got := UnsupportedEffort(c, "Codex", "Studio", "xhigh")
+	if got == "" || !strings.Contains(got, "does not support effort") || !strings.Contains(got, "supported: low, high") {
+		t.Fatalf("unsupported effort refusal = %q", got)
+	}
+	if got := UnsupportedEffort(c, "Codex", "Studio", "high"); got != "" {
+		t.Fatalf("advertised effort = %q, want empty", got)
+	}
+}
+
 func TestNeedsApplyAndCompensateSendEffort(t *testing.T) {
 	sess := proto.Session{SessionID: "s1", Status: proto.StatusIdle, Effort: "high"}
 	if NeedsEffortApply(sess, "") {

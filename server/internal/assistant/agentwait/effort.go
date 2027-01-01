@@ -176,6 +176,78 @@ func ModesCapabilityRefusal(c proto.Session, label, machineName, model, effort, 
 	return nil
 }
 
+// UnsupportedEffort returns the capability refusal for effort on c, or "" when the session advertises the effort
+// (nil capabilities mean an older node and fall through to its own validation). Unlike ValidateSendEffort it ignores
+// stopped/resume/exit state, so a caller can drop only the unsupported parameter and still send the message.
+func UnsupportedEffort(c proto.Session, label, machineName, effort string) string {
+	if effort == "" {
+		return ""
+	}
+	if err := ModesCapabilityRefusal(c, label, machineName, "", effort, ""); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// UnsupportedEffortNote is the receipt line when the runtime does not advertise the requested effort: the message is
+// still sent, without the effort parameter.
+func UnsupportedEffortNote(effort string) string {
+	return fmt.Sprintf(" Note: this Agent does not support effort %q; the message is sent without it.", effort)
+}
+
+// ApplyEffortFailedNote is the receipt line when applying the effort failed: the change may or may not have landed,
+// and the message is sent as usual.
+func ApplyEffortFailedNote(effort string, err error) string {
+	return fmt.Sprintf(" Note: the requested effort %s may not have taken effect (%v); the message is sent as usual.", effort, err)
+}
+
+// EffortNotSettledNote is the receipt line when the effort change did not settle before the send; whether it lands
+// later is unknown, so the wording stays uncertain.
+func EffortNotSettledNote(effort string) string {
+	return fmt.Sprintf(" Note: effort %s may not have taken effect in time; the message is sent without waiting for it.", effort)
+}
+
+// EffortSetNote is the receipt line when the effort change settled.
+func EffortSetNote(effort string) string {
+	return fmt.Sprintf(" Effort set to %s.", effort)
+}
+
+// QueuedEffortResult decides the receipt note and effort state after waiting for a queued effort change to settle.
+// A wait error or a settlement failure clears the override so the message is sent without waiting; success keeps it.
+// The returned queued flag is always false after the wait.
+func QueuedEffortResult(effort string, waitErr error, settled proto.Session) (note string, queued, clearEffort bool) {
+	if waitErr != nil {
+		return EffortNotSettledNote(effort), false, true
+	}
+	if err := CheckSettledEffort(settled, effort); err != nil {
+		return EffortNotSettledNote(effort), false, true
+	}
+	return EffortSetNote(effort), false, false
+}
+
+// WaitQueuedEffortResult waits for a queued effort switch to settle and classifies the outcome into the receipt note,
+// whether the switch is still queued, and whether the caller must clear the requested effort.
+func WaitQueuedEffortResult(ctx context.Context, poll func(context.Context) (proto.Session, error), isStopped func(proto.Session) bool, requestedEffort string) (note string, queued, clearEffort bool) {
+	settled, waitErr := WaitPendingEffort(ctx, poll, isStopped, requestedEffort, EffortPendingWait, EffortPendingPoll)
+	return QueuedEffortResult(requestedEffort, waitErr, settled)
+}
+
+// CheckSendEffort validates an effort override before a send. When the runtime does not advertise the effort it is
+// dropped: the caller gets a receipt note and clear=true, and the message still goes out. Other validation failures
+// (exit commands, stopped/offline/resumed sessions, incompatible state) are hard errors.
+func CheckSendEffort(c proto.Session, label, machineName, effort string, resume, isStopped, isExit bool) (note string, clear bool, err error) {
+	if effort == "" {
+		return "", false, nil
+	}
+	if UnsupportedEffort(c, label, machineName, effort) != "" {
+		return UnsupportedEffortNote(effort), true, nil
+	}
+	if err := ValidateSendEffort(c, label, machineName, effort, resume, isStopped, isExit); err != nil {
+		return "", false, err
+	}
+	return "", false, nil
+}
+
 // ValidateSendEffort checks whether an effort override on agent_send is allowed for session c.
 // It fails closed for exit commands, stopped/offline/resumed sessions, and incompatible capabilities.
 func ValidateSendEffort(c proto.Session, label, machineName, effort string, resume, isStopped, isExit bool) error {

@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const requestGateKey = "request_prerequisites"
@@ -58,20 +57,11 @@ func (s *Service) requestBlockersForRows(ctx context.Context, task PlanTask, row
 func (s *Service) requestBlockersForIDs(ctx context.Context, task PlanTask, ids []string) []string {
 	parent, ok := s.book().Now(task.RequestGate)
 	piece, found := s.book().Now(task.TodoID)
-	if found && piece.PartOf == task.RequestGate && len(ids) == 0 {
-		return nil
-	}
-	if !ok || parent.Cancelled() || parent.PartOf != "" || !found || piece.PartOf != task.RequestGate {
-		return []string{task.RequestGate}
-	}
-	var blockers []string
-	for _, id := range ids {
-		dep, ok := s.book().Now(id)
-		if !ok || !s.requestPrerequisiteAccepted(ctx, dep, task.RequestGate) {
-			blockers = append(blockers, id)
-		}
-	}
-	return blockers
+	return gates.RequestBlockers(task.RequestGate, ok, parent.Cancelled(), parent.PartOf == "", found,
+		piece.PartOf == task.RequestGate, ids, func(id string) bool {
+			dep, exists := s.book().Now(id)
+			return exists && s.requestPrerequisiteAccepted(ctx, dep, task.RequestGate)
+		})
 }
 
 func (s *Service) requestPrerequisiteAccepted(ctx context.Context, dep todobook.Todo, parent string) bool {
@@ -93,11 +83,7 @@ func (s *Service) prerequisiteQueue(ctx context.Context, task PlanTask, blockers
 	if task.Queue != nil && task.Queue.Key == requestGateKey {
 		queue.QueuedAt, queue.NextAt = task.Queue.QueuedAt, task.Queue.NextAt
 	}
-	if len(blockers) > 0 {
-		queue.Reason = i18n.T(s.lang(ctx), "assistant-tasks.request_waiting", i18n.Args{"pieces": strings.Join(blockers, ", ")})
-	} else {
-		queue.Reason = i18n.T(s.lang(ctx), "assistant-tasks.request_ready")
-	}
+	queue.Reason = gates.RequestGateReason(s.lang(ctx), blockers)
 	return queue
 }
 
@@ -125,7 +111,7 @@ func (s *Service) checkRequestStart(ctx context.Context, task PlanTask) error {
 }
 
 func (s *Service) claimRequestStart(ctx context.Context, task *PlanTask) bool {
-	if !task.OwnerStarted || task.Queue == nil || task.Queue.Claimed {
+	if task.Queue == nil || task.Queue.Claimed {
 		return false
 	}
 	if err := s.checkRequestStart(ctx, *task); err != nil {
@@ -137,8 +123,12 @@ func (s *Service) claimRequestStart(ctx context.Context, task *PlanTask) bool {
 	}
 	claimed := *task.Queue
 	claimed.Claimed, claimed.Blockers = true, nil
-	claimed.Reason = i18n.T(s.lang(ctx), "assistant-tasks.request_unconfirmed")
-	if !s.replaceTaskQueue(ctx, *task, &claimed, queueOwnerStart) {
+	claimed.Reason = gates.RequestClaimReason(s.lang(ctx), task.OwnerStarted)
+	policy := queueOwnerStart
+	if !task.OwnerStarted {
+		policy = queueDispatch
+	}
+	if !s.replaceTaskQueue(ctx, *task, &claimed, policy) {
 		return false
 	}
 	task.Queue = &claimed
@@ -146,7 +136,13 @@ func (s *Service) claimRequestStart(ctx context.Context, task *PlanTask) bool {
 }
 
 func (s *Service) requeueRequestStart(ctx context.Context, task PlanTask, blockers []string) {
-	s.replaceTaskQueue(ctx, task, s.prerequisiteQueue(ctx, task, blockers), queueOwnerStart)
+	// Owner-started plans keep the owner-start CAS; an automatically admitted plan updates its waiting queue with
+	// the plain compare-and-set, since queueOwnerStart rejects a persisted OwnerStarted=false row.
+	policy := queueCAS
+	if task.OwnerStarted {
+		policy = queueOwnerStart
+	}
+	s.replaceTaskQueue(ctx, task, s.prerequisiteQueue(ctx, task, blockers), policy)
 }
 
 type queueCASPolicy int

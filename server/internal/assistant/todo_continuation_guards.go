@@ -17,7 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// sessionUnresolvedApproval reports whether session c has an unresolved approval or owner interaction.
+// sessionUnresolvedApproval reports real pending approvals/interactions for a manual supervisor action. A terminal
+// sitting at an ordinary dialog (StatusBlocked with no card) does not block it.
 func (s *Service) sessionUnresolvedApproval(c proto.Session) bool {
 	return permconfirm.SessionUnresolvedApproval(c, s.pendingInteractions())
 }

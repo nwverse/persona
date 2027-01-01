@@ -422,6 +422,19 @@ func OptionLabels(q proto.Question) string {
 	return strings.Join(labels, ", ")
 }
 
+// QuestionSummary renders every question of an interaction with its options, joined for agents_list and wait copies.
+func QuestionSummary(ix proto.Interaction) string {
+	parts := make([]string, 0, len(ix.Questions))
+	for _, q := range ix.Questions {
+		part := q.Question
+		if len(q.Options) > 0 {
+			part += " (" + OptionLabels(q) + ")"
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, " / ")
+}
+
 func askedQuestions(ix proto.Interaction) string {
 	qs := make([]string, len(ix.Questions))
 	for i, q := range ix.Questions {

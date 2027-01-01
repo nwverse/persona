@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -121,7 +122,8 @@ func (h taskRecoveryHost) OpenAsks(ctx context.Context) map[string]bool {
 }
 
 func (h taskRecoveryHost) SessionUnresolvedApproval(c proto.Session) bool {
-	return h.s.sessionUnresolvedApproval(c)
+	// Recovery is unattended: keep the blocked-status race guard so a not-yet-created card is not lost.
+	return permconfirm.SessionBlockedAwaitingCard(c, h.s.pendingInteractions())
 }
 
 func (h taskRecoveryHost) SessionReceipt(ctx context.Context, to todoruntime.Transport) (bool, error) {

@@ -955,14 +955,23 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 	}
 	takesModes := fit.TakesModes()
 	if !takesModes {
-		if err := models.StartModesRefused(cmp.Or(candidate.Launcher, resolvedLauncher), fit.Agent, asked, own.Effort); err != nil {
+		launcherName := cmp.Or(candidate.Launcher, resolvedLauncher)
+		if err := models.StartModesRefused(launcherName, fit.Agent, asked, own.Effort); err != nil {
 			return stage1Fail(placementrank.NewHTTPError(http.StatusUnprocessableEntity, "launcher_unavailable", err, nil))
 		}
 		if asked != "" {
 			candidate.Permission = ""
+			warning := dispatchcap.StartOptionDroppedWarning(s.lang(stage1Ctx), dispatchcap.NoticeStartModeDroppedKey, launcherName, asked)
+			addPlacementWarning(stage1Ctx, warning)
+			candidate.schedulerWarnings = append(candidate.schedulerWarnings, warning)
 		}
 	}
 	if !models.StartTakesEffort(fit.Agent) {
+		if candidate.Effort != "" {
+			warning := dispatchcap.StartOptionDroppedWarning(s.lang(stage1Ctx), dispatchcap.NoticeStartEffortDroppedKey, cmp.Or(candidate.Launcher, resolvedLauncher), candidate.Effort)
+			addPlacementWarning(stage1Ctx, warning)
+			candidate.schedulerWarnings = append(candidate.schedulerWarnings, warning)
+		}
 		candidate.Effort = ""
 	}
 	if candidate.Permission == "" && takesModes {

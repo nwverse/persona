@@ -92,5 +92,7 @@
   "notice_default_speed_downgraded": "「{runtime}」不支持该默认速度档位，已降回标准速度。",
   "notice_capability_clamped": "默认能力等级已按调用方上限收束为 {capability}。",
   "notice_model_unverified": "模型 {model} 不在已校验清单中，将原样透传。",
-  "notice_bridged_experimental": "当前通过兼容桥（实验）运行（{runtime} / {channel}）。"
+  "notice_bridged_experimental": "当前通过兼容桥（实验）运行（{runtime} / {channel}）。",
+  "notice_start_mode_dropped": "{runtime} 不支持权限模式「{value}」，已省略，任务照常启动。",
+  "notice_start_effort_dropped": "{runtime} 不支持强度「{value}」，已省略，任务照常启动。"
 }

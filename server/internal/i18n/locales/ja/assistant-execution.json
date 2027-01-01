@@ -92,5 +92,7 @@
   "notice_default_speed_downgraded": "「{runtime}」の既定速度を標準に下げました。",
   "notice_capability_clamped": "既定の権限レベルを呼び出し元の上限（{capability}）に制限しました。",
   "notice_model_unverified": "モデル {model} は検証済み一覧にないため、そのまま渡されます。",
-  "notice_bridged_experimental": "実験的な互換ブリッジ（{runtime} / {channel}）で実行します。"
+  "notice_bridged_experimental": "実験的な互換ブリッジ（{runtime} / {channel}）で実行します。",
+  "notice_start_mode_dropped": "{runtime} は権限モード「{value}」に対応していないため省略し、そのまま起動します。",
+  "notice_start_effort_dropped": "{runtime} は思考強度「{value}」に対応していないため省略し、そのまま起動します。"
 }

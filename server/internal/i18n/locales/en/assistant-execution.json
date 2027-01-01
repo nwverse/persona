@@ -92,5 +92,7 @@
   "notice_default_speed_downgraded": "Downgraded default speed to standard on {runtime}.",
   "notice_capability_clamped": "Clamped default capability level to caller ceiling ({capability}).",
   "notice_model_unverified": "Model {model} is not on the verified list and will be passed through.",
-  "notice_bridged_experimental": "Running over an experimental compatibility bridge ({runtime} / {channel})."
+  "notice_bridged_experimental": "Running over an experimental compatibility bridge ({runtime} / {channel}).",
+  "notice_start_mode_dropped": "The runtime {runtime} does not accept permission mode \"{value}\"; it was omitted and the task starts without it.",
+  "notice_start_effort_dropped": "The runtime {runtime} does not accept effort \"{value}\"; it was omitted and the task starts without it."
 }

@@ -893,17 +893,6 @@ func TestClosedTodoReopenResumePrecheckRefusalsBeforeCard(t *testing.T) {
 			},
 			want: "not the to-do's latest released Agent",
 		},
-		{
-			name: "missing resume_why refused before card",
-			setup: func(t *testing.T) (closedTodoEnv, string, map[string]any) {
-				env := setupClosedLeadTodo(t, proto.StopUnknown, false)
-				return env, "lead0001", map[string]any{
-					"machine": "box", "session_id": "wrk00001", "text": "go",
-					"resume": true, "todo_id": env.todoID,
-				}
-			},
-			want: "resume_why is required",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, caller, args := tc.setup(t)

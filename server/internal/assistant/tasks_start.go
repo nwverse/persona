@@ -314,7 +314,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		task.RequestGate = s.planRequestGate(*task)
 		if task.RequestGate != "" {
-			if !ownerStarts(ctx) {
+			if !gates.RequestGateStartAllowed(ownerStarts(ctx), automatic != nil) {
 				return nil, planInvalid{i18n.Err("assistant-tasks.request_owner_start")}
 			}
 			if task.Continues != "" {

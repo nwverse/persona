@@ -199,12 +199,11 @@ func TestTaskWorkspaceExistingBusyRefusesWithOwner(t *testing.T) {
 		_, err = s.startPlan(ctx, p.ID, nil, false)
 		synctest.Wait()
 		saved, _ := s.loadPlan(ctx, p.ID)
-		reason := saved.Tasks[0].Error
-		if err != nil {
-			reason = err.Error()
+		if len(f.starts) != 0 {
+			t.Fatalf("busy workspace started: starts=%v", f.starts)
 		}
-		if len(f.starts) != 0 || !strings.Contains(reason, owner.ID) || !strings.Contains(reason, owner.Title) {
-			t.Fatalf("busy workspace was not refused with owner: err=%v plan=%+v starts=%v", err, saved, f.starts)
+		if reason := workspaceQueueReason(t, saved); !strings.Contains(reason, owner.ID) || !strings.Contains(reason, owner.Title) {
+			t.Fatalf("busy workspace was not queued with its owner: err=%v reason=%q plan=%+v", err, reason, saved)
 		}
 	})
 }
@@ -373,14 +372,14 @@ func TestTaskWorkspaceConcurrentExistingStartsCannotBothWrite(t *testing.T) {
 		}
 		synctest.Wait()
 		saved, _ := s.loadPlan(context.Background(), p.ID)
-		failures := 0
+		queued := 0
 		for _, task := range saved.Tasks {
-			if strings.Contains(task.Error, "occupied by task") {
-				failures++
+			if task.Queue != nil && task.Queue.Key == workspaceQueueKey {
+				queued++
 			}
 		}
-		if failures != 1 || len(f.starts) != 1 {
-			t.Fatalf("writers were not serialized: starts=%v plan=%+v", f.starts, saved)
+		if queued != 1 || len(f.starts) != 1 {
+			t.Fatalf("writers were not serialized by the workspace queue: starts=%v plan=%+v", f.starts, saved)
 		}
 	})
 }

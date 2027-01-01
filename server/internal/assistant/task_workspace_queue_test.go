@@ -528,3 +528,14 @@ func TestTaskWorkspaceSerialQueueUnlinkReleasesWorkspace(t *testing.T) {
 		}
 	})
 }
+
+// workspaceQueueReason returns the workspace-occupied queue reason for the plan's queued task, or "".
+func workspaceQueueReason(t *testing.T, saved *TaskPlan) string {
+	t.Helper()
+	for _, task := range saved.Tasks {
+		if task.Queue != nil && task.Queue.Key == workspaceQueueKey {
+			return task.Queue.Reason
+		}
+	}
+	return ""
+}

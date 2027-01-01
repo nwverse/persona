@@ -263,7 +263,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		dispatchMachine, dispatchSession = s.conversationMachine(ctx, scope.task.Origin, ""), scope.task.Origin
 	}
 	quotaPreviews := make([]string, len(a.Tasks))
-	requestedTerminalCleanup := false
 	for i := range a.Tasks {
 		t := &a.Tasks[i]
 		t.WaitInputID = ""
@@ -294,7 +293,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.CoveredBy, t.Skipped, t.HandoffID, t.HandoffOperationID, t.handoffLauncherSwitch = nil, false, "", "", false
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred, t.MemoryTopic, t.ConfirmOutbound, t.RequestGate, t.Queue = nil, "", false, nil, nil, "", nil
 		t.OwnerStarted, t.OwnerRequestedVerified, t.OwnerDelivery, t.LaunchClaimID, t.StandingHoldPlanID, t.StandingConfirmedScopes = false, false, false, "", "", nil // the hub's: only the owner's Start / verified turn sets them
-		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{}) || t.TerminalAuthorized
+		// "Close the tab after acceptance" is accepted and ignored on plan input: it must not hold the whole plan at
+		// the owner's Start card. The fields are hub-owned and cleared before persistence.
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup, t.TerminalAuthorized = false, taskTerminalTarget{}, "", false
 		// The hub's too: the scheduled round this plan comes from is the hub's to tell (scheduledRoundOf, #8045).
 		t.Schedule, t.ScheduleTitle = "", ""
@@ -506,10 +506,18 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			t.defaulted = true
 		}
 		preview, targetPtr, keep := *t, (*Device)(nil), s.taskKeep(ctx, t)
+		droppedEffortNotice := ""
 		if fitOK {
 			targetPtr = &fitMachine
 		}
 		resolved, pick, fit, params, err := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, keep, targetPtr)
+		if err != nil && preview.Effort != "" && models.IsEffortRefusal(err) {
+			// Drop the unsupported explicit effort and resolve once more; the start proceeds with a receipt notice.
+			droppedEffortNotice = preview.Effort
+			preview.Effort = ""
+			t.Effort = ""
+			resolved, pick, fit, params, err = s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, keep, targetPtr)
+		}
 		if err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -616,16 +624,22 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 					return s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= dispatchcap.PlanCeilingRank("full")
 				})
 			}
-			// Check the caller's choices before saving a plan for a launcher with limited start options.
+			// Check the caller's choices before saving a plan for a launcher with limited start options. Unsupported
+			// modes and effort are dropped with a receipt notice; plan stays a hard boundary (StartModesRefused).
 			if takesModes = fit.TakesModes(); !takesModes {
-				if err := models.StartModesRefused(cmp.Or(t.Launcher, resolvedLauncher), fit.Agent, asked, own.Effort); err != nil {
+				launcherName := cmp.Or(t.Launcher, resolvedLauncher)
+				if err := models.StartModesRefused(launcherName, fit.Agent, asked, own.Effort); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}
-				if asked != "" { // a work agent's, not refused: the card shows none, as none will run
+				if asked != "" {
 					t.Permission = ""
+					policyWarnings = append(policyWarnings, dispatchcap.StartOptionDroppedWarning(s.lang(ctx), dispatchcap.NoticeStartModeDroppedKey, launcherName, asked))
 				}
 			}
 			if !models.StartTakesEffort(fit.Agent) {
+				if warning := dispatchcap.StartEffortDropWarning(s.lang(ctx), cmp.Or(t.Launcher, resolvedLauncher), t.Effort, droppedEffortNotice); warning != "" {
+					policyWarnings = append(policyWarnings, warning)
+				}
 				t.Effort = ""
 			}
 		}
@@ -770,9 +784,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		return "", errors.New("standing authorization was revoked for a target directory; ask the owner to confirm this work in the main conversation")
 	}
 	step := planOwnerStep(p.Tasks)
-	hardGate := confirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
-		(scope == nil && hasWritable && turnProv == schedule.TurnUnknown) ||
-		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates) })
+	hardGate := gates.OwnerStartHardGate(confirmOutbound, step != "", standingRevoked,
+		scope == nil && hasWritable && turnProv == schedule.TurnUnknown,
+		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.continuationNeedsOwner(orchestrates) }))
 	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
 	needsOwner := hardGate || readonlyChange
 	var autoStartReasons []string
@@ -782,10 +796,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
 	auditedFleet := false
 	var pending *TaskPlan
-	if scope == nil && !standingRevoked && !requestedTerminalCleanup {
+	if scope == nil && !standingRevoked {
 		pending = s.pendingPlanForRelease(ctx, p)
 	}
-	if scope == nil && !automatic && !standingRevoked && !requestedTerminalCleanup {
+	if scope == nil && !automatic && !standingRevoked {
 		fresh := orchestrates && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })
 		eligible := !hardGate && (!hasWritable || turnProv == schedule.TurnInteractive) && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
 		auditPlan := p

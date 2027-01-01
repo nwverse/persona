@@ -696,10 +696,9 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	if err := taskapp.CheckSendTaskOpenPartOf(agentLabel(c), task.PartOf, t.PartOf, true); err != nil {
 		return err
 	}
-	if s.autonomousOrchestration(ctx) {
-		return nil
-	}
-	return otherWork(c, t, task)
+	// A differently titled task on the Agent's current to-do is routed under that to-do with a note; it never blocks
+	// the send in either orchestration tier.
+	return nil
 }
 
 // exitText: text is only the agents' own command to quit, which the node runs by closing the agent (node exitCommand).
@@ -737,10 +736,6 @@ func exitRefused(c proto.Session, t todobook.Todo, text string, attachments int)
 	return fmt.Errorf("%s works for task %q (%s) of another conversation: %s asks to close the agent that task runs on, which is "+"not this conversation's to do; nothing was sent or stopped. The user can close it in the app, or with agent_archive "+"and close once it is idle and they confirm on the phone", agentLabel(c), t.Title, t.ID, strings.TrimSpace(text))
 }
 
-func otherWork(c proto.Session, t todobook.Todo, task sendTask) error {
-	return taskapp.OtherWorkRefusal(agentLabel(c), t.ID, t.Title, clip(oneLine(task.Title), 40), clip(oneLine(t.Title), 40))
-}
-
 // adoptedTitle names the todo of an agent adopted as a task (#3020), as task_plan names its tasks (taskTitle): the
 func (s *Service) adoptedTitle(ctx context.Context, c proto.Session, given, prompt string) (title string, retitle bool) {
 	if strings.TrimSpace(given) != "" || strings.TrimSpace(prompt) != "" {
@@ -769,13 +764,8 @@ func (s *Service) handTask(ctx context.Context, self string, am Device, c proto.
 		}
 		return &handedTask{todo: todo, made: true, self: self, supervisor: supervisor, wake: wake, run: SessionRef{MachineID: am.ID, SessionID: c.SessionID}}, nil
 	}
-	otherWorkNote := ""
-	if err := otherWork(c, todo, task); err != nil {
-		if !s.autonomousOrchestration(ctx) {
-			return nil, err
-		}
-		otherWorkNote = fmt.Sprintf(" Note: %s is already working on your task %s (%q); your message was routed under that task.", agentLabel(c), todo.ID, todo.Title)
-	}
+	otherWorkNote := taskapp.OtherWorkNote(agentLabel(c), todo.ID, todo.Title,
+		clip(oneLine(task.Title), 40), clip(oneLine(todo.Title), 40))
 	return &handedTask{todo: todo, self: self, supervisor: supervisor, task: task, run: SessionRef{MachineID: am.ID, SessionID: c.SessionID}, otherWorkNote: otherWorkNote}, nil
 }
 

@@ -106,12 +106,6 @@ func (b *Book) SpaceAgents(root string) [][2]string {
 	return SpaceAgents(b.rows, root)
 }
 
-func (b *Book) WaitsAfter(todoID string, after []string, targetID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return WaitsAfter(b.rows, todoID, after, targetID)
-}
-
 func (b *Book) StoppedHolders(machine string, sessions []proto.Session) []TodoAgent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
