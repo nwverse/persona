@@ -49,3 +49,57 @@ func TestTurnEndsOfAnotherTurnAreLeftOut(t *testing.T) {
 		t.Errorf("the page itself changed: %v", itemIDs(page))
 	}
 }
+
+// An end inside the compaction's interval stays only when its runtime names the input of the turn it stands in, and a
+// compaction of that runtime never does.
+func TestCompactionKeepsEndsThatNameTheirInput(t *testing.T) {
+	at := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	const agy, codex, claude = "agy_turn_end", "codex_task_complete", "claude_turn_duration"
+	user := func(id string) proto.Item { return proto.Item{ID: id, Role: "user", Kind: proto.KindText, Text: "x"} }
+	joined := user("joined")
+	joined.Queued = true
+	work := proto.Item{ID: "w", Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "w"}
+	asked := proto.Item{ID: "asked", Role: "system", Kind: proto.KindNotice, Text: CompactNotice}
+	compacted := proto.Item{ID: "compacted", Role: "system", Kind: proto.KindNotice, Text: CompactedNotice}
+	end := func(source, input string) proto.Item {
+		return proto.Item{ID: "end", Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: source, UserItemID: input, ParentUUID: "w", TurnID: "t"}}
+	}
+	for _, tc := range []struct {
+		name string
+		page []proto.Item
+		kept bool
+	}{
+		{"agy, own input", []proto.Item{user("u"), work, end(agy, "u")}, true},
+		{"agy, input that joined", []proto.Item{user("u"), work, joined, work, end(agy, "joined")}, true},
+		{"agy, input sent while it compacts", []proto.Item{user("u"), work, end(agy, "u"), asked, user("u2"), compacted, work, end(agy, "u2")}, true},
+		{"agy, compaction's own", []proto.Item{user("u"), work, asked, compacted, end(agy, "")}, false},
+		{"agy, compaction without its command", []proto.Item{user("u"), work, compacted, end(agy, "u")}, false},
+		{"agy, two compactions, one command", []proto.Item{user("u"), work, asked, compacted, compacted, end(agy, "u")}, false},
+		{"agy, late end of an earlier turn", []proto.Item{user("u"), work, user("u2"), work, end(agy, "u")}, false},
+		{"agy, input not on the page", []proto.Item{work, end(agy, "u")}, false},
+		{"codex, own input", []proto.Item{user("u"), work, end(codex, "u")}, true},
+		{"codex, compacted on the way", []proto.Item{user("u"), work, compacted, work, end(codex, "u")}, true},
+		{"codex, compaction's own", []proto.Item{user("u"), work, compacted, end(codex, "")}, false},
+		{"claude", []proto.Item{user("u"), work, end(claude, "")}, false},
+		{"unknown runtime", []proto.Item{user("u"), work, end("", "u")}, false},
+		{"no details", []proto.Item{user("u"), work, {ID: "end", Kind: "turn_duration"}}, false},
+	} {
+		finished := at.Add(time.Second)
+		for state, c := range map[string]*proto.Compaction{
+			"done":                  {State: proto.CompactionDone, StartedAt: at, FinishedAt: &finished},
+			"running":               {State: proto.CompactionRunning, StartedAt: at},
+			"running, no one knows": {State: proto.CompactionRunning},
+		} {
+			for _, ts := range []time.Time{at, finished} {
+				page := slices.Clone(tc.page)
+				for i := range page {
+					page[i].TS = ts
+				}
+				got := WithoutCompactionEnds(proto.Session{Compaction: c}, page)
+				if kept := len(got) > 0 && got[len(got)-1].ID == "end"; kept != tc.kept {
+					t.Errorf("%s, %s at %v: end kept = %v, want %v", tc.name, state, ts.Sub(at), kept, tc.kept)
+				}
+			}
+		}
+	}
+}

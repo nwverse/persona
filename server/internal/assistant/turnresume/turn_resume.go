@@ -240,6 +240,23 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession s
 	return nil, false, false
 }
 
+// stopRecord reads the node's own record of a session that stopped. It reports false while the session runs or the
+// node cannot tell.
+func (c *Component) stopRecord(ctx context.Context, machineID, sessionID string) (proto.StopCause, bool) {
+	raw, err := c.host.ReadOnlyPhysical(ctx, machineID, "assistant.execution", map[string]any{"session_id": sessionID})
+	var execution proto.AssistantExecution
+	if err != nil || json.Unmarshal(raw, &execution) != nil || execution.State != proto.ExecutionStopped ||
+		execution.Source == "runtime" && !execution.RuntimeConnected {
+		return proto.StopUnknown, false
+	}
+	return execution.StopCause, true
+}
+
+// listedEnded reports that row lists the session as resting without an error of its own.
+func listedEnded(row proto.Session) bool {
+	return row.TurnError == "" && (row.Status == proto.StatusIdle || row.Status == proto.StatusDone)
+}
+
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
 	c.reconcile(ctx, t, nil, time.Now(), false)
 }
@@ -343,6 +360,13 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		}
 		return
 	}
+	// An end that the session's own compaction wrote ends no part of the turn. The end event can know the compaction
+	// before the listed row does.
+	compacted := row
+	if endEvent && end.Compaction != nil {
+		compacted = *end
+	}
+	pageItems = transcript.WithoutCompactionEnds(compacted, pageItems)
 	// Only a new session can have received the owner input before registration.
 	var admission []time.Time
 	if !t.FirstOwnerInput {
@@ -391,7 +415,9 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	if t.State == db.TurnResuming {
 		// An end event for the original turn can race with a claim that is
 		// about to send. Only the exact continuation's own end can settle early.
-		if boundary.ContinuationEnded() && transcript.TurnReachedUser(boundary.LaterItems(pageItems)) {
+		// Progress it reported before an interruption settles nothing: only its last handoff does.
+		if boundary.ContinuationEnded() && (boundary.ContinuationHandedOver(pageItems) ||
+			!boundary.ContinuationInterrupted() && transcript.TurnReachedUser(boundary.LaterItems(pageItems))) {
 			c.finish(ctx, t, db.TurnDone, "the continuation reached the owner")
 			return
 		}
@@ -425,7 +451,20 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		}
 		switch {
 		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
-			transcript.TurnReachedUser(boundary.OwnerItems(pageItems)):
+			(boundary.HandedOver(pageItems) || transcript.TurnReachedUser(boundary.OwnerItems(pageItems))):
+			if !boundary.HandedOver(pageItems) && !boundary.EndedByItself() {
+				// Work followed the last message to the owner, and neither the transcript nor a listed end tells
+				// whether it was cut off. The node does once the session stopped. Until then, and after a restart,
+				// the turn is left to the startup sweep.
+				stopped, known := c.stopRecord(ctx, active.MachineID, active.SessionID)
+				if !known || stopped == proto.StopRestart {
+					return
+				}
+				if stopped.UserStopped() {
+					c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
+					return
+				}
+			}
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		case restsWithFailure(boundary, end.TurnError, end.TurnErrorKind):
 			// The session's error must belong to this owner turn.
@@ -444,9 +483,13 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.awaitInput(ctx, t, pageItems)
 		return
 	}
-	if t.State != db.TurnResuming && reason == transcript.TurnResumeEligible && transcript.LastCallReachedUser(boundary.OwnerItems(pageItems)) {
-		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
-		return
+	if t.State != db.TurnResuming && reason == transcript.TurnResumeEligible {
+		// The end event settles the same evidence when it comes first.
+		ended := failure == "" && (boundary.EndedByItself() || cause != proto.StopRestart && listed && listedEnded(row))
+		if boundary.HandedOver(pageItems) || ended && transcript.TurnReachedUser(boundary.OwnerItems(pageItems)) {
+			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
+			return
+		}
 	}
 	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
 		if !listed { // its row tells whether the conversation still rests with that error

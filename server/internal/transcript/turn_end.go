@@ -1,7 +1,6 @@
 package transcript
 
 import (
-	"slices"
 	"strings"
 	"time"
 
@@ -69,16 +68,56 @@ func LastTurnEndForSession(row proto.Session, items []proto.Item) (key string, a
 	return key, at
 }
 
-// WithoutCompactionEnds is items without the turn_duration records row's own compaction wrote: those inside its
-// interval, which LastTurnEndForSession leaves out too, and those since it started while it runs. A turn that ended
-// before the session was compacted keeps its end.
+// WithoutCompactionEnds is items (one page, in order) without the turn_duration records row's own compaction wrote:
+// those inside its interval, which LastTurnEndForSession leaves out too, and those since it started while it runs. A
+// turn that ended before the session was compacted keeps its end, and so does one whose end names its own input
+// (namesOwnInput). Any other end inside the interval may be the compaction's: it goes, since work continued once too
+// often is better than work lost.
 func WithoutCompactionEnds(row proto.Session, items []proto.Item) []proto.Item {
-	if row.Compaction == nil {
+	c := row.Compaction
+	if c == nil {
 		return items
 	}
-	return slices.DeleteFunc(slices.Clone(items), func(it proto.Item) bool {
-		return it.Kind == "turn_duration" && (writtenWhileCompacting(row, it.TS) || row.Compaction.Running() && !it.TS.Before(row.Compaction.StartedAt))
-	})
+	out := make([]proto.Item, 0, len(items))
+	var input settledInputGroup
+	asked, unasked := false, false // a compaction with its command on the page, and one without in this turn
+	for _, it := range items {
+		switch {
+		case isSettledTurnInput(it):
+			input.observe(it)
+			unasked = false
+		case it.Kind == "turn_duration":
+			input.active = false
+			if (writtenWhileCompacting(row, it.TS) || c.Running() && !it.TS.Before(c.StartedAt)) && !namesOwnInput(it, &input, unasked) {
+				continue
+			}
+		default:
+			input.active = false
+			input.observeQueued(it)
+			switch {
+			case it.Kind != proto.KindNotice:
+			case it.Text == CompactNotice:
+				asked = true
+			case it.Text == CompactedNotice:
+				asked, unasked = false, unasked || !asked
+			}
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+// namesOwnInput reports whether end proves that it closes the turn of input rather than a compaction.
+//   - Codex compacts in a task of its own that no input opened, so that task's end names none.
+//   - Antigravity's end names none behind a /compact line. Its export can lack that line, and then what the compaction
+//     says is put down to the input before it. So behind a compaction without its command (unasked) a name proves nothing.
+//   - Claude Code's end names only the record before it, whatever wrote it.
+func namesOwnInput(end proto.Item, input *settledInputGroup, unasked bool) bool {
+	d := end.TurnDuration
+	if d == nil || !input.matches(d.UserItemID) {
+		return false
+	}
+	return d.Source == "codex_task_complete" || d.Source == "agy_turn_end" && !unasked
 }
 
 // writtenWhileCompacting reports whether at falls inside row's finished compaction.
