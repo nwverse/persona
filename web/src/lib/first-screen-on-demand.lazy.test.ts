@@ -139,4 +139,19 @@ describe("first-screen code loaded on demand", () => {
       expect(afterPaint, spec).toContain(spec);
     }
   });
+
+  it("keeps outbox failure bubbles, quote/context/reply-model rows, compaction divider, and SentLine off the first screen", () => {
+    expect(read("../views/shell/chat/ChatView.tsx")).not.toMatch(valueImport("OutboxBubbles"));
+    const segment = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ContextGroup", "Quote", "ReplyModel"]) {
+      expect(segment, mod).not.toMatch(valueImport(mod));
+    }
+    expect(read("../views/shell/chat/Messages.tsx")).not.toMatch(valueImport("Quote"));
+    expect(read("../views/assistant/Tasks.tsx")).not.toMatch(valueImport("Sent"));
+    expect(read("../views/chat/Lines.tsx")).not.toMatch(valueImport("CompactDivider"));
+    const afterPaint = read("../views/after-paint.tsx");
+    for (const spec of ['import("./chat/OutboxBubbles")', 'import("./chat/ContextGroup")', 'import("./chat/Quote")', 'import("./chat/ReplyModel")', 'import("./assistant/Sent")', 'import("./chat/CompactDivider")']) {
+      expect(afterPaint, spec).toContain(spec);
+    }
+  });
 });
