@@ -1024,3 +1024,147 @@ func TestStoreSPIRound2PersonInitTrashReplayKBDocAndPruneRecordings(t *testing.T
 		t.Fatalf("expected PruneRecordings to emit DeleteEntity after releasing recMu")
 	}
 }
+
+func TestStoreSPIRound3StartupOptionsOuterLocksAndContractValidation(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{}
+
+	dir := t.TempDir()
+	st, err := NewStoreWithOptions(dir, nil, WithBlobCodec(codec, nil), WithContextBackend(backend))
+	if err != nil {
+		t.Fatalf("NewStoreWithOptions: %v", err)
+	}
+	eng := &Engine{Store: st}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. OpenReadOnlyWithOptions validates sealed archives cleanly; OpenReadOnly without codec rejects ciphertext.
+	if err := st.PutProject(&Project{Slug: "ro-proj", Name: "RO Sealed", Kind: "short", Status: "active", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenReadOnly(dir); err == nil {
+		t.Fatalf("OpenReadOnly without codec unexpectedly accepted sealed archive")
+	}
+	ro, err := OpenReadOnlyWithOptions(dir, WithBlobCodec(codec, nil))
+	if err != nil {
+		t.Fatalf("OpenReadOnlyWithOptions(WithBlobCodec): %v", err)
+	}
+	if pr, ok, err := ro.ProjectStrict("ro-proj"); err != nil || !ok || pr.Name != "RO Sealed" {
+		t.Fatalf("ro.ProjectStrict = (%+v, %v, %v)", pr, ok, err)
+	}
+
+	// 2. Startup ingest recovery in NewStoreWithOptions seals recovered meta.json instead of writing plaintext.
+	recChatID := ChatID("mail", "recover-1")
+	chatObj := Chat{ID: recChatID, Source: "mail", SourceID: "recover-1", Kind: "dm", Name: "Recovered Chat", Created: now}
+	metaPlain, err := json.MarshalIndent(&chatObj, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := ingestIntent{
+		Version:      2,
+		ChatID:       recChatID,
+		Days:         map[string][]byte{"2027-01-01": []byte("# Recovered Chat · 2027-01-01\n\n- 10:00 Alice: hi\n")},
+		ReceiptDelta: &archiveDelta[messageReceiptEntries]{Entries: messageReceiptEntries{IDs: map[string]time.Time{"m1": now}}},
+		Meta:         metaPlain,
+	}
+	intentRaw, err := json.Marshal(&intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(st.path(KindChat, recChatID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.path(KindChat, recChatID, ingestJournal), intentRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stRecovered, err := NewStoreWithOptions(dir, nil, WithBlobCodec(codec, nil))
+	if err != nil {
+		t.Fatalf("NewStoreWithOptions(recoverIngests): %v", err)
+	}
+	recMetaDisk, err := os.ReadFile(stRecovered.path(KindChat, recChatID, "meta.json"))
+	if err != nil || !bytes.HasPrefix(recMetaDisk, []byte("ENV1")) {
+		t.Fatalf("recovered chat meta.json was not sealed on startup: err=%v", err)
+	}
+	if c, ok, err := stRecovered.ChatStrict(recChatID); err != nil || !ok || c.Name != "Recovered Chat" {
+		t.Fatalf("ChatStrict after sealed startup recovery = (%+v, %v, %v)", c, ok, err)
+	}
+
+	// 3. Outer lock release check: Ingest and ForgetSource callbacks must see applyMu, ingestMu, chatMu, and metaMu unlocked.
+	var outerLocksVerified atomic.Int64
+	verifyAllLocksFree := func() error {
+		st.applyMu.Lock()
+		st.ingestMu.Lock()
+		st.chatMu.Lock()
+		st.metaMu.Lock()
+		st.metaMu.Unlock()
+		st.chatMu.Unlock()
+		st.ingestMu.Unlock()
+		st.applyMu.Unlock()
+		outerLocksVerified.Add(1)
+		return nil
+	}
+	backend.mu.Lock()
+	backend.onPut = func(EntityEnvelope) error { return verifyAllLocksFree() }
+	backend.onDelete = func(EntityRef) error { return verifyAllLocksFree() }
+	backend.mu.Unlock()
+
+	if _, err := eng.Ingest(context.Background(), named("mail"), SourceChat{ID: "outer-1", Kind: "dm", Name: "Outer Lock Chat"}, []SourceMessage{
+		{ID: "om1", At: now, SenderName: "Alice", Text: "outer lock check"},
+	}); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+	if _, err := eng.ForgetSource("mail"); err != nil {
+		t.Fatalf("ForgetSource: %v", err)
+	}
+	if outerLocksVerified.Load() < 2 {
+		t.Fatalf("expected outer-lock-free callbacks for Ingest and ForgetSource, got %d", outerLocksVerified.Load())
+	}
+
+	// 4. CommunicationStyleDream read/write + probeEntityCommunicationStyle work on sealed metadata.
+	backend.mu.Lock()
+	backend.onPut = nil
+	backend.onDelete = nil
+	backend.mu.Unlock()
+	if err := st.PutPerson(&Person{ID: "style-p", Source: "mail", SourceID: "sp1", Name: "Style Person"}); err != nil {
+		t.Fatal(err)
+	}
+	dreamMeta, dreamFields, err := readStyleDreamMeta(st, KindPerson, "style-p")
+	if err != nil {
+		t.Fatalf("readStyleDreamMeta on sealed person: %v", err)
+	}
+	rev := dreamMeta.revision(dreamFields)
+	if state, err := eng.ApplyCommunicationStyleDream(KindPerson, "style-p", "op-style-1", rev, "", "concise"); err != nil || state != CommunicationStyleDreamApplied {
+		t.Fatalf("ApplyCommunicationStyleDream on sealed person = (%v, %v)", state, err)
+	}
+	if !st.probeEntityCommunicationStyle(KindPerson, "style-p") {
+		t.Fatalf("probeEntityCommunicationStyle failed on sealed person metadata")
+	}
+
+	// 5. Typed ContextEntityKind / ContextEntityID contract validation.
+	if ContextEntityKind("unknown-kind").Known() != ContextEntityKindUnknown || ContextEntityKind("unknown-kind").Valid() {
+		t.Fatalf("unknown kind should map to ContextEntityKindUnknown")
+	}
+	if _, err := ParseEntityRef(ContextEntityKind("bogus"), "id-1"); err == nil {
+		t.Fatalf("ParseEntityRef accepted unknown kind")
+	}
+	if _, err := ParseEntityRef(ContextEntityKindRecording, "not-a-uuid"); err == nil {
+		t.Fatalf("ParseEntityRef accepted non-UUID recording id")
+	}
+	if _, err := ParseEntityRef(ContextEntityKindRecording, "11111111-1111-4111-8111-111111111111"); err != nil {
+		t.Fatalf("ParseEntityRef rejected valid recording UUID: %v", err)
+	}
+	if _, err := st.SearchExternalContext(context.Background(), ContextQuery{
+		Query: "test",
+		Kinds: []ContextEntityKind{"invalid-kind"},
+	}); err == nil {
+		t.Fatalf("SearchExternalContext accepted invalid kind in ContextQuery")
+	}
+	backend.mu.Lock()
+	backend.searchHits = []ContextHit{{Kind: ContextEntityKindRecording, ID: "bad-id"}}
+	backend.mu.Unlock()
+	if _, err := st.SearchExternalContext(context.Background(), ContextQuery{
+		Query: "test",
+		Kinds: []ContextEntityKind{ContextEntityKindRecording},
+	}); err == nil {
+		t.Fatalf("SearchExternalContext accepted invalid ContextHit from backend")
+	}
+}

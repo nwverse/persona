@@ -443,6 +443,8 @@ func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex f
 		return nil, nil
 	}
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
 	gone := func(src TopicSource) bool {

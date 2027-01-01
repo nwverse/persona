@@ -180,6 +180,8 @@ func (e *Engine) summarizeRecording(ctx context.Context, r *Recording) (called b
 		return true, err
 	}
 	st := e.Store
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	cur, ok := st.Recording(string(r.ID))

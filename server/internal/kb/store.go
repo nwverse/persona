@@ -420,6 +420,12 @@ type Store struct {
 	blobScope         func(kind, id, relPath string) KeyScope
 	contextBackend    ContextBackend
 	contextBackendErr func(op string, ref EntityRef, err error)
+
+	// ctxDeferMu serializes the outer-lock deferral depth and pending post-commit ContextBackend events
+	// so callbacks are never invoked while any outer Store lock (applyMu, chatMu, ingestMu, etc.) is held.
+	ctxDeferMu      sync.Mutex
+	ctxDeferDepth   int
+	ctxDeferPending []pendingContextEvent
 }
 
 // MutationVersion returns the store's monotonic write counter for cache invalidation.
@@ -453,12 +459,47 @@ func (s *Store) bumpCountsVersion() {
 
 func NewStore(dir string) (*Store, error) { return NewStoreWithEvents(dir, nil) }
 func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
+	return NewStoreWithOptions(dir, enabled)
+}
+
+// StoreOption configures a Store before startup recovery and read-only validation run.
+type StoreOption func(*Store)
+
+// WithBlobCodec installs an optional storage-layer envelope codec before startup recovery
+// (NewStoreWithOptions) or read-only metadata validation (OpenReadOnlyWithOptions).
+func WithBlobCodec(codec BlobCodec, scopeResolver func(kind, id, relPath string) KeyScope) StoreOption {
+	return func(s *Store) {
+		s.SetBlobCodec(codec, scopeResolver)
+	}
+}
+
+// WithContextBackend installs an optional post-commit ContextBackend before the Store is returned.
+func WithContextBackend(b ContextBackend) StoreOption {
+	return func(s *Store) {
+		s.SetContextBackend(b)
+	}
+}
+
+// WithContextBackendErrorHandler installs an optional observer for ContextBackend callback errors.
+func WithContextBackendErrorHandler(fn func(op string, ref EntityRef, err error)) StoreOption {
+	return func(s *Store) {
+		s.SetContextBackendErrorHandler(fn)
+	}
+}
+
+// NewStoreWithOptions opens a writable Store with opts applied before recording/ingest recovery runs.
+func NewStoreWithOptions(dir string, enabled func() bool, opts ...StoreOption) (*Store, error) {
 	for _, k := range []string{KindChat, KindPerson, KindProject, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic} {
 		if err := os.MkdirAll(filepath.Join(dir, k), 0o700); err != nil {
 			return nil, err
 		}
 	}
 	s := &Store{Dir: dir, RecordSourceEvents: enabled}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err

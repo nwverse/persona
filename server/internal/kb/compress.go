@@ -440,6 +440,8 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 
 // Acquire chatMu before the durable policy lock, as live ingestion does.
 func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func() error) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -456,6 +458,8 @@ func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func
 func (e *Engine) publishChatDigest(ctx context.Context, c *Chat, w compressWindow, d kbwire.ChatDigest, epoch uint64) error {
 	// Serialize publication with manual edits, project merges and source removal.
 	// Model calls and archive collection stay outside this lock.
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if _, ok := e.Store.Chat(c.ID); !ok {

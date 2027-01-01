@@ -543,6 +543,8 @@ func (s *Store) editChat(id string, edit func(c *Chat)) (*Chat, bool, error) {
 
 // editChatAs is editChat for a write that may not be the user's own (manual false keeps locked fields).
 func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ...replayMetadataEdit) (*Chat, bool, error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	if err := s.recoverIngest(id); err != nil {

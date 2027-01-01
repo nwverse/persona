@@ -80,6 +80,8 @@ func (e *Engine) PutExtensionRecording(w RecordingWrite, extension string, now t
 			st.notifyContextPut(KindRecording, id, nil, "", false)
 		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	if _, gone := st.tombstones()[id]; gone {

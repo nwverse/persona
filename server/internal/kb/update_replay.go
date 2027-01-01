@@ -610,15 +610,17 @@ func (s *Store) protectReplayCopy(slug string, record projectLogRecord, cats []s
 	// Preserve other fields, including pending operation markers.
 	s.metaMu.Lock()
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if changed && err == nil {
 			s.notify(KindProject, slug, "metadata")
+			s.notifyContextPut(KindProject, slug, committedMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindProject, slug)
 	var fields map[string]json.RawMessage
-	ok, err := readRegularJSONStrict(path, &fields)
+	ok, err := s.readCodecJSONStrict(path, &fields)
 	if err != nil {
 		return err
 	}
@@ -635,7 +637,10 @@ func (s *Store) protectReplayCopy(slug string, record projectLogRecord, cats []s
 	slices.Sort(merged)
 	fields["sensitive_categories"], _ = json.Marshal(merged)
 	changed = true
-	return writeJSON(path, fields)
+	if err = s.writeEntityJSON(KindProject, slug, path, fields); err == nil {
+		committedMeta, _ = json.Marshal(fields)
+	}
+	return err
 }
 
 // Follow only stored merge links under applyMu. Looking up a name or alias

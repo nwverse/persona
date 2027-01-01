@@ -44,6 +44,8 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 			st.notifyContextDelete(KindRecording, id)
 		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	t := st.tombstones()
@@ -134,6 +136,8 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 			st.notifyContextDelete(KindRecording, id)
 		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 	for _, r := range st.Recordings() {

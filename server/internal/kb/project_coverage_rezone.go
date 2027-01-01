@@ -7,7 +7,7 @@ import "bytes"
 func (s *Store) rezoneProjectCoverage(slug string, old, rewritten []byte, starts, ends map[int64]int64) error {
 	path := s.entityPath(KindProject, slug)
 	var project Project
-	exists, err := readJSON(path, &project)
+	exists, err := s.readCodecJSON(path, &project)
 	if err != nil || !exists {
 		return err
 	}

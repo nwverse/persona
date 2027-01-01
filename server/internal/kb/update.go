@@ -45,6 +45,8 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	// Reserve live ingestion through attachment preparation too: a replay must
 	// not overwrite the first version's files. History and compression can still
 	// run while a connector downloads, so reread their metadata before commit.
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.ingestMu.Lock()
 	defer e.Store.ingestMu.Unlock()
 	// After every other deferred unlock (chatMu below), still under ingestMu: gateway lines a fuller sync message
@@ -483,6 +485,8 @@ func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
 // receiveOnly records the IDs of dups (messages another source already archived) in a stored chat's receipts without
 // writing a line, so they are not aligned again. The caller holds ingestMu.
 func (e *Engine) receiveOnly(src Source, sc SourceChat, cut time.Time, dups map[string]time.Time) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	c, exists, rv, err := e.Store.ingestStateView(src.Name(), sc)

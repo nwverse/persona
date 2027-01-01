@@ -98,6 +98,8 @@ func topicFingerprint(points, batch []TopicPoint) []byte {
 // between, such as an organizing pass moving points (topic_organize.go), and would put its paths back.
 func (e *Engine) settleDirtyTopic(slug string) error {
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
 	t, ok := s.Topic(slug)
@@ -139,6 +141,8 @@ func (e *Engine) mergeTopic(ctx context.Context, slug string) error {
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.topics"), system, prompts.RenderKBTopicMergeInput(in), 12000, &d); err != nil {
 		return err
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
 	t, ok = s.Topic(slug)

@@ -189,6 +189,8 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 			st.notifyContextPut(KindRecording, rid, nil, "", false)
 		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.recMu.Lock()
 	defer st.recMu.Unlock()
 

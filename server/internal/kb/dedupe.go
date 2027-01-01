@@ -262,6 +262,8 @@ func hedged(reason string) bool {
 // that named drop name keep. drop stays on disk as merged (merged_into), hidden from lists, with what keep gained
 // (merge), so unmergeProject can undo it. keep is marked dirty: its profile is rewritten from both.
 func (e *Engine) MergeProjects(keepSlug, dropSlug, why string) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	return e.mergeProjects(keepSlug, dropSlug, why, false, false)

@@ -55,6 +55,8 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 	defer e.Store.bumpMutationVersion()
 	defer e.Store.bumpCountsVersion()
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	e.Store.ingestMu.Lock()

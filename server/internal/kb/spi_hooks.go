@@ -32,11 +32,27 @@ type (
 )
 
 // ScopePersonal is the default KeyScope for personal knowledge-base files.
-const ScopePersonal = kbwire.ScopePersonal
+const (
+	ScopePersonal              = kbwire.ScopePersonal
+	ContextEntityKindUnknown   = kbwire.ContextEntityKindUnknown
+	ContextEntityKindChat      = kbwire.ContextEntityKindChat
+	ContextEntityKindPerson    = kbwire.ContextEntityKindPerson
+	ContextEntityKindProject   = kbwire.ContextEntityKindProject
+	ContextEntityKindDoc       = kbwire.ContextEntityKindDoc
+	ContextEntityKindMeeting   = kbwire.ContextEntityKindMeeting
+	ContextEntityKindEvent     = kbwire.ContextEntityKindEvent
+	ContextEntityKindRecording = kbwire.ContextEntityKindRecording
+	ContextEntityKindTopic     = kbwire.ContextEntityKindTopic
+)
 
 // SharedKeyScope constructs a validated "shared:<groupID>" KeyScope.
 func SharedKeyScope(groupID string) (KeyScope, error) {
 	return kbwire.SharedKeyScope(groupID)
+}
+
+// ParseEntityRef validates a ContextEntityKind and ContextEntityID pair.
+func ParseEntityRef(kind ContextEntityKind, id ContextEntityID) (EntityRef, error) {
+	return kbwire.ParseEntityRef(kind, id)
 }
 
 // SetBlobCodec installs an optional storage-layer envelope codec on s.
@@ -359,27 +375,126 @@ func (s *Store) writeSummaryBytes(kind, id string, plaintext []byte) error {
 	return writeFileRaw(p, sealed)
 }
 
+type pendingContextEvent struct {
+	del        bool
+	kind       string
+	id         string
+	metaJSON   []byte
+	summary    string
+	hasSummary bool
+}
+
+// enterContextDefer defers ContextBackend callbacks while an outer Store lock (applyMu,
+// ingestMu, chatMu, etc.) is held. Pair with a deferred leaveContextDefer registered
+// *before* locking the outer mutex so flushing runs strictly after the outer lock unlocks.
+func (s *Store) enterContextDefer() {
+	if s == nil {
+		return
+	}
+	s.ctxDeferMu.Lock()
+	s.ctxDeferDepth++
+	s.ctxDeferMu.Unlock()
+}
+
+func (s *Store) leaveContextDefer() {
+	if s == nil {
+		return
+	}
+	s.ctxDeferMu.Lock()
+	if s.ctxDeferDepth > 0 {
+		s.ctxDeferDepth--
+	}
+	var flush []pendingContextEvent
+	if s.ctxDeferDepth == 0 && len(s.ctxDeferPending) > 0 {
+		flush = s.ctxDeferPending
+		s.ctxDeferPending = nil
+	}
+	s.ctxDeferMu.Unlock()
+	for _, ev := range flush {
+		if ev.del {
+			s.dispatchContextDelete(ev.kind, ev.id)
+		} else {
+			s.dispatchContextPut(ev.kind, ev.id, ev.metaJSON, ev.summary, ev.hasSummary)
+		}
+	}
+}
+
 // notifyContextPut invokes ContextBackend.PutEntity strictly after the local commit
 // and after all Store locks have been released.
 func (s *Store) notifyContextPut(kind, id string, metaJSON []byte, summary string, hasSummary bool) {
+	if backend, _ := s.contextBackendConfig(); backend == nil {
+		return
+	}
+	s.ctxDeferMu.Lock()
+	if s.ctxDeferDepth > 0 {
+		var metaCopy []byte
+		if len(metaJSON) > 0 {
+			metaCopy = append([]byte(nil), metaJSON...)
+		}
+		s.ctxDeferPending = append(s.ctxDeferPending, pendingContextEvent{
+			kind:       kind,
+			id:         id,
+			metaJSON:   metaCopy,
+			summary:    summary,
+			hasSummary: hasSummary,
+		})
+		s.ctxDeferMu.Unlock()
+		return
+	}
+	s.ctxDeferMu.Unlock()
+	s.dispatchContextPut(kind, id, metaJSON, summary, hasSummary)
+}
+
+func (s *Store) dispatchContextPut(kind, id string, metaJSON []byte, summary string, hasSummary bool) {
 	backend, errHandler := s.contextBackendConfig()
 	if backend == nil {
 		return
 	}
-	env := s.buildEntityEnvelope(kind, id, metaJSON, summary, hasSummary)
+	ref, err := ParseEntityRef(ContextEntityKind(kind), ContextEntityID(id))
+	if err != nil {
+		if errHandler != nil {
+			errHandler("put", EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)}, err)
+		}
+		return
+	}
+	env := s.buildEntityEnvelope(string(ref.Kind), string(ref.ID), metaJSON, summary, hasSummary)
 	if err := backend.PutEntity(context.Background(), env); err != nil && errHandler != nil {
-		errHandler("put", EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)}, err)
+		errHandler("put", ref, err)
 	}
 }
 
 // notifyContextDelete invokes ContextBackend.DeleteEntity strictly after the local removal
 // and after all Store locks have been released.
 func (s *Store) notifyContextDelete(kind, id string) {
+	if backend, _ := s.contextBackendConfig(); backend == nil {
+		return
+	}
+	s.ctxDeferMu.Lock()
+	if s.ctxDeferDepth > 0 {
+		s.ctxDeferPending = append(s.ctxDeferPending, pendingContextEvent{
+			del:  true,
+			kind: kind,
+			id:   id,
+		})
+		s.ctxDeferMu.Unlock()
+		return
+	}
+	s.ctxDeferMu.Unlock()
+	s.dispatchContextDelete(kind, id)
+}
+
+func (s *Store) dispatchContextDelete(kind, id string) {
 	backend, errHandler := s.contextBackendConfig()
 	if backend == nil {
 		return
 	}
-	ref := EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)}
+	ref, err := ParseEntityRef(ContextEntityKind(kind), ContextEntityID(id))
+	if err != nil {
+		if errHandler != nil {
+			errHandler("delete", EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)}, err)
+		}
+		return
+	}
 	if err := backend.DeleteEntity(context.Background(), ref); err != nil && errHandler != nil {
 		errHandler("delete", ref, err)
 	}
@@ -468,9 +583,21 @@ func (s *Store) SearchExternalContext(ctx context.Context, q ContextQuery) ([]Co
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := q.Validate(); err != nil {
+		return nil, err
+	}
 	backend, _ := s.contextBackendConfig()
 	if backend == nil {
 		return nil, nil
 	}
-	return backend.SearchContext(ctx, q)
+	hits, err := backend.SearchContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range hits {
+		if !h.Valid() {
+			return nil, fmt.Errorf("invalid external context hit %q/%q", h.Kind, h.ID)
+		}
+	}
+	return hits, nil
 }

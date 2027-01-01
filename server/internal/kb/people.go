@@ -13,6 +13,8 @@ import (
 // person not on disk is create's (nil: left alone, nothing is written). f returns whether to write. It returns the
 // person as changed (as written when it wrote), nil when there was none, and whether it was written.
 func (s *Store) updatePerson(id string, manual bool, create func() *Person, f func(p *Person) bool, replay ...replayMetadataEdit) (*Person, bool, error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.personMu.Lock()
 	defer s.personMu.Unlock()
 	var p *Person
@@ -110,6 +112,8 @@ func (e *Engine) writePersonSummary(pid string) error {
 }
 
 func (e *Engine) savePersonSummary(pid string, retain bool) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.personMu.Lock()
 	defer e.Store.personMu.Unlock()
 	p, ok, err := e.Store.PersonStrict(pid)

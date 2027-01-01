@@ -666,6 +666,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			e.logf("tag items: %v (%d item(s), failed %d time(s) in a row, next try in %s)", err, len(batch), f.failures, retryWait(f.failures))
 			continue
 		}
+		e.Store.enterContextDefer()
 		e.Store.applyMu.Lock()
 		now := time.Now().UTC()
 		tagged := make(map[string]bool, len(out.Items))
@@ -708,6 +709,7 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			}
 		}
 		e.Store.applyMu.Unlock()
+		e.Store.leaveContextDefer()
 		for _, it := range batch {
 			key := it.Kind + "/" + it.ID
 			if !skippedKeys[key] {

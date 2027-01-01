@@ -118,7 +118,7 @@ func (s *Store) advanceProjectSummaryCoverage(slug string, through int64, expect
 	}
 	var project Project
 	path := s.entityPath(KindProject, slug)
-	exists, err := readJSON(path, &project)
+	exists, err := s.readCodecJSON(path, &project)
 	if err != nil {
 		return false, err
 	}

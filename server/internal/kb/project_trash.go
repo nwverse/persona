@@ -72,6 +72,8 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 			st.notifyContextDelete(KindProject, s)
 		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.applyMu.Lock()
 	defer st.applyMu.Unlock()
 	p, ok := st.Project(slug)
@@ -258,6 +260,8 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 			st.notifyContextPut(KindProject, slug, nil, "", false)
 		}
 	}()
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.applyMu.Lock()
 	defer st.applyMu.Unlock()
 	var entry TrashEntry

@@ -592,7 +592,7 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 
 		path := st.entityPath(next.Kind, next.ID)
 		current := map[string]json.RawMessage{}
-		exists, err := readJSON(path, &current)
+		exists, err := st.readCodecJSON(path, &current)
 		if err != nil {
 			return commit{}, err
 		}
@@ -605,7 +605,7 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 		after, _ := json.Marshal(incoming)
 		wrote := !bytes.Equal(before, after)
 		if wrote {
-			if err := writeJSON(path, incoming); err != nil {
+			if err := st.writeEntityJSON(next.Kind, next.ID, path, incoming); err != nil {
 				return commit{}, err
 			}
 			st.itemMeta.drop(path)
@@ -645,9 +645,11 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 	}
 	if res.wrote {
 		st.notify(res.next.Kind, res.next.ID, "metadata")
+		st.notifyContextPut(res.next.Kind, res.next.ID, nil, "", false)
 	}
 	if res.removed && hollowID != "" {
 		st.notify(res.next.Kind, hollowID, "metadata")
+		st.notifyContextDelete(res.next.Kind, hollowID)
 		st.SearchIndexPurge()
 		e.unindex(res.next.Kind, []string{hollowID})
 	}
