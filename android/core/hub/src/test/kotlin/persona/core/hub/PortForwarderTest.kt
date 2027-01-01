@@ -1,11 +1,24 @@
 package persona.core.hub
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -120,8 +133,7 @@ class PortForwarderTest {
 
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                             if (sawEof.count > 0) sawPrematureClose.set(true)
-                            webSocket.close(1000, null)
-                            closed.countDown()
+                            val _ = webSocket.close(1000, null)
                         }
 
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -143,9 +155,10 @@ class PortForwarderTest {
                     assertEquals("response-after-eof", answer)
                 }
                 assertTrue("hub should receive EOF control frame", sawEof.await(5, TimeUnit.SECONDS))
-                assertTrue("websocket should close cleanly after both halves end", closed.await(5, TimeUnit.SECONDS))
+                assertTrue("websocket onClosed should fire after both halves end", closed.await(5, TimeUnit.SECONDS))
                 assertEquals("request-before-eof", requestBytes.toString())
                 assertEquals(false, sawPrematureClose.get())
+                awaitZeroPumps(forwarder)
                 val upgrade = hub.takeRequest()
                 val offered = upgrade.getHeader("Sec-WebSocket-Protocol").orEmpty()
                     .split(',').map { it.trim() }
@@ -169,8 +182,8 @@ class PortForwarderTest {
                     .addHeader("Sec-WebSocket-Protocol", "persona-port-halfclose.1")
                     .withWebSocketUpgrade(object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            webSocket.send("hello".encodeUtf8())
-                            webSocket.send("""{"t":"eof"}""")
+                            val _ = webSocket.send("hello".encodeUtf8())
+                            val _ = webSocket.send("""{"t":"eof"}""")
                         }
 
                         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -184,8 +197,7 @@ class PortForwarderTest {
                         }
 
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                            webSocket.close(1000, null)
-                            closed.countDown()
+                            val _ = webSocket.close(1000, null)
                         }
 
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -207,8 +219,9 @@ class PortForwarderTest {
                     client.shutdownOutput()
                 }
                 assertTrue("hub should receive client EOF control frame", sawClientEof.await(5, TimeUnit.SECONDS))
-                assertTrue("websocket should close after both halves finish", closed.await(5, TimeUnit.SECONDS))
+                assertTrue("websocket onClosed should fire after both halves finish", closed.await(5, TimeUnit.SECONDS))
                 assertEquals("client-after-remote-eof", received.toString())
+                awaitZeroPumps(forwarder)
             } finally {
                 forwarder.close()
             }
@@ -234,7 +247,10 @@ class PortForwarderTest {
                         }
 
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                            webSocket.close(1000, null)
+                            val _ = webSocket.close(1000, null)
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                             closed.countDown()
                         }
                     }),
@@ -251,12 +267,308 @@ class PortForwarderTest {
                     client.shutdownOutput()
                     assertEquals("", client.getInputStream().readBytes().decodeToString())
                 }
-                assertTrue("legacy hub should receive websocket close", closed.await(5, TimeUnit.SECONDS))
+                assertTrue("legacy hub websocket onClosed should fire", closed.await(5, TimeUnit.SECONDS))
                 assertEquals("legacy-req", received.poll(5, TimeUnit.SECONDS))
                 assertEquals(false, sawTextFrame.get())
+                awaitZeroPumps(forwarder)
             } finally {
                 forwarder.close()
             }
         }
     }
+
+    // #9418 P0: when an invalid first frame closes the local socket before the reader thread begins executing,
+    // obtaining conn.getInputStream() must stay inside try/catch so no uncaught SocketException escapes.
+    @Test fun invalidFirstFrameRaceWithReaderStartDoesNotThrowUncaughtException() = runBlocking {
+        MockWebServer().use { hub ->
+            val readerTask = AtomicReference<Runnable?>()
+            val readerCaptured = CountDownLatch(1)
+            val serverEnded = CountDownLatch(1)
+            hub.enqueue(
+                MockResponse()
+                    .addHeader("Sec-WebSocket-Protocol", "persona-port-halfclose.1")
+                    .withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            val _ = webSocket.send("""{"t":"bad"}""")
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            serverEnded.countDown()
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            serverEnded.countDown()
+                        }
+                    }),
+            )
+            val forwarder = PortForwarder(
+                client = http,
+                connect = { hub.url("/") to "device-token" },
+                startReader = { task ->
+                    readerTask.set(task)
+                    readerCaptured.countDown()
+                },
+            )
+            val port = forwarder.localPort(PortForwarder.Key("mac", 5173))
+            try {
+                Socket("127.0.0.1", port).use { client ->
+                    client.soTimeout = 5000
+                    assertTrue("reader runnable should be scheduled on open", readerCaptured.await(5, TimeUnit.SECONDS))
+                    // Wait until the invalid first frame aborts the pump and closes the local socket.
+                    assertEquals(-1, client.getInputStream().read())
+                    assertTrue("server websocket should terminate after invalid first frame", serverEnded.await(5, TimeUnit.SECONDS))
+                    awaitZeroPumps(forwarder)
+                    // Running the deferred reader task after early close must never throw uncaught exceptions.
+                    val task = requireNotNull(readerTask.get())
+                    val thrown = runCatching { task.run() }.exceptionOrNull()
+                    assertEquals("reader task threw after early socket close: $thrown", null, thrown)
+                    awaitZeroPumps(forwarder)
+                }
+            } finally {
+                forwarder.close()
+            }
+        }
+    }
+
+    // #9418 P1: shared cross-client control-frame fixture parity with the Go hub.
+    @Test fun halfCloseControlFrameFixturesMatchSharedSpec() {
+        val root = loadHalfCloseFixture()
+        assertEquals(PortForwarder.HALF_CLOSE_SUBPROTOCOL, root["subprotocol"]!!.jsonPrimitive.content)
+        assertEquals(PortForwarder.HALF_CLOSE_EOF_MESSAGE, root["eof_message"]!!.jsonPrimitive.content)
+        assertEquals(PortForwarder.HALF_CLOSE_CONTROL_MAX_BYTES, root["max_bytes"]!!.jsonPrimitive.int)
+        val cases = root["control_cases"]!!.jsonArray
+        assertTrue(cases.isNotEmpty())
+        for (item in cases) {
+            val obj = item.jsonObject
+            val name = obj["name"]!!.jsonPrimitive.content
+            val input = obj["input"]!!.jsonPrimitive.content
+            val wantValid = obj["expected"]!!.jsonObject["valid"]!!.jsonPrimitive.boolean
+            val gotValid = PortForwarder.isHalfCloseEof(input)
+            assertEquals("fixture case $name (len=${input.toByteArray().size})", wantValid, gotValid)
+        }
+    }
+
+    // #9418 P1: replay shared sequence cases including duplicate EOF, post-EOF binary data, invalid & oversized frames,
+    // asserting real websocket teardown callback (onClosed/onFailure), local socket EOF, and zero active pumps.
+    @Test fun halfCloseSequenceViolationsAbortAndReleasePump() = runBlocking {
+        val root = loadHalfCloseFixture()
+        for (item in root["sequence_cases"]!!.jsonArray) {
+            val obj = item.jsonObject
+            val name = obj["name"]!!.jsonPrimitive.content
+            val frames = obj["frames"]!!.jsonArray
+            val expected = obj["expected"]!!.jsonObject
+            val wantAbort = expected["abort"]!!.jsonPrimitive.boolean
+            val wantData = expected["data"]!!.jsonPrimitive.content
+
+            MockWebServer().use { hub ->
+                val serverEnded = CountDownLatch(1)
+                val sawClientClose = AtomicBoolean(false)
+                val sawFailure = AtomicBoolean(false)
+                hub.enqueue(
+                    MockResponse()
+                        .addHeader("Sec-WebSocket-Protocol", "persona-port-halfclose.1")
+                        .withWebSocketUpgrade(object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                for (f in frames) {
+                                    val fo = f.jsonObject
+                                    val kind = fo["kind"]!!.jsonPrimitive.content
+                                    val payload = fo["payload"]!!.jsonPrimitive.content
+                                    if (kind == "binary") {
+                                        val _ = webSocket.send(payload.encodeUtf8())
+                                    } else {
+                                        val _ = webSocket.send(payload)
+                                    }
+                                }
+                            }
+
+                            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                                sawClientClose.set(true)
+                                val _ = webSocket.close(1000, null)
+                            }
+
+                            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                                serverEnded.countDown()
+                            }
+
+                            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                                sawFailure.set(true)
+                                serverEnded.countDown()
+                            }
+                        }),
+                )
+                val forwarder = PortForwarder(http) { hub.url("/") to "device-token" }
+                val port = forwarder.localPort(PortForwarder.Key("mac", 5173))
+                try {
+                    Socket("127.0.0.1", port).use { client ->
+                        client.soTimeout = 3000
+                        if (wantAbort) {
+                            // Keep the local socket open while the server sends the violating sequence so only the
+                            // forwarder's own violation abort can close the WebSocket and local socket.
+                            assertTrue(
+                                "case $name: violation must abort websocket while local socket is still open",
+                                serverEnded.await(2, TimeUnit.SECONDS),
+                            )
+                            assertTrue(
+                                "case $name: violation must cancel websocket (onFailure), not graceful close",
+                                sawFailure.get() && !sawClientClose.get(),
+                            )
+                            val trailing = runCatching { client.getInputStream().readBytes() }
+                            assertTrue(
+                                "case $name: local socket should reach EOF or error after abort",
+                                trailing.isFailure || trailing.getOrThrow().isEmpty(),
+                            )
+                        } else {
+                            val got = client.getInputStream().readBytes().decodeToString()
+                            assertEquals("case $name: data mismatch", wantData, got)
+                            client.shutdownOutput()
+                            assertTrue(
+                                "case $name: websocket did not reach onClosed",
+                                serverEnded.await(3, TimeUnit.SECONDS),
+                            )
+                        }
+                    }
+                    awaitZeroPumps(forwarder)
+                } finally {
+                    forwarder.close()
+                }
+            }
+        }
+    }
+
+    // #9418 P1: when local socket aborts before/during EOF send or shutdownOutput fails, pump aborts and cleans up.
+    @Test fun localCloseDuringRemoteEofReleasesPumpWithoutLeaking() = runBlocking {
+        MockWebServer().use { hub ->
+            val serverEnded = CountDownLatch(1)
+            val sendRemoteEof = CountDownLatch(1)
+            hub.enqueue(
+                MockResponse()
+                    .addHeader("Sec-WebSocket-Protocol", "persona-port-halfclose.1")
+                    .withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            Thread {
+                                if (sendRemoteEof.await(5, TimeUnit.SECONDS)) {
+                                    val _ = webSocket.send("""{"t":"eof"}""")
+                                }
+                            }.apply { isDaemon = true }.start()
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            val _ = webSocket.close(1000, null)
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            serverEnded.countDown()
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            serverEnded.countDown()
+                        }
+                    }),
+            )
+            val forwarder = PortForwarder(http) { hub.url("/") to "device-token" }
+            val port = forwarder.localPort(PortForwarder.Key("mac", 5173))
+            try {
+                val client = Socket("127.0.0.1", port)
+                client.setSoLinger(true, 0) // force RST on close so local socket fails mid-flight
+                client.close()
+                sendRemoteEof.countDown()
+                assertTrue("server websocket should terminate after local RST", serverEnded.await(5, TimeUnit.SECONDS))
+                awaitZeroPumps(forwarder)
+            } finally {
+                forwarder.close()
+            }
+        }
+    }
+
+    // #9418 P1: shutdownOutput() failure and send(eof) failure must never advance remoteEof/localEof; both abort
+    // the WebSocket, close the local socket, and remove the pump.
+    @Test fun shutdownOutputFailureAndSendEofFailureAbortWithoutAdvancingState() {
+        val dummyReq = okhttp3.Request.Builder().url("http://127.0.0.1:1/").build()
+        val halfCloseResp = Response.Builder()
+            .request(dummyReq)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(101)
+            .message("Switching Protocols")
+            .header("Sec-WebSocket-Protocol", PortForwarder.HALF_CLOSE_SUBPROTOCOL)
+            .build()
+
+        // 1. shutdownOutput() throws IOException -> remoteEof stays false, ws.cancel() + conn.close() + pump removed.
+        run {
+            val socketClosed = AtomicBoolean(false)
+            val wsCancelled = AtomicBoolean(false)
+            val failingSocket = object : Socket() {
+                override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                override fun shutdownOutput() { throw IOException("simulated shutdownOutput failure") }
+                override fun close() { socketClosed.set(true) }
+            }
+            val fakeWs = object : WebSocket {
+                override fun request(): okhttp3.Request = dummyReq
+                override fun queueSize(): Long = 0
+                override fun send(text: String): Boolean = true
+                override fun send(bytes: ByteString): Boolean = true
+                override fun close(code: Int, reason: String?): Boolean = true
+                override fun cancel() { wsCancelled.set(true) }
+            }
+            val forwarder = PortForwarder(
+                client = http,
+                connect = { okhttp3.HttpUrl.Builder().scheme("http").host("127.0.0.1").port(1).build() to "t" },
+                startReader = {}, // keep reader idle so we isolate onMessage(text)
+            )
+            val pump = forwarder.Pump(failingSocket, dummyReq)
+            pump.registerForTest()
+            assertEquals(1, forwarder.activePumpCount())
+            pump.onOpen(fakeWs, halfCloseResp)
+            pump.onMessage(fakeWs, PortForwarder.HALF_CLOSE_EOF_MESSAGE)
+            assertEquals("remoteEof must not advance on shutdownOutput failure", false, pump.remoteEof.get())
+            assertEquals("websocket must be cancelled on shutdownOutput failure", true, wsCancelled.get())
+            assertEquals("local socket must be closed on shutdownOutput failure", true, socketClosed.get())
+            assertEquals("pump must be removed on shutdownOutput failure", 0, forwarder.activePumpCount())
+        }
+
+        // 2. ws.send(eof) returns false -> localEof stays false, ws.cancel() + conn.close() + pump removed.
+        run {
+            val socketClosed = AtomicBoolean(false)
+            val wsCancelled = AtomicBoolean(false)
+            val eofSocket = object : Socket() {
+                override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0)) // immediate EOF
+                override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                override fun close() { socketClosed.set(true) }
+            }
+            val rejectingWs = object : WebSocket {
+                override fun request(): okhttp3.Request = dummyReq
+                override fun queueSize(): Long = 0
+                override fun send(text: String): Boolean = false // simulate rejected EOF send
+                override fun send(bytes: ByteString): Boolean = true
+                override fun close(code: Int, reason: String?): Boolean = true
+                override fun cancel() { wsCancelled.set(true) }
+            }
+            val forwarder = PortForwarder(
+                client = http,
+                connect = { okhttp3.HttpUrl.Builder().scheme("http").host("127.0.0.1").port(1).build() to "t" },
+                startReader = { it.run() }, // run reader inline deterministically
+            )
+            val pump = forwarder.Pump(eofSocket, dummyReq)
+            pump.registerForTest()
+            assertEquals(1, forwarder.activePumpCount())
+            pump.onOpen(rejectingWs, halfCloseResp)
+            assertEquals("localEof must not advance when send(eof) fails", false, pump.localEof.get())
+            assertEquals("websocket must be cancelled when send(eof) fails", true, wsCancelled.get())
+            assertEquals("local socket must be closed when send(eof) fails", true, socketClosed.get())
+            assertEquals("pump must be removed when send(eof) fails", 0, forwarder.activePumpCount())
+        }
+    }
+
+    private fun awaitZeroPumps(forwarder: PortForwarder) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (forwarder.activePumpCount() != 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10)
+        }
+        assertEquals("active pumps should drain to zero", 0, forwarder.activePumpCount())
+    }
+
+    private fun loadHalfCloseFixture() =
+        Json.parseToJsonElement(
+            File(System.getProperty("persona.repo.root"), "spec/fixtures/port-halfclose/control_frames.json").readText(),
+        ).jsonObject
 }

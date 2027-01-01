@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -298,7 +299,8 @@ func (w *wsHalfCloseConn) Read(p []byte) (int, error) {
 			w.reader = r
 		case websocket.MessageText:
 			if err := readPortControlEOF(r); err != nil {
-				_ = w.c.Close(websocket.StatusProtocolError, "unexpected control message")
+				// Abort immediately on protocol violation without blocking to drain an oversized frame or handshake.
+				_ = w.c.CloseNow()
 				return 0, err
 			}
 			w.mu.Lock()
@@ -309,19 +311,18 @@ func (w *wsHalfCloseConn) Read(p []byte) (int, error) {
 			}
 			w.mu.Unlock()
 			if startWatch {
-				closeCtx := w.c.CloseRead(w.ctx)
-				go w.watchAfterEOF(closeCtx)
+				go w.watchAfterEOF()
 			}
 			return 0, io.EOF
 		default:
 			err := fmt.Errorf("unexpected websocket message type: %v", typ)
-			_ = w.c.Close(websocket.StatusUnsupportedData, err.Error())
+			_ = w.c.CloseNow()
 			return 0, err
 		}
 	}
 }
 
-func (w *wsHalfCloseConn) watchAfterEOF(closeCtx context.Context) {
+func (w *wsHalfCloseConn) watchAfterEOF() {
 	var abortErr error
 	defer func() {
 		w.watchWG.Done()
@@ -329,17 +330,21 @@ func (w *wsHalfCloseConn) watchAfterEOF(closeCtx context.Context) {
 			go w.onAbort(abortErr)
 		}
 	}()
-	<-closeCtx.Done()
+	// Single post-EOF reader: observes peer close frames cleanly and aborts immediately on any
+	// protocol violation (duplicate EOF, post-EOF data, or premature close) without CloseRead self-wait.
+	typ, _, err := w.c.Reader(w.ctx)
+	if err == nil {
+		abortErr = fmt.Errorf("unexpected websocket frame (%v) after eof", typ)
+		_ = w.c.CloseNow()
+		return
+	}
 	w.mu.Lock()
 	ignore := w.closed || w.writeClosed
 	w.mu.Unlock()
 	if ignore {
 		return
 	}
-	abortErr = context.Cause(closeCtx)
-	if abortErr == nil {
-		abortErr = errors.New("websocket closed before stream completed")
-	}
+	abortErr = err
 }
 
 func (w *wsHalfCloseConn) Write(p []byte) (int, error) {
@@ -409,13 +414,48 @@ func readPortControlEOF(r io.Reader) error {
 	if err != nil {
 		return err
 	}
+	return parsePortControlEOF(b)
+}
+
+// parsePortControlEOF validates the strict single-member JSON object {"t":"eof"} within portControlMaxBytes
+// UTF-8 bytes (spec/fixtures/port-halfclose/control_frames.json): exact case-sensitive key "t", literal string
+// value "eof", no extra fields, no duplicate keys, and no trailing tokens.
+func parsePortControlEOF(b []byte) error {
 	if len(b) > portControlMaxBytes {
 		return errors.New("port control message too large")
 	}
-	var msg struct {
-		Type string `json:"t"`
+	dec := json.NewDecoder(bytes.NewReader(b))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return errors.New("unexpected port control message")
 	}
-	if err := json.Unmarshal(b, &msg); err != nil || msg.Type != "eof" {
+	if !dec.More() {
+		return errors.New("unexpected port control message")
+	}
+	keyTok, err := dec.Token()
+	if err != nil {
+		return errors.New("unexpected port control message")
+	}
+	key, ok := keyTok.(string)
+	if !ok || key != "t" {
+		return errors.New("unexpected port control message")
+	}
+	valTok, err := dec.Token()
+	if err != nil {
+		return errors.New("unexpected port control message")
+	}
+	val, ok := valTok.(string)
+	if !ok || val != "eof" {
+		return errors.New("unexpected port control message")
+	}
+	if dec.More() {
+		return errors.New("unexpected port control message")
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return errors.New("unexpected port control message")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("unexpected port control message")
 	}
 	return nil

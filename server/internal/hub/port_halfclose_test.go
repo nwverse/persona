@@ -1,13 +1,19 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,7 +247,15 @@ func TestPortWebSocketBridgeHalfCloseAndRollingUpgrade(t *testing.T) {
 			h.store = newMeshStore()
 			h.cfg.Machines = []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}}
 			h.startDevices(t.Context())
-			srv := newHubServer(t, h)
+			connectDone := make(chan struct{}, 8)
+			routes := h.routes()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/connect") {
+					defer func() { connectDone <- struct{}{} }()
+				}
+				routes.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
 			box := newMeshNode("uid-box", "box")
 			box.portHalfClose = tc.newNode
 			wrap := func(d assistant.Devices) assistant.Devices {
@@ -259,6 +273,18 @@ func TestPortWebSocketBridgeHalfCloseAndRollingUpgrade(t *testing.T) {
 			nodeMux := box.conns[len(box.conns)-1].mux
 			box.mu.Unlock()
 			hubMux := m.portStreams()
+
+			awaitBridgeClosed := func(label string) {
+				t.Helper()
+				select {
+				case <-connectDone:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s: hub bridgeStream handler did not exit", label)
+				}
+				eventually(t, 5*time.Second, label+": both muxes retire stream", func() bool {
+					return hubMux.Len() == 0 && nodeMux.Len() == 0
+				})
+			}
 
 			dialWS := func(port int) *websocket.Conn {
 				t.Helper()
@@ -285,94 +311,304 @@ func TestPortWebSocketBridgeHalfCloseAndRollingUpgrade(t *testing.T) {
 			}
 
 			// 1. Client write half-close: upstream waits for EOF before replying.
-			ln := portTestListener(t)
-			ws := dialWS(ln.Addr().(*net.TCPAddr).Port)
-			upstream := portTestAccept(t, ln)
+			func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				ln := portTestListener(t)
+				ws := dialWS(ln.Addr().(*net.TCPAddr).Port)
+				upstream := portTestAccept(t, ln)
 
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			if err := ws.Write(ctx, websocket.MessageBinary, []byte("request")); err != nil {
-				t.Fatal(err)
-			}
-			if tc.wantHalfClose {
-				if err := ws.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+				if err := ws.Write(ctx, websocket.MessageBinary, []byte("request")); err != nil {
 					t.Fatal(err)
 				}
-				if got, err := io.ReadAll(upstream); err != nil || string(got) != "request" {
-					t.Fatalf("upstream read through client EOF: %q, %v", got, err)
+				if tc.wantHalfClose {
+					if err := ws.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+						t.Fatal(err)
+					}
+					if got, err := io.ReadAll(upstream); err != nil || string(got) != "request" {
+						t.Fatalf("upstream read through client EOF: %q, %v", got, err)
+					}
+					if _, err := io.WriteString(upstream, "response"); err != nil {
+						t.Fatal(err)
+					}
+					if err := upstream.CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+					if got := readUntilEOF(t, ctx, ws); got != "response" {
+						t.Fatalf("client read through upstream EOF: %q, want %q", got, "response")
+					}
+					_ = ws.Close(websocket.StatusNormalClosure, "")
+				} else {
+					_ = ws.Close(websocket.StatusNormalClosure, "")
+					if got, err := io.ReadAll(upstream); err != nil || string(got) != "request" {
+						t.Fatalf("legacy upstream read: %q, %v", got, err)
+					}
 				}
-				if _, err := io.WriteString(upstream, "response"); err != nil {
-					t.Fatal(err)
-				}
-				if err := upstream.CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				if got := readUntilEOF(t, ctx, ws); got != "response" {
-					t.Fatalf("client read through upstream EOF: %q, want %q", got, "response")
-				}
-				_ = ws.Close(websocket.StatusNormalClosure, "")
-			} else {
-				_ = ws.Close(websocket.StatusNormalClosure, "")
-				if got, err := io.ReadAll(upstream); err != nil || string(got) != "request" {
-					t.Fatalf("legacy upstream read: %q, %v", got, err)
-				}
-			}
-			eventually(t, 5*time.Second, "both muxes retire completed websocket stream", func() bool {
-				return hubMux.Len() == 0 && nodeMux.Len() == 0
-			})
+				awaitBridgeClosed("client half-close")
+			}()
 
 			if !tc.wantHalfClose {
 				return
 			}
 
 			// 2. Upstream write half-close first: client reads response to EOF, then finishes writing.
-			ln2 := portTestListener(t)
-			ws2 := dialWS(ln2.Addr().(*net.TCPAddr).Port)
-			upstream2 := portTestAccept(t, ln2)
+			func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				ln2 := portTestListener(t)
+				ws2 := dialWS(ln2.Addr().(*net.TCPAddr).Port)
+				upstream2 := portTestAccept(t, ln2)
 
-			if _, err := io.WriteString(upstream2, "hello"); err != nil {
-				t.Fatal(err)
-			}
-			if err := upstream2.CloseWrite(); err != nil {
-				t.Fatal(err)
-			}
-			if got := readUntilEOF(t, ctx, ws2); got != "hello" {
-				t.Fatalf("client read upstream half-close: %q, want %q", got, "hello")
-			}
-			if err := ws2.Write(ctx, websocket.MessageBinary, []byte("ack")); err != nil {
-				t.Fatal(err)
-			}
-			if err := ws2.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := io.ReadAll(upstream2); err != nil || string(got) != "ack" {
-				t.Fatalf("upstream read client bytes after upstream half-close: %q, %v", got, err)
-			}
-			_ = ws2.Close(websocket.StatusNormalClosure, "")
-			eventually(t, 5*time.Second, "both muxes retire reverse half-close stream", func() bool {
-				return hubMux.Len() == 0 && nodeMux.Len() == 0
-			})
+				if _, err := io.WriteString(upstream2, "hello"); err != nil {
+					t.Fatal(err)
+				}
+				if err := upstream2.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				if got := readUntilEOF(t, ctx, ws2); got != "hello" {
+					t.Fatalf("client read upstream half-close: %q, want %q", got, "hello")
+				}
+				if err := ws2.Write(ctx, websocket.MessageBinary, []byte("ack")); err != nil {
+					t.Fatal(err)
+				}
+				if err := ws2.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := io.ReadAll(upstream2); err != nil || string(got) != "ack" {
+					t.Fatalf("upstream read client bytes after upstream half-close: %q, %v", got, err)
+				}
+				_ = ws2.Close(websocket.StatusNormalClosure, "")
+				awaitBridgeClosed("reverse half-close")
+			}()
 
 			// 3. Client aborts while waiting for upstream response after sending EOF.
-			ln3 := portTestListener(t)
-			ws3 := dialWS(ln3.Addr().(*net.TCPAddr).Port)
-			upstream3 := portTestAccept(t, ln3)
+			func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				ln3 := portTestListener(t)
+				ws3 := dialWS(ln3.Addr().(*net.TCPAddr).Port)
+				upstream3 := portTestAccept(t, ln3)
 
-			if err := ws3.Write(ctx, websocket.MessageBinary, []byte("wait")); err != nil {
-				t.Fatal(err)
+				if err := ws3.Write(ctx, websocket.MessageBinary, []byte("wait")); err != nil {
+					t.Fatal(err)
+				}
+				if err := ws3.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := io.ReadAll(upstream3); err != nil || string(got) != "wait" {
+					t.Fatalf("upstream read before client abort: %q, %v", got, err)
+				}
+				if err := ws3.CloseNow(); err != nil {
+					t.Fatal(err)
+				}
+				awaitBridgeClosed("client abort after EOF")
+				// Verify the node-side TCP peer was actually torn down.
+				if _, err := upstream3.Read(make([]byte, 1)); err == nil {
+					t.Fatal("expected upstream TCP socket to be closed after client abort")
+				}
+			}()
+		})
+	}
+}
+
+type portHalfCloseFixtureDoc struct {
+	Version      int    `json:"version"`
+	Subprotocol  string `json:"subprotocol"`
+	EOFMessage   string `json:"eof_message"`
+	MaxBytes     int    `json:"max_bytes"`
+	ControlCases []struct {
+		Name     string `json:"name"`
+		Input    string `json:"input"`
+		Expected struct {
+			Valid bool `json:"valid"`
+		} `json:"expected"`
+	} `json:"control_cases"`
+	SequenceCases []struct {
+		Name   string `json:"name"`
+		Frames []struct {
+			Kind    string `json:"kind"`
+			Payload string `json:"payload"`
+		} `json:"frames"`
+		Expected struct {
+			Abort        bool   `json:"abort"`
+			EOFDelivered bool   `json:"eof_delivered"`
+			Data         string `json:"data"`
+		} `json:"expected"`
+	} `json:"sequence_cases"`
+}
+
+func loadPortHalfCloseFixtures(t *testing.T) portHalfCloseFixtureDoc {
+	t.Helper()
+	raw, err := os.ReadFile("../../../spec/fixtures/port-halfclose/control_frames.json")
+	if err != nil {
+		t.Fatalf("read shared port-halfclose fixtures: %v", err)
+	}
+	var doc portHalfCloseFixtureDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode shared port-halfclose fixtures: %v", err)
+	}
+	if doc.Version != 1 || len(doc.ControlCases) == 0 || len(doc.SequenceCases) == 0 {
+		t.Fatalf("unexpected fixture doc: version=%d control=%d seq=%d", doc.Version, len(doc.ControlCases), len(doc.SequenceCases))
+	}
+	return doc
+}
+
+func TestPortHalfCloseControlFrameFixtures(t *testing.T) {
+	doc := loadPortHalfCloseFixtures(t)
+	if doc.Subprotocol != portHalfCloseSubprotocol || doc.EOFMessage != portHalfCloseEOFMessage || doc.MaxBytes != portControlMaxBytes {
+		t.Fatalf("fixture constants mismatch: got (%q,%q,%d)", doc.Subprotocol, doc.EOFMessage, doc.MaxBytes)
+	}
+	for _, tc := range doc.ControlCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			err := readPortControlEOF(bytes.NewReader([]byte(tc.Input)))
+			gotValid := err == nil
+			if gotValid != tc.Expected.Valid {
+				t.Fatalf("input %q (len=%d): valid=%v (err=%v), want %v", tc.Input, len(tc.Input), gotValid, err, tc.Expected.Valid)
 			}
-			if err := ws3.Write(ctx, websocket.MessageText, []byte(eofControl)); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := io.ReadAll(upstream3); err != nil || string(got) != "wait" {
-				t.Fatalf("upstream read before client abort: %q, %v", got, err)
-			}
-			if err := ws3.CloseNow(); err != nil {
-				t.Fatal(err)
-			}
-			eventually(t, 5*time.Second, "client abort after EOF cleans up both muxes", func() bool {
-				return hubMux.Len() == 0 && nodeMux.Len() == 0
+		})
+	}
+}
+
+func TestPortHalfCloseViolationTeardownIsImmediate(t *testing.T) {
+	doc := loadPortHalfCloseFixtures(t)
+	type seqCase struct {
+		name   string
+		frames []struct {
+			kind    string
+			payload string
+		}
+		wantAbort bool
+		wantEOF   bool
+		wantData  string
+	}
+	cases := make([]seqCase, 0, len(doc.SequenceCases)+1)
+	for _, sc := range doc.SequenceCases {
+		c := seqCase{name: sc.Name, wantAbort: sc.Expected.Abort, wantEOF: sc.Expected.EOFDelivered, wantData: sc.Expected.Data}
+		for _, f := range sc.Frames {
+			c.frames = append(c.frames, struct {
+				kind    string
+				payload string
+			}{kind: f.Kind, payload: f.Payload})
+		}
+		cases = append(cases, c)
+	}
+	// Large unread oversized text frame (128 KiB) must abort immediately without draining or waiting on Close handshake.
+	cases = append(cases, seqCase{
+		name: "large_unread_oversized_text_frame_aborts_immediately",
+		frames: []struct {
+			kind    string
+			payload string
+		}{{kind: "text", payload: `{"t":"eof"}` + strings.Repeat(" ", 128<<10)}},
+		wantAbort: true,
+		wantEOF:   false,
+		wantData:  "",
+	})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan struct{})
+			var doneOnce sync.Once
+			var aborted atomic.Bool
+			var gotEOF atomic.Bool
+			var gotData strings.Builder
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer doneOnce.Do(func() { close(done) })
+				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+					InsecureSkipVerify: true,
+					Subprotocols:       []string{portHalfCloseSubprotocol},
+				})
+				if err != nil {
+					return
+				}
+				c.SetReadLimit(1 << 20)
+				ctx, cancel := context.WithCancel(r.Context())
+				defer cancel()
+				var conn *wsHalfCloseConn
+				conn = newWSHalfCloseConn(ctx, c, cancel, func(error) {
+					aborted.Store(true)
+					_ = conn.Close()
+				})
+				defer conn.wait()
+				defer conn.Close()
+
+				buf := make([]byte, 4096)
+				for {
+					n, err := conn.Read(buf)
+					if n > 0 {
+						gotData.Write(buf[:n])
+					}
+					if err == nil {
+						continue
+					}
+					if errors.Is(err, io.EOF) {
+						gotEOF.Store(true)
+						if !tc.wantAbort {
+							_ = conn.CloseWrite()
+							_ = conn.Close()
+							return
+						}
+						// Wait for violation abort triggered by the second frame.
+						select {
+						case <-ctx.Done():
+						case <-time.After(2 * time.Second):
+							t.Errorf("timed out waiting for post-EOF violation abort")
+						}
+						return
+					}
+					aborted.Store(true)
+					_ = conn.Close()
+					return
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+				Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
 			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.CloseNow()
+
+			for _, f := range tc.frames {
+				typ := websocket.MessageText
+				if f.kind == "binary" {
+					typ = websocket.MessageBinary
+				}
+				_ = ws.Write(ctx, typ, []byte(f.payload))
+			}
+			if !tc.wantAbort {
+				// Read server's EOF control frame and complete normal closure.
+				typ, b, err := ws.Read(ctx)
+				if err != nil || typ != websocket.MessageText || string(b) != portHalfCloseEOFMessage {
+					t.Fatalf("expected server EOF frame, got (%v, %q, %v)", typ, b, err)
+				}
+				_ = ws.Close(websocket.StatusNormalClosure, "")
+			}
+
+			// Teardown must complete well under CloseRead's 15s / Close's 5s timers.
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("server handler blocked on teardown (>2s) for sequence %s", tc.name)
+			}
+			if aborted.Load() != tc.wantAbort {
+				t.Fatalf("aborted=%v, want %v", aborted.Load(), tc.wantAbort)
+			}
+			if gotEOF.Load() != tc.wantEOF {
+				t.Fatalf("eofDelivered=%v, want %v", gotEOF.Load(), tc.wantEOF)
+			}
+			if gotData.String() != tc.wantData {
+				t.Fatalf("data=%q, want %q", gotData.String(), tc.wantData)
+			}
+			// Verify the client-side underlying connection actually closes.
+			rctx, rcancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer rcancel()
+			if _, _, err := ws.Read(rctx); err == nil {
+				t.Fatal("expected underlying websocket connection to be closed")
+			}
 		})
 	}
 }

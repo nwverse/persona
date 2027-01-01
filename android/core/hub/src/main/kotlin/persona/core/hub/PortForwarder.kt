@@ -30,15 +30,27 @@ import okio.ByteString.Companion.toByteString
  * [connect] gives the hub's base URL and the token for each new connection (the live route, so a network change is
  * followed); listeners and their connections last until [close], and one found closed is opened again when next asked for.
  */
-class PortForwarder(
+class PortForwarder internal constructor(
     private val client: OkHttpClient,
     private val connect: () -> Pair<HttpUrl, String>,
+    private val startReader: (Runnable) -> Unit,
 ) {
+    constructor(
+        client: OkHttpClient,
+        connect: () -> Pair<HttpUrl, String>,
+    ) : this(
+        client = client,
+        connect = connect,
+        startReader = { task -> Thread(task, "port-pump").apply { isDaemon = true }.start() },
+    )
+
     data class Key(val machineId: String, val port: Int)
 
     private val forwards = ConcurrentHashMap<Key, Forward>()
     private val pumps = ConcurrentHashMap.newKeySet<Pump>()
     private val sockets = client.newBuilder().readTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS).build()
+
+    internal fun activePumpCount(): Int = pumps.size
 
     /** The phone's port for a machine's port, listening from now on. */
     suspend fun localPort(key: Key): Int = withContext(Dispatchers.IO) {
@@ -130,36 +142,50 @@ class PortForwarder(
      * OkHttp's reader thread, so a slow browser holds the reads; bytes from the browser are read only while the
      * socket's send queue is short, so a slow hub holds the browser. Neither side piles up in memory.
      */
-    private inner class Pump(private val conn: Socket, private val request: Request) : WebSocketListener() {
+    internal inner class Pump(private val conn: Socket, private val request: Request) : WebSocketListener() {
         private val done = AtomicBoolean(false)
-        private val localEof = AtomicBoolean(false)
-        private val remoteEof = AtomicBoolean(false)
-        private val output: OutputStream = conn.getOutputStream()
+        internal val localEof = AtomicBoolean(false)
+        internal val remoteEof = AtomicBoolean(false)
+        @Volatile private var output: OutputStream? = null
         @Volatile private var socket: WebSocket? = null
         @Volatile private var halfClose = false
 
         fun start() {
             conn.tcpNoDelay = true
+            output = conn.getOutputStream()
             pumps += this
             socket = sockets.newWebSocket(request, this)
+        }
+
+        internal fun registerForTest() {
+            pumps += this
         }
 
         fun cancel() { val _ = runCatching { socket?.cancel() }; finish() }
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (done.get()) {
+                webSocket.cancel()
+                return
+            }
             halfClose = response.header("Sec-WebSocket-Protocol")
                 ?.trim()
                 ?.equals(HALF_CLOSE_SUBPROTOCOL, ignoreCase = true) == true
-            Thread({ readLocal(webSocket, conn.getInputStream()) }, "port-pump").apply { isDaemon = true }.start()
+            startReader(Runnable { readLocal(webSocket) })
         }
 
-        private fun readLocal(ws: WebSocket, input: InputStream) {
+        private fun readLocal(ws: WebSocket) {
+            if (done.get()) return
             val buffer = ByteArray(CHUNK)
             var sawEof = false
             var failed = false
             try {
+                // Resolve getInputStream() inside the protected try block so an early abort closing conn
+                // cannot escape as an uncaught SocketException on the reader thread.
+                val input: InputStream = conn.getInputStream()
                 while (!done.get()) {
                     while (ws.queueSize() > MAX_QUEUED && !done.get()) Thread.sleep(5)
+                    if (done.get()) return
                     val n = input.read(buffer)
                     if (n < 0) {
                         sawEof = true
@@ -182,14 +208,13 @@ class PortForwarder(
                 return
             }
             if (!sawEof || failed) {
-                ws.cancel()
-                finish()
+                abort(ws)
                 return
             }
             // Negotiated half-close (#9418): notify upstream of local write-EOF and keep the WebSocket open
             // until the reverse direction finishes delivering its response and sends its own EOF.
             if (!ws.send(HALF_CLOSE_EOF_MESSAGE)) {
-                finish()
+                abort(ws)
                 return
             }
             localEof.set(true)
@@ -201,35 +226,48 @@ class PortForwarder(
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             if (halfClose && remoteEof.get()) {
-                webSocket.cancel()
-                finish()
+                abort(webSocket)
                 return
             }
-            write(webSocket) { bytes.write(output) }
+            write(webSocket) { bytes.write(it) }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (!halfClose) {
-                write(webSocket) { output.write(text.toByteArray()) }
+                write(webSocket) { it.write(text.toByteArray()) }
                 return
             }
-            if (!isHalfCloseEof(text)) {
-                webSocket.cancel()
+            if (!isHalfCloseEof(text) || remoteEof.get()) {
+                // Protocol violation: invalid control frame, oversized frame, or duplicate EOF aborts immediately.
+                abort(webSocket)
+                return
+            }
+            try {
+                conn.shutdownOutput()
+            } catch (_: IOException) {
+                abort(webSocket)
+                return
+            }
+            remoteEof.set(true)
+            if (localEof.get()) {
+                val _ = webSocket.close(1000, null)
                 finish()
-                return
-            }
-            if (!remoteEof.get()) {
-                val _ = runCatching { conn.shutdownOutput() }
-                remoteEof.set(true)
-                if (localEof.get()) {
-                    val _ = webSocket.close(1000, null)
-                    finish()
-                }
             }
         }
 
-        private inline fun write(webSocket: WebSocket, block: () -> Unit) {
-            try { block(); output.flush() } catch (_: IOException) { webSocket.cancel(); finish() }
+        private inline fun write(webSocket: WebSocket, block: (OutputStream) -> Unit) {
+            try {
+                val out = output ?: conn.getOutputStream().also { output = it }
+                block(out)
+                out.flush()
+            } catch (_: IOException) {
+                abort(webSocket)
+            }
+        }
+
+        private fun abort(webSocket: WebSocket) {
+            webSocket.cancel()
+            finish()
         }
 
         // The machine's side ended: what it sent is already written, then the browser sees the end.
@@ -242,7 +280,7 @@ class PortForwarder(
         }
     }
 
-    private companion object {
+    internal companion object {
         val LOOPBACK_V4: InetAddress = InetAddress.getByAddress("localhost", byteArrayOf(127, 0, 0, 1))
         val LOOPBACK_V6: InetAddress = InetAddress.getByAddress("localhost", ByteArray(16).also { it[15] = 1 })
         const val CHUNK = 64 * 1024
@@ -252,8 +290,77 @@ class PortForwarder(
         const val CLOSE_WAIT_NANOS = 1_000_000_000L
         const val HALF_CLOSE_SUBPROTOCOL = "persona-port-halfclose.1"
         const val HALF_CLOSE_EOF_MESSAGE = """{"t":"eof"}"""
+        const val HALF_CLOSE_CONTROL_MAX_BYTES = 256
 
-        private fun isHalfCloseEof(text: String): Boolean =
-            text.filterNot { it.isWhitespace() } == HALF_CLOSE_EOF_MESSAGE
+        /**
+         * Validates the strict single-member JSON object `{"t":"eof"}` within [HALF_CLOSE_CONTROL_MAX_BYTES] UTF-8
+         * bytes (`spec/fixtures/port-halfclose/control_frames.json`), matching the hub's `parsePortControlEOF`.
+         */
+        internal fun isHalfCloseEof(text: String): Boolean {
+            if (text.toByteArray(Charsets.UTF_8).size > HALF_CLOSE_CONTROL_MAX_BYTES) return false
+            val p = StrictControlParser(text)
+            p.skipWs()
+            if (!p.consume('{')) return false
+            p.skipWs()
+            if (p.readString() != "t") return false
+            p.skipWs()
+            if (!p.consume(':')) return false
+            p.skipWs()
+            if (p.readString() != "eof") return false
+            p.skipWs()
+            if (!p.consume('}')) return false
+            p.skipWs()
+            return p.atEnd()
+        }
+
+        private class StrictControlParser(private val s: String) {
+            private var i = 0
+
+            fun atEnd(): Boolean = i == s.length
+
+            fun skipWs() {
+                while (i < s.length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+                    i++
+                }
+            }
+
+            fun consume(ch: Char): Boolean {
+                if (i >= s.length || s[i] != ch) return false
+                i++
+                return true
+            }
+
+            fun readString(): String? {
+                if (!consume('"')) return null
+                val out = StringBuilder()
+                while (i < s.length) {
+                    val c = s[i++]
+                    when {
+                        c == '"' -> return out.toString()
+                        c < ' ' -> return null // RFC 8259 forbids unescaped control characters
+                        c == '\\' -> {
+                            if (i >= s.length) return null
+                            when (val esc = s[i++]) {
+                                '"', '\\', '/' -> out.append(esc)
+                                'b' -> out.append('\b')
+                                'f' -> out.append('\u000C')
+                                'n' -> out.append('\n')
+                                'r' -> out.append('\r')
+                                't' -> out.append('\t')
+                                'u' -> {
+                                    if (i + 4 > s.length) return null
+                                    val code = s.substring(i, i + 4).toIntOrNull(16) ?: return null
+                                    i += 4
+                                    out.append(code.toChar())
+                                }
+                                else -> return null
+                            }
+                        }
+                        else -> out.append(c)
+                    }
+                }
+                return null
+            }
+        }
     }
 }
