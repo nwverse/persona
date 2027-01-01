@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodegraphwire"
 )
 
-// GraphIndexBacking is the minimal Postgres storage port implemented by *db.NodeGraphStore.
+// GraphIndexBacking is the minimal Postgres storage port implemented by *pgstore.Store.
 type GraphIndexBacking interface {
 	GetGraphNode(ctx context.Context, id nodegraphwire.NodeID) (*nodegraphwire.Node, error)
 	ListGraphNodes(ctx context.Context, filter nodegraphwire.NodeFilter) ([]nodegraphwire.Node, error)
@@ -25,7 +25,7 @@ type GraphIndexBacking interface {
 	ListGraphSignals(ctx context.Context, filter nodegraphwire.SignalFilter) ([]nodegraphwire.Signal, error)
 }
 
-// StoreAdapter implements Kernel over a GraphIndexBacking (e.g. *db.NodeGraphStore),
+// StoreAdapter implements Kernel over a GraphIndexBacking (e.g. *pgstore.Store),
 // falling back to MemGraph when backing is nil.
 type StoreAdapter struct {
 	clock   clock.Clock

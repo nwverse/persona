@@ -15,7 +15,8 @@ func BenchmarkLookAtAnOpenChat(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			j := benchJournal()
 			br := benchBridge(b, j)
-			br.local, br.peer, br.orcaOf = &watchLocal{}, rpc.New("o", io.Discard), map[string]string{openedID: pagedID}
+			w := &watchLocal{}
+			br.book, br.runtime, br.peer, br.orcaOf = w, w, rpc.New("o", io.Discard), map[string]string{openedID: pagedID}
 			o := br.opened(b.Context(), openedID, orcaWatchParams{}, func() {})
 			j.Write("tool:last", called("last", "shell", `{"command":"make"}`, "running"))
 			br.look(b.Context(), o, time.Now())

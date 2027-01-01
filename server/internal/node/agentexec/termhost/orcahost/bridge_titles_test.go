@@ -57,26 +57,21 @@ func (l *bookBridgeLocal) PublishBotHomes(*orcahost.BotHomes) {}
 func (l *bookBridgeLocal) BotsChanged(ofBots map[string]proto.BotRef) {
 	l.book.OfBots(ofBots, func() { l.told.Add(1) })
 }
-func (l *bookBridgeLocal) Preview(s string) string                { return s }
-func (l *bookBridgeLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
-func (l *bookBridgeLocal) Pictures(paths []string) (out []proto.Image) {
-	for _, p := range paths {
-		out = append(out, proto.Image{Mime: "image/png", Data: p})
-	}
-	return out
-}
-func (l *bookBridgeLocal) ToolSummary(string, json.RawMessage) string {
-	return ""
-}
-func (l *bookBridgeLocal) ReadonlyStartUnsupported() error { return nil }
-func (l *bookBridgeLocal) PicturePreview(img *proto.Image, _ int) (*proto.Image, error) {
-	return img, nil
-}
-func (l *bookBridgeLocal) RealPath(p string) string { return p }
-func (l *bookBridgeLocal) LauncherModelLimit() int  { return 200 }
 func (l *bookBridgeLocal) Watched(string) bool      { return false }
-func (l *bookBridgeLocal) StartPrefix() string      { return orca.StartPrefix }
 func (l *bookBridgeLocal) StartID(id string) string { return id }
+
+func (l *bookBridgeLocal) deps() orcahost.BridgeDeps {
+	return orcahost.WithImagesForTest(
+		orcahost.NewBridgeDeps(l, l, func(img *proto.Image, _ int) (*proto.Image, error) { return img, nil }),
+		func([]proto.Image) ([]string, error) { return nil, nil },
+		func(paths []string) (out []proto.Image) {
+			for _, p := range paths {
+				out = append(out, proto.Image{Mime: "image/png", Data: p})
+			}
+			return out
+		},
+	)
+}
 
 func waitUntil(t *testing.T, desc string, cond func() bool) {
 	t.Helper()
@@ -266,7 +261,7 @@ func TestOrcaBotChatTitlesDoNotCollide(t *testing.T) {
 	hostDone := make(chan error, 1)
 	go func() { hostDone <- hostPeer.Serve(ctx, hostConn) }()
 
-	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeConn, &bookBridgeLocal{book: orca.OpenBook("")}, t.Logf)
+	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeConn, (&bookBridgeLocal{book: orca.OpenBook("")}).deps(), t.Logf)
 	bridgeDone := make(chan error, 1)
 	go func() {
 		bridgeDone <- bridge.Run(ctx, "test", "inst", 30*time.Millisecond, 30*time.Millisecond, 50*time.Millisecond)
@@ -483,7 +478,7 @@ func TestOrcaBotChatMarksFollowResetRenameAndStop(t *testing.T) {
 	}
 	hostDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { hostDone <- hostPeer.Serve(ctx, hostConn) }()
-	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeConn, &bookBridgeLocal{book: orca.OpenBook("")}, t.Logf)
+	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeConn, (&bookBridgeLocal{book: orca.OpenBook("")}).deps(), t.Logf)
 	go func() {
 		bridgeDone <- bridge.Run(ctx, "test", "inst", 30*time.Millisecond, 30*time.Millisecond, 50*time.Millisecond)
 	}()

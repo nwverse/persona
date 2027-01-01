@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,6 +152,46 @@ func TestLinkHearsTheNodeOfflineWhenItIs(t *testing.T) {
 		}
 		_ = c.conn.CloseNow()
 		eventually(t, 5*time.Second, "link "+version+" gone", func() bool { return d.cfgMachine("lap").currentLink() == nil })
+	}
+}
+
+// A fresh Link stream can fail while new TCP connections are being lost. The manager retries that handshake inside
+// its existing connect budget instead of marking the path unavailable and waiting for exponential path backoff.
+func TestLinkStreamOpenFailureRetriesWithinHandshake(t *testing.T) {
+	prevPathRetry := pathRetry
+	pathRetry = 10 * time.Second
+	t.Cleanup(func() { pathRetry = prevPathRetry })
+
+	d := newTestDevices(t)
+	n := &residentNode{}
+	d.Configure(devicewire.Config{HubID: "hub-test", HubName: "test", Machines: []json.RawMessage{linkEntry("Laptop")}})
+	m := d.cfgMachine("lap")
+	runMachine(t, m)
+	serve := n.overLink(t, d, "lap")
+	var opens atomic.Int32
+	var firstFailureAt, successAt atomic.Int64
+	open := func(c *testLinkClient, id string) {
+		attempt := opens.Add(1)
+		if attempt <= 2 {
+			if attempt == 1 {
+				firstFailureAt.Store(time.Now().UnixNano())
+			}
+			c.send(t, link.Message{
+				Type: "open_failed", ID: id, Error: "dial tcp: i/o timeout",
+				Retryable: true, RetryAfterMS: 200,
+			})
+			return
+		}
+		successAt.Store(time.Now().UnixNano())
+		serve(c, id)
+	}
+	_, _ = dialTestLinkOpening(t, d, link.Message{Type: "hello", Machine: "lap", Version: "test"}, open)
+	eventually(t, 3*time.Second, "a third stream open", func() bool { return opens.Load() >= 3 })
+	eventually(t, 5*time.Second, "the node comes online over the retried stream", func() bool {
+		return m.snapshot().Online
+	})
+	if elapsed := time.Duration(successAt.Load() - firstFailureAt.Load()); elapsed < 300*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("two transient stream failures took %s, want Retry-After-aware retries in [300ms, 2s]", elapsed)
 	}
 }
 

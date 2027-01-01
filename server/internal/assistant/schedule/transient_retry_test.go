@@ -178,6 +178,7 @@ type transientTestHost struct {
 	readTurn    func(context.Context) bool
 	pushes      []assistantwire.Notification
 	sendUnknown func(error) bool
+	guestN      int
 }
 
 func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, sessions ...proto.Session) (*Component, *transientTestHost, *platformtest.FakeBase) {
@@ -201,11 +202,19 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
 	c.stopping = &h.stopping
 	c.lastTurnFn = h.LastTurnItems
+	c.sendUnknownFn = h.SendUnknown
 	c.sched.Loaded = true
 	// Cleanup is outside the bubble, so it can only cancel as a backstop. Each test also waits inside its bubble.
 	t.Cleanup(stopWatchers)
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	return c, h, base
+}
+
+func (h *transientTestHost) NewGuestSessionID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.guestN++
+	return fmt.Sprintf("guest-%d", h.guestN)
 }
 
 func (h *transientTestHost) RunCtx() context.Context {

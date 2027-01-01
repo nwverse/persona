@@ -49,7 +49,7 @@ func newKBCheckpointHarness(t *testing.T) *kbCheckpointHarness {
 		Extension: b.Extension, StorageID: b.StorageID, InstalledAt: b.InstalledAt.Format(time.RFC3339Nano),
 	}
 	h := &kbCheckpointHarness{t: t, s: s, f: f, data: data, e: e, b: b, caller: caller}
-	f.daySent = func(p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+	f.daySentFn = func(p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 		h.asked = append(h.asked, p)
 		msgs, _, _, err := e.Day(string(p.ID), p.Day)
 		if err != nil {
@@ -259,8 +259,8 @@ func TestKBProviderMarkerPages(t *testing.T) {
 	if got := checkpoint(); got.Approval != cp.Approval || got.Read != 17 || got.Written != 12 {
 		t.Fatalf("progress changed the approval or lost legacy counters: %+v", got)
 	}
-	ledger := h.f.daySent
-	h.f.daySent = func(p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+	ledger := h.f.daySentFn
+	h.f.daySentFn = func(p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 		result, err := ledger(p)
 		result.Messages = nil
 		for n := 1; n <= 101; n++ {
@@ -316,8 +316,8 @@ func TestKBProviderRechecksMarkerAccessAfterLedger(t *testing.T) {
 				t.Fatal(err)
 			}
 			approval := out.(wire.KBImportCheckpointResult).Approval
-			ledger := h.f.daySent
-			h.f.daySent = func(p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+			ledger := h.f.daySentFn
+			h.f.daySentFn = func(p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 				result, err := ledger(p)
 				switch change {
 				case "importer removed":

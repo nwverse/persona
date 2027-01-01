@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -166,7 +165,9 @@ func newServiceOnST(t testing.TB, f *hubST, st platform.Store) *Component {
 	l4.models = models.New(mh)
 	// As the root's withSettings (fake_test.go): the fake hub's launchers are each taken as opted in.
 	l4.models.AllowAllDiscovered(true)
-	c.host = &hostST{tagsTestHost: &tagsTestHost{l4}, f: f}
+	hst := &hostST{tagsTestHost: &tagsTestHost{l4}, f: f}
+	c.host = hst
+	c.inventory = hst.skillInventory
 	c.ScheduleRoutes()
 	return c
 }
@@ -266,20 +267,14 @@ func (h *hostST) SkillOwner() string { return assistantwire.AssistantID }
 
 func (h *hostST) SignalScheduledTodoSaveFailed(Task, ScheduleRun, string) {}
 
-// SkillCatalogFor is the root's skillCatalogFor: its tool inventory's SkillCatalog (tooltelemetry), over the
-// Service's machines and calls, and the assistant's directory on a machine (assistantCwd), which is none on a machine
-// that has not reported its home, as none of the hub's here has. What else the root gives the inventory (guests, the
-// profile, a send's model, the request's language, pinned skills, the write boundary) it reads only for a
-// conversation's own catalog or for its other routes, which no test here reaches: nil, so one that does panics.
-func (h *hostST) SkillCatalogFor(ctx context.Context, machine, sid string, params map[string]any) (assistantskills.Catalog, error) {
+func (h *hostST) skillInventory() tooltelemetry.Inventory {
 	assistantCwd := func(d assistantwire.Device) string {
 		if d.Home != "" {
 			panic("hostST: no answer for the assistant's directory on " + d.ID + " (the root's assistantCwd)")
 		}
 		return ""
 	}
-	inv := tooltelemetry.NewInventory(h.Device, h.Session, assistantCwd, nil, h.Call, nil, nil, nil, nil, h.SkillOwner, nil)
-	return inv.SkillCatalog(ctx, machine, sid, params)
+	return tooltelemetry.NewInventory(h.Device, h.Session, assistantCwd, nil, h.Call, nil, nil, nil, nil, h.SkillOwner, nil)
 }
 
 // modelsHostST is the models component's Host as the root's Service answered it (kernel/assembly/models.go's modelsHost) for
@@ -315,10 +310,9 @@ func (h *modelsHostST) TaskTierCandidates(ctx context.Context, tier, machine str
 
 // A tier pick with one candidate reads that candidate's cached headroom (#31225), which asks the three below.
 
-// GatewayPool is the root's gatewayPool (gateway_quota_wait.go) with no admission group or managed channel saved, as in
-// every test here: no launcher draws on a gateway's quota pool.
-func (h *modelsHostST) GatewayPool(context.Context, string) (models.GatewayQuotaPool, bool) {
-	return models.GatewayQuotaPool{}, false
+// AdmissionLauncherGroups is the root's admissionLauncherGroups with no admission setting saved: no groups, gate on.
+func (h *modelsHostST) AdmissionLauncherGroups(context.Context) ([]models.LauncherGroup, bool) {
+	return nil, true
 }
 
 // HistoryTimeout is the root's historyTimeout (fleet_ix.go), which its TestMain does not shorten.

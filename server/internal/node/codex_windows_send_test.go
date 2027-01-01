@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -46,7 +48,7 @@ func withCodexWindowsPaste(t *testing.T, n *Node, on bool) {
 	t.Helper()
 	oldGap := orcaSubmitGap
 	orcaSubmitGap = time.Millisecond
-	n.codexPaste = codexstart.PasteTiming{Waits: on, ShowBase: 300 * time.Millisecond, PerRune: 2 * time.Millisecond}
+	n.composerInput = codexdialog.NewInput(codexstart.PasteTiming{Waits: on, ShowBase: 300 * time.Millisecond, PerRune: 2 * time.Millisecond})
 	t.Cleanup(func() { orcaSubmitGap = oldGap })
 }
 
@@ -90,12 +92,12 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 			if tc.enter {
 				want = append(want, "\r")
 			}
-			oldStep, oldPoll, oldConfirm := codexStep, codexPoll, codexConfirm
-			codexStep, codexPoll, codexConfirm = 5*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
+			oldStep, oldPoll, oldConfirm := codexdialog.Step, codexdialog.Poll, codexdialog.Confirm
+			codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = 5*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
 			if tc.submitted {
-				codexConfirm = 5 * time.Second // a confirmed send returns as soon as the box clears
+				codexdialog.Confirm = 5 * time.Second // a confirmed send returns as soon as the box clears
 			}
-			t.Cleanup(func() { codexStep, codexPoll, codexConfirm = oldStep, oldPoll, oldConfirm })
+			t.Cleanup(func() { codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = oldStep, oldPoll, oldConfirm })
 
 			n, _, o, procs, home := orcaNode(t)
 			withCodexWindowsPaste(t, n, tc.windows)

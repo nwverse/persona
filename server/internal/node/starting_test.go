@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -245,7 +247,7 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	empty("a Codex thread an app-server has loaded", thread)
 
 	// A Codex waiting row long open, which no host refresh has registered again yet; once it left its pane, gone.
-	row := codexWaitID()
+	row := codexask.WaitID()
 	recordtest.Put(n.state, row, recordtest.Row{Pane: "w1:p1", Launcher: "codex", Cwd: home, StartedAt: long})
 	empty("a Codex waiting row", row)
 	n.state.DetachPane(row)

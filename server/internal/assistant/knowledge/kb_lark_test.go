@@ -136,9 +136,9 @@ func TestKBLarkMinutesFailureIsLoggedOnly(t *testing.T) {
 // round goes on.
 func TestKBLarkMinutesWithoutTheLarkModule(t *testing.T) {
 	f := newFakeHub()
+	f.modules = moduleswitch.Off("lark")
 	s := newKBService(t, f)
 	e := kbEng(t, s)
-	f.modules = moduleswitch.Off("lark")
 	bin, stub := stubLark(t, `{"ok":true,"data":{"items":[],"has_more":false}}`, false)
 	f.hello.KB.LarkMinutes = &assistantwire.KBLarkMinutes{Enabled: true, Binary: bin, IntervalMinutes: 1}
 

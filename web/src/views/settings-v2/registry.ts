@@ -130,6 +130,87 @@ export const V2_EXTRA_SEARCH: readonly {
   { category: "automation", anchor: "admission", labelKey: "settings-admission.title", keywordsKey: "settings-admission.search_keywords" },
   { category: "automation", integrationSub: "admission", anchor: "admission-global", labelKey: "settings-admission.section_global", keywordsKey: "settings-admission.search_keywords" },
   { category: "automation", integrationSub: "admission", anchor: "admission-per-machine", labelKey: "settings-admission.section_machines_override", keywordsKey: "settings-admission.search_keywords" },
+  {
+    category: "safety",
+    anchor: "permission-presets",
+    labelKey: "settings-agent-permissions.presets_title",
+    keywordsKey: "settings-agent-permissions.presets_hint",
+    extraKeywordKeys: [
+      "settings-agent-permissions.preset_strict_control",
+      "settings-agent-permissions.preset_developer_velocity",
+      "settings-agent-permissions.preset_full_custody",
+    ],
+  },
+  {
+    category: "safety",
+    anchor: "permission-presets",
+    labelKey: "settings-agent-permissions.preset_strict_control",
+    keywordsKey: "settings-agent-permissions.preset_strict_control_desc",
+  },
+  {
+    category: "safety",
+    anchor: "permission-presets",
+    labelKey: "settings-agent-permissions.preset_developer_velocity",
+    keywordsKey: "settings-agent-permissions.preset_developer_velocity_desc",
+  },
+  {
+    category: "safety",
+    anchor: "permission-presets",
+    labelKey: "settings-agent-permissions.preset_full_custody",
+    keywordsKey: "settings-agent-permissions.preset_full_custody_desc",
+  },
+  {
+    category: "safety",
+    anchor: "workspace-device",
+    labelKey: "settings-agent-permissions.workspace_title",
+    keywordsKey: "settings-agent-permissions.workspace_hint",
+    extraKeywordKeys: [
+      "settings-agent-permissions.workspace_ask_every_time",
+      "settings-agent-permissions.workspace_auto_edit",
+      "settings-agent-permissions.workspace_full_access",
+      "settings-agent-permissions.confirm_high_risk",
+    ],
+  },
+  {
+    category: "safety",
+    anchor: "outward-personal",
+    labelKey: "settings-agent-permissions.personal_title",
+    keywordsKey: "settings-agent-permissions.personal_hint",
+    extraKeywordKeys: [
+      "settings-agent-permissions.personal_money_spending",
+      "settings-agent-permissions.personal_health_privacy",
+      "settings-agent-permissions.personal_speaking_as_owner",
+    ],
+  },
+  {
+    category: "safety",
+    anchor: "credentials-sovereignty",
+    labelKey: "settings-agent-permissions.credentials_title",
+    keywordsKey: "settings-agent-permissions.credentials_hint",
+    extraKeywordKeys: [
+      "settings-agent-permissions.credential_passwords_login",
+      "settings-agent-permissions.credential_second_factor",
+      "settings-agent-permissions.credential_device_physical_lock",
+      "settings-agent-permissions.credential_policy_settings_mutation",
+    ],
+  },
+  {
+    category: "safety",
+    anchor: "trigger-trust",
+    labelKey: "settings-agent-permissions.trigger_title",
+    keywordsKey: "settings-agent-permissions.trigger_hint",
+    extraKeywordKeys: [
+      "settings-agent-permissions.trigger_owner_direct",
+      "settings-agent-permissions.trigger_automation_rules",
+      "settings-agent-permissions.trigger_external_input",
+    ],
+  },
+  {
+    category: "safety",
+    anchor: "permission-boundaries",
+    labelKey: "settings-agent-permissions.boundaries_title",
+    keywordsKey: "settings-agent-permissions.boundary_copy_settings",
+  },
 ];
 
 export interface SearchV2Options {

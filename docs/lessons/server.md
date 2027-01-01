@@ -3013,7 +3013,8 @@ Explicit `docker.io` references use the same `registry-1.docker.io` API endpoint
 Hub self-update downloaded node binaries only for machines whose platforms were known at that moment. Later-added machines, or never-connected machines with empty os / arch during update, had platforms absent from downloads.
 The release manifest is read only during self-update, with no later fallback: `nodeBinary` in `internal/devices` searches only local `~/.persona/bin/nodes/`, returning
 "hub has no personad for `<os>/<arch>`" if absent; repeated Redeploy fails. If an old platform binary remains from the previous release, it sends that old version and mismatch persists.
-Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
+The first fix downloaded every platform in the release manifest. Since the manager fetches a missing platform from the release itself (`internal/devices/packages.go`), self-update downloads only
+the deployed platforms again (#52680), and sets aside the builds of an earlier update that it does not replace: that second half of the failure does not go away with the fallback.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
 
 The same applies to independent assistants in Web development builds (#30851). A live connection list misses
@@ -4492,3 +4493,11 @@ rejects as a reused id — escaped earlier unit tests because the node side and 
 fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
 store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
 not drop the timestamp before the runtime hears its answer.
+
+## A dump that outlives its writer pause shares the database with a starting manager (#52587)
+
+`pg_dump` holds `ACCESS SHARE` on every table until it finishes. Once the development backup exported after writers
+resumed, the assistant started during the dump and crash-looped: `InstallHealthAuthorityGuards` ran `DROP TRIGGER IF EXISTS`
+on every start, which needs `ACCESS EXCLUSIVE` even with nothing to drop. Use `CREATE OR REPLACE TRIGGER`, and look up a
+name before dropping it. `TestManagerStartsWhileADumpHoldsItsTables` runs the startup with every table held. The reverse also
+bites: a queued exclusive lock blocks the dump behind it, so bound the dump's lock wait.

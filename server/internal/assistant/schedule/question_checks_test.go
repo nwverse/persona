@@ -109,7 +109,7 @@ func TestScheduledQuestionOriginAndLegacyKey(t *testing.T) {
 	c.host = source
 	task := Task{ID: "job", Title: "Patrol", Prompt: "Check", Enabled: true, Repeat: RepeatInterval, RunMachineID: "mac", RunSessionID: "chat", Tier: "standard", promptRunID: "run-one"}
 	c.sched.Tasks = []Task{task}
-	c.noteRunRound("mac", "chat", task.ID, task.GrantBasis(), task.promptRunID, now)
+	c.noteRunRound("mac", "chat", task.ID, task.ConfigBasis(), task.promptRunID, now)
 	key := c.OpenTaskStateDraftFor(task.ID, task.promptRunID)
 	open := settlementPrompt(task, key, now)
 	source.page = proto.TurnOriginPage{Items: makeCappedAssistantTail(), TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &open, UserItems: []proto.Item{open}}}

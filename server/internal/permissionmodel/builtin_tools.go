@@ -64,6 +64,8 @@ var builtinReadToolNames = []string{
 	"a2a_read",
 	"a2a_sessions",
 	"agent_autoname_receipt",
+	"agent_browser_look",
+	"agent_browser_machines",
 	"agent_read",
 	"agents_list",
 	"ask_persona",

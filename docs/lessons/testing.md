@@ -266,6 +266,11 @@
 
 - When most of a web test file fails with an empty host and React logs `overlapping act() calls`, fix the first case that timed out, not the blank ones (2026-12-15, #32679). Vitest moves on after a timeout but leaves the case's body running. Its pending `await act(…)` overlaps the next case's, and React 19 keeps the act scope in module-level state (`actScopeDepth`, `actQueue`): after the overlap the depth never returns to 0, so no later render in the file is flushed. On Windows, `Machines.test` failed 33 of 36 cases with `expected '' to contain …` behind one case that opened the computer page and six lazy tool panels cold (7–39 s alone with the limit lifted). Load such chunks in a `beforeAll` with its own budget. Import the modules the cases open rather than calling `loadPages()` when the file's graph registers far more pages than they need (155 there).
 
+- Random web shard failures had two causes, told apart by how long the failing case took (2027-01-01, #52631).
+  - **About 15 s (`Test timed out in 15000ms`): the whole shard paused.** No worker finished a test for 10 to 48 seconds, while a test that loaded nothing kept its normal speed. The host's ext4 journal was full, and every call that had to write waited in `__jbd2_log_wait_for_space`, with no CPU throttling. Two kinds of call do that in a test run. One creates a file or folder: Vitest's `forks` pool makes a temporary file for each module, and each new worker made the compile cache's folder. The other is **the first read of a file since checkout**: under `relatime` Linux then updates its access time, which is a write. In a probe on the shards, creating a file and a first read both took up to 48 s, while in the same pauses a repeated read, or a first read with `O_NOATIME`, never took more than 21 ms. So `readFileSync` of a small JSON file alone can time a test out. Look for a gap in the log's timestamps before blaming the test that timed out. `Timeout terminating … worker` in the log is the same pause: a process waiting for the disk cannot be killed until the wait ends.
+  - **Milliseconds, or 1 s in `vi.waitFor`: the test raced the first load of a lazy part.** It passes when another file in the shard loaded that part earlier. Shards are balanced by file size, so an unrelated edit can take that file away, and the test then fails run after run. Delaying only the modules first requested after the tests began reproduced each of these failures with CI's own message; slowing the CPU often did not. Import the lazy parts a file's cases draw in `beforeAll(..., 60_000)`. For the sidebar, `beforeAll(loadSidebarParts, 60_000)` (`web/src/test/sidebar-parts.ts`) loads the parts it draws.
+  - A preload can show what a test relied on. In `ChatView.draft-refusal`, the first `textarea` on the page was the composer's only until the waiting card's chunk arrived. Name the element the test means.
+
 - When a web test fakes first-screen deadlines, leave Node's `setImmediate` on the real clock because React's async `act` caches it on first use and can keep waiting on the old fake clock after timer restoration.
 
 - Keep startup test fixtures scoped to the import they hold (#24776). A held diagnostics import can start the real reporter during teardown. Tests that observe requests while the language catalog loads can use a no-op diagnostics module. Diagnostics handoff tests keep their own held import.
@@ -820,6 +825,18 @@ An offline link check needs the same fake resolver as the Go fixture. The node b
 than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
 result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
 lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
+
+## Keep an ordinary message distinct from a failed native call (#52502)
+
+An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
+assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
+Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
+
+## Stream a large projection batch into Node (#52648)
+
+A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
+`readFileSync(0)` reader failed with `EAGAIN` between writes. Read the complete batch with
+`await json(process.stdin)` from `node:stream/consumers`, then compare the result count as well as every row.
 
 ## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
 

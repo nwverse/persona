@@ -142,7 +142,7 @@ func TestOrcaAdoptedRunIsGuarded(t *testing.T) {
 			}
 			wantLine := "cd -- " + shellQuote(orcaCwd) + " && claude\r"
 			if h.onWindows() {
-				wantLine = (&testLocal{}).DirectoryCommand(orcaCwd, "claude") + "\r"
+				wantLine = windowsDirectoryCommand(orcaCwd, "claude") + "\r"
 			}
 			if w := o.Writes(); len(w) != want || want == 1 && w[0].Text != wantLine {
 				t.Fatalf("typed %v, want %q", w, wantLine)

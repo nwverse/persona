@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround/askroundwire"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +14,7 @@ import (
 )
 
 // ErrInteractionIDReused means an interaction ID names a different occurrence.
-var ErrInteractionIDReused = errors.New("interaction id belongs to a different occurrence")
+var ErrInteractionIDReused = askroundwire.ErrInteractionIDReused
 
 // Recorder reads durable interaction occurrences.
 type Recorder interface {
@@ -21,20 +22,7 @@ type Recorder interface {
 }
 
 // SameOccurrence distinguishes a resumed card from a later operation whose runtime reused its ID.
-func SameOccurrence(a, b proto.Interaction) bool {
-	if a.ID != b.ID || a.MachineID != b.MachineID || a.SessionID != b.SessionID {
-		return false
-	}
-	if a.Detachable || b.Detachable {
-		if !a.Detachable || !b.Detachable {
-			return false
-		}
-		af, aerr := commandgate.Fingerprint(a)
-		bf, berr := commandgate.Fingerprint(b)
-		return aerr == nil && berr == nil && af == bf
-	}
-	return !a.CreatedAt.IsZero() && a.CreatedAt.Equal(b.CreatedAt)
-}
+func SameOccurrence(a, b proto.Interaction) bool { return commandgate.SameOccurrence(a, b) }
 
 // SameDurableOccurrence is the strict-finalization counterpart. Zero timestamps are equal for legacy tombstones.
 func SameDurableOccurrence(a, b proto.Interaction) bool {

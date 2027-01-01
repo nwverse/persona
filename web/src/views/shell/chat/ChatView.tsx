@@ -114,7 +114,7 @@ import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent, U
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
 import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
-import { REPIN_AT_BOTTOM, REPIN_NEAR, anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
+import { REPIN_AT_BOTTOM, anchoredScroll, decideEmbeddedResizeSettle, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
 import {
   EARLIER_REACH,
   canAutoLoadEarlier,
@@ -1997,12 +1997,28 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       if (scrollMode.current === "landing_target" && !atEnd.current) scrollMode.current = "reading";
     }, ms);
   }, []);
+  const anchor = useRef<(ScrollAnchor & { el: Element; quiet: number }) | null>(null);
+  const unfoldResume = useRef(0);
+  const resizeWasAtEnd = useRef(false);
+  const clearDisclosureAnchor = useCallback((keepResizeOrigin?: boolean) => {
+    clearTimeout(unfoldResume.current);
+    unfoldResume.current = 0;
+    if (!keepResizeOrigin) resizeWasAtEnd.current = false;
+    if (anchor.current) {
+      clearTimeout(anchor.current.quiet);
+      anchor.current = null;
+    }
+    if (scrollMode.current === "disclosure_anchored") {
+      scrollMode.current = atEnd.current ? "following" : "reading";
+    }
+  }, []);
   const land = useCallback((row: Element | Range, at: number) => {
+    clearDisclosureAnchor();
     clearTimeout(landing.current?.quiet);
     landing.current = { row, at, quiet: 0 };
     if (!atEnd.current) scrollMode.current = "landing_target";
     holdLanding(1200);
-  }, [holdLanding]);
+  }, [clearDisclosureAnchor, holdLanding]);
   const lit = useRef<{ el: HTMLElement; timer: number; lineId?: string } | null>(null);
   const unlight = useCallback(() => {
     if (!lit.current) return;
@@ -2032,21 +2048,20 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const navigation = useRef(0);
   const pendingTarget = useRef<string>(undefined);
   const railRead = useRef<AbortController | null>(null);
-  const anchor = useRef<(ScrollAnchor & { el: Element; quiet: number }) | null>(null);
-  const unfoldResume = useRef(0);
-  const resizeWasAtEnd = useRef(false);
-  const clearDisclosureAnchor = useCallback(() => {
-    clearTimeout(unfoldResume.current);
-    unfoldResume.current = 0;
-    resizeWasAtEnd.current = false;
-    if (anchor.current) {
-      clearTimeout(anchor.current.quiet);
-      anchor.current = null;
-    }
-    if (scrollMode.current === "disclosure_anchored") {
-      scrollMode.current = atEnd.current ? "following" : "reading";
-    }
-  }, []);
+  const hasActiveNavigation = useCallback(
+    () =>
+      Boolean(
+        gliding.current ||
+          landing.current ||
+          railRead.current ||
+          pendingTarget.current ||
+          jumping.current ||
+          kept.current.place ||
+          scrollMode.current === "jumping_to_end" ||
+          scrollMode.current === "landing_target",
+      ),
+    [],
+  );
   // Keep a return position once per conversation opening. A direct message or source link takes priority.
   const sessionKey = `${mid}/${sid}`;
   const directionKey = isNonMainAssistant && !embedded && !chrome
@@ -2337,6 +2352,24 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       captureReadingAnchor(scroller.current);
     }
   }, [captureReadingAnchor, clearDisclosureAnchor]);
+  const settleResizeAnchor = useCallback(
+    (sc: HTMLElement, readerMoved: boolean) => {
+      const hadAtEnd = resizeWasAtEnd.current;
+      clearDisclosureAnchor();
+      if (atEnd.current) return;
+      const outcome = decideEmbeddedResizeSettle(
+        hadAtEnd,
+        readerMoved,
+        sc.scrollHeight - sc.scrollTop - sc.clientHeight,
+        hasActiveNavigation(),
+      );
+      if (outcome) {
+        if (outcome === 2) resizeWasAtEnd.current = !readerMoved;
+        follow(outcome === 1);
+      }
+    },
+    [clearDisclosureAnchor, follow, hasActiveNavigation],
+  );
   useLayoutEffect(() => {
     if (!withdrawnQueuedIds?.length) return;
     settleMessageWithdrawn(mid, sid, withdrawnQueuedIds);
@@ -2619,11 +2652,12 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       moved = true;
       const isPointerDown = e.type === "pointerdown";
       const scrollbarHit = isPointerDown && isScrollbarPointerEvent(sc, e as PointerEvent);
-      const wasAnchoredFromEnd = resizeWasAtEnd.current;
-      clearDisclosureAnchor();
-      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      const keepOrigin = isPointerDown && !scrollbarHit;
+      const wasAnchoredFromEnd = Boolean(anchor.current) && resizeWasAtEnd.current;
+      clearDisclosureAnchor(keepOrigin);
       if (wasAnchoredFromEnd && !atEnd.current) {
-        follow(gap <= REPIN_NEAR && isPointerDown && !scrollbarHit);
+        const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+        follow(gap <= REPIN_AT_BOTTOM && keepOrigin);
       }
       if (!isPointerDown || scrollbarHit) {
         clearKeptPlace();
@@ -2678,16 +2712,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     const onHtmlCardResize = (e: Event) => {
       // Never disturb an active or pending message navigation (rail/search fetch, target landing,
       // jump-to-bottom glide, or remembered reading-place restore) when an embedded card resizes.
-      if (
-        gliding.current ||
-        landing.current ||
-        railRead.current ||
-        pendingTarget.current ||
-        jumping.current ||
-        kept.current.place ||
-        scrollMode.current === "jumping_to_end" ||
-        scrollMode.current === "landing_target"
-      ) {
+      if (hasActiveNavigation()) {
         return;
       }
       const target = e.target instanceof Element ? e.target : null;
@@ -2709,7 +2734,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       scrollMode.current = "disclosure_anchored";
       captureReadingAnchor(sc);
       moved = false;
-      clearTimeout(anchor.current?.quiet);
       const a = {
         el: card,
         edge: "top" as const,
@@ -2717,29 +2741,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         follow: false,
         quiet: 0,
       };
-      const settleAnchor = (checkMoved: boolean) => {
-        const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-        if (!followsAfterUnfold({ wasAtEnd: true, readerMoved: checkMoved && moved, gap })) {
-          resizeWasAtEnd.current = false;
-          follow(false);
-          return;
-        }
-        clearDisclosureAnchor();
-        follow(true);
-        setScrollTop(sc, sc.scrollHeight);
-      };
       a.quiet = window.setTimeout(() => {
-        if (anchor.current === a) {
-          const hadAtEnd = resizeWasAtEnd.current;
-          clearDisclosureAnchor();
-          if (hadAtEnd) settleAnchor(true);
-        }
+        if (anchor.current === a) settleResizeAnchor(sc, moved);
       }, 1000);
       anchor.current = a;
       unfoldResume.current = window.setTimeout(() => {
         unfoldResume.current = 0;
-        if (!was) return;
-        settleAnchor(true);
+        if (anchor.current === a && resizeWasAtEnd.current) settleResizeAnchor(sc, moved);
       }, UNFOLD_PAUSE);
     };
     sc.addEventListener("click", onClick, true);
@@ -2751,7 +2759,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       sc.removeEventListener("persona:html-card-resize", onHtmlCardResize);
       for (const ev of ["wheel", "touchstart", "keydown", "pointerdown"]) sc.removeEventListener(ev, readerMoves);
     };
-  }, [follow, scrollEl, stopGlide, captureReadingAnchor, setScrollTop, cancelNavigation, clearDisclosureAnchor, clearKeptPlace]);
+  }, [follow, scrollEl, stopGlide, captureReadingAnchor, setScrollTop, cancelNavigation, clearDisclosureAnchor, clearKeptPlace, hasActiveNavigation, settleResizeAnchor]);
 
   // content that grows by itself (images loading, a live group's steps) keeps the end in view; a held row stays put.
   // A ResizeObserver runs after layout and before paint, so the offset moves in the same frame as the height. The view
@@ -2793,23 +2801,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       if (Math.abs(next.scrollTop - sc.scrollTop) >= 0.5) moveView(sc, next.scrollTop);
       clearTimeout(a.quiet);
       a.quiet = window.setTimeout(() => {
-        if (anchor.current === a) {
-          clearTimeout(a.quiet);
-          anchor.current = null;
-          const hadAtEnd = resizeWasAtEnd.current;
-          resizeWasAtEnd.current = false;
-          if (hadAtEnd && !atEnd.current) {
-            const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-            if (gap <= REPIN_NEAR) {
-              follow(true);
-              setScrollTop(sc, sc.scrollHeight);
-            } else {
-              follow(false);
-            }
-          } else if (scrollMode.current === "disclosure_anchored") {
-            scrollMode.current = atEnd.current ? "following" : "reading";
-          }
-        }
+        if (anchor.current === a) settleResizeAnchor(sc, false);
       }, 600);
       return;
     }
@@ -2824,7 +2816,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       const shift = shiftAbove(changes, viewTop);
       if (shift) moveView(sc, sc.scrollTop + shift);
     }
-  }, [follow, holdLanding, landCarried, moveView, restoreReadingAnchor, setScrollTop, sessionKey]);
+  }, [holdLanding, landCarried, moveView, restoreReadingAnchor, setScrollTop, sessionKey, settleResizeAnchor]);
   const [topOverlayEl, setTopOverlayEl] = useState<HTMLDivElement | null>(null);
   const autoEarlierCountRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
@@ -3135,6 +3127,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     // Away from the top by the reader's own hand, the automatic pages may fill again; the scroll that keeps the
     // reader's place after an earlier page lands goes past `EARLIER_REACH` too, and re-armed them forever (#36511).
     const byReader = dragging.current || touchScrolling.current || Date.now() - readerScrolledAt.current < READER_SCROLL_MS;
+    if (byReader && delta < 0) resizeWasAtEnd.current = false;
     if (byReader && el.scrollTop >= EARLIER_REACH && autoEarlierCountRef.current > 0) autoEarlierCountRef.current = 0;
     loadEarlierNearTop(byReader && delta < 0);
   };
@@ -5232,6 +5225,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     beginSeek: () => {
       const sc = scroller.current;
       if (sc) {
+        clearDisclosureAnchor();
         follow(false);
         scrollMode.current = "landing_target";
       }
@@ -5278,7 +5272,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         if (railRead.current === ctl) railRead.current = null;
       }
     },
-  }), [ctx.scope, follow, lightRow, land, openArchivedBranch, mid, sid, openWindow]);
+  }), [clearDisclosureAnchor, ctx.scope, follow, lightRow, land, openArchivedBranch, mid, sid, openWindow]);
   // the work the hub folded, fetched for the search while it is open inside lazy ChatSearch (#6281)
   const searchFoldSession = useMemo(() => ({ mid, sid, history: tr.history }), [mid, sid, tr.history]);
   const goTo = useCallback((hit: ChatSearchHit, fold?: Item) => {

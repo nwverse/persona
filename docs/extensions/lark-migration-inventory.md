@@ -284,7 +284,7 @@ the node's confirmation path for suspected outbound writes.
 
 | Step | Site | Entries | Responsibility |
 | --- | --- | --- | --- |
-| A-L02 | larkgate/gate.go | New, Gate.CLIBypassSafe, Gate.CLIBotOutbound | Adapt the classifier for the node and limit the bot exception to exact IM send and reply shortcuts. |
+| A-L02 | larkgate/gate.go | New, Gate.Actor, Gate.CLIBypassSafe, Gate.CLIBotOutbound | Adapt the classifier for the node and limit the bot exception to exact IM send and reply shortcuts. |
 | A-L02 | extensions/lark/larkgate/family.go | Classifier.CommandFamily, Classifier.IsMessageSend | Identify a domain and flag broad IM sends. |
 | A-L02 | extensions/lark/larkgate/outbound.go | Classifier.IsOutboundEmit | Cover comments, reactions, edits and other outbound shortcuts. |
 | A-L02 | extensions/lark/larkgate/rules.go | Classifier.CLIRead, Classifier.ClassifyAction, Classifier.CLIBotActor | Classify routes, actor hints and risk for the host. |

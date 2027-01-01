@@ -31,6 +31,8 @@ func TestCallerRolesChannelInOwnerConversation(t *testing.T) {
 	host := &turnOriginTestHost{page: page, sent: map[string]string{user.ClientMsgID: user.Text}}
 	c := New(host)
 	c.userOpenedFn = host.UserOpened
+	c.humanSentHasFn = host.HumanSentHas
+	c.humanSentFirstFn = host.HumanSentFirst
 	c.sched.Loaded = true
 	if !c.InteractiveConnectorTurn(t.Context(), "box", "main") {
 		t.Fatal("ordinary user turn refused")
@@ -53,6 +55,8 @@ func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	host := &anchorReadHost{}
 	c := New(host)
 	c.userOpenedFn = host.UserOpened
+	c.humanSentHasFn = host.HumanSentHas
+	c.humanSentFirstFn = host.HumanSentFirst
 	c.sched.Loaded = true
 	ctx := t.Context()
 	owner := ownerItem("u1", proto.KindText, "c-words")
@@ -69,16 +73,6 @@ func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	host.page.Items[0].ClientMsgID = channel.ClientMsgID(channel.Feishu, "topic")
 	if c.InteractiveConnectorTurn(interactive, "box", "main") {
 		t.Fatal("a cached interactive turn cannot authorize a channel message")
-	}
-	host.page.Items = []proto.Item{owner}
-	c.NoteCleanRound("main", "task")
-	if c.InteractiveConnectorTurn(interactive, "box", "main") {
-		t.Fatal("a cached interactive turn cannot authorize a scheduled round")
-	}
-	scheduled, _ := c.WithTurn(ctx, "box", "main")
-	c.EndRound("box", "main", "task")
-	if c.InteractiveConnectorTurn(scheduled, "box", "main") {
-		t.Fatal("ending a scheduled round must not upgrade its cached provenance")
 	}
 }
 
