@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -53,8 +55,8 @@ func TestRuntimeWorkspaceRename(t *testing.T) {
 		t.Fatalf("renamed a workspace Paseo does not list: %v", err)
 	}
 	// coded, so the hub words it in the reader's language (rpc-errors.space_gone)
-	if _, err := request(t, r.n, "space.rename", map[string]any{"workspace_id": "w1", "name": "x"}); err == nil || rpcCode(err) != "space_gone" {
-		t.Fatalf("renamed a space no engine lists: %v (code %q)", err, rpcCode(err))
+	if _, err := request(t, r.n, "space.rename", map[string]any{"workspace_id": "w1", "name": "x"}); err == nil || runtimeextras.RPCCode(err) != "space_gone" {
+		t.Fatalf("renamed a space no engine lists: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 	if len(r.rt.got("workspace.rename")) != calls {
 		t.Fatal("an unknown id reached the runtime")
@@ -349,14 +351,14 @@ func TestRuntimeAgentWorktreeRemove(t *testing.T) {
 	}
 	// Another session still in the workspace: the archive would end it.
 	r.tellSessions(t, map[string]any{"session_id": "paseo-other", "status": "idle", "workspace_id": id})
-	if _, err := remove(map[string]any{}); rpcCode(err) != "worktree_in_use" {
+	if _, err := remove(map[string]any{}); runtimeextras.RPCCode(err) != "worktree_in_use" {
 		t.Fatalf("with another session in it: %v", err)
 	}
 	r.tellSessions(t, map[string]any{"session_id": "paseo-other", "status": "offline", "workspace_id": id})
 	r.n.mu.Lock()
 	seedLiveAgents(r.n, map[string]host.Agent{"herdr-1": {Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: tree}})
 	r.n.mu.Unlock()
-	if _, err := remove(map[string]any{}); rpcCode(err) != "worktree_in_use" {
+	if _, err := remove(map[string]any{}); runtimeextras.RPCCode(err) != "worktree_in_use" {
 		t.Fatalf("with a herdr Agent in the folder: %v", err)
 	}
 	r.n.mu.Lock()
@@ -365,7 +367,7 @@ func TestRuntimeAgentWorktreeRemove(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tree, "draft.txt"), []byte("draft\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := remove(map[string]any{}); rpcCode(err) != "worktree_dirty" {
+	if _, err := remove(map[string]any{}); runtimeextras.RPCCode(err) != "worktree_dirty" {
 		t.Fatalf("changes without force: %v", err)
 	}
 	if len(r.rt.got("workspace.archive")) != 0 {
@@ -394,7 +396,7 @@ func TestRuntimeAgentWorktreeRemove(t *testing.T) {
 // A closed Agent's worktree Paseo does not remove is never called removed: Paseo's refusal in its own words, no answer
 // in time said in the user's language, and an archive that kept the folder said as such.
 func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
-	r := runtimeRepoNode(t)
+	r := runtimeRepoNodeTimed(t, runtimeowner.NewTiming().WithRemoveWait(time.Second))
 	r.manageAnswers(t, nil)
 	added, err := request(t, r.n, "worktree.add", map[string]any{"cwd": r.repo, "name_hint": "Fix it"})
 	if err != nil {
@@ -415,7 +417,7 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	remove := func(what, want string) {
 		t.Helper()
 		res, err := request(t, r.n, "worktree.remove", map[string]any{"path": tree, "kind": "paseo", "locale": "en"})
-		if rpcCode(err) != "worktree_failed" || !strings.Contains(err.Error(), want) || res["removed"] == true {
+		if runtimeextras.RPCCode(err) != "worktree_failed" || !strings.Contains(err.Error(), want) || res["removed"] == true {
 			t.Fatalf("%s: %v %v", what, res, err)
 		}
 		if _, err := os.Stat(tree); err != nil {
@@ -427,7 +429,6 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	})
 	remove("refused", "Paseo could not archive it")
 
-	r.n.runtimes.removeWait = time.Second
 	// no answer until the test ends (or after 4 s, so that a node that never gives up fails the test rather than hangs)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
@@ -443,7 +444,6 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("no answer took %s", took)
 	}
-	r.n.runtimes.removeWait = 0
 
 	archive(func() (any, error) { return map[string]any{"archived_at": "2026-11-12T00:00:00.000Z"}, nil }) // the folder left
 	remove("folder kept", "archived the workspace but kept its folder")
@@ -465,8 +465,8 @@ func TestRuntimeRemoveWaitsAsLongAsTheBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if wait := time.Duration(ms) * time.Millisecond; runtimeRemoveDeadline < wait || runtimeRemoveDeadline != runtimeWorktreeDeadline {
-		t.Fatalf("worktree.remove gives the runtime %s, the bridge waits %s for the archive (a delete: %s)", runtimeRemoveDeadline, wait, runtimeWorktreeDeadline)
+	if wait := time.Duration(ms) * time.Millisecond; runtimeowner.RemoveDeadline < wait || runtimeowner.RemoveDeadline != runtimeWorktreeDeadline {
+		t.Fatalf("worktree.remove gives the runtime %s, the bridge waits %s for the archive (a delete: %s)", runtimeowner.RemoveDeadline, wait, runtimeWorktreeDeadline)
 	}
 }
 

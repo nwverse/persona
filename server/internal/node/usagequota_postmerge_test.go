@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -49,11 +50,8 @@ exec agy --remote-agent --project research-1 "$@"
 // connection's locked report snapshot.
 func TestRuntimeHostUsageWindowsWiring(t *testing.T) {
 	n, _ := testNode(t)
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready = true
-	h.hello.Runtime = "agy"
-	saidHello(h)
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "agy"})
 	host := &RuntimeHost{reg: n.runtimes}
 	host.hub.Bind(n)
 

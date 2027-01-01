@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,7 +91,7 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			h.machineTrustLoop(loopCtx)
+			h.machineTrust().Run(loopCtx, h.expiryPermit, h.retryMachineAssignments)
 		}()
 		defer func() {
 			cancel()
@@ -106,15 +107,15 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 			t.Fatal("the second failed read unexpectedly reconciled the machines")
 		}
 
-		synctest.Sleep(trustRetryEvery)
+		synctest.Sleep(trust.RetryEvery)
 		synctest.Wait()
 		for _, key := range []string{"managers.machines", machinesKeptKey} {
 			reads := st.readTimes(key)
 			if len(reads) != 3 {
 				t.Fatalf("%s was read %d times after recovery, want 3", key, len(reads))
 			}
-			if gap := reads[2].Sub(reads[1]); gap != trustRetryEvery {
-				t.Fatalf("%s retry gap = %v, want %v", key, gap, trustRetryEvery)
+			if gap := reads[2].Sub(reads[1]); gap != trust.RetryEvery {
+				t.Fatalf("%s retry gap = %v, want %v", key, gap, trust.RetryEvery)
 			}
 		}
 		if got := h.reg().EntryOwner("moved"); got != "m-0b0b0b" {
@@ -197,7 +198,7 @@ func TestKeptRecoveryRetriesEntriesRead(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			h.machineTrustLoop(loopCtx)
+			h.machineTrust().Run(loopCtx, h.expiryPermit, h.retryMachineAssignments)
 		}()
 		defer func() {
 			cancel()
@@ -221,7 +222,7 @@ func TestKeptRecoveryRetriesEntriesRead(t *testing.T) {
 			t.Fatalf("a write during recovery dropped the saved entry: %+v", got)
 		}
 
-		synctest.Sleep(trustRetryEvery)
+		synctest.Sleep(trust.RetryEvery)
 		synctest.Wait()
 		if got := entries.readCount(); got != 3 {
 			t.Fatalf("entries reads after the trust retry = %d, want 3", got)

@@ -74,6 +74,25 @@ fn c_abi_sidebar_chats_returns_five_empty_arrays_only_on_success() {
 
 #[cfg(not(feature = "release-android"))]
 #[test]
+fn c_abi_fold_summaries_distinguish_empty_runs_from_refusals() {
+    use persona_core::{persona_core_project_fold_changes as changes, persona_core_project_fold_sources as sources};
+    let empty = serde_json::json!({"items": []});
+    assert_eq!(project(changes, &empty), serde_json::json!({"changes": []}));
+    assert_eq!(project(sources, &empty), serde_json::json!({"sources": []}));
+    for invalid in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"items":[{}]}"#,
+        br#"{"items":[],"expected":{}}"#,
+    ] {
+        assert!(call(changes, invalid).is_none());
+        assert!(call(sources, invalid).is_none());
+    }
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
 fn c_abi_triage_distinguishes_an_empty_list_from_an_invalid_snapshot() {
     use persona_core::persona_core_project_triage as triage;
     let input = serde_json::json!({
@@ -116,6 +135,21 @@ fn c_abi_session_search_distinguishes_an_empty_result_from_an_invalid_snapshot()
     }
 }
 
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[test]
+fn c_abi_chat_search_distinguishes_no_fields_from_a_refusal() {
+    use persona_core::persona_core_project_chat_search as search;
+    let input = serde_json::json!({"id":"m", "seq":1, "kind":"image", "role":"user"});
+    assert_eq!(project(search, &input), serde_json::json!({"fields":[], "index":null}));
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(search, invalid).is_none());
+    }
+    let empty = unsafe { search(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
 #[cfg(not(feature = "release-android"))]
 #[test]
 fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
@@ -134,6 +168,154 @@ fn c_abi_inbox_distinguishes_no_items_from_a_refusal() {
     assert!(empty.data.is_null());
     assert_eq!((empty.length, empty.capacity), (0, 0));
     unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_deep_links_keeps_an_unsafe_url_distinct_from_invalid_input() {
+    use persona_core::persona_core_project_deep_links as links;
+    let request =
+        serde_json::json!({"operation":"parse", "url":"persona://open/%252e%252e/todos", "hubs":[], "desktop":true});
+    assert_eq!(
+        project(links, &request),
+        serde_json::json!({"page":null,"reason":"unsafe"})
+    );
+    for bad in [b"".as_slice(), b"\xff", b"{}", br#"{"operation":"parse","hubs":[]}"#] {
+        assert!(call(links, bad).is_none());
+    }
+    let empty = unsafe { links(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_side_fold_distinguishes_no_rows_from_a_refusal() {
+    use persona_core::persona_core_project_side_fold as fold;
+    let empty = serde_json::json!({"sessions":[], "interactions":[]});
+    assert_eq!(
+        project(fold, &empty),
+        serde_json::json!({"fold":{}, "rows":[], "cards":[]})
+    );
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"sessions":[[]],"interactions":[]}"#,
+    ] {
+        assert!(call(fold, bad).is_none());
+    }
+    let refused = unsafe { fold(std::ptr::null(), 0) };
+    assert!(refused.data.is_null());
+    assert_eq!((refused.length, refused.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(refused) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_card_actions_distinguishes_absence_from_a_bad_request() {
+    use persona_core::persona_core_project_card_actions as cards;
+    let request = serde_json::json!({"shape":"decision","facts":{},"expired":false});
+    assert_eq!(project(cards, &request), serde_json::json!({}));
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"shape":"interaction","interaction":[]}"#,
+    ] {
+        assert!(call(cards, bad).is_none());
+    }
+    let empty = unsafe { cards(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+fn assert_replay_refuses_malformed(f: unsafe extern "C" fn(*const u8, usize) -> PersonaCoreBytes) {
+    for bad in [b"".as_slice(), b"\xff", b"[]", br#"{"expected":"public"}"#] {
+        assert!(call(f, bad).is_none());
+    }
+    let empty = unsafe { f(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[test]
+fn c_abi_invalid_link_is_a_successful_projection() {
+    use persona_core::persona_core_project_link_routing as link;
+    assert_eq!(project(link, &serde_json::json!({"url":""})), "invalid");
+    assert_replay_refuses_malformed(link);
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_empty_permission_title_is_a_successful_projection() {
+    use persona_core::persona_core_project_permission_title as title;
+    assert_eq!(project(title, &serde_json::json!({})), serde_json::json!({"key":""}));
+    assert_replay_refuses_malformed(title);
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_distinguishes_empty_views_and_zero_tokens_from_rejection() {
+    use persona_core::{persona_core_project_counts_views as views, persona_core_project_token_count as tokens};
+    use serde_json::json;
+
+    let empty = json!({"given":{"kept":[]}, "when":{"hub":"h", "event":"restarted"}});
+    assert_eq!(project(views, &empty), json!({"kept":[], "totals":{}}));
+    assert_eq!(project(tokens, &json!({"tokens":0})), json!({"text":"0"}));
+    assert_eq!(
+        project(tokens, &json!({"tokens":i64::MIN})),
+        json!({"text":"-9220000T"})
+    );
+    assert!(
+        call(
+            views,
+            br#"{"given":{"kept":[]},"when":{"event":"signedOut","event":"restarted","hub":"h"}}"#
+        )
+        .is_none()
+    );
+    assert!(call(tokens, br#"{"tokens":1,"tokens":2}"#).is_none());
+    for invalid in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]"] {
+        assert!(call(views, invalid).is_none());
+        assert!(call(tokens, invalid).is_none());
+    }
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_empty_labels_false_comparisons_and_plain_files_are_successful_json() {
+    use persona_core::{persona_core_project_file_kinds as files, persona_core_project_model_names as models};
+    use serde_json::json;
+
+    assert_eq!(
+        project(models, &json!({"operation":"display", "id":""})),
+        json!({"name":"", "context":""})
+    );
+    assert_eq!(
+        project(models, &json!({"operation":"compact", "input":"<synthetic>"})),
+        json!("")
+    );
+    assert_eq!(
+        project(models, &json!({"operation":"same", "picked":"", "answered":""})),
+        json!(false)
+    );
+    for name in ["", ".env", "server.key"] {
+        assert_eq!(
+            project(files, &json!({"name":name})),
+            json!({"kind":"other", "color":null})
+        );
+    }
+    for invalid in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]"] {
+        assert!(call(models, invalid).is_none());
+        assert!(call(files, invalid).is_none());
+    }
+    assert!(call(models, br#"{"operation":"compact","input":"one","input":"two"}"#).is_none());
+    assert!(call(files, br#"{"name":"one","name":"two"}"#).is_none());
 }
 
 #[test]

@@ -237,19 +237,21 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		Speed: a.Speed, Capability: a.Capability,
 		Tier: a.Tier, Branch: a.Worktree.Branch, Title: clip(oneLine(a.Prompt), 100),
 	}
-	callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, session)
-	launch.CallerCeiling, launch.CallerCeilingSource = callerCeiling, callerCeilingSource
 	var resolved assistantwire.ResolvedLaunchWire
 	var fit models.StartAgent
 	var refused error
 	if !s.a2aHop.DispatchRetry(sctx, source, string(a.MessageID)) {
-		var rerr error
+		draft := assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability}
+		caller, bc, rerr := s.deriveLaunch(ctx, machine, session, "dispatch_start", args, &draft)
+		if rerr != nil {
+			return "", fmt.Errorf("%w; nothing was started", rerr)
+		}
+		launch.CallerCeiling, launch.CallerCeilingSource = caller.Ceiling, caller.CeilingSource
 		resolved, _, rerr = s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-			Draft:   assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability},
+			Draft:   draft,
 			DraftFn: launchadapt.DraftFromDispatchStart, EntryPoint: "dispatch_start", Target: &am, RequireCompatibleEffort: true,
-			OutAgent:               &fit,
-			Caller:                 assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, ParentMachine: machine, ParentSession: session, Outbound: "allowed"},
-			IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: s.callerRestrictions(ctx, s.canonical(machine), session) == (callerRestrictions{}),
+			OutAgent: &fit,
+			Caller:   caller, IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
 		})
 		if rerr != nil {
 			var re *rpc.Error
@@ -259,15 +261,16 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 				refused = fmt.Errorf("%w; nothing was started", rerr)
 			}
 		} else {
+			resolved.BoundaryConstraints, resolved.PlanThen, resolved.ReadonlyMode = bc, draft.PlanThen, ""
 			launch.Resolved = &resolved
 		}
 	}
-	tracker, existing, err := s.admitDispatchA2A(sctx, source, s.canonical(am.ID), string(a.MessageID), a.Prompt, launch, now, refused, dispatchlimit.SurfaceDispatch)
+	tracker, existing, err := s.a2aHop.AdmitDispatch(sctx, source, s.canonical(am.ID), string(a.MessageID), a.Prompt, launch, now, refused, dispatchlimit.SurfaceDispatch)
 	if err != nil {
 		return "", err
 	}
 	if existing {
-		return dispatchA2AResult(tracker.Task, fmt.Sprintf("Task %s on %s: %s.", tracker.Task.TargetSession, am.Name, dispatchA2AStatus(tracker.Task))), nil
+		return s.a2aHop.DispatchResult(ctx, tracker.Task, fmt.Sprintf("Task %s on %s: %s.", tracker.Task.TargetSession, am.Name, a2ahop.DispatchStatus(tracker.Task))), nil
 	}
 	var started proto.Session
 	attempted := false
@@ -280,7 +283,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		if startErr == nil {
 			startErr = resultErr
 		}
-		s.finishDispatchA2A(sctx, tracker, started, attempted, startErr)
+		s.a2aHop.FinishDispatch(sctx, tracker, started, attempted, startErr)
 	}()
 	from := prompts.DispatchTask{Prompt: a.Prompt, Autonomous: s.autonomousOrchestration(ctx)}
 	if fm, ok := s.machineByName(ctx, machine); ok {
@@ -299,10 +302,6 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		resolved = *launch.Resolved
 	}
 	s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
-	if resolved.Capability != "readonly" && resolved.Sources.Capability != "explicit" && dispatchcap.Covers(callerCeiling, "full") {
-		delete(params, "permission_mode")
-		dispatchAllowAll(sctx, s, am, cmp.Or(resolved.LegacyLauncher, a.Launcher), params)
-	}
 	if tracker != nil {
 		task := tracker.Task
 		first := task.Events[0]
@@ -359,9 +358,10 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		}
 		return "", fmt.Errorf("the start on %s failed: %w", am.Name, startErr)
 	}
+	note += " " + dispatchcap.LaunchReceipt(resolved, started.PermissionMode)
 	started.Cwd = cmp.Or(started.Cwd, a.Cwd)
 	s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), started.SessionID, ct, now)
-	s.finishDispatchA2A(sctx, tracker, started, true, nil)
+	s.a2aHop.FinishDispatch(sctx, tracker, started, true, nil)
 	finished = true
 	title = s.nameStartedAgent(sctx, am.ID, started, title)
 	s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, started, title, a.Prompt))
@@ -388,7 +388,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 // dispatchState checks the computer before its session. Only a listed done or idle session is known to have stopped.
 func (s *Service) dispatchState(ctx context.Context, t dispatchTask, now time.Time) string {
 	if t.a2a != nil {
-		return dispatchA2AStatus(t.a2a)
+		return a2ahop.DispatchStatus(t.a2a)
 	}
 	computer := s.computerState(t.Machine)
 	switch computer.state {
@@ -466,7 +466,7 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 	t := found[0]
 	wait := min(time.Duration(max(a.WaitSeconds, 0))*time.Second, dispatchWaitMost)
 	if t.a2a != nil {
-		return s.readDispatchA2A(ctx, a2ahop.Ref{machine, session}, t.a2a, wait)
+		return s.a2aHop.ReadDispatch(ctx, a2ahop.Ref{machine, session}, t.a2a, wait, dispatchPoll)
 	}
 	state := s.dispatchState(ctx, t, time.Now())
 	for deadline := time.Now().Add(wait); state == "working" && time.Now().Before(deadline); {
@@ -590,12 +590,7 @@ func (s *Service) superviseDispatched(ctx context.Context, am Device, c proto.Se
 	return todo.ID
 }
 
-// dispatchAllowAll starts a dispatched Agent, a supervised task's (superviseDispatched), in Allow all as agent_start
-// and a planned task start theirs (launcher_fit.go allowAll; docs/assistant/unified-entry.md "Permissions": Claude-family
-// launchers always start in bypassPermissions): without it a Claude Code child took its computer's default mode and
-// stopped at its first tool approval. A mode Model configuration's agent.new binding names stays. The launcher is only
-// looked up here: the start keeps the one it was given, and a launcher fitLauncher would refuse or replace, or one it
-// cannot tell, keeps the computer's default.
+// dispatchAllowAll applies only to task successors. The three child launch paths inherit the calling session.
 func dispatchAllowAll(ctx context.Context, s *Service, am Device, launcher string, params map[string]any) {
 	if mode, _ := params["permission_mode"].(string); mode != "" {
 		return

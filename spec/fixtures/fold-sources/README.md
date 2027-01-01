@@ -31,3 +31,4 @@ in order, each `{"url", "title"?}`.
 
 - `server/internal/transcript/fold_sources_test.go` (`go test ./internal/transcript/ -run FoldSources`)
 - `web/src/lib/turn-sources.test.ts` (`npx vitest run src/lib/turn-sources.test.ts`)
+- [Native replay](../../../native/app-core/README.md#transcript-fold-summaries-52259): Rust, C11, host JNI and the ArkTS host check all 11 cases in [manifest order](../../../native/app-core/tests/fold_summary_manifest.json).

@@ -24,6 +24,17 @@ GUARD.loader.exec_module(guard)
 
 
 class AndroidPackageReportTests(unittest.TestCase):
+    def test_release_dependency_graph_excludes_host_idna(self):
+        # Match the packaged library and notices, not the dev/test feature union.
+        for target in ('aarch64-linux-android', 'x86_64-linux-android'):
+            command = ['cargo', 'tree', '--locked', '--offline', '-p', 'persona-core-ffi',
+                       '--target', target, '-e', 'normal,build', '--prefix', 'none',
+                       '--no-default-features', '--features', 'release-android']
+            tree = subprocess.check_output(command, cwd=ROOT / 'native/app-core', text=True, timeout=60)
+            packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+            self.assertIn('persona-core', packages)
+            self.assertNotIn('idna', packages, target)
+
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -87,9 +98,26 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectTriage', 'persona_core_project_triage',
                                'Java_persona_core_rustcore_NativeBridge_projectSidebarChats',
                                'persona_core_project_sidebar_chats',
+                               'Java_persona_core_rustcore_NativeBridge_projectFoldChanges',
+                               'persona_core_project_fold_changes',
+                               'Java_persona_core_rustcore_NativeBridge_projectFoldSources',
+                               'persona_core_project_fold_sources',
+                               'Java_persona_core_rustcore_NativeBridge_projectBackgroundFold',
+                               'persona_core_project_background_fold',
                                'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
                                'persona_core_project_session_search',
-                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox'):
+                               'Java_persona_core_rustcore_NativeBridge_projectChatSearch',
+                               'persona_core_project_chat_search',
+                               'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox',
+                               'Java_persona_core_rustcore_NativeBridge_projectDeepLinks', 'persona_core_project_deep_links',
+                               'Java_persona_core_rustcore_NativeBridge_projectSideFold', 'persona_core_project_side_fold',
+                               'Java_persona_core_rustcore_NativeBridge_projectCardActions', 'persona_core_project_card_actions',
+                               'Java_persona_core_rustcore_NativeBridge_projectLinkRouting', 'persona_core_project_link_routing',
+                               'Java_persona_core_rustcore_NativeBridge_projectPermissionTitle', 'persona_core_project_permission_title',
+                               'Java_persona_core_rustcore_NativeBridge_projectModelNames', 'persona_core_project_model_names',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileKinds', 'persona_core_project_file_kinds',
+                               'Java_persona_core_rustcore_NativeBridge_projectCountsViews', 'persona_core_project_counts_views',
+                               'Java_persona_core_rustcore_NativeBridge_projectTokenCount', 'persona_core_project_token_count'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)

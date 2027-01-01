@@ -819,6 +819,7 @@ class Connector:
         # History may wait on the network independently of sends. Authentication
         # transitions take both locks in this order so no call spans two logins.
         self._history_lock = threading.RLock()
+        self._next_doc_request = 0.0
         self._restore_cancel = threading.Event()
         self.messaging = False
         self._account_id = ""
@@ -846,6 +847,7 @@ class Connector:
         # command sent during a disconnect window still counts as new for the catch-up path.
         self._signed_in_at = 0.0
         self._reaction_failure = None
+        self._unpushed_backoff = {}
         self._recent_history = {}
         self._unreachable = False
         self._last_event = 0.0
@@ -1640,7 +1642,10 @@ class Connector:
                     return
                 if chat.get("kind") == "group":
                     self._record_mute(chat["id"], info)
-                self._fetch_gap(chat["id"], info, generation=generation)
+                if self._fetch_gap(chat["id"], info, generation=generation) and chat.get("kind") == "group":
+                    note_fn = getattr(self.store, "note_unpushed_checked", None)
+                    if note_fn:
+                        note_fn([(chat["id"], time.time(), int(info.get("last_position") or 0))])
             except Exception as e:
                 self._log("catching up failed: %s" % type(e).__name__)
 
@@ -1664,12 +1669,15 @@ class Connector:
         if valid_chats:
             self.store.upsert_feed_chats(valid_chats, now)
         behind = []
+        checked_unpushed = []
         for item in valid_chats:
             if self._catch_stop.is_set() or not self._generation_active(generation):
                 return
             last_pos = int(item.get("last_position") or 0)
             known = self.store.newest_position(item["id"])
             if last_pos <= known:
+                if item.get("kind") == "group" and known > 0:
+                    checked_unpushed.append((item["id"], now, max(last_pos, known)))
                 continue
             unread = int(item.get("unread") or 0)
             wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats)
@@ -1689,6 +1697,13 @@ class Connector:
                     self._ingest_catch_up_message(m, generation=generation)
             except Exception as e:
                 self._log("fetching a gap failed: %s" % type(e).__name__)
+            else:
+                if item.get("kind") == "group":
+                    checked_unpushed.append((item["id"], now, last_pos))
+        if checked_unpushed and not self._catch_stop.is_set() and self._generation_active(generation):
+            note_fn = getattr(self.store, "note_unpushed_checked", None)
+            if note_fn:
+                note_fn(checked_unpushed)
         # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
         # last, and never for a chat that was behind: one whose gap is still open would look complete ever after.
         gaps = {item["id"] for item, _, _ in behind}
@@ -1703,14 +1718,17 @@ class Connector:
     def _fetch_gap(self, chat, info, generation=None):
         """Fetches what the store lacks of a chat up to the newest position its chat info reports, the newest
         CATCH_UP_MESSAGES at most. A chat the store has nothing of is left alone: its history is not backfilled."""
-        newest = (info or {}).get("last_position") or 0
+        if self._catch_stop.is_set() or not self._generation_active(generation):
+            return False
+        newest = int((info or {}).get("last_position") or 0)
         known = self.store.newest_position(chat)
-        if known and newest > known:
+        if known > 0 and newest > known:
             first = max(known + 1, newest - CATCH_UP_MESSAGES + 1)
             for m in self.backend.history(chat, list(range(first, newest + 1))):
                 if self._catch_stop.is_set() or not self._generation_active(generation):
-                    return
+                    return False
                 self._ingest_catch_up_message(m, generation=generation)
+        return not self._catch_stop.is_set() and self._generation_active(generation)
 
     def _fetch_unpushed(self, chat, info, generation=None):
         """Closes the gap of a group whose chat info the mute refresh just read. The long connection does not deliver
@@ -1718,9 +1736,10 @@ class Connector:
         on a reconnect over the CATCH_UP_CHATS newest chats, so such a message never reached the store. The refresh
         already holds the newest position, so this costs a request only when something is missing."""
         try:
-            self._fetch_gap(chat, info, generation=generation)
+            return bool(self._fetch_gap(chat, info, generation=generation))
         except Exception as e:
             self._log("fetching unpushed messages failed: %s" % type(e).__name__)
+            return False
 
     def _ingest_catch_up_message(self, m, generation=None):
         """Store one message fetched by feed sync, gap pull or unpushed recovery, and hand over a fresh own /agent
@@ -4519,7 +4538,7 @@ class Connector:
             self.store.mute_chat(chat_id, mute, time.time() if now is None else now)
 
     def _refresh_mutes(self, chats, now=None):
-        """Refreshes stale or unknown group mute states in one bounded batch (or per-chat fallback)."""
+        """Refreshes stale or unknown group mute states and recovers unpushed group messages in one bounded batch."""
         if not self._signed_in or not chats:
             return
         now = time.time() if now is None else now
@@ -4528,7 +4547,8 @@ class Connector:
                 return
             with self._lock:
                 generation = self._account_gen
-            due, seen = [], set()
+                backoff = dict(self._unpushed_backoff)
+            candidates, seen = [], set()
             for chat in chats:
                 if not chat:
                     continue
@@ -4537,44 +4557,138 @@ class Connector:
                     continue
                 seen.add(cid)
                 row = self.store.chat(cid)
-                if row is None or row.get("kind") != "group":
+                if row is None or row.get("kind") != "group" or self._is_excluded(cid, "group"):
                     continue
-                if now - (row.get("checked_at") or 0) >= MUTE_REFRESH_SECONDS:
-                    due.append(row)
+                candidates.append(row)
+            if not candidates:
+                return
+            newest_fn = getattr(self.store, "newest_positions", None)
+            if newest_fn:
+                known_by_chat = newest_fn([r["id"] for r in candidates])
+            elif hasattr(self.store, "newest_position"):
+                known_by_chat = {r["id"]: self.store.newest_position(r["id"]) for r in candidates}
+            else:
+                known_by_chat = {}
+
+            due = []
+            for row in candidates:
+                cid = row["id"]
+                mute_at = float(row.get("checked_at") or 0)
+                unpushed_at = float(row.get("unpushed_checked_at") or 0)
+                known = int(known_by_chat.get(cid) or 0)
+                last_pos = int(row.get("last_position") or 0)
+                checked_pos = int(row.get("unpushed_checked_pos") or 0)
+
+                mute_due = now - mute_at >= MUTE_REFRESH_SECONDS
+                unpushed_due = known > 0 and (now - unpushed_at >= MUTE_REFRESH_SECONDS)
+                lag_due = (
+                    known > 0
+                    and last_pos > known
+                    and last_pos > checked_pos
+                    and now >= backoff.get(cid, 0)
+                )
+                if not (mute_due or unpushed_due or lag_due):
+                    continue
+                if mute_due and unpushed_due:
+                    stale_at = min(mute_at, unpushed_at)
+                elif unpushed_due or lag_due:
+                    stale_at = unpushed_at
+                else:
+                    stale_at = mute_at
+                due.append((row, lag_due, stale_at))
             if not due:
                 return
-            # Unknown states first, then longest-unchecked, breaking ties by newest activity.
-            due.sort(key=lambda r: (r.get("mute") != "unknown", r.get("checked_at") or 0, -(r.get("last_at") or 0)))
-            target_ids = [r["id"] for r in due[:MUTE_REFRESH_MOST]]
+            # Unknown states first, then known unpushed gaps, then longest-unchecked, breaking ties by newest activity.
+            due.sort(key=lambda item: (
+                item[0].get("mute") != "unknown",
+                not item[1],
+                item[2],
+                -(item[0].get("last_at") or 0),
+            ))
+            targets = [item[0] for item in due[:MUTE_REFRESH_MOST]]
+            target_ids = [r["id"] for r in targets]
+            local_last = {r["id"]: int(r.get("last_position") or 0) for r in targets}
+            note_fn = getattr(self.store, "note_unpushed_checked", None)
+
+            def set_backoff(cid):
+                with self._lock:
+                    if self._session_is(generation):
+                        self._unpushed_backoff[cid] = now + MUTE_REFRESH_SECONDS
+
+            def clear_backoff(cid):
+                with self._lock:
+                    if self._session_is(generation):
+                        self._unpushed_backoff.pop(cid, None)
+
             batch_lookup = getattr(self.backend, "chat_infos", None)
             if batch_lookup:
                 try:
                     infos = batch_lookup(target_ids) or {}
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
+                    if not self._generation_active(generation):
+                        return
                     for cid in target_ids:
+                        set_backoff(cid)
                         self.store.mute_chat(cid, "unknown", now)
                     return
+                if not self._generation_active(generation):
+                    return
+                checked_rows = []
                 for cid in target_ids:
-                    mute = (infos.get(cid) or {}).get("mute") or "unknown"
+                    if not self._generation_active(generation):
+                        break
+                    raw_info = infos.get(cid)
+                    info_dict = raw_info if isinstance(raw_info, dict) else {}
+                    mute = info_dict.get("mute") or "unknown"
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                     self.store.mute_chat(cid, mute, now)
-                    self._fetch_unpushed(cid, infos.get(cid), generation=generation)
+                    remote_pos = int(info_dict.get("last_position") or 0)
+                    target_pos = max(local_last.get(cid, 0), remote_pos)
+                    fetch_info = dict(info_dict, last_position=target_pos) if target_pos > remote_pos else raw_info
+                    if self._fetch_unpushed(cid, fetch_info, generation=generation):
+                        clear_backoff(cid)
+                        checked_rows.append((cid, now, target_pos))
+                    elif self._generation_active(generation):
+                        set_backoff(cid)
+                if checked_rows and note_fn and self._generation_active(generation):
+                    note_fn(checked_rows)
                 return
+
+            checked_rows = []
             for cid in target_ids:
+                if not self._generation_active(generation):
+                    break
                 # A failed check is unknown for this cycle and backs off until the next refresh window.
                 mute = "unknown"
                 info = None
+                lookup_ok = False
                 try:
                     info = self.backend.chat_info(cid) or {}
+                    lookup_ok = True
                     mute = info.get("mute") or "unknown"
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
+                if not self._generation_active(generation):
+                    break
                 self.store.mute_chat(cid, mute, now)
-                self._fetch_unpushed(cid, info, generation=generation)
+                if not lookup_ok:
+                    set_backoff(cid)
+                    continue
+                info_dict = info if isinstance(info, dict) else {}
+                remote_pos = int(info_dict.get("last_position") or 0)
+                target_pos = max(local_last.get(cid, 0), remote_pos)
+                fetch_info = dict(info_dict, last_position=target_pos) if target_pos > remote_pos else info
+                if self._fetch_unpushed(cid, fetch_info, generation=generation):
+                    clear_backoff(cid)
+                    checked_rows.append((cid, now, target_pos))
+                elif self._generation_active(generation):
+                    set_backoff(cid)
+            if checked_rows and note_fn and self._generation_active(generation):
+                note_fn(checked_rows)
 
     def _next_prune_wait(self):
         now = time.time()
@@ -7120,11 +7234,85 @@ class Connector:
 
     # items (docs / wiki / calendar discovery for Persona knowledge base)
 
+    def _collect_doc_bodies(self, candidates, generation, account, forgotten):
+        from . import docs
+
+        def active():
+            return self._generation_active(generation, account) and self.store.forgotten() == forgotten
+
+        def before_request():
+            time.sleep(max(0, self._next_doc_request - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._generation_active(generation, account):
+                raise TimeoutError
+            self._next_doc_request = time.monotonic() + 0.3
+            return remaining
+
+        if not candidates or not account or not self._history_lock.acquire(blocking=False):
+            return active()
+        guard = docs.collection_guard.set(before_request)
+        try:
+            end = time.monotonic() + 5
+            versions = {}
+            left = 4
+            # Rotate even after errors so inaccessible hits cannot starve the rest.
+            cursor = "doc_cursor:" + hashlib.sha256(account.encode()).hexdigest()
+            start = _parse_int(self.store.get_meta(cursor)) % (len(candidates) or 1)
+            for index, (entry, updated) in enumerate(candidates[start:] + candidates[:start], start):
+                if not left or max(time.monotonic(), self._next_doc_request) >= end:
+                    break
+                if not active():
+                    return False
+                try:
+                    link = docs.parse_doc_url(entry.get("url"))
+                    if link["token"] != entry["id"]:
+                        continue
+                    key = "doc_version:" + hashlib.sha256((account + ":" + entry["id"]).encode()).hexdigest()
+                    if float(self.store.get_meta(key, "-1")) >= updated:
+                        continue
+                    self.store.set_meta(cursor, index + 1)
+                    left -= 1
+                    deadline = min(end, time.monotonic() + 4)
+                    raw = self.read_document(link["url"])
+                    if not (raw.get("authority") or {}).get("copy", True):
+                        continue
+                    body = docs.to_markdown(raw, include_title=False, include_image_urls=False)
+                    partial = raw.get("partial") or len(body) > 100_000
+                    body = body[:100_000]
+                    data = body.encode()
+                    if data:
+                        entry.update(content=body, body_hash=hashlib.sha256(data).hexdigest(),
+                                     body_bytes=len(data), body_state="truncated" if partial else "complete",
+                                     body_fetched_at=rfc3339(time.time()))
+                    versions[key] = updated
+                except docs.DocError as exc:
+                    if exc.status == 429:
+                        self._next_doc_request = time.monotonic() + 60
+                        break
+                    if exc.status == 401:
+                        break
+                except Exception as exc:
+                    self._log("collecting doc body failed: %s" % type(exc).__name__)
+            # A discarded batch must leave all its versions eligible for the next poll.
+            if not active():
+                return False
+            for key, updated in versions.items():
+                try:
+                    self.store.set_meta(key, updated)
+                except Exception as exc:
+                    self._log("saving doc version failed: %s" % type(exc).__name__)
+            return True
+        finally:
+            docs.collection_guard.reset(guard)
+            self._history_lock.release()
+
     def items_list(self, _):
         """Return recent Feishu cloud docs, Wiki and calendar items for Persona's knowledge base."""
         if not self._signed_in:
             return {"items": []}
-        items = []
+        generation, me = self._account_gen, self._account_id
+        forgotten = self.store.forgotten()
+        items, candidates = [], []
         search_fn = getattr(self.backend, "search_docs", None)
         if search_fn:
             try:
@@ -7132,7 +7320,6 @@ class Connector:
             except Exception as e:
                 self._log("listing doc items failed: %s" % type(e).__name__)
                 res = {}
-            me = str(self._account_id or "")
             seen = set()
             for h in res.get("hits") or []:
                 token = str(h.get("token") or "").strip()
@@ -7159,10 +7346,14 @@ class Connector:
                 if signals:
                     entry["signals"] = signals
                 items.append(entry)
+                if h.get("doc_type", "doc") in ("doc", "docx", "wiki"):
+                    candidates.append((entry, _parse_float(h.get("update_at"))))
         try:
             items.extend(self._calendar_items())
         except Exception as e:
             self._log("listing calendar items failed: %s" % type(e).__name__)
+        if not self._collect_doc_bodies(candidates, generation, me, forgotten):
+            return {"items": []}
         return {"items": items}
 
     def _calendar_items(self):
@@ -7291,6 +7482,7 @@ class Connector:
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
+            self._unpushed_backoff.clear()
             if clear_reactions:
                 self.store.clear_owner_reactions()
 

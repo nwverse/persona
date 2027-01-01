@@ -4,16 +4,18 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,39 +33,94 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 			} else {
 				fixtureSource(n.codexPool, remoteRaw, codexdaemon.NewSource(n.codexHome(), remoteRaw, ""))
 			}
-			for _, tc := range []struct {
-				name  string
-				cause proto.StopCause
-				saved bool
-			}{
-				{"no saved state", proto.StopUnknown, false},
-				{"completed", proto.StopTaskCompleted, true},
-				{"idle", proto.StopIdle, true},
-				{"restart", proto.StopRestart, true},
-				{"user", proto.StopUser, true},
-				{"unknown", proto.StopUnknown, true},
-				{"unsupported", "future-cause", true},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					if tc.saved {
-						recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StopCause: tc.cause})
-					}
-					info, err := n.sessionInfo(t.Context(), remoteRaw)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if got, present := info["stop_cause"]; !present || got != tc.cause {
-						t.Fatalf("stop_cause=%v present=%v, want saved %q", got, present, tc.cause)
-					}
-					if source == "history unavailable" && info["history_unavailable"] != true {
-						t.Fatalf("did not exercise missing-history reply: %v", info)
-					}
-					if got := n.stopCause(remoteRaw); got != tc.cause {
-						t.Fatalf("info changed saved provenance: %q", got)
-					}
-				})
-			}
+			codexapptest.CheckSavedStopCauses(t, n.state, remoteRaw, n.home, source == "history unavailable", n.sessionInfo, n.stopCause)
 		})
+	}
+}
+
+func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome string, archived bool) codexapptest.StopVetoEnv {
+	if n.runtimes == nil {
+		n.useRuntimeHost(&RuntimeHost{reg: newRuntimeDir()})
+	}
+	var rt *runtimeowner.Conn
+	return codexapptest.StopVetoEnv{
+		ID: id, Home: n.home, ExtHome: extHome, RawThread: runtimeThread, ServerHome: serverHome,
+		Archived: archived, ProbeMaxAge: sessionProbeInventoryMaxAge,
+		State: n.state, Inventory: &n.inventory, Panes: &n.panes, PaneGrants: n.paneGrants(),
+		Pool: func() *codexdaemon.Registry { return n.codexPool }, Exec: n.execution(), Handle: n.handle, SessionInfo: n.sessionInfo,
+		RPCCode: runtimeextras.RPCCode, NotFound: notFoundReason,
+		SetWriter: func(mode string) {
+			n.takeovers.writers = nil
+			if mode == "arrive" {
+				n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { n.execution().Input().Arrive(id)(); return nil, nil }
+			} else if mode == "active" {
+				n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+			}
+		},
+		StartsBegun: func() func() { return n.startsBegun.begin(id, n.startWait()) },
+		LiveAgent: func(on bool) {
+			if on {
+				seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
+				return
+			}
+			deleteLiveAgent(n, id)
+		},
+		LockHeld: func(on bool) {
+			n.takeovers.lockHeld = nil
+			if on {
+				n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
+			}
+		},
+		ExternalStart: func() func() { _, finish := n.beginExternalStartup(t.Context(), id); return finish },
+		RuntimeKnown: func(on bool) {
+			if on {
+				rememberRuntimeSession(t, n.runtimes, "worker", "Worker", id)
+				return
+			}
+			saved := n.runtimes.RetainedCodexHomes()
+			n.useRuntimeHost(&RuntimeHost{reg: newRuntimeDir()})
+			n.runtimes.NoteCodexHomes(saved...)
+		},
+		RuntimeLive: func(on bool) {
+			if on {
+				rt = linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "worker", Name: "Worker"})
+				n.runtimes.TakeSessionList(rt, runtimeowner.NewListPush([]proto.Session{{SessionID: "worker"}}).
+					WithExtras(&runtimewire.RowExtras{Threads: map[string]string{"worker": runtimeThread}}), nil)
+				return
+			}
+			if rt != nil {
+				n.runtimes.Remove(rt)
+				rt = nil
+			}
+		},
+		RuntimeAway: func(on bool) {
+			if on {
+				return
+			}
+			h2 := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "worker", Name: "Worker"})
+			n.runtimes.TakeSessionList(h2, runtimeowner.NewListPush(nil), nil)
+			n.runtimes.Remove(h2)
+		},
+		ResetPool: func(cfg proto.CodexConfig, handed bool) {
+			resetCodexPool(n)
+			fixtureCodexIndex(n)
+			n.codexPool.Configure(cfg)
+			if handed {
+				n.codexPool.Handed()
+			}
+		},
+		SetProcs: func(mode string) {
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+				if mode == "arrive" {
+					n.startsBegun.begin(id, n.startWait())
+				}
+				return nil, mode != "incomplete"
+			})
+		},
+		ConnectRemote: func(other string) func([]string) {
+			srv, _ := connectRemoteFixture(t, n, extHome, "ext-peer", other)
+			return func(ts []string) { srv.Mu.Lock(); srv.Threads = ts; srv.Mu.Unlock() }
+		},
 	}
 }
 
@@ -74,7 +131,7 @@ func stoppedCodexFixture(t *testing.T, ext string) (*Node, func(bool)) {
 	n.codexPool.Handed()
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	old := time.Now().Add(-8 * 24 * time.Hour)
-	recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StartedAt: old, Pane: "gone", StopCause: proto.StopTaskCompleted})
+	codexapptest.SeedSavedCodexLaunch(n.state, remoteRaw, n.home)
 	if ext != "" {
 		path := filepath.Join(n.codexHome(), "archived_sessions", "rollout-test-"+remoteRaw+ext)
 		zsttest.WriteRollout(t, path, zsttest.SyntheticCodexRollout(remoteRaw, n.home, old, "test", 1, time.Second), ext == ".jsonl.zst", old)
@@ -84,97 +141,16 @@ func stoppedCodexFixture(t *testing.T, ext string) (*Node, func(bool)) {
 	}
 	args := json.RawMessage(`{"session_id":"` + remoteRaw + `","check_stopped":true}`)
 	return n, func(want bool) {
-		t.Helper()
 		raw, err := n.handle(t.Context(), "session.info", args)
-		out, ok := raw.(devicewire.SessionStopCheck)
-		if err != nil || !ok || out.ConfirmedStopped != want || string(out.SessionID) != remoteRaw || (out.History != nil) != (want && ext != "") {
-			t.Fatalf("stop proof = %+v, %v, want stopped=%t", raw, err, want)
-		}
+		codexapptest.AssertStopCheckReply(t, raw, err, remoteRaw, want, want && ext != "")
 	}
 }
 
 func TestSessionInfoCheckStopped(t *testing.T) {
 	for _, ext := range []string{".jsonl", ".jsonl.zst", ""} {
 		t.Run("history"+ext, func(t *testing.T) {
-			n, check := stoppedCodexFixture(t, ext)
-			check(true)
-			if ext == "" {
-				_, err := n.sessionInfo(t.Context(), remoteRaw)
-				if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
-					t.Fatalf("ordinary session.info: %v", err)
-				}
-			}
-			n.inventory.RememberProbe(nil, true, time.Now())
-			check(ext != "")
-			alias := proto.Session{SessionID: "live"}
-			alias.SetAliases([]string{remoteRaw})
-			n.inventory.RememberProbe([]proto.Session{alias}, false, time.Now())
-			probe, _ := n.inventory.Probe()
-			n.inventory.SetProbe(probe, time.Now().Add(-sessionProbeInventoryMaxAge-time.Second))
-			check(false)
-			codexapptest.CheckPartialStopVeto(alias, func(list []proto.Session, incomplete bool) { n.inventory.RememberProbe(list, incomplete, time.Now()) }, check)
-			n.state.BeginLoad()
-			check(false)
-			n.state.EndLoad()
-			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) {
-				n.execution().Input().Arrive(remoteRaw)()
-				return nil, nil
-			}
-			check(false)
-			n.takeovers.writers = nil
-			drop := n.startsBegun.begin(remoteRaw, n.startWait())
-			check(false)
-			drop()
-			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
-			check(false)
-			deleteLiveAgent(n, remoteRaw)
-			n.panes.Bind(n.paneGrants(), "unmapped", remoteRaw)
-			check(false)
-			n.panes.ReleaseIf(n.paneGrants(), "unmapped", remoteRaw)
-			n.panes.Claim("binding", remoteRaw)
-			check(false)
-			n.panes.Unclaim(remoteRaw)
-			n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
-			check(false)
-			n.takeovers.lockHeld = nil
-			_, finish := n.beginExternalStartup(t.Context(), remoteRaw)
-			check(false)
-			finish()
-			n.runtimes = newRuntimeRegistry()
-			n.runtimes.known[remoteRaw] = knownSession{runtime: "worker", label: "Worker", at: time.Now()}
-			if _, err := n.handle(t.Context(), "session.info", json.RawMessage(`{"session_id":"`+remoteRaw+`","check_stopped":true}`)); rpcCode(err) != "runtime_away" {
-				t.Fatalf("expected runtime_away, got %v", err)
-			}
-			delete(n.runtimes.known, remoteRaw)
-			h := &runtimeConn{ready: true, sessionsListed: true, sessions: []proto.Session{{SessionID: "worker"}}, codexThreads: map[string]string{"worker": remoteRaw}}
-			n.runtimes.conns[0], n.runtimes.owner["worker"] = h, h
-			check(false)
-			delete(n.runtimes.conns, 0)
-			delete(n.runtimes.owner, "worker")
-			n.runtimes.leftRows(h, "worker")
-			check(false)
-			n.runtimes.backAgain("worker")
-			check(true)
-			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
-			check(false)
-			n.takeovers.writers = nil
-			cfg := n.codexPool.Inventory()
-			offline := cfg
-			offline.Servers = []proto.CodexServer{{ID: "offline", Home: n.legacyCodexHome(), Endpoint: "ws://127.0.0.1:1"}}
-			n.codexPool.Configure(offline)
-			check(false)
-			resetCodexPool(n)
-			fixtureCodexIndex(n)
-			n.codexPool.Configure(cfg)
-			n.codexPool.Handed()
-			check(true)
-			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
-			check(false)
-			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
-				n.startsBegun.begin(remoteRaw, n.startWait())
-				return nil, true
-			})
-			check(false)
+			n, _ := stoppedCodexFixture(t, ext)
+			codexapptest.CheckStopVetoes(t, stopVetoEnv(t, n, remoteRaw, "", remoteRaw, n.legacyCodexHome(), ext != ""), true, true)
 		})
 	}
 }
@@ -187,4 +163,37 @@ func TestSessionInfoChecksUnlistedAppServerThreads(t *testing.T) {
 	f.Threads = append(f.Threads, remoteRaw)
 	f.Mu.Unlock()
 	check(false)
+}
+
+func TestSessionInfoCheckStoppedUnregisteredOpaqueCodex(t *testing.T) {
+	codexapptest.CheckOpaqueSuite(t, func(t *testing.T, saved bool) codexapptest.StopVetoEnv {
+		rh := &RuntimeHost{reg: newRuntimeDir()}
+		newNode := func(cfg proto.CodexConfig, extHome, opaqueID string) (codexapptest.StopVetoEnv, string, string) {
+			n, f, _ := codexHistoryNode(t)
+			n.useRuntimeHost(rh)
+			if extHome == "" {
+				extHome = canonicalCodexHome(mkdir(t, filepath.Join(t.TempDir(), ".codex-ext")), n.home)
+				cfg.Homes = []string{extHome}
+			}
+			n.codexPool.Configure(cfg)
+			n.codexPool.Handed()
+			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+			if opaqueID == "" {
+				opaqueID = codexhome.SourceID(extHome, remoteRaw, n.legacyCodexHome())
+			}
+			if saved {
+				codexapptest.SeedSavedCodexLaunch(n.state, opaqueID, n.home)
+			}
+			if _, listed := byID(listSessions(t, n))[opaqueID]; listed {
+				t.Fatal("unregistered opaque session was listed")
+			}
+			return stopVetoEnv(t, n, opaqueID, extHome, remoteRaw, extHome, false), n.legacyCodexHome(), extHome
+		}
+		env, legacy, extHome := newNode(proto.CodexConfig{}, "", "")
+		env.Reconnect = func() codexapptest.StopVetoEnv {
+			e2, _, _ := newNode(proto.CodexConfig{LegacyHome: legacy}, extHome, env.ID)
+			return e2
+		}
+		return env
+	})
 }

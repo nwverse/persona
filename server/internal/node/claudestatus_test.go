@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -90,7 +91,7 @@ func TestClaudeStatusBlockedRequestsPreventRecovery(t *testing.T) {
 			t.Cleanup(func() { leave() })
 		},
 		"plugin permission": func(n *Node) {
-			n.ccPlugins.seedActivePermForTest(sidA)
+			n.approvalLedger().SeedForTest(resident.NewPermForTest(resident.NewPermRequest(sidA, 0, "seed", "", "Bash", "", ""), time.Now()))
 		},
 		"allow dialog":  func(n *Node) { n.allowed.m = map[string]*allowWatch{sidA: {head: "Permission required"}} },
 		"cached dialog": func(n *Node) { n.dialogs.m = map[string]*paneDialog{"w1:p1": {at: now, head: "Choose an option"}} },
@@ -533,7 +534,7 @@ func TestAgentStatusIgnoresBackgroundWork(t *testing.T) {
 			if !ended {
 				running := false
 				m := n.metaOf(id)
-				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.transcriptPath(id)), id, m.wf, m.wfScript) {
+				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.wf, m.wfScript) {
 					running = running || w.Running
 				}
 				if !running {

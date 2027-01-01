@@ -171,8 +171,8 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	patterns := (Module{}).Info().HubRoutes
-	if len(patterns) != 32 {
-		t.Fatalf("manifest declares %d hub routes, want 32", len(patterns))
+	if len(patterns) != 33 {
+		t.Fatalf("manifest declares %d hub routes, want 33", len(patterns))
 	}
 
 	send := func(pattern string, setHeader func(http.Header)) *httptest.ResponseRecorder {

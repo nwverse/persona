@@ -90,9 +90,7 @@ func (rh *RuntimeHost) t3codeBridgeLoop(ctx context.Context, done chan struct{})
 func (rh *RuntimeHost) runT3CodeBridge(ctx context.Context, st t3code.ServerState) error {
 	// If an external runtime connection already owns "t3code", yield until it leaves.
 	if rh.reg != nil {
-		rh.reg.mu.Lock()
-		existing := rh.reg.byRuntime(t3code.RuntimeID)
-		rh.reg.mu.Unlock()
+		existing := rh.reg.Runtime(t3code.RuntimeID)
 		if existing != nil {
 			return nil
 		}
@@ -133,13 +131,9 @@ func issueT3CodeSession(ctx context.Context) (id, token string, err error) {
 func (n *Node) t3codeEngine(ctx context.Context) proto.Engine {
 	e := proto.Engine{ID: proto.EngineT3Code, Name: proto.EngineNames[proto.EngineT3Code]}
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h := n.runtimes.byRuntime(t3code.RuntimeID)
-		n.runtimes.mu.Unlock()
+		h := n.runtimes.Runtime(t3code.RuntimeID)
 		if h != nil {
-			h.mu.Lock()
-			e.Version = h.hello.Version
-			h.mu.Unlock()
+			e.Version = h.Facts().Hello().Version
 			e.Available = true
 			return e
 		}

@@ -56,6 +56,11 @@ link). A page without `hub` opens on the hub the app is showing.
   App-link cases may carry `route`: the path and query the desktop app hands to the web app (keys no row lists and
   `hub` dropped). Values are compared decoded, so `%3A` and `:` in a segment are the same page.
 
+[Owner paths](owner-paths.json) adds 12 independent Web-derived Settings parses for the Rust and native host replays
+(#52322). These app links need no paired profiles. Query owners come first, with the path owner last; the first two
+distinct nonempty values survive for integrations as `manager` and `otherManager`. The 110 cases in `cases.json`
+and their manifest remain separate.
+
 ## Who reads it
 
 | Client | Sections |
@@ -65,3 +70,4 @@ link). A page without `hub` opens on the hub the app is showing.
 | Web | `parse` (the web treats a case's only hub as its own origin; cases with two hubs are iPhone's and Android's) |
 | Desktop | `parse` cases with a `route` (accepted, handing on that route) and app-link cases that are `unsafe` (refused) |
 | Android | `parse` |
+| [Rust core and native host bindings](../../../native/app-core/README.md#deep-links-52246) | All three sections, including the optional Desktop `route` assertions; no production navigation change |

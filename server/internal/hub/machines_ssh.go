@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -47,16 +48,16 @@ func (h *Hub) addSSHMachine(ctx context.Context, mc *MachineConfig, actor string
 		mc.ID = machinecards.Slug(in.Host, "")
 	}
 	if h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
-		return refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+		return trust.Refuse(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 	}
-	if !adminMachineID.MatchString(mc.ID) {
-		return refuseAdd(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
+	if !httpauth.AdminMachineID.MatchString(mc.ID) {
+		return trust.Refuse(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
 	}
 	mc.Name = strings.TrimSpace(mc.Name)
-	if mc.Name == "" && len(in.Host) <= maxMachineName {
+	if mc.Name == "" && len(in.Host) <= trust.MaxMachineName {
 		mc.Name = in.Host
 	}
-	if err := checkMachineName(mc.Name); err != nil {
+	if err := trust.CheckMachineName(mc.Name); err != nil {
 		return err
 	}
 	// A test is never permission to skip the probe on a later add, including a direct API call.
@@ -66,10 +67,10 @@ func (h *Hub) addSSHMachine(ctx context.Context, mc *MachineConfig, actor string
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := h.addMachine(mc, actor); err != nil {
+	if err := h.enrollment().Add(mc, actor); err != nil {
 		return err
 	}
-	h.machineAudit(ctx, mc.ID, "ssh_add", actor, nil)
+	h.machineTrust().Audit(ctx, mc.ID, "ssh_add", actor, nil)
 	return nil
 }
 
@@ -94,17 +95,17 @@ func (h *Hub) probeMachineSSH(ctx context.Context, in devicewire.SSHProbeRequest
 	failure := sshProbeError(outcome)
 	result := string(devicewire.SSHProbeOK)
 	if failure != nil {
-		result = failure.code
+		result = failure.Code()
 	}
 	detail, _ := json.Marshal(map[string]string{"result": result})
-	h.machineAudit(ctx, id, "ssh_test", actor, detail)
+	h.machineTrust().Audit(ctx, id, "ssh_test", actor, detail)
 	if failure != nil {
 		return failure
 	}
 	return nil
 }
 
-func sshProbeError(outcome devicewire.SSHProbeOutcome) *addMachineError {
+func sshProbeError(outcome devicewire.SSHProbeOutcome) *trust.Refusal {
 	status := http.StatusBadGateway
 	switch outcome {
 	case devicewire.SSHProbeOK:
@@ -121,5 +122,5 @@ func sshProbeError(outcome devicewire.SSHProbeOutcome) *addMachineError {
 		status, outcome = http.StatusServiceUnavailable, "ssh_unavailable"
 	}
 	code := string(outcome)
-	return refuseAdd(status, code, i18n.Err("hub-machines_ssh."+code))
+	return trust.Refuse(status, code, i18n.Err("hub-machines_ssh."+code))
 }

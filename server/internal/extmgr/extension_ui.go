@@ -607,7 +607,7 @@ func checkOpenURL(id string, m *extension.Manifest, ui extension.UIItem, itemID,
 	if id == spacesMigrationID && spaceConversationLink(raw) {
 		return nil
 	}
-	if promptID, promptText, ok := composePrompt(raw); ok {
+	if promptID, promptText, ok := extension.ComposePrompt(raw); ok {
 		if m != nil {
 			for _, p := range m.Prompts() {
 				if p.ID == promptID && p.Kind == extension.PromptQuick && p.Text == promptText {

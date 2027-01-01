@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"os"
 	"path/filepath"
 	"sync"
@@ -98,7 +99,7 @@ func TestCodexSharedOriginNeedsSidebarMembership(t *testing.T) {
 		spaceID        string
 	}{
 		{"listed", `"source":"vscode"`, "codex-chats:" + home},
-		{"assigned", `"source":"vscode"`, codexDesktopProjectID(home, "p1")},
+		{"assigned", `"source":"vscode"`, desktopws.ProjectID(home, "p1")},
 		{"unlisted", `"source":"vscode"`, ""},
 		{"cli", `"source":"cli"`, ""},
 		{"subagent", `"source":"vscode","thread_source":"subagent"`, ""},

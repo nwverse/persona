@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -282,17 +283,13 @@ func TestStartSessionValidationErrorsNeverHeldAndGating(t *testing.T) {
 	}
 
 	// Untrusted machine fails 409 machine_pending and is never held.
-	h.trust.mu.Lock()
-	h.trust.pending = map[string]time.Time{m.cfg.ID: time.Now()}
-	h.trust.mu.Unlock()
+	pendingFixture(h, m.cfg.ID)
 	w := postStart(h, ownerPhone, proto.FeatureAgentStartHold, "aaaaaaaa-aaaa-4aaa-8aaa-000000000008",
 		`{"machine_id":"box","cwd":"/work","launcher":"claude"}`)
 	if w.Code != http.StatusConflict || errorCodeOf(w.Body.Bytes()) != "machine_pending" {
 		t.Fatalf("untrusted machine: %d %s", w.Code, w.Body)
 	}
-	h.trust.mu.Lock()
-	h.trust.pending = nil
-	h.trust.mu.Unlock()
+	pendingFixture(h)
 
 	mgr.mu.Lock()
 	if len(mgr.holdReqs) != 0 {
@@ -351,7 +348,7 @@ func TestBusReplayHeldStartFullPathAndOutcomes(t *testing.T) {
 		return map[string]any{"session": proto.Session{SessionID: "sess-replayed-1", Launcher: "claude", Cwd: "/work/repo", Agent: "claude"}}, nil
 	}
 
-	params, _ := json.Marshal(sessionStartRequest{
+	params, _ := json.Marshal(startplan.Request{
 		MachineID: "box", Cwd: "/work/repo", Launcher: "claude", Prompt: "build feature", TodoID: "todo-42",
 	})
 	var reply devicewire.ReplayHeldStartReply
@@ -382,7 +379,7 @@ func TestBusReplayHeldStartFullPathAndOutcomes(t *testing.T) {
 		p.Params["launcher"] = "other-launcher"
 		return map[string]any{"params": p.Params}, nil
 	}
-	workParams, _ := json.Marshal(sessionStartRequest{
+	workParams, _ := json.Marshal(startplan.Request{
 		MachineID: "box", Cwd: "/work/repo", Launcher: "claude", AgentType: "claude", WorkSession: true,
 	})
 	reply = devicewire.ReplayHeldStartReply{}
@@ -422,7 +419,7 @@ func TestBusReplayHeldStartFullPathAndOutcomes(t *testing.T) {
 		nodeCalled.Add(1)
 		return nil, nil
 	}
-	emptyTodoParams, _ := json.Marshal(sessionStartRequest{
+	emptyTodoParams, _ := json.Marshal(startplan.Request{
 		MachineID: "box", Cwd: "/work/repo", Launcher: "claude", TodoID: "todo-99",
 	})
 	reply = devicewire.ReplayHeldStartReply{}

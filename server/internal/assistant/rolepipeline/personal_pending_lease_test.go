@@ -41,6 +41,10 @@ func newPendingLeasePersonalHost(doc *assistantwire.RolePipeline, allowBackgroun
 
 func (h *pendingLeasePersonalHost) On(context.Context) bool { return true }
 
+func (h *pendingLeasePersonalHost) Call(_ context.Context, _, method string, _, out any) error {
+	err, _ := cleanCheckout(func() (*assistantwire.RolePipeline, error) { return h.doc, nil }, method, out)
+	return err
+}
 func (h *pendingLeasePersonalHost) ConnectorTool(name string) bool {
 	return name == ListTool || name == ReadTool || name == SendTool || name == StartTool
 }

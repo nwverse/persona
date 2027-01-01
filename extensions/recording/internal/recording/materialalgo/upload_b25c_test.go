@@ -384,8 +384,8 @@ func TestMendCoverage(t *testing.T) {
 		{From: 300, To: 200, Reason: " paused "},    // ends swapped
 		{From: 250, To: 400, Reason: "paused"},      // overlaps the one before, same reason: one
 		{From: 400, To: 450, Reason: "paused"},      // touches it, same reason: one
-		{From: 420, To: 500, Reason: "interrupted"}, // overlaps another reason: starts where it ends
-		{From: 430, To: 440, Reason: "erased"},      // inside one before: gone
+		{From: 420, To: 500, Reason: "interrupted"}, // overlaps another confirmed reason: starts where it ends
+		{From: 430, To: 440, Reason: "erased"},      // erased stays exact and splits the paused gap around it
 		{From: -10, To: 10, Reason: long},           // clamped, reason cut
 		{From: 600, To: 600, Reason: "lost"},        // empty
 		{From: 700, To: 800, Reason: "something new"},
@@ -394,8 +394,15 @@ func TestMendCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Gap{{From: 0, To: 10, Reason: long[:MaxGapReasonBytes]}, {From: 200, To: 450, Reason: "paused"}, {From: 450, To: 500, Reason: "interrupted"}, {From: 700, To: 800, Reason: "something new"},
-		{From: 800, To: 810, Reason: GapErased}}
+	want := []Gap{
+		{From: 0, To: 10, Reason: long[:MaxGapReasonBytes]},
+		{From: 200, To: 430, Reason: "paused"},
+		{From: 430, To: 440, Reason: GapErased},
+		{From: 440, To: 450, Reason: "paused"},
+		{From: 450, To: 500, Reason: "interrupted"},
+		{From: 700, To: 800, Reason: "something new"},
+		{From: 800, To: 810, Reason: GapErased},
+	}
 	if c.To != 0 || !slices.Equal(c.Gaps, want) {
 		t.Fatalf("mended %+v\nwant %+v", c, want)
 	}

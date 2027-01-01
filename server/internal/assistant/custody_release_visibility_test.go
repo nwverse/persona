@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -167,7 +168,9 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			return nil
 		}
 		cfg := s.a2aHop.A2AConfig(ctx)
-		res := spaceA2ACall(t, s, space, "a2a_send", map[string]any{"machine_id": "box", "cwd": "/code/app", "launcher": "codex", "message_id": "space-cancel-1", "text": "Run long analysis."})
+		raw, _ := json.Marshal(map[string]any{"machine_id": "box", "cwd": "/code/app", "launcher": "codex", "message_id": "space-cancel-1", "text": "Run long analysis."})
+		launchCtx := devicewire.WithSourcePermission(ctx, testSourcePermission(space.Session, "a2a_send", raw, "prompting"))
+		res := s.mcpCall(launchCtx, space.Machine, space.Session, "a2a_send", raw, false)
 		if res.IsError {
 			t.Fatalf("a2a_send: %s", resultText(res))
 		}

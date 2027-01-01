@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
@@ -789,6 +788,11 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.guestPrepared = append(f.guestPrepared, a)
 		return json.Marshal(map[string]any{"cwd": "/home/me/.persona/guest"})
+	case proto.MethodGitStatus: // a clean checkout at the commit pipeline tests report
+		if a["identity_only"] == true {
+			break
+		}
+		return json.Marshal(map[string]any{"is_repo": true, "root": a["cwd"], "head": map[string]any{"hash": strings.Repeat("a", 40)}, "files": []any{}})
 	case "worktree.status":
 		return json.Marshal(proto.WorktreeStatus{})
 	case "workspace.resolve":
@@ -2104,9 +2108,9 @@ func keepRuns(s *Service, now func() time.Time, runs ...*channel.Run) *channelbo
 // storedChannels is what the store keeps of the channels' state, storedChannelPrefs of each one's settings.
 type (
 	storedChannels struct {
-		Runs          []*channel.Run       `json:"runs"`
-		Seen          map[string][]string  `json:"seen"`
-		ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+		Runs          []*channel.Run      `json:"runs"`
+		Seen          map[string][]string `json:"seen"`
+		ChannelAnchor channel.Anchors     `json:"channel_anchor"`
 	}
 	storedChannelPrefs struct {
 		Target       *channel.Target              `json:"target"`

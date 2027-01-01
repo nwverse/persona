@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"pgregory.net/rapid"
@@ -27,6 +28,7 @@ func TestTokenSourcePersistenceRecoveryRefusalAndNullSecret(t *testing.T) {
 		src := newTokenSource()
 		src.now = func() time.Time { return clock }
 		h := exttest.StartWith(t, Manifest, exttest.Serve(t, program(src)), func(ip *wire.InitializeParams) {
+			delete(ip.Active, ext.ChannelNamespace)
 			ip.Config = json.RawMessage(`{"app_id":"cli_a"}`)
 			ip.Secrets = map[string]string{appSecretName: "synthetic-app-secret"}
 		})
@@ -149,6 +151,7 @@ func TestRapidTokenSourcePersistenceInvariants(t *testing.T) {
 		return clock
 	}
 	h := exttest.StartWith(t, Manifest, exttest.Serve(t, program(src)), func(ip *wire.InitializeParams) {
+		delete(ip.Active, ext.ChannelNamespace)
 		ip.Config = json.RawMessage(`{"app_id":"cli_a"}`)
 		ip.Secrets = map[string]string{appSecretName: "synthetic-app-secret"}
 	})

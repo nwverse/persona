@@ -4,14 +4,14 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
@@ -39,7 +39,7 @@ func TestCodexContinuationHasOneIdentityAndCurrentTranscript(t *testing.T) {
 	}
 	// A process holding the original must not move reads back to the old segment.
 	n.codexPool.Register(home, remoteRaw, original)
-	if got := n.transcriptPath(remoteRaw); got != path {
+	if got := n.TranscriptPath(remoteRaw); got != path {
 		t.Fatalf("current transcript = %q, want %q", got, path)
 	}
 	for _, file := range []string{original, path} {
@@ -48,7 +48,7 @@ func TestCodexContinuationHasOneIdentityAndCurrentTranscript(t *testing.T) {
 		}
 	}
 	n.codexPool.Register(home, remoteRaw, original)
-	if got := n.transcriptPath(remoteRaw); got != path {
+	if got := n.TranscriptPath(remoteRaw); got != path {
 		t.Fatal("equal filesystem timestamps changed the selected continuation")
 	}
 	out, err := request(t, n, "session.items", map[string]any{"session_id": remoteRaw, "limit": 80})

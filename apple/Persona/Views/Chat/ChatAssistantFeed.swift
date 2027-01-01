@@ -184,8 +184,8 @@ extension ChatLines {
             static let production = Rule(
                 matchesKind: { kind, classId in
                     switch (kind, classId) {
-                    case (.routed, .settledDispatch), (.routed, .inboxAutoForward), (.task, .settledDispatch),
-                         (.plan, .settledDispatch), (.answered, .answeredReceipt):
+                    case (.routed, .supervision), (.routed, .settledDispatch), (.routed, .inboxAutoForward),
+                         (.task, .settledDispatch), (.plan, .settledDispatch), (.answered, .answeredReceipt):
                         true
                     default:
                         false
@@ -194,6 +194,119 @@ extension ChatLines {
                 requiresSettledDispatchEvidence: true,
                 checksBodySafety: true
             )
+        }
+
+        nonisolated private static let confirmedInboxForwardStatuses: Set<String> = ["forwarded", "queued", "resumed"]
+        nonisolated private static let maxOwnerProvenanceDepth = 16
+        nonisolated private static let maxOwnerProvenanceNodes = 256
+
+        /// Whether a `routed` feed item is an Inbox auto-forward audit receipt (structured field or legacy prefix).
+        nonisolated static func isInboxAutoForward(_ item: FeedItem) -> Bool {
+            guard item.kind == .routed else { return false }
+            if let status = item.body?["todo_forward_status"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !status.isEmpty { return true }
+            if let inboxID = item.body?["inbox_item"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !inboxID.isEmpty { return true }
+            let trimmed = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.lowercased().hasPrefix("inbox auto-forward (")
+        }
+
+        /// Persisted delivery status of an Inbox auto-forward audit receipt, including historical text-only rows.
+        nonisolated static func inboxAutoForwardStatus(_ item: FeedItem) -> String? {
+            if let status = item.body?["todo_forward_status"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !status.isEmpty {
+                return status.lowercased()
+            }
+            let lower = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let prefix = "inbox auto-forward ("
+            guard lower.hasPrefix(prefix) else { return nil }
+            let rest = lower.dropFirst(prefix.count)
+            guard let close = rest.firstIndex(of: ")") else { return nil }
+            let parsed = rest[..<close].trimmingCharacters(in: .whitespacesAndNewlines)
+            return parsed.isEmpty ? nil : parsed
+        }
+
+        nonisolated static func isSuccessorDispatch(_ item: FeedItem) -> Bool {
+            guard item.kind == .routed else { return false }
+            let newAgent = item.body?["new_agent"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let newMachine = item.body?["new_agent_machine"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return !newAgent.isEmpty || !newMachine.isEmpty
+        }
+
+        /// Recursively scans a JSON body for owner provenance markers (`owner_quoted`, `owner_subscribed`,
+        /// `owner_referenced`, or present `owner_reference`), matching server `timelineScanOwnerProvenance`.
+        nonisolated static func hasOwnerProvenance(_ value: JSONValue?) -> Bool {
+            guard let value else { return false }
+            var visited = 0
+            func isPresent(_ node: JSONValue) -> Bool {
+                switch node {
+                case .null: false
+                case .string(let s): !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .array(let a): !a.isEmpty
+                case .object(let o): !o.isEmpty
+                case .bool, .number: true
+                }
+            }
+            func scan(_ node: JSONValue, depth: Int) -> Bool {
+                visited += 1
+                if depth > maxOwnerProvenanceDepth || visited > maxOwnerProvenanceNodes { return true }
+                switch node {
+                case .object(let dict):
+                    for (key, child) in dict {
+                        switch key {
+                        case "owner_quoted", "owner_subscribed", "owner_referenced":
+                            if child.bool == true { return true }
+                        case "owner_reference":
+                            if isPresent(child) { return true }
+                        default:
+                            break
+                        }
+                        if scan(child, depth: depth + 1) { return true }
+                    }
+                    return false
+                case .array(let list):
+                    for child in list where scan(child, depth: depth + 1) { return true }
+                    return false
+                default:
+                    return false
+                }
+            }
+            return scan(value, depth: 0)
+        }
+
+        /// Body safety guard shared by `FeedEvidence.allows` and legacy fallback grouping, matching server
+        /// `timelineRoutedFacts` fail-visible contracts.
+        nonisolated static func passesBodySafety(_ item: FeedItem, pending: BackgroundFoldPending? = nil,
+                                                 entryClass: TimelineEntryClass? = nil) -> Bool {
+            guard !item.failed, !item.turnInterrupted, !item.interrupted,
+                  item.receiptError?.isEmpty != false, item.pendingCard == nil else { return false }
+            if isInboxAutoForward(item) {
+                guard let status = inboxAutoForwardStatus(item),
+                      confirmedInboxForwardStatuses.contains(status) else { return false }
+            }
+            if item.kind == .answered, item.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+               !item.answeredItems.contains(where: { !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) { return false }
+            let body = item.body
+            if let id = body?["interaction_id"]?.string, pending?.interactionIDs.contains(id) == true { return false }
+            if let id = body?["tool_use_id"]?.string, pending?.toolUseIDs.contains(id) == true { return false }
+            if let id = body?["plan_id"]?.string, pending?.planIDs.contains(id) == true { return false }
+            if let state = body?["state"], !["done", "completed", "accepted", "answered", "auto_done", "cancelled"].contains(state.string ?? "") { return false }
+            if item.kind == .routed {
+                let successor = isSuccessorDispatch(item)
+                if !item.sentByPersona && !item.relayedAnswer && !(successor && entryClass == .settledDispatch) {
+                    return false
+                }
+                if item.relayedAnswer && entryClass != nil { return false }
+                if item.sentByPersona && body?["relay"]?.string == "answer" { return false }
+                if successor && entryClass != .settledDispatch { return false }
+                if item.sentByPersona && !isInboxAutoForward(item) && !successor,
+                   (item.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
+                    return false
+                }
+            }
+            if hasOwnerProvenance(body) { return false }
+            return !["still_running", "needs_user", "owner_action", "owner_quoted", "owner_subscribed", "owner_referenced"]
+                .contains { body?[$0]?.bool == true }
         }
 
         let entries: [TimelineEntryMeta]
@@ -242,26 +355,19 @@ extension ChatLines {
             guard enabled else { return true }
             guard !item.id.isEmpty, !conflicts.contains(item.id), !item.failed, !item.turnInterrupted,
                   !item.interrupted, item.receiptError?.isEmpty != false, item.pendingCard == nil else { return false }
+            let entryClass: TimelineEntryClass?
             if let entry = byItem[item.id] {
                 guard entry.anchor.sourceKind == .feed, ChatLines.movable(entry) else { return false }
                 guard rule.matchesKind(item.kind, entry.classId) else { return false }
                 if let policy, !policy.assess(entry).isInside { return false }
+                entryClass = entry.classId
             } else if !entries.isEmpty || policy != nil {
                 return false
+            } else {
+                entryClass = nil
             }
             guard rule.checksBodySafety else { return true }
-            if let status = item.inboxForwardStatus, !["forwarded", "queued", "resumed"].contains(status) { return false }
-            if item.kind == .answered, item.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-               !item.answeredItems.contains(where: { !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) { return false }
-            let body = item.body
-            if let id = body?["interaction_id"]?.string, pending?.interactionIDs.contains(id) == true { return false }
-            if let id = body?["tool_use_id"]?.string, pending?.toolUseIDs.contains(id) == true { return false }
-            if let id = body?["plan_id"]?.string, pending?.planIDs.contains(id) == true { return false }
-            if let state = body?["state"], !["done", "completed", "accepted", "answered", "auto_done", "cancelled"].contains(state.string ?? "") { return false }
-            if item.sentByPersona && body?["relay"]?.string == "answer" { return false }
-            if body?["owner_reference"] != nil { return false }
-            return !["still_running", "needs_user", "owner_action", "owner_quoted", "owner_subscribed", "owner_referenced"]
-                .contains { body?[$0]?.bool == true }
+            return Self.passesBodySafety(item, pending: pending, entryClass: entryClass)
         }
     }
 
@@ -856,7 +962,7 @@ extension ChatLines {
 
     /// When a line the user sent was sent, or when a folded round began (its input: a folded round has no top-level
     /// input, and without its time the older feed cards around it went below it, #24154); nil for every other line.
-    private static func inputTime(_ line: ChatLine) -> Date? {
+    static func inputTime(_ line: ChatLine) -> Date? {
         switch line.content {
         case .row(.user(let i)): i.ts
         case .row(.image(let i)) where i.role == "user": i.ts

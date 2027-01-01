@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,9 +18,9 @@ import (
 func TestMarkSideKeepsTheRecord(t *testing.T) {
 	n, _ := testNode(t)
 	recordtest.Put(n.state, "fork", recordtest.Row{Cwd: "/work", Launcher: "claude-max"})
-	n.markSide("fork", "parent")
-	n.markSide("runtime-fork", "parent")
-	n.markSide("parent", "parent") // never its own side
+	n.markSide("fork", "parent", "")
+	n.markSide("runtime-fork", "parent", "")
+	n.markSide("parent", "parent", "") // never its own side
 	if st, _ := recordtest.Get(n.state, "fork"); st.SideOf != "parent" || st.Cwd != "/work" || st.Launcher != "claude-max" {
 		t.Fatalf("fork's record %+v", st)
 	}
@@ -40,12 +41,12 @@ func TestSideRefusesBeforeTouchingAnything(t *testing.T) {
 		{"what did we decide?", "side_unsupported"}, // no such session on the list
 	} {
 		_, err := n.side(context.Background(), "missing", c.text, "en", "", nil)
-		if rpcCode(err) != c.code {
+		if runtimeextras.RPCCode(err) != c.code {
 			t.Errorf("%.20q: %v, want %s", c.text, err, c.code)
 		}
 	}
 	// Image-only input passes the empty-question check and reaches session lookup.
-	if _, err := n.side(context.Background(), "missing", "  ", "en", "", []proto.Image{{Mime: "image/png", Data: "AAAA"}}); rpcCode(err) != "side_unsupported" {
+	if _, err := n.side(context.Background(), "missing", "  ", "en", "", []proto.Image{{Mime: "image/png", Data: "AAAA"}}); runtimeextras.RPCCode(err) != "side_unsupported" {
 		t.Errorf("image-only on missing session: %v, want side_unsupported", err)
 	}
 	if links := n.state.SideLinks(); len(links) != 0 {

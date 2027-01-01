@@ -12,6 +12,7 @@ import (
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -147,16 +148,12 @@ func (rh *RuntimeHost) runPaseoBridge(ctx context.Context) error {
 // the Paseo daemon answers; its version is Paseo's (what the bridge said in its hello).
 func (n *Node) paseoEngine(ctx context.Context) proto.Engine {
 	e := proto.Engine{ID: proto.EnginePaseo, Name: proto.EngineNames[proto.EnginePaseo]}
-	var h *runtimeConn
+	var h *runtimeowner.Conn
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(paseoRuntimeID)
-		n.runtimes.mu.Unlock()
+		h = n.runtimes.Runtime(paseoRuntimeID)
 	}
 	if h != nil {
-		h.mu.Lock()
-		e.Version = h.hello.Version
-		h.mu.Unlock()
+		e.Version = h.Facts().Hello().Version
 		e.Available = true
 		e.Note = light.PaseoVersionNote(e.Version)
 		return e

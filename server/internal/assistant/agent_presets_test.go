@@ -49,8 +49,8 @@ func presetsA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aho
 }
 
 func presetsCall(ctx context.Context, s *Service, parent a2ahop.Caller, tool, args string) proto.ToolResult {
-	if tool == "dispatch_start" {
-		ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, tool, json.RawMessage(args), "bypass"))
+	if tool == "dispatch_start" || tool == "a2a_send" {
+		ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, tool, json.RawMessage(args), "prompting"))
 	}
 	return s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, tool, json.RawMessage(args), false)
 }
@@ -66,7 +66,7 @@ func presetsTaskID(t *testing.T, res proto.ToolResult) string {
 }
 
 // A launch on a tier runs the tier's launcher, model, effort and speed; the tier's permission mode is left out, so the
-// launch keeps plan, and dispatch_start keeps its own rule. A launcher named with a tier that is not the tier's wins,
+// two launch paths keep the caller's verified mode. A launcher named with a tier that is not the tier's wins,
 // and the tier gives nothing.
 func TestAgentStartsAnotherOnATier(t *testing.T) {
 	s, h, st, parent := presetsA2AFixture(t)
@@ -76,15 +76,15 @@ func TestAgentStartsAnotherOnATier(t *testing.T) {
 	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
 	waitFor(t, "the launch on the tier", func() bool { return len(startsOf(h.fakeHub)) == 1 })
 	if got := startsOf(h.fakeHub)[0]; got["launcher"] != "gateway" || got["model"] != "gw-big" || got["effort"] != "max" ||
-		got["speed"] != "fast" || got["permission_mode"] != "plan" || got["explicit_model"] != "gw-big" {
-		t.Fatalf("the launch did not run the preset's model explicitly in plan: %v", got)
+		got["speed"] != "fast" || got["permission_mode"] != "acceptEdits" || got["explicit_model"] != "gw-big" {
+		t.Fatalf("the launch did not run the preset's model with the inherited mode: %v", got)
 	}
 
 	id = presetsTaskID(t, presetsCall(ctx, s, parent, "a2a_send",
 		`{"machine_id":"box","cwd":"/code/app","launcher":"codex","tier":"review","message_id":"m-own","text":"Review it with Codex."}`))
 	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
 	waitFor(t, "the launch on its own launcher", func() bool { return len(startsOf(h.fakeHub)) == 2 })
-	if got := startsOf(h.fakeHub)[1]; got["launcher"] != "codex" || !unset(got["model"]) || !unset(got["explicit_model"]) || !unset(got["speed"]) || got["permission_mode"] != "plan" {
+	if got := startsOf(h.fakeHub)[1]; got["launcher"] != "codex" || !unset(got["model"]) || !unset(got["explicit_model"]) || !unset(got["speed"]) || got["permission_mode"] != "acceptEdits" {
 		t.Fatalf("a launcher of the caller's own took from the tier: %v", got)
 	}
 
@@ -98,8 +98,8 @@ func TestAgentStartsAnotherOnATier(t *testing.T) {
 		got["explicit_model"] != "gw-big" {
 		t.Fatalf("dispatch_start did not run the preset's model explicitly: %v", got)
 	}
-	if got["permission_mode"] == "bypassPermissions" {
-		t.Fatalf("dispatch_start took the tier's permission mode: %v", got)
+	if got["permission_mode"] != "acceptEdits" {
+		t.Fatalf("dispatch_start lost the caller's permission mode: %v", got)
 	}
 }
 

@@ -353,7 +353,7 @@ func TestTheHubAsksTheMachinesManager(t *testing.T) {
 	if _, err := h.reg().MoveMachine(context.Background(), "svc", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _ = h.pairConnector(context.Background(), "link", "svc", "addr", "")
+	_, _, _ = h.connectors().Pair(context.Background(), "link", "svc", "addr", "")
 	if !strings.Contains(b.log(), devicewire.MethodPairConnector) || strings.Contains(a.log(), devicewire.MethodPairConnector) {
 		t.Fatal("svc's connector was not paired by its manager")
 	}

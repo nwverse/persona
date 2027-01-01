@@ -47,10 +47,11 @@ type Supervision struct {
 	State             string                   `json:"state"` // "" going on, or one of review*
 	// Parked: what a parked task waits for (parked.go); nil unless State is parked. Read off its latest review each time
 	// the ledger is copied, not kept on its own.
-	Parked              *Parked      `json:"parked,omitempty"`
-	Round               int          `json:"round"`                           // total reworks so far
-	StalledReworkRounds int          `json:"stalled_rework_rounds,omitempty"` // consecutive stalled/low-ROI reworks
-	Reviews             []TaskReview `json:"reviews"`
+	Parked              *Parked            `json:"parked,omitempty"`
+	Round               int                `json:"round"`                           // total reworks so far
+	StalledReworkRounds int                `json:"stalled_rework_rounds,omitempty"` // consecutive stalled/low-ROI reworks
+	Reviews             []TaskReview       `json:"reviews"`
+	ReviewSlots         []ManualReviewSlot `json:"review_slots,omitempty"`
 	// AutoReview is the latest independent review of its change (supervise_autoreview.go, #2173); nil when none ran.
 	AutoReview *AutoReview `json:"auto_review,omitempty"`
 	// AutoReviewRunning is a wire-only projection derived from AutoReview.State == "running" (never persisted separately).
@@ -309,6 +310,7 @@ func (v *Supervision) Clone() *Supervision {
 	out := *v
 	out.DecisionAskKey, out.DecisionImages = "", nil
 	out.setRecheck(v)
+	out.ReviewSlots = slices.Clone(v.ReviewSlots)
 	out.DoneWhen = slices.Clone(v.DoneWhen)
 	out.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
 	out.Reviews = make([]TaskReview, len(v.Reviews))
@@ -464,12 +466,9 @@ func (v *Supervision) Row(todoID string) db.TodoSupervisionRow {
 		raw = json.RawMessage{}
 	}
 	var auto json.RawMessage
-	ownerWork, _ := json.Marshal(v.OwnerWork)
-	if len(v.OwnerWork) == 0 {
-		ownerWork = json.RawMessage("[]")
-	}
+	ownerWork := v.privateWorkJSON()
 	if v.AutoReview != nil {
-		auto, _ = json.Marshal(StoredAutoReview{AutoReview: *v.AutoReview, WorkerSessionID: v.AutoReview.WorkerSessionID})
+		auto, _ = json.Marshal(storedReviews{AutoReview: v.AutoReview, WorkerSessionID: v.AutoReview.WorkerSessionID})
 	}
 	waits, investigation := taskapp.MarshalOptionalJSON(v.Waits), taskapp.MarshalOptionalJSON(v.Investigation)
 	row := db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
@@ -557,7 +556,7 @@ func DecodeSupervision(r db.TodoSupervisionRow) *Supervision {
 		return nil
 	}
 	if len(r.OwnerWork) > 0 {
-		_ = json.Unmarshal(r.OwnerWork, &v.OwnerWork)
+		v.restorePrivateWork(r.OwnerWork)
 	}
 	v.StalledReworkRounds = v.StalledReworkRoundsOf()
 	if len(r.InvestigationFindings) != 0 {
@@ -566,10 +565,16 @@ func DecodeSupervision(r db.TodoSupervisionRow) *Supervision {
 		}
 	}
 	if len(r.AutoReview) > 0 {
-		var a StoredAutoReview
+		var a storedReviews
 		if json.Unmarshal(r.AutoReview, &a) == nil {
-			a.AutoReview.WorkerSessionID = a.WorkerSessionID
-			v.AutoReview = &a.AutoReview
+			// Read the earlier slot format once. Never write slots back into auto_review.
+			if len(v.ReviewSlots) == 0 {
+				v.ReviewSlots = a.ReviewSlots
+			}
+			if a.AutoReview != nil {
+				a.AutoReview.WorkerSessionID = a.WorkerSessionID
+			}
+			v.AutoReview = a.AutoReview
 		}
 	}
 	if len(r.Waits) > 0 {

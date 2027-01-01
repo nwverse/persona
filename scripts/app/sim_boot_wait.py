@@ -73,6 +73,8 @@ def wait_booted(udid, timeout):
             # A finished leader can still have children holding the log pipe.
             # Each diagnostic owns a new session; never signal a caller's group.
             stop(process)
+            if code is None and process.returncode is not None and process.returncode >= 0:
+                code = process.returncode
             if code is None:
                 log(f"diagnostic pid {process.pid} stopped at end of boot wait")
             else:

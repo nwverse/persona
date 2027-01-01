@@ -28,7 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
-	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -84,7 +83,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(assistantwire.ReactionRoutes, pattern) {
 			api.HandleFunc(pattern, httpauth.ReactionHandler(func(r *http.Request) (string, bool) {
 				p := principalOf(r.Context())
-				return p.Role, userDeviceWrite(p)
+				return p.Role, p.facts().UserDeviceWrite()
 			}, h.scopedPublicSession, h.sessionOwner, h.forwardHTTP))
 			continue
 		}
@@ -102,7 +101,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			continue
 		case assistantwire.RouteCapabilityInspect, assistantwire.RouteWorkspaceReclaimSummary, assistantwire.RouteWorkspaceReclaimRun:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !h.requireStorageFullRole(w, r) {
+				if !httpauth.RequireStorageFullRole(w, requestRole(r)) {
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -152,7 +151,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !userDeviceWrite(principalOf(r.Context())) {
+				if !principalOf(r.Context()).facts().UserDeviceWrite() {
 					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
@@ -214,28 +213,13 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			}
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/unread-promote" {
-			next := relay
-			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
-				if restrictedAgentData(r) {
-					if m := h.reg().MachineByID(r.PathValue("mid")); m != nil {
-						if s, ok := m.session(r.PathValue("sid")); !ok || s.Archived {
-							writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
-							return
-						}
-					}
-				}
-				next(w, r)
-			})
+			relay = h.privateSessions().Promote(relay)
 		}
 		if pattern == "GET /api/v1/machines/{mid}/launchers/{name}/start-options" {
 			next := relay
 			relay = h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
-				if h.isRevokedID(m.cfg.ID) {
-					writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
-					return
-				}
-				if h.machineUntrusted(m.cfg.ID) {
-					writeErrCode(w, http.StatusConflict, "machine_pending", errors.New("Confirm this computer before starting a session."))
+				if err := h.machineAccess().StartError(m.cfg.ID, errors.New("Confirm this computer before starting a session.")); err != nil {
+					writeErrCode(w, err.Status(), err.Code(), err.Unwrap())
 					return
 				}
 				next(w, r)
@@ -418,7 +402,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			list := []assistantwire.Device{}
 			others := []string{} // ids the hub knows that are not listed: untrusted for now, or absorbed by another entry
 			for _, m := range h.reg().MachinesNow() {
-				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.reg().MachineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
+				if h.machineAccess().Blocked(m.cfg.ID) || h.reg().MachineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
 					others = append(others, m.cfg.ID)
 					continue
 				}
@@ -442,7 +426,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			// complete: the list is every machine there is (from reported its own and the pending computers were
 			// read), so an id in neither it nor others was removed.
 			return json.Marshal(map[string]any{"devices": list, "phone_online": h.phoneClient() != nil,
-				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
+				"complete": h.devicesUpFor(from) && !h.trust.Unknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
 			cards, _ := h.reported.cards.Snapshot()
@@ -456,7 +440,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		}
 	}
 	m := h.reg().MachineByID(p.Device)
-	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
+	if m == nil || h.machineAccess().Blocked(m.cfg.ID) {
 		return nil, rpc.NotSent(noDevice(p.Device))
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move
@@ -527,12 +511,15 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, rpc.NotSent(&rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"})
 		}
 	}
-	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
+	if isBackfillDeviceCall(p.Method, p.Backfill) {
 		release, err := h.acquireBackfillRead(ctx, m)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
+		ctx = devicewire.WithBackfillRead(ctx)
+	} else if isForegroundDeviceCallRead(p.Method, p.Params) {
+		defer h.enterForegroundRead(m)()
 	}
 	if devicewire.IsSessionStart(p.Method) {
 		m.mu.Lock()

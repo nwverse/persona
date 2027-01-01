@@ -2,6 +2,12 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## A tool name must be a string (#52259)
+
+Serde can decode `{"Edit":null}` as the unit variant `Edit`. That would turn a malformed tool name into a
+successful edit in a fold. Decode from a string before selecting the variant, and test that object-shaped names
+are refused while unknown strings remain ignorable.
+
 ## A pending cache write needs the last verified page (#51760)
 
 A complete page and a gapped push can arrive in one worker batch. Saving the final visible list persists a gap;
@@ -39,6 +45,10 @@ older, looser rule of its own. Relying on the hub's verdict instead still hid th
 catch-up and the last round of a `before_seq` page carry neither verdict nor mark. The raw items say on every path that a
 round failed, so the web now reads that from them, and shared cases hold both sides to one rule. The whole-page test had
 passed because its mock hub always sent a verdict. A mock must leave out what the real answer leaves out.
+
+When comparing a settled round across readers (#52221), check the hub's lock separately from its display mark.
+An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
+items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
 
 ## Inline HTML is not one Markdown node (#9420)
 

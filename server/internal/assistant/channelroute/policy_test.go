@@ -72,14 +72,14 @@ func TestPolicyMessageModeSharesGroupAndKeepsTopicAlias(t *testing.T) {
 	if k.Primary() != group {
 		t.Fatalf("topic-bearing group primary = %q, want %q", k.Primary(), group)
 	}
-	if topic := channelroute.TopicKey("oc_g", "omt_1"); k.Alias() != topic {
+	if topic := channel.TopicKey("oc_g", "omt_1"); k.Alias() != topic {
 		t.Fatalf("message-mode alias = %q, want structured topic %q", k.Alias(), topic)
 	} else if k.Topic() != topic {
 		t.Fatalf("Topic() = %q, want %q", k.Topic(), topic)
 	}
 
 	k = r.Keys(msg(channel.ChatKindTopic, "oc_g", "omt_2", "oc_g:t2"))
-	if k.Primary() != group || k.Alias() != channelroute.TopicKey("oc_g", "omt_2") {
+	if k.Primary() != group || k.Alias() != channel.TopicKey("oc_g", "omt_2") {
 		t.Fatalf("topic-kind message = %+v, want group key with topic alias", k)
 	}
 
@@ -163,7 +163,7 @@ func TestPolicyPrivatePolicies(t *testing.T) {
 	if k := perChat.Keys(msg(channel.ChatKindDirect, "dm1", "", "dm1:m")); k.Primary() != dm {
 		t.Fatalf("per_chat DM primary = %q, want %q", k.Primary(), dm)
 	}
-	if k := perChat.Keys(msg(channel.ChatKindDirect, "dm1", "root", "dm1:root")); k.Primary() != channelroute.TopicKey("dm1", "root") {
+	if k := perChat.Keys(msg(channel.ChatKindDirect, "dm1", "root", "dm1:root")); k.Primary() != channel.TopicKey("dm1", "root") {
 		t.Fatalf("per_chat DM topic primary = %q, want topic key", k.Primary())
 	}
 	// Missing chat id falls back to the opaque thread.
@@ -189,11 +189,11 @@ func TestPolicyGroupOverrideWins(t *testing.T) {
 
 	// The overridden group splits its topic even though the default is shared.
 	k := r.Keys(msg(channel.ChatKindGroup, "oc_oncall", "omt_9", "oc_oncall:t"))
-	if k.Primary() != channelroute.TopicKey("oc_oncall", "omt_9") {
+	if k.Primary() != channel.TopicKey("oc_oncall", "omt_9") {
 		t.Fatalf("override group primary = %q, want topic key", k.Primary())
 	}
 	k = r.Keys(msg(channel.ChatKindTopic, "oc_oncall", "omt_9", "oc_oncall:t"))
-	if k.Primary() != channelroute.TopicKey("oc_oncall", "omt_9") {
+	if k.Primary() != channel.TopicKey("oc_oncall", "omt_9") {
 		t.Fatalf("override topic-kind primary = %q, want topic key", k.Primary())
 	}
 	// Flat messages under topic policy follow the target (opaque thread fallback only).
@@ -242,7 +242,7 @@ func TestPolicyUnknownKindFallsBackToThread(t *testing.T) {
 		// A complete structured pair still routes even when the chat kind is unrecognized, as in the legacy modes.
 		if tc.group == channel.GroupPolicyHybrid() || tc.group == channel.GroupPolicyTopic() {
 			k := r.Keys(msg("future", "g", "omt_1", "thread"))
-			if k.Primary() != channelroute.TopicKey("g", "omt_1") {
+			if k.Primary() != channel.TopicKey("g", "omt_1") {
 				t.Errorf("group=%s future kind with topic pair = %q", tc.group, k.Primary())
 			}
 		}
@@ -260,7 +260,7 @@ func TestPolicyIncompleteIdentifiers(t *testing.T) {
 		t.Fatalf("hybrid flat group = %q, want group key", k.Primary())
 	}
 	// A complete topic pair on a group message takes the topic key (same precedence as the legacy enum).
-	if k := hybrid.Keys(msg(channel.ChatKindGroup, "g", "omt_1", "g:t1")); k.Primary() != channelroute.TopicKey("g", "omt_1") {
+	if k := hybrid.Keys(msg(channel.ChatKindGroup, "g", "omt_1", "g:t1")); k.Primary() != channel.TopicKey("g", "omt_1") {
 		t.Fatalf("hybrid group with topic pair = %q, want topic key", k.Primary())
 	}
 	topic := savedRouting(t, channel.PrivatePolicyTarget(), channel.GroupPolicyTopic())

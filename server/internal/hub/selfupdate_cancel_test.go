@@ -152,7 +152,7 @@ func TestDevelopmentCancelUntilAdoption(t *testing.T) {
 			}
 			mux := updateTestMux(u)
 			mux.HandleFunc("POST /test-write", func(http.ResponseWriter, *http.Request) {})
-			gate := h.auth(h.quiesceGate(mux))
+			gate := h.requestAuth().Wrap(h.quiesceGate(mux))
 			request := func(method, path, body string, code int) *httptest.ResponseRecorder {
 				t.Helper()
 				w := httptest.NewRecorder()

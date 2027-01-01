@@ -137,6 +137,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/machines/{id}
 -                    DELETE /api/v1/machines/{mid}/agy-profiles
 -                    DELETE /api/v1/machines/{mid}/browser/cookies
+-                    DELETE /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
 -                    DELETE /api/v1/machines/{mid}/cloud
 -                    DELETE /api/v1/machines/{mid}/computer/apps/revoke/{bundle}
 -                    DELETE /api/v1/machines/{mid}/computer/apps/{bundle}
@@ -206,6 +207,7 @@ todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    GET /api/v1/admin/extensions/{id}/logs
 -                    GET /api/v1/admin/extensions/{id}/logs/stream
 -                    GET /api/v1/admin/extensions/{id}/metrics
+-                    GET /api/v1/admin/extensions/{id}/storage/mail-names
 -                    GET /api/v1/admin/machines
 -                    GET /api/v1/admin/machines/revoked
 -                    GET /api/v1/admin/managers
@@ -551,6 +553,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/botmux
 -                    GET /api/v1/machines/{mid}/browser
 -                    GET /api/v1/machines/{mid}/browser/cookies
+-                    GET /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
 -                    GET /api/v1/machines/{mid}/browsers
 -                    GET /api/v1/machines/{mid}/claude-dirs
 -                    GET /api/v1/machines/{mid}/claude-live-replies
@@ -671,6 +674,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/task-workspace/history
 -                    GET /api/v1/modules/task-workspace/mergetrain
 -                    GET /api/v1/modules/task-workspace/okr/directions/{id}
+-                    GET /api/v1/modules/task-workspace/okr/overview
 -                    GET /api/v1/modules/task-workspace/places
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/repositories
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/trace
@@ -895,6 +899,7 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/extensions/{id}/reconnect
 -                    POST /api/v1/admin/extensions/{id}/restart
 -                    POST /api/v1/admin/extensions/{id}/rollback
+-                    POST /api/v1/admin/extensions/{id}/storage/mail-names/restore
 -                    POST /api/v1/admin/extensions/{id}/upgrade
 -                    POST /api/v1/admin/login
 -                    POST /api/v1/admin/logout
@@ -1215,6 +1220,8 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/agy-profiles
 -                    POST /api/v1/machines/{mid}/browser/cookies
 -                    POST /api/v1/machines/{mid}/browser/cookies/sync
+-                    POST /api/v1/machines/{mid}/browser/profiles/cookies/sync
+-                    POST /api/v1/machines/{mid}/browser/profiles/{profile}/cookies
 -                    POST /api/v1/machines/{mid}/browser/{action}
 -                    POST /api/v1/machines/{mid}/claude/{sid}/takeover
 -                    POST /api/v1/machines/{mid}/cleanup

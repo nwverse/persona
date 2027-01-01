@@ -3733,7 +3733,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
+    "description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3765,6 +3765,12 @@
               "why"
             ],
             "properties": {
+              "review_scope": {
+                "type": "string",
+                "enum": [
+                  "external_or_untracked"
+                ]
+              },
               "task_type": {
                 "type": "string",
                 "enum": [
@@ -3824,6 +3830,14 @@
                   "type": "string"
                 },
                 "description": "Full-text rule slugs"
+              },
+              "project_memory_mode": {
+                "type": "string",
+                "enum": [
+                  "index",
+                  "full",
+                  "none"
+                ]
               },
               "skip_project_memory": {
                 "type": "boolean",
@@ -4156,7 +4170,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -4263,8 +4277,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",

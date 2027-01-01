@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -132,7 +134,7 @@ func TestTmuxClaudeOwnerSendUsesPaneSafetyChecks(t *testing.T) {
 			})
 			if err == nil {
 				t.Errorf("send with a %s in the pane succeeded: %v; want refusal %s", c.name, res, c.code)
-			} else if code, data := refusalOf(t, err); code != c.code || data["delivered"] != deliveredNone {
+			} else if code, data := refusalOf(t, err); code != c.code || data["delivered"] != sessionexec.DeliveredNone {
 				t.Errorf("refusal = %s %v, want %s with delivered=none", code, data, c.code)
 			}
 			if got := env.pane.submitted(); len(got) != 0 || env.pane.writeCount() != 0 {
@@ -156,8 +158,8 @@ func TestTmuxClaudeOwnerSendRefusesUnreadablePane(t *testing.T) {
 	if err == nil {
 		t.Fatalf("send with an unreadable pane succeeded: %v", res)
 	}
-	if code, data := refusalOf(t, err); code != notDelivered || data["delivered"] != deliveredNone {
-		t.Errorf("refusal = %s %v, want %s with delivered=none", code, data, notDelivered)
+	if code, data := refusalOf(t, err); code != termflow.NotDelivered || data["delivered"] != sessionexec.DeliveredNone {
+		t.Errorf("refusal = %s %v, want %s with delivered=none", code, data, termflow.NotDelivered)
 	}
 	if got := env.pane.submitted(); len(got) != 0 || env.pane.writeCount() != 0 {
 		t.Errorf("typed into an unreadable pane: submissions %+v, writes %d", got, env.pane.writeCount())
@@ -187,7 +189,7 @@ func TestTmuxClaudeOwnerSendRequiresTranscriptConfirmation(t *testing.T) {
 			if err == nil {
 				t.Fatalf("an unconfirmed tmux paste succeeded: %v", res)
 			}
-			if !maybeDelivered(err) {
+			if !sessionexec.MaybeDelivered(err) {
 				t.Errorf("unconfirmed send error = %v, want delivered=unknown", err)
 			}
 			if got := env.pane.submitted(); len(got) != 1 {
@@ -211,7 +213,7 @@ func TestTmuxClaudeOwnerSendRefusesSlashCommand(t *testing.T) {
 			})
 			if err == nil {
 				t.Errorf("%s succeeded: %v", text, res)
-			} else if code, data := refusalOf(t, err); code != peerCommand || data["delivered"] != deliveredNone {
+			} else if code, data := refusalOf(t, err); code != peerCommand || data["delivered"] != sessionexec.DeliveredNone {
 				t.Errorf("refusal = %s %v, want %s with delivered=none", code, data, peerCommand)
 			}
 			if got := env.pane.submitted(); len(got) != 0 || env.pane.writeCount() != 0 {

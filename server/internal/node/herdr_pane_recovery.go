@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +22,7 @@ func herdrPaneNotFound(err error) bool {
 
 // herdrClassicStartHost resolves the classic default herdr host a start would use (not herdr-core/Orca/runtime).
 func (n *Node) herdrClassicStartHost(ctx context.Context) (*herdrHost, bool) {
-	launch, err := n.launcherFor(n.startKind(ctx))
+	launch, err := n.launcherFor(n.StartKind(ctx))
 	if err != nil {
 		return nil, false
 	}
@@ -69,7 +70,7 @@ func herdrDegradedRefusal(ctx context.Context, cause error, recoveryErr error) e
 	if recoveryErr != nil {
 		detail += "; recovery: " + recoveryErr.Error()
 	}
-	return refusal(engineMissing,
+	return sessionexec.Refusal(engineMissing,
 		i18n.T(i18n.From(ctx), "rpc-errors.engine_herdr_degraded", i18n.Args{"engine": proto.EngineNames[proto.EngineHerdr]}),
 		map[string]any{
 			"engine": proto.EngineHerdr,

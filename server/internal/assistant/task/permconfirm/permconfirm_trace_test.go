@@ -352,7 +352,7 @@ func permRunConfirmPlanTasks(t *testing.T, submitted []assistantwire.TaskPermiss
 		func(i int) { excluded[i] = true },
 		func(tk *task, deferred bool) { tk.deferred = deferred },
 		func(int, *task, assistantwire.RolePipelineStage) {},
-		func(tk *task, kept assistantwire.TaskPermissionPreview) {
+		func(tk *task, kept assistantwire.TaskPermissionPreview, _ bool) {
 			cp := kept
 			tk.kept = &cp
 		})

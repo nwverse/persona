@@ -186,7 +186,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 		t.Fatalf("the runtime lost its stream when the path was replaced: %v", err)
 	}
 	waitFor(t, "session from the original stream while the path is stale", func() bool {
-		return len(rh.reg.appendSessions(nil)) == 1
+		return len(rh.reg.AppendSessions(nil)) == 1
 	})
 	var calls sync.WaitGroup
 	for range 40 {
@@ -212,7 +212,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	callCtx, end := context.WithTimeout(ctx, 3*time.Second)
 	defer end()
 	var models map[string]string
-	if err := lookupTestRuntime(rh.reg, "agy").peer.Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
+	if err := rh.reg.Runtime("agy").Peer().Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
 		t.Fatalf("first business request on the new stream: %v, %v", models, err)
 	}
 	t.Logf("runtime path repaired at %v, agy hello at %v, first model request at %v", repaired, registered, time.Since(began))

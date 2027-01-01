@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"os"
 	"path/filepath"
@@ -11,6 +9,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,11 +112,11 @@ func TestBranchThatCannotResumeSaysWhy(t *testing.T) {
 	n.freshForks = map[string]bool{branch: true}
 	_, err := request(t, n, "session.send", map[string]any{"session_id": branch, "text": "go on"})
 	code, data := refusalOf(t, err)
-	if code != proto.CodeForkResumeFailed || data["delivered"] != deliveredNone {
+	if code != proto.CodeForkResumeFailed || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("a branch that could not start: %v (data %v)", err, data)
 	}
 	detail, _ := data["detail"].(string)
-	if !strings.Contains(detail, "No conversation found with session ID: "+branch) || strings.Contains(detail, startScriptPrefix) {
+	if !strings.Contains(detail, "No conversation found with session ID: "+branch) || strings.Contains(detail, startfile.StartScriptPrefix) {
 		t.Errorf("detail %q: want Claude Code's words without the start command's echo", detail)
 	}
 	if !strings.Contains(err.Error(), detail) {

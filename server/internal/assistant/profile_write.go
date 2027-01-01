@@ -74,12 +74,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		WorkspaceReclaimOnArchive  *bool                   `json:"workspace_reclaim_on_archive"`
 		Permission                 json.RawMessage         `json:"default_permission_mode"`
 		PermissionTierRaw          json.RawMessage         `json:"permission_tier"`
-		Readonly                   json.RawMessage         `json:"readonly_mode"`
-		ExtensionInstructionsMode  *string                 `json:"extension_instructions_mode"`
-		OrchestrationPolicyRaw     json.RawMessage         `json:"orchestration_policy"`
-		AutoApproveReversible      *bool                   `json:"auto_approve_reversible_settings"`
-		ConfirmAutonomous          *bool                   `json:"confirm_autonomous"`
-		OwnerWordsTriagePatch      json.RawMessage         `json:"owner_words_triage_enabled"`
+		// Deprecated: retired assistant.readonly_mode input is accepted and ignored for backward compatibility.
+		ReadonlyIgnored           json.RawMessage `json:"readonly_mode"`
+		ExtensionInstructionsMode *string         `json:"extension_instructions_mode"`
+		OrchestrationPolicyRaw    json.RawMessage `json:"orchestration_policy"`
+		PermissionPolicyRaw       json.RawMessage `json:"permission_policy"`
+		AutoApproveReversible     *bool           `json:"auto_approve_reversible_settings"`
+		ConfirmAutonomous         *bool           `json:"confirm_autonomous"`
+		OwnerWordsTriagePatch     json.RawMessage `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`
@@ -143,7 +145,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	var mode, readonly, tier, policy string
+	var mode, tier, policy string
 	if in.Permission != nil {
 		if err := json.Unmarshal(in.Permission, &mode); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -196,15 +198,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	if in.Readonly != nil {
-		if err := permissions.ReadReadonly(in.Readonly, &readonly); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if !s.explicitSettingsTarget(w, r) {
-			return
-		}
-	}
 	var extInstrMode string
 	if in.ExtensionInstructionsMode != nil {
 		if err := instprep.ValidateExtensionInstructionsModeHTTP(in.ExtensionInstructionsMode, &extInstrMode); err != nil {
@@ -229,6 +222,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if code, err := permissions.ValidateOrchestrationPolicyHTTP(in.OrchestrationPolicyRaw, in.ConfirmAutonomous, &policy); err != nil {
+			apierr.WriteCode(w, http.StatusBadRequest, code, err)
+			return
+		}
+	}
+	if in.PermissionPolicyRaw != nil {
+		if !s.explicitSettingsTarget(w, r) {
+			return
+		}
+		legacyPresent := in.PermissionTierRaw != nil || in.OrchestrationPolicyRaw != nil || in.Permission != nil || in.AutoApproveReversible != nil
+		if code, err := permissions.ValidatePermissionPolicyHTTPWrite(in.PermissionPolicyRaw, legacyPresent, in.ConfirmAutonomous, s.settings(ctx).Permissions.CurrentPolicy()); err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, code, err)
 			return
 		}
@@ -692,13 +695,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.TaskWorkspacePreference = in.TaskWorkspacePreference
 		}
 		v.ReplyWake.Apply(in.ReplyWake)
-		if in.Readonly != nil {
-			v.Permissions.SetReadonly(readonly)
-		}
 		if in.ExtensionInstructionsMode != nil {
 			v.Instructions.SetMode(extInstrMode)
 		}
-		if err := v.Permissions.Patch(sentMember(in.PermissionTierRaw, tier), sentMember(in.OrchestrationPolicyRaw, policy), &mode, settings.BoolOn(in.ConfirmAutonomous), &v.ParkWatchAutoApprove); err != nil {
+		if err := v.Permissions.PatchProfile(permissions.SentMember(in.PermissionTierRaw, tier), permissions.SentMember(in.OrchestrationPolicyRaw, policy), &mode, in.PermissionPolicyRaw, settings.BoolOn(in.ConfirmAutonomous), &v.ParkWatchAutoApprove); err != nil {
 			return err
 		}
 		if in.MaxReworkRounds != nil {
@@ -1085,6 +1085,8 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 		apierr.Write(w, http.StatusConflict, err)
 	case errors.Is(err, permissions.ErrConfirmRequired):
 		apierr.WriteCode(w, http.StatusBadRequest, permissions.CodeFullAccessConfirmRequired, err)
+	case errors.Is(err, permissions.ErrPermissionPolicyConfirmRequired):
+		apierr.WriteCode(w, http.StatusBadRequest, permissions.CodePermissionPolicyConfirmRequired, err)
 	case errors.Is(err, featurechoice.ErrLabsSeenLimit), errors.Is(err, segmentrotate.ErrAutoFreshSegmentPatch), errors.Is(err, settings.ErrInvalidEmptyTurnNudgeMax):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread), errors.Is(err, convtags.ErrResidentUnavailable):
@@ -1092,12 +1094,4 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 	default:
 		apierr.Write(w, http.StatusInternalServerError, err)
 	}
-}
-
-// sentMember is text as an optional member of a request: nil when raw says it was not sent.
-func sentMember(raw json.RawMessage, text string) *string {
-	if raw == nil {
-		return nil
-	}
-	return &text
 }

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/httpauth/healthstatus"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,7 +72,7 @@ func (h *Hub) healthWithSource(w http.ResponseWriter, r *http.Request, sourceOf 
 	healthstatus.Write(w, r, sourceOf(r) == sourcePublic, healthstatus.NewMetadata(
 		h.hubID(), h.hubName(), h.peerComponent().CenterID(), port, fp, fpNext, h.version, h.healthMon.features.Soon(h.defaultOwnerOrErr, h.features), h.build, h.upd == nil || h.upd.IsConfirmed(),
 	), h.authorizeHealthStatus, func(r *http.Request, proof, tok, manager string) bool {
-		return h.extensionProof(r, proof, tok, manager) == proofOK
+		return h.proofSource().Valid(r, proof, tok, manager)
 	}, h.managerCaller(assistantwire.AssistantID))
 }
 
@@ -81,7 +81,7 @@ func (h *Hub) authorizeHealthStatus(ctx context.Context, tok string) (healthstat
 	switch p.Role {
 	case roleFull, roleAnswer, roleScoped, roleExtension:
 	case roleReadOnly:
-		ok = ok && h.readOnlyPrincipalAllowed(p.Kind)
+		ok = ok && httpauth.ReadOnlyEnabled(p.Kind, h.readOnlySessionsAllowed)
 	default:
 		ok = false
 	}

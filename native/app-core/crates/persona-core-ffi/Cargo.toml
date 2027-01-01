@@ -12,12 +12,15 @@ name = "persona_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["session-search"]
+default = ["chat-search", "link-routing", "session-search"]
+chat-search = ["persona-core-domain/chat-search"]
+link-routing = ["persona-core-domain/link-routing"]
 session-search = ["persona-core-domain/session-search"]
 test-support = ["persona-core-runtime/test-support"]
 # Device counters for Debug and the opt-in optimized instrumentation APK, without host test hooks.
 android-attribution = ["persona-core-runtime/android-attribution"]
-# Android Release excludes debug/test JNI projections and the entries, triage, session search, Inbox and sync replay exports.
+# Android Release excludes debug/test JNI projections and the entries, triage, sidebar chats, session search,
+# chat search, fold summaries, Inbox, side fold, link classification, permission title and sync replay exports.
 release-android = []
 
 [dependencies]

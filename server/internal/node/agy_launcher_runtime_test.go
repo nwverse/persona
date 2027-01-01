@@ -15,6 +15,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -308,7 +311,7 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 	if _, err := n.launchers(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if !shellLauncherNames()["agy-wrapper"] {
+	if !runtimeowner.ShellLauncherNames()["agy-wrapper"] {
 		t.Fatal("the wrapper was not discovered as a shell launcher")
 	}
 	n.logger = log.New(io.Discard, "", 0)
@@ -329,7 +332,7 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 	_, err := nodeCall(t, n, "session.start", params)
 	code, data := refusalOf(t, err)
 	if code != proto.CodeLauncherIncompatible || data["reason"] != "agy_companion_launcher_unsupported" ||
-		data["delivered"] != deliveredNone || !strings.Contains(err.Error(), "Antigravity") || strings.Contains(err.Error(), "unknown host") {
+		data["delivered"] != sessionexec.DeliveredNone || !strings.Contains(err.Error(), "Antigravity") || strings.Contains(err.Error(), "unknown host") {
 		t.Fatalf("explicit companion start: %v, data %v", err, data)
 	}
 	if len(f.trace("tab.create")) != 0 || len(f.trace("pane.send_input")) != 0 {
@@ -423,7 +426,7 @@ func TestAgyCompanionHostTakesExternalCompanionLauncher(t *testing.T) {
 	}
 	_, err := start("agy-desktop")
 	code, data := refusalOf(t, err)
-	if code != proto.CodeLauncherIncompatible || data["reason"] != "agy_companion_launcher_unsupported" || data["delivered"] != deliveredNone {
+	if code != proto.CodeLauncherIncompatible || data["reason"] != "agy_companion_launcher_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("host agy with a non-companion runtime's launcher: %v, data %v", err, data)
 	}
 	if starts := desktop.got("session.start"); len(starts) != 0 {
@@ -496,7 +499,7 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 			switch {
 			case readonly && (err != nil || len(starts) != 1 || json.Unmarshal(starts[0], &start) != nil || start["permission_mode"] != "plan"):
 				t.Fatalf("read-only start on the companion: %v, starts %s", err, starts)
-			case !readonly && (rpcCode(err) != "readonly_unsupported" || len(starts) != 0):
+			case !readonly && (runtimeextras.RPCCode(err) != "readonly_unsupported" || len(starts) != 0):
 				t.Fatalf("read-only start on a companion without caps.readonly: %v, starts %s", err, starts)
 			}
 			if len(f.trace("tab.create")) != 0 {
@@ -808,9 +811,11 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	companion := n.assistantRuntime("agy-acct-a")
 	// When the local agy companion advertises supervision_policy, eligible discovered wrappers inherit it
 	// (matching assistant.segment.check) without taking BuiltinCompanion, while ineligible wrappers stay closed.
-	companion.mu.Lock()
-	companion.hello.Caps.SupervisionPolicy = true
-	companion.mu.Unlock()
+	supHello := companion.Facts().Hello()
+	supHello.Caps.SupervisionPolicy = true
+	if _, _, err := n.runtimes.RegisterHello(companion, supHello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	raw, err = nodeCall(t, n, "launchers.list", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
@@ -934,9 +939,11 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 		t.Fatal("resume must send the original session to account B without starting another session")
 	}
 
-	companion.mu.Lock()
-	companion.hello.Caps.Models = false
-	companion.mu.Unlock()
+	noModelsHello := companion.Facts().Hello()
+	noModelsHello.Caps.Models = false
+	if _, _, err := n.runtimes.RegisterHello(companion, noModelsHello, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	raw, err = nodeCall(t, n, "launchers.models", map[string]any{"name": "agy-acct-a", "purpose": "assistant"})
 	var static proto.LauncherModels
 	if err != nil || json.Unmarshal(raw, &static) != nil || static.Agent != agyAgent || len(static.Models) != 0 {

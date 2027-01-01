@@ -95,7 +95,7 @@ func (n *Node) isAssistantShareSession(sessionID, runtimeTranscript, path string
 	if runtimeTranscript != "" && (n.isAssistantSession(runtimeTranscript) || n.ownedAssistantSource(runtimeTranscript)) {
 		return true
 	}
-	if s, _, ok := n.runtimes.rowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
+	if s, _, ok := n.runtimes.RowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
 		return true
 	}
 	return path != "" && compat.IsAssistantTranscript(path)
@@ -201,7 +201,7 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	}
 	// Runtime-native Claude transcripts use the same complete schema-backed
 	// source. Runtime Item streams alone have no complete checkpoint contract.
-	path := n.transcriptPath(sessionID)
+	path := n.TranscriptPath(sessionID)
 	if path == "" {
 		return deny("source_incomplete")
 	}

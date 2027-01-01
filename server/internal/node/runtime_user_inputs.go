@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type runtimeUserInputsFlightKey struct {
-	conn       *runtimeConn
+	conn       *runtimeowner.Conn
 	profileGen uint64
 	leased     bool
 	sessionID  string
@@ -32,7 +33,7 @@ func (g *runtimeUserInputsFlightGroup) invalidate(sessionID string) {
 		g.fg.Invalidate(func(k runtimeUserInputsFlightKey) bool { return k.sessionID == sessionID })
 	}
 }
-func (g *runtimeUserInputsFlightGroup) invalidateConn(conn *runtimeConn) {
+func (g *runtimeUserInputsFlightGroup) invalidateConn(conn *runtimeowner.Conn) {
 	if g != nil && conn != nil {
 		g.fg.InvalidateCancel(func(k runtimeUserInputsFlightKey) bool { return k.conn == conn })
 	}
@@ -41,13 +42,13 @@ func (g *runtimeUserInputsFlightGroup) do(ctx context.Context, key runtimeUserIn
 	return g.fg.Do(ctx, key, 0, transcriptindex.CloneUserInputIndex, fn)
 }
 
-func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeConn, label string, p runtimeCallParams) (proto.UserInputIndex, error) {
-	if h.quarantined() {
+func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeowner.Conn, label string, p runtimeCallParams) (proto.UserInputIndex, error) {
+	if h.Quarantined() {
 		return proto.UserInputIndex{}, runtimeextras.ErrRuntimeQuarantined(label)
 	}
-	isDesktop := isAgyDesktopSessionID(p.SessionID)
-	dctx := runtimeDispatchFrom(ctx)
-	expectGen, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, dctx)
+	isDesktop := runtimeowner.IsAgyDesktopSessionID(p.SessionID)
+	dctx := runtimeextras.RuntimeDispatchFrom(ctx)
+	expectGen, err := n.runtimes.CheckDispatchCtx(h, p.SessionID, isDesktop, dctx)
 	if err != nil {
 		return proto.UserInputIndex{}, err
 	}
@@ -57,10 +58,10 @@ func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeConn, label 
 		if err := c.Err(); err != nil {
 			return err
 		}
-		if h.quarantined() {
+		if h.Quarantined() {
 			return runtimeextras.ErrRuntimeQuarantined(label)
 		}
-		_, err := n.runtimes.checkDispatchCtx(h, p.SessionID, isDesktop, curDctx)
+		_, err := n.runtimes.CheckDispatchCtx(h, p.SessionID, isDesktop, curDctx)
 		return err
 	}
 	read := func(callCtx context.Context, req any) (json.RawMessage, error) {
@@ -70,9 +71,9 @@ func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeConn, label 
 		cctx, cancel := context.WithTimeout(callCtx, runtimeCallTimeout)
 		defer cancel()
 		var out json.RawMessage
-		err := h.peer.Call(cctx, "session.items", req, &out)
+		err := h.Peer().Call(cctx, "session.items", req, &out)
 		if err != nil {
-			if !isRPCError(err) {
+			if !runtimeextras.IsRPCError(err) {
 				err = fmt.Errorf("%s: %w", label, err)
 			}
 			return nil, err
@@ -108,10 +109,10 @@ func (n *Node) runtimeUserInputsWithHighlights(ctx context.Context, sid string, 
 	}, nil)
 }
 
-func (n *Node) collectRuntimeUserInputsCoalesced(ctx context.Context, conn *runtimeConn, profileGen uint64, leased bool, sid, echoKey string, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string, read func(context.Context, any) (json.RawMessage, error), validate func(context.Context) error) (proto.UserInputIndex, error) {
+func (n *Node) collectRuntimeUserInputsCoalesced(ctx context.Context, conn *runtimeowner.Conn, profileGen uint64, leased bool, sid, echoKey string, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string, read func(context.Context, any) (json.RawMessage, error), validate func(context.Context) error) (proto.UserInputIndex, error) {
 	serial := 0
 	if conn != nil {
-		serial = conn.serial
+		serial = conn.Serial()
 	}
 	run := func(runCtx context.Context) (proto.UserInputIndex, error) {
 		allow := func() bool { return validate == nil || validate(runCtx) == nil }

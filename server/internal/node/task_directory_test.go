@@ -93,7 +93,7 @@ func TestTaskDirectoryKeepsProjectSkillFiles(t *testing.T) {
 	if err := os.WriteFile(file, []byte("# Project skill"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	env, release := n.assistantLarkEnv(dir, "")
+	env, release := n.commandLaunch().Process(dir, "")
 	defer release()
 	_ = env
 	got, err := os.ReadFile(file)

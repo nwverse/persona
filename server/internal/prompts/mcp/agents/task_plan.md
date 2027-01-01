@@ -1,4 +1,4 @@
-Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
 wait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;
 No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{template "shared/mcp_language" .}}
@@ -35,6 +35,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
           "why"
         ],
         "properties": {
+          "review_scope": {"type":"string","enum":["external_or_untracked"]},
           "task_type": {
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"]
@@ -47,6 +48,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "description": "{{if eq .Lang "en"}}Match the role's `brief` granularity; see persona-work task-plan.{{else if eq .Lang "ja"}}ロールの `brief` 粒度に合わせる（詳細は task-plan）。{{else}}按角色 `brief` 粒度写，细则见 task-plan。{{end}}"{{end}}
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
+          "project_memory_mode": {"type": "string", "enum": ["index", "full", "none"]},
           "skip_project_memory": {
             "type": "boolean",
             "description": "default false;no project/direction memory prompt"
@@ -159,7 +161,7 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Advice. See boundary_constraints{{end}}"
+            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Advisory{{end}}"
           },
           "boundary_constraints": {
             "type": "object",
@@ -224,8 +226,8 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "type": "string"
           },
           "tier": {
-            "type": "string",
-            "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset;speed wins{{end}}"
+            "type": "string"{{if .CollaborationRoles}},
+            "description": "Worker collaboration role handle. Omit to use the default role."{{end}}
           },
           "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
           "effort": {

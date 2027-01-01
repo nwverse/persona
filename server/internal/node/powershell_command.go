@@ -29,10 +29,6 @@ func powerShellManagedEnvironment(assignments []string) string {
 	return hostproc.PowerShellManagedEnvironment(assignments)
 }
 
-func powerShellStartScript(path, command, prelude string) string {
-	return hostproc.PowerShellStartScript(path, command, prelude, agentUnsetNames())
-}
-
 func powerShellCodexCommand(command string, args []string, routeCodex bool) string {
 	prelude := codexstart.PowerShellAssistantPathPrelude
 	if routeCodex {

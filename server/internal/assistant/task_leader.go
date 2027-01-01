@@ -1068,6 +1068,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		if verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled {
 			v.ResumedAt = nil
 		}
+		v.DecideReview(r.Verdict, r.At)
 		v.Reviews = append(v.Reviews, r)
 		return true
 	}, closing, leaderGuard)

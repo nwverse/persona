@@ -17,13 +17,16 @@ import (
 	"github.com/nwverse/persona/server/internal/node/compactliveness"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Compacting a nearly full Agent before a message goes in (#11137). The assistant's agent_send asks for it
-// (sendOpts.CompactIfFull): rather than starting a replacement that knows nothing of the Agent's work, the Agent's own
+// (inputwire.SendOptions.CompactIfFull): rather than starting a replacement that knows nothing of the Agent's work, the Agent's own
 // runtime compacts its context (Claude Code's and Codex's /compact; a joined Codex's thread/compact/start, which
 // sendLocked picks for /compact, codex_remote_compact.go) and the message goes in after it.
 //
@@ -119,7 +122,7 @@ func (n *Node) compactBusy(id string) (busy, live bool) {
 // contextUse is session id's context as its transcript says it now: what the latest reply saw and the model's window
 // (0 when either is unknown, as after a compaction until the next reply).
 func (n *Node) contextUse(id string) (tokens, window int) {
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return 0, 0
 	}
@@ -136,16 +139,9 @@ func (n *Node) contextUse(id string) (tokens, window int) {
 
 // A task can move to a terminal after advertising idle compaction. Direct pane
 // and outside-terminal sends bypass sendCompacting, so they check this too.
-func (o sendOpts) checkTerminalCompact(ctx context.Context) error {
-	if o.CompactIfFull && o.RequireIdleCompact {
-		return agyCompactFailed(ctx, "terminal sessions cannot compact before input")
-	}
-	return nil
-}
-
 // sendCompacting is session.send with CompactIfFull: compacted first when nearly full, else n.send.
-func (n *Node) sendCompacting(ctx context.Context, id, text string, images []proto.Image, opts sendOpts) error {
-	if err := opts.checkTerminalCompact(ctx); err != nil {
+func (n *Node) sendCompacting(ctx context.Context, id, text string, images []proto.Image, opts inputwire.SendOptions) error {
+	if err := termflow.CheckCompact(ctx, opts); err != nil {
 		return err
 	}
 	compactable, why := n.compactableRuntime(id)
@@ -158,12 +154,12 @@ func (n *Node) sendCompacting(ctx context.Context, id, text string, images []pro
 	switch compactliveness.DecidePlan(true, compactable, busy, full) {
 	case compactliveness.PlanHold:
 		n.logf("session %s: context %d of %d, mid-turn: the message waits for the turn, then a compaction", short(id), tokens, window)
-		markSendQueued(ctx)
+		sessionexec.MarkQueued(ctx, false)
 		noteCompact(ctx, true, false)
 		n.enqueueSendAfterTurn(id, text, images, opts)
 		return nil
 	case compactliveness.PlanThenSend:
-		unlock, err := n.inputTurn(ctx, id)
+		unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -173,15 +169,15 @@ func (n *Node) sendCompacting(ctx context.Context, id, text string, images []pro
 	if full && !compactable {
 		n.logf("session %s: context %d of %d, but %s: sent without compacting", short(id), tokens, window, why)
 	}
-	return n.send(ctx, id, text, images, opts)
+	return n.sender().Send(ctx, id, text, images, opts)
 }
 
 // compactThenSend holds the input lock. Only the initial attempt may start a holder on a turn collision.
-func (n *Node) compactThenSend(ctx context.Context, id, text string, images []proto.Image, opts sendOpts, allowHold bool) error {
+func (n *Node) compactThenSend(ctx context.Context, id, text string, images []proto.Image, opts inputwire.SendOptions, allowHold bool) error {
 	return n.compactThenSendWithHold(ctx, id, text, images, opts, allowHold, -1)
 }
 
-func (n *Node) compactThenSendWithHold(ctx context.Context, id, text string, images []proto.Image, opts sendOpts, allowHold bool, heldOff int64) error {
+func (n *Node) compactThenSendWithHold(ctx context.Context, id, text string, images []proto.Image, opts inputwire.SendOptions, allowHold bool, heldOff int64) error {
 	held := !allowHold // held behind a turn (sendAfterTurn), or behind the compaction's own turn: the next turn is its own
 	if tokens, window := n.contextUse(id); proto.ContextNearlyFull(tokens, window) {
 		if ok, _ := n.compactableRuntime(id); ok {
@@ -201,7 +197,7 @@ func (n *Node) compactThenSendWithHold(ctx context.Context, id, text string, ima
 						// The turn (often a goal resume) started in the same instant: never force /compact into it. Hold the
 						// message behind the turn and compact once it ends (#33691).
 						n.logf("session %s: a turn is active before /compact; holding the message until it ends", short(id))
-						markSendQueued(ctx)
+						sessionexec.MarkQueued(ctx, false)
 						noteCompact(ctx, true, false)
 						n.enqueueSendAfterTurn(id, text, images, opts)
 						return nil
@@ -213,7 +209,7 @@ func (n *Node) compactThenSendWithHold(ctx context.Context, id, text string, ima
 						n.state.Stopped(id, proto.StopCompactFailed)
 						extra["agent_quit"] = true
 					}
-					return refusal(proto.CodeCompactFailed, fmt.Sprintf("its context is nearly full (%d of %d tokens) and compacting it failed: %v. The message was not sent", tokens, window, err), extra)
+					return sessionexec.Refusal(proto.CodeCompactFailed, fmt.Sprintf("its context is nearly full (%d of %d tokens) and compacting it failed: %v. The message was not sent", tokens, window, err), extra)
 				}
 				n.logf("session %s: compacted in %s; the message goes in now", short(id), time.Since(began).Round(time.Second))
 				noteCompact(ctx, false, true)
@@ -222,12 +218,12 @@ func (n *Node) compactThenSendWithHold(ctx context.Context, id, text string, ima
 		}
 	}
 	if held { // whatever ran meanwhile, the manager gives the message's mark to the next turn
-		runtimeextras.HeldInput(id, runtimeextras.InputNamed(opts.ClientMsgID, opts.OnceID)).Send(n.peer)
+		runtimeextras.HeldInput(id, runtimeextras.InputNamed(string(opts.ClientMsgID), opts.OnceID)).Send(n.peer)
 	}
-	return n.sendLocked(ctx, id, text, images, opts)
+	return n.sender().SendLocked(ctx, id, text, images, opts)
 }
 
-func (n *Node) enqueueSendAfterTurn(id, text string, images []proto.Image, opts sendOpts) {
+func (n *Node) enqueueSendAfterTurn(id, text string, images []proto.Image, opts inputwire.SendOptions) {
 	wait, release := n.execution().CompactHeld().Reserve(id)
 	go func() {
 		defer release()
@@ -241,20 +237,20 @@ func (n *Node) enqueueSendAfterTurn(id, text string, images []proto.Image, opts 
 // sendAfterTurn is a held message: once the Agent's turn has ended, compacted if still nearly full, then
 // sent. One that cannot go in leaves the session waiting for the user with why (lostFirst) and notifies the Hub
 // immediately so supervised tasks do not sit silently until a periodic poll.
-func (n *Node) sendAfterTurn(id, text string, images []proto.Image, opts sendOpts) {
+func (n *Node) sendAfterTurn(id, text string, images []proto.Image, opts inputwire.SendOptions) {
 	release := n.execution().CompactHeld().Take(id)
 	defer release()
 	n.sendAfterTurnLocked(id, text, images, opts)
 }
 
-func (n *Node) sendAfterTurnLocked(id, text string, images []proto.Image, opts sendOpts) {
+func (n *Node) sendAfterTurnLocked(id, text string, images []proto.Image, opts inputwire.SendOptions) {
 	ctx, cancel := context.WithTimeout(context.Background(), compactTurnWait+compactBeforeSendDeadline)
 	defer cancel()
 	_, heldOff := n.transcriptSize(id)
 	err := compactliveness.RunHeldSend(ctx, func(wctx context.Context) error {
 		return n.waitTurnEnd(wctx, id)
 	}, func(actx context.Context) error {
-		unlock, err := n.inputTurn(actx, id)
+		unlock, err := n.execution().InputTurn(actx, id, &n.starts, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -265,12 +261,12 @@ func (n *Node) sendAfterTurnLocked(id, text string, images []proto.Image, opts s
 	})
 	if err != nil {
 		n.logf("session %s: the message held for a compaction did not go in: %v", short(id), err)
-		n.lostFirst.set(id, fmt.Sprintf(lostCompact, err), time.Now())
+		n.lostFirst.Set(id, fmt.Sprintf(lostCompact, err), time.Now())
 	} else {
-		n.lostFirst.clear(id)
+		n.lostFirst.Clear(id)
 	}
 	if n.peer != nil {
-		_ = n.peer.Notify(nodeproto.EventCompactDelivery, compactliveness.CompactDeliveryEvent(id, opts.ClientMsgID, err))
+		_ = n.peer.Notify(nodeproto.EventCompactDelivery, compactliveness.CompactDeliveryEvent(id, string(opts.ClientMsgID), err))
 	}
 	n.notifySessionsSoon()
 }
@@ -308,8 +304,8 @@ func (n *Node) compactLocked(ctx context.Context, id string) error {
 	if n.compactTurnCollisionNow(ctx, id, pane) {
 		return compactliveness.ErrTurnActive
 	}
-	if err := n.sendLocked(ctx, id, "/compact", nil, sendOpts{}); err != nil {
-		if !maybeDelivered(err) {
+	if err := n.sender().SendLocked(ctx, id, "/compact", nil, inputwire.SendOptions{}); err != nil {
+		if !sessionexec.MaybeDelivered(err) {
 			return fmt.Errorf("/compact was not taken: %w", err)
 		}
 		// Typed, but its screen did not confirm it in time (a Codex busy compacting a large context shows no empty box):
@@ -322,7 +318,7 @@ func (n *Node) compactLocked(ctx context.Context, id string) error {
 			busy, registered := n.compactBusy(id)
 			return busy, n.compactLivenessObservation(ctx, id, pane, registered)
 		},
-		func() string { return n.transcriptPath(id) },
+		func() string { return n.TranscriptPath(id) },
 		func() int { now, _ := n.contextUse(id); return now },
 	)
 	if errors.Is(err, compactliveness.ErrGone) {
@@ -337,7 +333,7 @@ func (n *Node) compactLocked(ctx context.Context, id string) error {
 }
 
 func (n *Node) transcriptSize(id string) (string, int64) {
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if st, err := os.Stat(path); path != "" && err == nil {
 		return path, st.Size()
 	}
@@ -345,7 +341,7 @@ func (n *Node) transcriptSize(id string) (string, int64) {
 }
 
 func (n *Node) compactMeta(id string, bg bool) (string, quickMeta, bool) {
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	st, err := os.Stat(path)
 	if path == "" || err != nil {
 		return "", quickMeta{}, false
@@ -400,7 +396,7 @@ func (c claudeCLI) turnFresh(id string) bool {
 
 func (c claudeCLI) compactCollides(ctx context.Context, id, pane string, busy bool) bool {
 	a, hasAgent := c.n.agent(id)
-	_, compacting := c.n.ccPlugins.compaction(id)
+	_, compacting := c.n.ccPlugins.Compaction(id)
 	working := (hasAgent && claude.SpinnerTitle(a.RawTitle)) || compacting
 	if !working && pane != "" {
 		text, err := c.n.readPane(ctx, pane, "recent", claude.LiveLines)
@@ -420,7 +416,7 @@ func (c claudeCLI) compactSigns(ctx context.Context, id, pane string) (terminal,
 		}
 	}
 	if !terminal {
-		_, compacting := c.n.ccPlugins.compaction(id)
+		_, compacting := c.n.ccPlugins.Compaction(id)
 		evidence = evidence || compacting || c.turnFresh(id)
 	}
 	return terminal, evidence
@@ -482,7 +478,7 @@ func (n *Node) compactLivenessObservation(ctx context.Context, id, pane string, 
 }
 
 func isTerminalPaneError(err error) bool {
-	return herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrNotRunning) || errors.Is(err, errTerminalFinished)
+	return herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrNotRunning) || errors.Is(err, host.ErrTerminalFinished)
 }
 
 // composerReady waits, for a Codex in one of Persona's terminals that does not go through its app-server, until
@@ -506,13 +502,15 @@ func (c codexCLI) composerReady(ctx context.Context, id string) error {
 			return n.compactLivenessObservation(w, id, a.PaneID, false)
 		},
 		func(w context.Context) (string, error) { return n.readPane(w, a.PaneID, "visible", screen.DialogLines) },
-		func(w context.Context, keys ...string) error { return n.sendKeys(w, a.PaneID, keys...) },
+		func(w context.Context, keys ...string) error { return n.paneIO().SendKeys(w, a.PaneID, keys...) },
 		func(w context.Context) (screen.CodexScreen, error) { return n.codexScreen(w, a.PaneID) },
 		func(c context.Context) error {
 			return n.agentExited(c, a.PaneID, "after it was resumed, before it showed its input box")
 		},
 		func() { n.logf("session %s: skipped Codex's update offer before /compact", short(id)) },
-		func(draft string) error { return refusal(screen.InputDraft, codexask.DraftMessage(draft), nil) },
+		func(draft string) error {
+			return sessionexec.Refusal(screen.InputDraft, codexask.DraftMessage(draft), nil)
+		},
 	)
 }
 
@@ -522,7 +520,7 @@ func (n *Node) settleCodexStartup(ctx context.Context, pane string) {
 	compactliveness.SettleCodexStartup(
 		ctx, codexStartupLook, codexStep,
 		func(l context.Context) (string, error) { return n.readPane(l, pane, "visible", screen.DialogLines) },
-		func(l context.Context, keys ...string) error { return n.sendKeys(l, pane, keys...) },
+		func(l context.Context, keys ...string) error { return n.paneIO().SendKeys(l, pane, keys...) },
 		func() { n.logf("pane %s: skipped Codex's update offer after its start", pane) },
 	)
 }

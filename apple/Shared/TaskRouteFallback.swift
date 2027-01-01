@@ -5,6 +5,8 @@ nonisolated struct TaskRouteFeatures: Equatable, Sendable {
     var writeRoutes = false
     /// The Task Kernel read routes and contracts (`tasks_contracts_v1`) are available.
     var tasksContracts = false
+    var tasksConversationFilter = false
+    var todoRelatedConversation = false
     /// `TaskSummary` carries `quiet` and `priority`.
     var tasksSummaryV2 = false
     /// Committed Core write receipts carry `due_at`, `priority`, `project` and `cancelled_at`.
@@ -24,6 +26,8 @@ nonisolated struct TaskRouteFeatures: Equatable, Sendable {
     init(_ listed: Set<String>) {
         writeRoutes = listed.contains(TaskRouteCapabilities.writeRoutesFeature)
         tasksContracts = listed.contains(TaskRouteCapabilities.coreReadFeature)
+        tasksConversationFilter = listed.contains("tasks_conversation_filter_v1")
+        todoRelatedConversation = listed.contains("todo_related_conversation")
         tasksSummaryV2 = listed.contains(TaskRouteCapabilities.summaryV2Feature)
         tasksWriteAckV2 = listed.contains(TaskRouteCapabilities.writeAckV2Feature)
         personalTodos = listed.contains(TaskRouteCapabilities.personalTodosFeature)

@@ -6,10 +6,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +22,7 @@ func (n *Node) isDispatchReadonly(id string) bool {
 
 // isReadonlyProtected reports whether id (and its parent/fork id set) is bound to enforced read-only, dispatch
 // read-only, a pending readonly start window, or a binding conflict, all read from one atomic registry snapshot.
-func (n *Node) isReadonlyProtected(h *runtimeConn, id string) bool {
+func (n *Node) isReadonlyProtected(h *runtimeowner.Conn, id string) bool {
 	if n == nil || id == "" {
 		return false
 	}
@@ -28,10 +30,10 @@ func (n *Node) isReadonlyProtected(h *runtimeConn, id string) bool {
 		return n.isDispatchReadonly(id)
 	}
 	if h == nil {
-		h, _, _ = n.runtimes.belongs(id)
+		h, _, _ = n.runtimes.Belongs(id)
 	}
 	ids := n.readonlySessionIDs(h, id)
-	pending, rt, _, dispatch, _, conflict := n.runtimes.readonlySnapshot(ids, n.readonlyBindingForSessionIDs)
+	pending, rt, _, dispatch, _, conflict := n.runtimes.ReadonlySnapshot(ids, n.state)
 	return pending || dispatch || rt != "" || conflict
 }
 func (n *Node) enforcedReadonlyRuntimeOf(id string) string {
@@ -39,50 +41,46 @@ func (n *Node) enforcedReadonlyRuntimeOf(id string) string {
 	return st.EnforceReadonlyRuntime()
 }
 func (n *Node) readonlyBindingForSessionIDs(ids ...string) (runtimeID string, persistedSandbox, dispatch bool, cwd string, conflict bool) {
-	return runtimeextras.AggregateReadonlyBindings(ids, func(id string) (string, bool, bool, string, bool) {
-		st, ok := n.state.Get(id)
-		return st.EnforceReadonlyRuntime(), st.EnforceReadonlyOSSandbox(), st.DispatchReadonly(), st.Cwd(), ok
-	})
+	return runtimeowner.ReadonlyBinding(n.state, ids...)
 }
 
+// readonlyBinding is what the records of ids, a session and those it takes restrictions from, hold them to together.
+
 // rowLookup returns nil for a nil host so callers skip runtime-row resolution exactly as before.
-func (h *runtimeConn) rowLookup() func(string) (proto.Session, bool) {
-	if h == nil {
-		return nil
-	}
-	return h.row
-}
-func (n *Node) readonlySessionIDs(h *runtimeConn, id string) []string {
-	row, hasRow := h.row(id)
+
+func (n *Node) readonlySessionIDs(h *runtimeowner.Conn, id string) []string {
+	row, hasRow := h.Row(id)
 	st, _ := n.state.Get(id)
-	return runtimeextras.CollectReadonlySessionIDs(id, row, hasRow, n.state != nil, st.ParentSessionID(), h.rowLookup(), n.isAssistantSession, runtimeIDRe.MatchString)
+	return runtimeextras.CollectReadonlySessionIDs(id, row, hasRow, n.state != nil, st.ParentSessionID(), h.RowLookup(), n.isAssistantSession, runtimeowner.ValidID)
 }
 func (n *Node) trustedSandboxSessionIDs(id string) []string {
-	st, _ := n.state.Get(id)
-	return runtimeextras.CollectTrustedSandboxSessionIDs(id, n.state != nil, st.ParentSessionID(), runtimeIDRe.MatchString)
+	return runtimeowner.TrustedSessions(n.state, id)
 }
-func (n *Node) readonlyForkBlocked(h *runtimeConn, id string) bool {
+
+// trustedSessions are session id and the parents that this node itself knows it has.
+
+func (n *Node) readonlyForkBlocked(h *runtimeowner.Conn, id string) bool {
 	ids := n.readonlySessionIDs(h, id)
 	_, _, _, _, conflict := n.readonlyBindingForSessionIDs(ids...)
-	return n.runtimes.isPendingReadonly(ids...) || conflict
+	return n.runtimes.IsPendingReadonly(ids...) || conflict
 }
-func (n *Node) readonlyCallBinding(h *runtimeConn, id string) (ids []string, runtimeID string, persistedSandbox, dispatch, conflict bool, launcher string) {
+func (n *Node) readonlyCallBinding(h *runtimeowner.Conn, id string) (ids []string, runtimeID string, persistedSandbox, dispatch, conflict bool, launcher string) {
 	ids = n.readonlySessionIDs(h, id)
 	runtimeID, persistedSandbox, dispatch, _, conflict = n.readonlyBindingForSessionIDs(ids...)
 	return ids, runtimeID, persistedSandbox, dispatch, conflict, n.readonlyLauncherForIDs(ids)
 }
 func (n *Node) readonlyLauncherForIDs(ids []string) string {
-	return runtimeextras.FirstReadonlyLauncher(ids, func(id string) (string, bool) { st, ok := n.state.Get(id); return st.Launcher(), ok })
+	return runtimeowner.ReadonlyLauncher(n.state, ids)
 }
 
 // readonlyExcludedID builds the start/fork exclusion predicate from the owner snapshot taken under the registry lock.
-func (n *Node) readonlyExcludedID(h *runtimeConn, start runtimebind.Start) func(string) bool {
-	return runtimeextras.ForkExcludedID(start.AlreadyOwned, func(id string) bool { owner := n.runtimes.ownerOf(id); return owner != nil && owner != h }, func(id string) bool { _, ok := n.state.Get(id); return ok })
+func (n *Node) readonlyExcludedID(h *runtimeowner.Conn, start runtimebind.Start) func(string) bool {
+	return runtimeextras.ForkExcludedID(start.AlreadyOwned, func(id string) bool { owner := n.runtimes.OwnerOf(id); return owner != nil && owner != h }, func(id string) bool { _, ok := n.state.Get(id); return ok })
 }
 
 // readonlyActionGate is the shared entry/late gate for compact, queue and rewind actions. It annotates params
 // before the RPC and only re-validates on a late check; another connection owning the session is always refused.
-func (n *Node) readonlyActionGate(ctx context.Context, h *runtimeConn, id string, expectGen, expectCapGen uint64, prevEnforce, late bool, params map[string]any, fallbackLauncher string, setChannel bool) (bool, error) {
+func (n *Node) readonlyActionGate(ctx context.Context, h *runtimeowner.Conn, id string, expectGen, expectCapGen uint64, prevEnforce, late bool, params map[string]any, fallbackLauncher string, setChannel bool) (bool, error) {
 	if params == nil {
 		return n.readonlySendGate(ctx, h, id, expectGen, expectCapGen, prevEnforce, late, nil, fallbackLauncher, setChannel)
 	}
@@ -93,28 +91,24 @@ func (n *Node) readonlyActionGate(ctx context.Context, h *runtimeConn, id string
 }
 
 // readonlySendGate is readonlyActionGate for a message: it adds to req what keeps the session from writing.
-func (n *Node) readonlySendGate(ctx context.Context, h *runtimeConn, id string, expectGen, expectCapGen uint64, prevEnforce, late bool, req *agentexec.SendRequest, fallbackLauncher string, setChannel bool) (bool, error) {
+func (n *Node) readonlySendGate(ctx context.Context, h *runtimeowner.Conn, id string, expectGen, expectCapGen uint64, prevEnforce, late bool, req *agentexec.SendRequest, fallbackLauncher string, setChannel bool) (bool, error) {
 	_, enforce, roState, err := n.readonlyCallGate(ctx, h, id, record.View{}, expectGen, expectCapGen, prevEnforce, "", late, false)
 	if err != nil {
 		return false, err
 	}
 	if enforce && n.runtimes != nil {
-		if owner := n.runtimes.ownerOf(id); owner != nil && owner != h {
-			return false, readonlyStartUnsupported()
+		if owner := n.runtimes.OwnerOf(id); owner != nil && owner != h {
+			return false, termflow.ReadonlyStartUnsupported()
 		}
 	}
 	if !late && enforce && req != nil {
-		if err = h.runs().limitTurn(ctx, n, h, id, cmp.Or(roState.Launcher(), fallbackLauncher), req, true, setChannel); err != nil {
+		if err = agentBehind(h).limitTurn(ctx, n, h, id, cmp.Or(roState.Launcher(), fallbackLauncher), req, true, setChannel); err != nil {
 			return false, err
 		}
 	}
 	return enforce, nil
 }
-func (h *runtimeConn) agySandboxSentLocked() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.agySandboxSent
-}
+
 func (n *Node) planThen(id string) string {
 	if st, ok := n.state.Get(id); ok {
 		return st.PlanThen()
@@ -128,7 +122,7 @@ func (n *Node) exitPlanThen(id string) string {
 	return ""
 }
 
-func (n *Node) prepareExitPlan(id string, raw []byte, ix *proto.Interaction) {
+func (n *Node) PrepareExitPlan(id string, raw []byte, ix *proto.Interaction) {
 	var self bool
 	if n.state != nil {
 		st, _ := n.state.Get(id)

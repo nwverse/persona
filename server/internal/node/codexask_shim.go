@@ -20,8 +20,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -141,7 +143,7 @@ func (n *Node) openCards(ctx context.Context) (cards []proto.Interaction, skippa
 	cards = append(cards, n.outsideAskCards()...)
 	cards = append(cards, n.commandInputCards(ctx)...)
 	cards = append(cards, n.cursorApprovalCards(ctx)...)
-	cards = append(cards, n.runtimes.inputCards()...)
+	cards = append(cards, n.runtimes.InputCards()...)
 	// Matching blocked folders may resolve a symlink on the filesystem.
 	return slices.DeleteFunc(cards, func(ix proto.Interaction) bool { return n.Blocked(ix.SessionID, ix.Cwd) }), skippable
 }
@@ -532,9 +534,9 @@ func (t *codexTail) read() bool {
 // computer reads as what Codex shows, and the transcript pager (an alternate screen) reads as itself.
 func (n *Node) codexScreen(ctx context.Context, pane string) (screen.CodexScreen, error) {
 	if !n.plainScreen(pane) {
-		if text, err := n.readPaneANSI(ctx, pane, "recent", 60); err == nil {
+		if text, err := n.ReadPaneANSI(ctx, pane, "recent", 60); err == nil {
 			return screen.ReadCodex(text), nil
-		} else if errors.Is(err, errTerminalFinished) {
+		} else if errors.Is(err, host.ErrTerminalFinished) {
 			return screen.CodexScreen{}, err
 		}
 	}
@@ -572,7 +574,7 @@ func (n *Node) codexApprovalOn(ctx context.Context, pane string) (screen.CodexSc
 			return screen.CodexScreen{}, false
 		}
 		n.logf("codex %s: closing the transcript pager over a pending dialog", pane)
-		if n.sendKeys(rctx, pane, "q") != nil {
+		if n.paneIO().SendKeys(rctx, pane, "q") != nil {
 			return screen.CodexScreen{}, false
 		}
 		time.Sleep(codexStep)
@@ -603,7 +605,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 }
 
 func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle, allowNative bool) error {
-	switch codexask.IDRoute(id, outsideAskPrefix, runtimeInputPrefix, proto.CommandInputPrefix, cursor.ECursorApprovalPrefix) {
+	switch codexask.IDRoute(id, outsideAskPrefix, runtimeowner.InputPrefix, proto.CommandInputPrefix, cursor.ECursorApprovalPrefix) {
 	case codexask.RouteOutside:
 		if !createdAt.IsZero() {
 			found := false
@@ -614,7 +616,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 				}
 			}
 			if !found {
-				return refusal(screen.PromptChanged, outsideAskGone, nil)
+				return sessionexec.Refusal(screen.PromptChanged, outsideAskGone, nil)
 			}
 		}
 		if waitUntilIdle && allowNative && !r.Dismiss && !r.Cancel && r.Action != "interrupt_and_deliver" {
@@ -660,9 +662,9 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 			if strings.HasPrefix(id, "cxq_") && n.nativeQuestionReadUnknown(ctx, session) {
 				return codexask.AnswerWaiting("The question source is temporarily unavailable.", "transcript_unavailable")
 			}
-			return refusal(proto.CodexAnswerGone, "The Agent has ended or the question is no longer open.", nil)
+			return sessionexec.Refusal(proto.CodexAnswerGone, "The Agent has ended or the question is no longer open.", nil)
 		}
-		return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
+		return sessionexec.Refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 	}
 	if r.Dismiss {
 		n.cx.dismiss(session, id)
@@ -677,7 +679,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 		current := n.processes.Session(session).MainCodexQuestions()
 		n.mu.Unlock()
 		if tail == nil || c != current || n.checkLiveAssistantDir(nodeassistant.RefTo(c.Process())) != nil {
-			return refusal(proto.CodexAnswerGone, "This conversation is no longer available.", nil)
+			return sessionexec.Refusal(proto.CodexAnswerGone, "This conversation is no longer available.", nil)
 		}
 		return nodeassistant.DeliverMainCodexReply(ctx, card.ix, r, codexPoll, func(visit func(*transcript.CodexAsks)) bool {
 			tail.mu.Lock()
@@ -722,7 +724,7 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 		held := n.cx.holds.Active(id, time.Now())
 		n.cx.mu.Unlock()
 		if held {
-			return refusal("codex_busy", "Codex is already processing this answer.", nil)
+			return sessionexec.Refusal("codex_busy", "Codex is already processing this answer.", nil)
 		}
 		err = n.answerCodexDesktop(ctx, session, card, r, waitUntilIdle, allowNative)
 	case codexask.RouteQueued:
@@ -752,45 +754,45 @@ func (n *Node) codexReady(ctx context.Context, pane string, strict bool) error {
 		}
 		switch s.View {
 		case screen.CodexTranscript:
-			err = n.sendKeys(ctx, pane, "q")
+			err = n.paneIO().SendKeys(ctx, pane, "q")
 		case screen.CodexAsyncPane:
-			err = n.sendKeys(ctx, pane, "shift+right")
+			err = n.paneIO().SendKeys(ctx, pane, "shift+right")
 		case screen.CodexComposer:
 			if s.Draft != "" {
-				return refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), map[string]any{"draft": s.Draft})
+				return sessionexec.Refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), map[string]any{"draft": s.Draft})
 			}
 			return nil
 		case screen.CodexApproval:
-			return refusal(screen.DialogOpen, "电脑上的 Codex 正等你批准一个操作：先处理那张审批卡片，这次什么都没输入。", nil)
+			return sessionexec.Refusal(screen.DialogOpen, "电脑上的 Codex 正等你批准一个操作：先处理那张审批卡片，这次什么都没输入。", nil)
 		case screen.CodexQuestion:
-			return refusal(screen.DialogOpen, "电脑上的 Codex 正开着一道选择题：先答完它，这次什么都没输入。", nil)
+			return sessionexec.Refusal(screen.DialogOpen, "电脑上的 Codex 正开着一道选择题：先答完它，这次什么都没输入。", nil)
 		case screen.CodexDialog:
-			return refusal(screen.DialogOpen, dialogMessage, nil)
+			return sessionexec.Refusal(screen.DialogOpen, termflow.DialogMessage, nil)
 		default:
 			if !strict {
 				return nil
 			}
-			return refusal(screen.DialogOpen, "没认出电脑上的 Codex 现在是哪个界面（不在输入框上），这次什么都没输入。", nil)
+			return sessionexec.Refusal(screen.DialogOpen, "没认出电脑上的 Codex 现在是哪个界面（不在输入框上），这次什么都没输入。", nil)
 		}
 		if err != nil {
 			return err
 		}
 		time.Sleep(codexStep)
 	}
-	return refusal(screen.DialogOpen, "电脑上的 Codex 没回到输入框，这次什么都没输入。", nil)
+	return sessionexec.Refusal(screen.DialogOpen, "电脑上的 Codex 没回到输入框，这次什么都没输入。", nil)
 }
 
 // codexType types text into an empty Codex input box as one paste (a newline or an "@" in it stays text) and submits
 // it once the box shows it. The paste/wait state machine lives in codexstart.TypeAndSubmit.
 func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draft, pasted string) bool) error {
 	return codexstart.TypeAndSubmit(ctx, pane, text, shows, codexstart.TypeAndSubmitPorts{
-		SendText:      n.sendText,
-		SendKeys:      n.sendKeys,
+		SendText:      n.paneIO().SendText,
+		SendKeys:      n.paneIO().SendKeys,
 		Paste:         func(s string) string { return pasteStart + s + pasteEnd },
 		InertControls: inertControls,
 		Screen:        n.codexScreen,
 		OnError:       n.codexComposerError,
-		Uncertain:     uncertain,
+		Uncertain:     sessionexec.Uncertain,
 		PasteUnseen: func(view string) error {
 			return fmt.Errorf("粘贴进 Codex 的输入框后没看到它（%s），没有按回车：在电脑上看看输入框", view)
 		},
@@ -799,8 +801,8 @@ func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draf
 }
 
 func (n *Node) codexComposerError(pane string, err error) {
-	if errors.Is(err, errTerminalFinished) {
-		n.refreshFinishedHerdrPane(pane)
+	if errors.Is(err, host.ErrTerminalFinished) {
+		n.RefreshPaneAfterExit(pane, true)
 	}
 }
 
@@ -810,7 +812,7 @@ func (n *Node) codexSubmitted(ctx context.Context, pane string) error {
 	return codexstart.ConfirmSubmitted(ctx, pane, codexstart.ConfirmSubmittedPorts{
 		Screen:         n.codexScreen,
 		OnError:        n.codexComposerError,
-		Uncertain:      uncertain,
+		Uncertain:      sessionexec.Uncertain,
 		Wait:           sleepCtx,
 		ConfirmTimeout: codexConfirm,
 		Step:           codexStep,
@@ -826,7 +828,7 @@ func codexReplyText(card *codexCard, r proto.Resolution) (string, error) {
 }
 
 func (n *Node) submitCodexQuestionReply(ctx context.Context, pane, msg string) error {
-	return codexstart.SubmitQuestionReply(ctx, pane, msg, n.codexType, n.hostPrompt, deliveryRefusal, uncertain)
+	return codexstart.SubmitQuestionReply(ctx, pane, msg, n.codexType, n.paneIO().HostPrompt, termflow.Botmux(botmuxRejection).Refusal, sessionexec.Uncertain)
 }
 
 // codexReply answers an async question: the reply envelope Codex's own clients send, as a message.
@@ -865,7 +867,7 @@ func (n *Node) codexTaken(ctx context.Context, session string, card *codexCard, 
 			}
 		}
 	}
-	return uncertain(fmt.Errorf("按了回车，但 %s 秒内 Codex 的会话记录里还没有这个回答：在电脑上看看", fmt.Sprint(int(codexConfirm.Seconds()))))
+	return sessionexec.Uncertain(fmt.Errorf("按了回车，但 %s 秒内 Codex 的会话记录里还没有这个回答：在电脑上看看", fmt.Sprint(int(codexConfirm.Seconds()))))
 }
 
 // codexOverlay answers request_user_input's overlay question by question: an option by its number (which also moves
@@ -880,7 +882,7 @@ func (n *Node) codexOverlay(ctx context.Context, session string, card *codexCard
 	for i, q := range qs {
 		s, err := n.codexScreen(ctx, card.pane)
 		if err == nil && s.View == screen.CodexTranscript {
-			_ = n.sendKeys(ctx, card.pane, "q")
+			_ = n.paneIO().SendKeys(ctx, card.pane, "q")
 			time.Sleep(codexStep)
 			s, err = n.codexScreen(ctx, card.pane)
 		}
@@ -891,7 +893,7 @@ func (n *Node) codexOverlay(ctx context.Context, session string, card *codexCard
 			for k := range keys {
 				keys[k] = "ctrl+p"
 			}
-			_ = n.sendKeys(ctx, card.pane, keys...)
+			_ = n.paneIO().SendKeys(ctx, card.pane, keys...)
 			time.Sleep(codexStep)
 			s, err = n.codexScreen(ctx, card.pane)
 		}
@@ -901,19 +903,19 @@ func (n *Node) codexOverlay(ctx context.Context, session string, card *codexCard
 		o := s.Question
 		if o == nil || o.Index != i+1 || o.Total != len(qs) || !codexask.SameText(o.Question, q.Question) {
 			if i == 0 {
-				return refusal(screen.PromptChanged, "电脑上的 Codex 已经不在这道题上了（可能在电脑上答过了，或者换到了别的题），这次什么都没按。", nil)
+				return sessionexec.Refusal(screen.PromptChanged, "电脑上的 Codex 已经不在这道题上了（可能在电脑上答过了，或者换到了别的题），这次什么都没按。", nil)
 			}
 			return codexask.AnsweredSoFar(i, fmt.Errorf("答完第 %d 题后电脑上的界面不是第 %d 题了", i, i+1))
 		}
 		if o.Notes {
 			if i == 0 {
-				return refusal(screen.DialogOpen, "电脑上有人正在这道题的备注框里写东西，这次什么都没按。", nil)
+				return sessionexec.Refusal(screen.DialogOpen, "电脑上有人正在这道题的备注框里写东西，这次什么都没按。", nil)
 			}
 			return codexask.AnsweredSoFar(i, fmt.Errorf("第 %d 题的备注框开着", i+1))
 		}
 		answer := strings.TrimSpace(r.Answers[q.Question])
 		if opt := codexask.MatchOption(o.Options, answer); opt != nil {
-			err = n.sendKeys(ctx, card.pane, opt.Key)
+			err = n.paneIO().SendKeys(ctx, card.pane, opt.Key)
 		} else {
 			err = n.codexNotes(ctx, card.pane, o, answer)
 		}
@@ -939,7 +941,7 @@ func (n *Node) codexNotes(ctx context.Context, pane string, o *screen.CodexQuest
 	for k := codexask.AtoiKey(sel.Key); k > codexask.AtoiKey(other.Key); k-- {
 		keys = append(keys, "up")
 	}
-	if err := n.sendKeys(ctx, pane, append(keys, "tab")...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, append(keys, "tab")...); err != nil {
 		return err
 	}
 	time.Sleep(codexStep)
@@ -950,7 +952,7 @@ func (n *Node) codexNotes(ctx context.Context, pane string, o *screen.CodexQuest
 	if s.Question == nil || !s.Question.Notes || s.Question.Selected() == nil || s.Question.Selected().Key != other.Key {
 		return fmt.Errorf("没能打开「None of the above」的备注框")
 	}
-	if err := n.sendText(ctx, pane, pasteStart+inertControls(text)+pasteEnd); err != nil {
+	if err := n.paneIO().SendText(ctx, pane, pasteStart+inertControls(text)+pasteEnd); err != nil {
 		return err
 	}
 	time.Sleep(codexStep)
@@ -960,7 +962,7 @@ func (n *Node) codexNotes(ctx context.Context, pane string, o *screen.CodexQuest
 	if s.Question == nil || !s.Question.Notes || s.Question.NotesText == "" {
 		return fmt.Errorf("备注框里没看到刚输入的回答，没有提交")
 	}
-	return n.sendKeys(ctx, pane, "enter")
+	return n.paneIO().SendKeys(ctx, pane, "enter")
 }
 
 // codexApprove answers an approval: allow (once, or "don't ask again" when the card offered it), or refuse — with the
@@ -989,11 +991,11 @@ func (n *Node) codexApprove(ctx context.Context, card *codexCard, r proto.Resolu
 		return fmt.Errorf("这个审批没有对应的选项")
 	}
 	if !n.cx.approvalOccurrenceMatches(card.ix.SessionID, card.ix.ID, card.ix.CreatedAt) {
-		return refusal(screen.PromptChanged, "电脑上的审批已经变了（可能在电脑上答过了），这次什么都没按。", nil)
+		return sessionexec.Refusal(screen.PromptChanged, "电脑上的审批已经变了（可能在电脑上答过了），这次什么都没按。", nil)
 	}
 	s, err := n.codexScreen(ctx, card.pane)
 	if err == nil && s.View == screen.CodexTranscript {
-		_ = n.sendKeys(ctx, card.pane, "q")
+		_ = n.paneIO().SendKeys(ctx, card.pane, "q")
 		time.Sleep(codexStep)
 		s, err = n.codexScreen(ctx, card.pane)
 	}
@@ -1001,12 +1003,12 @@ func (n *Node) codexApprove(ctx context.Context, card *codexCard, r proto.Resolu
 		return err
 	}
 	if s.Approval == nil || s.Approval.Rev != d.Rev {
-		return refusal(screen.PromptChanged, "电脑上的审批已经变了（可能在电脑上答过了），这次什么都没按。", nil)
+		return sessionexec.Refusal(screen.PromptChanged, "电脑上的审批已经变了（可能在电脑上答过了），这次什么都没按。", nil)
 	}
 	if !n.cx.approvalOccurrenceMatches(card.ix.SessionID, card.ix.ID, card.ix.CreatedAt) {
-		return refusal(screen.PromptChanged, "电脑上的审批已经变了（可能在电脑上答过了），这次什么都没按。", nil)
+		return sessionexec.Refusal(screen.PromptChanged, "电脑上的审批已经变了（可能在电脑上答过了），这次什么都没按。", nil)
 	}
-	if err := n.sendKeys(ctx, card.pane, opt.Key); err != nil {
+	if err := n.paneIO().SendKeys(ctx, card.pane, opt.Key); err != nil {
 		return err
 	}
 	gone := false
@@ -1018,7 +1020,7 @@ func (n *Node) codexApprove(ctx context.Context, card *codexCard, r proto.Resolu
 		}
 	}
 	if !gone {
-		return uncertain(fmt.Errorf("按了「%s」，审批还在电脑上：在电脑上看看", opt.Label))
+		return sessionexec.Uncertain(fmt.Errorf("按了「%s」，审批还在电脑上：在电脑上看看", opt.Label))
 	}
 	if opt.Role() != screen.RoleCancel || strings.TrimSpace(r.Message) == "" {
 		return nil
@@ -1032,5 +1034,5 @@ func (n *Node) codexApprove(ctx context.Context, card *codexCard, r proto.Resolu
 			})
 		}
 	}
-	return uncertain(fmt.Errorf("已经拒绝并停下了这一轮，但理由没发出去（%v）：在电脑上告诉它", last))
+	return sessionexec.Uncertain(fmt.Errorf("已经拒绝并停下了这一轮，但理由没发出去（%v）：在电脑上告诉它", last))
 }

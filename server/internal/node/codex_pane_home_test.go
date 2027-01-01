@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -119,9 +120,9 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	a, b := raw("w1:p1", remoteRaw), raw("w1:p2", healthyID)
 	n.codexPool.BindPane(a.PaneID, slow)
 	n.codexPool.BindPane(b.PaneID, fast)
-	n.runtimes = newRuntimeRegistry()
-	n.runtimes.conns[1] = &runtimeConn{serial: 1, ready: true, sessions: []proto.Session{{SessionID: "runtime-healthy", Agent: "runtime", SourceKind: "runtime", Status: proto.StatusIdle}}}
-	n.runtimes.owner["runtime-healthy"] = n.runtimes.conns[1]
+	n.runtimes = newRuntimeDir()
+	rh := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "runtime"})
+	n.runtimes.SetSessions(rh, []proto.Session{{SessionID: "runtime-healthy", Agent: "runtime", SourceKind: "runtime", Status: proto.StatusIdle}})
 	slowID, fastID := n.codexPool.Register(slow, remoteRaw, slowPath), n.codexPool.Register(fast, healthyID, fastPath)
 	n.setAgentsAt([]host.Agent{a, b}, 0, nil)
 	if _, ok := n.agent(slowID); !ok {

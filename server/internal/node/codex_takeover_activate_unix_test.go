@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tmux"
 )
@@ -226,7 +227,7 @@ esac
 				t.Fatal(err)
 			}
 			n := remoteTestNode(t)
-			n.hosts = host.NewRegistry(newTmuxHostWithClient(tmux.Client{Bin: bin}))
+			n.hosts = host.NewRegistry(termhost.NewTmuxHost(tmux.Client{Bin: bin}))
 
 			oldRead := readCodexWriterProcess
 			oldFG := checkTmuxWriterForeground
@@ -283,7 +284,7 @@ esac
 			t.Fatal(err)
 		}
 		n := remoteTestNode(t)
-		n.hosts = host.NewRegistry(newTmuxHostWithClient(tmux.Client{Bin: bin}))
+		n.hosts = host.NewRegistry(termhost.NewTmuxHost(tmux.Client{Bin: bin}))
 		oldRead := readCodexWriterProcess
 		oldFG := checkTmuxWriterForeground
 		readCodexWriterProcess = func(pid int) (codexdiscovery.Process, bool) {

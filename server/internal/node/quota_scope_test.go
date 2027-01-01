@@ -7,6 +7,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,16 +43,16 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 }
 
 func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) {
-	host := saidHello(&runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}})
+	host := linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
 	node := &Node{state: newRecords()}
 	row := proto.Session{SessionID: "agy-limited", Launcher: "agy", TurnErrorKind: proto.TurnErrorUsageLimit}
 	offline := normalizeRuntimeSessions(host, []proto.Session{row})[0]
 	recordtest.Load(node.state, map[string]recordtest.Row{row.SessionID: {Launcher: "agy@work"}})
 	node.decorateState(&offline, false)
-	live := node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil)[0]
-	history := node.normalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil)[0]
+	live := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
+	history := firstRow(node.normalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil))
 	row.Launcher, row.TurnErrorKind = "", ""
-	recovered := node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil)[0]
+	recovered := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
 	for _, session := range []proto.Session{offline, live, history, recovered} {
 		if session.Launcher != "agy@work" || session.QuotaScope() != "agy-profile:work" {
 			t.Fatalf("launcher %q, scope %q", session.Launcher, session.QuotaScope())
@@ -67,3 +69,5 @@ func TestCodexAliasQuotaScopesUseConfiguredHomes(t *testing.T) {
 		t.Fatalf("Codex accounts: %+v", aliases)
 	}
 }
+
+func firstRow(rows []proto.Session, _ runtimeowner.RowNotes) proto.Session { return rows[0] }

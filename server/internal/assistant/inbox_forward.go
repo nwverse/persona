@@ -308,7 +308,7 @@ func (s *Service) forwardStillCurrent(ctx context.Context, f inboxlink.Forward, 
 	if !s.inboxTodoForwardOn(ctx) {
 		return false
 	}
-	if allowed, err := s.inboxItemModelAllowed(ctx, it.ID); err != nil || !allowed {
+	if allowed, err := s.inboxAccess().IDAllowed(ctx, it.ID); err != nil || !allowed {
 		return false
 	}
 	if m.matchKind == todoForwardMatchJudge {
@@ -337,7 +337,7 @@ func (s *Service) forwardStillCurrent(ctx context.Context, f inboxlink.Forward, 
 		return false
 	}
 	// Deployment skips settle their exact wait first and are filtered at delivery.
-	if (live.Source != inboxPostSource || live.Kind != inboxcontext.DeploymentSkipKind) && s.stalePRWake(ctx, &live) {
+	if (live.Source != source.PostSource || live.Kind != inboxcontext.DeploymentSkipKind) && s.stalePRWake(ctx, &live) {
 		return false
 	}
 	return s.inboxLinks().Stands(f, m.wait)
@@ -384,7 +384,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	if !s.inboxLinks().Stands(f, m.wait) {
 		return
 	}
-	allowed, visErr := s.inboxItemModelAllowed(ctx, snap.ID)
+	allowed, visErr := s.inboxAccess().IDAllowed(ctx, snap.ID)
 	if visErr != nil || !allowed {
 		return
 	}
@@ -551,7 +551,7 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g supervisequeue.Si
 			return prompts.SuperviseEntry{}, false, cmp.Or(err, xerr) != nil
 		}
 	}
-	if allowed, err := s.inboxItemModelAllowed(ctx, it.ID); !allowed || err != nil {
+	if allowed, err := s.inboxAccess().IDAllowed(ctx, it.ID); !allowed || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: supervisequeue.SigInbox, Detail: g.Detail,
@@ -593,7 +593,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 		clientMsgID = pending.ClientMsgID.String()
 	}
 
-	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind {
+	if it.Source == source.PostSource && it.Kind == inboxcontext.DeploymentSkipKind {
 		if pending == nil && it.NowKey() != NowDoneMuted {
 			if delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL); handled {
 				return delivery

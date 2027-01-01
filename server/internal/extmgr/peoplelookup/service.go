@@ -77,8 +77,9 @@ func NewProvider(
 }
 
 type stateResponse struct {
-	Available bool            `json:"available"`
-	Providers []providerState `json:"providers"`
+	Available             bool            `json:"available"`
+	SupportsSourcelessURI bool            `json:"supports_sourceless_uri,omitempty"`
+	Providers             []providerState `json:"providers"`
 }
 
 type providerState struct {
@@ -226,7 +227,15 @@ func (s *Service) providers() []Provider {
 		return nil
 	}
 	list := slices.Clone(s.listProviders())
+	// Query messaging/directory providers (which hold the user's own organization contacts)
+	// before non-messaging providers (such as public connectors), keeping deterministic
+	// (extension, contribution) ordering within each group.
 	sort.Slice(list, func(i, j int) bool {
+		iDir := list[i].messagingSource != ""
+		jDir := list[j].messagingSource != ""
+		if iDir != jDir {
+			return iDir
+		}
 		if list[i].extension != list[j].extension {
 			return list[i].extension < list[j].extension
 		}
@@ -262,8 +271,9 @@ func (s *Service) getState(w http.ResponseWriter, r *http.Request) {
 	}
 	list := s.providers()
 	out := stateResponse{
-		Available: len(list) > 0,
-		Providers: make([]providerState, 0, len(list)),
+		Available:             len(list) > 0,
+		SupportsSourcelessURI: true,
+		Providers:             make([]providerState, 0, len(list)),
 	}
 	for _, p := range list {
 		out.Providers = append(out.Providers, providerState{
@@ -302,7 +312,7 @@ func (s *Service) postResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	lang := s.reqLang(r)
-	matches := s.resolveAcrossProviders(r.Context(), providers, queries, lang)
+	matches := s.resolveAcrossProviders(r.Context(), providers, queries, targetSource, lang)
 	if matches == nil {
 		matches = []resolvedPerson{}
 	}
@@ -376,14 +386,14 @@ func (s *Service) postCard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, card)
 }
 
-func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provider, queries []string, lang string) []resolvedPerson {
+func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provider, queries []string, targetSource, lang string) []resolvedPerson {
 	found := make(map[string]resolvedPerson, len(queries))
 	remaining := slices.Clone(queries)
 	for _, p := range providers {
 		if len(remaining) == 0 {
 			break
 		}
-		hits := s.resolveWithProvider(ctx, p, remaining, lang)
+		hits := s.resolveWithProvider(ctx, p, remaining, targetSource, lang)
 		var next []string
 		for _, q := range remaining {
 			if person, ok := hits[q]; ok {
@@ -403,18 +413,113 @@ func (s *Service) resolveAcrossProviders(ctx context.Context, providers []Provid
 	return out
 }
 
-func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries []string, lang string) map[string]resolvedPerson {
+// parseSourcelessPersonaURI extracts <id> from a source-less "persona://person/<id>" URI.
+// Returns ("", false) for source-scoped "persona://person/<source>/<id>" URIs or any other string.
+func parseSourcelessPersonaURI(q string) (string, bool) {
+	if !strings.HasPrefix(strings.ToLower(q), "persona://person/") {
+		return "", false
+	}
+	rest := q[len("persona://person/"):]
+	if rest == "" || strings.ContainsRune(rest, '/') {
+		return "", false
+	}
+	id := strings.TrimSpace(rest)
+	if id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+func selectProviderPrefix(prefixes []string, targetSource string) (string, bool) {
+	if len(prefixes) == 0 {
+		return "", false
+	}
+	var first string
+	for _, raw := range prefixes {
+		pf := strings.TrimSpace(raw)
+		if pf == "" || strings.ContainsAny(pf, "/\r\n\x00") {
+			continue
+		}
+		if first == "" {
+			first = pf
+		}
+		if targetSource != "" && strings.EqualFold(pf, targetSource) {
+			return pf, true
+		}
+	}
+	if first == "" {
+		return "", false
+	}
+	return first, true
+}
+
+func validWireQuery(wq string) bool {
+	return wq != "" && utf8.RuneCountInString(wq) <= maxQueryRunes && !strings.ContainsAny(wq, "\r\n\x00")
+}
+
+// providerWireQuery returns the query forwarded to p while preserving bidirectional
+// rolling-upgrade compatibility across old/new clients, hubs, and extensions:
+//
+//   - Source-less explicit `persona://person/<id>` URIs are rewritten to the standard
+//     manifest-declared `persona://person/<prefix>/<id>` form when p declares `prefixes`,
+//     so pre-upgrade extensions (which expect a `<prefix>/<id>` segment) still resolve them,
+//     and stripped to bare `<id>` when p declares no `prefixes`.
+//   - Bare queries in an explicit `source`-scoped resolve request are similarly wrapped as
+//     `persona://person/<prefix>/<id>` only when p declares `prefixes` (preferring the
+//     matching `targetSource` prefix, else `p.prefixes[0]`). Providers that omit `prefixes`
+//     keep receiving the bare query untouched so the hub never fabricates unsupported syntax.
+//   - Unscoped bare queries stay bare so providers with global public namespaces (like GitHub)
+//     can continue rejecting bare words while older clients remain unaffected on directory providers.
+//
+// Returns ("", false) when the rewritten query would exceed maxQueryRunes (128) or contain
+// disallowed control characters so callers skip only that query for p instead of failing the batch
+// against people_lookup.schema.json.
+// Callers always receive their original `q` back in `resolvedPerson.Query`.
+func providerWireQuery(p Provider, q, targetSource string) (string, bool) {
+	var wq string
+	if id, ok := parseSourcelessPersonaURI(q); ok {
+		if prefix, hasPrefix := selectProviderPrefix(p.prefixes, targetSource); hasPrefix {
+			wq = "persona://person/" + prefix + "/" + id
+		} else {
+			wq = id
+		}
+	} else if targetSource == "" || strings.HasPrefix(q, "@") ||
+		strings.HasPrefix(strings.ToLower(q), "persona://person/") ||
+		strings.ContainsRune(q, ':') {
+		wq = q
+	} else if prefix, hasPrefix := selectProviderPrefix(p.prefixes, targetSource); hasPrefix {
+		wq = "persona://person/" + prefix + "/" + q
+	} else {
+		wq = q
+	}
+	if !validWireQuery(wq) {
+		return "", false
+	}
+	return wq, true
+}
+
+func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries []string, targetSource, lang string) map[string]resolvedPerson {
 	now := s.now()
 	pKey := providerKey(p)
 	out := make(map[string]resolvedPerson)
-	var toFetch []string
+	var toFetch []string // unique wire queries sent to p
+	wireByOrig := make(map[string]string, len(queries))
 	waits := make(map[string]*inflightResolve)
-	owned := make(map[string]*inflightResolve)
+	owned := make(map[string]*inflightResolve) // keyed by wire query
+	fetchSeen := make(map[string]bool, len(queries))
 
 	s.mu.Lock()
 	epoch := s.cacheEpoch
 	for _, q := range queries {
-		ck := pKey + "\x00" + lang + "\x00" + q
+		wq, ok := providerWireQuery(p, q, targetSource)
+		if !ok {
+			continue
+		}
+		wireByOrig[q] = wq
+		if fetchSeen[wq] {
+			continue
+		}
+		ck := pKey + "\x00" + lang + "\x00" + wq
 		if entry, ok := s.resolveCache[ck]; ok && now.Before(entry.expires) {
 			if entry.person != nil {
 				cp := *entry.person
@@ -429,8 +534,9 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 		}
 		call := &inflightResolve{done: make(chan struct{})}
 		s.inflight[ck] = call
-		owned[q] = call
-		toFetch = append(toFetch, q)
+		owned[wq] = call
+		fetchSeen[wq] = true
+		toFetch = append(toFetch, wq)
 	}
 	s.mu.Unlock()
 
@@ -449,8 +555,8 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 			s.logf("plugin %s: people_lookup.resolve %s: %v", p.extension, p.contribution, err)
 		} else {
 			wanted := make(map[string]bool, len(toFetch))
-			for _, q := range toFetch {
-				wanted[q] = true
+			for _, wq := range toFetch {
+				wanted[wq] = true
 			}
 			for _, m := range res.Matches {
 				if !wanted[m.Query] {
@@ -469,13 +575,12 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 		if err == nil && s.cacheEpoch == epoch {
 			pruneResolveCache(s.resolveCache, finishAt)
 		}
-		for _, q := range toFetch {
-			ck := pKey + "\x00" + lang + "\x00" + q
-			call := owned[q]
-			if person, ok := fetched[q]; ok {
+		for _, wq := range toFetch {
+			ck := pKey + "\x00" + lang + "\x00" + wq
+			call := owned[wq]
+			if person, ok := fetched[wq]; ok {
 				cp := person
 				call.res = &cp
-				out[q] = person
 				if s.cacheEpoch == epoch {
 					s.resolveCache[ck] = cacheEntry{person: &cp, expires: finishAt.Add(s.positiveTTL)}
 				}
@@ -486,6 +591,21 @@ func (s *Service) resolveWithProvider(ctx context.Context, p Provider, queries [
 			close(call.done)
 		}
 		s.mu.Unlock()
+
+		for _, q := range queries {
+			if _, exists := out[q]; exists {
+				continue
+			}
+			wq, ok := wireByOrig[q]
+			if !ok {
+				continue
+			}
+			if person, ok := fetched[wq]; ok {
+				cp := person
+				cp.Query = q
+				out[q] = cp
+			}
+		}
 	}
 
 	for q, call := range waits {
