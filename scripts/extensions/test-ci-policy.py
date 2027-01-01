@@ -208,6 +208,7 @@ class PublishPolicyTests(unittest.TestCase):
         mirror = job(self.text, "sign").split("Mirror signed catalog to legacy distribution repository", 1)[1]
         self.assertIn('if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]', mirror)
         self.assertIn("scripts/extensions/sign-index.py check-mirror-advance", mirror)
+        self.assertIn("--unshallow origin", mirror)
         self.assertIn('--current "$RUNNER_TEMP/dist-repo/persona-extensions.json"', mirror)
         self.assertIn('--candidate "$RUNNER_TEMP/signed/persona-extensions.json"', mirror)
         self.assertIn('--predecessor "$GITHUB_WORKSPACE/persona-extensions.json"', mirror)

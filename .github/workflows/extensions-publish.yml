@@ -490,8 +490,13 @@ jobs:
             echo "::warning::Legacy distribution repository has no persona-extensions.json; refusing to overwrite."
             exit 0
           fi
-          # Fetch the legacy mirror's signed source_commit (if from this monorepo) so monotonic catch-up
-          # verification works on a shallow checkout after a prior transient mirror failure.
+          # Ensure full commit ancestry (blobless, no file blobs downloaded) is available whenever the
+          # legacy mirror lags behind the primary predecessor, so `git merge-base --is-ancestor` inside
+          # `check-mirror-advance` can prove monotonic ancestry from a shallow depth-1 checkout.
+          if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" "$RUNNER_TEMP/dist-repo/persona-extensions.json"; then
+            git fetch --no-tags --filter=blob:none --unshallow origin 2>/dev/null || \
+              git fetch --no-tags --filter=blob:none origin main 2>/dev/null || true
+          fi
           legacy_sha=$(python3 -I -c '
           import json, sys
           try:
