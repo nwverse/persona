@@ -270,6 +270,7 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     const viewsDown = transcript.lastOptions?.viewsDown as ((block: string) => number | undefined) | undefined;
     expect(viewsDown).toBeTypeOf("function");
     expect(typeof viewsDown!("wake#0")).toBe("number");
+    expect(typeof viewsDown!("wake-a#0")).toBe("number");
     const viewport = transcript.lastOptions?.viewport as (() => { contentHeight: number; viewportHeight: number; viewUnit?: number }) | undefined;
     expect(viewport?.().viewUnit).toBe(1400);
   });

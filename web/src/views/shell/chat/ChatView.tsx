@@ -1981,7 +1981,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     const el = scroller.current;
     if (!el) return undefined;
     const line = `seg:${block}`, key = viewsRowKey.current.get(block) ?? viewsRowKey.current.get(line) ?? line;
-    let top = virtualRef.current?.offsetOfLine(line) ?? virtualRef.current?.offsetOfLine(block);
+    let top = virtualRef.current?.offsetOfLine(line) ?? virtualRef.current?.offsetOfLine(block) ?? virtualRef.current?.rangeOfKey(key)?.start;
     if (top === undefined) {
       const escaped = key.replace(/["\\]/g, "\\$&");
       const row = el.querySelector<HTMLElement>(`[data-flow-row="${escaped}"],[data-virtual-key="${escaped}"]`);
@@ -5816,6 +5816,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
     viewsRowKey.current.set(key, line.id);
+    viewsRowKey.current.set(line.id, key);
+    for (const id of lineItemIds(line)) viewsRowKey.current.set(id, key);
     if (line.kind === "segment") {
       const identity = line.id;
       transcriptRows.push({
@@ -6749,7 +6751,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                   if (assistant) groupedAssistantLines.forEach((d) => {
                     if (d.kind === "chat") pushFailedRows(d.id, renderUndelivered);
                     if (d.kind === "background_group") {
-                      for (const l of d.lines) { viewsRowKey.current.set(l.id, d.id); pushFailedRows(l.id, renderUndelivered); }
+                      for (const l of d.lines) {
+                        viewsRowKey.current.set(l.id, d.id);
+                        for (const id of lineItemIds(l)) viewsRowKey.current.set(id, d.id);
+                        pushFailedRows(l.id, renderUndelivered);
+                      }
                       transcriptRows.push({
                         key: d.id,
                         kind: "background_group",

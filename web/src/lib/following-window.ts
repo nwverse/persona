@@ -102,10 +102,50 @@ export function followingWindowStart(
   if (measured) {
     if (start <= 0) {
       if (rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
-      // No measurable turn boundary on a very long turn: keep the hard item cap and the viewport-fill checks.
-      start = rows.length - Math.max(FOLLOWING_WINDOW_ITEMS, fillFloor);
-      if (start <= 0 || cutsExpanded(start)) return 0;
-      if (contentHeight * (rows.length - start) / rows.length < viewportHeight * FOLLOWING_KEEP_VIEWS) return 0;
+      // No measurable turn boundary on a very long turn: keep the hard item cap, but validate the retained tail
+      // with a real measured row offset and skip cuts inside one visual row or fold group.
+      const capStart = rows.length - Math.max(FOLLOWING_WINDOW_ITEMS, fillFloor);
+      if (capStart < 1) return 0;
+      const downs: (number | undefined)[] = new Array(capStart + 1);
+      const olderDowns: (number | undefined)[] = new Array(capStart + 1);
+      let previousDown: number | undefined;
+      for (let i = 1; i <= capStart; i++) {
+        olderDowns[i] = previousDown;
+        downs[i] = viewsDown!(rows[i].id);
+        if (downs[i] !== undefined) previousDown = downs[i];
+      }
+      let ranges: { seq: number; through_seq: number }[] | undefined;
+      let maxThrough: number[] | undefined;
+      let rangeIndex = -1;
+      if (expanded.size > 0) {
+        ranges = [];
+        for (const fold of expanded.values()) if (fold) ranges.push({ seq: fold.seq, through_seq: fold.through_seq });
+        ranges.sort((a, b) => a.seq - b.seq);
+        maxThrough = new Array(ranges.length);
+        let max = -Infinity;
+        for (let i = 0; i < ranges.length; i++) {
+          max = Math.max(max, ranges[i].through_seq);
+          maxThrough[i] = max;
+        }
+        rangeIndex = ranges.length - 1;
+      }
+      for (let k = capStart; k >= 1; k--) {
+        if (ranges) {
+          const first = rows[k].seq, prev = rows[k - 1].seq;
+          while (rangeIndex >= 0 && !(ranges[rangeIndex].seq < first || ranges[rangeIndex].seq === prev)) rangeIndex--;
+          if (rangeIndex >= 0 && maxThrough![rangeIndex] >= first) continue;
+        }
+        const down = downs[k];
+        if (down === undefined) continue;
+        const startTop = down * viewUnit;
+        if (contentHeight - startTop < viewportHeight * FOLLOWING_KEEP_VIEWS) continue;
+        const olderDown = olderDowns[k];
+        if (olderDown === undefined) return 0;
+        if (olderDown * viewUnit >= startTop) continue;
+        start = k;
+        break;
+      }
+      if (start <= 0) return 0;
     }
   } else {
     if (start <= 0 && viewsDown && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;

@@ -169,16 +169,59 @@ describe("followingWindowStart viewport and turn boundaries", () => {
     expect(rows[start].id).toBe("group-start");
   });
 
-  it("keeps the hard item cap when a measured long turn has no measurable boundary", () => {
+  it("keeps the hard item cap on a measured long turn using real row offsets", () => {
     const rows = Array.from({ length: 2100 }, (_, index) => item(`long-${index}`, index + 1, {
       kind: "tool_use", tool_name: "Read",
     }));
-    const start = followingWindowStart(rows, emptyExpanded, () => undefined, {
+    const start = followingWindowStart(rows, emptyExpanded, (id) => Number(id.split("-")[1]) * 0.001, {
       contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
     });
-    expect(start).toBeGreaterThan(0);
-    expect(rows.length - start).toBeGreaterThanOrEqual(840);
-    expect(4000 * (rows.length - start) / rows.length).toBeGreaterThanOrEqual(1600);
+    expect(start).toBe(1260);
+    expect(rows.length - start).toBeGreaterThanOrEqual(128);
+  });
+
+  it("skips a measured hard-cap cut covered by an expanded fold and lands on an earlier measured boundary", () => {
+    const rows = Array.from({ length: 2100 }, (_, index) => item(`long-${index}`, index + 1, {
+      kind: "tool_use", tool_name: "Read",
+    }));
+    const expanded = new Map([["fold-1", { seq: 1250, through_seq: 1265 }]]);
+    const start = followingWindowStart(rows, expanded, (id) => Number(id.split("-")[1]) * 0.001, {
+      contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
+    });
+    expect(start).toBe(1249);
+  });
+
+  it("refuses the measured hard-cap cut when an expanded fold covers every measured candidate", () => {
+    const rows = Array.from({ length: 2100 }, (_, index) => item(`long-${index}`, index + 1, {
+      kind: "tool_use", tool_name: "Read",
+    }));
+    const expanded = new Map([["fold-all", { seq: 1, through_seq: 2100 }]]);
+    expect(followingWindowStart(rows, expanded, (id) => Number(id.split("-")[1]) * 0.001, {
+      contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
+    })).toBe(0);
+  });
+
+  it("refuses the measured hard-cap cut when no row measurement is available", () => {
+    const rows = Array.from({ length: 2100 }, (_, index) => item(`long-${index}`, index + 1, {
+      kind: "tool_use", tool_name: "Read",
+    }));
+    expect(followingWindowStart(rows, emptyExpanded, () => undefined, {
+      contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
+    })).toBe(0);
+  });
+
+  it("skips a measured hard-cap cut that shares a visual row with an older measurable row", () => {
+    const rows = Array.from({ length: 2100 }, (_, index) => item(`long-${index}`, index + 1, {
+      kind: "tool_use", tool_name: "Read",
+    }));
+    const start = followingWindowStart(rows, emptyExpanded, (id) => {
+      const index = Number(id.split("-")[1]);
+      if (index >= 1199) return 1;
+      return index * 0.0005;
+    }, {
+      contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
+    });
+    expect(start).toBe(1199);
   });
 
   it("fails closed when the measured tail has no measurable rendered row", () => {
