@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
 # The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
+# agent bots (8 rows + 2 orders + 3 chat lists), attention (6 summaries),
 # Assistant entries (64 snapshots + 13 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
 # session search (32 shared arrays + 2 Web regressions), chat search (20 items), Inbox (65), sidebar chats (39),
 # fold changes and sources (13 + 11 cases, including swapped manifest checks),
@@ -52,7 +53,8 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json" \
   "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json" \
   "$WORK/tests/rewind_edit_manifest.json" \
-  "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json")
+  "$WORK/tests/graph_layout_minutes_wait_prompt_cache_manifest.json" \
+  "$WORK/tests/agent_summaries_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
 expect_failure() {
