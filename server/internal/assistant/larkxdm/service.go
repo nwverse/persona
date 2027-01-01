@@ -78,12 +78,18 @@ func WithThreadBinder(b FullSessionThreadBinder) BindOption {
 	return func(s *Service) { s.threadBinder = b }
 }
 
+// WithSummaryDecoder binds the explicit KB summary decoder collaborator port.
+func WithSummaryDecoder(d SummaryDecoder) BindOption {
+	return func(s *Service) { s.summaryDecoder = d }
+}
+
 // Service owns the durable request book and optional test model override. The zero value is ready; Bind installs the
 // host and any explicit collaborator ports once from the root package's thin wiring.
 type Service struct {
-	host         Host
-	workspace    WorkspaceHost
-	threadBinder FullSessionThreadBinder
+	host           Host
+	workspace      WorkspaceHost
+	threadBinder   FullSessionThreadBinder
+	summaryDecoder SummaryDecoder
 	once         sync.Once
 	policyMu     sync.RWMutex
 	book         larkxDMBook

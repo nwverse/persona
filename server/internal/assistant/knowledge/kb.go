@@ -848,3 +848,18 @@ func (c *Component) Current() *kb.Engine {
 	}
 	return nil
 }
+
+// DecodeKnowledgeSummary decodes raw bytes of a KB summary file through the active storage BlobCodec
+// when one is configured, opening the knowledge base on demand if it is not open yet.
+func (c *Component) DecodeKnowledgeSummary(ctx context.Context, path string, raw []byte) ([]byte, error) {
+	eng := c.Current()
+	if eng == nil {
+		if opened, err := c.Get(ctx); err == nil {
+			eng = opened
+		}
+	}
+	if eng != nil && eng.Store != nil {
+		return eng.Store.OpenFileIfSealed(path, raw)
+	}
+	return raw, nil
+}

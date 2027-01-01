@@ -178,7 +178,11 @@ func (s *Service) loadReference(ctx context.Context, turn assistantwire.LarkxDMG
 		return referenceBundle{}, fmt.Errorf("knowledge base unavailable")
 	}
 	var decode func(path string, raw []byte) ([]byte, error)
-	if decoder, ok := s.host.(SummaryDecoder); ok {
+	if decoder := s.summaryDecoder; decoder != nil {
+		decode = func(path string, raw []byte) ([]byte, error) {
+			return decoder.DecodeKnowledgeSummary(ctx, path, raw)
+		}
+	} else if decoder, ok := s.host.(SummaryDecoder); ok {
 		decode = func(path string, raw []byte) ([]byte, error) {
 			return decoder.DecodeKnowledgeSummary(ctx, path, raw)
 		}
