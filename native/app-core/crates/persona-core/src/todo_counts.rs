@@ -167,15 +167,36 @@ enum Request {
 #[serde(transparent)]
 pub struct Input(Request);
 
-#[derive(Serialize)]
-pub struct TodoCounts {
-    pub open: usize,
-    pub needs_you: usize,
-    pub in_progress: usize,
-    pub sections: BTreeMap<Section, usize>,
+/// Only facts that cannot be recovered from a section total need separate counters.
+/// Fixed places and the progress subtotal are derived once when encoding the replay.
+#[derive(Default)]
+pub struct Projection<'a> {
+    open: usize,
+    alerts: usize,
+    sections: [usize; Section::ALL.len()],
+    projects: Vec<Project<'a>>,
 }
 
-#[derive(Serialize)]
+struct Project<'a> {
+    manager: Option<&'a ManagerId>,
+    slug: &'a ProjectSlug,
+    title: &'a str,
+    alerts: usize,
+}
+
+impl Projection<'_> {
+    pub fn section(&self, section: Section) -> usize {
+        self.sections[section as usize]
+    }
+
+    pub fn in_progress(&self) -> usize {
+        self.section(Section::Working) + self.section(Section::Waiting)
+    }
+}
+
+// The replay is an output adapter only. Generated client types own the TodoPlaces wire contract.
+// Keep fixed places out of the reduction: they repeat existing totals, not independent state.
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PlaceKind {
     All,
@@ -184,27 +205,84 @@ enum PlaceKind {
     Project,
 }
 
-#[derive(Serialize)]
-struct Place<'a> {
-    id: String,
-    kind: PlaceKind,
-    title: &'a str,
-    needs_you: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    project: Option<&'a ProjectSlug>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    manager: Option<&'a ManagerId>,
+struct Places<'a>(&'a Projection<'a>);
+
+impl Serialize for Places<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        #[derive(Serialize)]
+        struct Fixed {
+            id: PlaceKind,
+            kind: PlaceKind,
+            title: &'static str,
+            needs_you: usize,
+        }
+        let mut places = serializer.serialize_seq(Some(3 + self.0.projects.len()))?;
+        for (kind, needs_you) in [
+            (PlaceKind::All, self.0.alerts),
+            (PlaceKind::Today, 0),
+            (PlaceKind::Upcoming, 0),
+        ] {
+            places.serialize_element(&Fixed {
+                id: kind,
+                kind,
+                title: "",
+                needs_you,
+            })?;
+        }
+        for project in &self.0.projects {
+            places.serialize_element(project)?;
+        }
+        places.end()
+    }
 }
 
-#[derive(Serialize)]
-pub struct TodoPlaces<'a> {
-    pub counts: TodoCounts,
-    places: Vec<Place<'a>>,
+impl Serialize for Project<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut place = serializer.serialize_map(Some(5 + usize::from(self.manager.is_some())))?;
+        place.serialize_entry("id", &format_args!("project:{}", self.slug.0))?;
+        place.serialize_entry("kind", &PlaceKind::Project)?;
+        place.serialize_entry("title", self.title)?;
+        place.serialize_entry("project", self.slug)?;
+        place.serialize_entry("needs_you", &self.alerts)?;
+        if let Some(manager) = self.manager {
+            place.serialize_entry("manager", manager)?;
+        }
+        place.end()
+    }
+}
+
+struct Totals<'a>(&'a Projection<'a>);
+
+impl Serialize for Totals<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut totals = serializer.serialize_struct("Totals", 4)?;
+        totals.serialize_field("open", &self.0.open)?;
+        totals.serialize_field("needs_you", &self.0.alerts)?;
+        totals.serialize_field("in_progress", &self.0.in_progress())?;
+        totals.serialize_field(
+            "sections",
+            &BTreeMap::from(Section::ALL.map(|s| (s, self.0.section(s)))),
+        )?;
+        totals.end()
+    }
+}
+
+impl Serialize for Projection<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut result = serializer.serialize_struct("Projection", 2)?;
+        result.serialize_field("counts", &Totals(self))?;
+        result.serialize_field("places", &Places(self))?;
+        result.end()
+    }
 }
 
 /// Scope both the parent index and the project totals to one manager. A non-closed Someday
 /// parent can carry a step even though neither contributes to the open count.
-fn add_list<'a>(list: &'a List, out: &mut TodoPlaces<'a>) -> Result<(), &'static str> {
+fn add_list<'a>(list: &'a List, out: &mut Projection<'a>) -> Result<(), &'static str> {
     let mut closed = BTreeMap::new();
     for row in &list.rows {
         if row.id.as_str().trim().is_empty() || closed.insert(&row.id, row.closed).is_some() {
@@ -212,7 +290,6 @@ fn add_list<'a>(list: &'a List, out: &mut TodoPlaces<'a>) -> Result<(), &'static
         }
     }
     let mut projects = BTreeMap::new();
-    let counts = &mut out.counts;
     for row in &list.rows {
         if !row.id.as_str().starts_with("todo_od_")
             && let Some(parent) = &row.part_of
@@ -221,12 +298,11 @@ fn add_list<'a>(list: &'a List, out: &mut TodoPlaces<'a>) -> Result<(), &'static
         {
             continue;
         }
-        *counts.sections.entry(row.section).or_default() += 1;
+        out.sections[row.section as usize] += 1;
         let needs = usize::from(row.needs_attention());
-        counts.needs_you += needs;
-        counts.in_progress += usize::from(matches!(row.section, Section::Working | Section::Waiting));
+        out.alerts += needs;
         if !row.closed && row.section != Section::Someday {
-            counts.open += 1;
+            out.open += 1;
             if let Some(slug) = &row.project
                 && !slug.0.is_empty()
             {
@@ -237,12 +313,10 @@ fn add_list<'a>(list: &'a List, out: &mut TodoPlaces<'a>) -> Result<(), &'static
     // String order is UTF-8 byte order. A project with no immediate alerts still has a place.
     for (slug, needs_you) in projects {
         let title = list.projects.0.get(slug).filter(|t| !t.is_empty()).unwrap_or(&slug.0);
-        out.places.push(Place {
-            id: format!("project:{}", slug.0),
-            kind: PlaceKind::Project,
+        out.projects.push(Project {
             title,
-            needs_you,
-            project: Some(slug),
+            slug,
+            alerts: needs_you,
             manager: list.manager.as_ref(),
         });
     }
@@ -251,30 +325,8 @@ fn add_list<'a>(list: &'a List, out: &mut TodoPlaces<'a>) -> Result<(), &'static
 
 /// A single list has unstamped projects. A hub replay supplies the participating lists in
 /// default-first order; identical slugs in two lists must not merge into one project.
-pub fn project(input: &Input) -> Result<TodoPlaces<'_>, &'static str> {
-    let mut out = TodoPlaces {
-        counts: TodoCounts {
-            open: 0,
-            needs_you: 0,
-            in_progress: 0,
-            sections: Section::ALL.map(|s| (s, 0)).into(),
-        },
-        places: [
-            ("all", PlaceKind::All),
-            ("today", PlaceKind::Today),
-            ("upcoming", PlaceKind::Upcoming),
-        ]
-        .into_iter()
-        .map(|(id, kind)| Place {
-            id: id.into(),
-            kind,
-            title: "",
-            needs_you: 0,
-            project: None,
-            manager: None,
-        })
-        .collect(),
-    };
+pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
+    let mut out = Projection::default();
     match &input.0 {
         Request::Single(list) => {
             if list.manager.is_some() {
@@ -296,7 +348,6 @@ pub fn project(input: &Input) -> Result<TodoPlaces<'_>, &'static str> {
             }
         }
     }
-    out.places[0].needs_you = out.counts.needs_you;
     Ok(out)
 }
 

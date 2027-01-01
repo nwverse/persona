@@ -545,8 +545,10 @@ fn differential_against_go_swift_and_harmony() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    // Buffer small JSON tokens instead of doing a pipe write per token in the probe corpus.
+    let mut pipe = std::io::BufWriter::new(child.stdin.take().unwrap());
     let sent = serde_json::to_writer(
-        child.stdin.take().unwrap(),
+        &mut pipe,
         &Batch {
             filed: &filed,
             lists: &lists,
@@ -555,9 +557,12 @@ fn differential_against_go_swift_and_harmony() {
             extensions: &EXTS,
         },
     );
+    let flushed = std::io::Write::flush(&mut pipe);
+    drop(pipe);
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
+    assert!(output.status.success(), "reference process: {}", output.status);
     sent.unwrap();
+    flushed.unwrap();
     let go: Value = serde_json::from_slice(&output.stdout).unwrap();
     let total = filed.len() + lists.len();
     assert_eq!(go["lists"].as_array().unwrap().len(), total);

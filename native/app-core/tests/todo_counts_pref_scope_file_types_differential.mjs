@@ -5,18 +5,15 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import '../../../harmony/tests/core-host/native-core-loader.mjs';
-
-const { TodoHubCounts } = await import('../../../harmony/entry/src/main/ets/models/TodoHubView.ets');
 const root = realpathSync(new URL('../../../', import.meta.url));
 const tests = join(root, 'native/app-core/tests');
-const dir = mkdtempSync(join(realpathSync(tmpdir()), 'counts-scope-types-'));
-const batch = JSON.parse(readFileSync(0, 'utf8'));
-const { filed, ...goInput } = batch;
+const raw = readFileSync(0);
+const { filed, lists } = JSON.parse(raw);
 const options = { cwd: root, timeout: 600000, maxBuffer: 32 * 1024 * 1024 };
+const dir = mkdtempSync(join(realpathSync(tmpdir()), 'counts-scope-types-'));
 try {
   const overlay = join(dir, 'overlay.json');
-  writeFileSync(join(dir, 'inputs.json'), JSON.stringify(goInput));
+  writeFileSync(join(dir, 'inputs.json'), raw);
   writeFileSync(overlay, JSON.stringify({ Replace: {
     [join(root, 'server/internal/assistant/todo/projection/native_counts_scope_types_test.go')]:
       join(tests, 'todo_counts_pref_scope_file_types_go_test.go'),
@@ -41,13 +38,16 @@ try {
   const program = join(dir, 'counts');
   execFileSync(swiftc, ['-parse-as-library', '-I', dir, object, join(dir, 'TodoFiled.swift'),
     join(apple, 'TodoCountsFallback.swift'), join(tests, 'TodoCountsReplay.swift'), '-o', program], options);
-  const swift = JSON.parse(execFileSync(program, [], { ...options, input: JSON.stringify([...filed, ...batch.lists]) }));
+  const swift = JSON.parse(execFileSync(program, [], { ...options, input: JSON.stringify([...filed, ...lists]) }));
   assert.equal(swift.length, go.lists.length);
   for (const [i, { counts, places }] of go.lists.entries()) {
     assert.deepEqual(swift[i].counts, counts, `Swift vs Go counts ${i}`);
     const parts = places.filter(p => p.kind === 'project' && p.needs_you > 0).map(p => [p.project, p.needs_you]);
     assert.deepEqual(swift[i].projects, Object.fromEntries(parts), `Swift vs Go project needs ${i}`);
   }
+  // Load the ArkTS hooks only for the reader, after the batch and toolchain subprocesses.
+  await import('../../../harmony/tests/core-host/native-core-loader.mjs');
+  const { TodoHubCounts } = await import('../../../harmony/entry/src/main/ets/models/TodoHubView.ets');
   for (const [i, answer] of [...go.lists, ...go.merged].entries()) {
     const read = TodoHubCounts.read(answer);
     assert.ok(read, `HarmonyOS rejected counts ${i}`);
