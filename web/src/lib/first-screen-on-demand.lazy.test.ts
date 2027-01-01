@@ -111,9 +111,7 @@ describe("first-screen code loaded on demand", () => {
     expect(todosGate).toContain('import("./TodosSplitGateBody")');
   });
 
-  it("keeps nav-history overlays, connection pill details, full supervision digest parser and snoozed sidebar section off the first screen", () => {
-    expect(read("../views/shell/navigation/NavHistoryArrows.tsx")).not.toMatch(valueImport("NavHistoryMenu"));
-    expect(read("../views/after-paint.tsx")).toContain('import("./NavHistoryMenu")');
+  it("keeps connection pill details, full supervision digest parser and snoozed sidebar section off the first screen", () => {
     expect(read("../views/ConnectionPill.tsx")).not.toMatch(valueImport("ConnectionDetailsPopover"));
     expect(read("../views/ConnectionPill.tsx")).toContain('import("./ConnectionDetailsPopover")');
     expect(read("./connection.ts")).not.toMatch(valueImport("connection-details"));
@@ -152,5 +150,29 @@ describe("first-screen code loaded on demand", () => {
     for (const spec of ['import("./chat/ContextGroup")', 'import("./chat/Quote")', 'import("./chat/ReplyModel")', 'import("./assistant/Sent")', 'import("./chat/CompactDivider")']) {
       expect(afterPaint, spec).toContain(spec);
     }
+  });
+
+  it("keeps heavy chat, assistant, and sidebar secondary modules off the cold app-first closure", () => {
+    const chatView = read("../views/shell/chat/ChatView.tsx");
+    for (const mod of ["ModelPill", "PermissionPicker", "Tasks", "session-models", "compact-resend"]) {
+      expect(chatView, `ChatView -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    const segmentView = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ContextGroup", "Quote", "Messages", "turn-changes"]) {
+      expect(segmentView, `SegmentView -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    expect(read("../views/chat/Lines.tsx")).not.toMatch(valueImport("background-round-summary"));
+
+    const sidebar = read("../views/shell/navigation/Sidebar.tsx");
+    for (const mod of ["SidebarTree", "SidebarDirections", "SidebarPageList", "AssistantSwitcher", "SectionAdd", "AgentsAdd", "smart-agent-sort"]) {
+      expect(sidebar, `Sidebar -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    expect(read("../views/shell/navigation/SidebarRows.tsx")).not.toMatch(valueImport("background-wait-detail"));
+    expect(read("./start-page.ts")).not.toMatch(valueImport("overview-cards"));
+    expect(read("./start-page.ts")).not.toMatch(valueImport("navigation-sync"));
+    expect(read("./sidebar-transition.ts")).not.toMatch(valueImport("sidebar-frames"));
   });
 });

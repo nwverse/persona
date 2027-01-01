@@ -72,7 +72,7 @@ func TestFolderSpaceDesktopSessionsJoinTheHerdrWorkspace(t *testing.T) {
 		}
 	}
 	// iOS names a space's host by the kind of the first of its sessions in tab order, which can be the desktop app's.
-	if got, err := n.gitDirOf(context.Background(), "", "wH", proto.SourceClaudeDesktop); err != nil || got != app {
+	if got, err := n.browser().GitDirOf(context.Background(), "", "wH", spaceHostKind(proto.SourceClaudeDesktop), n.defaultKind); err != nil || got != app {
 		t.Errorf("git in the space named by a desktop session's kind: %q, %v; want %q", got, err, app)
 	}
 }

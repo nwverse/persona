@@ -122,6 +122,48 @@ class RecoveryValidation(unittest.TestCase):
         self.assertEqual([e["name"] for e in tree["entries"]], ["old"])
         self.assertNotIn("legacy data", json.dumps(tree))
 
+    def test_old_policy_scope_declaration_without_tmp_exclusions_still_validates(self):
+        # A v12 manifest declared the scope before assistant tmp was excluded, and its archive
+        # could still contain temporary clones that the old policy collected.
+        self.archive([
+            ("root-0", "directory", ""),
+            ("root-0/assistant", "directory", ""),
+            ("root-0/assistant/tmp", "directory", ""),
+            ("root-0/assistant/tmp/clone", "directory", ""),
+            ("root-0/assistant/tmp/clone/HEAD", "file", "legacy clone"),
+            ("root-0/assistant-m-a1b2c3", "directory", ""),
+            ("root-0/assistant-m-a1b2c3/tmp", "directory", ""),
+            ("root-0/assistant-m-a1b2c3/tmp/clone", "directory", ""),
+            ("root-0/assistant-m-a1b2c3/tmp/clone/file", "file", "manager clone"),
+        ])
+        old_exclusions = [
+            path for path in self.manifest["backup_scope"]["runtime_exclusions"]
+            if path not in (
+                "assistant/tmp/",
+                "assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/",
+            )
+        ]
+        legacy = json.loads((self.path / "manifest.json").read_text())
+        legacy["backup_policy_version"] = 12
+        legacy["backup_scope"]["runtime_exclusions"] = old_exclusions
+        self.save_manifest(legacy)
+        self.assertEqual(webdev.read_manifest(self.path), legacy)
+        webdev.verify(self.path)
+        # The archived temporary files remain visible as saved, included content in old backups.
+        tree = webdev.backup_entries(dict(self.request, backup_id=self.path.name, path="assistant/tmp/clone"))
+        entry = next(e for e in tree["entries"] if e["name"] == "HEAD")
+        self.assertTrue(entry["included"])
+        self.assertEqual(entry["purpose_key"], "assistant_tmp")
+        destination = self.root / "restore-old-scope"
+        webdev.extract_history(self.path, destination)
+        self.assertEqual(
+            (destination / "root-0/assistant/tmp/clone/HEAD").read_text(), "legacy clone"
+        )
+        work = self.root / "prepare-old-scope"
+        work.mkdir()
+        staged = webdev.prepare_backup(dict(self.request, backup_id=self.path.name, work=str(work), candidate=None))
+        self.assertEqual(staged["backup_policy_version"], 12)
+
     def test_backup_entries_reads_saved_headers_and_reports_artifact_sizes(self):
         request = dict(self.request, backup_id=self.path.name)
         with patch.object(tarfile.TarFile, "extractfile", side_effect=AssertionError("inspection read an archived file")), \

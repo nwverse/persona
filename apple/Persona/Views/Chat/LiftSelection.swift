@@ -14,9 +14,9 @@ import UIKit.UIGestureRecognizerSubclass
 // spacing from `ReplyMetrics`) lies over them: its words are clear, only its highlight and handles show, and the words
 // on screen stay the chat's own, where they were (#3188; drawn by the text view instead, they moved: its layout is
 // close to the chat's, not the same). Lists keep their markers' room, tables are a picture's room that copies as its
-// Markdown. The bar steps aside for the edit menu; a tap beside the words, or one that clears the selection, brings it
-// back; Copy and Quote close the whole thing, as the bar's own buttons do. The Mac selects in the chat itself and
-// keeps its Select Text window.
+// Markdown. The bar steps aside for the edit menu; a tap inside the words clears the selection while keeping selection
+// mode open for double-tap or drag re-selection, a tap beside the words brings the bar back, and Copy / Quote close the
+// whole thing, as the bar's own buttons do. The Mac selects in the chat itself and keeps its Select Text window.
 
 /// The spacing of a reply's Markdown in the chat (`MarkdownUI.Theme.persona`), also used to lay out the same words for
 /// selecting (`ReplyText`). em values are times the text size.
@@ -293,7 +293,6 @@ private struct LiftTextView: UIViewRepresentable {
         } else {
             v.quote = nil
         }
-        v.ended = { menu.endSelection() }
         v.copyWords = { picked in
             switch words {
             case .plain: menu.copy(ReplyText.copyText(picked), asMarkdown: false)
@@ -360,10 +359,9 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     private var wordsHeld = false
     private var snapHeld = false
     private var begun: UUID?
-    /// Something is selected: when that goes, the selecting is over.
-    private var picked = false
+    /// Something is selected (`selectedRange.length > 0`).
+    private(set) var picked = false
     var quote: ((String) -> Void)?
-    var ended: () -> Void = {}
     var copyWords: ((NSAttributedString) -> Void)?
     /// A finger on the words (in the window), where it went down, the selection then, and which end of it the finger
     /// drags: the handle it went down on, or the end a change of the selection moved (a press's, word by word); held at
@@ -869,11 +867,12 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         if let touched, draggedEnd == nil, selectedRange.length > 0, selectedRange != touched {
             draggedEnd = selectedRange.location != touched.location ? .start : .end
         }
-        if selectedRange.length > 0 {
-            picked = true
-        } else if picked {
-            picked = false
-            ended()
+        // Clearing the selection (for example a single tap after Select All) keeps the selection
+        // overlay alive so the user can double-tap, long-press, or drag to pick a new range;
+        // tapping outside on LiftBackdrop (or Copy / Quote) exits selection mode.
+        picked = selectedRange.length > 0
+        if !picked {
+            menuInteraction.dismissMenu()
         }
     }
 

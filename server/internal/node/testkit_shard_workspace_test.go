@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -162,7 +163,7 @@ func worktreeNode(t *testing.T) worktreeFixture {
 		} else if base := str(p["base"]); base != "" {
 			args = append(args, base)
 		}
-		if out, err := gitRun(t.Context(), repo, gitOpTimeout, args...); err != nil {
+		if out, err := scan.GitRun(t.Context(), repo, scan.GitOpTimeout, args...); err != nil {
 			return herdrFail{Code: "worktree_create_failed", Message: "Preparing worktree\n" + out}
 		}
 		return map[string]any{

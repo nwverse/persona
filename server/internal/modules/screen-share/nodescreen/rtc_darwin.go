@@ -34,7 +34,10 @@ var (
 )
 
 // rtcDarwinEncoderProbe keeps the cached encoder selection for this host. The mutex serializes concurrent probes so
-// two peers never disagree about the same ffmpeg.
+// two peers never disagree about the same ffmpeg. Every fixed candidate path is probed on its own bounded deadline
+// built with context.WithoutCancel(ctx), matching the screen x264 probe in screenx264.go: caller cancellation never
+// stops the fallthrough and never records a failure, while a real failure across all candidates sets failedAt and is
+// retried only after rtcDarwinProbeRetry.
 type rtcDarwinEncoderProbe struct {
 	mu         sync.Mutex
 	have       bool
@@ -53,6 +56,10 @@ func selectRTCVideoEncoder(ctx context.Context, cfg rtcVideoConfig) rtcVideoEnco
 	return rtcDarwinProbe.selectEncoder(ctx, cfg)
 }
 
+// selectEncoder returns the cached selection, or probes every existing fixed candidate in order. Each candidate runs
+// strictly on context.WithTimeout(context.WithoutCancel(ctx), rtcDarwinProbeWait), so the caller's cancellation or
+// deadline can neither skip a later fixed path nor poison the cache. failedAt is recorded only after every candidate
+// really failed, and the probe is retried after rtcDarwinProbeRetry.
 func (p *rtcDarwinEncoderProbe) selectEncoder(ctx context.Context, cfg rtcVideoConfig) rtcVideoEncoderSelection {
 	candidates, key := p.candidates()
 	p.mu.Lock()
@@ -70,12 +77,8 @@ func (p *rtcDarwinEncoderProbe) selectEncoder(ctx context.Context, cfg rtcVideoC
 	}
 	var reasons []string
 	for _, candidate := range candidates {
-		if ctx.Err() != nil {
-			reasons = append(reasons, ctx.Err().Error())
-			break
-		}
-		// Each candidate gets its own bounded deadline so a hanging binary cannot keep the probe from falling
-		// through to the next fixed path.
+		// Each candidate gets its own bounded deadline detached from the caller so a cancelled caller or a
+		// hanging binary cannot keep the probe from falling through to the next fixed path.
 		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rtcDarwinProbeWait)
 		kind, why := p.probe(probeCtx, candidate.path)
 		cancel()

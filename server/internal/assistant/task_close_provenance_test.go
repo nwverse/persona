@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -81,23 +82,23 @@ func TestClosedTaskArchiveUsesPostStopProvenance(t *testing.T) {
 				}
 				return tc.info, tc.err
 			})
-			f.answerNode(deviceSessionArchive, func(string, json.RawMessage) (any, error) {
+			f.answerNode(nativearchive.SessionArchive, func(string, json.RawMessage) (any, error) {
 				if !stopped || reads != 1 {
 					t.Errorf("native archive preceded the post-stop provenance read: stopped=%v reads=%d", stopped, reads)
 				}
 				// Native Codex archival removes the node's live inventory row.
 				f.sessions[c.MachineID] = nil
 				ft.d.setSessions(c.MachineID, nil)
-				return map[string]any{"native": nativeArchiveDone}, nil
+				return map[string]any{"native": nativearchive.Done}, nil
 			})
 			s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{{c.MachineID, c.SessionID}: {done: old, running: old}})
-			if native := s.nativeArchiveAwaited(ctx, c.MachineID, c.SessionID); native == nil || native.State != nativeArchiveDone {
+			if native := s.archives().Native().Awaited(ctx, c.MachineID, c.SessionID); native == nil || native.State != nativearchive.Done {
 				t.Fatalf("native archive did not complete: %+v", native)
 			}
 
 			restarted, next := newQuietServiceOn(t, ft.st)
 			next.setSessions(c.MachineID)
-			rows, _, err := restarted.archivedSessions(ctx, c.MachineID, nil, 0)
+			rows, _, err := restarted.archives().Sessions(ctx, c.MachineID, nil, 0)
 			if err != nil || len(rows) != 1 {
 				t.Fatalf("archive-only inventory after manager restart: %+v %v", rows, err)
 			}

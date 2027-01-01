@@ -10,6 +10,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,8 +41,6 @@ func (h segmentHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db
 	}
 	return []db.LogicalConversation{*h.conv}, nil, nil
 }
-
-func (segmentHost) LogicalRefusal(_ context.Context, code string) error { return errors.New(code) }
 
 func (h segmentHost) Session(_ context.Context, _, sid string) (proto.Session, bool) {
 	return proto.Session{SessionID: sid, Assistant: true, Launcher: h.ran}, sid == "chat"
@@ -351,7 +350,7 @@ func TestSwitchWhileAMessageWaitsForTheLauncher(t *testing.T) {
 		h := c.host.(segmentHost)
 		c.host = &changingHost{segmentHost: h, change: change}
 		got, p, err := tc.send(t.Context(), c)
-		if name == "own" && (err != nil || got != "own") || name == "" && (err == nil || err.Error() != "segment_clear_epoch_changed") {
+		if name == "own" && (err != nil || got != "own") || name == "" && !conversationhistory.IsLogicalRefusal(err, "segment_clear_epoch_changed") {
 			t.Errorf("want launcher %q: on %q with %v (%v)", name, got, p, err)
 		}
 	}

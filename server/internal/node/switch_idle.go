@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,7 +44,7 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 	}
 	gen := n.outsideListGen.Load()
 	hostsCurrent := func() bool { return len(n.hosts.All()) == 0 }
-	if err := n.refreshHostInventoryWithFailures(ctx, true, nil, &hostsCurrent); err != nil && !errors.Is(err, errNoHost) {
+	if err := n.refreshHostInventoryWithFailures(ctx, true, nil, &hostsCurrent); err != nil && !errors.Is(err, scan.ErrNoHost) {
 		return false
 	}
 	pass := newListRound()

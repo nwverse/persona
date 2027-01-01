@@ -850,7 +850,7 @@ func replyAfterEachSend(f *fakeHub, reply string) {
 
 func TestScheduledTodoFailedAttemptsDoNotCountAsNoProgress(t *testing.T) {
 	s, f, todo := scheduledTodoFixture(t)
-	s.runRetry = time.Millisecond
+	s.schedule().SchedState().RunRetry = time.Millisecond
 	replyAfterEachSend(f, "API Error: 503 upstream attempt budget is exhausted")
 	if _, err := runJSON(t, s, "conv1", "schedule_followup", map[string]any{
 		"title": "Backfill check", "prompt": "Advance the backfill", "todo_id": todo.ID,

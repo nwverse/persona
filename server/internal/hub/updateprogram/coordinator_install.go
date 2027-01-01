@@ -186,8 +186,15 @@ func (u *coordinator) InstallDeps() InstallDeps {
 			return u.Now, u.autoLocked()
 		},
 		AutoOn: func() bool { u.Mu.Lock(); defer u.Mu.Unlock(); return u.autoLocked() },
-		Status: u.setState, Failed: u.installFailed,
-		Admit: u.AdmitUpdate, Check: u.CandidatePreflight, Busy: u.hub.Activity.Busy, RefusalBusy: u.hub.Activity.RefusalBusy, Backup: u.backupDevelopment,
+		Waiting: func(afterBackup bool) {
+			u.Mu.Lock()
+			u.setLocked("waiting_idle", "", "")
+			u.waitingAfterBackup = afterBackup
+			u.Mu.Unlock()
+			u.BroadcastStatus()
+		},
+		Failed: u.installFailed,
+		Admit:  u.AdmitUpdate, Check: u.CandidatePreflight, Busy: u.hub.Activity.Busy, RefusalBusy: u.hub.Activity.RefusalBusy, Backup: u.backupDevelopment,
 		CheckIdle: func() error {
 			if u.ForceRequested() {
 				return nil

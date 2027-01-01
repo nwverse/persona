@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -111,7 +112,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 	}
 	partial, err := agentexec.ResolveLauncherListOutcome(err, shellListMissing, forced, overlay)
 	shell, rcFile := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
-	launchers := typedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.withManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
+	launchers := typedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.reportLaunch().WithManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
 	return agentexec.LauncherListReply{Launchers: launchers, Shell: shell, RCFile: rcFile, Host: p.Host, Partial: partial}, err
 }
 
@@ -306,7 +307,7 @@ func (n *Node) launchersModels(ctx context.Context, params json.RawMessage) (any
 	modelCtx := launchers.WithPurpose(withStartHost(ctx, p.Host), p.Purpose) // in that host (#8140)
 	res, err := n.launcherModels(modelCtx, p.Name, p.AgentType, p.Refresh)
 	if err == nil && res.Agent == "codex" && n.terminalStartSpeedSupported(modelCtx, p.Name) {
-		_, res.SupportsStartServiceTier = n.codexLauncher(modelCtx, p.Name)
+		_, res.SupportsStartServiceTier = n.codexCommands().Launcher(modelCtx, p.Name)
 	}
 	return res, err
 }
@@ -345,4 +346,18 @@ func init() {
 	nodeRequest("launchers.probe", (*Node).launchersProbe)
 	nodeRequest("launchers.models", (*Node).launchersModels)
 	nodeRequest("launchers.http", (*Node).launchersHttp)
+}
+
+func (n *Node) EnsureLaunchersLoaded(ctx context.Context) {
+	if !mprobe.DefaultDiscovery.Loaded() {
+		_, _ = n.launchers(ctx)
+	}
+}
+
+func (n *Node) AgyLaunchCommand(ctx context.Context, launcher string) string {
+	n.EnsureLaunchersLoaded(ctx)
+	return n.launcherConfig().AgyPaneCommand(launcher, localShellQuote)
+}
+func (n *Node) reportLaunch() readonlyreport.Launch {
+	return readonlyreport.NewLaunch(&n.managed, n.home, n.bin, n.codexCommands())
 }

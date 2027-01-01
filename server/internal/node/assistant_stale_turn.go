@@ -64,7 +64,7 @@ func (c codexCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.
 func (c claudeCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, claudeTurn func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool {
 	n := c.n
 	n.mu.Lock()
-	recovering := n.recoveries().Of(p.ID()) != nil
+	recovering := n.processes.Recoveries().Of(p.ID()) != nil
 	n.mu.Unlock()
 	now := time.Now()
 	reason, quiet, out := p.LookStale(recovering, now, timing)
@@ -101,7 +101,7 @@ func (n *Node) maybeProbeStaleCodexTurn(p *nodeassistant.Process, timing nodeass
 
 // codexTurnOwned: p is its conversation's process and no recovery has its turn (n.mu held).
 func (n *Node) codexTurnOwned(p *nodeassistant.Process) bool {
-	return n.processes.Session(p.ID()) == p && n.recoveries().Of(p.ID()) == nil
+	return n.processes.Session(p.ID()) == p && n.processes.Recoveries().Of(p.ID()) == nil
 }
 
 func (n *Node) probeStaleCodexTurn(p *nodeassistant.Process, turn agentexec.QuietTurn) {

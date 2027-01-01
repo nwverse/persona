@@ -288,6 +288,24 @@ fn c_abi_distinguishes_empty_views_and_zero_tokens_from_rejection() {
 
 #[cfg(not(feature = "release-android"))]
 #[test]
+fn c_abi_plain_text_and_idle_prompt_are_successful_not_empty() {
+    use persona_core::{persona_core_project_injected as injected, persona_core_project_star_prompt as prompt};
+    use serde_json::json;
+
+    assert_eq!(call(injected, br#"{"text":""}"#).unwrap(), b"null");
+    let state = json!({"launches":20,"threshold":20,"snoozedUntil":1,"done":false,"pillHidden":true,"welcomed":false});
+    assert_eq!(
+        project(prompt, &json!({"state":state,"now":1,"event":null})),
+        json!({"state":state,"pill":false,"card":true,"toast":false})
+    );
+    assert_replay_refuses_malformed(injected);
+    assert_replay_refuses_malformed(prompt);
+    assert!(call(injected, br#"{"text":"\ud800"}"#).is_none());
+    assert!(call(prompt, br#"{"state":[],"now":1,"event":"launch"}"#).is_none());
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
 fn c_abi_empty_labels_false_comparisons_and_plain_files_are_successful_json() {
     use persona_core::{persona_core_project_file_kinds as files, persona_core_project_model_names as models};
     use serde_json::json;
@@ -343,6 +361,38 @@ fn c_abi_tool_names_returns_owned_json_even_for_an_absent_label_or_empty_subject
     assert!(empty.data.is_null());
     assert_eq!((empty.length, empty.capacity), (0, 0));
     unsafe { persona_core_bytes_free(empty) };
+}
+
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_sidebar_and_usage_readers_keep_empty_results_distinct_from_failure() {
+    use persona_core::{
+        persona_core_project_agent_names as names, persona_core_project_navigation as nav,
+        persona_core_project_usage_windows as usage,
+    };
+    use serde_json::json;
+
+    assert_eq!(
+        project(nav, &json!({"catalog": [], "record": {}})),
+        json!({
+            "shown": [], "more": [], "visible_keys": [], "sections": [{"id":"", "pages":[]}]
+        })
+    );
+    assert_eq!(
+        project(usage, &json!({"now":"2026-12-01T12:00:00Z", "account": {}})),
+        false
+    );
+    assert_eq!(project(names, &json!({"reader":"apple_usage", "kind":""})), Value::Null);
+    assert_eq!(project(names, &json!({"kinds":[]})), json!([]));
+    for project in [nav, usage, names] {
+        for invalid in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"not JSON"] {
+            assert!(call(project, invalid).is_none());
+        }
+        let empty = unsafe { project(std::ptr::null(), 0) };
+        assert!(empty.data.is_null());
+        assert_eq!((empty.length, empty.capacity), (0, 0));
+        unsafe { persona_core_bytes_free(empty) };
+    }
 }
 
 #[test]

@@ -162,9 +162,17 @@ type channelPaceTestHost struct {
 // PhysicalDeviceLayer is absent from this lightweight test host.
 func (channelPaceTestHost) PhysicalDeviceLayer() DeviceLayer { return nil }
 
-func (h channelPaceTestHost) GatewayPool(_ context.Context, launcher string) (GatewayQuotaPool, bool) {
-	p, ok := h.pools[launcher]
-	return p, ok
+func (h channelPaceTestHost) AdmissionLauncherGroups(context.Context) ([]LauncherGroup, bool) {
+	groups := make([]LauncherGroup, 0, len(h.pools))
+	for launcher, pool := range h.pools {
+		p := pool
+		groups = append(groups, LauncherGroup{
+			Name:      launcher,
+			Launchers: []string{launcher},
+			QuotaPool: &p,
+		})
+	}
+	return groups, len(groups) > 0
 }
 
 func TestSharedGatewayPoolAcrossMachinesAndTransientWakeDelay(t *testing.T) {

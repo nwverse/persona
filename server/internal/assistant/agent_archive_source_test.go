@@ -12,17 +12,19 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func storedArchiveRecord(t *testing.T, s *Service, mid, sid string) agentArchive {
+func storedArchiveRecord(t *testing.T, s *Service, mid, sid string) archiveread.Record {
 	t.Helper()
-	var records map[string]agentArchive
-	if _, err := s.archiveStore().Setting(context.Background(), agentArchivesKey, &records); err != nil {
+	var records map[string]archiveread.Record
+	if _, err := s.store().Setting(context.Background(), agentarchive.SettingKey, &records); err != nil {
 		t.Fatal(err)
 	}
-	rec, ok := records[runtimeListID(mid, sid)]
+	rec, ok := records[archiveread.RuntimeListID(mid, sid)]
 	if !ok {
 		t.Fatalf("missing archive record for %s/%s", mid, sid)
 	}
@@ -40,7 +42,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		req.Header.Set(assistantwire.ClientHeader, "ios-app/3.0+400")
 		req.Header.Set(assistantwire.DeviceNameHeader, "Phone")
 		w := httptest.NewRecorder()
-		ft.s.setAgentSessionArchive(w, req, "mac", true)
+		ft.s.archives().SetHTTP(w, req, "mac", true)
 		if w.Code != http.StatusOK {
 			t.Fatalf("archive: %d %s", w.Code, w.Body)
 		}
@@ -58,7 +60,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		listReq := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/archived?machine_id=mac", nil)
 		listReq.Header.Set(RoleHeader, roleFull)
 		listW := httptest.NewRecorder()
-		ft.s.listArchivedSessions(listW, listReq)
+		ft.s.archives().ListHTTP(listW, listReq)
 		if listW.Code != http.StatusOK {
 			t.Fatalf("list archived: %d %s", listW.Code, listW.Body)
 		}
@@ -96,7 +98,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		unReq.Header.Set(assistantwire.ClientHeader, "web/1")
 		unReq.Header.Set(assistantwire.DeviceNameHeader, "Browser")
 		unW := httptest.NewRecorder()
-		ft.s.setAgentSessionArchive(unW, unReq, "mac", false)
+		ft.s.archives().SetHTTP(unW, unReq, "mac", false)
 		if unW.Code != http.StatusOK {
 			t.Fatalf("unarchive: %d %s", unW.Code, unW.Body)
 		}
@@ -119,7 +121,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		clReq.Header.Set(assistantwire.ClientHeader, "android/2.1")
 		clReq.Header.Set(assistantwire.DeviceNameHeader, "Pixel")
 		clW := httptest.NewRecorder()
-		ft.s.setAgentSessionArchive(clW, clReq, "mac", true)
+		ft.s.archives().SetHTTP(clW, clReq, "mac", true)
 		if clW.Code != http.StatusOK {
 			t.Fatalf("archive?close=1: %d %s", clW.Code, clW.Body)
 		}
@@ -242,7 +244,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		req.Header.Set(RoleHeader, roleExtension)
 		req.Header.Set(ExtensionHeader, "idle-sweeper")
 		w := httptest.NewRecorder()
-		ft.s.handleAgentIdleArchive(w, req)
+		ft.s.idleArchives().IdleHTTP(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("archive-idle: %d %s", w.Code, w.Body)
 		}
@@ -269,7 +271,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		ft.s.todos.loaded = true
 		ft.s.todos.todos = map[string]*Todo{}
 		ft.s.todos.mu.Unlock()
-		if n := ft.s.archiveClosedSessions(context.Background(), time.Now()); n != 1 {
+		if n := ft.s.archives().ArchiveClosed(context.Background(), ft.s.agentArchiveHost(), time.Now()); n != 1 {
 			t.Fatalf("archiveClosedSessions = %d, want 1", n)
 		}
 		rec := storedArchiveRecord(t, ft.s, "mac", row.SessionID)

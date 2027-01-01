@@ -183,6 +183,24 @@ fn raw_views_keep_unknown_ids_rows_optional_totals_and_exact_extension_numbers()
 }
 
 #[test]
+fn escaped_ids_share_totals_and_cannot_bypass_duplicate_checks() {
+    let view = r#"{"epoch":"\u0065","rev":2,"build":"t","as_of":0,"counts":{"\u0078":{"n":2}}}"#;
+    let request = format!(
+        r#"{{"given":{{"kept":[{{"hub":"a","manager":"m","view":{view}}}]}},
+        "when":{{"event":"arrived","hub":"b","manager":"m","view":{view}}}}}"#
+    );
+    let plain = request.replacen(r"\u0078", "x", 1);
+    let out = counts_views::project_json(&plain).unwrap();
+    assert!(out.contains(view));
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["totals"], json!({"x":4}));
+    let duplicate = request.replacen(r#""counts":{"#, r#""counts":{"x":{"n":1},"#, 1);
+    assert_eq!(
+        counts_views::project_json(&duplicate),
+        Err("counts_views: invalid input")
+    );
+}
+
+#[test]
 fn extension_ids_contribute_only_while_present_and_never_come_from_copied_totals() {
     for mask in 0..16 {
         for n in [0, 7] {

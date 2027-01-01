@@ -189,7 +189,7 @@ func TestDispatchedScheduledRetrySurvivesRestartUntilWatchCompletes(t *testing.T
 	st := withDelayedWaitCAS(&memStore{})
 	first, n, w := newDelayedRetryFixture(t, st)
 	first.schedule().SetTurnPoll(10 * time.Millisecond)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
 	first.running.Store(&ctx1)
@@ -216,7 +216,7 @@ func TestDispatchedScheduledRetrySurvivesRestartUntilWatchCompletes(t *testing.T
 		Status: proto.StatusDone, State: proto.StateIdle, LastText: errText, TurnError: errText, UpdatedAt: time.Now()})
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(10 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	if !second.schedule().RestoreDelayedWaits(context.Background()) {
 		t.Fatal("replacement manager could not restore the retry watcher")
 	}
@@ -266,7 +266,7 @@ func TestRecordedScheduledRetryBeforeWatchSurvivesRestart(t *testing.T) {
 
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(10 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	if !second.schedule().RestoreDelayedWaits(context.Background()) {
 		t.Fatal("replacement manager could not recover the recorded retry")
 	}

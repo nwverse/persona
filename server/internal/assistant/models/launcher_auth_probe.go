@@ -99,7 +99,7 @@ func (c *Component) MachineFallbackAuthBlocked(ctx context.Context, machine, lau
 //     WithNewConversationProfile so inbox.agent never inherits assistant.config_dir).
 //   - "" / "agent.new" (terminal / New Agent): default machine login (purpose="", config_dir="").
 func (c *Component) nativeAuthKeyFor(ctx context.Context, machine, launcher, purpose string) nativeAuthKey {
-	id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+	id := cmp.Or(c.canonicalMachine(machine), strings.TrimSpace(machine))
 	switch purpose {
 	case "assistant", PurposeMain:
 		configDir := ""
@@ -256,7 +256,7 @@ func (c *Component) NoteAssistantSignInRefusal(ctx context.Context, machine, lau
 	switch re.Code {
 	case proto.TurnErrorNotLoggedIn, proto.CodeClaudeNotLoggedIn:
 		if launcher == "claude" {
-			id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+			id := cmp.Or(c.canonicalMachine(machine), strings.TrimSpace(machine))
 			configDir, _ := params["config_dir"].(string)
 			key := nativeAuthKey{
 				machine:   id,

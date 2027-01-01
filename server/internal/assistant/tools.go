@@ -83,7 +83,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,7 +95,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -186,6 +184,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 		return proto.TextResult(err.Error(), true)
 	}
 	if res, refused := s.inboxAccess().ModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
+		return res
+	}
+	if res, refused := autonomy.LiveToolRefusal(s.ext, call.Name, func() autonomy.TrustDecision { return s.autonomousCaller(ctx, call.MachineID, call.SessionID) }); refused {
 		return res
 	}
 	args := call.Arguments
@@ -1152,7 +1153,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if err != nil {
 				if northstar.ErrCode(err) == proto.CodeCompactFailed && !sendUnknown(err) {
-					return "", task.sendFailed(ctx, s, compensateEffort(compactFailed(c, am, err, false), false))
+					store, _ := s.store().(systemEventStore)
+					refusal := agentdelivery.KeepUnsentText(ctx, compactFailed(c, am, err, false),
+						s.canonical(machine), self, inputID, a.Text, store, s.relayCanExpandEvent)
+					return "", task.sendFailed(ctx, s, compensateEffort(refusal, false))
 				}
 				return "", task.sendFailed(ctx, s, compensateEffort(err, sendUnknown(err)))
 			}
@@ -1160,22 +1164,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
 					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, todobook.ReviewParked))
 			}
-			if sent.CompactAfterTurn {
-				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
-					"the turn ends it is compacted with its own /compact and then reads the message.", agentLabel(c), am.Name)+
-					handed.said()+task.sent(ctx, s, a.Text))
-			}
-			if sent.Compacted {
+			reply := agentdelivery.LiveSendReceipt(agentLabel(c), am.Name, sent.CompactAfterTurn, sent.Compacted, sent.Queued) +
+				handed.said() + task.sent(ctx, s, a.Text)
+			if sent.Compacted && !sent.CompactAfterTurn {
 				s.compactionCycles.RecordCompaction(am.ID, c.SessionID, time.Now())
-				reply := fmt.Sprintf("Sent to %s on %s after compacting its nearly full context with its own /compact.",
-					agentLabel(c), am.Name) + handed.said() + task.sent(ctx, s, a.Text)
-				return finish(lctx, agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID))
+				reply = agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID)
 			}
-			if sent.Queued {
-				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and reads the message once what it is doing now ends.",
-					agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
-			}
-			return finish(lctx, fmt.Sprintf("Sent to %s on %s.", agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
+			return finish(lctx, reply)
 		}
 		// Not running and not read-only: a branch nothing has started yet (node fork.go), or a node from before #4754
 		// that still resumes a stopped agent. Its node starts it first, which can take minutes and goes on if this call
@@ -1210,7 +1205,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolAgentTransfer(ctx, self, args) // agent_route.go: the App's Move to path
 	case "agent_archive", "agent_unarchive":
 		return reqbody.EachOf(args, "session_id", "session_ids", 50, func(one json.RawMessage) (string, error) {
-			return s.toolAgentArchive(ctx, machine, self, one, name == "agent_archive")
+			return s.archives().Tool(ctx, s.agentArchiveHost(), machine, self, one, name == "agent_archive")
 		}) // agent_archive_tools.go; session_ids (#36519)
 	case "agent_autoname":
 		return s.agentNaming().ToolAutoname(ctx, machine, self, args) // agentnaming/agent_naming_tool.go
@@ -1365,10 +1360,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, self, true)
 		decision := newPlacement(am.ID, "enforce")
-		ctx = context.WithValue(ctx, placementKey{}, decision)
+		ctx = withPlacement(ctx, decision)
 		var fit models.StartAgent
 		req := models.LaunchResolveReq{
-			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
+			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self, true) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
 		}
 		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, req)
 		// Resolve a failed default on the actual destination before confirmation.
@@ -1894,18 +1889,8 @@ func (s *Service) failAgentStartTodo(ctx context.Context, id, reason string, run
 }
 
 // startResultUnknown: the answer to session.start never came back (the wait ran out or the link dropped while it
-// was out), though the node may already have built the session and launched the agent. An offline machine, a
-// missing one or a request the node refused is definite and stays an error; rpc.ErrDropped answers the same words
-// as rpc.ErrClosed (a relay passes them through), so the rpc.Error message form counts too.
-func startResultUnknown(err error) bool {
-	if p, ok := errors.AsType[*taskworkspace.Problem](err); ok {
-		return p.Code == "operation_unknown"
-	}
-	var re *rpc.Error
-	return nodeDelivered(err) != "none" && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, rpc.ErrClosed) || errors.As(err, &re) &&
-		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown))
-}
+// was out), though the node may already have built the session and launched the agent.
+func startResultUnknown(err error) bool { return callerror.StartResultUnknown(err) }
 
 // linkStartedAgentTask attaches a confirmed session to its prepared task. If the user closed that card while the start
 // was in flight, retain the Agent on the done card for the close loop to retire, for answered and unknown starts alike.
@@ -1925,38 +1910,8 @@ func (s *Service) linkStartedAgentTask(ctx context.Context, task Todo, m Device,
 	return true, nil
 }
 
-// sendUnknown reports whether a failed node write may have taken effect. An explicit delivery result takes
-// precedence over the transport's words. An uncoded error relayed across the bus keeps only its message.
-func sendUnknown(err error) bool {
-	if _, ok := errors.AsType[*completedNodeWriteError](err); ok {
-		return true // a later validation error describes a different operation
-	}
-	if err == nil || errors.Is(err, rpc.ErrNotSent) {
-		return false
-	}
-	if _, ok := errors.AsType[*toolnodewait.SilentError](err); ok {
-		return true // the request went out and no answer came back in time (tool_node_wait.go)
-	}
-	switch nodeDelivered(err) {
-	case "none":
-		return false
-	case "unknown", "yes":
-		return true
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		if re.Code != "" {
-			return re.Code == devicewire.CodeDeadline || re.Code == devicewire.CodeNodeClosed
-		}
-		return noSendAnswer(re.Message)
-	}
-	return startResultUnknown(err) || noSendAnswer(err.Error())
-}
-
-// Only the transport's complete, canonical message substitutes for a lost Go error type.
-func noSendAnswer(message string) bool {
-	return message == context.DeadlineExceeded.Error() || message == context.Canceled.Error() || message == rpc.ErrClosed.Error()
-}
+// sendUnknown reports whether a failed node write may have taken effect.
+func sendUnknown(err error) bool { return callerror.SendUnknown(err) }
 
 // A node already answered a write successfully, but the manager could not validate or decode the answer.
 // Keep the original error for diagnostics without turning it into permission to send again.

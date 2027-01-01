@@ -29,7 +29,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -249,7 +252,7 @@ func nodeTestMain(m *testing.M) int {
 	detectShellProxy = func(context.Context) shellProxy { return shellProxy{} }
 	// Nor the user's herdr or herdr-core: their sockets point nowhere, and no session named in the environment picks
 	// another. These tests run from inside a herdr pane, whose HERDR_SOCKET_PATH names the user's running server, and
-	// the tests that build a node's default hosts (engineHostsFor) pinged it, listed its Agents and subscribed to its
+	// the tests that build a node's default hosts (engineDrivers.hosts) pinged it, listed its Agents and subscribed to its
 	// events (#13549); without it the default socket is the one under the real home. A test that wants a herdr gives its
 	// client the fake's socket.
 	os.Setenv("HERDR_SOCKET_PATH", noHerdrSocket)
@@ -257,11 +260,11 @@ func nodeTestMain(m *testing.M) int {
 	os.Setenv("HC_SOCKET", noHerdrCoreSocket)
 	os.Unsetenv("HC_SESSION")
 	// Nor the user's login shell: herdr's panes run zsh, whatever the machine's is (a test that wants another sets it).
-	herdrPaneShell = func() string { return "/bin/zsh" }
+	termherdr.PaneShell = func() string { return "/bin/zsh" }
 	// Nor the user's herdr config on Windows, where a restored pane's shell is its [terminal] default_shell
-	// (herdrstart_windows.go): a restored pane runs herdrPaneShell's shell, as on macOS and Linux. A test that wants
+	// (herdrstart_windows.go): a restored pane runs termherdr.PaneShell's shell, as on macOS and Linux. A test that wants
 	// Windows' sets it (withWindowsRestore).
-	herdrRestoreShells = func(string) []string { return []string{herdrPaneShell()} }
+	termherdr.RestoreShells = func(string) []string { return []string{termherdr.PaneShell()} }
 	return m.Run()
 }
 
@@ -688,7 +691,7 @@ func TestOrcaRenameTargetsTheWorktreeOrAgent(t *testing.T) {
 	for _, body := range []map[string]any{
 		{"kind": "orca", "workspace_id": "missing", "name": "Other"},
 		{"kind": "orca", "workspace_id": "repo::" + orcaCwd, "name": " "},
-		{"kind": "orca", "workspace_id": "repo::" + orcaCwd, "name": strings.Repeat("x", maxLabel+1)},
+		{"kind": "orca", "workspace_id": "repo::" + orcaCwd, "name": strings.Repeat("x", scan.MaxLabel+1)},
 	} {
 		if _, err := request(t, n, "worktree.rename", body); err == nil {
 			t.Fatal("invalid worktree rename accepted")
@@ -764,7 +767,7 @@ func TestOrcaPollsEverySecond(t *testing.T) {
 	if got := o.Count("terminal.list"); got < 3 {
 		t.Errorf("%d snapshots in 3 s", got)
 	}
-	if n.events.isLive() {
+	if n.events.IsLive() {
 		t.Error("a change stream counts as live for Orca")
 	}
 }
@@ -1091,8 +1094,8 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	_, _ = hubPipe(t, n), 0
 	hook := func(id string) {
-		in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
-		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane})
+		in, _ := json.Marshal(hookwire.Input{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
+		_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane}, nil, nil)
 	}
 	if hook(sidA); boundTo(n, pane) != "" {
 		t.Error("an Orca pane bound on a herdr machine")
@@ -1104,10 +1107,10 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	receipt := func() bool { st, _ := recordtest.Get(n.state, sidA); return st.OrcaTerminal != nil }
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: pane, OrcaTerminal: &recordwire.OrcaTerminal{}})
 	token := bindReadonlyReport(t, n, pane, sidA)
-	if hook(sidA); !receipt() || !n.readonlyReports.Make().Has(token) {
+	if hook(sidA); !receipt() || !n.reportGrants.Make().Has(token) {
 		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
 	}
-	if hook(sidB); receipt() || n.readonlyReports.Make().Has(token) {
+	if hook(sidB); receipt() || n.reportGrants.Make().Has(token) {
 		t.Error("another session's hook left the pane's old grant or terminal receipt")
 	}
 }
@@ -1154,7 +1157,7 @@ func TestOrcaChildWorktreeNamesItsParent(t *testing.T) {
 }
 
 func TestOrcaEngineRegistration(t *testing.T) {
-	if hs := engineHosts(proto.EngineOrca, nil); len(hs) != 1 || hs[0].Kind() != host.Orca {
+	if hs := engineDrivers.hosts(proto.EngineHostsOf(proto.EngineOrca), nil); len(hs) != 1 || hs[0].Kind() != host.Orca {
 		t.Errorf("orca hosts %v", hs)
 	}
 }

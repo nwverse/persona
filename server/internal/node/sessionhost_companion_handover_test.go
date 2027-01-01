@@ -505,7 +505,7 @@ func TestAgyCompanionConsecutiveHandover(t *testing.T) {
 	next.autoCompanions = true
 	next.setAgyBridge(true)
 	t.Cleanup(func() { next.setAgyBridge(false) })
-	n := &Node{runtimeHost: next, dir: co.data, handsOn: newResidentShare().kept}
+	n := joinTestResident(&Node{runtimeHost: next, dir: co.data}, newResidentShare())
 	n.installRunnerAdoptions()
 	co.takenOverBy(t, next)
 }

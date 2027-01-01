@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,7 +50,7 @@ func TestPanesListHasShellsAndAgents(t *testing.T) {
 	listSessions(t, n) // the node's own look at herdr, which fills the agents
 	f.reset()
 
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +90,7 @@ func TestPanesListRefreshesAStaleLayout(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(res.Hosts) != 1 || len(res.Hosts[0].Panes) != 2 {
 		t.Fatalf("first list = %+v, %v", res, err)
 	}
@@ -102,7 +105,7 @@ func TestPanesListRefreshesAStaleLayout(t *testing.T) {
 	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, agedPanes, nil, time.Now().Add(-time.Minute)))
 	f.handle("session.snapshot", func(map[string]any) any { return herdrFail{Code: "boom", Message: "herdr is gone"} })
 	f.handle("session.list", func(map[string]any) any { return herdrFail{Code: "boom", Message: "herdr is gone"} })
-	res, err = n.listPanes(context.Background())
+	res, err = n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(res.Hosts) != 1 || len(res.Hosts[0].Panes) != 2 {
 		t.Errorf("list while herdr fails = %+v, %v", res, err)
 	}
@@ -115,7 +118,7 @@ func TestPaneAddressReachesOnlyTheTerminal(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
 	f.screen["w1:p2"] = "$ ls\nfile\n"
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -185,7 +188,7 @@ func TestNewShellOpensATabInTheWorkspace(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -259,7 +262,7 @@ func TestNewShellOpensAWorkspaceWhenThereIsNone(t *testing.T) {
 	streamingHerdr()
 	n, f, home := herdrNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -295,7 +298,7 @@ func TestNewShellForARuntimeWorkspaceOpensWhereTheFolderIs(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	paseoWorkspaceOn(n, "wks_1", cwd)
 	herdrSpaces(f, other, cwd)
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
@@ -332,7 +335,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
 	listSessions(t, n)
-	res, err := n.listPanes(context.Background())
+	res, err := n.browser().ListPanes(context.Background(), n.defaultKind)
 	if err != nil || len(res.Hosts) != 1 {
 		t.Fatalf("herdr: %+v, %v", res.Hosts, err)
 	}
@@ -342,7 +345,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	}
 
 	on, _, _, oh := orcaPlainNode(t)
-	res, err = on.listPanes(t.Context())
+	res, err = on.browser().ListPanes(t.Context(), on.defaultKind)
 	if err != nil || len(res.Hosts) != 1 || res.Hosts[0].Kind != host.Orca {
 		t.Fatalf("orca: %+v, %v", res.Hosts, err)
 	}
@@ -356,7 +359,7 @@ func TestPanesListSaysWhatEachHostCanDo(t *testing.T) {
 	on.eng.mu.Lock()
 	on.eng.set = &proto.EngineChoice{Hosts: []string{proto.EngineHerdr, proto.EngineOrca}, Default: proto.EngineHerdr}
 	on.eng.mu.Unlock()
-	if on.paneAbilities(oh).RunHere {
+	if on.browser().PaneAbilities(oh, on.defaultKind()).RunHere {
 		t.Error("Run agent here offered in a host that is not the default engine's")
 	}
 
@@ -388,7 +391,7 @@ func seedAgyReport(n *Node, pane string, r panes.AgyReport) {
 
 // seedAgyCleared leaves conversation behind in pane, as a clear does; what the hook said before goes with it.
 func seedAgyCleared(n *Node, pane, conversation string) {
-	n.panes.ClearAgyPane(n.paneGrants(), pane, "", conversation)
+	n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), pane, "", conversation)
 }
 
 // seedHostAnswer has the host kind say agents to its snapshot seq.
@@ -398,25 +401,25 @@ func seedHostAnswer(n *Node, kind string, seq uint64, agents []host.Agent, agyRa
 
 // seedManualWait has a scan find a Codex of the user's in pane.
 func seedManualWait(n *Node, pane string) *panes.Wait {
-	w := panes.NewWait(codexWaitID(), pane, "/", time.Now(), true, "")
+	w := panes.NewWait(codexask.WaitID(), pane, "/", time.Now(), true, "")
 	rows := n.panes.View().AgentsSnapshot()
 	rows[w.ID()] = host.Agent{Agent: "codex", PaneID: pane}
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()).WithManualWait(w))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()).WithManualWait(w))
 	return w
 }
 
 func seedLiveAgents(n *Node, agents map[string]host.Agent) {
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, agents, n.panes.View().OnAgentsListSnapshot()))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, agents, n.panes.View().OnAgentsListSnapshot()))
 }
 func seedLiveAgent(n *Node, id string, a host.Agent) {
 	rows := n.panes.View().AgentsSnapshot()
 	rows[id] = a
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
 }
 func deleteLiveAgent(n *Node, id string) {
 	rows := n.panes.View().AgentsSnapshot()
 	delete(rows, id)
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()))
 }
 func setAgentsListMarker(n *Node, id string, on bool) {
 	m := n.panes.View().OnAgentsListSnapshot()
@@ -428,19 +431,19 @@ func setAgentsListMarker(n *Node, id string, on bool) {
 	} else {
 		delete(m, id)
 	}
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, n.panes.View().AgentsSnapshot(), m))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, n.panes.View().AgentsSnapshot(), m))
 }
 
 // relabelPane simulates a scan binding rename through the commit.
 func relabelPane(n *Node, pane, id string) string {
 	prev := n.panes.View().Session(pane)
 	plan := seedPlan(n, n.panes.View().AgentsSnapshot(), n.panes.View().OnAgentsListSnapshot()).WithRelabel(pane, id)
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, plan)
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, plan)
 	return prev
 }
 
 func seedOnAgentsList(n *Node, markers map[string]bool) {
-	n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, n.panes.View().AgentsSnapshot(), maps.Clone(markers)))
+	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, n.panes.View().AgentsSnapshot(), maps.Clone(markers)))
 }
 
 func seedAlias(n *Node, old, id, pane string) {

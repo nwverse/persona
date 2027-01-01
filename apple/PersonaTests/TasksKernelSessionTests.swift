@@ -11,6 +11,7 @@ import UIKit
 /// thin `TaskTransport` adapter, capability negotiation & upgrade/unknown guards, store lifecycle (scope switch + teardown),
 /// Core write commands (with strict blind-write prevention), and Personal To-dos CRUD/calendar/delegation.
 @MainActor
+@Suite(.serialized)
 struct TasksKernelSessionTests {
     private actor MockHTTP {
         struct Captured: Sendable {
@@ -1159,6 +1160,211 @@ struct TasksKernelSessionTests {
         #expect(TasksKernelFormat.rememberedTaskFilter == .all)
         UserDefaults.standard.set("later_choice", forKey: key)
         #expect(TasksKernelFormat.rememberedTaskFilter == .active)
+    }
+
+    @Test func duoMasterDetailSideBySideSplitRequiresRegularAndMinWidth() {
+        #expect(!DuoSplitChromeLogic.isSideBySideSplit(sizeClass: .compact, width: 600))
+        #expect(!DuoSplitChromeLogic.isSideBySideSplit(sizeClass: nil, width: 780))
+        #expect(!DuoSplitChromeLogic.isSideBySideSplit(sizeClass: .regular, width: 530))
+        #expect(!DuoSplitChromeLogic.isSideBySideSplit(sizeClass: .regular, width: 579))
+        #expect(DuoSplitChromeLogic.isSideBySideSplit(sizeClass: .regular, width: 580))
+        #expect(DuoSplitChromeLogic.isSideBySideSplit(sizeClass: .regular, width: 780))
+    }
+
+    @Test func keepsSessionOnDisappearGuardsAllSingleStackAndSplitPostures() {
+        // Unfolded iPhone Duo landscape beside expanded sidebar / portrait / narrow iPad Split View:
+        // horizontalSizeClass == .regular, but DuoMasterDetail falls back to single-stack push (width < 580 pt).
+        #expect(TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: false,
+            effectiveSurface: .core,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: true,
+            hasPushedPersonalTodo: false
+        ))
+        #expect(!TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: false,
+            effectiveSurface: .core,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: false,
+            hasPushedPersonalTodo: false
+        ))
+
+        // Wide side-by-side split (collapsed Duo sidebar / full-screen iPad):
+        // leaving the page tears down even with auto-selected detail, unless a nested detail is pushed on the stack.
+        #expect(!TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: true,
+            effectiveSurface: .core,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: true,
+            hasPushedPersonalTodo: false
+        ))
+        #expect(TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: true,
+            effectiveSurface: .core,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: true,
+            hasPushedPersonalTodo: false,
+            hasNestedStackPush: true
+        ))
+
+        // Regular-width Core Board mode always uses single-stack push even on wide screens.
+        #expect(TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: true,
+            effectiveSurface: .core,
+            effectiveCoreMode: .board,
+            hasPushedCoreTask: true,
+            hasPushedPersonalTodo: false
+        ))
+        #expect(!TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: true,
+            effectiveSurface: .core,
+            effectiveCoreMode: .board,
+            hasPushedCoreTask: false,
+            hasPushedPersonalTodo: false
+        ))
+
+        // Compact iPhone and folded Duo outer screen keep single-stack protection.
+        #expect(TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .compact,
+            isSideBySideSplit: false,
+            effectiveSurface: .core,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: true,
+            hasPushedPersonalTodo: false
+        ))
+        #expect(TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .compact,
+            isSideBySideSplit: false,
+            effectiveSurface: .personal,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: false,
+            hasPushedPersonalTodo: true
+        ))
+
+        // Personal To-dos in narrow regular column protects pushed Personal detail, and ignores stale Core selection.
+        #expect(TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: false,
+            effectiveSurface: .personal,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: false,
+            hasPushedPersonalTodo: true
+        ))
+        #expect(!TasksKernelRouting.keepsSessionOnDisappear(
+            horizontalSizeClass: .regular,
+            isSideBySideSplit: false,
+            effectiveSurface: .personal,
+            effectiveCoreMode: .list,
+            hasPushedCoreTask: true,
+            hasPushedPersonalTodo: false
+        ))
+    }
+
+    @Test func teardownDetachesStateSynchronouslySoConcurrentReActivationNeverClobbers() async {
+        let folder = folder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let (_, session) = await hub(kept: PersonalTodosKept(folder: folder))
+        let key = scope()
+        await session.activate(scopeKey: key, helloFeatures: Self.features, first: .core)
+        #expect(session.discoveryLoaded)
+        #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
+
+        let tearingDown = Task { await session.teardown() }
+        // Yield once so teardown starts and detaches state before re-activation runs concurrently.
+        await Task.yield()
+        let reactivating = Task { await session.activate(scopeKey: key, helloFeatures: Self.features, first: .core) }
+        await tearingDown.value
+        await reactivating.value
+
+        #expect(session.discoveryLoaded)
+        #expect(session.scopeKey == key)
+        #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
+    }
+
+    @Test func narrowRegularPushDetailAndBackPreservesLoadedCoreTaskList() async throws {
+        let folder = folder()
+        let request = TodosSurfaceRequest.shared
+        let previousSurface = request.surface
+        let previousDetail = request.detail
+        try automation(true)
+        defer {
+            request.surface = previousSurface
+            request.detail = previousDetail
+            try? automation(false)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        let (mock, session) = await hub(kept: PersonalTodosKept(folder: folder))
+        await mock.on("GET", "/api/v1/tasks/task_1", json: Self.coreDetailJSON)
+        await mock.on("GET", "/api/v1/tasks/task_1/timeline", json: #"{"task_id":"task_1","manager":"assistant","events":[]}"#)
+        request.surface = .core
+        request.detail = nil
+        let key = scope()
+        await session.activate(scopeKey: key, helloFeatures: Self.features, first: .core)
+        #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
+
+        let snapshot = HostScopeSnapshot(
+            scopeKey: key,
+            helloFeatures: Self.features,
+            managerNames: [TaskManagerID("assistant"): "Assistant"],
+            fallbackManagerID: TaskManagerID("assistant"),
+            todosSplit: true,
+            hasPersonalTodos: true,
+            settingsRevision: 0,
+            rosterSignature: "assistant:1:1"
+        )
+        let rootView = NavigationStack {
+            TasksKernelPlacePage(snapshot: snapshot, session: session)
+        }
+        .environment(AppModel.shared)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 530, height: 760)
+        let host = UIHostingController(rootView: rootView)
+        host.traitOverrides.horizontalSizeClass = .regular
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        try await until { words(host.view).contains { $0.contains("Review release checklist") } }
+        #expect(!session.isSideBySideSplit, "530 pt regular detail column beside expanded sidebar uses single-stack push")
+
+        // Push CoreTaskDetailView onto the NavigationStack (same flow as tapping a task row in unfolded Duo landscape).
+        request.detail = "task_1"
+        try await until { words(host.view).contains { $0.contains("Check dark mode") } }
+        // Allow post-push onDisappear and any scheduled teardown tasks to settle.
+        try await Task.sleep(for: .milliseconds(150))
+
+        #expect(session.discoveryLoaded, "pushing detail in narrow regular width must not tear down the session")
+        #expect(session.coreStore != nil, "coreStore must stay alive while detail is pushed")
+        #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
+        #expect(words(host.view).contains { $0.contains("Check dark mode") })
+
+        // Pop back to the Tasks list and verify cached rows remain loaded without clearing to a loading spinner.
+        func findNav(_ vc: UIViewController?) -> UINavigationController? {
+            if let nav = vc as? UINavigationController { return nav }
+            for child in vc?.children ?? [] {
+                if let nav = findNav(child) { return nav }
+            }
+            return nil
+        }
+        let nav = try #require(findNav(host))
+        nav.popViewController(animated: false)
+        try await until { words(host.view).contains { $0.contains("Review release checklist") } }
+
+        #expect(session.discoveryLoaded)
+        #expect(session.coreStore?.list.value?.rows.map(\.id) == [TaskID("task_1")])
+        #expect(words(host.view).contains { $0.contains("Review release checklist") })
     }
 }
 

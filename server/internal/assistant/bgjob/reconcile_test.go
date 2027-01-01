@@ -22,7 +22,7 @@ type reconcileFixture struct {
 	saves     int
 	readError error
 	// uniqueActive refuses a second enabled, uncompleted job with the same dedup key as Postgres's unique index does
-	// (supervised_jobs, db.TestSupervisedJobsEpochAndUniqueSource): with code 23505.
+	// (supervised_jobs, jobstore.TestSupervisedJobsEpochAndUniqueSource): with code 23505.
 	uniqueActive bool
 }
 

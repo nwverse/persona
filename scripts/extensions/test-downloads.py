@@ -285,11 +285,58 @@ class DownloadTests(unittest.TestCase):
     def test_package_url_uses_canonical_path_and_rejects_unsafe_ids(self):
         self.assertEqual(
             downloads.package_url("agent-bypass-allow"),
+            "https://github.com/nwverse/persona/pkgs/container/persona%2Fextensions%2Fagent-bypass-allow",
+        )
+        self.assertEqual(
+            downloads.package_url("agent-bypass-allow", repository="nwverse/persona-extensions/agent-bypass-allow"),
             "https://github.com/nwverse/persona-extensions/pkgs/container/persona-extensions%2Fagent-bypass-allow",
         )
+        with self.assertRaises(ValueError):
+            downloads.package_url("agent-bypass-allow", repository="example/other/agent-bypass-allow")
         for bad in ("../other", "UPPER", "has space", "a_b"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 downloads.package_url(bad)
+
+    def test_snapshot_sums_cumulative_downloads_across_multiple_namespaces(self):
+        seen_urls = []
+
+        def fake_urlopen(request, timeout=45):
+            seen_urls.append(request.full_url)
+
+            class FakeResponse:
+                status = 200
+                url = request.full_url
+                headers = {}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, _limit):
+                    if "persona%2Fextensions%2Fdemo" in request.full_url:
+                        return b'<span>Total downloads</span><h3 title="15">15</h3>'
+                    if "persona-extensions%2Fdemo" in request.full_url:
+                        return b'<span>Total downloads</span><h3 title="1,200">1.2K</h3>'
+                    raise AssertionError("unexpected URL: " + request.full_url)
+
+            return FakeResponse()
+
+        with mock.patch.object(downloads.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = downloads.snapshot(
+                ["demo"],
+                repositories={
+                    "demo": [
+                        "nwverse/persona/extensions/demo",
+                        "nwverse/persona-extensions/demo",
+                        "nwverse/persona/extensions/demo",
+                    ]
+                },
+            )
+        self.assertEqual(result["downloads"], {"demo": 1215})
+        self.assertEqual(result["not_public"], [])
+        self.assertEqual(len(seen_urls), 2)
 
     def test_parse_retry_after_and_pacer_backoff(self):
         now = downloads.datetime.datetime(2026, 11, 24, 10, 0, 0, tzinfo=downloads.datetime.timezone.utc)

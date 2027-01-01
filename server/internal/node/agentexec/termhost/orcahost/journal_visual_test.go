@@ -62,7 +62,7 @@ func TestAPageKeepsItsNumberWhileTheReplyGrows(t *testing.T) {
 // refusal in the words the apps know for every other item.
 func TestBridgeServesAPageOfTheJournal(t *testing.T) {
 	c := newPagedChat(t)
-	c.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, startLocal{}, t.Logf)
+	c.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, startDeps(), t.Logf)
 	c.fake.SetVisual(pagedID, "latency.html", "<h1>Latency</h1>")
 	c.j.Write("u1", said("user", "Which region is slow?"))
 	c.j.Write("a1", replyOf("Europe:", latencyLine, `::orca-visual{file="gone.html"}`))

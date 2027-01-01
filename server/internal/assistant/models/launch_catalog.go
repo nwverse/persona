@@ -469,7 +469,7 @@ func (c *Component) hydrateExecDeclTarget(
 	needLive := effHost != "" || companionHost(host) || wantModel != "" || wantRO || hasPreset || len(c.StoredLaunchers(ctx)) > 0 || missingAlias ||
 		slices.ContainsFunc(aliases, func(a string) bool { a = strings.TrimSpace(a); return a != "" && a != "claude" })
 	if exists && needLive {
-		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, unhidden...)), c.host.AgentStartListTimeout())
+		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, unhidden...)), c.agentStartListTimeout())
 		res, err := c.machineLauncherListing(lctx, machine, effHost)
 		if err == nil {
 			nodeLaunchers = res.Launchers
@@ -722,7 +722,7 @@ func CheckHostLauncher(params map[string]any, fit StartAgent) error {
 }
 
 func (c *Component) HasAgyCompanion(ctx context.Context, machine string) bool {
-	if dev, ok := c.host.MachineByName(ctx, machine); ok {
+	if dev, ok := c.machineByName(ctx, machine); ok {
 		list, known := c.LaunchersHere(WithUnhidden(ctx, proto.HostAgy), dev.ID)
 		return known && hasCompanionInList(list)
 	}
@@ -977,7 +977,7 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	targetMachine, targetDev, hasTargetDev := strings.TrimSpace(draftIn.Machine), assistantwire.Device{}, false
 	if req.Target != nil && (targetMachine == "" || req.Target.ID == targetMachine || strings.EqualFold(req.Target.Name, targetMachine)) {
 		targetDev, hasTargetDev, targetMachine, draftIn.Machine = *req.Target, true, req.Target.ID, req.Target.ID
-	} else if dev, ok := c.host.MachineByName(ctx, targetMachine); targetMachine != "" && ok {
+	} else if dev, ok := c.machineByName(ctx, targetMachine); targetMachine != "" && ok {
 		targetDev, hasTargetDev, targetMachine, draftIn.Machine = dev, true, dev.ID, dev.ID
 	} else if targetMachine == "" && req.AllowUnlistedMachine {
 		targetMachine, draftIn.Machine = "_", "_"

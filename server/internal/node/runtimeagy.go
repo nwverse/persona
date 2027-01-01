@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -42,7 +44,7 @@ import (
 // parseAgyConversation validates a runtime session row naming an Antigravity CLI conversation UUID, normalizing the
 // UUID to lowercase. A row whose own session id is already agy-<conversation> is ignored so it cannot suppress itself.
 func parseAgyConversation(id, conv string) (string, bool) {
-	if !runtimeowner.ValidID(id) || !rolloutUUID(conv) {
+	if !runtimeowner.ValidID(id) || !codexrewrite.IsUUID(conv) {
 		return "", false
 	}
 	norm := strings.ToLower(conv)
@@ -312,7 +314,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 		func(id, conv string) bool {
 			r := n.starts.get(id)
 			_, liveAgent := n.agent(id)
-			if n.switching().UnderWay(id) || n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) ||
+			if n.switching().UnderWay(id) || n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) ||
 				(r != nil && r.ended.IsZero()) || liveAgent ||
 				(h != nil && n.runtimes != nil && (n.runtimes.MayBeStarting(h, id) || n.runtimes.AgyTurnActive(h, id))) {
 				return true

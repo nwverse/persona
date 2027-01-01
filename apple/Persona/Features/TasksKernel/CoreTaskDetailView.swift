@@ -96,6 +96,14 @@ struct CoreTaskDetailView: View {
             .navigationDestination(item: $openedTask) { route in
                 CoreTaskDetailView(address: route.address, session: session)
             }
+            .onChange(of: openedTask != nil) { _, active in
+                guard inSplitDetail else { return }
+                session.setNestedStackPush("core.\(address.manager.rawValue)::\(address.id.rawValue).task", active: active)
+            }
+            .onChange(of: pushedAgent != nil) { _, active in
+                guard inSplitDetail else { return }
+                session.setNestedStackPush("core.\(address.manager.rawValue)::\(address.id.rawValue).agent", active: active)
+            }
             .sheet(item: $openedLink) { target in
                 LinkSheet(target: target)
             }

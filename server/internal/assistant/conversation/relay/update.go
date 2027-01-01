@@ -7,10 +7,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // EventOptions is how an extension's event or a daemon alert goes into a queue.
@@ -137,7 +137,7 @@ func (b *Ledger) MergeChat(to string, c *ChatReply, batch []string, loc *time.Lo
 		}
 		earlier := slices.ContainsFunc(batch, func(id string) bool { return !slices.Contains(m.IDs, id) })
 		if slices.ContainsFunc(old.IDs, func(id string) bool { return !slices.Contains(batch, id) }) {
-			m.Context = schedule.LastRunes(old.Context+"\n"+c.Context, ChatContextMax)
+			m.Context = textfmt.LastRunes(old.Context+"\n"+c.Context, ChatContextMax)
 			earlier = earlier || old.Earlier
 		}
 		m.Earlier = earlier

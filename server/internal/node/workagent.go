@@ -71,7 +71,7 @@ func (n *Node) workAgentPlanStartAllowed(ctx context.Context, kind, launcher str
 		return false
 	}
 	if kind == agyAgent {
-		return n.agyPlanStartAllowed(ctx, launcher, argv)
+		return n.reportLaunch().AgyPlanStartAllowed(ctx, launcher, argv, n)
 	}
 	return true
 }
@@ -387,7 +387,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 		title = startTitle[0]
 	}
 	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
-	n.bindPaneSeen(pane, id, time.Now)
+	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
@@ -833,12 +833,12 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 		return workAgentStartSettings{}, err
 	}
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
-	o.n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
+	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
 	// The concrete model names the effort, so none is recorded beside it.
 	return workAgentStartSettings{model: resolved, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
-	o.n.noteCursorLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts (cursor_pane.go)
+	o.n.cursor.NoteLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts
 }
 func (o cursorWorkAgentStartOwner) beforeFirstMessage(ctx context.Context, pane string) {
 	o.n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)

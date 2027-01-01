@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -68,7 +70,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	if err := c.Send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managed.Launcher, launchers.ManagedEnv, c.Call)
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), codexterminal.ValidateConfigModel, n.managed.Launcher, launchers.ManagedEnv, c.Call)
 	if err != nil {
 		return err
 	}
@@ -128,13 +130,13 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		params["config"] = config
 		c.AwaitsTools(mcpcatalog.RequiresSpaceTools(identity.InSpace(c.Process().StartedWith().Cwd), c.Process().Origin() == originInbox, c.Process().StartedWith().Guest || c.Process().StartedWith().Visitor, c.Process().StartedWith().CodexRoutine+execution.Source.Routine, c.Process().StartedWith().ToolSet), n.logf)
 	}
-	if writeBoundary && !codexModeIsReadOnly(mode) {
+	if writeBoundary && !codex.ModeIsReadOnly(mode) {
 		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
 		roots, err := n.writes().CodexRoots(ctx, true, cwd, c.Process().StartedWith().WritePolicy)
 		if err != nil {
 			return err
 		}
-		if len(roots) > 0 && !codexModeIsReadOnly(mode) {
+		if len(roots) > 0 && !codex.ModeIsReadOnly(mode) {
 			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
 		}
 	}
@@ -199,7 +201,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			return err
 		}
 	}
-	if writeBoundary && !codexModeIsReadOnly(mode) {
+	if writeBoundary && !codex.ModeIsReadOnly(mode) {
 		if err := res.CheckBoundary(params["sandbox"] == "workspace-write"); err != nil {
 			return err
 		}
@@ -291,7 +293,7 @@ func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort str
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	st, _ := n.state.Get(id)
-	if mode != "" && (st.DispatchReadonly() || st.IsSubagent() || st.Guest() != nil || st.Visitor() || st.Origin() == originInbox || n.sessionFlags().Router(id) || mode == proto.ModeBypass && codexModeIsReadOnly(st.AppMode())) {
+	if mode != "" && (st.DispatchReadonly() || st.IsSubagent() || st.Guest() != nil || st.Visitor() || st.Origin() == originInbox || n.sessionFlags().Router(id) || mode == proto.ModeBypass && codex.ModeIsReadOnly(st.AppMode())) {
 		return nodeassistant.CodexPermissionUnavailable(ctx)
 	}
 	if p.NativeCodex() == nil || !p.Alive() {
@@ -313,7 +315,11 @@ type assistantCodexSend struct{ n *Node }
 
 var _ nodeassistant.CodexEffects = assistantCodexSend{}
 
-func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) { e.n.clearAssistantExitError(p.ID()) }
+func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) {
+	e.n.mu.Lock()
+	e.n.processes.ClearExitErrorByProcess(p)
+	e.n.mu.Unlock()
+}
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
 	n := ownerOf(p, e.n)
@@ -334,7 +340,7 @@ func (e assistantCodexSend) AdmitTurn(ctx context.Context, c *nodeassistant.Code
 	if !may.AllowsTurn(mode) {
 		return nodeassistant.CodexGrant{}, nodeassistant.CodexSettingsUnknown(ctx)
 	}
-	if native && n.isDispatchReadonly(id) && !codexModeIsReadOnly(mode) {
+	if native && n.isDispatchReadonly(id) && !codex.ModeIsReadOnly(mode) {
 		return nodeassistant.CodexGrant{}, nodeassistant.CodexPermissionUnavailable(ctx)
 	}
 	if native && start.CodexRoutine != nodeassistant.CodexRoutineScope(execution, mode) {
@@ -354,7 +360,7 @@ func (e assistantCodexSend) GrantStart(ctx context.Context, c *nodeassistant.Cod
 	n, start := ownerOf(c.Process(), e.n), c.Process().StartedWith()
 	_, effort := n.modesOf(c.Process().ID())
 	mode, boundary := grant.Writes()
-	if !boundary || codexModeIsReadOnly(mode) { // a read-only turn writes nothing: no roots to look up
+	if !boundary || codex.ModeIsReadOnly(mode) { // a read-only turn writes nothing: no roots to look up
 		return effort, nil, nil
 	}
 	roots, err := n.writes().CodexRoots(ctx, true, start.Cwd, start.WritePolicy)

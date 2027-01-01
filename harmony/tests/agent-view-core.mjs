@@ -70,6 +70,14 @@ export function hostPermissionTitle(input) {
   return project(12, 'permission_title_raw', JSON.stringify(input));
 }
 
+export function hostInjected(input) {
+  return project(12, 'injected_raw', JSON.stringify(input));
+}
+
+export function hostStarPrompt(input) {
+  return project(12, 'star_prompt_raw', JSON.stringify(input));
+}
+
 export function hostModelNames(input) {
   return project(12, 'model_names', input);
 }
@@ -90,11 +98,68 @@ export function hostToolNames(input) {
   return project(12, 'tool_names', input);
 }
 
+export function hostReplyLanguage(input) {
+  return project(12, 'reply_language', input);
+}
+
+export function hostForward(input) {
+  return project(12, 'forward', input);
+}
+
+export function hostTimeRule(input) {
+  return project(12, 'time_rule', input);
+}
+
+export function hostInputClip(input) {
+  return project(12, 'input_clip', input);
+}
+
+export function hostRewindEdit(input) {
+  return project(12, 'rewind_edit', input);
+}
+
+export function hostLookColors(rgba) {
+  if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
+  return send(15, rgba);
+}
+
+export function hostNavigation(input) {
+  return project(12, 'navigation', input);
+}
+
+export function hostUsageWindows(input) {
+  return project(12, 'usage_windows', input);
+}
+
+export function hostAgentNames(input) {
+  return project(12, 'agent_names', input);
+}
+
+export function hostTodoCounts(input) {
+  return project(12, 'todo_counts', input);
+}
+
+export function hostPrefScope(input) {
+  return project(12, 'pref_scope', input);
+}
+
+export function hostFileTypesExt(input) {
+  return project(12, 'file_types_ext', input);
+}
+
+export function hostFileTypes(head) {
+  if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
+  return send(16, head);
+}
+
 function project(command, kind, input) {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.
   JSON.parse(input);
-  const payload = Buffer.from(`{"kind":${JSON.stringify(kind)},"input":${input}}`);
+  return send(command, Buffer.from(`{"kind":${JSON.stringify(kind)},"input":${input}}`));
+}
+
+function send(command, payload) {
+  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   const frame = Buffer.alloc(5);
   frame.writeUInt32LE(payload.length + 1, 0);
   frame[4] = command;

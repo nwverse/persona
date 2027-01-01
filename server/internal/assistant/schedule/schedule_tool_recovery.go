@@ -126,10 +126,10 @@ func (c *Component) replaceStalledConversation(ctx context.Context, t Task, run 
 		last = stalledToolRun(t, sc.Runs, run.Due)
 	}
 	sc.Mu.Unlock()
-	if last == "" || !c.host.TaskOwnOrigin(ctx, t) {
+	if last == "" || !c.taskOwnOrigin(ctx, t) {
 		return false
 	}
-	items, ok := c.host.LastTurnItems(ctx, t.RunMachineID, t.RunSessionID)
+	items, ok := c.lastTurnItems(ctx, t.RunMachineID, t.RunSessionID)
 	if !ok || runInput(items) != last {
 		return false
 	}

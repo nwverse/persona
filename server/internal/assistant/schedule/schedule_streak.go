@@ -168,7 +168,7 @@ func (c *Component) PushStreak(t Task, count int, last ScheduleRun) bool {
 	if !t.Facts && !t.Report {
 		if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, last.ID, body)
-			if _, kept := c.host.KeepNoticeLater(to, cardScheduleStreak, title, text); kept {
+			if _, kept := c.keepNoticeLater(to, cardScheduleStreak, title, text); kept {
 				c.host.Publish(ctx)
 			}
 			return true

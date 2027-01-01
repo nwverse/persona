@@ -53,10 +53,10 @@ func (n *Node) TaskActivity(id, pane string) (bool, error) {
 // touch the box while a dialog, a queued prompt or an approval owns input.
 func (n *Node) TaskEditor(ctx context.Context, id, pane, agent string) (reclaim.Editor, error) {
 	if agent == "codex" {
-		v, err := n.codexScreen(ctx, pane)
+		v, err := n.composer().Screen(ctx, pane)
 		return reclaim.CodexEditor(v), err
 	}
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	if err != nil {
 		return reclaim.Editor{}, err
 	}

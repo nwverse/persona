@@ -8,12 +8,15 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
@@ -43,39 +46,38 @@ var processCwdsIn = localws.ProcessCwdInside
 func (n *Node) localWorkspace() *localws.Service {
 	wd, err := n.workRoots.Dir(n.home, n.dir)
 	legTW, legRepos := n.workRoots.LegacyControls(n.home, n.dir)
-	svc := localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, n.workspaceHost())
-	svc = svc.WithWorkDirResolved(wd, err, legTW, legRepos)
-	svc.WithLaunchEvidence(runtimeLaunchSource{n}, launchRecordSource{n}, codexStopSource{n}, stoppedReason)
-	return svc
+	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil,
+		n.workspacePathGuard(), workspaceSessionObserver{n}, workspaceWorktreeOps{n}).
+		WithWorkDirResolved(wd, err, legTW, legRepos).WithProcessBusy(processCwdsIn).
+		WithSessionStarter(workspaceSessionStarter{n}).
+		WithLaunchEvidence(runtimeLaunchSource{n}, launchRecordSource{n}, codexStopSource{n}, stoppedReason)
 }
 
-type localWorkspaceHost struct {
+type workspacePathGuard struct {
 	pathgate.Guard
 	n *Node
 }
 
-func (n *Node) workspaceHost() localWorkspaceHost {
-	return localWorkspaceHost{Guard: n.pathGuard(), n: n}
+func (n *Node) workspacePathGuard() workspacePathGuard {
+	return workspacePathGuard{Guard: n.pathGuard(), n: n}
 }
-func (h localWorkspaceHost) SessionScopeAllows(path string) bool {
-	return h.n.sessionScopeAllows(path)
-}
-func (h localWorkspaceHost) GuardAgentDirectory(ctx context.Context, path string) error {
+func (h workspacePathGuard) SessionScopeAllows(path string) bool { return h.n.sessionScopeAllows(path) }
+func (h workspacePathGuard) GuardAgentDirectory(ctx context.Context, path string) error {
 	return h.n.guardAgentDirectory(ctx, path)
 }
-func (h localWorkspaceHost) GuardRepoPath(root, path string) error {
+func (h workspacePathGuard) GuardRepoPath(root, path string) error {
 	return gitopsDeps{n: h.n}.GuardRepoPath(root, path)
 }
-func (h localWorkspaceHost) GitIdentity(ctx context.Context, path string) (proto.RepositoryIdentity, error) {
+func (h workspacePathGuard) GitIdentity(ctx context.Context, path string) (proto.RepositoryIdentity, error) {
 	return gitopsService(h.n).GitIdentity(ctx, path)
 }
-func (h localWorkspaceHost) ProcessBusy(ctx context.Context, path string) (bool, error) {
-	return processCwdsIn(ctx, path)
-}
-func (h localWorkspaceHost) AgentRunningIn(path string) (string, string, bool) {
+
+type workspaceSessionObserver struct{ n *Node }
+
+func (h workspaceSessionObserver) AgentRunningIn(path string) (string, string, bool) {
 	return h.n.agentRunningIn(path)
 }
-func (h localWorkspaceHost) WorkspacePaneCwds() []string {
+func (h workspaceSessionObserver) WorkspacePaneCwds() []string {
 	var paths []string
 	for _, layout := range h.n.panes.View().Layouts() {
 		for pane := range layout.Panes() {
@@ -86,21 +88,20 @@ func (h localWorkspaceHost) WorkspacePaneCwds() []string {
 	}
 	return paths
 }
-func (h localWorkspaceHost) WorkspaceAgent(at string) (string, string) {
+func (h workspaceSessionObserver) WorkspaceAgent(at string) (string, string) {
 	id, _, name := h.n.workspaceAgent(at)
 	return id, name
 }
-func (h localWorkspaceHost) Refresh(ctx context.Context) error {
+func (h workspaceSessionObserver) Refresh(ctx context.Context) error {
 	return h.n.RefreshHostInventory(ctx, true)
 }
-func (h localWorkspaceHost) RuntimeSessions() []proto.Session {
+func (h workspaceSessionObserver) RuntimeSessions() []proto.Session {
 	return h.n.runtimes.AppendSessions(nil)
 }
-func (h localWorkspaceHost) Sessions(ctx context.Context, refreshAgents bool) []proto.Session {
+func (h workspaceSessionObserver) Sessions(ctx context.Context, refreshAgents bool) []proto.Session {
 	return h.n.sessionList(ctx, refreshAgents)
 }
-
-func (h localWorkspaceHost) AgentCwd(ctx context.Context, id, pane string) (string, bool) {
+func (h workspaceSessionObserver) AgentCwd(ctx context.Context, id, pane string) (string, bool) {
 	a, live := h.n.agent(id)
 	if !live || a.PaneID != pane {
 		return "", false
@@ -108,26 +109,29 @@ func (h localWorkspaceHost) AgentCwd(ctx context.Context, id, pane string) (stri
 	return h.n.backendAgentCwd(ctx, a, true), true
 }
 
-func (localWorkspaceHost) DesktopLauncher(launcher string) bool {
-	return isDesktopLauncher(launcher) || isCodexAppLauncher(launcher)
+type workspaceWorktreeOps struct{ n *Node }
+
+func (h workspaceWorktreeOps) LocalStatus(ctx context.Context, path string) (proto.WorktreeStatus, error) {
+	return h.n.worktreeStatusOn(ctx, "", path, nil, false)
+}
+func (h workspaceWorktreeOps) RemoveWorktree(ctx context.Context, path string) (proto.WorktreeRemoved, error) {
+	return h.n.worktreeRemove(ctx, "", path, false, false)
+}
+func (h workspaceWorktreeOps) WorktreeOpened(ctx context.Context, engine host.Host, c *host.Created) {
+	h.n.reclaimer().MarkWorktreeShell(ctx, engine, c)
+	_ = h.n.refreshHosts(ctx, engine)
 }
 
-func (h localWorkspaceHost) GitCall(ctx context.Context, verb string, params json.RawMessage) (any, error) {
-	method := "git." + verb
-	// The git.backend.<verb> call has already passed handleMethod's shared admission, and BackendGit holds the
-	// workspace lock. Look the registered git.<verb> handler up directly instead of re-entering dispatch.
-	fn, ok := h.n.methods().request(method)
-	if !ok {
-		return nil, fmt.Errorf("unknown method %s", method)
-	}
-	return fn(ctx, params)
-}
+type workspaceSessionStarter struct{ n *Node }
 
-// Keep the complete session.start reply for the caller. Receipt checks need only the session.
-func (h localWorkspaceHost) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, any, error) {
+// Keep the complete session.start reply for the caller as raw JSON. Receipt checks need only the session.
+func (h workspaceSessionStarter) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, json.RawMessage, error) {
 	var p sessionStartParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, nil, fmt.Errorf("bad params: %w", err)
+	}
+	if b := localws.LaunchFrom(ctx); b != nil && !b.TaskDispatch() && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) {
+		return nil, nil, sessionexec.Refusal("backend_workspace_unsupported", "Desktop launchers are unsupported for non-task backend workspaces.", nil)
 	}
 	ctx, release, err := h.n.prepareSessionStart(ctx, "session.start", &p, params)
 	if err != nil {
@@ -135,26 +139,24 @@ func (h localWorkspaceHost) StartSession(ctx context.Context, params json.RawMes
 	}
 	defer release()
 	out, err := h.n.startSession(ctx, "session.start", p)
+	if err != nil {
+		return nil, nil, err
+	}
 	reply, _ := out.(map[string]any)
 	session, _ := reply["session"].(*proto.Session)
-	return session, out, err
+	raw, err := json.Marshal(out)
+	return session, raw, err
 }
 
-func (h localWorkspaceHost) LocalStatus(ctx context.Context, path string) (proto.WorktreeStatus, error) {
-	return h.n.worktreeStatusOn(ctx, "", path, nil, false)
+func (n *Node) backendGitCall(ctx context.Context, verb string, params json.RawMessage) (any, error) {
+	method := "git." + verb
+	// The git.backend.<verb> call has already passed handleMethod's shared admission, and BackendGit holds the
+	// workspace lock. Look the registered git.<verb> handler up directly instead of re-entering dispatch.
+	if fn, ok := n.methods().request(method); ok {
+		return fn(ctx, params)
+	}
+	return nil, fmt.Errorf("unknown method %s", method)
 }
-
-func (h localWorkspaceHost) RemoveWorktree(ctx context.Context, path string) (proto.WorktreeRemoved, error) {
-	return h.n.worktreeRemove(ctx, "", path, false, false)
-}
-
-func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host, c *host.Created) {
-	h.n.markWorktreeShell(ctx, engine, c)
-	_ = h.n.refreshHosts(ctx, engine)
-}
-
-func (localWorkspaceHost) Unsupported(h host.Host) error { return termhost.Unsupported(h) }
-func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
 
 type runtimeSessionPort struct {
 	n *Node
@@ -229,7 +231,7 @@ func (s runtimeLaunchSource) Route(id string) (localws.RuntimeSession, bool, boo
 type launchRecordSource struct{ n *Node }
 
 func (s launchRecordSource) RefreshForLaunch(ctx context.Context) error {
-	if err := s.n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := s.n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, scan.ErrNoHost) {
 		return err
 	}
 	return nil
@@ -250,9 +252,9 @@ func (s launchRecordSource) StartingHoldAfter(id string, at int64) bool {
 func (s launchRecordSource) WithinStartWindow(id string, at int64) bool {
 	return s.n.withinStartWindowAfter(id, at)
 }
-func (s launchRecordSource) UnlistedSession(id string) (recordsLoaded, starting bool, transcript string, desktop bool) {
-	recordsLoaded = s.n.recordsLoaded()
-	if !recordsLoaded {
+func (s launchRecordSource) UnlistedSession(id string) (RecordsLoaded, starting bool, transcript string, desktop bool) {
+	RecordsLoaded = s.n.RecordsLoaded()
+	if !RecordsLoaded {
 		return false, false, "", false
 	}
 	starting = s.n.StartingSession(id)
@@ -292,7 +294,7 @@ func (s codexStopSource) UnlistedCodex(id string) (bool, string, bool) {
 	if !ok || src.Path() == "" {
 		return ok, "", false
 	}
-	return true, metaOf(src.Home(), src.Path()).cwd, s.n.codexRolloutFresh(src.Path())
+	return true, codexhistory.MetaOf(src.Home(), src.Path()).Cwd, s.n.codexRolloutFresh(src.Path())
 }
 
 func (n *Node) codexRolloutFresh(path string) bool {
@@ -317,7 +319,7 @@ func (s codexStopSource) AppServerActive(id string) bool {
 
 func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bool, stopAt int64, inWindow bool) bool {
 	n := s.n
-	if n.state == nil || n.codexPool == nil || !n.recordsLoaded() {
+	if n.state == nil || n.codexPool == nil || !n.RecordsLoaded() {
 		return false
 	}
 	clear := func(ctx context.Context) bool {
@@ -333,26 +335,20 @@ func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bo
 	records := launchRecordSource{n}
 	return localws.RunStableStopProof(ctx, observe, func() localws.LaunchStateStamp { return records.StateStamp(id) }, clear, records.RefreshForLaunch, func(ctx context.Context) bool {
 		src, ok := n.codexPool.Source(id)
-		if !ok || !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) ||
-			n.codexRolloutFresh(src.Path()) || codexAppOriginIn(src, nil) && n.codexDesktopConflict(src, true, nil) {
+		if !ok || !codexrewrite.IsUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) ||
+			n.codexRolloutFresh(src.Path()) || codexAppOriginIn(src, nil) && n.handoff().DesktopConflict(src, true, n.inspectRound(nil)) {
 			return false
 		}
 		if !idleDaemon {
 			return n.codexThreadUnheld(ctx, id, src)
 		}
-		if src.Path() == "" || n.runtimes.HoldsNativeThread(id, src.Thread()) || n.codexWriterLockHeldIn(src, nil) {
+		if src.Path() == "" || n.runtimes.HoldsNativeThread(id, src.Thread()) || n.handoff().OS.Held(src, n.inspectRound(nil)) {
 			return false
 		}
 		ready := n.codexPool.ReadyHome(src.Home())
 		if !ready {
 			return false
 		}
-		if n.takeovers.writers != nil {
-			writers, err := n.takeovers.writers(src)
-			return err == nil && len(writers) == 0
-		}
-		hostproc.InvalidateProcSnapshot()
-		open, complete := n.codexOpenNow(src.Path(), true)
-		return !open && complete
+		return n.handoff().OS.CLIClosed(src)
 	})
 }

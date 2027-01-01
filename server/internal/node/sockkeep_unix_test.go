@@ -26,7 +26,7 @@ func takeSocket(t *testing.T, owner *socketOwner, path string) *socketBinding {
 	if err := owner.check(t.Context(), path, path == nodeclient.SocketPath(), 0); err != nil {
 		t.Fatal(err)
 	}
-	return owner.binding(path)
+	return owner.Binding(path)
 }
 
 func openTestResident(t *testing.T) *ResidentTransport {
@@ -96,7 +96,7 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 			}
 			defer files.Close()
 			defer transport.Close()
-			transport.sockets.binding(transport.config.AttachPath).Close()
+			transport.sockets.Binding(transport.config.AttachPath).Close()
 			t.Setenv(residentHandoverEnv, fmt.Sprintf("%d:%d:%d", os.Getpid(), dupForExec(t, files.listener), dupForExec(t, files.lock)))
 			if sockets != "" {
 				t.Setenv(residentSocketsEnv, sockets)
@@ -106,7 +106,7 @@ func TestHandoverWithoutOrWithABadSocketTicketStillStarts(t *testing.T) {
 				t.Fatalf("start refused: %v", err)
 			}
 			defer next.Close()
-			if next.sockets.binding(next.config.HookPath) != nil || next.sockets.binding(next.config.RuntimePath) != nil {
+			if next.sockets.Binding(next.config.HookPath) != nil || next.sockets.Binding(next.config.RuntimePath) != nil {
 				t.Fatal("a socket was adopted from a bad ticket")
 			}
 			if os.Getenv(residentSocketsEnv) != "" {
@@ -190,7 +190,7 @@ func TestReceiverRejectsOnlyTheChangedSocketBinding(t *testing.T) {
 	}
 	tr.Close()
 	next := openTestResident(t)
-	if next.sockets.binding(hook.path) != nil || next.sockets.binding(runtime.path) == nil {
+	if next.sockets.Binding(hook.path) != nil || next.sockets.Binding(runtime.path) == nil {
 		t.Fatal("the receiver did not isolate the changed slot")
 	}
 	if !os.SameFile(current, socketFile(t, hook.path)) {

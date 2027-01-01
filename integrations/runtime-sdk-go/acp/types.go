@@ -1,6 +1,10 @@
 package acp
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
 
 // ClientInfo identifies the ACP client during initialize.
 type ClientInfo struct {
@@ -72,12 +76,14 @@ type ModelInfo struct {
 }
 
 // ConfigOption describes a configurable session option advertised by an ACP peer.
+// In ACP v1, CurrentValue is a string for "select" options or a boolean for
+// "boolean" options.
 type ConfigOption struct {
 	ID           string              `json:"id"`
 	Name         string              `json:"name"`
 	Category     string              `json:"category,omitempty"`
 	Type         string              `json:"type,omitempty"`
-	CurrentValue string              `json:"currentValue"`
+	CurrentValue ConfigValue         `json:"currentValue"`
 	Options      []ConfigOptionValue `json:"options,omitempty"`
 }
 
@@ -87,6 +93,108 @@ type ConfigOptionValue struct {
 	Name  string `json:"name"`
 }
 
+// ConfigValue holds the typed currentValue of an ACP ConfigOption, which may be
+// either a JSON string (select option) or a JSON boolean (boolean option).
+type ConfigValue struct {
+	strVal  string
+	boolVal bool
+	isBool  bool
+	set     bool
+}
+
+// StringConfigValue constructs a string-typed ConfigValue.
+func StringConfigValue(v string) ConfigValue {
+	return ConfigValue{strVal: v, set: true}
+}
+
+// BoolConfigValue constructs a boolean-typed ConfigValue.
+func BoolConfigValue(v bool) ConfigValue {
+	return ConfigValue{boolVal: v, isBool: true, set: true}
+}
+
+// IsZero reports whether the value is unset.
+func (v ConfigValue) IsZero() bool {
+	return !v.set
+}
+
+// IsString reports whether the value holds a string.
+func (v ConfigValue) IsString() bool {
+	return v.set && !v.isBool
+}
+
+// IsBool reports whether the value holds a boolean.
+func (v ConfigValue) IsBool() bool {
+	return v.set && v.isBool
+}
+
+// StringValue returns the underlying string value and true if the value is a string.
+func (v ConfigValue) StringValue() (string, bool) {
+	if !v.IsString() {
+		return "", false
+	}
+	return v.strVal, true
+}
+
+// Bool returns the underlying boolean value and true if the value is a boolean.
+func (v ConfigValue) Bool() (bool, bool) {
+	if !v.IsBool() {
+		return false, false
+	}
+	return v.boolVal, true
+}
+
+// String returns the string form of the value ("true"/"false" for booleans,
+// the raw string for strings, or "" when unset).
+func (v ConfigValue) String() string {
+	if !v.set {
+		return ""
+	}
+	if v.isBool {
+		if v.boolVal {
+			return "true"
+		}
+		return "false"
+	}
+	return v.strVal
+}
+
+// MarshalJSON encodes a string or boolean ConfigValue (or null when unset).
+func (v ConfigValue) MarshalJSON() ([]byte, error) {
+	if !v.set {
+		return []byte("null"), nil
+	}
+	if v.isBool {
+		if v.boolVal {
+			return []byte("true"), nil
+		}
+		return []byte("false"), nil
+	}
+	return json.Marshal(v.strVal)
+}
+
+// UnmarshalJSON decodes either a JSON string, a JSON boolean, or JSON null into v.
+func (v *ConfigValue) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*v = ConfigValue{}
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*v = ConfigValue{strVal: s, set: true}
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err == nil {
+		*v = ConfigValue{boolVal: b, isBool: true, set: true}
+		return nil
+	}
+	return fmt.Errorf("acp: configOption currentValue must be string or boolean, got %s", string(trimmed))
+}
+
 // ContentBlock represents one ACP content block in prompts, updates, or permissions.
 type ContentBlock struct {
 	Type     string          `json:"type"`
@@ -94,6 +202,7 @@ type ContentBlock struct {
 	Data     string          `json:"data,omitempty"`
 	MimeType string          `json:"mimeType,omitempty"`
 	URI      string          `json:"uri,omitempty"`
+	Name     string          `json:"name,omitempty"`
 	Resource json.RawMessage `json:"resource,omitempty"`
 	Path     string          `json:"path,omitempty"`
 	OldText  *string         `json:"oldText,omitempty"`

@@ -66,35 +66,6 @@ func (n *Node) setModelRestore(s *proto.Session, path string, m quickMeta) {
 	s.ModelRestore = &proto.ModelRestore{State: proto.ModelRestoreNextStart, To: mark.to, At: mark.at.UTC()}
 }
 
-// hookFlights counts each session's hook calls in progress (handleHook): a permission, question or plan card, or any
-// other hook Claude Code waits on, means its process is not idle, whatever its turn state says.
-type hookFlights struct {
-	mu sync.Mutex
-	n  map[string]int
-}
-
-func (h *hookFlights) enter(id string) func() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.n == nil {
-		h.n = map[string]int{}
-	}
-	h.n[id]++
-	return func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.n[id]--; h.n[id] <= 0 {
-			delete(h.n, id)
-		}
-	}
-}
-
-func (h *hookFlights) active(id string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.n[id] > 0
-}
-
 // stopIdleAssistant closes id's process only if it is still p and idle (no turn, background task, compaction,
 // queued or unacknowledged input, control request waiting for its answer, active turn recovery, or hook call in
 // progress), checked and taken out of the process directory under n.mu then p.mu (the reaper's order): a process a send started or
@@ -104,12 +75,12 @@ func (n *Node) stopIdleAssistant(id string, p *nodeassistant.Process) bool {
 		return false
 	}
 	n.mu.Lock()
-	if n.processes.Session(id) != p || n.recoveries().Of(id) != nil {
+	if n.processes.Session(id) != p || n.processes.Recoveries().Of(id) != nil {
 		n.mu.Unlock()
 		return false
 	}
 	idle := !p.Occupied()
-	if !idle || n.hookFlights.active(id) {
+	if !idle || n.flow.InFlight(id) {
 		n.mu.Unlock()
 		return false
 	}
@@ -126,7 +97,7 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	if id == "" || !validID(id) {
 		return nil, sessionexec.Refusal(modelswitch.RestoreGone, "找不到这个会话的记录", nil)
 	}
-	if n.runtimeAssistant(id) || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+	if n.runtimeAssistant(id) || n.externalCodex(id) || n.identityReader().Path(id) != "" || n.traexPath(id) != "" {
 		return nil, sessionexec.Refusal(modelswitch.RestoreUnsupported, "只有 Persona 里的 Claude Code 对话能这样回到配置的模型", nil)
 	}
 	path := n.TranscriptPath(id)
@@ -191,9 +162,9 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	}
 	n.mu.Lock()
 	p := n.processes.Session(id)
-	recovering := n.recoveries().Of(id) != nil
+	recovering := n.processes.Recoveries().Of(id) != nil
 	n.mu.Unlock()
-	if recovering || n.hookFlights.active(id) {
+	if recovering || n.flow.InFlight(id) {
 		return nil, modelswitch.ErrRestoreBusy()
 	}
 	if p != nil && !n.stopIdleAssistant(id, p) {

@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Check the computers before taking the update snapshot (#52440)
+
+An empty restart interruption list can still leave a computer unable to confirm an idle session.
+Ask before pausing writers, then ask again because the first check leaves the computer free to start work.
+Test both refusals with an empty interruption list and verify that a late refusal reuses the snapshot.
+
 ## Keep selector values in the read-only proof (#49366)
 
 Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
@@ -2696,7 +2702,7 @@ Official extension catalogs embed payload and signatures in one document. Reject
 - Rule: **user sessions outliving their initiating request, connection, or daemon belong in their own transient units** (Linux: `systemd-run --user --unit=…`, fallback `setsid` without user bus).
   Linux `setsid` detaches process groups, not cgroups; default `KillMode=control-group` (Persona hub/node units don't set `KillMode`) kills all same-cgroup processes on service stop/restart.
 - How Persona currently meets this (code review and real-machine checks, 2026-11-04):
-  - herdr server and all panes / Agents: `launchHerdrServer` (`server/internal/node/herdrstart_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
+  - herdr server and all panes / Agents: `LaunchServer` (`server/internal/node/agentexec/termhost/herdr/launcher_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
     then launches `systemd-run --user --quiet --collect --unit=persona-herdr-server` into that unit's cgroup, unaffected by hub/node stop or update;
     environments without user systemd (containers etc.) fall back to `setsid`. Real `personad.service` cgroup contained only hub, local `node --stdio`, and `assistant`, no herdr, claude, codex.
   - node self-update rollback: `nodeupdate/watch.go` uses `systemd-run --user --unit=persona-node-update-<id>` ("persona-link passive mode and node service" above).
@@ -3007,7 +3013,8 @@ Explicit `docker.io` references use the same `registry-1.docker.io` API endpoint
 Hub self-update downloaded node binaries only for machines whose platforms were known at that moment. Later-added machines, or never-connected machines with empty os / arch during update, had platforms absent from downloads.
 The release manifest is read only during self-update, with no later fallback: `nodeBinary` in `internal/devices` searches only local `~/.persona/bin/nodes/`, returning
 "hub has no personad for `<os>/<arch>`" if absent; repeated Redeploy fails. If an old platform binary remains from the previous release, it sends that old version and mismatch persists.
-Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
+The first fix downloaded every platform in the release manifest. Since the manager fetches a missing platform from the release itself (`internal/devices/packages.go`), self-update downloads only
+the deployed platforms again (#52680), and sets aside the builds of an earlier update that it does not replace: that second half of the failure does not go away with the fallback.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
 
 The same applies to independent assistants in Web development builds (#30851). A live connection list misses

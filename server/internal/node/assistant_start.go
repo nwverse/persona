@@ -205,9 +205,9 @@ func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, arg
 	}
 	if _, managed := n.managed.Launcher(launcher); !managed {
 		base := env
-		argv, env, _ = wrapAgent("assistant", n.home, n.dir, cwd, settingsArgs(args),
+		argv, env, _ = secgate.WrapAgent("assistant", n.home, n.dir, cwd, secgate.SettingsArgs(args),
 			func() *sandbox.StatusReason {
-				return claudeInnerReason(args, base, cwd, n.home, n.claudeDirsOwner().ConfigDirs())
+				return secgate.ClaudeInnerReason(args, base, cwd, n.home, n.claudeDirsOwner().ConfigDirs())
 			}, argv, env, n.logger.Printf)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -671,7 +671,6 @@ func (n *Node) AssistantExited(p *nodeassistant.Process, waitErr error) {
 	id, _ := nodeassistant.ExitSnapshot(p) // "": its start says itself that it failed
 	owner, wasSpare, recovery := n.detachReaped(p)
 	p.CleanUp()
-	n.seat().Forget(p, false) // kept by a handover while its group was being swept
 	if wasSpare || id == "" {
 		return
 	}

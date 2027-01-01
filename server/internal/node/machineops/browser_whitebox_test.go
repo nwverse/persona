@@ -19,9 +19,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// browserWhiteboxHost adapts a temporary real filesystem to filelocal.BrowserHost
-// so *Node-free BrowserEngine read, write, rename, delete, tail, chunk and
-// streaming-upload white-box tests run directly in machineops.
+// browserWhiteboxHost adapts a temporary real filesystem to
+// filelocal.BrowserGuard and filelocal.BrowserShortcuts so *Node-free
+// BrowserEngine read, write, rename, delete, tail, chunk and streaming-upload
+// white-box tests run directly in machineops.
 type browserWhiteboxHost struct {
 	home              string
 	logicalDriveRoots func() []string
@@ -29,7 +30,34 @@ type browserWhiteboxHost struct {
 	writeBeforeVerify func()
 }
 
-var _ filelocal.BrowserHost = (*browserWhiteboxHost)(nil)
+var (
+	_ filelocal.BrowserGuard     = (*browserWhiteboxHost)(nil)
+	_ filelocal.BrowserShortcuts = (*browserWhiteboxHost)(nil)
+)
+
+func (h *browserWhiteboxHost) newEngine() *filelocal.BrowserEngine {
+	return filelocal.NewBrowserEngine(
+		h,
+		h,
+		filelocal.WithBrowserLogicalDriveRoots(func() []string {
+			if h.logicalDriveRoots != nil {
+				return h.logicalDriveRoots()
+			}
+			return nil
+		}),
+		filelocal.WithBrowserPastRevision(func(string, os.FileInfo) {}),
+		filelocal.WithBrowserPreviewAfterRead(func() {
+			if h.previewAfterRead != nil {
+				h.previewAfterRead()
+			}
+		}),
+		filelocal.WithBrowserWriteBeforeVerify(func() {
+			if h.writeBeforeVerify != nil {
+				h.writeBeforeVerify()
+			}
+		}),
+	)
+}
 
 func (h *browserWhiteboxHost) Home() string { return h.home }
 
@@ -45,40 +73,14 @@ func (h *browserWhiteboxHost) RealPath(path string) (string, error) {
 }
 
 func (h *browserWhiteboxHost) IsPathGuardError(error) bool             { return false }
-func (h *browserWhiteboxHost) IsLinkLoopError(error) bool              { return false }
 func (h *browserWhiteboxHost) OffLimitsResolved(string) error          { return nil }
 func (h *browserWhiteboxHost) ExplainDenied(_ string, err error) error { return err }
-
-func (h *browserWhiteboxHost) StatSafe(path string) (string, os.FileInfo, error) {
-	real, err := h.RealPath(path)
-	if err != nil {
-		return "", nil, err
-	}
-	st, err := os.Stat(real)
-	return real, st, err
-}
-
-func (h *browserWhiteboxHost) IsHome(p string) bool {
-	if h.home == "" {
-		return false
-	}
-	return strings.EqualFold(p, filepath.ToSlash(filepath.Clean(h.home)))
-}
-
-func (h *browserWhiteboxHost) IsManagerDir(string) bool           { return false }
-func (h *browserWhiteboxHost) HasProtectedDescendant(string) bool { return false }
-func (h *browserWhiteboxHost) InDataDirs(string) []string         { return nil }
-func (h *browserWhiteboxHost) SecretBehind(string) bool           { return false }
+func (h *browserWhiteboxHost) IsManagerDir(string) bool                { return false }
+func (h *browserWhiteboxHost) HasProtectedDescendant(string) bool      { return false }
+func (h *browserWhiteboxHost) InDataDirs(string) []string              { return nil }
+func (h *browserWhiteboxHost) SecretBehind(string) bool                { return false }
 func (h *browserWhiteboxHost) RenameExclusive(from, to string) error {
 	return workspace.RenameExclusive(from, to)
-}
-func (h *browserWhiteboxHost) PastRevision(string, os.FileInfo) {}
-
-func (h *browserWhiteboxHost) LogicalDriveRoots() []string {
-	if h.logicalDriveRoots != nil {
-		return h.logicalDriveRoots()
-	}
-	return nil
 }
 
 func (h *browserWhiteboxHost) ListWorkspaces(context.Context) (proto.WorkspacesResponse, error) {
@@ -86,8 +88,6 @@ func (h *browserWhiteboxHost) ListWorkspaces(context.Context) (proto.WorkspacesR
 }
 
 func (h *browserWhiteboxHost) RecentDirs() []proto.RecentDir { return nil }
-func (h *browserWhiteboxHost) PreviewAfterRead() func()      { return h.previewAfterRead }
-func (h *browserWhiteboxHost) WriteBeforeVerify() func()     { return h.writeBeforeVerify }
 
 func assertBrowserRPCCode(t *testing.T, name string, err error, want string) {
 	t.Helper()
@@ -122,7 +122,7 @@ func TestMachineFileRootsIncludeExistingDrivesOnly(t *testing.T) {
 		home:              t.TempDir(),
 		logicalDriveRoots: func() []string { return []string{missing, existing} },
 	}
-	roots := filelocal.NewBrowserEngine(h).Roots(context.Background())
+	roots := h.newEngine().Roots(context.Background())
 	var drives []proto.MachineFileRoot
 	for _, root := range roots.Roots {
 		if root.Kind == "drive" {
@@ -167,7 +167,7 @@ func TestMachineFilesSingleLevelReadDirAndLabels(t *testing.T) {
 		_ = os.Symlink(filepath.Join(ws, "missing-target"), filepath.Join(ws, "broken-link"))
 	}
 
-	eng := filelocal.NewBrowserEngine(&browserWhiteboxHost{home: home})
+	eng := (&browserWhiteboxHost{home: home}).newEngine()
 	list, err := eng.List(proto.MachineFileListRequest{Path: ws})
 	if err != nil {
 		t.Fatalf("List: %v", err)
@@ -225,7 +225,7 @@ func TestMachineFilesSingleLevelReadDirAndLabels(t *testing.T) {
 
 func TestMachineFilesPreviewBoundsAndBinaryRefusal(t *testing.T) {
 	home := t.TempDir()
-	eng := filelocal.NewBrowserEngine(&browserWhiteboxHost{home: home})
+	eng := (&browserWhiteboxHost{home: home}).newEngine()
 
 	// Large text file exceeding 2 MiB hard cap.
 	line := strings.Repeat("a", 1023) + "\n"
@@ -273,7 +273,7 @@ func TestMachineFilesPreviewBoundsAndBinaryRefusal(t *testing.T) {
 
 func TestMachineFilesTailLargeLog(t *testing.T) {
 	home := t.TempDir()
-	eng := filelocal.NewBrowserEngine(&browserWhiteboxHost{home: home})
+	eng := (&browserWhiteboxHost{home: home}).newEngine()
 
 	var b strings.Builder
 	for i := 1; i <= 5000; i++ {
@@ -341,7 +341,7 @@ func TestMachineFilesRootsAndChunkedDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eng := filelocal.NewBrowserEngine(&browserWhiteboxHost{home: home})
+	eng := (&browserWhiteboxHost{home: home}).newEngine()
 	roots := eng.Roots(context.Background())
 	if roots.Home != home || len(roots.Roots) < 2 {
 		t.Fatalf("expected home and .config roots, got %+v", roots)
@@ -409,7 +409,7 @@ func TestMachineFilesWritePreRenamePathSwapRefused(t *testing.T) {
 	}
 
 	host := &browserWhiteboxHost{home: home}
-	eng := filelocal.NewBrowserEngine(host)
+	eng := host.newEngine()
 	prev, err := eng.Preview(proto.MachineFilePreviewRequest{Path: displayLink, Root: root})
 	if err != nil {
 		t.Fatalf("preview displayLink: %v", err)
@@ -518,7 +518,7 @@ func TestMachineFilesPreviewDetectsConcurrentModification(t *testing.T) {
 	}
 
 	host := &browserWhiteboxHost{home: home}
-	eng := filelocal.NewBrowserEngine(host)
+	eng := host.newEngine()
 
 	// 1. Transient concurrent write during attempt 1 triggers a retry and returns consistent text/mtime/sha256.
 	calls := 0
@@ -585,7 +585,7 @@ func TestMachineFilesCreateRenameDeleteAndGuards(t *testing.T) {
 		}
 	}
 	hasSymlinks := os.Symlink(outside, filepath.Join(root, "escape-dir")) == nil
-	eng := filelocal.NewBrowserEngine(&browserWhiteboxHost{home: home})
+	eng := (&browserWhiteboxHost{home: home}).newEngine()
 
 	// Create dir + file inside root.
 	dirResp, err := eng.Create(proto.MachineFileCreateRequest{
@@ -753,7 +753,7 @@ func TestMachineFilesStreamingUploadSizeCapsAndAbortCleanup(t *testing.T) {
 	}
 	hasSymlinks := os.Symlink(outside, filepath.Join(root, "escape-dir")) == nil
 
-	eng := filelocal.NewBrowserEngine(&browserWhiteboxHost{home: home})
+	eng := (&browserWhiteboxHost{home: home}).newEngine()
 	var reg filelocal.UploadRegistry
 	t.Cleanup(reg.AbortAll)
 	const maxBytes int64 = 4096

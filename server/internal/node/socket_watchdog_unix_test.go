@@ -59,9 +59,9 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}()
 	// Wait until AttachWithTransport has started local services and bound all three sockets.
 	waitFor(t, "all resident sockets bound", func() bool {
-		return tr.sockets.binding(config.AttachPath) != nil &&
-			tr.sockets.binding(config.HookPath) != nil &&
-			tr.sockets.binding(config.RuntimePath) != nil
+		return tr.sockets.Binding(config.AttachPath) != nil &&
+			tr.sockets.Binding(config.HookPath) != nil &&
+			tr.sockets.Binding(config.RuntimePath) != nil
 	})
 	t.Cleanup(func() {
 		cancel()
@@ -104,7 +104,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	})
 	waitFor(t, "dead runtime.sock repaired by watchdog", func() bool {
 		fi, err := os.Lstat(config.RuntimePath)
-		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.binding(config.RuntimePath).matchesPath()
+		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.Binding(config.RuntimePath).matchesPath()
 	})
 
 	// Replace runtime.sock with a dead socket again and immediately start a retrying client so it
@@ -195,7 +195,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}
 	waitFor(t, "deleted runtime.sock recreated", func() bool {
 		fi, err := os.Lstat(config.RuntimePath)
-		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.binding(config.RuntimePath).matchesPath()
+		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.Binding(config.RuntimePath).matchesPath()
 	})
 	deletedReconnect := dialRuntimeAt(t, config.RuntimePath, withInstance(agyTestHello("agy"), "live-agy"))
 	t.Cleanup(func() { _ = deletedReconnect.conn.Close() })
@@ -204,7 +204,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	deadHook := replaceWithDeadSocket(t, config.HookPath)
 	waitFor(t, "dead node.sock repaired", func() bool {
 		fi, err := os.Lstat(config.HookPath)
-		return err == nil && !os.SameFile(deadHook, fi) && tr.sockets.binding(config.HookPath).matchesPath()
+		return err == nil && !os.SameFile(deadHook, fi) && tr.sockets.Binding(config.HookPath).matchesPath()
 	})
 	pingHook := func(stage string) {
 		t.Helper()
@@ -225,7 +225,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}
 	waitFor(t, "deleted node.sock recreated", func() bool {
 		fi, err := os.Lstat(config.HookPath)
-		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.binding(config.HookPath).matchesPath()
+		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.Binding(config.HookPath).matchesPath()
 	})
 	pingHook("deletion")
 
@@ -241,7 +241,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	pingCancel()
 	waitFor(t, "dead node-attach.sock repaired", func() bool {
 		fi, err := os.Lstat(config.AttachPath)
-		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.binding(config.AttachPath).matchesPath()
+		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.Binding(config.AttachPath).matchesPath()
 	})
 	// Verify a fresh Relay() reaches the rebuilt node-attach.sock without restarting the resident.
 	rIn, wIn := io.Pipe()
@@ -276,7 +276,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	}
 	waitFor(t, "deleted node-attach.sock recreated", func() bool {
 		fi, err := os.Lstat(config.AttachPath)
-		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.binding(config.AttachPath).matchesPath()
+		return err == nil && fi.Mode()&os.ModeSocket != 0 && tr.sockets.Binding(config.AttachPath).matchesPath()
 	})
 	mgr3, err := net.DialTimeout("unix", config.AttachPath, time.Second)
 	if err != nil {
@@ -315,7 +315,7 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	deadRuntime := replaceWithDeadSocket(t, tr.config.RuntimePath)
 	waitFor(t, "runtime.sock repaired", func() bool {
 		fi, err := os.Lstat(tr.config.RuntimePath)
-		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.binding(tr.config.RuntimePath).matchesPath()
+		return err == nil && !os.SameFile(deadRuntime, fi) && tr.sockets.Binding(tr.config.RuntimePath).matchesPath()
 	})
 	// Let several healthy ticks run and confirm no duplicate repair logs.
 	<-time.After(120 * time.Millisecond)
@@ -328,7 +328,7 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	deadAttach := replaceWithDeadSocket(t, tr.config.AttachPath)
 	waitFor(t, "node-attach.sock repaired", func() bool {
 		fi, err := os.Lstat(tr.config.AttachPath)
-		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.binding(tr.config.AttachPath).matchesPath()
+		return err == nil && !os.SameFile(deadAttach, fi) && tr.sockets.Binding(tr.config.AttachPath).matchesPath()
 	})
 	wantAttachReason := fmt.Sprintf("socket %s replaced by one nothing answers on, re-creating", tr.config.AttachPath)
 	if got := logs.Count(wantAttachReason); got != 1 {
@@ -354,7 +354,7 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "runtime.sock recovered after blocker removed", func() bool {
-		return tr.sockets.binding(tr.config.RuntimePath).matchesPath()
+		return tr.sockets.Binding(tr.config.RuntimePath).matchesPath()
 	})
 	if err := os.Rename(tr.config.RuntimePath, tr.config.RuntimePath+".aside2"); err != nil {
 		t.Fatal(err)

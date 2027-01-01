@@ -55,9 +55,11 @@ type watchSourceInput struct {
 	Senders         []string                 `json:"senders,omitempty"`
 	Keywords        []string                 `json:"keywords,omitempty"`
 	Mentions        []string                 `json:"mentions,omitempty"`
+	Tags            map[string][]string      `json:"tags,omitempty"`
 	ExcludeBots     bool                     `json:"exclude_bots,omitempty"`
 	MatchBodyOnly   bool                     `json:"match_body_only,omitempty"`
 	DelaySeconds    int                      `json:"delay_seconds,omitempty"`
+	DebounceSeconds int                      `json:"debounce_seconds,omitempty"`
 	CooldownSeconds int                      `json:"cooldown_seconds,omitempty"`
 	RunIf           *w.ExternalWatchRunIf    `json:"run_if,omitempty"`
 	OnMatch         w.ExternalWatchAction    `json:"on_match,omitempty"`
@@ -97,9 +99,12 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 	if (in.CooldownSeconds != 0 || in.TargetSessionID != "" || in.TargetMachineID != "") && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
 		return proto.TextResult("target_machine_id, target_session_id, and cooldown_seconds can only be set when creating a rule; to change them, delete the rule and create it again", true)
 	}
+	if (in.Tags != nil || in.DebounceSeconds != 0) && slices.Contains([]string{"pause", "resume", "delete"}, in.Action) {
+		return proto.TextResult("tags and debounce_seconds can only be set when creating a rule; to change them, delete the rule and create it again", true)
+	}
 	switch in.Action {
 	case "list":
-		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.ExcludeBots || in.MatchBodyOnly || in.DelaySeconds != 0 || in.CooldownSeconds != 0 || in.TargetMachineID != "" || in.TargetSessionID != "" || in.RunIf != nil || in.OnMatch != "" || in.AckText != "" {
+		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.Tags != nil || in.ExcludeBots || in.MatchBodyOnly || in.DelaySeconds != 0 || in.DebounceSeconds != 0 || in.CooldownSeconds != 0 || in.TargetMachineID != "" || in.TargetSessionID != "" || in.RunIf != nil || in.OnMatch != "" || in.AckText != "" {
 			return proto.TextResult("list accepts only an optional status filter", true)
 		}
 		var status w.ExternalWatchStatus
@@ -172,6 +177,9 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 	if strings.TrimSpace(string(in.OnMatch)) == "" {
 		return "", errors.New("create requires explicit on_match: notify or wake")
 	}
+	if in.Tags != nil && len(in.Tags) == 0 {
+		return "", errors.New("tags must contain at least one tag key and value")
+	}
 	targetMachine := in.TargetMachineID
 	if strings.TrimSpace(string(in.TargetSessionID)) != "" && strings.TrimSpace(string(targetMachine)) == "" {
 		targetMachine = w.ExternalWatchMachineID(call.MachineID)
@@ -184,6 +192,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 			Senders:       in.Senders,
 			Keywords:      in.Keywords,
 			Mentions:      in.Mentions,
+			Tags:          in.Tags,
 			ExcludeBots:   in.ExcludeBots,
 			MatchBodyOnly: in.MatchBodyOnly,
 		},
@@ -199,6 +208,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		AckText:         in.AckText,
 		RunIf:           in.RunIf,
 		DelaySeconds:    in.DelaySeconds,
+		DebounceSeconds: in.DebounceSeconds,
 		CooldownSeconds: in.CooldownSeconds,
 	}
 	normalized, err := externalbindingadapt.WatchInput(spec)

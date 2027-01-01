@@ -10,13 +10,30 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+// DefaultSettingCardWait is how long a schedule approval card waits for the owner before expiring (matching
+// settings_tool.go's settingCardWait).
+const DefaultSettingCardWait = 15 * time.Minute
+
+// titleTask is the fixed-title kind for a scheduled task's conversation (matching titles.go's titleTask).
+const titleTask = "定时" // i18n-ignore: stored fixed title kind, matches titles.go titleTask
 
 // What the schedule uses of the root package's small helpers, here so it does not reach back for them. Each is a copy
 // of the root's (named after it), which keeps its own: the request's body, the settings' compare-and-swap, what a
@@ -27,6 +44,231 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// newSessionUUID generates a UUID-shaped random conversation id, matching the root's newGuestSessionID (guest.go).
+func newSessionUUID() string {
+	id := randomHex(16)
+	return fmt.Sprintf("%s-%s-%s-%s-%s", id[:8], id[8:12], id[12:16], id[16:20], id[20:])
+}
+
+// sameTurn reports whether c is still at the turn that began at turnAt (matching agentdelivery.SameTurn).
+func sameTurn(c proto.Session, turnAt time.Time) bool {
+	d := c.UpdatedAt.Sub(turnAt)
+	return d > -2*time.Second && d < 2*time.Second
+}
+
+// NextFanoutSlot is keptwatch.NextSlot over sender's deferred wakes among waits; deadline waits carry NotBefore.
+func NextFanoutSlot(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
+	var queued []keptwatch.Queued
+	for _, w := range waits {
+		if w.Kind == DelayedFanoutWake && w.Fanout != nil && w.Fanout.Sender == sender {
+			queued = append(queued, keptwatch.NewDeadlineQueued(w.ID, w.Fanout.Target, w.At, w.Fanout.NotBefore, w.Claim != ""))
+		}
+	}
+	return keptwatch.NextSlot(actual, queued, excludeID, beforeAt, now)
+}
+
+// fetchLastTurnItems reads the latest turn of (machine, sid) over platform.Base, matching Service.lastTurnItems.
+func fetchLastTurnItems(ctx context.Context, base platform.Base, machine, sid string) ([]proto.Item, bool) {
+	_, items, err := turnread.FetchLastTurns(ctx, base, machine, sid, 1)
+	return items, err == nil
+}
+
+func (c *Component) lastTurnItems(ctx context.Context, machine, sid string) ([]proto.Item, bool) {
+	if c.lastTurnFn != nil {
+		return c.lastTurnFn(ctx, machine, sid)
+	}
+	return fetchLastTurnItems(ctx, c.host, machine, sid)
+}
+
+func (c *Component) taskOwnOrigin(ctx context.Context, t Task) bool {
+	if c.taskOriginFn != nil {
+		return c.taskOriginFn(ctx, t)
+	}
+	if c.originsOf == nil {
+		return false
+	}
+	o, _ := c.originsOf().Of(ctx, t.RunSessionID)
+	return o.Is(originTaskKind) && (o.Ref() == "" || o.Ref() == t.ID) && o.Names(t.RunMachineID)
+}
+
+func (c *Component) userOpened(ctx context.Context, id string) bool {
+	if c.userOpenedFn != nil {
+		return c.userOpenedFn(ctx, id)
+	}
+	if c.originsOf == nil {
+		return false
+	}
+	o, _ := c.originsOf().Of(ctx, id)
+	return o.Is("user") && o.ByStart() && o.Extension() == ""
+}
+
+func (c *Component) titleFixed(machine, id string, started time.Time, topic string) {
+	if c.titles != nil && c.titles.Fixed(machine, id, started, titleTask, topic, c.host.Location(context.Background()), false) {
+		c.host.Publish(context.Background())
+	}
+}
+
+func (c *Component) clearOriginDevice(sid string) {
+	if c.originDevices != nil {
+		c.originDevices.Set(sid, "")
+	}
+}
+
+func (c *Component) noteAsked(session string) {
+	if c.doneAlerts != nil {
+		c.doneAlerts.NoteAsked(session, time.Now())
+	}
+}
+
+func (c *Component) noteReportTurn(session string) {
+	if c.doneAlerts != nil {
+		c.doneAlerts.NoteReportTurn(session, time.Now())
+	}
+}
+
+// withTaskViewMemo shares the hub's inventory, settings, and launcher views across task rows (#22219).
+func withTaskViewMemo(ctx context.Context) context.Context {
+	return models.WithLauncherViewMemo(models.WithRequestDeviceMemo(devicelist.WithCachedDevices(ctx)))
+}
+
+func (c *Component) sendUnknown(err error) bool {
+	if c.sendUnknownFn != nil {
+		return c.sendUnknownFn(err)
+	}
+	return callerror.SendUnknown(err)
+}
+
+func (c *Component) relayLedger() *relay.Ledger {
+	if c.relaysOf == nil {
+		return nil
+	}
+	return c.relaysOf()
+}
+
+func (c *Component) ensureFanoutLoaded(ctx context.Context) {
+	if r := c.relayLedger(); r != nil {
+		r.EnsureLoaded(ctx)
+	}
+}
+
+func (c *Component) handedOver(id string) bool {
+	if c.handedOverFn != nil {
+		return c.handedOverFn(id)
+	}
+	r := c.relayLedger()
+	return r != nil && r.HandedOver(id)
+}
+
+func (c *Component) scheduledWake(id string, now time.Time) {
+	if r := c.relayLedger(); r != nil {
+		r.ScheduledWake(id, now)
+	}
+}
+
+// RunHold reports how long a due run of t into a conversation the owner is currently talking in should wait.
+func RunHold(limits relay.Timing, present map[string]time.Time, t Task, due, now time.Time) time.Duration {
+	id := t.RunSessionID
+	if t.ContinuesSource() {
+		id = t.SessionID
+	}
+	if id == "" {
+		return 0
+	}
+	spoke, ok := present[id]
+	return supervisequeue.RunHold(spoke, ok, due, now, limits.Present, limits.Decision)
+}
+
+func (c *Component) ownerHold(now time.Time) func(Task, time.Time) time.Duration {
+	r := c.relayLedger()
+	if r == nil {
+		return func(Task, time.Time) time.Duration { return 0 }
+	}
+	present := r.Presence(now)
+	limits := r.Timings()
+	return func(task Task, due time.Time) time.Duration { return RunHold(limits, present, task, due, now) }
+}
+
+func (c *Component) keepNoticeLater(to, src, title, text string) (int, bool) {
+	if c.keepNoticeFn != nil {
+		return c.keepNoticeFn(to, src, title, text)
+	}
+	r := c.relayLedger()
+	if r == nil {
+		return 0, false
+	}
+	n, _, _, err := r.KeepQuiet(to, relay.Message{
+		From:      src,
+		FromTitle: title,
+		Tool:      src,
+		Text:      text,
+		At:        time.Now().UTC(),
+	}, time.Now(), c.host.Lang(context.Background()))
+	return n, err == nil
+}
+
+func (c *Component) humanSentHas(session, id, text string, picture bool, line string) bool {
+	if c.humanSentHasFn != nil {
+		return c.humanSentHasFn(session, id, text, picture, line)
+	}
+	return c.humanSent != nil && c.humanSent.Has(session, id, text, picture, line)
+}
+
+func (c *Component) humanSentFirst(session, text, line string) bool {
+	if c.humanSentFirstFn != nil {
+		return c.humanSentFirstFn(session, text, line)
+	}
+	return c.humanSent != nil && c.humanSent.HasFirst(session, text, line)
+}
+
+func (c *Component) isGuest(ctx context.Context, machine, session string) bool {
+	if c.isGuestFn != nil {
+		return c.isGuestFn(ctx, machine, session)
+	}
+	if c.guests == nil {
+		return false
+	}
+	_, guest, err := c.guests.GuestOf(ctx, machine, session)
+	if err != nil {
+		c.host.Logf("assistant: %v", err)
+	}
+	return guest
+}
+
+func (c *Component) storeInstalled() bool {
+	if c.storeFn != nil {
+		return c.storeFn.Load() != nil
+	}
+	return c.host.Store() != nil
+}
+
+const (
+	scheduleWriterLeaseTTL            = 15 * time.Second
+	scheduleWriterLeaseReclaimTimeout = 250 * time.Millisecond
+)
+
+func (c *Component) observeStoreWriteErr(err error) {
+	if store, ok := c.host.Store().(writerlease.Store); ok {
+		c.writerLease.ObserveWriteErr(c.host.RunCtx(), store, err, scheduleWriterLeaseTTL, scheduleWriterLeaseReclaimTimeout, c.host.Logf)
+	}
+}
+
+func (c *Component) skillCatalogFor(ctx context.Context, machine, sid string, params map[string]any) (assistantskills.Catalog, error) {
+	if c.inventory == nil {
+		return assistantskills.Catalog{}, errors.New("assistant execution environment is unavailable")
+	}
+	return c.inventory().SkillCatalog(ctx, machine, sid, params)
+}
+
+func (c *Component) validateTaskSelections(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error {
+	if c.validateTaskSelectionsFn != nil {
+		return c.validateTaskSelectionsFn(ctx, machine, sid, params, promptSelections)
+	}
+	if c.inventory == nil {
+		return nil
+	}
+	return c.inventory().ValidateTaskSelections(ctx, machine, sid, params, promptSelections)
 }
 
 // writeBodyErr answers a body decodeBody could not use: 413 (proto.CodeTooLarge) when err is over the limit, else 400
@@ -101,14 +343,8 @@ func nodeOutdated(err error) bool {
 	return errors.As(err, &re) && re.Code == proto.CodeNodeOutdated
 }
 
-// LastRunes is the end of s, at most n characters, starting with … where it was cut. The root's chat_reply.go.
-func LastRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return "…" + string(r[len(r)-n+1:])
-}
+// LastRunes is the end of s, at most n characters, starting with … where it was cut.
+func LastRunes(s string, n int) string { return textfmt.LastRunes(s, n) }
 
 // The root's own words and numbers the schedule names, here so they are not interface methods: a constant is no
 // collaborator (#24453). Each is a copy of the root's, which keeps its own, and its comment names the file it has to

@@ -420,7 +420,7 @@ func rankedAdmissionCandidatesWithCtx(ctx context.Context, s *Service, except st
 	evalProbes := func(list []localSurvivor) []bool {
 		res := placementrank.EvaluateCandidates(ctx, placementrank.DefaultProbeConcurrency, list, func(probeCtx context.Context, _ int, item localSurvivor) bool {
 			if item.child != nil {
-				probeCtx = context.WithValue(probeCtx, placementKey{}, item.child)
+				probeCtx = withPlacement(probeCtx, item.child)
 			}
 			return suitable(probeCtx, item.d)
 		})
