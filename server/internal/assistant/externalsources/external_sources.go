@@ -90,6 +90,18 @@ func (x externalSourceRoutes) list(w http.ResponseWriter, r *http.Request, store
 			return
 		}
 	}
+	if target != "" && kind == assistantwire.ExternalTargetDirection {
+		fixed, exists, err := x.service.resolveDirectionTarget(r.Context(), kind, target)
+		if err != nil {
+			x.storeError(w, err)
+			return
+		}
+		if !exists {
+			apierr.WriteJSON(w, assistantwire.ExternalBindingList{Bindings: []assistantwire.ExternalBinding{}})
+			return
+		}
+		target = fixed
+	}
 	if q.Has("provider") {
 		provider, err = externalbindingadapt.Provider(assistantwire.ExternalProvider(q.Get("provider")))
 		if err != nil {
@@ -109,6 +121,9 @@ func (x externalSourceRoutes) list(w http.ResponseWriter, r *http.Request, store
 		x.storeError(w, err)
 		return
 	}
+	for i := range bindings {
+		x.service.leadBinding(r.Context(), &bindings[i])
+	}
 	apierr.WriteJSON(w, assistantwire.ExternalBindingList{Bindings: bindings})
 }
 
@@ -124,7 +139,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 	}
 	ctx := r.Context()
 	if in.TargetKind == assistantwire.ExternalTargetDirection {
-		exists, err := x.service.DirectionExists(ctx, in.TargetID)
+		fixed, exists, err := x.service.resolveDirectionTarget(ctx, in.TargetKind, in.TargetID)
 		if err != nil {
 			x.storeError(w, err)
 			return
@@ -133,6 +148,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 			writeExternalSourceError(w, http.StatusNotFound, "external_target_not_found")
 			return
 		}
+		in.TargetID = fixed
 	}
 	id := assistantwire.ExternalBindingID(r.PathValue("id"))
 	if id != "" {
@@ -141,6 +157,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 			x.storeError(w, err)
 			return
 		}
+		x.service.leadBinding(ctx, &saved)
 		apierr.WriteJSON(w, saved)
 		return
 	}
@@ -149,27 +166,77 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 		x.storeError(w, err)
 		return
 	}
+	x.service.leadBinding(ctx, &saved)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
 	_ = jsonv2.MarshalWrite(w, saved)
 }
 
-// DirectionExists says whether direction id exists: in the direction book, or named a leader in the saved settings
-// before the book is reconciled.
+// DirectionExists says whether the id names a known direction, through the supervisor registry.
 func (c *Component) DirectionExists(ctx context.Context, id assistantwire.ExternalTargetID) (bool, error) {
-	_, exists, loaded := c.host.Direction(ctx, string(id))
-	if !loaded {
-		return false, errors.New("could not read directions")
+	ids, err := c.host.Identities(ctx)
+	if err != nil {
+		return false, err
 	}
-	if exists {
-		return true, nil
+	return ids.Of(string(id)) != "", nil
+}
+
+// resolveDirectionTarget maps a caller-supplied direction id to its stable storage id. A direction the registry cannot
+// read is an error; an unknown id is not found. todo and watch targets are never converted. A stored id that still has
+// a lead is already stable: Of is conversation-first and would move a handed-over id to that conversation's new
+// direction.
+func (c *Component) resolveDirectionTarget(ctx context.Context, kind assistantwire.ExternalTargetKind,
+	id assistantwire.ExternalTargetID) (assistantwire.ExternalTargetID, bool, error) {
+	if kind != assistantwire.ExternalTargetDirection {
+		return id, true, nil
 	}
-	// A newly named leader can be in settings before the direction book is reconciled.
-	leaders, ok := c.host.Leaders(ctx)
-	if !ok {
-		return false, errors.New("could not read direction membership")
+	ids, err := c.host.Identities(ctx)
+	if err != nil {
+		return "", false, err
 	}
-	return slices.Contains(leaders, string(id)), nil
+	raw := string(id)
+	if _, ok := ids.Lead(raw); ok {
+		return id, true, nil
+	}
+	stored := ids.Of(raw)
+	if stored == "" {
+		return "", false, nil
+	}
+	return assistantwire.ExternalTargetID(stored), true, nil
+}
+
+// directionLead resolves a stored stable id to the conversation clients know; an unleadable or unknown id is "".
+func (c *Component) directionLead(ctx context.Context, id string) string {
+	ids, err := c.host.Identities(ctx)
+	if err != nil {
+		return ""
+	}
+	lead, _ := ids.Lead(id)
+	return lead
+}
+
+// leadBinding rewrites one stored direction target to its current lead conversation for output. Other kinds are unchanged.
+func (c *Component) leadBinding(ctx context.Context, binding *assistantwire.ExternalBinding) {
+	if binding == nil || binding.TargetKind != assistantwire.ExternalTargetDirection {
+		return
+	}
+	if lead := c.directionLead(ctx, string(binding.TargetID)); lead != "" {
+		binding.TargetID = assistantwire.ExternalTargetID(lead)
+	} else {
+		binding.TargetID = ""
+	}
+}
+
+// leadMatch rewrites one stored routing match the same way for list and summary output.
+func (c *Component) leadMatch(ctx context.Context, match *assistantwire.ExternalBindingMatch) {
+	if match == nil || match.TargetKind != assistantwire.ExternalTargetDirection {
+		return
+	}
+	if lead := c.directionLead(ctx, string(match.TargetID)); lead != "" {
+		match.TargetID = assistantwire.ExternalTargetID(lead)
+	} else {
+		match.TargetID = ""
+	}
 }
 
 func (x externalSourceRoutes) deleteBinding(w http.ResponseWriter, r *http.Request, store SourceStore) {
@@ -251,6 +318,9 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 	if err != nil {
 		x.storeError(w, err)
 		return
+	}
+	for i := range summary.Bindings {
+		x.service.leadMatch(r.Context(), &summary.Bindings[i])
 	}
 	apierr.WriteJSON(w, summary)
 }

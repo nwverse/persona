@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/externalsources"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
@@ -1018,13 +1019,15 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			IsPageRoutineConversation:     func(context.Context, string, string) bool { return false },
 			KnownSpace:                    func(context.Context, string) (string, error) { return "", nil },
 			SourceRequiresChosenSender:    func(string) bool { return false },
-			SavedLeaders:                  func(context.Context) ([]string, bool) { return nil, true },
-			MainOn:                        func(context.Context, string, string) bool { return false },
-			OwnerTurnTexts:                func(context.Context, string, string) ([]string, bool) { return nil, false },
-			TodoTitle:                     func(string) (string, bool) { return "", false },
-			TodosChanged:                  func(context.Context) {},
-			ToolsNamed:                    func(context.Context, ...string) []proto.Tool { return nil },
-			TrackTitle:                    func(context.Context, string) (string, bool) { return "", false },
+			Identities: func(context.Context) (externalsources.DirectionIdentities, error) {
+				return nil, nil
+			},
+			MainOn:         func(context.Context, string, string) bool { return false },
+			OwnerTurnTexts: func(context.Context, string, string) ([]string, bool) { return nil, false },
+			TodoTitle:      func(string) (string, bool) { return "", false },
+			TodosChanged:   func(context.Context) {},
+			ToolsNamed:     func(context.Context, ...string) []proto.Tool { return nil },
+			TrackTitle:     func(context.Context, string) (string, bool) { return "", false },
 			WaitPreparedCard: func(context.Context, proto.Interaction, approvalops.Operation) (approvalops.Outcome, error) {
 				return approvalops.Outcome{}, nil
 			},
@@ -1042,7 +1045,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"IsGuest", func(p *ExternalSourcesPorts) { p.IsGuest = nil }},
 			{"IsPageRoutineConversation", func(p *ExternalSourcesPorts) { p.IsPageRoutineConversation = nil }},
 			{"KnownSpace", func(p *ExternalSourcesPorts) { p.KnownSpace = nil }},
-			{"SavedLeaders", func(p *ExternalSourcesPorts) { p.SavedLeaders = nil }},
+			{"Identities", func(p *ExternalSourcesPorts) { p.Identities = nil }},
 			{"MainOn", func(p *ExternalSourcesPorts) { p.MainOn = nil }},
 			{"OwnerTurnTexts", func(p *ExternalSourcesPorts) { p.OwnerTurnTexts = nil }},
 			{"TodoTitle", func(p *ExternalSourcesPorts) { p.TodoTitle = nil }},

@@ -3,6 +3,7 @@ package externalsources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"slices"
 	"strings"
@@ -21,11 +22,12 @@ import (
 // no to-dos and no tracks behind it, unless a test sets the field that says otherwise.
 type fakeHost struct {
 	*platformtest.FakeBase
-	main       [2]string // the main conversation's machine and session
-	directions map[string]string
-	unloaded   bool // the direction book cannot be read
-	leaders    []string
-	named      []string // the tool names ToolsNamed was asked for
+	main        [2]string // the main conversation's machine and session
+	directions  map[string]string
+	unloaded    bool // the direction book cannot be read
+	identities  DirectionIdentities
+	identityErr error
+	named       []string // the tool names ToolsNamed was asked for
 }
 
 func (*fakeHost) AuditFleetAutonomy(context.Context, string, string, string, string, string, string, json.RawMessage, json.RawMessage, string, json.RawMessage, proto.DecisionClass, func(context.Context) error) error {
@@ -54,7 +56,39 @@ func (*fakeHost) IsPageRoutineConversation(context.Context, string, string) bool
 
 func (*fakeHost) KnownSpace(context.Context, string) (string, error) { return "", nil }
 
-func (h *fakeHost) Leaders(context.Context) ([]string, bool) { return h.leaders, true }
+func (h *fakeHost) Identities(context.Context) (DirectionIdentities, error) {
+	if h.identityErr != nil {
+		return nil, h.identityErr
+	}
+	if h.identities != nil {
+		return h.identities, nil
+	}
+	return testDirectionIdentities{dirs: map[string]string{}, of: map[string]string{}}, nil
+}
+
+// testDirectionIdentities is a configurable registry view; absent entries fall back to the id itself for the
+// no-handover tests.
+type testDirectionIdentities struct {
+	// dirs maps a known fixed id to its current lead conversation.
+	dirs map[string]string
+	// of maps a conversation spelling to the direction it leads.
+	of map[string]string
+}
+
+func (t testDirectionIdentities) Of(id string) string {
+	if fixed, ok := t.of[id]; ok {
+		return fixed
+	}
+	if _, ok := t.dirs[id]; ok {
+		return id
+	}
+	return ""
+}
+
+func (t testDirectionIdentities) Lead(id string) (string, bool) {
+	lead, ok := t.dirs[id]
+	return lead, ok
+}
 
 func (h *fakeHost) MainOn(_ context.Context, machine, session string) bool {
 	return h.main == [2]string{machine, session}
@@ -124,17 +158,47 @@ func TestNewTakesNoService(t *testing.T) {
 
 // A binding's direction exists when the direction book has it, or when the saved settings already name it a leader;
 // an unreadable book is an error, not a missing direction.
-func TestDirectionExistsReadsTheBookThenTheLeaders(t *testing.T) {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t), directions: map[string]string{"dir_a": "Release"}, leaders: []string{"dir_b"}}
+func TestDirectionExistsUsesTheRegistry(t *testing.T) {
+	h := &fakeHost{FakeBase: platformtest.NewBase(t), identities: testDirectionIdentities{
+		dirs: map[string]string{"dir_a": "dir_a", "dir_b": "dir_b"}, of: map[string]string{},
+	}}
 	c := New(h)
 	for id, want := range map[assistantwire.ExternalTargetID]bool{"dir_a": true, "dir_b": true, "dir_c": false} {
 		if got, err := c.DirectionExists(t.Context(), id); err != nil || got != want {
 			t.Errorf("DirectionExists(%s) = %v, %v; want %v", id, got, err, want)
 		}
 	}
-	h.unloaded = true
+	h.identityErr = errors.New("registry unavailable")
 	if _, err := c.DirectionExists(t.Context(), "dir_a"); err == nil {
-		t.Fatal("an unreadable direction book reads as a direction that exists or not")
+		t.Fatal("a failed registry read must be reported, not treated as missing")
+	}
+}
+
+// A binding written with the lead conversation id is stored under the stable id; output names the current lead.
+func TestDirectionBindingKeysFollowTheStableID(t *testing.T) {
+	ids := testDirectionIdentities{dirs: map[string]string{"dir-x": "y"}, of: map[string]string{"y": "dir-x"}}
+	h := &fakeHost{FakeBase: platformtest.NewBase(t), identities: ids}
+	c := New(h)
+	fixed, exists, err := c.resolveDirectionTarget(t.Context(), assistantwire.ExternalTargetDirection, "y")
+	if err != nil || !exists || fixed != "dir-x" {
+		t.Fatalf("resolve y = %q, %v, %v; want dir-x", fixed, exists, err)
+	}
+	// An already-stable id stays itself even when its original conversation now leads another direction.
+	ids.of["x"] = "dir-z"
+	if fixed, _, err := c.resolveDirectionTarget(t.Context(), assistantwire.ExternalTargetDirection, "dir-x"); err != nil || fixed != "dir-x" {
+		t.Fatalf("stable dir-x rewritten to %q: %v", fixed, err)
+	}
+	binding := &assistantwire.ExternalBinding{TargetKind: assistantwire.ExternalTargetDirection, TargetID: "dir-x"}
+	c.leadBinding(t.Context(), binding)
+	if binding.TargetID != "y" {
+		t.Fatalf("output target = %q, want current lead y", binding.TargetID)
+	}
+	// todo and watch targets are never converted.
+	for _, kind := range []assistantwire.ExternalTargetKind{assistantwire.ExternalTargetTodo, assistantwire.ExternalTargetWatch} {
+		got, exists, err := c.resolveDirectionTarget(t.Context(), kind, "todo_1")
+		if err != nil || !exists || got != "todo_1" {
+			t.Fatalf("%s target converted: %q %v %v", kind, got, exists, err)
+		}
 	}
 }
 

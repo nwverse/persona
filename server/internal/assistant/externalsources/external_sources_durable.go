@@ -77,7 +77,7 @@ func (c *Component) ExecuteDurable(ctx context.Context, d approvalops.Durable, r
 		return "", fmt.Errorf("%w: invalid external source metadata: %v", approvalops.ErrNotApplied, err)
 	}
 	if in.TargetID != "" {
-		if err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
+		if _, err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
 			return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 		}
 	}

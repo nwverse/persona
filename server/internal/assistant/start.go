@@ -639,7 +639,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		return proto.Session{}, false, err
 	}
 	startModel, _ := params["model"].(string)
-	if err := checkStopLossStart(s, ctx, "", machine, used, cmp.Or(startModel, p.Model)); err != nil {
+	if err := s.stopLossTargets().CheckStart(ctx, "", machine, used, cmp.Or(startModel, p.Model)); err != nil {
 		return proto.Session{}, false, err
 	}
 	var res struct {

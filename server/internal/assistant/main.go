@@ -357,12 +357,22 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	peers, devs := managerhost.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, SecretKey: o.SecretKey, TailcatKey: o.TailcatKey, ManagerID: o.ID,
 		MachineAliases: machineAliases,
 		UsageOwners:    managerhost.DeferredUsageOwners(&svc, (*Service).usageOwners),
+		UsageDirectionIdentity: func(ctx context.Context) (devices.UsageDirectionIdentity, error) {
+			if svc == nil {
+				return nil, errors.New("usage direction identities not initialized")
+			}
+			ids, err := svc.directionIdentities(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return ids, nil
+		},
 		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
 			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
 		},
 		StopLossSnapshot: func(ctx context.Context) (proto.StopLossSnapshot, error) { return stopLossCtrl(svc).Hydrate(ctx) },
 		StopLossCheck: func(ctx context.Context, target stoploss.Target) stoploss.Decision {
-			return evalStopLossTarget(svc, ctx, target)
+			return svc.stopLossTargets().Evaluate(ctx, target)
 		},
 		Logf:         log.New(stderr, "devices: ", log.LstdFlags).Printf,
 		ProjectState: func(st devicewire.States) devicewire.States { return svc.logicalHistory().LogicalProjectStates(st) },
@@ -686,7 +696,11 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	if err != nil {
 		return nil, err
 	}
-	special, known, err := s.directionSpecialSessions(ctx, cfg)
+	special, knownConversations, err := s.directionSpecialSessions(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := s.directionKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -702,7 +716,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.PhysicalAliases)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, knownConversations, keys, sessions, s.PhysicalAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -711,10 +725,12 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	}
 	links, _ := s.todos.agentLinks()
 	for _, l := range links {
-		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
+		if err := owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt); err != nil {
+			return nil, err
+		}
 	}
-	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(directions map[string]string) map[string]string {
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(conversations map[string]string) map[string]string {
 		items := s.treeTodos()
-		return s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
+		return s.directionOwners(items, true).resolveEffectiveDirections(items, conversations)
 	}), nil
 }

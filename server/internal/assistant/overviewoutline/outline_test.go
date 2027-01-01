@@ -23,6 +23,14 @@ type host struct {
 	now time.Time
 }
 
+// outlineIdentities is the unchanged (no handover) mapping: a direction id is its lead conversation.
+type outlineIdentities struct{}
+
+func (outlineIdentities) Of(id string) string { return id }
+func (outlineIdentities) Lead(id string) (string, bool) {
+	return id, id != ""
+}
+
 func (h *host) OutlineLanguage(context.Context) string {
 	return "en"
 }
@@ -61,7 +69,8 @@ func newHarness(t *testing.T) *harness {
 	h := &host{st: d, now: time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)}
 	mux := http.NewServeMux()
 	overviewoutline.Register(func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }, storeBase{st: d},
-		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil, nil)
+		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil,
+		func(context.Context) (overviewoutline.DirectionIdentities, error) { return outlineIdentities{}, nil }, nil)
 	return &harness{t: t, h: h, mux: mux}
 }
 

@@ -14,7 +14,7 @@ import (
 type checkpointForkHost struct{ *Service }
 
 func (h checkpointForkHost) CheckStopLossStart(ctx context.Context, todoID, machine, launcher, model string) error {
-	return checkStopLossStart(h.Service, ctx, todoID, machine, launcher, model)
+	return h.Service.stopLossTargets().CheckStart(ctx, todoID, machine, launcher, model)
 }
 
 func (s *Service) sessionCheckpointRoutes() {

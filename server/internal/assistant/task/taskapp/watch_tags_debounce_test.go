@@ -240,8 +240,10 @@ func (*debounceTestHost) Triage(context.Context, w.ExternalTriageInput) ([]w.Ext
 	return nil, nil
 }
 func (*debounceTestHost) Classify(context.Context, w.ExternalInboxWork, string) error { return nil }
-func (*debounceTestHost) Active(context.Context, w.ExternalInboxDelivery) bool        { return false }
-func (*debounceTestHost) TodoExists(w.ExternalTargetID) bool                          { return false }
+func (*debounceTestHost) Active(context.Context, w.ExternalInboxDelivery) (bool, error) {
+	return false, nil
+}
+func (*debounceTestHost) TodoExists(w.ExternalTargetID) bool { return false }
 func (*debounceTestHost) SendOwner(context.Context, w.ExternalInboxWork, *w.ExternalInboxDelivery, w.ExternalDeliveryRoute, func() error) error {
 	return nil
 }

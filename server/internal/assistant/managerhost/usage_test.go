@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -16,9 +17,9 @@ func TestUsageOwners(t *testing.T) {
 	now := time.Now().Truncate(time.Minute)
 	before, after := now.Add(-time.Minute), now.Add(time.Minute)
 	switchAt := now.Add(30 * time.Second)
-	m := NewUsageMembership("main-conversation", map[[2]string]bool{
+	m := newTestMembership("main-conversation", map[[2]string]bool{
 		{"server", a}: true, {"server", b}: true, {"server", "main-conversation"}: true, {"server", "supervisor"}: true,
-	}, map[string]bool{a: true, b: true})
+	}, map[string]string{a: a, b: b})
 	m.File([2]string{"box", "filed"}, b, true)
 	m.File([2]string{"box", "both"}, b, true)
 	m.File([2]string{"box", "removed"}, b, false)
@@ -126,9 +127,9 @@ func TestUsageOwnersManualVsUnknownAndLaunchWindow(t *testing.T) {
 	if got := EffectiveLinkTime(ctx, launchAt.Add(2*time.Minute+time.Nanosecond)); !got.Equal(launchAt.Add(2*time.Minute + time.Nanosecond)) {
 		t.Fatal("stale launch time escaped the two-minute bound")
 	}
-	m := NewUsageMembership("main-chat", map[[2]string]bool{
+	m := newTestMembership("main-chat", map[[2]string]bool{
 		{"server", dirA}: true,
-	}, map[string]bool{dirA: true})
+	}, map[string]string{dirA: dirA})
 	m.Link("box", "cross-min-worker", "todo_1", dirA, true, linkedAt)
 	m.Link("box", "late-manual-link", "todo_2", dirA, true, minute0.Add(10*time.Minute))
 	m.SetPersonaSessions(map[[2]string]time.Time{
@@ -206,4 +207,88 @@ func TestUsageOwnersManualVsUnknownAndLaunchWindow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// lookupFor builds a lookup with no logical-root aliases.
+func lookupFor(m *UsageMembership) devices.UsageOwnerLookup {
+	aliases := func(machine string) []string { return []string{machine} }
+	return m.Lookup(func(machine string) string { return machine },
+		conversationhistory.IndexLookup(map[[2]string]*db.LogicalConversation{}, aliases),
+		func(map[string]string) map[string]string { return map[string]string{} })
+}
+
+// After x hands direction dir-x to y, both leader conversations attribute to the same stable id, and the history
+// filed or linked under that id stays with the direction.
+func TestUsageMembershipKeepsDirectionAcrossLeadChange(t *testing.T) {
+	const x, y, dirX = "lead-x", "lead-y", "dir-x"
+	m := newTestMembership("main", map[[2]string]bool{
+		{"server", x}: true, {"server", y}: true,
+	}, map[string]string{x: dirX, y: dirX})
+	m.File([2]string{"box", "filed"}, dirX, true)
+	m.Link("box", "task", "todo-1", dirX, true, time.Now())
+	lookup := lookupFor(m)
+	for _, tc := range []struct {
+		machine, session string
+		want             devicewire.UsageOwner
+	}{
+		{"server", x, devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageLeader}},
+		{"server", y, devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageLeader}},
+		{"box", "filed", devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageWorker}},
+		{"box", "task", devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageWorker}},
+	} {
+		if got := lookup(tc.machine, tc.session, time.Now().Unix()); got != tc.want {
+			t.Errorf("%s/%s: got %+v, want %+v", tc.machine, tc.session, got, tc.want)
+		}
+	}
+}
+
+// x leads dir-x, hands it to y and then leads a new direction dir-z. History keyed dir-x must not follow x's new
+// direction; x's own leader usage belongs to dir-z.
+func TestUsageMembershipSameNameTwoDirectionsDoNotCross(t *testing.T) {
+	const x, y, dirX, dirZ = "lead-x", "lead-y", "dir-x", "dir-z"
+	m := newTestMembership("main", map[[2]string]bool{
+		{"server", x}: true, {"server", y}: true,
+	}, map[string]string{x: dirZ, y: dirX})
+	m.File([2]string{"box", "old-filed"}, dirX, true)
+	m.File([2]string{"box", "new-filed"}, dirZ, true)
+	m.Link("box", "old-task", "todo-1", dirX, true, time.Now())
+	m.Link("box", "new-task", "todo-2", dirZ, true, time.Now())
+	lookup := lookupFor(m)
+	for _, tc := range []struct {
+		machine, session string
+		want             devicewire.UsageOwner
+	}{
+		{"server", x, devicewire.UsageOwner{DirectionID: dirZ, Role: devicewire.UsageLeader}},
+		{"server", y, devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageLeader}},
+		{"box", "old-filed", devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageWorker}},
+		{"box", "old-task", devicewire.UsageOwner{DirectionID: dirX, Role: devicewire.UsageWorker}},
+		{"box", "new-filed", devicewire.UsageOwner{DirectionID: dirZ, Role: devicewire.UsageWorker}},
+		{"box", "new-task", devicewire.UsageOwner{DirectionID: dirZ, Role: devicewire.UsageWorker}},
+	} {
+		if got := lookup(tc.machine, tc.session, time.Now().Unix()); got != tc.want {
+			t.Errorf("%s/%s: got %+v, want %+v", tc.machine, tc.session, got, tc.want)
+		}
+	}
+}
+
+type testKeys struct{ of, lead map[string]string }
+
+func (k testKeys) Of(id string) string { return k.of[id] }
+func (k testKeys) Lead(id string) (string, bool) {
+	lead, ok := k.lead[id]
+	return lead, ok
+}
+
+func newTestMembership(main string, special map[[2]string]bool, dirs map[string]string) *UsageMembership {
+	known := map[string]bool{}
+	lead := map[string]string{}
+	for conversation, direction := range dirs {
+		known[conversation] = true
+		lead[direction] = conversation
+	}
+	m, err := NewUsageMembership(main, special, known, testKeys{of: dirs, lead: lead})
+	if err != nil {
+		panic(err)
+	}
+	return m
 }

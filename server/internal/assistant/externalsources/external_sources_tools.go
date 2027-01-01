@@ -210,7 +210,7 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 				return "", approvalops.ErrStale
 			}
 			if in.TargetID != "" {
-				if err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
+				if _, err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
 					return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 				}
 			}
@@ -286,9 +286,11 @@ func (c *Component) prepareExternalSourceChange(ctx context.Context, store exter
 			return change, err
 		}
 		binding = normalized
-		if err := c.checkExternalTarget(ctx, binding.TargetKind, binding.TargetID); err != nil {
+		fixed, err := c.checkExternalTarget(ctx, binding.TargetKind, binding.TargetID)
+		if err != nil {
 			return change, err
 		}
+		binding.TargetID = fixed
 		in.Ref, in.TargetKind, in.TargetID, in.Policy = &binding.ExternalRef, binding.TargetKind, binding.TargetID, &binding.Policy
 	}
 	var before *w.ExternalBinding
@@ -324,38 +326,38 @@ func (c *Component) prepareExternalSourceChange(ctx context.Context, store exter
 	return change, nil
 }
 
-func (c *Component) checkExternalTarget(ctx context.Context, kind w.ExternalTargetKind, id w.ExternalTargetID) error {
+func (c *Component) checkExternalTarget(ctx context.Context, kind w.ExternalTargetKind, id w.ExternalTargetID) (w.ExternalTargetID, error) {
 	if kind == w.ExternalTargetWatch {
 		ws, ok := c.host.Store().(WatchStore)
 		if !ok {
-			return errors.New("external watches are unavailable")
+			return id, errors.New("external watches are unavailable")
 		}
 		_, found, err := ws.ExternalWatch(ctx, w.ExternalWatchID(id))
 		if err != nil {
-			return err
+			return id, err
 		}
 		if !found {
-			return externalsourcestore.ErrWatchNotFound
+			return id, externalsourcestore.ErrWatchNotFound
 		}
-		return nil
+		return id, nil
 	}
 	if kind == w.ExternalTargetDirection {
-		exists, err := c.DirectionExists(ctx, id)
+		fixed, exists, err := c.resolveDirectionTarget(ctx, kind, id)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if !exists {
-			return errNoDirection
+			return "", errNoDirection
 		}
-		return nil
+		return fixed, nil
 	}
 	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
-		return err
+		return id, err
 	}
 	if _, exists := c.host.TodoTitle(string(id)); !exists {
-		return db.ErrTodoNotFound
+		return id, db.ErrTodoNotFound
 	}
-	return nil
+	return id, nil
 }
 
 func externalSourceLabel(ref w.ExternalRef) string {
@@ -387,8 +389,12 @@ func (c *Component) externalBindingLabel(ctx context.Context, binding w.External
 		if title, ok := c.host.TodoTitle(label); ok && title != "" {
 			label = title
 		}
-	} else if name, exists, loaded := c.host.Direction(ctx, label); loaded && exists && name != "" {
-		label = name
+	} else if binding.TargetKind == w.ExternalTargetDirection {
+		if lead := c.directionLead(ctx, label); lead != "" {
+			if name, exists, loaded := c.host.Direction(ctx, lead); loaded && exists && name != "" {
+				label = name
+			}
+		}
 	}
 	return externalSourceLabel(binding.ExternalRef) + " → " + textfmt.Clip(textfmt.OneLine(label), 120)
 }
@@ -411,8 +417,10 @@ func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRe
 	for _, m := range res.Matches {
 		label := strings.TrimSpace(m.TargetTitle)
 		if label == "" && m.TargetKind == w.ExternalTargetDirection {
-			if name, exists, loaded := c.host.Direction(ctx, string(m.TargetID)); loaded && exists {
-				label = strings.TrimSpace(name)
+			if lead := c.directionLead(ctx, string(m.TargetID)); lead != "" {
+				if name, exists, loaded := c.host.Direction(ctx, lead); loaded && exists {
+					label = strings.TrimSpace(name)
+				}
 			}
 		} else if label == "" && m.TargetKind == w.ExternalTargetTodo {
 			if title, found := c.host.TodoTitle(string(m.TargetID)); found {
