@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/updatelayers"
 )
 
@@ -74,17 +75,38 @@ func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	pendingCards, _ := h.reported.cards.Snapshot()
 	f := updateprogram.BusyFleet{Cards: pendingCards, Lang: h.userLang()}
 	for _, m := range h.reg().MachinesNow() {
-		deploying := m.snapshot().Deploying
-		m.mu.Lock()
-		info := m.info
-		m.mu.Unlock()
-		list, archived := m.keptWhole()
-		f.Machines = append(f.Machines, updateprogram.MachineActivity{
-			ID: m.cfg.ID, Name: m.name(), Info: info, LocalSlot: h.slot != nil, Local: m.cfg.Kind == "local", Deploying: deploying,
-			Sessions: list, Archived: archived,
-		})
+		f.Machines = append(f.Machines, h.activity(m))
 	}
 	return f
+}
+
+// activity assembles one machine's restart-relevant facts. It is the single
+// mapping from machine state to MachineActivity; callers that already hold
+// m.mu use activityLocked with the session lists they read under that lock.
+func (h *Hub) activity(m *Machine) updateprogram.MachineActivity {
+	deploying := m.snapshot().Deploying
+	list, archived := m.keptWhole()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activityLocked(deploying, list, archived)
+}
+
+func (m *Machine) activityLocked(deploying bool, list, archived []proto.Session) updateprogram.MachineActivity {
+	localSlot := false
+	if m.hub != nil {
+		localSlot = m.hub.slot != nil
+	}
+	return updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+		LocalSlot: localSlot, Deploying: deploying,
+		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived}
+}
+
+func (m *Machine) activity() updateprogram.MachineActivity {
+	deploying := m.snapshot().Deploying
+	list, archived := m.keptWhole()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activityLocked(deploying, list, archived)
 }
 
 func (h *Hub) updateBusy() []busyItem { return updateprogram.ActivityBusy(h.busyFleet()) }
@@ -111,19 +133,19 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	return updateprogram.ActivityRefusalBusy(err, shown, name, sessions, lang)
 }
 
-// verifyIdleOf supplies the Hub's roster and connection facts to updateprogram's idle checker. Source is called under
-// m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
+// verifyIdleOf runs the ordinary update switch check with its shared deadline.
 func (h *Hub) verifyIdleOf(reserve bool, until time.Time, asked func(owner string) bool) error {
-	f := updateprogram.IdleFleet[*Machine]{
-		Machines: h.reg().MachinesNow,
-		MissingEntry: func() (string, bool) {
-			for _, entry := range h.knownEntries() {
-				if h.reg().MachineByID(entry.ID) == nil {
-					return entry.ID, true
-				}
-			}
-			return "", false
-		},
+	return updateprogram.VerifyIdleOf(until, h.idleFleet(true), asked, reserve)
+}
+
+// idleFleet supplies the Hub's roster and connection facts to updateprogram's idle checker. hubSwitch marks the
+// ordinary update switch, whose resident nodes survive the Hub restart; the front-process refresh builds a filtered
+// fleet with hubSwitch=false. Source is called under m.mu and only constructs an IdleSource; the checker performs
+// every RPC after releasing that lock.
+func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
+	return updateprogram.IdleFleet[*Machine]{
+		Machines:     h.reg().MachinesNow,
+		MissingEntry: h.reg().MissingEntry,
 		DevicesOwner: h.devicesOwner,
 		DevicesUp:    h.devicesUp,
 		Owner:        func(m *Machine) string { return m.ownerOrCarrier() },
@@ -132,11 +154,15 @@ func (h *Hub) verifyIdleOf(reserve bool, until time.Time, asked func(owner strin
 			cards := updateprogram.UnwaitedCards(pendingCards)
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			activity := updateprogram.MachineActivity{ID: m.cfg.ID, Info: m.info, Local: m.cfg.Kind == "local", LocalSlot: h.slot != nil, Sessions: m.sessions}
-			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.owner, activity, cards,
-				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), !until.IsZero())
+			owner := m.owner
+			if owner == "" {
+				owner = h.devicesOwner() // ownerOrCarrier's body; m.mu is already held here
+			}
+			activity := m.activityLocked(false, m.sessions, nil)
+			return updateprogram.NewIdleSource(m.peer, m.connectedAt, owner, activity, cards,
+				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), hubSwitch)
 		},
-		Busy: h.updateBusy,
+		Activity: h.activity, Fleet: h.busyFleet,
+		BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
 	}
-	return updateprogram.VerifyIdleOf(until, f, asked, reserve)
 }

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to thirty-three balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to thirty-four balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across thirty-three lanes to keep the critical path <=3m30s even on
+# balanced by measured task time across thirty-four lanes to keep the critical path <=3m30s even on
 # partial/cold PR cache misses: nine disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
 # `:feature:agents`, `:feature:assistant`, `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback
 # modules run in `lint-platform`), split
-# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), seventeen disjoint unit-test lanes
-# splitting `:feature:chat`, `:feature:assistant`, `:app` debug, and `:app` release into complementary Shots/Core
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), eighteen disjoint unit-test lanes
+# splitting `:feature:chat`, `:app` debug, and `:app` release into complementary Shots/Core
 # shards (`testDebugUnitTestShots` / `testDebugUnitTestCore` and `testReleaseUnitTestShots` /
-# `testReleaseUnitTestCore`), splitting `:feature:settings` into three strictly complementary shards
-# (`testDebugUnitTestShotsA`, `testDebugUnitTestShotsB`, and `testDebugUnitTestCore`), isolating `:feature:agents`,
+# `testReleaseUnitTestCore`), splitting `:feature:settings` and `:feature:assistant` into three strictly complementary
+# shards (`testDebugUnitTestShotsA`, `testDebugUnitTestShotsB`, and `testDebugUnitTestCore`), isolating `:feature:agents`,
 # `:core:hub`, the remaining `:core:*` modules, and `:module:*`, split empty-module-list test (Shots/Core) and lint
 # lanes, and two parallel disposable real-hub client lanes (core-only and full).
 PARTS = {
@@ -34,7 +34,8 @@ PARTS = {
     "test-feature-settings-shots-1": ("feature-settings-shots-1",),
     "test-feature-settings-shots-2": ("feature-settings-shots-2",),
     "test-feature-settings-core": ("feature-settings-core",),
-    "test-feature-assistant-shots": ("feature-assistant-shots",),
+    "test-feature-assistant-shots-1": ("feature-assistant-shots-1",),
+    "test-feature-assistant-shots-2": ("feature-assistant-shots-2",),
     "test-feature-assistant-core": ("feature-assistant-core",),
     "test-feature-agents": ("feature-agents",),
     "test-feature-other": ("feature-other",),
@@ -65,7 +66,8 @@ SHARDED_TEST_FEATURES = {
     "feature-settings-shots-1": (":feature:settings", ":feature:settings:testDebugUnitTestShotsA"),
     "feature-settings-shots-2": (":feature:settings", ":feature:settings:testDebugUnitTestShotsB"),
     "feature-settings-core": (":feature:settings", ":feature:settings:testDebugUnitTestCore"),
-    "feature-assistant-shots": (":feature:assistant", ":feature:assistant:testDebugUnitTestShots"),
+    "feature-assistant-shots-1": (":feature:assistant", ":feature:assistant:testDebugUnitTestShotsA"),
+    "feature-assistant-shots-2": (":feature:assistant", ":feature:assistant:testDebugUnitTestShotsB"),
     "feature-assistant-core": (":feature:assistant", ":feature:assistant:testDebugUnitTestCore"),
 }
 DEDICATED_TEST_FEATURES = {

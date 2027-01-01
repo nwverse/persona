@@ -142,6 +142,19 @@ func (h *turnReplyHost) AppendFeedOnce(ctx context.Context, id, conversation, ki
 	return h.Host.AppendFeedOnce(ctx, id, conversation, kind, ref, body)
 }
 
+// ownerReceiptText finds the recorded owner text for a lost input. The first
+// owner turn is written under the reserved first-turn key even when the turn
+// itself carries a channel message id, so that key is accepted too.
+func ownerReceiptText(rows []db.AssistantShareReceipt, clientMsgID string, firstOwnerInput bool) string {
+	for _, r := range rows {
+		if r.ClientMsgID == clientMsgID ||
+			(firstOwnerInput && r.ClientMsgID == assistantshare.FirstTurnReceiptKey) {
+			return r.OwnerTypedText
+		}
+	}
+	return ""
+}
+
 // replyNoticeID names the one notice of an owner input. The ordinary recovery uses the same
 // id, so the feed keeps a single notice whichever of the two writes it.
 func replyNoticeID(machine, sid, input string) string {
@@ -168,21 +181,12 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 			if receipts, ok := store.(interface {
 				AssistantShareReceipts(context.Context, string, string) ([]db.AssistantShareReceipt, error)
 			}); ok {
-				key := turn.ClientMsgID
-				if turn.FirstOwnerInput && key == "first-start:"+turn.SegmentSession {
-					key = assistantshare.FirstTurnReceiptKey
-				}
 				rows, err := receipts.AssistantShareReceipts(ctx, turn.SegmentMachine, turn.SegmentSession)
 				if err != nil {
 					return false, err
 				}
-				for _, receipt := range rows {
-					if receipt.ClientMsgID == key {
-						if receipt.OwnerTypedText != "" {
-							text += "\n" + receipt.OwnerTypedText
-						}
-						break
-					}
+				if original := ownerReceiptText(rows, turn.ClientMsgID, turn.FirstOwnerInput); original != "" {
+					text += "\n" + original
 				}
 			}
 		}

@@ -115,6 +115,9 @@ func (a hubActivity) RefusalBusy(refusal error, shown []busyItem) []busyItem {
 func (a hubActivity) CheckIdle(reserve bool, until time.Time) error {
 	return a.h.verifyIdleOf(reserve, until, func(owner string) bool { return owner != busAssistant || !a.h.assistantProc.Asked() })
 }
+func (a hubActivity) CheckRefreshIdle(reserve bool) error {
+	return updateprogram.VerifyRefreshIdle(a.h.idleFleet(false), reserve)
+}
 func (a hubActivity) CheckAssistantIdle(until time.Time) error {
 	return a.h.assistantProc.Ask(func() error {
 		return a.h.verifyIdleOf(true, until, func(owner string) bool { return owner == busAssistant })
