@@ -106,6 +106,20 @@ const flush = async () => {
   await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
+/** Finishes each act round before checking so a timeout never leaves an act running into the next test. */
+async function until(check: () => void, timeout = EDITOR_TIMEOUT_MS) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    await flush();
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+    }
+    await act(async () => { await new Promise((done) => setTimeout(done, 20)); });
+  }
+}
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const button = (label: string, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find((b) => b.textContent === label)!;
 const row = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(current.name))!;
@@ -133,11 +147,10 @@ async function choose(id: string) {
 }
 async function open() {
   await act(async () => row().click());
-  await vi.waitFor(async () => {
-    await flush();
+  await until(() => {
     expect(dialog()).not.toBeNull();
     expect(dialog().querySelector('[data-testid="effective-resolved-model"]')).not.toBeNull();
-  }, { timeout: EDITOR_TIMEOUT_MS });
+  });
 }
 /** The fine-grained uses are a fold (Advanced overrides) whose rows mount when it opens: render() opens it. */
 async function openOverrides() {
