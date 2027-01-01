@@ -945,6 +945,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if local != nil {
 		n.runtimeHost = local.runtime
 		n.runtimes = local.runtime.reg
+		n.runtimes.noteCodexHomes(n.codexPool.KnownExternalHomes()...)
 	}
 
 	go n.watchClaudePlugin(ctx) // claudeplugin.go
@@ -3993,4 +3994,5 @@ func (n *Node) bindCodex() {
 	r.Transcripts(n, n, n, n)
 	r.Execution(appServerWire{}, n.codexApp, (*codexRound)(nil), n)
 	r.Connect(n.peer, n.state, n.execution())
+	r.ObserveExternalHomes(func(homes []string) { n.runtimes.noteCodexHomes(homes...) })
 }

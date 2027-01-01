@@ -1434,6 +1434,31 @@ extension ChatBackgroundRoundsTests {
         let direct: [String] = rows.compactMap { if case .feed(let value) = $0.content { value.id } else { nil } }
         #expect(direct == ["delegated-2", "sent-2", "relay-2", "auto-2"])
     }
+
+    @Test func supervisionRoutedReceiptJoinsAdoptedSupervisionGroup() throws {
+        let bucket = UIPlacementTimelineBucket(
+            scope: UIPlacementScope("ios:compact"),
+            entries: [UIPlacementTimelineEntry(classId: .supervision, position: .inside),
+                      UIPlacementTimelineEntry(classId: .settledDispatch, position: .outside)],
+            initialDisclosure: .collapsed, grouping: .sameClass, style: .compact)
+        let policy = try #require(UIPlacementTimelinePolicy.resolve(bucket: bucket))
+        let routed = FeedItem(
+            id: "routed-supervision",
+            conversation: "main",
+            at: Date(timeIntervalSince1970: 1_766_000_000),
+            kind: .routed,
+            ref: "todo-1",
+            body: ["from": .string("assistant"), "text": .string("[Persona PR Event — automated hub notification]")]
+        )
+        let meta = TimelineEntryMeta(
+            id: TimelineEntryID("feed:routed-supervision"),
+            classId: .supervision,
+            eligibility: .movable,
+            anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID("routed-supervision"))
+        )
+        let evidence = ChatLines.FeedEvidence([meta], enabled: true, pending: nil)
+        #expect(evidence.allows(routed, policy: policy))
+    }
 }
 
 extension ChatBackgroundRoundsTests {
@@ -3210,8 +3235,8 @@ struct ChatDispatchTimelinePropertyTests {
 
         let baseMatches: @Sendable (FeedItem.Kind, TimelineEntryClass) -> Bool = { kind, classId in
             switch (kind, classId) {
-            case (.routed, .settledDispatch), (.routed, .inboxAutoForward), (.task, .settledDispatch),
-                 (.plan, .settledDispatch), (.answered, .answeredReceipt):
+            case (.routed, .supervision), (.routed, .settledDispatch), (.routed, .inboxAutoForward),
+                 (.task, .settledDispatch), (.plan, .settledDispatch), (.answered, .answeredReceipt):
                 true
             default:
                 false
