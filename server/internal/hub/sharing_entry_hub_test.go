@@ -75,7 +75,6 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
-			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
 			store:   st,
 		}
@@ -122,7 +121,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 	}
 	const machine = "synthetic-entry-machine"
 	center.h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	center.h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}}
+	center.h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}})
 	route, err := centerStore.ShareRouting(ctx, centerID, machine, devicesOwner)
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +191,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 		return origin == entryOrigin && !dedicated
 	})
 
-	if got := center.h.devicesConfigFor(devicesOwner).SharePublicOrigin; got != entryOrigin {
+	if got := center.h.reg().ConfigForManager(devicesOwner).SharePublicOrigin; got != entryOrigin {
 		t.Fatalf("manager SharePublicOrigin = %q, want %q", got, entryOrigin)
 	}
 

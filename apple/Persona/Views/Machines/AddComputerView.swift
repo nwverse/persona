@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Machines › Add Computer (docs/assistant/onboarding.md 4.2「Your computers ↔ hub」, 5.3; docs/protocol/protocol.md「Computer pairing codes」「Computer trust」): a

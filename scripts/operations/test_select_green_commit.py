@@ -90,6 +90,7 @@ class SelectGreenCommitTests(unittest.TestCase):
             {"name": "server / Server build-windows-vet-5 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-windows-vet-6 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-tags (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-tags-darwin (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-modules-1 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-modules-2 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-modules-3 (no tests)", "status": "completed", "conclusion": "success"},

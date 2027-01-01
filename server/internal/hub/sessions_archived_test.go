@@ -18,7 +18,7 @@ import (
 func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Workstation"})
-	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(m.cfg.ID, m)
 
 	changedAt := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	src := &proto.ArchiveSource{

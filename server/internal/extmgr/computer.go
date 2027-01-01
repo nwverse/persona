@@ -321,19 +321,22 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
-	if name == "computer_run" && computerpersona.RunUnsupported(h.cua().backend()) {
-		return proto.TextResult("persona_native is selected and serves the semantic tree and typed batch DSL, not run_steps/run_script; switch Control Backend to cua or auto", true)
+	if name == "computer_run" && computerpersona.RunUnsupported(h.cua().backend()) && (a.Script != "" || len(a.Steps) == 0) {
+		return proto.TextResult(computerpersona.RunScriptRefusal(), true)
 	}
 	var reads *screenReads      // what this call read of the screen is read once (computer_reads.go)
 	if name == "computer_run" { // a fill's references: computer_secrets.go
 		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
 			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
 		}
-		refs, err := stepSecretRefs(a.Steps)
+		refs, err := computerpersona.StepSecretRefs(a.Steps)
 		if err != nil {
 			return proto.TextResult("Nothing was filled: "+err.Error(), true)
 		}
 		if len(refs) > 0 {
+			if computerpersona.RunUnsupported(h.cua().backend()) {
+				return proto.TextResult(computerpersona.SecretRefusal(), true)
+			}
 			var b struct {
 				Delay int `json:"delay_ms"`
 			}
@@ -344,9 +347,36 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		reads = newScreenReads(h, m)
 		ctx = reads.with(ctx)
 	}
+	var plan *computerpersona.WritePlan
+	native := false
+	if name == "computer_run" && len(a.Steps) > 0 && a.Script == "" {
+		configured := h.cua().backend()
+		decision := h.resolveBackend(m, "batch")
+		if configured == nodeproto.PersonaControlBackend {
+			if decision.FailClosed {
+				return proto.TextResult(decision.Reason, true)
+			}
+			p, err := computerpersona.PlanSteps(m.name(), a.App, a.PID, a.WindowID, a.Steps)
+			if err != nil {
+				return proto.TextResult(err.Error(), true)
+			}
+			plan, native = p, true
+		} else if configured == "auto" && decision.Backend == nodeproto.PersonaControlBackend && !decision.FailClosed {
+			p, err := computerpersona.PlanSteps(m.name(), a.App, a.PID, a.WindowID, a.Steps)
+			switch {
+			case err == nil:
+				plan, native = p, true
+			case computerpersona.CanFallback(err):
+			default:
+				return proto.TextResult(err.Error(), true)
+			}
+		}
+	}
 	session := cuaConversationLabel(sessionID)
-	lcu := h.callBackend(m, "") == "lcu"
-	if a.PID != 0 || a.WindowID != 0 {
+	lcu := !native && h.callBackend(m, "") == "lcu"
+	// Native pid/window targets are resolved authoritatively by the node control service, which enforces owner
+	// consistency and protected-app checks without requiring Cua Driver.
+	if !native && (a.PID != 0 || a.WindowID != 0) {
 		switch {
 		case lcu:
 			return proto.TextResult("pid and window_id are Cua Driver's: this machine's computer-use backend is LCU; name the app", true)
@@ -389,7 +419,19 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			}
 		}
 	case len(a.Steps) > 0:
-		if lcu {
+		if native {
+			tool = "run_steps"
+			in["steps"] = a.Steps
+			if plan.App() != "" {
+				in["app"] = plan.App()
+			}
+			if plan.PID() != 0 {
+				in["pid"] = plan.PID()
+			}
+			if plan.WindowID() != 0 {
+				in["window_id"] = plan.WindowID()
+			}
+		} else if lcu {
 			code, err := lcuconfirm.StepsJS(a.App, a.Steps)
 			if err != nil {
 				return proto.TextResult(err.Error(), true)
@@ -418,6 +460,9 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return proto.TextResult(protectedapps.UnreadableScript, true)
 	}
 	var known []protectedapps.App
+	if native {
+		known = []protectedapps.App{}
+	}
 	var lastLook *protectedapps.Look
 	// guard checks this call, or one of its steps alone, on the Mac as it is now (protectedapps.Look.Check). LCU asks
 	// before touching any app, and those questions are refused for these (computer_lcu.go): it only checks names here.
@@ -429,7 +474,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 				return proto.TextResult(refusedText(m.name(), "it would operate "+x.Name), true)
 			}
 		}
-	} else {
+	} else if !native {
 		guard = func(tool string, in map[string]any) protectedapps.Verdict {
 			raw, _ := json.Marshal(in)
 			look := h.protectedLook(ctx, m, nil)
@@ -486,8 +531,15 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if !lcu && a.ObserveDiff {
 		callMore = map[string]any{"diff": true}
 	}
-
-	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
+	if native {
+		res, err = computerpersona.RunWriteWithContext(ctx, func(callCtx context.Context, tool string, args map[string]any) (*proto.ComputerResult, error) {
+			var more map[string]any
+			if tool == "batch" {
+				more = callMore
+			}
+			return h.computerNativeCall(callCtx, m, session, sessionID, tool, args, more)
+		}, plan, a.Observe)
+	} else if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
 		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
 			reads.newEpoch() // the step before it ran: the screen may have changed
 			return guard("run_steps", map[string]any{"steps": []json.RawMessage{step}})
@@ -496,13 +548,20 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	} else {
 		res, err = h.computerCallMore(ctx, m, session, sessionID, tool, in, callMore)
 	}
+	var refused *proto.ToolResult
+	if native {
+		refused = computerpersona.Failure(res)
+	}
 	h.logf("[%s] computer_run for %s: %s, %v, %s", m.cfg.ID, convID(sessionID), computerLogWhat(tool, a.Script, a.Steps),
-		time.Since(start).Round(time.Millisecond), map[bool]string{true: "failed", false: "ok"}[err != nil || stopped != ""])
+		time.Since(start).Round(time.Millisecond), map[bool]string{true: "failed", false: "ok"}[err != nil || stopped != "" || refused != nil])
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
 	if stopped != "" {
 		return proto.TextResult(stopped, true)
+	}
+	if refused != nil {
+		return *refused
 	}
 	return computerResult(res)
 }
@@ -728,6 +787,24 @@ func (h *Manager) computerCallWith(ctx context.Context, m *Machine, session, con
 		if backend == "lcu" && strings.Contains(err.Error(), "is not a tool") {
 			return nil, errors.New(i18n.T(h.userLang(), "hub-computer.err_outdated_lcu"))
 		}
+		return nil, err
+	}
+	return &res, nil
+}
+
+// computerNativeCall runs one persona_native control operation through computer.call with the resolved native
+// backend, keeping the assistant's session/conversation envelope and optional visual-delta params.
+func (h *Manager) computerNativeCall(ctx context.Context, m *Machine, session, conversation, tool string, args, more map[string]any) (*proto.ComputerResult, error) {
+	var res proto.ComputerResult
+	s := h.cua()
+	params := map[string]any{
+		"session": session, "conversation": conversation, "tool": tool, "args": args,
+		"backend": nodeproto.PersonaControlBackend, "keep_awake": s.awake(), "click_sound": s.ClickSound,
+	}
+	for k, v := range more {
+		params[k] = v
+	}
+	if err := m.callBuiltin(ctx, "computer.call", params, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil

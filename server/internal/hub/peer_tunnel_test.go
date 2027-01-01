@@ -127,7 +127,6 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 		cfg:     cfg,
 		version: "test",
 		logger:  logger,
-		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
 		store:   opts.store,
 	})
@@ -520,7 +519,7 @@ func TestMeshLinkTunnelPinMismatchAndOpaqueRelay(t *testing.T) {
 
 	// Register a link computer on primary and generate a pairing link.
 	primary.h.cfg.Machines = []MachineConfig{{ID: "mac-sec", Name: "Mac Sec", Kind: kindLink}}
-	primary.h.addMachineLive(primary.h.cfg.Machines[0])
+	primary.h.reg().AddMachineLive(primary.h.cfg.Machines[0])
 	pairCode, err := primary.h.newPairCode(context.Background(), "mac-sec")
 	if err != nil {
 		t.Fatalf("newPairCode: %v", err)
@@ -1519,7 +1518,7 @@ func TestMeshLinkTunnelAvailabilityHardening(t *testing.T) {
 		const machineID = "mac-hardened"
 		const sessionID = "sess-hardened-01"
 		primary.h.cfg.Machines = []MachineConfig{{ID: machineID, Name: "Mac Hardened", Kind: kindLink}}
-		primary.h.addMachineLive(primary.h.cfg.Machines[0])
+		primary.h.reg().AddMachineLive(primary.h.cfg.Machines[0])
 		pairCode, err := primary.h.newPairCode(context.Background(), machineID)
 		if err != nil {
 			t.Fatalf("newPairCode: %v", err)

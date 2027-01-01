@@ -164,8 +164,7 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = tn.where.peer
 	m.info = tn.where.info
-	h.byID["m1"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("m1", m)
 	ctx := t.Context()
 	later := time.Now().Add(time.Hour)
 	for tok, dt := range map[string]db.DeviceToken{

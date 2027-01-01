@@ -90,7 +90,7 @@ func TestQueuedReportCannotBorrowWorkerBindingFromAssistant(t *testing.T) {
 	n, _ := testNode(t)
 	n.panes = boundPanes(map[string]string{"worker-pane": "real-worker"})
 	n.processes.Register("assistant", "", testProc(agentexec.ProcessStart{ID: "assistant", Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, PIDStart: procStartMark(os.Getpid())}))
-	if n.cliAgentCaller(queued) != "real-worker" {
+	if n.agentCallers().CLIAgentCaller(queued) != "real-worker" {
 		t.Fatal("fixture did not resolve forged binding")
 	}
 	if n.queuedReportCallerAllowed(queued) {

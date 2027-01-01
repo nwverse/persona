@@ -159,7 +159,7 @@ func init() {
 
 // takeFleetSessions keeps a machine's list as the manager reported it and sends it to the apps.
 func (h *Hub) takeFleetSessions(p assistantwire.FleetSessions) {
-	if m := h.localMachine(string(p.MachineID)); m != nil {
+	if m := h.reg().MachineByID(string(p.MachineID)); m != nil {
 		h.takeFleetSessionsFrom(m, p, nil)
 	}
 }
@@ -255,7 +255,7 @@ func (h *Hub) decorated(m *Machine) []proto.Session {
 
 // stampSessions puts on each of m's sessions the manager it belongs to: its machine's (ownership.go).
 func (h *Hub) stampSessions(m *Machine, list []proto.Session) {
-	owner := h.machineOwner(m.cfg.ID)
+	owner := h.reg().MachineOwner(m.cfg.ID)
 	for i := range list {
 		list[i].Manager = owner
 	}
@@ -280,7 +280,7 @@ func stamped(list []proto.Session, manager string) []proto.Session {
 func (h *Hub) decoratedSession(m *Machine, sid string) (proto.Session, bool) {
 	s, ok := m.session(sid)
 	if ok {
-		s.Manager = h.machineOwner(m.cfg.ID)
+		s.Manager = h.reg().MachineOwner(m.cfg.ID)
 	}
 	return s, ok
 }
@@ -362,7 +362,7 @@ func (h *Hub) waitInteraction(ctx context.Context, ix proto.Interaction) (proto.
 		ctx, cancel = context.WithDeadline(ctx, ix.ExpiresAt.Add(httpauth.CardAnswerGrace))
 		defer cancel()
 	}
-	r, err := callAssistantAsIs(ctx, h.asstOf(h.machineOwner(ix.MachineID)), assistantwire.FleetAskMethod,
+	r, err := callAssistantAsIs(ctx, h.asstOf(h.reg().MachineOwner(ix.MachineID)), assistantwire.FleetAskMethod,
 		assistantwire.FleetAskParams{Interaction: ix})
 	if err != nil {
 		h.logf("[%s] ask %s: %v", ix.MachineID, ix.ToolName, err)
@@ -594,7 +594,7 @@ func (h *Hub) mutesFor(id string, m assistantwire.FleetMutes) assistantwire.Flee
 		}
 		out := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if mid, _, _ := strings.Cut(k, "/"); h.machineOwner(mid) == id {
+			if mid, _, _ := strings.Cut(k, "/"); h.reg().MachineOwner(mid) == id {
 				out = append(out, k)
 			}
 		}
@@ -691,7 +691,7 @@ func (h *Hub) pinsFor(id string, p assistantwire.FleetPins) assistantwire.FleetP
 		}
 		out := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if mid, _, _ := strings.Cut(k, "/"); h.machineOwner(mid) == id {
+			if mid, _, _ := strings.Cut(k, "/"); h.reg().MachineOwner(mid) == id {
 				out = append(out, k)
 			}
 		}
@@ -756,7 +756,7 @@ func (h *Hub) deletedSessionsFor(id string, d assistantwire.FleetDeletedSessions
 	}
 	out := make([]assistantwire.DeletedSession, 0, len(d.Deleted.Sessions))
 	for _, entry := range d.Deleted.Sessions {
-		if h.machineOwner(string(entry.MachineID)) == id {
+		if h.reg().MachineOwner(string(entry.MachineID)) == id {
 			out = append(out, entry)
 		}
 	}
@@ -782,7 +782,7 @@ func (h *Hub) deletedSessionsEvent() (assistantwire.FleetDeletedSessions, bool) 
 		return assistantwire.FleetDeletedSessions{}, false
 	}
 	var slashMachines []string
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if strings.Contains(m.cfg.ID, "/") {
 			slashMachines = append(slashMachines, m.cfg.ID)
 		}
@@ -982,9 +982,9 @@ func (h *Hub) mutedPushRef(owner, machineID, sessionID string) bool {
 			return true
 		}
 	}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		s, ok := m.session(sessionID)
-		if !ok || h.machineOwner(m.cfg.ID) != owner {
+		if !ok || h.reg().MachineOwner(m.cfg.ID) != owner {
 			continue
 		}
 		if h.mutedAs(m.cfg.ID, sessionID, s.SpaceName) {

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The Inbox's section bar (#9053, docs/assistant/inbox.md "Section bar"): one row of choices at the top of the list,
 /// Needs You · In Progress · FYI · Collapsed · Done · All, so FYI, Collapsed (#21821) and Done are a tap away instead of

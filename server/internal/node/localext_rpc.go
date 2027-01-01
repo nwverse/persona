@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -32,12 +33,12 @@ func init() {
 
 // deliveryCheckout is this computer's path guard for a task checkout: the real path, or a refusal with its own code.
 func (n *Node) deliveryCheckout(path string) (string, error) {
-	dir, err := n.realPath(path)
+	dir, err := n.pathGuard().RealPath(path)
 	if err == nil {
-		err = n.offLimitsResolved(dir)
+		err = n.pathGuard().OffLimitsResolved(dir)
 	}
 	if err != nil {
-		return "", sessionexec.DeliveryCheckoutRefusal(err, localpath.ErrOffLimits, errICloud)
+		return "", sessionexec.DeliveryCheckoutRefusal(err, localpath.ErrOffLimits, pathgate.ErrICloud)
 	}
 	return dir, nil
 }

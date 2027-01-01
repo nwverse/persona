@@ -11,6 +11,11 @@ extension EnvironmentValues {
     /// Observed only by small scoped modifiers (`ShellRailDrawerFade`, `DuoFoldedCodexRailOverlay`,
     /// `DuoFoldedCodexPageOverlay`) so parent pages never redraw while dragging (P5).
     @Entry var duoFoldedCodexDrawer: AssistantDrawer? = nil
+
+    /// Top padding applied by `AssistantDrawerLayout` above `page` while the folded Duo Codex overlay
+    /// is active, so closed-state vertical rail controls inside `page` align pixel-for-pixel with
+    /// `DuoFoldedCodexRailOverlay` without reading global window frames (P7).
+    @Entry var duoFoldedCodexTopPad: CGFloat = 0
 }
 
 /// Posture gate and geometry contract for the Codex-style full-screen frosted overlay drawer and

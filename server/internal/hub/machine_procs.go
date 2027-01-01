@@ -52,9 +52,9 @@ func (h *Hub) machineOpsDeps() httpauth.MachineOpsDeps {
 		},
 		Logf:              h.logf,
 		CallBus:           h.callBus,
-		MachineList:       h.machineList,
+		MachineList:       h.reg().MachineList,
 		ExtensionManager:  extensionManager,
-		MachineOwner:      h.machineOwner,
+		MachineOwner:      h.reg().MachineOwner,
 		RequestLang:       h.requestLang,
 		LocalizedMachines: localizedMachines,
 	}

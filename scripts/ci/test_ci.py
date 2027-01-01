@@ -1728,7 +1728,8 @@ ci_run_step() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(build_rows[:4], compile_rows)
         labels = [row[0] for row in build_rows]
-        for required in ("Server programs with build-tags.txt", "Tunnel tests with build-tags.txt",
+        for required in ("Server programs with build-tags.txt", "Server programs with build-tags.txt (darwin/arm64)",
+                         "Tunnel tests with build-tags.txt",
                          "Core-only hub smoke", "Builds without each module", "Extension schema and SDK bundle",
                          "Go SDK tests", "Sample extension tests", "Core-only sample extension",
                          "Scheduled job sample"):

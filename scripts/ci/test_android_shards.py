@@ -28,9 +28,14 @@ def expected_tasks(source, android_root=None):
     unit_tests = []
     for project in projects:
         if project == ":app":
-            # :app splits Debug (complementary Shots/Core shards) and Release (enabled via -Ppersona.releaseUnitTests=true)
-            # across test-app-debug-shots, test-app-debug-core, and test-app-release so all run in parallel (#52100).
-            unit_tests.extend([":app:testDebugUnitTestShots", ":app:testDebugUnitTestCore", ":app:testReleaseUnitTest"])
+            # :app splits Debug and Release (enabled via -Ppersona.releaseUnitTests=true) into complementary
+            # Shots/Core shards across test-app-debug-{shots,core} and test-app-release-{shots,core} (#52100, #52195).
+            unit_tests.extend([
+                ":app:testDebugUnitTestShots",
+                ":app:testDebugUnitTestCore",
+                ":app:testReleaseUnitTestShots",
+                ":app:testReleaseUnitTestCore",
+            ])
         elif project in (":feature:chat", ":feature:settings", ":feature:assistant"):
             # Heavy Robolectric feature suites split across two complementary, cacheable Test tasks
             # (include vs exclude **/*Shots*.class) so both halves run in parallel (#51464, #52100).
@@ -45,7 +50,7 @@ def expected_tasks(source, android_root=None):
 
 
 class ShardTests(unittest.TestCase):
-    def test_twenty_nine_lanes_run_every_test_lint_and_build_task_disjointly(self):
+    def test_thirty_lanes_run_every_test_lint_and_build_task_disjointly(self):
         synthetic = (
             'include(":app", ":core:hub", ":core:new", ":feature:chat", ":feature:settings", '
             '":feature:agents", ":feature:assistant", ":feature:a", ":feature:b", '
@@ -62,7 +67,7 @@ class ShardTests(unittest.TestCase):
         projects = shards.modules(SETTINGS)
         lintable = shards.lintable_modules(projects, ANDROID_ROOT)
         lanes = {lane: shards.tasks(SETTINGS, lane, android_root=ANDROID_ROOT) for lane in CI_LANES}
-        self.assertEqual(len(lanes), 29)
+        self.assertEqual(len(lanes), 30)
         for task in expected_tasks(SETTINGS, android_root=ANDROID_ROOT):
             self.assertEqual(sum(task in selected for selected in lanes.values()), 1, task)
         special_empty = (
@@ -99,7 +104,8 @@ class ShardTests(unittest.TestCase):
         self.assertIn(":module:voice:test", lanes["test-modules"])  # The modules' own tests (#13433).
         self.assertEqual(lanes["test-app-debug-shots"], [":app:testDebugUnitTestShots"])
         self.assertEqual(lanes["test-app-debug-core"], [":app:testDebugUnitTestCore"])
-        self.assertEqual(lanes["test-app-release"], [":app:testReleaseUnitTest"])
+        self.assertEqual(lanes["test-app-release-shots"], [":app:testReleaseUnitTestShots"])
+        self.assertEqual(lanes["test-app-release-core"], [":app:testReleaseUnitTestCore"])
         self.assertIn(":spacepro:test", lanes["test-platform-spacepro"])
         self.assertIn(":platform:notify:test", lanes["test-platform-spacepro"])
 
@@ -141,7 +147,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(shards.tasks(source, "test-modules"), [":module:new:test"])
         self.assertEqual(shards.tasks(source, "test-app-debug-shots"), [":app:testDebugUnitTestShots"])
         self.assertEqual(shards.tasks(source, "test-app-debug-core"), [":app:testDebugUnitTestCore"])
-        self.assertEqual(shards.tasks(source, "test-app-release"), [":app:testReleaseUnitTest"])
+        self.assertEqual(shards.tasks(source, "test-app-release-shots"), [":app:testReleaseUnitTestShots"])
+        self.assertEqual(shards.tasks(source, "test-app-release-core"), [":app:testReleaseUnitTestCore"])
         self.assertEqual(shards.tasks(source, "test-platform-spacepro"), [":core:test", ":new:test", ":platform:new:test"])
         self.assertEqual(shards.tasks(source, "core-alone-test-shots"), [])
         self.assertEqual(shards.tasks(source, "core-alone-test-core"), [])
@@ -216,7 +223,7 @@ class ShardTests(unittest.TestCase):
         self.assertIn("matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro'", workflow)
         self.assertIn("spacepro-v2", workflow)
         self.assertIn("-gradle-deps-v2-", workflow)
-        self.assertIn("max-parallel: 29", workflow)
+        self.assertIn("max-parallel: 30", workflow)
         self.assertIn("ANDROID_CI_TEST_FORK_EVERY:", workflow)
         self.assertIn("ANDROID_CI_TEST_MAX_HEAP:", workflow)
         self.assertIn("ANDROID_CI_TEST_JVM_CPUS:", workflow)
@@ -464,6 +471,7 @@ class ShellLaneTests(unittest.TestCase):
             "test-feature-settings-shots", "test-feature-settings-core",
             "test-feature-assistant-shots", "test-feature-assistant-core",
             "test-app-debug-shots", "test-app-debug-core",
+            "test-app-release-shots", "test-app-release-core",
             "core-alone-test-shots", "core-alone-test-core", "core-alone-lint",
         ):
             with self.subTest(lane=lane):
@@ -544,7 +552,7 @@ class ShellLaneTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(any(f"-PpersonaBuildCommit={sha}" in call for call in self.calls()))
         # Non-APK lint/test lanes default to unknown so :app remote Gradle Build Cache keys stay commit-invariant.
-        for lane in ("lint-app", "core-alone-lint", "test-app-debug-shots", "test-app-debug-core", "test-app-release", "core-alone-test-shots", "core-alone-test-core"):
+        for lane in ("lint-app", "core-alone-lint", "test-app-debug-shots", "test-app-debug-core", "test-app-release-shots", "test-app-release-core", "core-alone-test-shots", "core-alone-test-core"):
             with self.subTest(non_apk_lane=lane):
                 result = self.run_lane("--lane", lane)
                 self.assertEqual(result.returncode, 0, result.stderr)

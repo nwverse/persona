@@ -572,15 +572,15 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	pid := worker.Process.Pid
 	report(t, plain, map[string]int{other: pid})
 	report(t, host, map[string]int{other: pid, "unlisted-assistant": pid})
-	if roots := n.assistantRoots(); len(roots) != 0 {
+	if roots := n.assistantCallers().AssistantRoots(); len(roots) != 0 {
 		t.Fatalf("accepted PID without assistant capability or ownership: %v", roots)
 	}
 	report(t, host, map[string]int{chat: pid})
-	if got := n.assistantRoots()[pid]; got != chat {
+	if got := n.assistantCallers().AssistantRoots()[pid]; got != chat {
 		t.Fatalf("worker authorized as %q, want %q", got, chat)
 	}
 	report(t, host, map[string]int{})
-	if got := n.assistantRoots()[pid]; got != "" {
+	if got := n.assistantCallers().AssistantRoots()[pid]; got != "" {
 		t.Fatalf("omitted worker still authorized as %q", got)
 	}
 	t.Run("hub reconnect", func(t *testing.T) {
@@ -598,11 +598,11 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 		if _, _, ok := reconnected.runtimes.rowOf(chat); !ok {
 			t.Fatal("assistant row did not survive hub reconnect")
 		}
-		if got := reconnected.assistantRoots()[pid]; got != "" {
+		if got := reconnected.assistantCallers().AssistantRoots()[pid]; got != "" {
 			t.Fatalf("former worker still authorized after hub reconnect as %q", got)
 		}
 		report(t, host, map[string]int{chat: pid})
-		if got := reconnected.assistantRoots()[pid]; got != chat {
+		if got := reconnected.assistantCallers().AssistantRoots()[pid]; got != chat {
 			t.Fatalf("fresh snapshot authorized worker as %q, want %q", got, chat)
 		}
 	})
@@ -610,7 +610,7 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	if err := host.conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "disconnected worker cleared", func() bool { return n.assistantRoots()[pid] == "" })
+	waitFor(t, "disconnected worker cleared", func() bool { return n.assistantCallers().AssistantRoots()[pid] == "" })
 }
 
 func TestRuntimeAgentToolsRequireOwnedSessions(t *testing.T) {

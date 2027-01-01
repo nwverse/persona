@@ -27,7 +27,7 @@ func (h *Hub) sessionAccess() httpauth.SessionAccess {
 func (h *Hub) privateSessions() sessioncache.PrivateSessions[Machine] {
 	access := h.sessionAccess()
 	return sessioncache.PrivateSessions[Machine]{Restricted: access.Restricted, HideSpaces: access.HideSpaces,
-		Machine: h.localMachine, ID: func(m *Machine) string { return m.cfg.ID }, Session: (*Machine).session, Deletions: h.deletions, History: h.historyReads.Readable,
+		Machine: h.reg().MachineByID, ID: func(m *Machine) string { return m.cfg.ID }, Session: (*Machine).session, Deletions: h.deletions, History: h.historyReads.Readable,
 		ResumeCheck: func(m *Machine) bool { return m.announces(nodeproto.ResumeOutsideHealth) }, HadList: (*Machine).hadList, Reported: (*Machine).nodeReported}
 }
 
@@ -59,7 +59,7 @@ func (h *Hub) ownerExtension(r *http.Request) bool {
 
 // extensionSessionSpace reports whether machine lists conversation sid and whether it runs in a space.
 func (h *Hub) extensionSessionSpace(machine, sid string) (listed, inSpace bool) {
-	m := h.localMachine(machine)
+	m := h.reg().MachineByID(machine)
 	if m == nil {
 		return false, false
 	}
@@ -88,8 +88,8 @@ func (h *Hub) toldTo(r *http.Request) *extsocket.ToldView {
 type toldHost struct{ h *Hub }
 
 func (t toldHost) Owner(machine string) (string, bool) {
-	m := t.h.localMachine(machine)
-	return t.h.machineOwner(machine), m != nil && m.cfg.ID == machine
+	m := t.h.reg().MachineByID(machine)
+	return t.h.reg().MachineOwner(machine), m != nil && m.cfg.ID == machine
 }
 
 func (t toldHost) Current(manager string, conn *byte) bool {
@@ -97,7 +97,7 @@ func (t toldHost) Current(manager string, conn *byte) bool {
 }
 
 func (t toldHost) Rows(machine string) []proto.Session {
-	if m := t.h.localMachine(machine); m != nil {
+	if m := t.h.reg().MachineByID(machine); m != nil {
 		return m.keptSessions()
 	}
 	return nil
@@ -129,7 +129,7 @@ func (t toldHost) SendSessions(machine string) {
 	h := t.h
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
-	if m := h.localMachine(machine); m != nil && h.listCache.Enabled() {
+	if m := h.reg().MachineByID(machine); m != nil && h.listCache.Enabled() {
 		h.reindexLocked(m)
 	}
 	rows, sent := h.sessionsSent[machine]

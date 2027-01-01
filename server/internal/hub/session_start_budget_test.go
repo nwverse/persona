@@ -72,7 +72,7 @@ func TestSessionStartBudgetMatchesNodeStartup(t *testing.T) {
 				}
 				return map[string]any{"session": proto.Session{SessionID: "created"}}, nil
 			})
-			h.byID["machine"].cfg.Launchers = []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: launcher}, AgentType: tc.configured}}
+			h.reg().MachineByID("machine").cfg.Launchers = []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: launcher}, AgentType: tc.configured}}
 			fields := map[string]any{
 				"machine_id": "machine", "cwd": "/code", "launcher": launcher, "tab_name": "test",
 				"async": tc.async,
@@ -159,7 +159,7 @@ func TestSessionStartUsesManagerResolvedBudget(t *testing.T) {
 				startReceiptNode(t, h, func(context.Context, json.RawMessage) (any, error) {
 					return map[string]any{"session": proto.Session{SessionID: "created"}}, nil
 				})
-				m := h.byID["machine"]
+				m := h.reg().MachineByID("machine")
 				if launcher == "configured-codex" {
 					m.cfg.Launchers = []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: launcher}, AgentType: "codex"}}
 				}
@@ -243,11 +243,11 @@ func TestSessionStartResolvedSyncKeepsLocalNameAndCompletion(t *testing.T) {
 			startReceiptNode(t, h, func(context.Context, json.RawMessage) (any, error) {
 				return map[string]any{"session": proto.Session{SessionID: "created", SpaceKind: "herdr", SlotID: "w1:t1", SlotName: "hello"}}, nil
 			})
-			m := h.byID["machine"]
+			m := h.reg().MachineByID("machine")
 			m.owner = "m-budget"
 			h.cfg.Machines = []MachineConfig{m.cfg}
-			_, _ = h.devices.owners.Restore(context.Background(), nil, false, nil)
-			_ = h.devices.owners.Transfer(context.Background(), nil, m.cfg.ID, m.owner, "")
+
+			h.restoreOwner(m.cfg.ID, m.owner)
 			m.cfg.Launchers = []assistantwire.ConfiguredLauncher{
 				{Launcher: proto.Launcher{Name: "old"}, AgentType: "claude"},
 				{Launcher: proto.Launcher{Name: "resolved"}, AgentType: "codex"},

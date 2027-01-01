@@ -269,7 +269,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
-	catalog := n.launchCatalog(startCtx, id, cwd, round.toolSet, isGuest, !isGuest && !visitor && !execution.TurnResumeToolsDisabled)
+	catalog := n.catalog().Launch(startCtx, id, cwd, round.toolSet, isGuest, !isGuest && !visitor && !execution.TurnResumeToolsDisabled)
 	guest := isGuest // a guest, a meeting's room too (assistant/guest)
 	isolated := guest || visitor
 	var writePolicy proto.AssistantWriteBoundary
@@ -311,7 +311,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
 	}
-	compaction.direct = nodekit.DirectRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !isolated && !router && round.toolSet == "" && n.preparedPrompt(cwd).direct
+	compaction.direct = nodekit.DirectRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !isolated && !router && round.toolSet == "" && n.preparations.Direct(cwd)
 	if hooks == "" && n.launcherConfig(startCtx).LauncherOwnSettings(startCtx, launcher) != "" {
 		compaction.ownSettings = ""
 	}

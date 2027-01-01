@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { until } from '../../runtime-sdk/testing/fake-node.js'
 import { GrokAcp } from '../lib/acp.js'
 
 const SCRIPT = `
@@ -384,3 +385,27 @@ test('seeded interleaving: initialize failures (sync write error, unwritable std
 
 
 
+
+test('a fast ACP response cannot acknowledge a pending or failed pipe write', async (t) => {
+  const acp = new GrokAcp({ bin: process.execPath, args: ['-e', SCRIPT] })
+  t.after(() => acp.stop())
+  for (const fail of [false, true]) {
+    await acp.ready()
+    const stdin = acp.child.stdin
+    const write = stdin.write.bind(stdin)
+    let finish, acknowledged = false
+    stdin.write = (payload, callback) => {
+      finish = callback
+      return write(payload)
+    }
+    const result = acp.raw('echo', { value: 42 }, 5000, () => { acknowledged = true })
+    const id = acp.nextId
+    await until('reply buffered before write confirmation', () => acp.pending.get(id)?.reply)
+    assert.equal(acknowledged, false)
+    finish(fail ? new Error('pipe failure') : undefined)
+    if (fail) await assert.rejects(result, /pipe failure/)
+    else assert.deepEqual(await result, { value: 42 })
+    assert.equal(acknowledged, !fail)
+    assert.equal(acp.pending.size, 0)
+  }
+})

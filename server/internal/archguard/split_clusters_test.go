@@ -78,7 +78,7 @@ var movedClusters = []struct {
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
 	// (guest-only exact memory-file selection), plus the node root's clearest-boundary skill/memory/MCP/plugin pure
-	// cores. mcp_tools_changes.go, local_routes.go and tool_visibility.go stay as root wiring. Probe is in
+	// cores. mcp_tools_changes.go and local_routes.go stay as root wiring. Probe is in
 	// autoScanNameSkip because the root still declares its own launcher Probe type in launcherprobe.go (an unrelated
 	// family probe); the catalog Probe moved to localext.
 	{"node", "node/localext", nil, nil},
@@ -247,6 +247,8 @@ var movedClusters = []struct {
 	// card's commands and the 1Password CLI gate, with all their state. The root keeps secrets_rpc.go, which hands over
 	// the requests, whether the node is resident and what it knows of a launcher.
 	{"node", "node/secgate/secrets", []string{"op_gate", "secretenv", "secretrun", "secret_fill"}, nil},
+	{"node", "node/secgate/paths", []string{"pathguard", "writeguard"}, nil},
+	{"node", "node/secgate/tools", []string{"clicall", "tool_visibility"}, nil},
 	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
 	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
 	// node/computerport BrowserBridge. The root keeps browser_bridge.go (the bridge lookup plus the machine-wide

@@ -435,9 +435,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "inbox_suggest":
 		return s.toolInboxSuggest(ctx, self, args)
 	case "inbox_folders":
-		return s.toolInboxFolders(ctx, args) // inbox_folders.go
+		return s.inboxOrganizer().ToolFolders(ctx, args)
 	case "inbox_move":
-		return s.toolInboxMove(ctx, args)
+		return s.inboxOrganizer().ToolMove(ctx, args)
 	case "inbox_post":
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("inbox_post is not available to a dashboard routine; update the dashboard with page patch instead")
@@ -1265,7 +1265,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		intent.TodoID = targetTodo.ID
-		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.autonomousOrchestration(ctx)); err != nil {
+		if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
 		}
 		if err := s.checkDispatchReuseForStart(ctx, self, intent, origin.Request); err != nil {
@@ -1539,7 +1539,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if swapped != "" {
 			note = " Note: " + swapped + "." + note
 		}
-		if repoDupWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(sctx, []PlanTask{intent}, s.autonomousOrchestration(sctx)); err != nil {
+		// Identity for the late start check uses only a title the caller actually resolved (the target to-do);
+		// a title model-derived from the prompt stays empty and is hint-only. Cwd is still the original directory,
+		// before the optional new-worktree switch below.
+		if targetTodo.ID != "" {
+			intent.Title = targetTodo.Title
+		}
+		intent.Machine, intent.Cwd = am.ID, a.Cwd
+		if repoDupWarnings, err := s.checkPlanRepositoryDuplicateWarnings(sctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
 		} else if len(repoDupWarnings) > 0 {
 			note = " " + strings.Join(repoDupWarnings, " ") + note

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaAppCore
+import PersonaWire
 
 private extension HubLink {
     /// Take the API snapshot after capability discovery. Otherwise a complete query can fall back

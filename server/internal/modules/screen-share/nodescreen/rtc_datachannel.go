@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
-// The remote browser preview DataChannel protocol (RFC #51948 Track B, slice B2.2). The node accepts two ordered
+// The remote browser preview DataChannel protocol (RFC #51948 Track B). The node accepts two ordered
 // DataChannels from the viewer peer: "input" for pointer/key/text events and "control" for navigation, viewport,
 // select/dialog and transport control events. Messages may be JSON text frames (same schema as the preview stream's
 // web-to-node messages) or versioned binary frames carrying the same typed JSON payload. Every frame is bounded and
@@ -164,7 +164,7 @@ func encodeRTCDataChannelBinary(ev nodeproto.PreviewInputEvent) ([]byte, error) 
 
 // dispatchRTCDataChannelEvent hands one validated event to the node core's preview tab bridge. The bridge is the
 // only delivery path: the module never imports preview/local and never touches a preview tab directly.
-func dispatchRTCDataChannelEvent(bridge screenport.PreviewInputBridge, session, tab string, ev nodeproto.PreviewInputEvent) error {
+func dispatchRTCDataChannelEvent(bridge screenport.PreviewInputBridge, session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, ev nodeproto.PreviewInputEvent) error {
 	if bridge == nil {
 		return errors.New("preview input bridge is unavailable")
 	}
@@ -278,7 +278,7 @@ func validatePreviewInputEvent(ev nodeproto.PreviewInputEvent) error {
 			return errors.New("resize dpr is out of range")
 		}
 	case "degrade":
-		if !validPreviewRTCFallbackReason(ev.Reason) {
+		if !ev.Reason.Valid() {
 			return fmt.Errorf("unknown fallback reason %q", ev.Reason)
 		}
 		if len(ev.Detail) > rtcMaxEventDetailBytes {
@@ -329,15 +329,6 @@ func printableUTF8(value string) bool {
 		}
 	}
 	return true
-}
-
-func validPreviewRTCFallbackReason(reason string) bool {
-	switch reason {
-	case nodeproto.PreviewRTCFallbackCapabilityAbsent, nodeproto.PreviewRTCFallbackICETimeout,
-		nodeproto.PreviewRTCFallbackError, nodeproto.PreviewRTCFallbackUnsupported:
-		return true
-	}
-	return false
 }
 
 func rtcEventTagForKind(kind nodeproto.PreviewInputEventKind) (byte, bool) {

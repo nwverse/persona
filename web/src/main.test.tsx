@@ -94,6 +94,7 @@ afterEach(async () => {
   root = undefined;
   finishDiagnostics = undefined;
   finishCatalog = undefined;
+  vi.doUnmock("react-dom");
   vi.doUnmock("./App");
   vi.doUnmock("./lib/error-reports-start");
   for (const [type, listener] of listen.mock.calls) window.removeEventListener(type, listener);
@@ -147,6 +148,17 @@ it("keeps recovery in place when the catalog fails before the shell commits", as
   vi.stubGlobal("__personaBootProgress", progress);
   vi.stubGlobal("__personaBootReport", report);
 
+  const flushed = vi.fn();
+  vi.doMock("react-dom", async (load) => {
+    const dom = await load<typeof import("react-dom")>();
+    return { ...dom, flushSync(run: () => void) {
+      const unmount = vi.spyOn(root!, "unmount");
+      dom.flushSync(run);
+      expect(unmount).toHaveBeenCalledOnce();
+      flushed();
+    } };
+  });
+
   // Hold the first React commit until the rejected import has handed the DOM to recovery.
   const selector = '#root [data-startup-fallback="1"]';
   let fallback: Element | null = null;
@@ -155,6 +167,7 @@ it("keeps recovery in place when the catalog fails before the shell commits", as
     fallback = document.querySelector(selector);
     expect(fallback).not.toBeNull();
   });
+  expect(flushed).toHaveBeenCalledBefore(report);
   expect(report).toHaveBeenCalledWith("boot_error", String(failure), "", false);
   expect(progress).not.toHaveBeenCalledWith("react-shell");
   expect(document.querySelector(selector)).toBe(fallback);

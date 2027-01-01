@@ -396,8 +396,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	m := readOnlyFakeNode(t, time.Now().UTC())
 	m.hub = h
 	m.sessions = []proto.Session{{MachineID: "m1", SessionID: "s1", Title: "Public", Status: proto.StatusIdle, Cwd: "/work"}}
-	h.machines = []*Machine{m}
-	h.byID["m1"] = m
+	h.reg().SetRosterMachine("m1", m)
 	// Advertise a third-party extension prefix and a migratable prefix to verify h.auth blocks them before extensionAPIs.
 	h.keepExtReport("extmgr", &extwire.Report{
 		APIs: []extwire.APIPrefix{{Prefix: "acme-ext"}, {Prefix: "lark"}},
@@ -644,8 +643,7 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 		{MachineID: "m1", SessionID: "s1", Title: "Public Chat", Status: proto.StatusIdle, Cwd: "/work/project"},
 		{MachineID: "m1", SessionID: "sh", Title: "Health Private Chat", Status: proto.StatusIdle, Cwd: "/home/me/.persona/health", Space: "health"},
 	}
-	h.machines = []*Machine{m}
-	h.byID["m1"] = m
+	h.reg().SetRosterMachine("m1", m)
 
 	replacePending(h, "", []proto.Interaction{
 		{ID: "ix_ok", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},

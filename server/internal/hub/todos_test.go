@@ -95,7 +95,7 @@ func plainTodo(t *testing.T, h *Hub, title string) Todo {
 // task from then on.
 func taskIn(t *testing.T, h *Hub, conv string) Todo {
 	t.Helper()
-	if h.byID["box"] == nil {
+	if h.reg().MachineByID("box") == nil {
 		connectTaskNode(t, h, "box")
 	}
 	if _, err := taskPlan(h, conv, planArgs(true)); err != nil {
@@ -323,7 +323,7 @@ func TestAcceptedOperationLinksTodoAfterCallerDisconnects(t *testing.T) {
 				}
 				request = httptest.NewRequest("POST", "/api/v1/sessions/machine/s1/messages", strings.NewReader(body)).WithContext(ctx)
 				request.SetPathValue("sid", "s1")
-				h.sendMessage(recorder, request, h.byID["machine"])
+				h.sendMessage(recorder, request, h.reg().MachineByID("machine"))
 			}
 			if !errors.Is(ctx.Err(), context.Canceled) {
 				t.Fatal("caller did not disconnect")
@@ -530,9 +530,9 @@ func TestHandoffCarriesDecisions(t *testing.T) {
 // answers session.send only, and sees no parameters).
 func capturingNode(t *testing.T, h *Hub, id string, answer func(method string, params json.RawMessage) any) *Machine {
 	t.Helper()
-	h.fleet.mu.Lock()
-	m := h.byID[id]
-	h.fleet.mu.Unlock()
+
+	m := h.reg().MachineByID(id)
+
 	if m == nil {
 		m = newMachine(h, MachineConfig{ID: id, Name: id})
 		registerMachine(h, m)
@@ -557,7 +557,7 @@ func capturingNode(t *testing.T, h *Hub, id string, answer func(method string, p
 func TestRouteToClosedTaskAgent(t *testing.T) {
 	h, tn := newTaskHub(t)
 	todo := startedTask(t, h)
-	h.byID["box"].setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline,
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline,
 		StartedByPersona: true, UpdatedAt: time.Now().Add(-time.Hour), LastText: "做完了"}})
 	if w := hubCall(h, "PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`); w.Code != http.StatusOK {
 		t.Fatalf("done: %d %s", w.Code, w.Body)

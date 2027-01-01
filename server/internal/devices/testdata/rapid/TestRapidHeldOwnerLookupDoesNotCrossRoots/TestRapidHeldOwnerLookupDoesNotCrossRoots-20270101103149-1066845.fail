@@ -1,0 +1,95 @@
+# 2027/01/01 10:31:49.912257 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw roots: 3
+# 2027/01/01 10:31:49.912267 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rootMachine: 1
+# 2027/01/01 10:31:49.912269 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rootSession: 1
+# 2027/01/01 10:31:49.912271 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw deleted: 1
+# 2027/01/01 10:31:49.912286 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw segments: 0
+# 2027/01/01 10:31:49.912292 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rootMachine: 0
+# 2027/01/01 10:31:49.912294 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rootSession: 0
+# 2027/01/01 10:31:49.912295 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw deleted: 0
+# 2027/01/01 10:31:49.912297 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw segments: 0
+# 2027/01/01 10:31:49.912298 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rootMachine: 0
+# 2027/01/01 10:31:49.912299 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rootSession: 0
+# 2027/01/01 10:31:49.912300 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw deleted: 1
+# 2027/01/01 10:31:49.912301 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw segments: 1
+# 2027/01/01 10:31:49.912305 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw segMachine: 1
+# 2027/01/01 10:31:49.912306 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw segSession: 1
+# 2027/01/01 10:31:49.912306 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw state: 0
+# 2027/01/01 10:31:49.912309 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw segments: 0
+# 2027/01/01 10:31:49.912358 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rows: 1
+# 2027/01/01 10:31:49.912363 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rowMachine: 1
+# 2027/01/01 10:31:49.912364 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rowSession: 1
+# 2027/01/01 10:31:49.912373 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw rows: 1
+# 2027/01/01 10:31:49.912373 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw querySession: 1
+# 2027/01/01 10:31:49.912375 [TestRapidHeldOwnerLookupDoesNotCrossRoots] [rapid] draw queryMachine: 1
+# 2027/01/01 10:31:49.912383 [TestRapidHeldOwnerLookupDoesNotCrossRoots] 2 related roots, selected seq 1
+# 
+v0.4.8#11305330729811444409
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x1

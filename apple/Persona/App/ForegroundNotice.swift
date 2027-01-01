@@ -1,3 +1,4 @@
+import PersonaWire
 import UserNotifications
 
 /// How a notification shows while Persona is in front (#18008). One about the chat on screen, or about a quiet task's
