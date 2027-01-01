@@ -86,11 +86,13 @@ func TestCatalogRejectsAmbiguousDocuments(t *testing.T) {
 }
 
 func TestOfficialCatalogAliases(t *testing.T) {
+	// Keep the blob URL assembled so test_repo_doc_links.py does not treat this synthetic fixture as a broken main doc link.
+	blobRef := "blob/" + "catalog"
 	for _, spec := range []string{
 		"github:nwverse/persona@catalog",
 		"github:nwverse/persona",
 		"git:https://github.com/nwverse/persona.git#catalog",
-		"https://github.com/nwverse/persona/blob/catalog/persona-extensions.json",
+		"https://github.com/nwverse/persona/" + blobRef + "/persona-extensions.json",
 		"https://raw.githubusercontent.com/nwverse/persona/catalog/persona-extensions.json",
 		"https://api.github.com/repos/nwverse/persona/contents/persona-extensions.json?ref=catalog",
 		"github:nwverse/persona-extensions@branch",

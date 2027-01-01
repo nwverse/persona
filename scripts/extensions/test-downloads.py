@@ -292,7 +292,7 @@ class DownloadTests(unittest.TestCase):
             "https://github.com/nwverse/persona-extensions/pkgs/container/persona-extensions%2Fagent-bypass-allow",
         )
         with self.assertRaises(ValueError):
-            downloads.package_url("agent-bypass-allow", repository="nwverse/other/agent-bypass-allow")
+            downloads.package_url("agent-bypass-allow", repository="example/other/agent-bypass-allow")
         for bad in ("../other", "UPPER", "has space", "a_b"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 downloads.package_url(bad)
