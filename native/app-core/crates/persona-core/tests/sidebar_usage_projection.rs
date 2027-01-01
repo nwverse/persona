@@ -582,7 +582,7 @@ fn borrowed_and_escaped_names_agree_for_every_reader() {
         let names = read(&agent_names::project_json(&raw).unwrap());
         let pairs = names.as_array().unwrap();
         assert_eq!(pairs.len(), 6);
-        assert!(pairs.chunks_exact(2).all(|p| p[0] == p[1]));
+        assert!(pairs.as_chunks::<2>().0.iter().all(|[plain, escaped]| plain == escaped));
         assert_eq!(names[2], "X-β");
     }
 }
