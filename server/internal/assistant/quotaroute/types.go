@@ -150,6 +150,14 @@ func (p Pool) Unlimited() bool { return p.poolKind == KindUnlimited }
 // Healthy reports whether the source can send work to the pool now.
 func (p Pool) Healthy() bool { return p.healthy }
 
+// MaxConcurrency reports the source's explicit limit. Derived pools and omitted limits have no reading.
+func (p Pool) MaxConcurrency() (int, bool) {
+	if p.maxConcurrency == nil {
+		return 0, false
+	}
+	return *p.maxConcurrency, true
+}
+
 // Launchers are the launchers whose work the pool carries.
 func (p Pool) Launchers() []string { return slices.Clone(p.launchers) }
 
