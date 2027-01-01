@@ -34,7 +34,6 @@ type OwnerReceiptStore interface {
 // OwnerReceipts is an immutable, read-only lookup built from durable assistant_share_receipts rows for one
 // conversation read. It performs no locking or write side effects and fails closed when empty or unmatched.
 type OwnerReceipts struct {
-	byClientMsgID   map[string]string // client_msg_id -> content_digest
 	textByClientMsg map[string]string // client_msg_id -> original owner-typed text
 	firstTurnDigest string
 	firstTurnText   string
@@ -103,12 +102,6 @@ func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]str
 			}
 			out.firstTurnRows = append(out.firstTurnRows, idx)
 		} else if r.ClientMsgID != "" {
-			if out.byClientMsgID == nil {
-				out.byClientMsgID = map[string]string{}
-			}
-			if _, exists := out.byClientMsgID[r.ClientMsgID]; !exists {
-				out.byClientMsgID[r.ClientMsgID] = r.ContentDigest
-			}
 			if out.clientRowIdx == nil {
 				out.clientRowIdx = map[string][]int{}
 			}
@@ -226,20 +219,23 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 	// scopeFor classifies a loaded (machine, session) pair: logical root receipts are unrestricted; ordinal>1
 	// physical segments are strict; ordinal1/direct/alias pairs are root-only. Machine aliases share the session id.
 	scopeFor := func(m, sid string) string {
-		if lc != nil {
-			if sid == lc.SessionID && (m == lc.MachineID || o.sameMachine != nil && o.sameMachine(m, lc.MachineID)) {
-				return scopeAny
+		// Without logical metadata there is no segment namespace to enforce; keep the unrestricted scope so a
+		// projected segment-prefixed id still verifies, with digest disambiguation across same stems.
+		if lc == nil {
+			return scopeAny
+		}
+		if sid == lc.SessionID && (m == lc.MachineID || o.sameMachine != nil && o.sameMachine(m, lc.MachineID)) {
+			return scopeAny
+		}
+		for _, seg := range lc.Segments {
+			if sid != seg.SessionID {
+				continue
 			}
-			for _, seg := range lc.Segments {
-				if sid != seg.SessionID {
-					continue
+			if m == seg.MachineID || (o.sameMachine != nil && o.sameMachine(m, seg.MachineID)) {
+				if seg.Ordinal > 1 {
+					return seg.ID
 				}
-				if m == seg.MachineID || (o.sameMachine != nil && o.sameMachine(m, seg.MachineID)) {
-					if seg.Ordinal > 1 {
-						return seg.ID
-					}
-					return scopeRootOnly
-				}
+				return scopeRootOnly
 			}
 		}
 		return scopeRootOnly
