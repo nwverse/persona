@@ -170,10 +170,10 @@ type LauncherView struct {
 	// HubRelay and HubRelayMachines (managed): opt-in hub-relayed model gateway routing ("off", "all", "selected").
 	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
 	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
-	Delivery         string   `json:"delivery,omitempty"`
-	OwnService       string   `json:"own_service,omitempty"`
-	KeyMachines      []string `json:"key_machines,omitempty"`
-	LegacyScope      bool     `json:"legacy_scope,omitempty"`
+	Delivery         string             `json:"delivery,omitempty"`
+	OwnService       string             `json:"own_service,omitempty"`
+	KeyMachines      []string           `json:"key_machines,omitempty"`
+	LegacyScope      bool               `json:"legacy_scope,omitempty"`
 	// Pi (managed): pi can use it too on the computers in its scope (proto.ManagedLauncher.PiAPI,
 	// docs/integrations/pi.md "Persona's model providers").
 	Pi bool `json:"pi,omitempty"`

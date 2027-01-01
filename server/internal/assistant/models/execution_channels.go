@@ -184,7 +184,7 @@ type StoredChannel struct {
 	// HubRelay and HubRelayMachines control opt-in hub-relayed model gateway routing for remote computers.
 	HubRelay         proto.HubRelayMode `json:"hub_relay,omitempty"`
 	HubRelayMachines []string           `json:"hub_relay_machines,omitempty"`
-	EnvSealed        string   `json:"env_sealed,omitempty"`
+	EnvSealed        string             `json:"env_sealed,omitempty"`
 	// KeySealed is the key, sealed: the value itself, which every use opens (execution_channel_credentials.go).
 	KeySealed string `json:"key_sealed,omitempty"`
 	// KeyReferenceSealed is the secret reference KeySealed was read from (extension.SealedReference), sealed: read
