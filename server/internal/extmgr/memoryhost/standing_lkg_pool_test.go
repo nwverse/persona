@@ -75,6 +75,37 @@ func (c *fullPoolCaller) setFirstDelay(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func (c *fullPoolCaller) setLaterDelay(d time.Duration) {
+	c.mu.Lock()
+	c.laterDelay = d
+	c.mu.Unlock()
+}
+
+// downgradeAndClearStanding simulates an older or still-building plugin: the
+// first page omits the readiness promise and contains no standing rows.
+func (c *fullPoolCaller) downgradeAndClearStanding(t *testing.T) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var page wire.MemoryEntriesResult
+	if err := json.Unmarshal(c.pages[""], &page); err != nil {
+		t.Fatal(err)
+	}
+	page.StandingFirst = false
+	entries := page.Entries[:0]
+	for _, entry := range page.Entries {
+		if !entry.Standing {
+			entries = append(entries, entry)
+		}
+	}
+	page.Entries = entries
+	raw, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.pages[""] = raw
+}
+
 func (c *fullPoolCaller) removeStanding(t *testing.T, id string) {
 	t.Helper()
 	c.mu.Lock()
@@ -272,6 +303,52 @@ func TestStandingLKG25kPool100RoundsAndInvalidation(t *testing.T) {
 		p := h.sources.registry.SnapshotExact("qa-memory")
 		h.sources.Changed(h.sources.lookup("qa-memory"), p, nil)
 	}, want16)
+
+	// A downgraded/not-ready plugin omits standing_first and answers zero
+	// standing rows. With a valid LKG those zeros must not overwrite it; after
+	// an explicit invalidation the same response must stay empty and unready.
+	pool.downgradeAndClearStanding(t)
+	pool.setLaterDelay(0)
+	protectedEmpty := 0
+	for range 100 {
+		ids, err := read(10 * time.Second)
+		if err != nil {
+			t.Fatalf("undeclared zero with valid LKG: %v", err)
+		}
+		if len(ids) == 0 {
+			protectedEmpty++
+		}
+		assertRound(t, ids, err, want16)
+	}
+	status := h.sources.StandingInstallation(h.sources.registry.SnapshotExact("qa-memory"))
+	if !status.StandingReady || status.StandingEntries != len(want16) {
+		t.Fatalf("undeclared zero overwrote confirmed LKG: %+v", status)
+	}
+	t.Logf("undeclared_with_lkg: rounds=100 empty=%d protected_snapshots=100 ready=%t entries=%d", protectedEmpty, status.StandingReady, status.StandingEntries)
+	if protectedEmpty != 0 {
+		t.Fatalf("undeclared zero caused %d empty rounds with valid LKG", protectedEmpty)
+	}
+
+	p := h.sources.registry.SnapshotExact("qa-memory")
+	h.sources.Changed(h.sources.lookup("qa-memory"), p, nil)
+	unreadyEmpty := 0
+	for range 100 {
+		ids, err := read(10 * time.Second)
+		if err == nil || len(ids) != 0 {
+			t.Fatalf("undeclared zero without LKG: ids=%v err=%v", ids, err)
+		}
+		if len(ids) == 0 {
+			unreadyEmpty++
+		}
+	}
+	status = h.sources.StandingInstallation(p)
+	if status.StandingReady || status.StandingEntries != 0 {
+		t.Fatalf("undeclared zero marked readiness: %+v", status)
+	}
+	t.Logf("undeclared_without_lkg: rounds=100 empty=%d ready=%t", unreadyEmpty, status.StandingReady)
+	if unreadyEmpty != 100 {
+		t.Fatalf("undeclared no-LKG empty rounds = %d, want 100", unreadyEmpty)
+	}
 
 	// A moved permission/settings epoch must never fall back, even while the
 	// provider remains healthy and 100 further turns ask for the old scope.

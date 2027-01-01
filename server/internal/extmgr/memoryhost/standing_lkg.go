@@ -14,6 +14,7 @@ import (
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -22,6 +23,7 @@ import (
 const standingLKGMaxAge = 15 * time.Minute
 
 var errMemoryLKGUnavailable = errors.New("no valid standing memory snapshot")
+var errStandingFirstRequired = errors.New("memory source did not confirm a complete standing prefix")
 
 // memoryReadError keeps the sanitized provider-facing log message while
 // retaining the transport cause for narrow transient-failure classification.
@@ -162,6 +164,9 @@ func (c *standingLKGCache) recordRefresh(key memorySourceKey, token, procGen, se
 		src.publishOrder > publishedAtStart {
 		return standing, true
 	}
+	if !standingReadConfirmed(pages) {
+		return standing, true
+	}
 	if standing == 0 {
 		src.snapshot = nil
 		return 0, false
@@ -183,6 +188,12 @@ func (c *standingLKGCache) record(key memorySourceKey, token, procGen, settingsE
 	src := c.sources[key]
 	if src == nil || src.changeGen != token || order == 0 || order != src.newestOrder ||
 		src.procGen != procGen || src.settingsEpoch != settingsEpoch {
+		return standing, false
+	}
+	if !standingReadConfirmed(pages) {
+		// A downgraded or still-building provider has not confirmed that the
+		// standing set is complete. Neither zero nor nonzero rows may replace
+		// the last confirmed snapshot or its publication watermark.
 		return standing, false
 	}
 	if standing == 0 {
@@ -326,6 +337,22 @@ func usableStandingEntry(entry wire.MemoryEntry) bool {
 	return entry.Status == "active" && strings.TrimSpace(entry.ID) != "" && strings.TrimSpace(entry.Text) != ""
 }
 
+// standingReadConfirmed requires the explicit readiness promise on both ends
+// of the returned prefix. A missing/false field means the provider was
+// downgraded or has not finished building its standing set.
+func standingReadConfirmed(pages []wire.MemoryEntriesResult) bool {
+	if len(pages) == 0 {
+		return false
+	}
+	for _, page := range pages {
+		if !page.StandingFirst {
+			return false
+		}
+	}
+	last := pages[len(pages)-1]
+	return !last.HasMore || pageEndsStandingPrefix(last)
+}
+
 // standingPages copies only the standing rows. The fallback serves the
 // standing channel, so dynamic entries never become retained in this cache.
 func standingPages(pages []wire.MemoryEntriesResult) []wire.MemoryEntriesResult {
@@ -403,13 +430,7 @@ func refreshableMemoryReadError(err error) bool {
 
 // StandingInstallation is the extension detail's memory_installation object
 // plus process-local standing-read readiness for cutover checks.
-type StandingInstallation struct {
-	Installation
-	StandingReady      bool  `json:"standing_ready"`
-	StandingEntries    int   `json:"standing_entries"`
-	StandingAgeMS      int64 `json:"standing_age_ms"`
-	StandingRefreshing bool  `json:"standing_refreshing"`
-}
+type StandingInstallation = extwire.MemoryStandingInstallation
 
 // maybeRefreshStandingLKG detaches a full read from the turn deadline when a
 // foreground attempt failed. There is no timer or polling: at most one refresh

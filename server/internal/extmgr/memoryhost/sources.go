@@ -586,9 +586,26 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 		}
 		liveErr := r.Err
 		liveEntries, liveStanding := standingEntryCounts(r.Pages)
+		liveConfirmed := standingReadConfirmed(r.Pages)
 		if eligible && !result.lkgOnly {
 			key := memorySourceKey{extension: r.Extension, contribution: r.Contribution}
 			switch {
+			case r.Err == nil && liveStanding == 0 && !liveConfirmed:
+				// Zero rows without the readiness promise is not a confirmed
+				// empty set. Reuse the last confirmed snapshot when present;
+				// otherwise make the read unhealthy so pins are not advanced.
+				hit := ps.tracker.lkg.take(key, result.generation, result.epoch, ledger.Epoch, ps.tracker.clock())
+				if hit.ok {
+					r.Pages, r.Drops = hit.pages, hit.drops
+					result.lkgServed = true
+					result.lkgAge, result.lkgEntries = hit.age, hit.standing
+					result.lkgReason = "unconfirmed_empty"
+				} else {
+					r.Err = errStandingFirstRequired
+					if hit.invalid && ps.logf != nil {
+						ps.logf("memory: standing_lkg_invalidated source=%s contribution=%s reason=%s", r.Extension, r.Contribution, hit.reason)
+					}
+				}
 			case r.Err == nil:
 				_, cleared := ps.tracker.lkg.record(key, result.lkgToken, result.generation, result.epoch,
 					result.lease.order, ledger.Epoch, ps.tracker.clock(), r.Pages, r.Drops)
@@ -620,8 +637,8 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 				}
 			}
 			if ps.logf != nil {
-				ps.logf("memory: standing_lkg_live source=%s contribution=%s duration_ms=%d entries=%d standing=%d healthy=%t",
-					r.Extension, r.Contribution, result.elapsed.Milliseconds(), liveEntries, liveStanding, liveErr == nil)
+				ps.logf("memory: standing_lkg_live source=%s contribution=%s duration_ms=%d entries=%d standing=%d healthy=%t confirmed=%t",
+					r.Extension, r.Contribution, result.elapsed.Milliseconds(), liveEntries, liveStanding, liveErr == nil, liveConfirmed)
 			}
 			if liveErr != nil {
 				ps.maybeRefreshStandingLKG(b, targets[i], result, ledger, purgeRevision, liveErr)
@@ -644,7 +661,7 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 				// extension/contribution/scope only, never entry text or query content.
 				ps.logf("plugin %s contribution %s scope %s: memory.entries skipped: source backing off",
 					r.Extension, r.Contribution, scopeLabel(b.TimeoutScope))
-			case errors.Is(r.Err, ErrReadNotGranted), errors.Is(r.Err, errMemoryLKGUnavailable):
+			case errors.Is(r.Err, ErrReadNotGranted), errors.Is(r.Err, errMemoryLKGUnavailable), errors.Is(r.Err, errStandingFirstRequired):
 			case cfg == nil:
 				ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", r.Extension, r.Err)
 			default:
@@ -901,6 +918,7 @@ func readMemoryQueryForStanding(ctx context.Context, proc Caller, p *wire.Memory
 	var pages []wire.MemoryEntriesResult
 	sent := map[string]bool{}
 	after, total := "", 0
+	standingOrder := standing
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, len(pages), fmt.Errorf("incomplete memory read: %w", err)
@@ -915,7 +933,8 @@ func readMemoryQueryForStanding(ctx context.Context, proc Caller, p *wire.Memory
 			return nil, len(pages), fmt.Errorf("incomplete memory read: answers over %d bytes", b.TotalMost)
 		}
 		pages = append(pages, page)
-		if standing && page.StandingFirst && pageEndsStandingPrefix(page) {
+		standingOrder = standingOrder && page.StandingFirst
+		if standingOrder && pageEndsStandingPrefix(page) {
 			return pages, len(pages), nil
 		}
 		if !page.HasMore || page.After == "" {

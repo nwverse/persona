@@ -149,7 +149,7 @@ func newLKGTestService(t *testing.T) (testHost, *lkgTestRuntime, *lkgTestCaller,
 	var nowNanos atomic.Int64
 	nowNanos.Store(now.UnixNano())
 	caller := &lkgTestCaller{}
-	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
+	page := wire.MemoryEntriesResult{Tagged: true, StandingFirst: true, Entries: []wire.MemoryEntry{
 		{ID: "rule-a", Text: "qa: keep rule A", Status: "active", Standing: true, Domain: "work"},
 		{ID: "rule-b", Text: "qa: keep rule B", Status: "active", Standing: true, Domain: "work"},
 		{ID: "rule-c", Text: "qa: keep rule C", Status: "active", Standing: true, Domain: "work"},
@@ -517,6 +517,13 @@ func TestSourceUpPreheatsStandingReadiness(t *testing.T) {
 	status := h.sources.StandingInstallation(p)
 	if !status.StandingReady || status.StandingEntries != 3 || status.StandingRefreshing {
 		t.Fatalf("readiness = %+v, want 3 ready entries and no refresh", status)
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"installed_at"`) || !strings.Contains(string(raw), `"standing_ready":true`) {
+		t.Fatalf("memory_installation JSON lost embedded fields: %s", raw)
 	}
 }
 

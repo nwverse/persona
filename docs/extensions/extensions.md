@@ -1870,7 +1870,7 @@ The contribution (extension point `memory_sources`, version 1, namespace `memory
 
 | Method | Parameters → answer | Notes |
 | --- | --- | --- |
-| `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?, standing_first?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Optional `standing_first: true` on a page explicitly promises that all earlier pages contained only standing entries and that this page's standing rows precede its non-standing rows. Only with that declaration may the manager stop at the first non-standing row; omitted or false keeps full pagination, and older hubs ignore the unknown field. Read-only: answering changes nothing in the program's state. |
+| `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?, standing_first?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Optional `standing_first: true` on a page explicitly promises that all earlier pages contained only standing entries and that this page's standing rows precede its non-standing rows. Only with that declaration may the manager stop at the first non-standing row; omitted or false keeps full pagination, and older hubs ignore the unknown field. A zero-standing result without the promise is not a confirmed empty set: it neither replaces the last confirmed standing snapshot nor marks the source ready. Read-only: answering changes nothing in the program's state. |
 
 **Host configuration for scoped recall.** Without a primary in `extension_memory_engines` in `manager.json`, the
 manager discovers enabled memory sources as usual. Selecting a primary switches reads to scoped engines
@@ -2032,8 +2032,8 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
   next read asks the provider again.
   For a standing read whose source declares `standing_first: true` on the page, the manager stops following cursors
   after the page that crosses from the ordered standing prefix into ranked non-standing rows; undeclared sources keep
-  full pagination. A complete healthy prefix read with an active standing entry may be retained in process memory for
-  at most 15 minutes.
+  full pagination. A complete healthy prefix read with `standing_first: true` and an active standing entry may be retained
+  in process memory for at most 15 minutes; an omitted/false declaration cannot publish, clear or mark that snapshot ready.
   A later deadline, temporary transport failure or local read backoff may reuse those raw pages only with the same
   process generation, settings/grant epoch and purge epoch. Every reuse still runs the conversation's current
   applicability, visibility and permission filtering. If the foreground attempt fails, at most one detached
