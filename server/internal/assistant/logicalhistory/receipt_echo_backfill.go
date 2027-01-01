@@ -19,9 +19,11 @@ type receiptItemBackfillStore interface {
 // sessionEchoParams is the subset of the node's transcriptindex.EchoRecord the manager needs for receipt item-id
 // backfill. The node sends the line id only once it has matched the send to a transcript line.
 type sessionEchoParams struct {
-	SessionID   string `json:"session_id"`
-	ClientMsgID string `json:"client_msg_id"`
-	Line        string `json:"line"`
+	SessionID   string   `json:"session_id"`
+	ClientMsgID string   `json:"client_msg_id"`
+	Line        string   `json:"line"`
+	In          string   `json:"in"` // EchoInTranscript / EchoInRuntime; a runtime line is not a stable transcript item id
+	Parts       []string `json:"parts"`
 }
 
 type receiptPair struct {
@@ -29,10 +31,15 @@ type receiptPair struct {
 	session string
 }
 
+// receiptBackfillSlots bounds concurrent best-effort backfill writes. Each goroutine is itself bounded by the
+// three-second statement timeout; a full slot set drops the echo rather than growing unbounded work.
+var receiptBackfillSlots = make(chan struct{}, 4)
+
 // scheduleReceiptItemBackfill records a node session.echo's transcript line id onto the durable owner receipt. The
-// write runs on the component's ordered queue, off the node event worker, with a bounded timeout. It is best-effort:
-// a failure is logged and never changes event routing, and the read-side digest/time-window matcher still identifies
-// the message without an item_id.
+// write runs off the node event worker with a bounded timeout. It is best-effort: a failure is logged and never
+// changes event routing, and the read-side digest/time-window matcher still identifies the message without an
+// item_id. The line is the physical stem before "#"; the read projection canonicalizes "#<part>" and the logical
+// segment prefix, so the bare stem is the right stored value.
 func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMessage) {
 	var p sessionEchoParams
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -45,19 +52,38 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 		p.ClientMsgID == assistantshare.FirstTurnReceiptKey {
 		return
 	}
-	s.InOrder(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		store, ok := s.host.Store().(receiptItemBackfillStore)
-		if !ok || store == nil {
+	// A runtime-sourced line id is not the transcript item id the read path carries. When one transcript line
+	// holds several sends (Parts), the shared stem cannot identify this send's item uniquely. Both fail closed: the
+	// digest/time-window matcher covers them.
+	if p.In == "runtime" || len(p.Parts) > 0 {
+		return
+	}
+	if s == nil || s.host == nil {
+		return
+	}
+	store := s.host.Store()
+	if store == nil {
+		return
+	}
+	backfiller, ok := store.(receiptItemBackfillStore)
+	if !ok || backfiller == nil {
+		return
+	}
+	go func() {
+		select {
+		case receiptBackfillSlots <- struct{}{}:
+		default:
 			return
 		}
+		defer func() { <-receiptBackfillSlots }()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
 		for _, pair := range s.receiptBackfillPairs(ctx, machine, p.SessionID) {
-			if err := store.BackfillReceiptItemID(ctx, pair.machine, pair.session, p.ClientMsgID, p.Line); err != nil && s.host != nil {
+			if err := backfiller.BackfillReceiptItemID(ctx, pair.machine, pair.session, p.ClientMsgID, p.Line); err != nil {
 				s.host.Logf("owner receipt item backfill failed for %s/%s: %v", pair.machine, pair.session, err)
 			}
 		}
-	})
+	}()
 }
 
 // receiptBackfillPairs lists every (machine, session) pair a receipt for this echo may be stored under: the event's

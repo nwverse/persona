@@ -2,6 +2,7 @@ package conversationhistory
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantshare"
@@ -9,6 +10,20 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// canonicalItemID aligns the echo line stem stored in assistant_share_receipts.item_id with the transcript item
+// ids the read projection carries. The node's session.echo line is the physical item id before its "#<part>"
+// suffix (node echomatch.LineKey), and logical segment projection prefixes later segments with
+// "segment:<segment>:". Both forms canonicalize to the same physical line stem.
+func canonicalItemID(id string) string {
+	if _, source, ok := proto.ParseSegmentItemID(id); ok {
+		id = source
+	}
+	if i := strings.LastIndexByte(id, '#'); i >= 0 {
+		id = id[:i]
+	}
+	return id
+}
 
 // OwnerReceiptStore reads durable write-once owner-typed text receipts (assistant_share_receipts).
 type OwnerReceiptStore interface {
@@ -71,17 +86,17 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			}
 			out.clientRowIdx[r.ClientMsgID] = append(out.clientRowIdx[r.ClientMsgID], idx)
 		}
-		if r.ItemID != "" {
+		if key := canonicalItemID(r.ItemID); key != "" {
 			if out.byItemID == nil {
 				out.byItemID = map[string]string{}
 			}
-			if _, exists := out.byItemID[r.ItemID]; !exists {
-				out.byItemID[r.ItemID] = r.ContentDigest
+			if _, exists := out.byItemID[key]; !exists {
+				out.byItemID[key] = r.ContentDigest
 			}
 			if out.itemRowIdx == nil {
 				out.itemRowIdx = map[string][]int{}
 			}
-			out.itemRowIdx[r.ItemID] = append(out.itemRowIdx[r.ItemID], idx)
+			out.itemRowIdx[key] = append(out.itemRowIdx[key], idx)
 		}
 	}
 	return out
@@ -143,13 +158,29 @@ func (r OwnerReceipts) Matches(it proto.Item, allowFirstTurn bool) bool {
 			return receiptDigestMatches(it, digest)
 		}
 	}
-	if it.ID != "" {
-		if digest, ok := r.byItemID[it.ID]; ok {
+	if key := canonicalItemID(it.ID); key != "" {
+		if digest, ok := r.byItemID[key]; ok {
 			return receiptDigestMatches(it, digest)
 		}
 	}
 	if allowFirstTurn && it.ClientMsgID == "" && r.hasFirstTurn {
 		return strictReceiptDigestMatches(it, r.firstTurnDigest)
+	}
+	return false
+}
+
+// ChannelMatch reports an exact, complete receipt for a Botmux/channel-wrapped item, by its channel client id or
+// the transcript line id echoed after the fact. It never uses the lenient digest shortcut or a time window.
+func (r OwnerReceipts) ChannelMatch(it proto.Item) bool {
+	if it.ClientMsgID != "" {
+		if digest, ok := r.byClientMsgID[it.ClientMsgID]; ok && strictReceiptDigestMatches(it, digest) {
+			return true
+		}
+	}
+	if key := canonicalItemID(it.ID); key != "" {
+		if digest, ok := r.byItemID[key]; ok && strictReceiptDigestMatches(it, digest) {
+			return true
+		}
 	}
 	return false
 }
@@ -214,6 +245,7 @@ func (o Options) ReadMessages(
 			return out, err
 		}
 		more := page.MoreAfter
+		lastEmittedSeq := 0
 		for _, it := range page.Items {
 			if it.Seq <= after { // a node that does not page by after_seq answers everything
 				continue
@@ -230,27 +262,31 @@ func (o Options) ReadMessages(
 				return flush(), nil // in time order: nothing more in range
 			}
 			inSince := since.IsZero() || !it.TS.Before(since)
+			// Observe every item of the page even after the output limit: the batch ambiguity decision must see
+			// the same-page candidates before it resolves a claim.
 			claimIndex := batch.Observe(it, isFirstUser)
 			if !inSince {
 				continue
 			}
-			// The receipt only refines origin; inclusion is decided without it so the scan stops at the same limit.
+			// The receipt only refines origin; inclusion is decided without it.
 			if _, ok := projectMessage(it, receipts, isFirstUser, true, ""); !ok {
 				continue
 			}
-			pending = append(pending, pendingItem{it: it, allowFirstTurn: isFirstUser, claimIndex: claimIndex})
-			if len(pending) == limit {
-				result := flush()
-				next := after
-				result.NextSeq = &next
-				return result, nil
+			if len(pending) < limit {
+				pending = append(pending, pendingItem{it: it, allowFirstTurn: isFirstUser, claimIndex: claimIndex})
+				lastEmittedSeq = it.Seq
 			}
 		}
-		if !more || len(page.Items) == 0 {
+		if len(pending) == limit {
+			// The cursor is the last emitted message, not the last scanned item: the unemitted remainder of this
+			// page is fetched again from after_seq on the next read.
 			result := flush()
-			next := after // scanned as far as one call goes: more on the next
+			next := lastEmittedSeq
 			result.NextSeq = &next
 			return result, nil
+		}
+		if !more || len(page.Items) == 0 {
+			return flush(), nil // natural end: NextSeq stays nil as the paging contract requires
 		}
 	}
 	result := flush()

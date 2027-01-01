@@ -378,12 +378,12 @@ func FromClientMsgID(id string, known []string) string {
 // operation ids. It is the channel-side provenance check for fallback receipt matching, where a group chat's
 // other senders must never claim an app receipt.
 func ExternalClientMsgID(id string) bool {
-	head, _, ok := strings.Cut(id, "-")
-	if !ok || !ValidID(head) {
+	head, rest, ok := strings.Cut(id, "-")
+	if !ok || head == "" || rest == "" || !ValidID(head) {
 		return false
 	}
 	switch head {
-	case App, string(KindVoice), "siri", "watch", "web":
+	case App, string(KindVoice), "siri", "watch", "web", "space":
 		return false
 	default:
 		return true

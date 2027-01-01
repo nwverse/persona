@@ -1161,3 +1161,28 @@ func TestOwnerFalseAlwaysSerializes(t *testing.T) {
 		t.Fatalf("old decoder did not see owner:false: %+v", oldDecoder.Owner)
 	}
 }
+
+func TestExternalClientMsgID(t *testing.T) {
+	cases := []struct {
+		id   string
+		want bool
+	}{
+		{"feishu-om_owner", true},
+		{"wechat-message-1", true},
+		{"lark_agent-x", true},
+		{"app-11111111-2222-4000-8000-000000000001", false}, // app UUID head
+		{string(KindVoice) + "-call", false},
+		{"siri-op", false},
+		{"watch-op", false},
+		{"web-op", false},
+		{"space-ab12", false},   // space track sends are Persona's own operation ids
+		{"feishu-", false},      // empty message id after the dash
+		{"-message", false},     // empty channel head
+		{"11111111-abc", false}, // eight-hex head is an app UUID shape
+	}
+	for _, tc := range cases {
+		if got := ExternalClientMsgID(tc.id); got != tc.want {
+			t.Errorf("ExternalClientMsgID(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}

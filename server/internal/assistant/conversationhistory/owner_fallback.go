@@ -31,7 +31,8 @@ type ReceiptBatch struct {
 type receiptObservation struct {
 	it             proto.Item
 	allowFirstTurn bool
-	channelItem    bool
+	botmux         bool
+	channelHuman   bool
 	candidate      bool
 	digest         string
 	claim          string
@@ -66,7 +67,8 @@ func (b *ReceiptBatch) Observe(it proto.Item, allowFirstTurn bool) int {
 	if !applyUserText(&draft, it) {
 		return idx
 	}
-	ob.channelItem = it.Botmux != nil
+	ob.botmux = it.Botmux != nil
+	ob.channelHuman = origin == assistantwire.AssistantMessageOriginChannelHuman
 	if b.exactMatch(it, allowFirstTurn, origin, senderKind) {
 		return idx
 	}
@@ -74,7 +76,7 @@ func (b *ReceiptBatch) Observe(it proto.Item, allowFirstTurn bool) int {
 		return idx
 	}
 	_, digest, ok := assistantshare.PrepareOwnerTypedReceipt(it.Text)
-	if !ok || digest == "" || b.idConflict(it) {
+	if !ok || digest == "" || b.idUnmatched(it) {
 		return idx
 	}
 	ob.candidate = true
@@ -85,13 +87,12 @@ func (b *ReceiptBatch) Observe(it proto.Item, allowFirstTurn bool) int {
 // exactMatch mirrors the precise paths of projectMessage and marks every receipt row they hit as occupied.
 // A receipt consumed here is never available to a later ID-less message's fallback claim.
 func (b *ReceiptBatch) exactMatch(it proto.Item, allowFirstTurn bool, origin assistantwire.AssistantMessageOrigin, senderKind assistantwire.AssistantMessageSenderKind) bool {
-	// Channel-wrapper items only take the strict client_msg_id path (message.go's verified branch).
+	// Channel-wrapper items take only the strict client-id or echoed item-id path; they never use a window claim.
 	if it.Botmux != nil {
-		if it.ClientMsgID != "" {
-			if digest, ok := b.receipts.byClientMsgID[it.ClientMsgID]; ok && strictReceiptDigestMatches(it, digest) {
-				b.occupyClient(it.ClientMsgID)
-				return true
-			}
+		if b.receipts.ChannelMatch(it) {
+			b.occupyClient(it.ClientMsgID)
+			b.occupyItem(it.ID)
+			return true
 		}
 		return false
 	}
@@ -105,9 +106,9 @@ func (b *ReceiptBatch) exactMatch(it proto.Item, allowFirstTurn bool, origin ass
 			matched = true
 		}
 	}
-	if it.ID != "" {
-		if digest, ok := b.receipts.byItemID[it.ID]; ok && receiptDigestMatches(it, digest) {
-			b.occupyItem(it.ID)
+	if key := canonicalItemID(it.ID); key != "" {
+		if digest, ok := b.receipts.byItemID[key]; ok && receiptDigestMatches(it, digest) {
+			b.occupyItem(key)
 			matched = true
 		}
 	}
@@ -121,16 +122,19 @@ func (b *ReceiptBatch) exactMatch(it proto.Item, allowFirstTurn bool, origin ass
 	return matched
 }
 
-// idConflict reports a present precise id whose stored digest does not match the item. Such an item must not fall
-// back to a different receipt by time window: the id is a strong correlation that failed.
-func (b *ReceiptBatch) idConflict(it proto.Item) bool {
+// idUnmatched reports that the item carries a strong client identity that did not verify against a receipt.
+// A non-empty client_msg_id absent from the receipt set (for example another person's channel id in a group chat),
+// or present with a different digest, must not fall back to a same-text receipt by time window. A transcript item id
+// that simply has no backfilled receipt is normal before the echo backfill and does not exclude window matching.
+func (b *ReceiptBatch) idUnmatched(it proto.Item) bool {
 	if it.ClientMsgID != "" && it.ClientMsgID != assistantshare.FirstTurnReceiptKey {
-		if digest, ok := b.receipts.byClientMsgID[it.ClientMsgID]; ok && !receiptDigestMatches(it, digest) {
+		digest, ok := b.receipts.byClientMsgID[it.ClientMsgID]
+		if !ok || !receiptDigestMatches(it, digest) {
 			return true
 		}
 	}
-	if it.ID != "" {
-		if digest, ok := b.receipts.byItemID[it.ID]; ok && !receiptDigestMatches(it, digest) {
+	if key := canonicalItemID(it.ID); key != "" {
+		if digest, ok := b.receipts.byItemID[key]; ok && !receiptDigestMatches(it, digest) {
 			return true
 		}
 	}
@@ -144,7 +148,7 @@ func (b *ReceiptBatch) occupyClient(id string) {
 }
 
 func (b *ReceiptBatch) occupyItem(id string) {
-	for _, ri := range b.receipts.itemRowIdx[id] {
+	for _, ri := range b.receipts.itemRowIdx[canonicalItemID(id)] {
 		b.occupied[ri] = true
 	}
 }
@@ -167,9 +171,10 @@ func (b *ReceiptBatch) Resolve() {
 			if !receiptInWindow(ob.it.TS, row.createdAt) {
 				continue
 			}
-			// A BotMux/channel item may only claim a receipt that a channel send recorded. An app receipt must
-			// never be attributed to another person's group-chat message.
-			if ob.channelItem && !channel.ExternalClientMsgID(row.clientMsgID) {
+			// A recognized channel-human (Botmux user) item may only claim a receipt a channel send recorded: an
+			// app receipt must never be attributed to another person's group-chat message. An unrecognized Botmux
+			// sender type is not channel_human and gets no window claim at all. Plain items may use any receipt.
+			if ob.botmux && (!ob.channelHuman || !channel.ExternalClientMsgID(row.clientMsgID)) {
 				continue
 			}
 			itemEdges[i] = append(itemEdges[i], ri)

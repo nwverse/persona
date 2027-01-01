@@ -105,8 +105,7 @@ func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardA
 		}
 		// A channel account alone proves no ownership. Only an exact, complete
 		// receipt for this message may refine a structured human sender.
-		verified := origin == assistantwire.AssistantMessageOriginChannelHuman &&
-			strictReceiptDigestMatches(it, receipts.byClientMsgID[it.ClientMsgID])
+		verified := origin == assistantwire.AssistantMessageOriginChannelHuman && receipts.ChannelMatch(it)
 		exact := verified || (it.Botmux == nil && origin == "" && senderKind == "" && receipts.Matches(it, allowFirstTurn))
 		if exact || fallbackDigest != "" {
 			msg.Origin = assistantwire.AssistantMessageOriginHumanDirect

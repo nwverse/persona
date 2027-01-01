@@ -464,3 +464,145 @@ func sortItemsByTS(items []proto.Item) {
 		}
 	}
 }
+
+// TestReceiptItemIDStemMatchesHashedAndSegmentIDs covers the echo line format: session.echo.line is the physical
+// id before "#", while transcript items carry "<line>#<part>" and logical segment reads prefix later segments with
+// "segment:<seg>:". A backfilled stem must match both forms precisely.
+func TestReceiptItemIDStemMatchesHashedAndSegmentIDs(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	r := fallbackReceipt(t, "app-uuid-1", fallbackText, created)
+	r.ItemID = "line-abc" // the bare echo stem written at backfill time
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{r})
+	for _, id := range []string{"line-abc", "line-abc#0", "segment:seg-2:line-abc#0"} {
+		it := fallbackItem(1, created.Add(time.Hour), fallbackText)
+		it.ID = id
+		msg, ok := conversationhistory.MessageWithReceipts(it, receipts, false)
+		if !ok || msg.Origin != assistantwire.AssistantMessageOriginHumanDirect {
+			t.Fatalf("id %q = (%+v, %v), want human_direct", id, msg, ok)
+		}
+	}
+}
+
+// TestReadMessagesNaturalEndHasNilNextSeq is the paging contract: a final page (no more_after) must not carry a
+// NextSeq, even though the scan advanced the cursor.
+func TestReadMessagesNaturalEndHasNilNextSeq(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {fallbackReceipt(t, "app-uuid-1", fallbackText, created)},
+	}}
+	items := []proto.Item{fallbackItem(1, created.Add(time.Minute), fallbackText)}
+	call := func(_ context.Context, _, method string, _ map[string]any, out any) error {
+		if method != assistantwire.DeviceSessionItems {
+			t.Fatalf("unexpected method %s", method)
+		}
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = items
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.NextSeq != nil {
+		t.Fatalf("natural end NextSeq = %d, want nil", *res.NextSeq)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("messages = %+v", res.Messages)
+	}
+}
+
+// TestReceiptBatchUnknownClientMsgIDDoesNotFallback closes the group-chat theft path: a channel sender's own id that
+// has no receipt must not claim the owner's same-text receipt inside the time window.
+func TestReceiptBatchUnknownClientMsgIDDoesNotFallback(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "app-uuid-1", fallbackText, created),
+	})
+	it := fallbackItem(1, created.Add(time.Minute), fallbackText)
+	it.ClientMsgID = "feishu-om-other-person"
+	views := claimBatch(t, receipts, false, []proto.Item{it})
+	if len(views) != 1 || views[0].Origin != "" {
+		t.Fatalf("unknown client id view = %+v, want no human origin", views)
+	}
+}
+
+// TestBotmuxItemMatchesBackfilledItemID verifies the channel-wrapper exact path after echo backfill, when the
+// client_msg_id is gone but the receipt now carries the line stem.
+func TestBotmuxItemMatchesBackfilledItemID(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	r := fallbackReceipt(t, "feishu-om-owner", fallbackText, created)
+	r.ItemID = "line-bot"
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{r})
+	it := fallbackItem(1, created.Add(2*time.Hour), fallbackText)
+	it.ID = "line-bot#0"
+	it.Botmux = &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser}
+	msg, ok := conversationhistory.MessageWithReceipts(it, receipts, false)
+	if !ok || msg.Origin != assistantwire.AssistantMessageOriginHumanDirect ||
+		msg.SenderKind != assistantwire.AssistantMessageSenderHuman {
+		t.Fatalf("botmux by item id = (%+v, %v), want human_direct", msg, ok)
+	}
+}
+
+// TestReceiptBatchUnrecognizedBotmuxSenderNoFallback keeps an unknown Botmux sender type out of the channel-human
+// gate: even with a channel receipt in range it is not claimed.
+func TestReceiptBatchUnrecognizedBotmuxSenderNoFallback(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
+		fallbackReceipt(t, "feishu-om-owner", fallbackText, created),
+	})
+	it := fallbackItem(1, created.Add(time.Minute), fallbackText)
+	it.Botmux = &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderType("unknown-sender")}
+	views := claimBatch(t, receipts, false, []proto.Item{it})
+	if len(views) != 1 || views[0].Origin != "" {
+		t.Fatalf("unrecognized botmux view = %+v, want no human origin", views)
+	}
+}
+
+// TestReadMessagesLimitObservesRestOfPageForAmbiguity verifies the same-page remainder feeds the batch: with limit 1
+// and two identical candidates on one page, neither may claim the single receipt, while the cursor stays on the
+// emitted message so the remainder is read again on the next call.
+func TestReadMessagesLimitObservesRestOfPageForAmbiguity(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	store := &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {fallbackReceipt(t, "app-uuid-1", fallbackText, created)},
+	}}
+	items := []proto.Item{
+		fallbackItem(1, created.Add(time.Minute), fallbackText),
+		fallbackItem(2, created.Add(2*time.Minute), fallbackText),
+	}
+	call := func(_ context.Context, _, method string, params map[string]any, out any) error {
+		if method != assistantwire.DeviceSessionItems {
+			t.Fatalf("unexpected method %s", method)
+		}
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		after := params["after_seq"].(int)
+		for _, it := range items {
+			if it.Seq > after {
+				res.Items = append(res.Items, it)
+			}
+		}
+		res.MoreAfter = true
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 1, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(res.Messages))
+	}
+	if res.Messages[0].Origin != "" {
+		t.Fatalf("ambiguous first item claimed: %+v", res.Messages[0])
+	}
+	if res.NextSeq == nil || *res.NextSeq != 1 {
+		t.Fatalf("NextSeq = %v, want 1 (last emitted seq)", res.NextSeq)
+	}
+}

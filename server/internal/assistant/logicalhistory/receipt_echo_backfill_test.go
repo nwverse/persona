@@ -124,6 +124,8 @@ func TestSessionEchoBackfillIgnoresEmptyLineA2AAndFirstTurn(t *testing.T) {
 		`{"session_id":"main","client_msg_id":"__first_turn__","line":"line-1"}`,
 		`{"session_id":"","client_msg_id":"app-uuid-1","line":"line-1"}`,
 		`{"session_id":"main","client_msg_id":"","line":"line-1"}`,
+		`{"session_id":"main","client_msg_id":"app-uuid-1","line":"line-1","in":"runtime"}`,
+		`{"session_id":"main","client_msg_id":"app-uuid-1","line":"line-1","parts":["line-1#0"]}`,
 	} {
 		t.Run(raw, func(t *testing.T) {
 			// No channel: the scheduler returns before enqueuing any work for these shapes.
