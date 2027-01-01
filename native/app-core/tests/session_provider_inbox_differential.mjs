@@ -123,7 +123,7 @@ function kotlinDetail({ outcome, row }) {
 
 test('session, provider and source decisions match their original readers', async t => {
   const batch = matrix();
-  const counts = { detail: 448, errors: 436, server: 1580, encode: 196, links: 517, presence: 30, options: 9 };
+  const counts = { detail: 448, errors: 436, server: 1580, encode: 196, links: 1675, presence: 30, options: 9 };
   assert.deepEqual(Object.fromEntries(Object.entries(batch).map(([op, rows]) => [op, rows.length])), counts);
   const dir = mkdtempSync(join(tmpdir(), 'native-readers-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

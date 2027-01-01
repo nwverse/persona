@@ -144,7 +144,7 @@ fn valid_escapes(raw: &str) -> bool {
 
 fn host_port(authority: &str) -> Option<(&str, &str)> {
     let (host, port) = if let Some(bracket) = authority.strip_prefix('[') {
-        let (host, suffix) = bracket.split_once(']')?;
+        let (host, suffix) = bracket.rsplit_once(']')?;
         (
             host,
             if suffix.is_empty() {
@@ -249,45 +249,61 @@ fn host_byte(b: u8) -> bool {
     !b.is_ascii() || b.is_ascii_alphanumeric() || b"!\"$&'()*+,-.;<=>[]_~:".contains(&b)
 }
 
-// net/url allows percent-encoded non-ASCII host bytes and the percent sign,
-// not escaped ASCII letters. A scoped IPv6 literal has separate zone rules.
+#[derive(Clone, Copy)]
+enum HostPart {
+    Name,
+    Zone,
+}
+
+// Match net/url's distinct escape tables. A host may contain escaped non-ASCII
+// octets, even when they don't form UTF-8. Escaped zone bytes must be ASCII.
+fn hub_component(raw: &str, part: HostPart) -> Option<String> {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(b) = bytes.next() {
+        let byte = if b == b'%' {
+            let mut digit = || (bytes.next()? as char).to_digit(16).map(|n| n as u8);
+            let value = (digit()? << 4) | digit()?;
+            let allowed = match part {
+                HostPart::Name => !value.is_ascii() || value == b'%',
+                HostPart::Zone => value.is_ascii() && (host_byte(value) || matches!(value, b'%' | b' ')),
+            };
+            if !allowed {
+                return None;
+            }
+            value
+        } else if b != b'[' && host_byte(b) {
+            b
+        } else {
+            return None;
+        };
+        decoded.push(byte);
+    }
+    // strings.ToLower uses Unicode simple case mapping and substitutes one
+    // replacement character per invalid byte. Never rewrite the draft URL.
+    let mut result = String::with_capacity(decoded.len());
+    for chunk in decoded.utf8_chunks() {
+        result.extend(chunk.valid().chars().map(|c| c.to_lowercase().next().unwrap_or(c)));
+        result.extend(std::iter::repeat_n(char::REPLACEMENT_CHARACTER, chunk.invalid().len()));
+    }
+    Some(result)
+}
+
 fn hub_host(host: &str, bracketed: bool) -> Option<String> {
-    let (name, zone) = if bracketed {
-        match host.split_once("%25") {
-            Some((addr, zone)) if !zone.is_empty() => (addr, Some(zone)),
-            Some(_) => return None,
-            None => (host, None),
-        }
-    } else {
-        if host.contains('[') {
-            return None;
-        }
-        (host, None)
-    };
-    if !name.bytes().all(|b| b == b'%' || host_byte(b))
-        || !name.split('%').skip(1).all(|s| {
-            s.starts_with("25")
-                || s.as_bytes()
-                    .first()
-                    .is_some_and(|b| matches!(b, b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
-        })
-    {
-        return None;
+    if !bracketed {
+        return hub_component(host, HostPart::Name);
     }
-    let mut result = unescape(name, false, true)?.to_lowercase();
-    if bracketed {
-        result.parse::<Ipv6Addr>().ok()?;
-    }
+    let (name, zone) = host
+        .split_once("%25")
+        .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+    let mut result = hub_component(name, HostPart::Name)?;
+    result.parse::<Ipv6Addr>().ok()?;
     if let Some(zone) = zone {
-        if !zone.bytes().all(|b| b == b'%' || host_byte(b)) {
-            return None;
-        }
-        let zone = unescape(zone, false, true)?;
-        if !zone.bytes().all(|b| host_byte(b) || b == b'%' || b == b' ') {
+        if zone.is_empty() {
             return None;
         }
         result.push('%');
-        result.push_str(&zone.to_lowercase());
+        result.push_str(&hub_component(zone, HostPart::Zone)?);
     }
     Some(result)
 }
@@ -351,6 +367,22 @@ mod tests {
             assert_eq!(Origin::parse(url).is_some(), hub, "{url}");
         }
         assert!(!Origin::parse("http://127.1").unwrap().loopback());
+    }
+
+    #[test]
+    fn host_escapes_follow_the_hub_byte_table_not_the_browser_utf8_decoder() {
+        for byte in 0..=255u8 {
+            let escaped = format!("%{byte:02X}");
+            let host = format!("https://{escaped}.example.invalid/v1");
+            assert_eq!(Origin::parse(&host).is_some(), byte == b'%' || byte >= 128, "{host}");
+        }
+        for name in ["foo]bar", "a\"b", "a<b", "a>b"] {
+            assert!(Origin::parse(&format!("https://{name}/v1")).is_some());
+        }
+        assert!(Origin::parse("https://%8z.example.invalid").is_none());
+        assert!(Origin::parse("https://[::1%25en%C3%BC]").is_none());
+        assert!(Origin::parse("https://[::1%25enü]").is_some());
+        assert_eq!(hub_host("%E2%82", false).as_deref(), Some("\u{fffd}\u{fffd}"));
     }
 
     #[test]

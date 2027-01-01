@@ -129,6 +129,20 @@ function providers({ links, encode }) {
     encode.push({ provider: { ...provider, base_url: url } });
     withEndpoint({ baseUrl: url });
   }
+  // Go unescapes host and zone components as bytes, not UTF-8 strings. Check
+  // the complete ASCII set and every possible escaped byte in each position.
+  for (let i = 0; i < 256; ++i) {
+    const byte = '%' + i.toString(16).padStart(2, '0');
+    const baseUrl = `https://${byte}.example.invalid/v1`;
+    withEndpoint({ baseUrl });
+    withEndpoint({ baseUrl, modelsUrl: 'https://%EF%BF%BD.example.invalid/models' });
+    withEndpoint({ baseUrl: `https://[::1%25en${byte}]/v1` });
+    paste(`${web}${data(custom)}&v=${byte}`);
+    if (i < 128) withEndpoint({ baseUrl: `https://foo${String.fromCharCode(i)}bar.invalid/v1` });
+  }
+  for (const host of ['%8z.invalid', '%E2%82.invalid', '[::1%25en%C3%BC]', '[::1%25enü]', '[::1%25e]n]', '[::1%25e[n]']) {
+    withEndpoint({ baseUrl: `https://${host}/v1` });
+  }
   withEndpoint({ baseUrl: 'https://%C3%BC.example.invalid', modelsUrl: 'https://ü.example.invalid/models' });
   for (const suffix of ['/models', ':443/models', ':444/models', ':99999/models', '/?q', '#', '/%xx']) {
     withEndpoint({ modelsUrl: `https://EXAMPLE.invalid${suffix}` });
