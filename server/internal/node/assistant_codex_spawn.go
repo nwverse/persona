@@ -25,7 +25,8 @@ import (
 )
 
 func (n *Node) hasCommandGates(ctx context.Context) bool {
-	return len(n.commandLink().Config(ctx).Gates) > 0
+	cfg := n.commandLink().Config(ctx)
+	return len(cfg.Gates) > 0 || len(cfg.Policy.Rules) > 0
 }
 
 func (n *Node) codexAssistantArgs(key string, boundary bool) []string {

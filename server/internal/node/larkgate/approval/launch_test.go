@@ -23,6 +23,7 @@ type localSessions struct{}
 
 func (localSessions) RemoteSession(string) bool { return false }
 func (localSessions) TaintConfirms(string) bool { return false }
+func (localSessions) HasGateTools(string) bool  { return false }
 func (localSessions) ApproveLarkCLI(http.ResponseWriter, *http.Request, string, bool, bool) {
 	panic("unexpected CLI approval")
 }

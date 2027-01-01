@@ -615,3 +615,126 @@ func TestNativeCodexBypassPreToolGateHookUploadConfirm(t *testing.T) {
 		n2.until("fallback codex turn started", func() bool { return cli2.count("turn/start") == 1 })
 	})
 }
+
+func TestNativeCodexBypassRuleOnlyCommandGatePolicy(t *testing.T) {
+	quietSkills(t)
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("uses unix socket hook")
+	}
+
+	n := startNode(t, nil)
+	n.configure()
+	mgr := n.managed()
+	mgr.says(proto.AssistantLark{
+		Policy: proto.CommandGatePolicy{
+			Rules: []proto.CommandGateRule{
+				{
+					Name:       "deny-rm",
+					Executable: "rm",
+					Action:     proto.CommandGateActionDeny,
+					Reason:     "blocked by operator rule",
+				},
+				{
+					Name:   "confirm-deploy-prod",
+					Prefix: []string{"deploy", "prod"},
+					Action: proto.CommandGateActionConfirm,
+					Reason: "prod deploy requires phone confirmation",
+				},
+			},
+		},
+	})
+	n.must("assistant.lark.invalidate", map[string]any{})
+
+	nodeHome := filepath.Dir(filepath.Dir(n.socket))
+	mainDir := filepath.Join(nodeHome, ".persona", "assistant")
+	if err := os.MkdirAll(mainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := n.installCodex()
+	thread := threadAt(writeRollout(t, n.codexHome, codexThread, mainDir))
+	cli.finds("thread/start", thread)
+	cli.finds("thread/resume", thread)
+	cli.finds("hooks/list", func(params json.RawMessage) any {
+		cmd := gateHookCommand(cli.last().Args)
+		if cmd == "" {
+			return map[string]any{}
+		}
+		return map[string]any{"data": []any{map[string]any{"hooks": []any{
+			map[string]any{
+				"key": "gate-here", "eventName": "preToolUse", "matcher": codexhooks.GateMatcher,
+				"handlerType": "command", "command": cmd, "currentHash": "sha256:gatehash",
+				"enabled": true, "timeoutSec": nodeclient.CodexBoundaryTimeoutSeconds,
+				"source": "sessionFlags", "trustStatus": "untrusted",
+			},
+		}}}}
+	})
+
+	sid := startAssistantReplyOf(t, n.ask("assistant.send", "", map[string]any{
+		"launcher":        "codex",
+		"cwd":             mainDir,
+		"text":            "check rule-only command gate",
+		"permission_mode": proto.ModeBypass,
+		"origin_known":    true,
+	})).SessionID
+	n.until("turn started", func() bool { return cli.count("turn/start") == 1 })
+	run := cli.last()
+
+	hookKey := gateHookKey(run.Args)
+	if hookKey == "" {
+		t.Fatalf("rule-only command gate did not install Bash PreToolUse hook: %q", run.Args)
+	}
+	starts := cli.got("thread/start")
+	if len(starts) != 1 ||
+		!strings.Contains(starts[0], `"approvalPolicy":"never"`) ||
+		!strings.Contains(starts[0], `"sandbox":"danger-full-access"`) ||
+		!strings.Contains(starts[0], `"hooks.state":{"gate-here":{"trusted_hash":"sha256:gatehash"}}`) {
+		t.Fatalf("thread/start = %v", starts)
+	}
+
+	preTool := func(useID, cmd string) nodeclient.CodexBoundaryReply {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"Session": codexThread, "Turn": "turn-1", "Cwd": mainDir,
+			"Tool": "Bash", "ToolUse": useID, "Input": command(cmd),
+		})
+		got := n.dial(nodeclient.Request{Kind: nodeclient.CodexBoundaryKind, SessionID: hookKey, Input: body})
+		var reply nodeclient.CodexBoundaryReply
+		if err := json.Unmarshal(got, &reply); err != nil || !reply.Known() {
+			t.Fatalf("preTool reply %s (%v)", got, err)
+		}
+		return reply
+	}
+
+	// 1. Unmatched command passes without prompting.
+	if r := preTool("r-1", "git status"); !r.Allowed() {
+		t.Fatalf("unmatched Bash blocked in rule-only bypass session: %+v", r)
+	}
+	if len(mgr.asked()) != 0 {
+		t.Fatalf("unmatched command popped %d cards", len(mgr.asked()))
+	}
+
+	// 2. Operator deny rule blocks directly with 0 cards.
+	if r := preTool("r-2", "rm -rf /tmp/demo"); r.Allowed() {
+		t.Fatalf("operator deny rule was bypassed: %+v", r)
+	}
+	if len(mgr.asked()) != 0 {
+		t.Fatalf("operator deny rule popped %d cards", len(mgr.asked()))
+	}
+
+	// 3. Operator confirm rule requires phone confirmation: deny blocks, allow passes.
+	mgr.allows(false)
+	if r := preTool("r-3", "deploy prod"); r.Allowed() {
+		t.Fatalf("denied operator confirm rule was allowed: %+v", r)
+	}
+	if cards := mgr.asked(); len(cards) != 1 || cards[0].SessionID != sid {
+		t.Fatalf("expected 1 confirmation card for %s, got %+v", sid, cards)
+	}
+
+	mgr.allows(true)
+	if r := preTool("r-4", "deploy prod"); !r.Allowed() {
+		t.Fatalf("approved operator confirm rule was blocked: %+v", r)
+	}
+	if cards := mgr.asked(); len(cards) != 2 || cards[1].SessionID != sid {
+		t.Fatalf("expected 2 confirmation cards for %s, got %+v", sid, cards)
+	}
+}

@@ -15,6 +15,7 @@ import (
 type sessionChecks interface {
 	RemoteSession(string) bool
 	TaintConfirms(string) bool
+	HasGateTools(string) bool
 	ApproveLarkCLI(http.ResponseWriter, *http.Request, string, bool, bool)
 }
 

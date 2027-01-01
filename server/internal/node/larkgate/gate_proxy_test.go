@@ -20,9 +20,9 @@ import (
 // servingNode is a connection the proxy asks: its policy is the test's, and it confirms the writes of the
 // conversations in remote and tainted.
 type servingNode struct {
-	t               *testing.T
-	policy          execpolicy.PolicyStore
-	remote, tainted string
+	t                          *testing.T
+	policy                     execpolicy.PolicyStore
+	remote, tainted, gateTools string
 }
 
 func (n *servingNode) GatePolicy(context.Context, string) execpolicy.Snapshot {
@@ -32,6 +32,7 @@ func (n *servingNode) Policy() *execpolicy.PolicyStore { return &n.policy }
 func (n *servingNode) ObserveTransport()               {}
 func (n *servingNode) RemoteSession(s string) bool     { return s != "" && s == n.remote }
 func (n *servingNode) TaintConfirms(s string) bool     { return s != "" && s == n.tainted }
+func (n *servingNode) HasGateTools(s string) bool      { return s != "" && s == n.gateTools }
 func (n *servingNode) Peer() *rpc.Peer                 { return nil }
 func (n *servingNode) Logf(f string, a ...any)         { n.t.Logf(f, a...) }
 func (n *servingNode) SpendBatch(context.Context, uint64, string, proto.CommandGate, LarkCall) (proto.LarkLetThrough, bool) {
@@ -372,22 +373,47 @@ func TestAlwaysCoversOneRouteOfOneConversation(t *testing.T) {
 }
 
 func TestGateNeedsPhoneIncludesToolHint(t *testing.T) {
-	r := newProxyRig(t)
+	r := newProxyRig(t, proto.LarkRule{Method: "POST", Path: "/allowed-write", Action: "allow"})
 	g := r.node.policy.Snapshot().Config().Gates[0]
 	g.Tool = &proto.GateTool{Name: "chat_api", Description: "Run ex."}
 	r.node.publish(g)
-	base, release, err := r.OpenIn("ex", "conv", true, false)
-	if err != nil {
-		t.Fatal(err)
+	r.node.gateTools = "conv-with-tool"
+
+	cases := []struct {
+		name     string
+		session  string
+		path     string
+		wantHint bool
+	}{
+		{name: "caller with gate tools on confirm write", session: "conv-with-tool", path: "/agent/v1/conversations/feed-1/videos", wantHint: true},
+		{name: "caller with gate tools on space-confirmed allow write", session: "conv-with-tool", path: "/agent/v1/allowed-write", wantHint: true},
+		{name: "caller without gate tools on confirm write", session: "conv-no-tool", path: "/agent/v1/conversations/feed-1/videos", wantHint: false},
+		{name: "caller without gate tools on space-confirmed allow write", session: "conv-no-tool", path: "/agent/v1/allowed-write", wantHint: false},
+		{name: "unnamed caller", session: "", path: "/agent/v1/conversations/feed-1/videos", wantHint: false},
 	}
-	defer release()
-	res, err := http.Post(base+"/agent/v1/conversations/feed-1/videos", "application/octet-stream", strings.NewReader("video-bytes"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	body, _ := io.ReadAll(res.Body)
-	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "chat_api") {
-		t.Fatalf("status=%d body=%s, want 403 mentioning chat_api", res.StatusCode, body)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, release, err := r.OpenIn("ex", tc.session, true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			res, err := http.Post(base+tc.path, "application/octet-stream", strings.NewReader("video-bytes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			if res.StatusCode != http.StatusForbidden {
+				t.Fatalf("status=%d body=%s, want 403", res.StatusCode, body)
+			}
+			if !strings.Contains(string(body), "单独一条") {
+				t.Fatalf("body=%s, want base phone-confirmation hint", body)
+			}
+			hasHint := strings.Contains(string(body), "chat_api")
+			if hasHint != tc.wantHint {
+				t.Fatalf("body=%s, has chat_api hint=%v, want %v", body, hasHint, tc.wantHint)
+			}
+		})
 	}
 }

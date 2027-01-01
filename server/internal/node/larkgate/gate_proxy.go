@@ -83,6 +83,8 @@ type Endpoint interface {
 	RemoteSession(session string) bool
 	// TaintConfirms says whether session confirms its writes because external content reached it.
 	TaintConfirms(session string) bool
+	// HasGateTools says whether session exposes command-gate MCP tools.
+	HasGateTools(session string) bool
 	// SpendBatch uses up the one item of an approved batch that is exactly this call.
 	SpendBatch(ctx context.Context, generation uint64, session string, g proto.CommandGate, c LarkCall) (proto.LarkLetThrough, bool)
 	// ApproveLarkCLI answers lark-cli's shim, which asks before it runs. space and remote are the address's.
@@ -637,7 +639,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf); ok {
 			session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
 		} else if (gk.space || gk.remote || taintEnf || n.RemoteSession(session)) && !LarkGateRead(g, c) {
-			gateNeedsPhone(w, g, c)
+			gateNeedsPhone(w, g, c, n.HasGateTools(session))
 			return
 		} else if rule, ok := FirstLarkForGate(g, c); ok {
 			through = proto.LarkLetThrough{Kind: proto.LarkThroughRule, Rule: &rule}
@@ -654,7 +656,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf)
 		if !ok {
-			gateNeedsPhone(w, g, c)
+			gateNeedsPhone(w, g, c, n.HasGateTools(session))
 			return
 		}
 		session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
@@ -768,9 +770,9 @@ func (p *Proxy) reportSent(n Endpoint, s proto.LarkSent, body []byte, isJSON boo
 }
 
 // gateNeedsPhone refuses a call that goes only after the user confirmed it on the phone, and says how to ask.
-func gateNeedsPhone(w http.ResponseWriter, g proto.CommandGate, c LarkCall) {
+func gateNeedsPhone(w http.ResponseWriter, g proto.CommandGate, c LarkCall, hasGateTool bool) {
 	toolHint := ""
-	if g.Tool != nil && g.Tool.Name != "" {
+	if hasGateTool && g.Tool != nil && g.Tool.Name != "" {
 		toolHint = "也可以直接调用 `" + g.Tool.Name + "` 工具触发手机确认。"
 	}
 	gateRefuse(w, http.StatusForbidden, "这个操作要用户先在手机上确认（"+c.Method+" "+c.Path+"）：单独一条 `"+g.Command+
