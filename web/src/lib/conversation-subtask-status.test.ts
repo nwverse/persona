@@ -2809,6 +2809,18 @@ describe("computeConversationSubtaskStatuses", () => {
 
       expect(isPureBackgroundWait({ ...summary, running_subagents: 1 })).toBe(false);
       expect(isPureBackgroundWait({ ...summary, running_workflows: 1 })).toBe(false);
+      expect(isPureBackgroundWait({
+        ...summary,
+        subagents: [],
+        workflows: [],
+        running_subagents: 1,
+      })).toBe(false);
+      expect(isPureBackgroundWait({
+        ...summary,
+        subagents: [],
+        workflows: [],
+        running_workflows: 1,
+      })).toBe(false);
     });
 
     it("preserves running in merged leader counts when needs_you coexists with bare node.running or a working task agent (#50532)", () => {
