@@ -104,9 +104,15 @@ func cdpSnapshotExpr(full bool) string {
     if (!full && (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw)) return false;
     return true;
   };
+  const clipRole = (s) => {
+    s = String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+    // Bound the role attribute before it is copied into the raw payload; Go re-bounds rune-safely before hashing and
+    // emitting the role, so a multi-kilobyte value can never inflate a tree or fingerprint.
+    return s.length > 64 ? s.slice(0, 64) : s;
+  };
   const roleOf = (el) => {
     const r = el.getAttribute("role");
-    if (r) return r.trim().toLowerCase();
+    if (r) return clipRole(r);
     const tag = el.tagName.toLowerCase();
     if (tag === "a" && el.hasAttribute("href")) return "link";
     if (tag === "button") return "button";

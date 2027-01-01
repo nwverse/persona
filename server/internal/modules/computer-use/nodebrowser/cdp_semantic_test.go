@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"pgregory.net/rapid"
@@ -234,6 +235,114 @@ func TestCDPSemanticElementMappingAndCaps(t *testing.T) {
 	}
 }
 
+func TestCDPSemanticRoleIsBoundedBeforeHashAndWire(t *testing.T) {
+	cases := []struct {
+		name string
+		role string
+	}{
+		{"ascii multi kilobyte", "button " + strings.Repeat("x", 4096)},
+		{"multibyte boundary", "button " + strings.Repeat("\u00e9", 4096)},
+		{"emoji rune boundary", "button " + strings.Repeat("\U0001f600", 4096)},
+		{"token list with password", "button password " + strings.Repeat("y", 4096)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := cdpSemanticRaw{Elements: []cdpSemanticRawElement{{
+				RefIndex: 1, Role: tc.role, Title: "Label", Identifier: "id-1",
+				Enabled: true, Path: "body:1/button:1#id-1",
+			}}}
+			elems, _ := cdpBuildSemanticElements(raw)
+			if len(elems) != 1 {
+				t.Fatalf("elements = %d, want 1", len(elems))
+			}
+			el := elems[0]
+			if len(el.Role) > cdpSemanticMaxRoleBytes {
+				t.Fatalf("wire role bytes = %d, cap %d", len(el.Role), cdpSemanticMaxRoleBytes)
+			}
+			if !utf8.ValidString(string(el.Role)) {
+				t.Fatalf("role is not valid UTF-8: %q", el.Role)
+			}
+			if n := utf8.RuneCountInString(string(el.Role)); n > cdpSemanticMaxRoleBytes {
+				t.Fatalf("wire role runes = %d, cap %d", n, cdpSemanticMaxRoleBytes)
+			}
+			// The ref anchor must hash only the bounded role.
+			base := cdpSemanticRefBase(raw.Elements[0])
+			rolePart, _, _ := strings.Cut(base, "\x1f")
+			if len(rolePart) > cdpSemanticMaxRoleBytes {
+				t.Fatalf("hashed role bytes = %d, cap %d", len(rolePart), cdpSemanticMaxRoleBytes)
+			}
+			// The fingerprint copies the same bounded role.
+			fp := cdpSemanticElementFingerprint(el)
+			var fpFields struct {
+				Role string `json:"Role"`
+			}
+			if err := json.Unmarshal([]byte(fp), &fpFields); err != nil {
+				t.Fatalf("fingerprint unmarshal: %v", err)
+			}
+			if fpFields.Role != string(el.Role) {
+				t.Fatalf("fingerprint role %q != wire role %q", fpFields.Role, el.Role)
+			}
+			if len(fp) > 2048 {
+				t.Fatalf("fingerprint length %d still inflated by role", len(fp))
+			}
+			// Security detection must inspect the raw role before truncation.
+			if strings.Contains(tc.role, "password") && !el.Secure {
+				t.Fatalf("password token in raw role was lost after bounding: %+v", el)
+			}
+		})
+	}
+
+	// Standard and short token-list roles are preserved exactly after normalization.
+	raw := cdpSemanticRaw{Elements: []cdpSemanticRawElement{
+		{RefIndex: 1, Role: "BUTTON", Title: "A", Path: "p1"},
+		{RefIndex: 2, Role: " button  password ", Title: "B", Path: "p2"},
+	}}
+	elems, _ := cdpBuildSemanticElements(raw)
+	if elems[0].Role != "button" {
+		t.Fatalf("standard role = %q, want button", elems[0].Role)
+	}
+	if elems[1].Role != "button password" || !elems[1].Secure {
+		t.Fatalf("token-list role = %q secure=%v, want %q secure=true", elems[1].Role, elems[1].Secure, "button password")
+	}
+}
+
+// TestCDPSemanticRolePasswordTokenAfterBound proves secure-role detection scans the raw, unbounded role attribute
+// even when the password token lies past the 64-byte wire/hash cap. The emitted Role must be bounded and omit the
+// token, while Secure stays true.
+func TestCDPSemanticRolePasswordTokenAfterBound(t *testing.T) {
+	// 87 bytes of prefix precede the password token, well past the 64-byte normalization cap.
+	rawRole := "button " + strings.Repeat("x", 80) + " password"
+	if !strings.Contains(rawRole, " password") {
+		t.Fatal("test fixture must place a password token after the bounded prefix")
+	}
+	raw := cdpSemanticRaw{Elements: []cdpSemanticRawElement{{
+		RefIndex: 1, Role: rawRole, Title: "Label", Identifier: "id-1",
+		Enabled: true, Path: "body:1/button:1#id-1",
+	}}}
+	elems, _ := cdpBuildSemanticElements(raw)
+	if len(elems) != 1 {
+		t.Fatalf("elements = %d, want 1", len(elems))
+	}
+	el := elems[0]
+	if len(el.Role) > cdpSemanticMaxRoleBytes {
+		t.Fatalf("bounded role bytes = %d, cap %d", len(el.Role), cdpSemanticMaxRoleBytes)
+	}
+	if strings.Contains(string(el.Role), "password") {
+		t.Fatalf("emitted role %q must not contain the past-bound password token", el.Role)
+	}
+	if !el.Secure {
+		t.Fatalf("Secure = false; raw role token past the bound must still be detected before truncation: %q", rawRole)
+	}
+	// The fingerprint carries the bounded role and the Secure flag, never the long raw token.
+	fp := cdpSemanticElementFingerprint(el)
+	if strings.Contains(fp, "password") {
+		t.Fatalf("fingerprint leaked the past-bound role token: %s", fp)
+	}
+	if !strings.Contains(fp, `"Secure":true`) {
+		t.Fatalf("fingerprint missing Secure=true: %s", fp)
+	}
+}
+
 func TestCDPSemanticTrackerRevisionsAndDirtyDiff(t *testing.T) {
 	tracker := newCDPSemanticTracker(8)
 	save := cdpSemanticRawElement{RefIndex: 1, Role: "button", Title: "Save", Identifier: "save", Enabled: true, X: 1, Y: 2, Width: 3, Height: 4, Path: "body:1/button:1#save"}
@@ -388,6 +497,241 @@ func TestCDPSemanticTrackerConcurrentRevisionsRace(t *testing.T) {
 			t.Fatalf("missing revision %d for shared key", i)
 		}
 	}
+}
+
+func cdpDeliveryState(t *testing.T, titles []string) []proto.PersonaControlElement {
+	t.Helper()
+	specs := make([]cdpSemanticRawElement, len(titles))
+	for i, title := range titles {
+		specs[i] = cdpTestRawElement(i+1, "button", title,
+			fmt.Sprintf("id-%d", i),
+			fmt.Sprintf("body:1/button:%d#id-%d", i+1, i))
+	}
+	elems, _ := cdpTestTreeElements(cdpTestRawSpecs(specs))
+	return elems
+}
+
+// TestCDPSemanticTrackerCommitOnlyDeliveredEntries proves the baseline advances only for refs present in the
+// delivered payload: clipped changed/removed/element entries retain prior state and are re-reported on the next
+// snapshot, while delivered entries advance and do not spuriously re-trigger.
+func TestCDPSemanticTrackerCommitOnlyDeliveredEntries(t *testing.T) {
+	key := "delivery\x00p1"
+	baseTitles := []string{"A", "B", "C"}
+
+	t.Run("changed prefix clipped re-reports tail", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(8)
+		base := cdpDeliveryState(t, baseTitles)
+		if rev, _, _ := tracker.apply(key, base); rev != 1 {
+			t.Fatalf("baseline revision = %d, want 1", rev)
+		}
+		refs := cdpTestRefs(base)
+
+		cur := cdpDeliveryState(t, []string{"A", "B2", "C2"})
+		cand := tracker.prepare(key, cur)
+		if len(cand.changed) != 2 || cand.changed[0] != refs[1] || cand.changed[1] != refs[2] {
+			t.Fatalf("candidate changed = %v, want [%s %s]", cand.changed, refs[1], refs[2])
+		}
+		// Tight output cap: no element records and only the first changed ref is delivered.
+		tracker.commit(cand, cdpSemanticDelivery{present: true, changed: 1})
+
+		next := tracker.prepare(key, cur)
+		if next.revision != 3 {
+			t.Fatalf("next revision = %d, want 3", next.revision)
+		}
+		if strings.Join(next.changed, ",") != refs[2] {
+			t.Fatalf("re-reported changed = %v, want [%s]; delivered prefix must not re-trigger", next.changed, refs[2])
+		}
+		if len(next.removed) != 0 {
+			t.Fatalf("unexpected removed = %v", next.removed)
+		}
+		// Delivering the remaining changed ref advances it; an unchanged re-snapshot is then clean.
+		tracker.commit(next, cdpSemanticDelivery{
+			present: true, elements: len(next.order), changed: len(next.changed),
+		})
+		again := tracker.prepare(key, cur)
+		if len(again.changed) != 0 || len(again.removed) != 0 {
+			t.Fatalf("delivered entries re-triggered: changed=%v removed=%v", again.changed, again.removed)
+		}
+	})
+
+	t.Run("removed prefix clipped re-reports tail", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(8)
+		base := cdpDeliveryState(t, baseTitles)
+		tracker.apply(key, base)
+		refs := cdpTestRefs(base)
+		keepA := cdpDeliveryState(t, []string{"A"})
+		cand := tracker.prepare(key, keepA)
+		if len(cand.removed) != 2 || cand.removed[0] != refs[1] || cand.removed[1] != refs[2] {
+			t.Fatalf("candidate removed = %v, want [%s %s]", cand.removed, refs[1], refs[2])
+		}
+		// Only the first removal survives output clipping.
+		tracker.commit(cand, cdpSemanticDelivery{present: true, removed: 1})
+
+		next := tracker.prepare(key, keepA)
+		if strings.Join(next.removed, ",") != refs[2] {
+			t.Fatalf("re-reported removed = %v, want [%s]; delivered removal must not re-trigger", next.removed, refs[2])
+		}
+		tracker.commit(next, cdpSemanticDelivery{present: true, removed: len(next.removed)})
+		again := tracker.prepare(key, keepA)
+		if len(again.removed) != 0 {
+			t.Fatalf("delivered removal re-triggered: %v", again.removed)
+		}
+	})
+
+	t.Run("element prefix clipping preserves tail baseline", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(8)
+		base := cdpDeliveryState(t, baseTitles)
+		tracker.apply(key, base)
+		refs := cdpTestRefs(base)
+		cand := tracker.prepare(key, base)
+		// Only the first element record fits; the rest are omitted from the payload.
+		tracker.commit(cand, cdpSemanticDelivery{present: true, elements: 1})
+		entry := tracker.entries[key]
+		if entry == nil || len(entry.order) != 3 {
+			t.Fatalf("baseline order = %+v, want all 3 refs retained", entry)
+		}
+		// Removing the tail element in the next snapshot must still surface it as removed.
+		withoutC := cdpDeliveryState(t, []string{"A", "B"})
+		next := tracker.prepare(key, withoutC)
+		if len(next.removed) != 1 || next.removed[0] != refs[2] {
+			t.Fatalf("removed = %v, want [%s] for clipped tail element", next.removed, refs[2])
+		}
+	})
+
+	t.Run("missing semantic tree delivery leaves baseline untouched", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(8)
+		base := cdpDeliveryState(t, baseTitles)
+		tracker.apply(key, base)
+		cur := cdpDeliveryState(t, []string{"A", "B2", "C2"})
+		cand := tracker.prepare(key, cur)
+		// Text-only clipping fallback emits no semantic_tree, so nothing is committed.
+		tracker.commit(cand, cdpSemanticDelivery{present: false})
+		if entry := tracker.entries[key]; entry == nil || entry.revision != 1 {
+			t.Fatalf("baseline advanced without a delivered tree: %+v", entry)
+		}
+		next := tracker.prepare(key, cur)
+		if next.revision != cand.revision || len(next.changed) != len(cand.changed) {
+			t.Fatalf("re-prepare after undelivered tree = rev %d changed %v, want rev %d changed %v",
+				next.revision, next.changed, cand.revision, cand.changed)
+		}
+	})
+}
+
+// cdpVerboseState builds many elements with near-cap text so a full tree exceeds the output byte cap.
+func cdpVerboseState(n int, titlePrefix string) []proto.PersonaControlElement {
+	specs := make([]cdpSemanticRawElement, n)
+	for i := range specs {
+		specs[i] = cdpSemanticRawElement{
+			RefIndex:   i + 1,
+			Role:       "button",
+			Title:      strings.Repeat("T", 110) + strconv.Itoa(i) + titlePrefix,
+			Identifier: strings.Repeat("I", 110) + strconv.Itoa(i),
+			Help:       strings.Repeat("H", 110),
+			Enabled:    true,
+			X:          1, Y: 2, Width: 3, Height: 4,
+			Path: fmt.Sprintf("body:1/button:%d#id-%d", i+1, i),
+		}
+	}
+	elems, _ := cdpBuildSemanticElements(cdpTestRawSpecs(specs))
+	return elems
+}
+
+// TestCDPSemanticClipJSONCommitAlignment drives the real clipJSON path and the production delivery parser, proving
+// that clipping elements, changed, or removed prefixes commits exactly what the model received.
+func TestCDPSemanticClipJSONCommitAlignment(t *testing.T) {
+	const n = 400
+	key := "clip\x00p1"
+	bigSnapshot := strings.Repeat("s", browserMost-2000)
+
+	clip := func(elems []proto.PersonaControlElement, changed, removed []string, snapshot string) []byte {
+		t.Helper()
+		tree := &proto.PersonaControlTree{
+			App: "browser", Revision: 1, Elements: elems, Changed: changed, Removed: removed,
+			Window: &proto.PersonaControlWindow{Width: 1280, Height: 800, Scale: 1},
+		}
+		treeBytes, err := json.Marshal(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var treeMap map[string]any
+		if err := json.Unmarshal(treeBytes, &treeMap); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(map[string]any{"snapshot": snapshot, "semantic_tree": treeMap})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return clipJSON(payload)
+	}
+
+	t.Run("elements clipped", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(128)
+		base := cdpVerboseState(n, "-old")
+		tracker.apply(key, base)
+		cand := tracker.prepare(key, base)
+		out := clip(base, nil, nil, "short snapshot")
+		delivery := cdpSemanticDeliveryFromOutput(out)
+		if !delivery.present || delivery.elements == 0 || delivery.elements >= n {
+			t.Fatalf("delivery = %+v, want a non-empty clipped element prefix < %d", delivery, n)
+		}
+		tracker.commit(cand, delivery)
+		// The clipped tail must remain in the baseline and still be reported removed when it disappears.
+		withoutLast := base[:n-1]
+		next := tracker.prepare(key, withoutLast)
+		if len(next.removed) != 1 || next.removed[0] != base[n-1].Ref {
+			t.Fatalf("removed = %v, want %s (clipped tail retained)", next.removed, base[n-1].Ref)
+		}
+	})
+
+	t.Run("changed clipped", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(128)
+		base := cdpVerboseState(n, "-old")
+		tracker.apply(key, base)
+		cur := cdpVerboseState(n, "-new")
+		cand := tracker.prepare(key, cur)
+		if len(cand.changed) != n {
+			t.Fatalf("candidate changed = %d, want %d", len(cand.changed), n)
+		}
+		out := clip(cur, cand.changed, nil, bigSnapshot)
+		if !json.Valid(out) || len(out) > browserMost+200 {
+			t.Fatalf("clipped output invalid or over cap: len=%d valid=%v", len(out), json.Valid(out))
+		}
+		delivery := cdpSemanticDeliveryFromOutput(out)
+		if !delivery.present || delivery.changed == 0 || delivery.changed >= n {
+			t.Fatalf("delivery = %+v, want a non-empty clipped changed prefix < %d", delivery, n)
+		}
+		tracker.commit(cand, delivery)
+		next := tracker.prepare(key, cur)
+		wantTail := cand.changed[delivery.changed:]
+		if strings.Join(next.changed, ",") != strings.Join(wantTail, ",") {
+			t.Fatalf("re-reported changed len=%d, want tail len=%d", len(next.changed), len(wantTail))
+		}
+	})
+
+	t.Run("removed clipped", func(t *testing.T) {
+		tracker := newCDPSemanticTracker(128)
+		base := cdpVerboseState(n, "-old")
+		tracker.apply(key, base)
+		keepFirst := base[:1]
+		cand := tracker.prepare(key, keepFirst)
+		if len(cand.removed) != n-1 {
+			t.Fatalf("candidate removed = %d, want %d", len(cand.removed), n-1)
+		}
+		out := clip(keepFirst, nil, cand.removed, bigSnapshot)
+		if !json.Valid(out) || len(out) > browserMost+200 {
+			t.Fatalf("clipped output invalid or over cap: len=%d valid=%v", len(out), json.Valid(out))
+		}
+		delivery := cdpSemanticDeliveryFromOutput(out)
+		if !delivery.present || delivery.removed == 0 || delivery.removed >= n-1 {
+			t.Fatalf("delivery = %+v, want a non-empty clipped removed prefix < %d", delivery, n-1)
+		}
+		tracker.commit(cand, delivery)
+		next := tracker.prepare(key, keepFirst)
+		wantTail := cand.removed[delivery.removed:]
+		if strings.Join(next.removed, ",") != strings.Join(wantTail, ",") {
+			t.Fatalf("re-reported removed len=%d, want tail len=%d", len(next.removed), len(wantTail))
+		}
+	})
 }
 
 func TestCDPSemanticClipJSONBounded(t *testing.T) {
@@ -1718,6 +2062,120 @@ globalThis.document = {
 				t.Fatalf("visible secure tree element not secure: %+v", elems[0])
 			}
 		})
+	}
+}
+
+func TestCDPSnapshotExprRoleAttributeBoundedJS(t *testing.T) {
+	script := `
+var bigRole = "button " + new Array(4097).join("x");
+var btn = __mk("button", { role: bigRole }, "Long role button", { left: 1, top: 2, width: 80, height: 24 });
+var normal = __mk("button", { role: "BUTTON" }, "Normal", { left: 3, top: 4, width: 80, height: 24 });
+globalThis.document = {
+  title: "Role Cap",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "body", textContent: "body" },
+  activeElement: null,
+  getElementById: function() { return null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [btn, normal]; }
+};
+`
+	vm := goja.New()
+	if _, err := vm.RunString(cdpSecureBypassBaseJS + script); err != nil {
+		t.Fatalf("stub failed: %v", err)
+	}
+	val, err := vm.RunString(cdpSnapshotExpr(false))
+	if err != nil {
+		t.Fatalf("snapshot expr failed: %v", err)
+	}
+	snapText := val.String()
+	if strings.Contains(snapText, strings.Repeat("x", 100)) {
+		t.Fatalf("snapshot line carried the unbounded role tail: %q", snapText)
+	}
+	rawVal, err := vm.RunString(`JSON.stringify(globalThis.__personaSemanticRaw)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw cdpSemanticRaw
+	if err := json.Unmarshal([]byte(rawVal.String()), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.Elements) != 2 {
+		t.Fatalf("elements = %d, want 2: %+v", len(raw.Elements), raw.Elements)
+	}
+	if len(raw.Elements[0].Role) > 64 {
+		t.Fatalf("JS role length = %d, cap 64", len(raw.Elements[0].Role))
+	}
+	if !strings.HasPrefix(raw.Elements[0].Role, "button") {
+		t.Fatalf("bounded role = %q, want button prefix", raw.Elements[0].Role)
+	}
+	if raw.Elements[1].Role != "button" {
+		t.Fatalf("normal role = %q, want button", raw.Elements[1].Role)
+	}
+	elems, _ := cdpBuildSemanticElements(raw)
+	for _, el := range elems {
+		if len(el.Role) > cdpSemanticMaxRoleBytes {
+			t.Fatalf("wire role = %d bytes, cap %d", len(el.Role), cdpSemanticMaxRoleBytes)
+		}
+	}
+}
+
+// TestCDPSnapshotExprRolePasswordTokenAfterBoundJS verifies the in-page extraction clips the role field but still
+// marks the element secure when the password token appears after the clipped prefix, and never reads its inner text.
+func TestCDPSnapshotExprRolePasswordTokenAfterBoundJS(t *testing.T) {
+	script := `
+var roleWithLatePassword = "button " + new Array(81).join("x") + " password";
+var btn = __mk("button", { role: roleWithLatePassword }, "SECRET_LATE_ROLE_TEXT", { left: 1, top: 2, width: 80, height: 24 });
+globalThis.document = {
+  title: "Late Password Role",
+  documentElement: { nodeType: 1, tagName: "HTML" },
+  body: { innerText: "SECRET_LATE_ROLE_BODY", textContent: "SECRET_LATE_ROLE_BODY" },
+  activeElement: null,
+  getElementById: function() { return null; },
+  querySelector: function() { return null; },
+  querySelectorAll: function() { return [btn]; }
+};
+`
+	vm := goja.New()
+	if _, err := vm.RunString(cdpSecureBypassBaseJS + script); err != nil {
+		t.Fatalf("stub failed: %v", err)
+	}
+	val, err := vm.RunString(cdpSnapshotExpr(false))
+	if err != nil {
+		t.Fatalf("snapshot expr failed: %v", err)
+	}
+	snapText := val.String()
+	if strings.Contains(snapText, "password") {
+		t.Fatalf("snapshot carried the past-bound password token: %q", snapText)
+	}
+	if strings.Contains(snapText, "SECRET") {
+		t.Fatalf("snapshot leaked secure inner text: %q", snapText)
+	}
+	rawVal, err := vm.RunString(`JSON.stringify(globalThis.__personaSemanticRaw)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw cdpSemanticRaw
+	if err := json.Unmarshal([]byte(rawVal.String()), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.Elements) != 1 {
+		t.Fatalf("elements = %d, want 1: %+v", len(raw.Elements), raw.Elements)
+	}
+	el := raw.Elements[0]
+	if len(el.Role) > 64 || strings.Contains(el.Role, "password") {
+		t.Fatalf("JS role = %q (len %d), want <=64 and no password token", el.Role, len(el.Role))
+	}
+	if !el.Secure {
+		t.Fatalf("JS Secure = false for late password role: %+v", el)
+	}
+	elems, _ := cdpBuildSemanticElements(raw)
+	if len(elems) != 1 || !elems[0].Secure || len(elems[0].Role) > cdpSemanticMaxRoleBytes {
+		t.Fatalf("Go element = %+v", elems)
+	}
+	treeJSON, _ := json.Marshal(&proto.PersonaControlTree{Revision: 1, Elements: elems})
+	if strings.Contains(string(treeJSON), "SECRET") || strings.Contains(string(treeJSON), "password") {
+		t.Fatalf("semantic tree leaked late role/text: %s", treeJSON)
 	}
 }
 

@@ -21,6 +21,9 @@ const (
 	cdpSemanticMaxTrackedKeys = 128
 	// cdpSemanticMaxTextBytes bounds every free-text field emitted into the semantic tree.
 	cdpSemanticMaxTextBytes = 120
+	// cdpSemanticMaxRoleBytes bounds the role field, which is hashed into refs and copied into every element. ARIA
+	// roles are short tokens; the cap also prevents a multi-kilobyte role attribute from inflating payloads/fingerprints.
+	cdpSemanticMaxRoleBytes = 64
 	// cdpSemanticMaxPathBytes bounds the deterministic DOM path used in a semantic ref anchor.
 	cdpSemanticMaxPathBytes = 300
 	// cdpSemanticRefHashBytes controls the short hash suffix length (8 hex characters).
@@ -87,11 +90,28 @@ func cdpClipText(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+// cdpNormalizeRole trims and lowercases a role attribute (which may be a whitespace-separated token list) and bounds
+// it at a UTF-8 boundary before it is hashed into a ref or copied into PersonaControlElement.Role.
+func cdpNormalizeRole(role string) string {
+	return cdpClipText(strings.ToLower(strings.TrimSpace(role)), cdpSemanticMaxRoleBytes)
+}
+
+// cdpRoleHasPassword reports whether the raw role attribute contains a password token. It inspects the unbounded
+// value so role truncation never weakens the secure fallback.
+func cdpRoleHasPassword(role string) bool {
+	for _, token := range strings.Fields(strings.ToLower(role)) {
+		if token == "password" {
+			return true
+		}
+	}
+	return false
+}
+
 // cdpSemanticRefBase is the deterministic anchor for a semantic ref: role, accessible label or stable identifier,
 // and DOM path. Elements with a stable identifier keep their ref across label edits; anonymous elements include the
 // accessible label. Ephemeral numeric indices are never part of the anchor.
 func cdpSemanticRefBase(e cdpSemanticRawElement) string {
-	role := strings.ToLower(strings.TrimSpace(e.Role))
+	role := cdpNormalizeRole(e.Role)
 	ident := cdpClipText(e.Identifier, cdpSemanticMaxTextBytes)
 	path := cdpClipText(e.Path, cdpSemanticMaxPathBytes)
 	if ident != "" {
@@ -159,7 +179,7 @@ func cdpBuildSemanticElements(raw cdpSemanticRaw) ([]proto.PersonaControlElement
 	usedBase := make(map[string]int, limit)
 	for i := 0; i < limit; i++ {
 		re := raw.Elements[i]
-		role := strings.ToLower(strings.TrimSpace(re.Role))
+		role := cdpNormalizeRole(re.Role)
 		if role == "" {
 			continue
 		}
@@ -170,7 +190,7 @@ func cdpBuildSemanticElements(raw cdpSemanticRaw) ([]proto.PersonaControlElement
 		if n > 1 {
 			ref = baseRef + "_" + strconv.Itoa(n)
 		}
-		secure := re.Secure || role == "password"
+		secure := re.Secure || cdpRoleHasPassword(re.Role)
 		el := proto.PersonaControlElement{
 			Ref:        ref,
 			Role:       proto.ControlBatchElementRole(role),
@@ -292,12 +312,38 @@ func (t *cdpSemanticTracker) touchLocked(key string) {
 	t.lruOrder = append(t.lruOrder, key)
 }
 
-// apply records one snapshot for key and returns its monotonic revision plus the refs that were added/changed
-// (in current DOM order) and removed (in previous DOM order).
-func (t *cdpSemanticTracker) apply(key string, elements []proto.PersonaControlElement) (revision int64, changed, removed []string) {
+// cdpSemanticCandidate is the uncommitted result of diffing one snapshot against the last committed baseline. The
+// baseline is deliberately not mutated until the clipped payload has been assembled, so entries dropped by output
+// clipping keep their previous state and are re-reported on a later snapshot.
+type cdpSemanticCandidate struct {
+	key          string
+	revision     int64
+	fingerprints map[string]string
+	order        []string
+	changed      []string
+	removed      []string
+	prev         *cdpSemanticHistoryEntry
+}
+
+// cdpSemanticDelivery describes the semantic entries that survived output clipping and were actually sent in the
+// final result. Counts are prefix lengths of the candidate's element/changed/removed lists.
+type cdpSemanticDelivery struct {
+	present  bool
+	elements int
+	changed  int
+	removed  int
+}
+
+func (t *cdpSemanticTracker) prepare(key string, elements []proto.PersonaControlElement) *cdpSemanticCandidate {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.prepareLocked(key, elements)
+}
+
+// prepareLocked computes the candidate; the caller must hold t.mu.
+func (t *cdpSemanticTracker) prepareLocked(key string, elements []proto.PersonaControlElement) *cdpSemanticCandidate {
 	prev := t.entries[key]
+	var revision int64
 	if prev != nil {
 		revision = prev.revision + 1
 	} else {
@@ -305,6 +351,7 @@ func (t *cdpSemanticTracker) apply(key string, elements []proto.PersonaControlEl
 	}
 	fingerprints := make(map[string]string, len(elements))
 	order := make([]string, 0, len(elements))
+	var changed []string
 	for _, el := range elements {
 		fp := cdpSemanticElementFingerprint(el)
 		if _, dup := fingerprints[el.Ref]; dup {
@@ -321,6 +368,7 @@ func (t *cdpSemanticTracker) apply(key string, elements []proto.PersonaControlEl
 			changed = append(changed, el.Ref)
 		}
 	}
+	var removed []string
 	if prev != nil {
 		for _, ref := range prev.order {
 			if _, still := fingerprints[ref]; !still {
@@ -328,8 +376,102 @@ func (t *cdpSemanticTracker) apply(key string, elements []proto.PersonaControlEl
 			}
 		}
 	}
-	t.entries[key] = &cdpSemanticHistoryEntry{revision: revision, fingerprints: fingerprints, order: order}
-	t.touchLocked(key)
+	var prevCopy *cdpSemanticHistoryEntry
+	if prev != nil {
+		prevCopy = &cdpSemanticHistoryEntry{
+			revision:     prev.revision,
+			fingerprints: make(map[string]string, len(prev.fingerprints)),
+			order:        append([]string(nil), prev.order...),
+		}
+		for ref, fp := range prev.fingerprints {
+			prevCopy.fingerprints[ref] = fp
+		}
+	}
+	return &cdpSemanticCandidate{
+		key:          key,
+		revision:     revision,
+		fingerprints: fingerprints,
+		order:        order,
+		changed:      changed,
+		removed:      removed,
+		prev:         prevCopy,
+	}
+}
+
+// commit advances the baseline using only the entries present in the delivered payload. Element records and changed
+// refs update fingerprints to the candidate value; delivered removed refs are deleted. Everything omitted from the
+// payload retains its previous baseline state, so a later snapshot recomputes and re-reports it. When no semantic tree
+// was delivered (for example the text-only clipping fallback), the baseline is left untouched.
+func (t *cdpSemanticTracker) commit(cand *cdpSemanticCandidate, delivery cdpSemanticDelivery) {
+	if cand == nil || !delivery.present {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.commitLocked(cand, delivery)
+}
+
+// commitLocked advances the baseline; the caller must hold t.mu.
+func (t *cdpSemanticTracker) commitLocked(cand *cdpSemanticCandidate, delivery cdpSemanticDelivery) {
+	fps := make(map[string]string)
+	if cand.prev != nil {
+		for ref, fp := range cand.prev.fingerprints {
+			fps[ref] = fp
+		}
+	}
+	nElem := delivery.elements
+	if nElem < 0 {
+		nElem = 0
+	} else if nElem > len(cand.order) {
+		nElem = len(cand.order)
+	}
+	for i := 0; i < nElem; i++ {
+		ref := cand.order[i]
+		fps[ref] = cand.fingerprints[ref]
+	}
+	nChanged := delivery.changed
+	if nChanged < 0 {
+		nChanged = 0
+	} else if nChanged > len(cand.changed) {
+		nChanged = len(cand.changed)
+	}
+	for i := 0; i < nChanged; i++ {
+		ref := cand.changed[i]
+		if fp, ok := cand.fingerprints[ref]; ok {
+			fps[ref] = fp
+		}
+	}
+	nRemoved := delivery.removed
+	if nRemoved < 0 {
+		nRemoved = 0
+	} else if nRemoved > len(cand.removed) {
+		nRemoved = len(cand.removed)
+	}
+	for i := 0; i < nRemoved; i++ {
+		delete(fps, cand.removed[i])
+	}
+
+	// Reconstruct order with current DOM order for live baseline refs, then retained previous-only refs whose
+	// removal was not delivered. Every baseline ref appears exactly once.
+	seen := make(map[string]bool, len(fps))
+	order := make([]string, 0, len(fps))
+	for _, ref := range cand.order {
+		if _, ok := fps[ref]; ok && !seen[ref] {
+			order = append(order, ref)
+			seen[ref] = true
+		}
+	}
+	if cand.prev != nil {
+		for _, ref := range cand.prev.order {
+			if _, ok := fps[ref]; ok && !seen[ref] {
+				order = append(order, ref)
+				seen[ref] = true
+			}
+		}
+	}
+
+	t.entries[cand.key] = &cdpSemanticHistoryEntry{revision: cand.revision, fingerprints: fps, order: order}
+	t.touchLocked(cand.key)
 	for len(t.entries) > t.max && len(t.lruOrder) > 0 {
 		oldest := t.lruOrder[0]
 		t.lruOrder = t.lruOrder[1:]
@@ -338,7 +480,21 @@ func (t *cdpSemanticTracker) apply(key string, elements []proto.PersonaControlEl
 		}
 		delete(t.entries, oldest)
 	}
-	return revision, changed, removed
+}
+
+// apply prepares and fully commits one snapshot atomically. It is the unclipped path used by unit tests and callers that
+// always deliver the complete tree.
+func (t *cdpSemanticTracker) apply(key string, elements []proto.PersonaControlElement) (revision int64, changed, removed []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cand := t.prepareLocked(key, elements)
+	t.commitLocked(cand, cdpSemanticDelivery{
+		present:  true,
+		elements: len(cand.order),
+		changed:  len(cand.changed),
+		removed:  len(cand.removed),
+	})
+	return cand.revision, cand.changed, cand.removed
 }
 
 // cdpSnapshotLockEntry is a reference-counted per-(session, tab) mutex. Entries are forgotten when the last
@@ -419,20 +575,69 @@ func (l *cdpSnapshotLockSet) size() int {
 	return len(l.entries)
 }
 
+// cdpSemanticTrack carries the uncommitted dirty-diff candidate for one tracked Look across output clipping. The
+// per-tab snapshot lock remains held until the caller commits the delivered entries and releases the handle, so a
+// concurrent snapshot cannot prepare against a partially committed baseline.
+type cdpSemanticTrack struct {
+	cand   *cdpSemanticCandidate
+	unlock func()
+}
+
+// commit advances the tracker baseline to exactly the entries present in the final clipped payload.
+func (h *cdpSemanticTrack) commit(delivery cdpSemanticDelivery) {
+	if h == nil || h.cand == nil {
+		return
+	}
+	cdpSemanticHistory.commit(h.cand, delivery)
+}
+
+// release unlocks the per-tab snapshot sequence. It must be called exactly once after the payload is assembled and
+// committed (or discarded on an error path).
+func (h *cdpSemanticTrack) release() {
+	if h == nil || h.unlock == nil {
+		return
+	}
+	h.unlock()
+	h.unlock = nil
+}
+
+// cdpSemanticDeliveryFromOutput reads the semantic_tree lists that survived clipJSON in the final wire output. Counting
+// the actual delivered prefixes (rather than the pre-clip candidate) guarantees the baseline matches what the model saw.
+func cdpSemanticDeliveryFromOutput(out []byte) cdpSemanticDelivery {
+	var top struct {
+		Tree *struct {
+			Elements []json.RawMessage `json:"elements"`
+			Changed  []json.RawMessage `json:"changed"`
+			Removed  []json.RawMessage `json:"removed"`
+		} `json:"semantic_tree"`
+	}
+	if err := json.Unmarshal(out, &top); err != nil || top.Tree == nil {
+		return cdpSemanticDelivery{}
+	}
+	return cdpSemanticDelivery{
+		present:  true,
+		elements: len(top.Tree.Elements),
+		changed:  len(top.Tree.Changed),
+		removed:  len(top.Tree.Removed),
+	}
+}
+
 // cdpSnapshotAndSemantic runs the backward-compatible text snapshot expression and, when the page exposes the
-// structured payload, builds the semantic tree, updates the per-tab tracker and installs semantic refs for resolution.
-// It falls back to parsing the legacy snapshot lines when the structured payload is unavailable so Look still emits an
-// additive semantic_tree and semantic refs stay resolvable. The whole sequence is serialized per (session, tab).
-func cdpSnapshotAndSemantic(ctx context.Context, client *cdpClient, tabSID, session, alias string, full, track bool) (string, *proto.PersonaControlTree, error) {
+// structured payload, builds the semantic tree and prepares (but does not commit) the per-tab dirty diff. It falls
+// back to parsing the legacy snapshot lines when the structured payload is unavailable so Look still emits an additive
+// semantic_tree and semantic refs stay resolvable. The whole sequence stays serialized per (session, tab) until the
+// returned track handle is released. Callers must commit the clipped delivery and then release; track=false yields a
+// nil candidate and only serializes the evaluation sequence.
+func cdpSnapshotAndSemantic(ctx context.Context, client *cdpClient, tabSID, session, alias string, full, track bool) (string, *proto.PersonaControlTree, *cdpSemanticTrack, error) {
 	key := cdpSemanticKey(session, alias)
 	unlock := cdpSnapshotLocks.lock(key)
-	defer unlock()
 	text, err := cdpEvalString(ctx, client, tabSID, cdpSnapshotExpr(full))
 	if err != nil {
-		return "", nil, err
+		unlock()
+		return "", nil, nil, err
 	}
-	tree := cdpCollectSemanticTree(ctx, client, tabSID, key, text, track)
-	return text, tree, nil
+	tree, cand := cdpCollectSemanticTree(ctx, client, tabSID, key, text, track)
+	return text, tree, &cdpSemanticTrack{cand: cand, unlock: unlock}, nil
 }
 
 // cdpParseSnapshotLines builds fallback raw elements from legacy "[ref=N] role \"label\"" snapshot lines.
@@ -484,10 +689,11 @@ func cdpParseSnapshotLines(text string) cdpSemanticRaw {
 	return raw
 }
 
-// cdpCollectSemanticTree builds the tree and installs semantic refs for the tab. Only a tree that is actually
-// returned to the caller (Look) advances the per-tab revision and dirty-diff baseline; script page.snapshot() calls
-// pass track=false so their discarded observations cannot hide future Changed/Removed refs.
-func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key, snapshotText string, track bool) *proto.PersonaControlTree {
+// cdpCollectSemanticTree builds the tree and installs semantic refs for the tab. When track is true it prepares the
+// per-tab revision and dirty diff against the committed baseline but does not commit it; the caller commits only the
+// entries that survive output clipping. Script page.snapshot() calls pass track=false so their discarded observations
+// cannot hide future Changed/Removed refs.
+func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key, snapshotText string, track bool) (*proto.PersonaControlTree, *cdpSemanticCandidate) {
 	rawVal, err := cdpEval(ctx, client, tabSID, cdpSemanticRawExpr, false)
 	var raw cdpSemanticRaw
 	haveRaw := false
@@ -501,8 +707,12 @@ func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key,
 	elements, refToIndex := cdpBuildSemanticElements(raw)
 	var revision int64
 	var changed, removed []string
+	var cand *cdpSemanticCandidate
 	if track {
-		revision, changed, removed = cdpSemanticHistory.apply(key, elements)
+		cand = cdpSemanticHistory.prepare(key, elements)
+		revision = cand.revision
+		changed = cand.changed
+		removed = cand.removed
 	}
 	if len(refToIndex) > 0 {
 		_, _ = cdpEval(ctx, client, tabSID, cdpSetSemanticRefsExpr(refToIndex), false)
@@ -515,7 +725,7 @@ func cdpCollectSemanticTree(ctx context.Context, client *cdpClient, tabSID, key,
 		Changed:  changed,
 		Window:   cdpSemanticWindow(raw.Window),
 	}
-	return tree
+	return tree, cand
 }
 
 // clipJSONWithSemanticTree shrinks a result that has an additive semantic_tree until it fits the clipJSON budget,

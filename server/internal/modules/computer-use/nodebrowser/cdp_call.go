@@ -142,7 +142,10 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 
 	result := map[string]any{}
 	if p.Look {
-		snap, tree, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full, true)
+		snap, tree, track, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full, true)
+		if track != nil {
+			defer track.release()
+		}
 		if snapErr != nil {
 			result["error"] = snapErr.Error()
 		} else {
@@ -174,7 +177,13 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 			}
 		}
 		raw, _ := json.Marshal(result)
-		res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
+		clipped := clipJSON(raw)
+		// Commit only the semantic entries present in the final clipped payload so refs dropped by the byte cap keep
+		// their prior baseline state and are re-reported on a later Look. The per-tab lock is still held via track.
+		if track != nil {
+			track.commit(cdpSemanticDeliveryFromOutput(clipped))
+		}
+		res := &proto.ComputerResult{Output: json.RawMessage(clipped)}
 		res.Image = capture.ScreenshotImage(shotPath)
 		return res, nil
 	}
@@ -852,7 +861,10 @@ func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs
 		if alias == "" {
 			alias = "p1"
 		}
-		snap, _, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full, false)
+		snap, _, track, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full, false)
+		if track != nil {
+			track.release()
+		}
 		if err != nil {
 			return nil, err
 		}
