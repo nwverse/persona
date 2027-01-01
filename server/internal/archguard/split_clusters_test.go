@@ -404,6 +404,15 @@ var movedClusters = []struct {
 		"PutUsageBackfill", "PutUsageBackfillZst",
 		"UsageDirectionSpans", "UsageBucketsRange", "UsageSessionShardsRange", "DeleteUsageSessionShardsBefore",
 	}},
+	// L0 NodeGraph persistence (#34788, #52878): nodes, connections, and nodegraph_signals extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and db.BeginTxWithOptions, removing internal/nodegraphwire
+	// and (*DB).NodeGraph() from internal/db.
+	{"db", "nodegraph/pgstore", []string{"nodegraph"}, []string{
+		"NodeGraphStore", "NodeGraph",
+		"GetGraphNode", "ListGraphNodes", "UpsertGraphNode",
+		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
+		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
