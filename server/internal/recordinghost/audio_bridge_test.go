@@ -687,6 +687,7 @@ func TestAudioBridgeDualProcess(t *testing.T) {
 // chunks and retries reuse it, and an invalid option is rejected before any
 // write. Meeting recordings keep the ordinary no-window behavior.
 func TestAudioBridgeDayFirstChunk(t *testing.T) {
+	t.Setenv("PERSONA_DAY_AUDIO_TTL", "")
 	h := newAudioBridgeHarness(t)
 	id := audioBridgeTestID
 	metaPath := filepath.Join(h.st.Path(kb.KindRecording, id), "meta.json")

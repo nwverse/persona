@@ -12,6 +12,7 @@ import (
 
 func newDayAudioRangeStore(t *testing.T, id string) *Store {
 	t.Helper()
+	t.Setenv(dayAudioFirstChunkTTLEnv, "")
 	st := newAudioRangeTestStoreFor(t, id)
 	raw := []byte(`{"kind":"day"}` + "\n")
 	if err := os.WriteFile(st.Path(KindRecording, id, "meta.json"), raw, 0o600); err != nil {
@@ -234,8 +235,8 @@ func TestParseDayAudioFirstChunkTTL(t *testing.T) {
 }
 
 func TestAudioDayFirstChunkConfiguredTTLIsUsedOnce(t *testing.T) {
-	t.Setenv(dayAudioFirstChunkTTLEnv, "72h")
 	st := newDayAudioRangeStore(t, audioRangeTestID)
+	t.Setenv(dayAudioFirstChunkTTLEnv, "72h")
 	id := audioRangeTestID
 	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
 	state, err := st.AudioPutRangeDayFirstChunk(id, 0, audioPCM(0, 20), now)
