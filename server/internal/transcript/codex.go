@@ -827,10 +827,17 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 }
 
 func codexImagePath(path string) string {
-	if escaped, ok := strings.CutPrefix(path, "file://"); ok {
-		path, _ = url.PathUnescape(escaped)
+	escaped, ok := strings.CutPrefix(path, "file://")
+	if !ok {
+		return path
 	}
-	return path
+	if host, _, found := strings.Cut(escaped, "/"); found && strings.EqualFold(host, "localhost") {
+		escaped = escaped[len(host):]
+	}
+	if decoded, err := url.PathUnescape(escaped); err == nil {
+		return decoded
+	}
+	return escaped
 }
 
 func codexImageRead(meta *Meta, mk func(int, string, string, string) proto.Item, id, path string) []proto.Item {
