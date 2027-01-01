@@ -47,7 +47,7 @@ func suggestionSendOnly(ctx context.Context) bool {
 // send. The ledger checks and stores; what it cannot know (a judgement of the final text, the chosen sender's words,
 // what else went out to the chat) is found out here, between its steps.
 func (s *Service) confirmSuggestionReply(ctx context.Context, id string, answer ledger.Response, in suggestionReq, judged *record.InboxReplyPolicySnapshot, judgeErr error) (record.InboxItem, bool, error) {
-	clientID := inboxcontext.SuggestionConfirmClientID(in.ClientID, id, in.Version, in.AcknowledgeTarget, validClientID, namedClientID)
+	clientID := inboxcontext.SuggestionConfirmClientID(in.ClientID, id, in.Version, in.AcknowledgeTarget, record.ValidClientID, namedClientID)
 	approved := in.SelectedSender
 	existing := inboxSelectedSenderFromCtx(ctx)
 	if approved == "" && existing != nil {

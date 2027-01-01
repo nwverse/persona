@@ -390,5 +390,6 @@
   "placement_headroom_memory": "{free} free RAM",
   "placement_headroom_active": "{count} active",
   "placement_headroom_load": "load {load}/{cores} cores",
-  "codex_effort_terminal": "Codex will start in the terminal to use the requested reasoning effort. Approvals and questions will use the terminal screen."
+  "codex_effort_terminal": "Codex will start in the terminal to use the requested reasoning effort. Approvals and questions will use the terminal screen.",
+  "front_lane_answered": "Answered while Persona was working"
 }

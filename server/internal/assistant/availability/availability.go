@@ -564,7 +564,8 @@ type AvailabilityStats struct {
 	// AskOutcome: by card kind, then by who answered: how many and after how long.
 	// FrontLaneShadow: where the front lane would have sent the owner's messages (front_lane.go); absent when none
 	// was recorded.
-	FrontLaneShadow *frontLaneShadow                `json:"front_lane_shadow,omitempty"`
+	FrontLane       *frontLaneCounts                `json:"front_lane,omitempty"`
+	FrontLaneShadow *frontLaneCounts                `json:"front_lane_shadow,omitempty"`
 	AskOutcome      map[string]map[string]waitStats `json:"ask_outcome"`
 	// Supervision: per model and effort the reviewer ran on, the tasks it accepted, those reopened within a day and
 	// their rework rounds; per day and supervisor conversation, the tasks accepted next to the output
@@ -833,7 +834,7 @@ func SummarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 		}
 		out.AskOutcome[k[0]][k[1]] = waitsOf(v)
 	}
-	out.FrontLaneShadow = summarizeFrontLaneShadow(since, events)
+	out.FrontLane, out.FrontLaneShadow = summarizeFrontLane(FrontLaneEvent, since, events), summarizeFrontLane(FrontLaneShadowEvent, since, events)
 	out.Supervision = SummarizeSupervision(since, since.Add(time.Duration(hours)*time.Hour), events, loc)
 	return out
 }

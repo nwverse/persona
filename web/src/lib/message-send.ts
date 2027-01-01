@@ -90,8 +90,9 @@ function create(mid: string, sid: string, id: string, old = flights.get(key(mid,
 }
 /** What every message send says on its own request (#10661), as client_hello does (lib/api.ts CLIENT_FEATURES): it shows a
  *  message the hub holds for an Agent whose computer is away (lib/undelivered.ts). The hub holds one only for a page that
- *  declares it, and a page whose socket is down has no client_hello to go by. */
-const SEND_HEADERS = { "X-Persona-Features": "agent_message_hold" };
+ *  declares it, and a page whose socket is down has no client_hello to go by. It also shows an answer given beside a busy
+ *  main conversation (#52083, lib/front-lane.ts). */
+const SEND_HEADERS = { "X-Persona-Features": "agent_message_hold, front_lane" };
 const started = new Set<(mid: string, sid: string, id: string) => void>();
 /** `start` hears of every message this page sends, a retry included, before it goes out; `change` whenever what is known
  *  of one changes. */

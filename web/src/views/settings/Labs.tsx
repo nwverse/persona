@@ -32,6 +32,7 @@ import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { mainContextMenuLabsSource } from "../../lib/labs-main-context-menu";
 import { frontLaneShadowLabsSource } from "../../lib/labs-front-lane-shadow";
+import { frontLaneLabsSource } from "../../lib/labs-front-lane";
 import { mainTrayExcludeDirectionsLabsSource } from "../../lib/labs-main-tray-exclude-directions";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
 import { useChosenManager, useKnownDefault, useShownManager, sameManager } from "../../lib/manager-choice";
@@ -433,6 +434,7 @@ function LabCards({
     visual_answers: manager && <VisualAnswersLab key={manager} manager={manager} labCard={labCard} />,
     main_context_menu: manager && anchored("main-context-menu-lab", form(mainContextMenuLabsSource(manager), { fieldBadge: badge("main_context_menu") })),
     front_lane_shadow: manager && anchored("front-lane-shadow-lab", form(frontLaneShadowLabsSource(manager), { fieldBadge: badge("front_lane_shadow") })),
+    front_lane: manager && anchored("front-lane-lab", form(frontLaneLabsSource(manager), { fieldBadge: badge("front_lane") })),
     main_tray_exclude_directions: manager && anchored("main-tray-exclude-directions-lab", form(mainTrayExcludeDirectionsLabsSource(manager), { fieldBadge: badge("main_tray_exclude_directions") })),
     meeting_auto_join: anchored("meeting-auto-join-lab", form(meetingAutoJoin)),
     online_meetings: anchored("online-meetings-lab", form(onlineMeetings)),
@@ -468,7 +470,7 @@ function LabCards({
   const categoryCards: Partial<Record<V2CategoryId, readonly (keyof typeof cards)[]>> = {
     appearance: ["rpg_role_icons", "visual_answers", "readable_work_rows", "graph_narrow"],
     "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "side_workspace", "extension_conversation", "task_detail_tabs", "verify_drawer"],
-    assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "main_tray_exclude_directions", "front_lane_shadow", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
+    assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "main_tray_exclude_directions", "front_lane_shadow", "front_lane", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["project_workspace", "kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],
     agents: ["agents_highlights", "terminal_local_output", "workflow_phase_bars"],

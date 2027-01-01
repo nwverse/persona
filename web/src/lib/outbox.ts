@@ -24,7 +24,7 @@ import { parseUserText, type ChatLine, type UserMessage } from "./turns";
 import { isMeaningfulTime, MEANINGFUL_SINCE_MS } from "./times";
 import type { Item, Session, UndeliveredMessage } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
-import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
+import { answeredBeside, assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
 import { registerSignInPreserver } from "./sign-in-preservation";
 import { credentialChangeTracker } from "./credential-change";
@@ -1099,6 +1099,13 @@ export async function deliver(mid: string, sid: string, e: OutboxEntry, clearDra
         },
       });
     });
+    if (answeredBeside(r)) {
+      // answered beside the busy conversation (#52083): the feed has the message and its answer, and no line comes for it
+      flight.finish("failed");
+      forgetOutgoing(key, e.id);
+      write(key, list(key).filter((x) => x.id !== e.id));
+      return true;
+    }
     assertDelivered(r); // a bare operation receipt is no delivery (#10194)
     if (!flight.current()) {
       if (list(key).includes(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));

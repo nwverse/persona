@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -80,7 +81,7 @@ func personalTodoHandoffInput(id modapi.PersonalTodoID, in modapi.PersonalTodoHa
 		return "", to, "", err
 	}
 	if clientID := strings.TrimSpace(string(in.ClientID)); clientID != "" {
-		if validClientID(clientID) {
+		if record.ValidClientID(clientID) {
 			clientID = strings.ToLower(clientID)
 		}
 		key = "client\n" + clientID

@@ -14,3 +14,31 @@ func RenderFrontLaneRoute() string { return render("assistant/front_lane_route",
 
 // RenderFrontLaneInput is the message it decides about.
 func RenderFrontLaneInput(in FrontLaneInput) string { return render("assistant/front_lane_input", in) }
+
+// FrontLaneAnswered is a message the front lane answered.
+type FrontLaneAnswered struct{ Said, Answer string }
+
+// FrontLaneQuestion is what the front lane answers from.
+type FrontLaneQuestion struct {
+	Now, Doing       string
+	Leads            []RouteLeader
+	Todos, Followups string
+	Searched         bool // the notes were searched, and Notes is what was found
+	Notes            string
+	Earlier          []FrontLaneAnswered
+	Message          string
+}
+
+// RenderFrontLaneAnswer is the system prompt that answers an owner's message beside the main conversation
+// (assistant/front_lane_answer). It never changes between calls.
+func RenderFrontLaneAnswer() string { return render("assistant/front_lane_answer", nil) }
+
+// RenderFrontLaneQuestion is the message it answers, and the material.
+func RenderFrontLaneQuestion(in FrontLaneQuestion) string {
+	return render("assistant/front_lane_question", in)
+}
+
+// RenderFrontLaneTold tells the main conversation what was answered for it, in front of the owner's next message.
+func RenderFrontLaneTold(answered []FrontLaneAnswered) string {
+	return render("assistant/front_lane_told", answered)
+}

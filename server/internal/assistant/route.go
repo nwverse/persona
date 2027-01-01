@@ -15,9 +15,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -698,3 +700,73 @@ func (h directionHandoffHost) FinishHandoff(ctx context.Context, _, _ string) {
 	h.s.directionTreeSoon()
 	h.s.publish(ctx)
 }
+
+// The front lane's place in the assistant (#52083, conversation/frontlane): what it may read, and what an answer undoes.
+
+// frontLaneTakes says whether the owner's message p was answered beside the main conversation, so that it is not
+// delivered. What the hub's session.user_spoke opened for a turn is then taken back: there is none.
+func (s *Service) frontLaneTakes(ctx context.Context, p SendParams) (bool, error) {
+	cfg := s.settings(ctx)
+	st, ok := s.store().(frontlane.Store)
+	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane()) {
+		return false, nil
+	}
+	ref := SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}
+	router, _ := s.moduleKernel(ctx).OwnerMessageRouter()
+	taken, err := frontlane.New(&s.avail.lane, st, router,
+		func() (string, bool) { return s.availability().FrontLaneState(ref) },
+		func(ctx context.Context, text string) modapi.OwnerMessage { return s.frontLaneMessage(ctx, p, text) },
+		func(ctx context.Context, id string, a assistantwire.FrontLaneAnswer) error {
+			_, err := s.appendFeedOnce(ctx, id, p.SessionID, feedNotice, "", noticeBody{FrontLane: &a,
+				Text: i18n.T(s.lang(ctx), "assistant-front_lane.answered", i18n.Args{"said": a.Said, "answer": a.Answer})})
+			return err
+		},
+		func(state, outcome, by string, took time.Duration) {
+			s.availability().FrontLaneDecided(ref, state, outcome, by, took)
+		}).Take(ctx, p)
+	if taken {
+		id, _ := p.Params["client_msg_id"].(string)
+		s.availability().AvailOwnerFailed(p.MachineID, p.SessionID)
+		s.relays.OwnerOutcome(ctx, p.SessionID, id, false)
+		s.supervisorSettleOutcome(ctx, ConversationSent{MachineID: p.MachineID, SessionID: p.SessionID, ClientMsgID: id, Outcome: assistantwire.ConversationFailed})
+	}
+	return taken, err
+}
+
+// tellFrontLane tells the main conversation what was answered beside it, with the owner's message in params.
+func (s *Service) tellFrontLane(ctx context.Context, p SendParams, params map[string]any) {
+	cfg := s.settings(ctx)
+	st, ok := s.store().(frontlane.Store)
+	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLane()) {
+		return
+	}
+	if err := frontlane.Tell(ctx, st, p.SessionID, params); err != nil {
+		s.logf("front lane: %v", err) // the message goes without it, and the next one tells
+	}
+}
+
+// frontLaneMessage is the owner's message p as the front lane is given it.
+func (s *Service) frontLaneMessage(ctx context.Context, p SendParams, text string) modapi.OwnerMessage {
+	doing, _ := s.session(ctx, p.MachineID, p.SessionID)
+	return modapi.OwnerMessage{Text: text, Doing: strings.TrimSpace(doing.Activity + "\n" + doing.LastText), Leads: s.frontLaneLeads(ctx, s.settings(ctx)),
+		Read: func(ctx context.Context, what modapi.OwnerMessageRead, query string) string {
+			if what == modapi.OwnerMessageNow {
+				return time.Now().In(s.location(ctx)).Format("Mon 2006-01-02 15:04 MST")
+			}
+			tool, args := frontlane.ReadTool(what, query)
+			if tool == "" {
+				return ""
+			}
+			res, err := s.runTool(withToolCaller(ctx, p.MachineID, p.SessionID), p.MachineID, p.SessionID, tool, args)
+			if err != nil {
+				return ""
+			}
+			return res
+		},
+		Ask: func(ctx context.Context, system, input string, out any) error {
+			return s.models().PurposeModel(assistantwire.PurposeReception).JSONMax(ctx, system, input, frontLaneMaxTokens, out)
+		}}
+}
+
+// frontLaneMaxTokens: an answer is a few sentences in a small JSON object.
+const frontLaneMaxTokens = 800

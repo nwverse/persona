@@ -643,6 +643,7 @@
   "labs.selection_menu": "選択したテキストの右クリックメニュー",
   "labs.hide_leader_view_bar": "方向会話の「フォーカス/全ログ」切替バーを隠す",
   "labs.front_lane_shadow": "作業中のメッセージの振り分けを計測",
+  "labs.front_lane": "作業中でもすぐに答える",
   "labs.main_tray_exclude_directions": "メイン会話のタスクトレイに方向のタスクを表示しない",
   "labs.sidebar_derived_click_popover": "チャット行クリック時に派生作業ポップオーバーを開く",
   "labs.workspace_checkpoint_rewind": "ワークスペース・チェックポイントの巻き戻し",

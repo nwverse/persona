@@ -50,6 +50,8 @@ type UILabs struct {
 	// FrontLaneShadow measures who could take the owner's messages while the main conversation works (#52083).
 	// It changes nothing about where they go.
 	FrontLaneShadow LabChoice `json:"front_lane_shadow"`
+	// FrontLane answers the owner's messages beside the main conversation while it works, when that is possible (#52083).
+	FrontLane LabChoice `json:"front_lane"`
 }
 
 // LabExpectations contains the optional compare-and-swap values for a partial assistant settings update.

@@ -91,7 +91,8 @@ import { runStep, sameStep, turnDone, type RunStep } from "../../../lib/run-step
 import { stabilizeLines, stableValue } from "../../../lib/stable-lines";
 import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
-import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
+import { dropAnswered, frontLaneAnswer } from "../../../lib/front-lane";
+import { AGENT_MESSAGE_HOLD_FEATURE, answeredBeside, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { useBotChatShut } from "../../../lib/bot-shut";
 import type { EphemeralChat } from "../../../lib/ephemeral-chat";
 import { acceptOutgoing, canRecoverEdgeAuthToDraft, checkOutbox, claimedLines, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepInChat, keepOutgoing, mergePlacedFailures, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWentIn, outboxWhileLoading, placeFailed, placeUndelivered, pruneOutboxBefore, registerOutboxRecheck, relayNotice, releaseQueuedOutbox, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, standsInChat, takeFromChat, type DeliveryReply } from "../../../lib/outbox";
@@ -1855,6 +1856,16 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
+  // A message answered beside the busy conversation (#52083) has its copy in the feed, also when this page never heard how
+  // its send ended.
+  useEffect(() => {
+    const waiting = new Set([...pending, ...outbox].map((e) => e.id));
+    const answered = taskFeed.flatMap((it) => frontLaneAnswer(it)?.client_msg_id ?? []).filter((id) => waiting.has(id));
+    if (!answered.length) return;
+    for (const id of answered) dropAnswered(mid, sid, id);
+    setPending((ps) => ps.filter((p) => !answered.includes(p.id)));
+  }, [taskFeed, pending, outbox, mid, sid]);
+
   // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
   // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,
   // while ordinary user messages degrade into an unconfirmed outbox bubble (Check / Copy / Resend / Delete) instead of
@@ -3362,6 +3373,12 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         });
         if (!flight.current()) {
           notHeard(reply?.queued || flight.queued());
+          return true;
+        }
+        if (answeredBeside(reply)) {
+          flight.finish("failed"); // no turn answers it, and the feed has both
+          dropAnswered(mid, sid, id);
+          setPending((ps) => ps.filter((x) => x.id !== id));
           return true;
         }
         assertDelivered(reply); // a bare operation receipt is no delivery: in doubt, with Check (#10194)

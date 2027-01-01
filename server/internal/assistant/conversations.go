@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -1439,7 +1440,8 @@ type availBook struct {
 	rounds map[[2]string]availRound // the rounds under way
 	ended  map[[2]string]availRound // each conversation's latest round that ended (availLastRound)
 	// c is the availability component, made on first use (availability()).
-	c atomic.Pointer[availability.Component]
+	c    atomic.Pointer[availability.Component]
+	lane frontlane.Line // the owner's messages being decided about (route.go)
 }
 
 // init makes the maps on first use; with b.mu held.

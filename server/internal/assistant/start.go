@@ -1325,6 +1325,9 @@ func (s *Service) appLang(ctx context.Context, lang string) i18n.Lang {
 // filled in (sendModel) and, the first one to a new main conversation started empty, what the old one left before
 // its text. A conversation the machine does not list (yet) that is not the main one keeps what it runs on.
 func (s *Service) SendParams(ctx context.Context, p SendParams) (map[string]any, error) {
+	if taken, err := s.frontLaneTakes(ctx, p); err != nil || taken {
+		return map[string]any{assistantwire.FrontLaneTakenParam: taken}, err
+	}
 	return s.messageParams(ctx, p, true)
 }
 
@@ -1427,6 +1430,9 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 			}
 		}
 		s.reactions().Carry(ctx, p, owner, own, marked, hasContent, params)
+		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && hasContent {
+			s.tellFrontLane(ctx, p, params)
+		}
 		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
 			finalText, _ := params["text"].(string)
@@ -1452,15 +1458,11 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 func (s *Service) shadowFrontLane(ctx context.Context, p SendParams, id, text string) {
 	cfg := s.settings(ctx)
 	router, ok := s.moduleKernel(ctx).OwnerMessageRouter()
-	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLaneShadow()) {
+	if !ok || p.SessionID != cfg.Main || !cfg.Features.On(featurechannel.FeatureFrontLaneShadow()) || cfg.Features.On(featurechannel.FeatureFrontLane()) {
 		return
 	}
 	s.availability().ShadowFrontLane(assistantwire.SessionRef{MachineID: p.MachineID, SessionID: p.SessionID}, id, func(ctx context.Context) modapi.OwnerMessageRoute {
-		doing, _ := s.session(ctx, p.MachineID, p.SessionID)
-		return router.RouteOwnerMessage(ctx, modapi.OwnerMessage{Text: text, Doing: strings.TrimSpace(doing.Activity + "\n" + doing.LastText), Leads: s.frontLaneLeads(ctx, cfg),
-			Ask: func(ctx context.Context, system, input string, out any) error {
-				return s.models().PurposeModel(assistantwire.PurposeReception).JSONMax(ctx, system, input, routeMaxTokens, out)
-			}})
+		return router.RouteOwnerMessage(ctx, s.frontLaneMessage(ctx, p, text))
 	})
 }
 

@@ -54,6 +54,12 @@ func FeatureMainTrayExcludeDirections() Feature {
 	return Feature{feature: "main_tray_exclude_directions"}
 }
 
+// FeatureFrontLane is front_lane: Answer the owner's messages beside the main conversation while it works, when what
+// can be read has the answer.
+func FeatureFrontLane() Feature {
+	return Feature{feature: "front_lane"}
+}
+
 // FeatureFrontLaneShadow is front_lane_shadow: Measure who could take the owner's messages while the main
 // conversation works, without changing where they go.
 func FeatureFrontLaneShadow() Feature {
@@ -264,6 +270,7 @@ func RegistryAll() Registry {
 		NewEntry(FeatureRPGRoleIcons(), StageBeta()),
 		NewEntry(FeatureMainContextMenu(), StageBeta()),
 		NewEntry(FeatureMainTrayExcludeDirections(), StageDev()),
+		NewEntry(FeatureFrontLane(), StageDev()).OfKind(KindAdditive()),
 		NewEntry(FeatureFrontLaneShadow(), StageDev()).OfKind(KindAdditive()),
 		NewEntry(FeatureHideLeaderViewBar(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureHealthMainChat(), StageRemoved(ToggleOff())),

@@ -301,6 +301,9 @@ type SendParams struct {
 	// ReplyInput is a direct app send authenticated by the hub's legacy owner credential. It only qualifies for
 	// missing-reply recovery. Internal sends and other roles cannot set it, and it does not authorize a hand-off.
 	ReplyInput bool `json:"reply_input,omitempty"`
+	// FrontLane is the hub's word that the app that sent this shows an answer given beside the conversation, and that
+	// the hub delivers nothing when Params come back with FrontLaneTakenParam (#52083). An older hub never sends it.
+	FrontLane bool `json:"front_lane,omitempty"`
 	// OriginDeviceID is the hub-authenticated paired device ID (for example "dev_...") that sent this message, or
 	// "" when not sent by a paired user device. Set by the hub from verified credentials, never from request body.
 	OriginDeviceID wireids.DeviceID `json:"origin_device_id,omitempty"`
@@ -316,6 +319,10 @@ type SendParams struct {
 	// from a request body; the channel call sites set it in-process.
 	ChannelOwner bool `json:"-"`
 }
+
+// FrontLaneTakenParam is set in the params of a message that was answered beside the main conversation: it is not
+// delivered.
+const FrontLaneTakenParam = "front_lane_taken"
 
 // KeepUndeliveredParams is assistant.keep_undelivered's params. Params are the app's message as it came (text, images,
 // launcher, model; never what SendParams made of it): a retry runs SendParams again. Human is SendParams.Human for it;

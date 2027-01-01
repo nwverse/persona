@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/timelinewire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // FeedTurnID names the conversation turn a feed card causally belongs to.
@@ -59,6 +60,15 @@ type FeedNoticeBody struct {
 	EmptyNudgeExhausted bool `json:"empty_nudge_exhausted,omitempty"`
 	// OwnerItemID is the original owner item id of an EmptyNudgeExhausted notice.
 	OwnerItemID ConversationItemID `json:"owner_item_id,omitempty"`
+	// FrontLane is set on an answer given beside the main conversation (#52083). Text says the same for an older client.
+	FrontLane *FrontLaneAnswer `json:"front_lane,omitempty"`
+}
+
+// FrontLaneAnswer is the owner's message ClientMsgID and its answer, neither of which is in the transcript.
+type FrontLaneAnswer struct {
+	ClientMsgID wireids.ClientMsgID `json:"client_msg_id"`
+	Said        string              `json:"said"`
+	Answer      string              `json:"answer"`
 }
 
 // NoticeCauseRestart is FeedNoticeBody.Cause for a turn interrupted by a restart.

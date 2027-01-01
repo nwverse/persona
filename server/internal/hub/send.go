@@ -384,6 +384,9 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 				}
 			}
 		}
+		if !strict && !answerOnly(r) && !indirect && todoID == "" && !fresh && personSent(sendCtx) && requestDeclares(r, featureFrontLane) {
+			sendCtx = context.WithValue(sendCtx, frontLaneKey{}, true)
+		}
 		var err error
 		note, err = h.assistantSend(sendCtx, expectedOwner, m, sid, p)
 		if h.machineOwner(m.cfg.ID) != expectedOwner {
@@ -400,6 +403,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 				}
 			}
 			writeSendAssistantErr(w, r, err)
+			return
+		}
+		if taken, _ := p[assistantwire.FrontLaneTakenParam].(bool); taken {
+			// Answered beside the conversation (#52083): the answer is in its feed, and nothing goes to the node.
+			writeRaw(w, http.StatusOK, []byte(`{"ok":true,"front_lane":"answer"}`+"\n"))
 			return
 		}
 		if target, _ := p["owner_approval_handled"].(string); target != "" {
@@ -839,6 +847,12 @@ func (h *Hub) keepUndeliveredWithBody(ctx context.Context, owner string, m *Mach
 // it draws a message held for an Agent on its row (proto.UndeliveredMessage.Computer); the hub lists the same name in
 // proto.Features.
 const featureAgentMessageHold = "agent_message_hold"
+
+// featureFrontLane is what a send declares (X-Persona-Features) when its app shows an answer given beside the main
+// conversation (#52083): the message is then in no transcript, and only the conversation's feed has it.
+const featureFrontLane = "front_lane"
+
+type frontLaneKey struct{}
 
 // holdKey marks the owner's message to an Agent (#10661): a heldSend, which busNode.Call puts on its session.send.
 type holdKey struct{}

@@ -30,4 +30,8 @@ func (frontLane) RouteOwnerMessage(ctx context.Context, m modapi.OwnerMessage) m
 	return frontlane.Route(ctx, m)
 }
 
+func (frontLane) AnswerOwnerMessage(ctx context.Context, m modapi.OwnerMessage) string {
+	return frontlane.Answer(ctx, m)
+}
+
 func init() { modules = append(modules, frontLane{}) }

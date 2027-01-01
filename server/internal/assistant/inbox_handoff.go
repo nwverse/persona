@@ -134,7 +134,7 @@ func (s *Service) inboxHandoffRoutes() {
 func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (record.InboxItem, SessionRef, error) {
 	b := &s.inbox
 	text := strings.TrimSpace(in.Text)
-	op := inboxcontext.NormalizeClientOp(in.ClientID, inboxcontext.HandoffOpSeed(id, text, in.Images), validClientID, namedClientID)
+	op := inboxcontext.NormalizeClientOp(in.ClientID, inboxcontext.HandoffOpSeed(id, text, in.Images), record.ValidClientID, namedClientID)
 	v, _ := b.handingOff.LoadOrStore(id, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
@@ -191,7 +191,7 @@ func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (record
 func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (record.InboxItem, SessionRef, error) {
 	b := &s.inbox
 	to := SessionRef{MachineID: strings.TrimSpace(in.Session.MachineID), SessionID: strings.TrimSpace(in.Session.SessionID)}
-	op := inboxcontext.NormalizeClientOp(in.ClientID, "inbox handoff record\n"+id+"\n"+to.MachineID+"\n"+to.SessionID+"\n"+in.Kind, validClientID, namedClientID)
+	op := inboxcontext.NormalizeClientOp(in.ClientID, "inbox handoff record\n"+id+"\n"+to.MachineID+"\n"+to.SessionID+"\n"+in.Kind, record.ValidClientID, namedClientID)
 	v, _ := b.handingOff.LoadOrStore(id, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()

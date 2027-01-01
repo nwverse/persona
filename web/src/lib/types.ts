@@ -1929,6 +1929,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   main_tray_exclude_directions?: UILabChoice;
   /** Measure who could take the owner's messages while the main conversation works; null until chosen. */
   front_lane_shadow?: UILabChoice;
+  /** Answer the owner's messages beside the main conversation while it works; null until chosen. */
+  front_lane?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
   sidebar_derived_click_popover?: UILabChoice;
   /** The feature channel and what it decides; omitted by managers without `feature_channels`. */

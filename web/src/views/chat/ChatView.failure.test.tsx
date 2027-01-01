@@ -2141,7 +2141,7 @@ describe("a message to an Agent whose computer is away", () => {
     expect(kept).toBe(true);
     // the send declares the feature itself: a page whose socket is down has no client_hello for the hub to go by
     const post = vi.mocked(fetch).mock.calls.find(([input]) => String(input).endsWith("/messages"));
-    expect(new Headers(post?.[1]?.headers).get("X-Persona-Features")).toBe("agent_message_hold");
+    expect(new Headers(post?.[1]?.headers).get("X-Persona-Features")).toBe("agent_message_hold, front_lane");
     expect(Object.values(getState().outbox).flat()).toHaveLength(0);
     expect(host.querySelector("[data-outbox]")).toBeNull();
     // the row has it at once, before the hub's next list carries it
@@ -2159,6 +2159,19 @@ describe("a message to an Agent whose computer is away", () => {
     expect([...bubble!.querySelectorAll('[role="status"] button')].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.delete")]);
     await act(async () => (bubble!.querySelector('[role="status"] button') as HTMLButtonElement).click()); await flush();
     expect(fetched().at(-1)).toEqual({ url: "/api/v1/sessions/hub/c1/held/k1", method: "DELETE" });
+  });
+
+  it("a message answered beside the busy conversation leaves nothing on its way", async () => {
+    captured.session = { ...agentRow, title: "Persona", assistant: true };
+    reply = () => json({ ok: true, front_lane: "answer" });
+    await shown(true);
+    let sent!: Promise<boolean>;
+    act(() => { sent = captured.onSend!({ text: "Synthetic question", images: [] }); }); await flush();
+    let taken: boolean | undefined;
+    await act(async () => void (taken = await sent)); await flush();
+    expect(taken).toBe(true);
+    expect(Object.values(getState().outbox).flat()).toHaveLength(0);
+    expect(host.querySelectorAll("[data-user-bubble], [data-outbox]")).toHaveLength(0);
   });
 
   it("one that stopped says why in red, with Retry and Delete on the held routes", async () => {

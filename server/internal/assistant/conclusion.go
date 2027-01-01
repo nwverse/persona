@@ -167,7 +167,7 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptance.Ask) 
 	notice := acceptedDeliveryNotice(l, t)
 	var live, repairTitle, repairURL string
 	if notice == "" || delivery != nil && delivery.State == stages.DeliveryLive {
-		live = liveText(l, s.taskStage(ctx, t.ID))
+		live = visualevidence.LiveText(l, s.taskStage(ctx, t.ID))
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.FollowUpMode == taskapp.FollowUpModeDecide && r.FollowUpTodoID != "" {
 		if f, ok := s.todoNow(r.FollowUpTodoID); ok && f.DoneAt == nil {
@@ -404,31 +404,6 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 // fitDecisionOptions formats a decision's options to fit within budget runes (decisionformat.FitOptions).
 func fitDecisionOptions(l i18n.Lang, a *acceptance.Ask, budget int) (string, bool) {
 	return decisionformat.FitOptions(l, a.Options, a.Recommend, budget)
-}
-
-// liveText says how far a task's work went out, from its delivery (delivery.go) or else its stage; "" when not known.
-func liveText(l i18n.Lang, st stages.TodoStage) string {
-	if d := st.Delivery; d != nil {
-		switch d.State {
-		case stages.DeliveryLive:
-			return i18n.T(l, "assistant-reports.live_live")
-		case stages.DeliveryNone:
-			return i18n.T(l, "assistant-reports.live_none")
-		case stages.DeliveryPR, stages.DeliveryMerged, stages.DeliveryOff:
-			return i18n.T(l, "assistant-reports.live_held_"+d.State)
-		}
-	}
-	switch st.Stage {
-	case "verify":
-		return i18n.T(l, "assistant-reports.live_live")
-	case "deploy":
-		return i18n.T(l, "assistant-reports.live_unchecked")
-	case "review":
-		return i18n.T(l, "assistant-reports.live_held_pr")
-	case "merge":
-		return i18n.T(l, "assistant-reports.live_held_merged")
-	}
-	return ""
 }
 
 // conclusionInput is what a review says of a task's result, for its conclusion card.

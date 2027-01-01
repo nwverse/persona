@@ -193,7 +193,7 @@ func (s *Service) confirmHandoff(ctx context.Context, r ledger.Ref, g *record.In
 	b := &s.inbox
 	id := r.ID()
 	op := strings.ToLower(strings.TrimSpace(clientID))
-	if !validClientID(op) {
+	if !record.ValidClientID(op) {
 		op = namedClientID(fmt.Sprintf("suggestion handoff\n%s\n%d", id, g.Version))
 	}
 	v, _ := b.handingOff.LoadOrStore(id, &sync.Mutex{})

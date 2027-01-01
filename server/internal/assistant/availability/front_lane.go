@@ -10,12 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-// The front lane in shadow (#52083, docs/assistant/assistant.md "Front lane"): who would have taken a message the owner
-// sent while the main conversation worked. Nothing follows from it. The message goes where it always did.
+// The front lane (#52083, docs/assistant/assistant.md "Front lane"): who took a message the owner sent while the main
+// conversation worked, or in shadow would have. In shadow nothing follows from it, and the message goes where it always
+// did.
 
-// FrontLaneShadowEvent: detail state (the wait states), outcome and by (modapi.OwnerMessageRoute) and ms. No text, and
-// no lead.
-const FrontLaneShadowEvent = "front_lane_shadow"
+// The front lane's events: detail state (the wait states), outcome and by (modapi.OwnerMessageRoute) and ms. No text,
+// and no lead.
+const (
+	FrontLaneEvent       = "front_lane"
+	FrontLaneShadowEvent = "front_lane_shadow"
+)
 
 // FrontLaneWithin is how long a decision may take before the message counts as the main conversation's.
 const FrontLaneWithin = 2 * time.Second
@@ -32,9 +36,23 @@ func (c *Component) ShadowFrontLane(r assistantwire.SessionRef, id string, decid
 		defer cancel()
 		start := time.Now()
 		route := decide(ctx)
-		c.host.WorkEvent(r.MachineID, r.SessionID, FrontLaneShadowEvent,
-			map[string]any{"state": state, "outcome": route.Outcome, "by": route.By, "ms": time.Since(start).Milliseconds()})
+		c.frontLaneEvent(r, FrontLaneShadowEvent, state, route.Outcome, route.By, time.Since(start))
 	}()
+}
+
+// FrontLaneState is what r's conversation is doing, and whether that is work.
+func (c *Component) FrontLaneState(r assistantwire.SessionRef) (state string, works bool) {
+	state = c.stateNow(r)
+	return state, state != WaitIdle
+}
+
+// FrontLaneDecided counts a decision that was acted on.
+func (c *Component) FrontLaneDecided(r assistantwire.SessionRef, state, outcome, by string, took time.Duration) {
+	c.frontLaneEvent(r, FrontLaneEvent, state, outcome, by, took)
+}
+
+func (c *Component) frontLaneEvent(r assistantwire.SessionRef, kind, state, outcome, by string, took time.Duration) {
+	c.host.WorkEvent(r.MachineID, r.SessionID, kind, map[string]any{"state": state, "outcome": outcome, "by": by, "ms": took.Milliseconds()})
 }
 
 // firstShadow says whether the front lane was not asked about message id yet: a retry sends the same one again.
@@ -56,7 +74,7 @@ func (b *waitBook) firstShadow(id string, now time.Time) bool {
 	return true
 }
 
-type frontLaneShadow struct {
+type frontLaneCounts struct {
 	// RecordedSince: the first decision counted.
 	RecordedSince time.Time `json:"recorded_since"`
 	// Outcomes: by what the conversation was doing, then answer, route, steer or main.
@@ -67,16 +85,16 @@ type frontLaneShadow struct {
 	Decide waitStats `json:"decide"`
 }
 
-// summarizeFrontLaneShadow reads them out of the events since since, oldest first; nil when there are none.
-func summarizeFrontLaneShadow(since time.Time, events []db.WorkEvent) *frontLaneShadow {
-	var out *frontLaneShadow
+// summarizeFrontLane reads the events of kind since since, oldest first; nil when there are none.
+func summarizeFrontLane(kind string, since time.Time, events []db.WorkEvent) *frontLaneCounts {
+	var out *frontLaneCounts
 	var took []float64
 	for _, e := range events {
-		if e.Kind != FrontLaneShadowEvent || e.At.Before(since) {
+		if e.Kind != kind || e.At.Before(since) {
 			continue
 		}
 		if out == nil {
-			out = &frontLaneShadow{RecordedSince: e.At, Outcomes: map[string]map[string]int{}, By: map[string]int{}}
+			out = &frontLaneCounts{RecordedSince: e.At, Outcomes: map[string]map[string]int{}, By: map[string]int{}}
 		}
 		state, _ := e.Detail["state"].(string)
 		outcome, _ := e.Detail["outcome"].(string)

@@ -528,13 +528,13 @@ type inboxReplyReq struct {
 // into the item (it stayed open, replyInboxFrom) would go out again (#1828), as the derived Feishu clientId is.
 func replySendID(id, text, clientID string, changes []DocChange, mentions ...InboxMention) string {
 	var moves, ms []byte
-	if !validClientID(clientID) {
+	if !record.ValidClientID(clientID) {
 		moves, _ = json.Marshal(changes)
 		if len(mentions) > 0 {
 			ms, _ = json.Marshal(mentions)
 		}
 	}
-	return namedClientID(inboxcontext.ReplySendIDSeed(id, text, clientID, validClientID(clientID), moves, ms))
+	return namedClientID(inboxcontext.ReplySendIDSeed(id, text, clientID, record.ValidClientID(clientID), moves, ms))
 }
 
 func inboxDraftPolicyInit(s *Service, ctx context.Context, id string) (assistantwire.InboxConfig, record.ReplyPolicySpec, error) {

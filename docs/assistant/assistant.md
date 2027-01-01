@@ -3017,9 +3017,13 @@ follows the same durable-hold model in `held_operations` (`kind = "start"`, `ses
 ## Front lane (#52083)
 
 The main conversation runs one turn at a time, so a message the owner sends during a turn waits for it. The front lane is
-to answer such a message beside it, or hand it to a direction lead. So far it only measures (step 0): with the Labs
-switch `front_lane_shadow` on (off by default), each message the owner sends to the main conversation while it works is
-also put to the lane, and where it would have gone is counted. Delivery does not wait for the lane and does not change.
+to answer such a message beside it, or hand it to a direction lead. So far it answers (step 1) or only measures (step 0),
+each with its own Labs switch, both off by default:
+
+- `front_lane`: a message that reading can answer is answered at once. Every other outcome, `route` and `steer` included,
+  still goes to the main conversation.
+- `front_lane_shadow`: where each message would have gone is counted. Delivery does not wait for the lane and does not
+  change. It does nothing while `front_lane` is on.
 
 | Outcome | When |
 | --- | --- |
@@ -3033,13 +3037,42 @@ also put to the lane, and where it would have gone is counted. Delivery does not
   typing, voice or delivery. A
   message that opens with one lead's whole name and a colon goes to that lead without a model. Otherwise it is one call
   of the model use `assistant.reception`, which follows Processing until it is given its own. Without the module, and
-  with the switch off, nothing is asked.
+  with the switches off, nothing is asked.
 - **What it reads.** The message (at most 2,000 characters), the last text and activity of the main conversation, and the
   leads that conversation may reach now: not one in a space it may not read, on a computer that is away, or at its usage
   limit.
 - **What is counted.** Only the owner's own messages (not a shared link, another person's words or an automatic message),
-  and a retry once. One `front_lane_shadow` work event each, kept 30 days: what the conversation was doing, the outcome,
-  what decided and the milliseconds. No text, no lead and no message id.
+  and a retry once. One `front_lane` or `front_lane_shadow` work event each, kept 30 days: what the conversation was
+  doing, the outcome, what decided and the milliseconds. No text, no lead and no message id.
+
+### One message, one responder
+
+`Service.SendParams` puts the owner's message to the lane (`conversation/frontlane/lane.go`) before anything else prepares
+it for the main conversation. Two things cannot then act on one message, and none is lost:
+
+- **A claim comes first.** `assistant_front_lane_claims` has one row per conversation, `client_msg_id` and part: `main`
+  or `front`. It is inserted before the message goes anywhere and never changes, so the first writer wins. A retry, also
+  after a restart, reads the row and decides nothing. An idle conversation's messages get a row too: a retry that finds it
+  working must not be answered beside it. A claim that cannot be read or written refuses the send, and the app tries again.
+- **The answer is part of the claim.** It is written with it, in one row, and only then shown. Before that nothing has
+  happened, so an error, a late answer (2 seconds to decide, 6 to answer) or a manager that stops leaves the message to
+  the main conversation or to a retry. What a stopped manager did not show is shown with the next message after its start.
+- **The order stays.** At most three messages are decided about at once. One that goes to the main conversation goes after
+  those before it. An answer waits for none.
+- **What never comes here:** a message with a picture, a command, an edit, a reply to a card, one the owner sent at once
+  or with a picked model, one said on a call, and any from an app that does not declare `front_lane`.
+
+### The answer
+
+- **From what.** The open to-dos, the schedule and, after at most one search, the notes, read with the main conversation's
+  own `todo_list`, `list_followups` and `kb_search` (`frontlane.ReadTool`). There is no other tool: it cannot start, change,
+  send or approve anything. Without an answer in there it says nothing, and the message is the main conversation's.
+- **Where it shows.** One `notice` in the conversation's feed, with `front_lane: {client_msg_id, said, answer}`, since the
+  transcript has neither the message nor the answer. `text` says both for an older client. The hub answers the send
+  `{"ok":true,"front_lane":"answer"}` and delivers nothing.
+- **What the main conversation knows.** The owner's next message to it carries what was answered since the last one
+  (`assistant/front_lane_told.md`), so it neither answers again nor contradicts it. This starts no turn. A retry carries
+  the same again, and a message that did not go in leaves it to the next one.
 
 ## Availability metrics (#4924)
 
@@ -3059,9 +3092,9 @@ an app or a briefing yet. Each number in one sentence:
   (median, 90th percentile, longest), for all conversations and for the main one alone, plus what is queued right now.
 - **Ask outcome** (`ask_outcome`): per card kind, how many cards each of the owner, a supervisor, the delegate, a
   standing authorization or the default at a decision's deadline answered, and after how many seconds.
-- **Front lane in shadow** (`front_lane_shadow`, "Front lane" below): who would have taken the owner's messages that came
-  while the main conversation worked, by what it was doing, what decided, and how long the decision took. Absent when
-  none was recorded.
+- **Front lane** (`front_lane`, and in shadow `front_lane_shadow`, "Front lane" above): who took, or would have taken, the
+  owner's messages that came while the main conversation worked, by what it was doing, what decided, and how long it took.
+  Each is absent when none was recorded.
 
 How they are recorded (`server/internal/assistant/availability/availability.go`): each is a row in `session_work_events`, kept 30
 days as the triage statistics are, with no new table, no model call and no transcript read. One row per answered

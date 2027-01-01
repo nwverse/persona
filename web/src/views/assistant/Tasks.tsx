@@ -37,6 +37,7 @@ import {
   type TaskPlan,
   type TodayBody,
 } from "../../lib/feed";
+import { frontLaneAnswer } from "../../lib/front-lane";
 import { mostUrgentAgent, taskNow, todoSupervisorLabel, type Todo, type TodoStatus, activeSubtaskStatus } from "../../lib/todos";
 import { hasActiveAgentWork } from "../../lib/todo-triage";
 import { openTask } from "../../lib/handoff";
@@ -346,6 +347,8 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
       // an urgent call (docs/assistant/urgent-call.md): its row, loaded with the first one
       return <Suspense fallback={rowLoading}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
+      const beside = frontLaneAnswer(item);
+      if (beside) return <Suspense fallback={rowLoading}><LazyFrontLaneLine {...beside} /></Suspense>;
       const legacyRoute = isLegacyCodexRouteFeed(item);
       const text = legacyRoute ? t("assistant-tasks.codex_effort_terminal") : feedNotice(item);
       if (!text) return null;
@@ -587,6 +590,7 @@ const LazyMessageDraft = lazy(() => import("./MessageDraft"));
 const LazyHandoffCard = lazy(() => import("./HandoffCard").then((m) => ({ default: m.HandoffCard })));
 const LazyMachineHandoffLine = lazy(() => import("./MachineHandoffLine"));
 const LazyUrgentCallLine = lazy(() => import("./UrgentCallLine").then((m) => ({ default: m.UrgentCallLine })));
+const LazyFrontLaneLine = lazy(() => import("./FrontLaneLine").then((m) => ({ default: m.FrontLaneLine })));
 export const draftTasks = { useTodo, useTaskNow, progressOf, TaskMark, openTask };
 
 export function MessageCard({ item }: { item: FeedItem }) {

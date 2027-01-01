@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -43,7 +44,7 @@ func (s *Service) inboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.Cha
 			byID[shown.ID] = x
 			out = append(out, x)
 		}
-		said[shown.ID] = append(said[shown.ID], inboxSaidOf(r.Row())...)
+		said[shown.ID] = append(said[shown.ID], source.SaidIn(r.Row())...)
 	}
 	if len(out) == 0 {
 		return nil
@@ -71,29 +72,6 @@ func doneAtOf(it *record.InboxItem) time.Time {
 		return time.Time{}
 	}
 	return *it.DoneAt
-}
-
-// inboxSaidOf is what it received, by its chain's received entries.
-func inboxSaidOf(it *record.InboxItem) []knowledge.InboxSaid {
-	var out []knowledge.InboxSaid
-	from := it.StartedAt
-	for _, e := range it.Chain {
-		if e.Kind != record.ChainReceived {
-			continue
-		}
-		for _, m := range e.Messages {
-			sender, at, to := m.Sender, from, e.At
-			if sender == "" {
-				sender = e.Sender
-			}
-			if m.At != nil {
-				at, to = *m.At, *m.At
-			}
-			out = append(out, knowledge.NewInboxSaid(sender, m.Text, at, to))
-		}
-		from = e.At
-	}
-	return out
 }
 
 // inboxKBChat is the knowledge base chat an item came from, and the path of its page (deeplink.KnowledgeEntry).

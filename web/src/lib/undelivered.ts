@@ -23,7 +23,12 @@ export interface KeptReply {
   undelivered?: UndeliveredMessage;
   /** A replayed operation the hub has no answer for yet (202 {"state":"unknown"|"pending"}): not a delivery. */
   state?: string;
+  /** "answer": Persona answered it beside the busy conversation (#52083). No transcript line comes for it, and the feed
+   *  has the message and its answer (lib/front-lane.ts). */
+  front_lane?: string;
 }
+
+export const answeredBeside = (reply: KeptReply | undefined): boolean => reply?.front_lane === "answer";
 
 export const isKept = (reply: KeptReply | undefined): boolean => reply?.delivered === "later";
 

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
@@ -1047,8 +1048,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			s.appSendRefused(p.MachineID, p.SessionID, err) // the hub sends nothing: no ConversationSent (northstar/north_star.go)
 			return nil, err
 		}
-		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
-			s.directions().OwnerNotesRefused(ctx, carry) // an approval is not a model turn or a conversation message
+		if target, _ := params[ownerApprovalHandledParam].(string); target != "" || params[assistantwire.FrontLaneTakenParam] == true {
+			s.directions().OwnerNotesRefused(ctx, carry) // neither an approval nor an answer beside it is a turn or a conversation message
 			s.forgetUnusedCarry(ctx, p.SessionID, msg)
 			return map[string]any{"params": params}, nil
 		}
@@ -1650,6 +1651,11 @@ func (s *Service) recordNotify(ctx context.Context, machine, session, missed str
 // ConversationSent: how an app's message to one of the assistant's conversations went, as the hub sent it.
 func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 	s.reactions().Settle(ctx, r)
+	if st, ok := s.store().(frontlane.Store); ok && r.Outcome == assistantwire.ConversationFailed && r.ClientMsgID != "" {
+		if err := st.FrontLaneNotTold(ctx, r.SessionID, r.ClientMsgID); err != nil {
+			s.logf("front lane: %v", err)
+		}
+	}
 	outcome := northstar.OutcomeFailed
 	switch r.Outcome {
 	case assistantwire.ConversationDelivered:
