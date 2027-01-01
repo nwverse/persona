@@ -397,7 +397,7 @@ export struct Conversation {
     this.messages.documents.clear();
     this.messages.openProcesses = position?.openProcesses || [];
     this.messages.openBackgroundGroups = [];
-    this.messages.clearBackgroundGroupHeaders();
+    this.messages.clearBackgroundGroupHeaders?.();
     this.messages.expanded = position?.expandedTools || [];
     this.messages.closedSoloGroups = position?.closedSoloGroups || [];
     this.messages.hiddenProcessAnchors.clear();

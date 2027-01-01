@@ -54,24 +54,11 @@ import {
 } from '../core/OutboundSenders';
 import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
 import {
-  advanceTailReadState,
-  buildConversationFeedPath,
-  buildNextFeedSyncPath,
-  ConversationCausality,
-  ConversationFeedWindow,
-  FeedPageOrder,
-  conversationFeedWindow,
-  forgetConversationFeed,
-  latestFeedInstant,
-  mergeFeedRows,
-  createInitialTailReadState,
-  DEFAULT_FEED_TAIL_LIMIT,
-  hydrateFeedItemsWithPlans,
-  MAIN_FEED_TAIL_LIMIT,
-  parsePagedFeedSnapshot,
-  resolveFeedItemPlan,
-  shouldPrunePendingPlans,
-  supportsFeedTail
+  advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, ConversationCausality, ConversationFeedWindow,
+  FeedPageOrder, conversationFeedWindow, forgetConversationFeed, latestFeedInstant, mergeFeedRows, mergeFeedTimelineEntries,
+  pruneFeedTimelineEntries, createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans,
+  MAIN_FEED_TAIL_LIMIT, parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
+  supportsFeedTimelineMetaForManager
 } from '../core/FeedTailProtocol';
 
 export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
@@ -276,7 +263,6 @@ export class AssistantFeedModel {
   @Trace conversationId: string = '';
   @Trace owner: string = '';
   @Trace items: Record<string, Object>[] = [];
-  /** Authoritative feed `timeline_entries` display metadata for the open conversation (#37328, #52315). */
   @Trace timelineEntries: Record<string, Object>[] = [];
   @Trace plans: Record<string, Object> = {};
   @Trace freshPlanIds: string[] = [];
@@ -696,7 +682,7 @@ export class AssistantFeedModel {
       this.pageOrder.pushed(Wire.text(item, 'id'), this.pageRead);
       this.mergeItems([item]);
       const pushedMeta = Wire.rows(frame, 'timeline_entries');
-      if (pushedMeta.length > 0) this.mergeTimelineEntries(pushedMeta);
+      if (pushedMeta.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items);
       const view = Wire.object(Wire.object(item, 'body'), 'view'), id = Wire.text(view, 'id');
       if (id && Wire.text(item, 'ref') === id) this.mergeViews(Wire.payload([id], [view]));
       const itemKind = Wire.text(item, 'kind').toLowerCase();
@@ -727,39 +713,11 @@ export class AssistantFeedModel {
     return supportsFeedTail(data);
   }
 
-  private supportsFeedTimelineMeta(): boolean {
-    const client = this.client;
-    if (!client) return false;
-    const managerId = this.owner || client.profile.manager || '';
-    if (Array.isArray(client.managers) && client.managers.length > 0) {
-      const entry = client.managers.find((row: ResourceRow): boolean => {
-        const data = row instanceof ResourceRow ? row.data() : Wire.record(row as Object);
-        const rowId = typeof row.id === 'string' ? row.id : '';
-        return rowId === managerId || Wire.text(data, 'id') === managerId;
-      });
-      if (entry) {
-        const data = entry instanceof ResourceRow ? entry.data() : Wire.record(entry as Object);
-        if (Wire.has(data, 'online') && !Wire.bool(data, 'online')) return false;
-        if (Wire.has(data, 'assistant_timeline_v1')) return Wire.bool(data, 'assistant_timeline_v1');
-        if (Array.isArray(data['features'])) return Wire.strings(data, 'features').includes('assistant_timeline_v1');
-      }
-    }
-    const defaultId = (client.rosterDefaultId || '').trim();
-    const isDefault = !managerId || (defaultId !== '' && managerId === defaultId) ||
-      ((!client.managers || client.managers.length === 0) && defaultId === '');
-    return isDefault && Array.isArray(client.features) && client.features.includes('assistant_timeline_v1');
-  }
-
   private feedPath(cursor: string = '', since: string = '', options?: FeedPathOptions): string {
-    const withMeta: FeedPathOptions | undefined = this.supportsFeedTimelineMeta()
-      ? {
-        tail: options?.tail,
-        olderCursor: options?.olderCursor,
-        pendingCursor: options?.pendingCursor,
-        beforeClear: options?.beforeClear,
-        plansRef: options?.plansRef,
-        timelineMeta: true
-      }
+    const c = this.client;
+    const withMeta: FeedPathOptions | undefined = c && supportsFeedTimelineMetaForManager(this.owner || c.profile.manager || '', c.managers, c.rosterDefaultId, c.features)
+      ? { tail: options?.tail, olderCursor: options?.olderCursor, pendingCursor: options?.pendingCursor,
+        beforeClear: options?.beforeClear, plansRef: options?.plansRef, timelineMeta: true }
       : options;
     return conversationFeedPath(this.conversationId, this.owner, cursor, since, withMeta);
   }
@@ -869,25 +827,9 @@ export class AssistantFeedModel {
 
   private mergeItems(incoming: Record<string, Object>[]): void {
     this.items = mergeFeedRows(this.items, incoming, this.timeline);
-    this.pruneTimelineEntries();
+    if (this.timelineEntries.length) this.timelineEntries = pruneFeedTimelineEntries(this.timelineEntries, this.items);
     // Receipts can arrive after the directory; enrich recovery rows when they do.
     void this.todoController.ensureRecoveryDetails();
-  }
-
-  private pruneTimelineEntries(): void {
-    if (!this.timelineEntries.length) return;
-    const kept = new Set<string>();
-    for (let i = 0; i < this.items.length; i++) {
-      const id = Wire.text(this.items[i], 'id');
-      if (id) kept.add(id);
-    }
-    const filtered = this.timelineEntries.filter((entry: Record<string, Object>): boolean => {
-      const itemId = Wire.text(Wire.object(entry, 'anchor'), 'item_id');
-      return !itemId || kept.has(itemId);
-    });
-    if (filtered.length !== this.timelineEntries.length) {
-      this.timelineEntries = filtered;
-    }
   }
 
   private isMainConversation(): boolean {
@@ -901,55 +843,6 @@ export class AssistantFeedModel {
       const manager = Wire.text(item, 'manager');
       return (!conversation || conversation === this.conversationId) && (!manager || manager === this.owner);
     });
-  }
-
-  private mergeTimelineEntries(incoming: readonly Record<string, Object>[]): void {
-    if (!incoming.length) return;
-    const keyOf = (entry: Record<string, Object>): string => {
-      const anchor = Wire.object(entry, 'anchor');
-      return Wire.text(anchor, 'item_id') || Wire.text(entry, 'id');
-    };
-    const sameMeta = (a: Record<string, Object>, b: Record<string, Object>): boolean =>
-      Wire.text(a, 'id') === Wire.text(b, 'id') &&
-      Wire.text(a, 'class_id') === Wire.text(b, 'class_id') &&
-      Wire.text(a, 'eligibility') === Wire.text(b, 'eligibility') &&
-      Wire.text(a, 'lock_reason') === Wire.text(b, 'lock_reason');
-    // Retain conflicting entries within one incoming batch so resolveFeedEntryMeta fails closed.
-    const incomingByKey = new Map<string, Record<string, Object>[]>();
-    for (let i = 0; i < incoming.length; i++) {
-      const entry = incoming[i];
-      const key = keyOf(entry);
-      if (!key) continue;
-      let list = incomingByKey.get(key);
-      if (!list) {
-        list = [];
-        incomingByKey.set(key, list);
-      }
-      if (!list.some((existing: Record<string, Object>): boolean => sameMeta(existing, entry))) {
-        list.push(entry);
-      }
-    }
-    const byKey = new Map<string, Record<string, Object>[]>();
-    for (let i = 0; i < this.timelineEntries.length; i++) {
-      const entry = this.timelineEntries[i];
-      const key = keyOf(entry);
-      if (!key) continue;
-      let list = byKey.get(key);
-      if (!list) {
-        list = [];
-        byKey.set(key, list);
-      }
-      list.push(entry);
-    }
-    incomingByKey.forEach((entries: Record<string, Object>[], key: string): void => {
-      byKey.set(key, entries);
-    });
-    const next: Record<string, Object>[] = [];
-    byKey.forEach((entries: Record<string, Object>[]): void => {
-      for (let i = 0; i < entries.length; i++) next.push(entries[i]);
-    });
-    this.timelineEntries = next;
-    this.pruneTimelineEntries();
   }
 
   private mergeTaskCards(incoming: Record<string, Object>[]): void {
@@ -1003,7 +896,7 @@ export class AssistantFeedModel {
         useMergedPendingIds ? this.tailPendingPlanIds : undefined
       );
     }
-    if (snapshot.timelineEntries.length > 0) this.mergeTimelineEntries(snapshot.timelineEntries);
+    if (snapshot.timelineEntries.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items);
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
     if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));

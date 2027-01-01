@@ -425,13 +425,15 @@ export class ConversationMessages {
       if (item.id && !revisionById.has(item.id)) revisionById.set(item.id, item);
     }
     const hiddenBgAnchors = new Map<string, string>();
-    const coalesced = !view.viewing_history && this.host.isAssistantConversationRow()
+    const coalesced = !view.viewing_history && this.host.isAssistantConversationRow() && typeof this.coalesceBackgroundLines === 'function'
       ? this.coalesceBackgroundLines(baseVisible, hiddenBgAnchors)
       : baseVisible;
     const styled = this.insertModelChangeDividers(this.virtualWorkLines(this.processLines(coalesced, plan, revisionById)));
-    hiddenBgAnchors.forEach((headerAnchor: string, memberAnchor: string): void => {
-      this.hiddenProcessAnchors.set(memberAnchor, headerAnchor);
-    });
+    if (this.hiddenProcessAnchors) {
+      hiddenBgAnchors.forEach((headerAnchor: string, memberAnchor: string): void => {
+        this.hiddenProcessAnchors.set(memberAnchor, headerAnchor);
+      });
+    }
     this.cardReplyPlan = placeCardReplies(styled.map((line: ConversationLine): CardReplyTimelineEntry => {
       const m = line.message, user = m?.role === 'user';
       return { lineId: line.id, role: m ? m.role : (line.card ? 'card' : ''), messageId: m?.id,
