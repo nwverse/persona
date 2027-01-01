@@ -460,7 +460,7 @@ it("selects Web development with independent computers and shows each assistant�
   await act(async () => { source.value = "web-dev"; source.dispatchEvent(new Event("change", { bubbles: true })); });
   expect(saved).toEqual([{ source: "web-dev" }]);
   expect(source.value).toBe("web-dev");
-  expect(host.textContent).toContain("Once the Persona server confirms that commit, independent assistants update when idle.");
+  expect(host.textContent).toContain("Once the Persona server confirms that commit, independent assistants update when idle");
   expect(host.textContent).toContain("it restores its previous program");
   expect(host.textContent).toContain("the assistant needs Git and Go on its own computer to build the confirmed commit");
   expect(host.querySelector('[role="switch"][aria-label="Update computers automatically"]')?.getAttribute("aria-checked")).toBe("false");
@@ -524,16 +524,17 @@ it("shows second-level local times on commits, version options, backup details a
     source: "web-dev", commit: "d".repeat(40), started: backupCreatedAt, ended: installedAt },
   { from_version: "older", to_version: "previous", to_build: 122, result: "updated", auto: false, started: backupCommitAt }];
   await mount();
-  const sourceGroup = host.querySelector('[data-settings-row="hub-channel"]')!.closest("section")!;
+  const versionRow = host.querySelector('[data-settings-row="hub-version"]')!;
   const installed = localTime.format(new Date(installedAt));
   const current = localTime.format(new Date(currentCommitAt));
   const latest = localTime.format(new Date(latestAt));
   const backup = localTime.format(new Date(backupCommitAt));
   const created = localTime.format(new Date(backupCreatedAt));
-  expect(sourceGroup.textContent).toContain(`Installed commit${current} · ${"a".repeat(12)}`);
-  expect(sourceGroup.textContent).not.toContain(`Installed commit${installed}`);
-  expect(sourceGroup.textContent).toContain(`Latest commit${latest} · ${"b".repeat(12)}`);
-  expect(sourceGroup.textContent).not.toContain("Updated at");
+  expect(versionRow.textContent).toContain(`Web development · ${current} · ${"a".repeat(12)}`);
+  expect(versionRow.textContent).not.toContain(installed);
+  expect(host.textContent).not.toContain("Installed commit");
+  expect(host.textContent).not.toContain("Latest commit");
+  expect(host.textContent).not.toContain("Updated at");
   const version = host.querySelector<HTMLSelectElement>('select[aria-label="Update version"]')!;
   expect(version.options[0].textContent).toContain(`${latest} · ${"b".repeat(12)}`);
   expect(version.options[1].textContent).toContain(`${backup} · ${"c".repeat(12)}`);
@@ -639,10 +640,10 @@ it.each(["invalid", "2026-02-30T10:00:00Z", "2026-11-14"])("handles candidate ti
   await mount("available", { development: { configured: true, branch: "main", current_commit: "a".repeat(40),
     current_updated_at: installedAt },
     latest: { version: "web-dev-new", build: 123, newer: true, bad: false, commit: "b".repeat(40), updated_at: updatedAt } });
-  expect(host.textContent).toContain(`Installed commit${"a".repeat(12)}`);
-  expect(host.textContent).not.toContain(`Installed commitUnknown`);
-  expect(host.textContent).not.toContain(`Installed commit${localTime.format(new Date(installedAt))}`);
-  expect(host.textContent).toContain(`Latest commitUnknown · ${"b".repeat(12)}`);
+  const versionRow = host.querySelector('[data-settings-row="hub-version"]')!;
+  expect(versionRow.textContent).toContain(`Web development · ${"a".repeat(12)}`);
+  expect(versionRow.textContent).not.toContain("Unknown");
+  expect(versionRow.textContent).not.toContain(localTime.format(new Date(installedAt)));
   const version = host.querySelector<HTMLSelectElement>('select[aria-label="Update version"]')!;
   expect(version.options[0].textContent).toContain(`Unknown · ${"b".repeat(12)}`);
   expect(host.textContent).toContain("Update historyUpdatedUnknown");
@@ -660,25 +661,25 @@ it("hides backup versions when switching to the release source", async () => {
 });
 
 it.each([
-  { version: "web-dev-running", channel: "release", source: "web-dev", match: true },
-  { version: "v1.0", channel: "release", source: undefined, match: true },
-  { version: "v1.0-beta.1", channel: "beta", source: "beta", match: true },
-  { version: "web-dev-running", channel: "release", source: "release", match: false, running: "Web development" },
-  { version: "v1.0-beta.1", channel: "beta", source: "release", match: false, running: "Beta (prereleases)" },
-] as const)("keeps the channel search anchor with $version and source $source", async ({ match, running, ...s }) => {
+  { version: "web-dev-running", channel: "release", source: "web-dev", running: "Web development" },
+  { version: "v1.0", channel: "release", source: undefined, running: undefined },
+  { version: "v1.0-beta.1", channel: "beta", source: "beta", running: undefined },
+  { version: "web-dev-running", channel: "release", source: "release", running: "Web development" },
+  { version: "v1.0-beta.1", channel: "beta", source: "release", running: "Beta (prereleases)" },
+] as const)("keeps the channel search anchor with $version and source $source", async ({ running, ...s }) => {
   await mount("idle", s);
   const source = host.querySelector<HTMLSelectElement>('select[aria-label="Update source"]')!;
   expect(source.disabled).toBe(false);
   expect(source.value).toBe(s.source ?? "release");
   const anchors = host.querySelectorAll('[data-settings-row="hub-channel"]');
   expect(anchors).toHaveLength(1);
-  if (match) expect(anchors[0].contains(source)).toBe(true);
-  else expect(anchors[0].textContent).toBe(`Channel${running}`);
+  expect(anchors[0].contains(source)).toBe(true);
+  if (running) expect(host.querySelector('[data-settings-row="hub-version"]')?.textContent).toContain(running);
 });
 
-it.each(["release", "docker"])("keeps the Channel row on a %s hub without source selection", async channel => {
+it.each(["release", "docker"])("keeps the Channel indicator on a %s hub without source selection", async channel => {
   await mount("idle", { version: "v1.0", channel, source: undefined, development: undefined });
-  expect(host.querySelector('[data-settings-row="hub-channel"]')?.textContent).toBe(`Channel${channel === "docker" ? "Docker" : "Release"}`);
+  expect(host.querySelector('[data-settings-row="hub-channel"]')?.textContent).toBe(channel === "docker" ? "Docker" : "Release");
   expect(host.querySelector('select[aria-label="Update source"]')).toBeNull();
 });
 
@@ -960,18 +961,20 @@ async function mountDefaultFolds(hash = "") {
 it("keeps daily update controls direct and folds default operational groups", async () => {
   await mountDefaultFolds();
 
-  for (const anchor of ["hub-version", "hub-update"]) {
-    expect(host.querySelector(`[data-settings-group="${anchor}"] [data-group-title] button[aria-expanded]`), anchor).toBeNull();
-    expect(host.querySelector(`[data-settings-group="${anchor}"] .rounded-card`)!.closest("[inert]"), anchor).toBeNull();
-  }
+  expect(host.querySelector('[data-settings-group="hub-update"] [data-group-title] button[aria-expanded]')).toBeNull();
+  expect(host.querySelector('[data-settings-group="hub-update"] .rounded-card')!.closest("[inert]")).toBeNull();
+  expect(host.querySelector('[data-settings-row="hub-version"]')?.closest("[inert]")).toBeNull();
   for (const anchor of ["hub-channel", "hub-history", "hub-nodes"]) expectFold(anchor, false);
 });
 
-it("reveals a non-default update source and respects a later manual fold", async () => {
+it("keeps non-release sources folded by default and reveals when user action is needed, respecting a later manual fold", async () => {
   await mountDefaultFolds();
   expectFold("hub-channel", false);
 
   await pushUpdate({ source: "beta" });
+  expectFold("hub-channel", false);
+
+  await pushUpdate({ source: "release", can_update: false, why_not: "No update source configured." });
   expectFold("hub-channel", true);
 
   await act(async () => {

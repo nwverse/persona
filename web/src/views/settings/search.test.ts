@@ -60,6 +60,9 @@ const PAGES = [
   "./ReadGroup.tsx",
   "./ShortcutSettings.tsx",
   "./HubSettings.tsx",
+  "./HubVersionCard.tsx",
+  "./HubUpdateSettingsGroup.tsx",
+  "./HubChangelogSettings.tsx",
   "./WorkflowBoardRow.tsx",
   "./ExtensionDownloadMirrors.tsx",
   "./KnowledgeTopics.tsx",
@@ -237,6 +240,7 @@ describe("the settings search's index", () => {
     finds(t("settings-hubsettings.hide_update_notice"), "hub", "hub-hide-update-notice");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
     finds(t("settings-hubsettings.check_interval"), "hub", "hub-check-interval");
+    finds(t("whats-new.auto_popup"), "hub", "changelog-auto-popup");
     finds(t("approval-impact.setting"), "general", "outward-confirmation");
     for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
       const result = searchSettings(t(`settings-hubsettings.${key}`)).groups;
