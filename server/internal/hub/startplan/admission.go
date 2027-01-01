@@ -256,6 +256,7 @@ func (a *admission[M]) resolvePool(w http.ResponseWriter, h Pool) bool {
 		resolved, reservationID, rerr := h.Reserve(r.Context(), slot.owner, proto.ExecutionPoolResolveRequest{
 			Pool:            poolName,
 			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
+			MachinePinned:   explicitMachine != "",
 			AllowedMachines: allowed,
 			MachineDirs:     p.MachineDirs,
 			SpecOverride: proto.ExecutionSpec{

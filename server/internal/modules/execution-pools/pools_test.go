@@ -3,6 +3,7 @@ package executionpools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1361,6 +1362,84 @@ func TestResolveProjectPlacementDisplayNamesColonAndDriveRoot(t *testing.T) {
 			}
 			if tc.wantMachine != "" && res.Machine != tc.wantMachine {
 				t.Fatalf("Project=%q Machine=%q, want %q", tc.project, res.Machine, tc.wantMachine)
+			}
+		})
+	}
+}
+
+func TestResolveTaskPlacementConflictRequiresKnownPoolMembers(t *testing.T) {
+	h := newFakeHost(t)
+	svc := New(h)
+	ctx := context.Background()
+
+	if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/pools/auto-pool", `{"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT auto-pool = %d %s", code, body)
+	}
+	if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/pools/only-m1", `{"member_mode":"explicit","machines":["m1"],"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT only-m1 = %d %s", code, body)
+	}
+	if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/pools/named-m1", `{"member_mode":"explicit","machines":["box-1","m2"],"spec":{"runtime":"codex","channel":"gw","model":"m1"}}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT named-m1 = %d %s", code, body)
+	}
+	if code, body := callRoute(t, svc, http.MethodPut, "/api/v1/execution/topology", `{
+		"revision": 0,
+		"project_routes": [
+			{"id": "site", "name": "Site", "machines": ["m1"]},
+			{"id": "other", "name": "Other", "machines": ["m2"]},
+			{"id": "unconstrained", "name": "Unconstrained", "default_pool": "auto-pool"}
+		]
+	}`, "full"); code != http.StatusOK {
+		t.Fatalf("PUT topology = %d %s", code, body)
+	}
+
+	// With live fleet inventory, excluding all pool members by project route or explicit machine is a real placement conflict.
+	for _, tc := range []struct {
+		name    string
+		pool    string
+		project string
+		machine string
+	}{
+		{name: "project excludes explicit member", pool: "only-m1", project: "other"},
+		{name: "explicit machine outside pool", pool: "only-m1", machine: "m2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, _, _, err := svc.ResolveTask(ctx, tc.pool, tc.project, "", tc.machine, "", "", "")
+			var conflict assistantwire.PoolPlacementConflict
+			if !errors.As(err, &conflict) {
+				t.Fatalf("expected PoolPlacementConflict, got %v", err)
+			}
+		})
+	}
+
+	// When device inventory is transiently empty, neither auto pools nor explicit pools nor unconstrained routes may be
+	// classified as placement conflicts.
+	savedMachines := h.decl.machines
+	savedNames := h.names
+	h.decl.machines = map[string]bool{}
+	h.names = map[string]string{}
+	t.Cleanup(func() {
+		h.decl.machines = savedMachines
+		h.names = savedNames
+	})
+	for _, tc := range []struct {
+		name    string
+		pool    string
+		project string
+		machine string
+	}{
+		{name: "auto pool with empty inventory", pool: "auto-pool", project: "site"},
+		{name: "explicit named pool with empty inventory", pool: "named-m1", project: "site"},
+		{name: "unconstrained route with empty inventory", pool: "auto-pool", project: "unconstrained"},
+		{name: "explicit machine with empty inventory", pool: "only-m1", machine: "m2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, _, _, err := svc.ResolveTask(ctx, tc.pool, tc.project, "", tc.machine, "", "", "")
+			if err == nil {
+				t.Fatal("expected error with empty inventory")
+			}
+			var conflict assistantwire.PoolPlacementConflict
+			if errors.As(err, &conflict) {
+				t.Fatalf("unexpected PoolPlacementConflict with empty inventory: %v", err)
 			}
 		})
 	}

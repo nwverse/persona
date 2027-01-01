@@ -238,6 +238,7 @@ func (h *fakeHost) HeadroomChecker(_ context.Context) func(machine, launcher, mo
 		return true, val, val * 100
 	}
 }
+func (h *fakeHost) DiskChecker(context.Context) func(string) *i18n.Message { return nil }
 func (h *fakeHost) GroupClaims(group string) int {
 	h.claimsMu.Lock()
 	defer h.claimsMu.Unlock()

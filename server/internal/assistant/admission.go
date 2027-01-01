@@ -215,18 +215,9 @@ func (s *Service) directionDisplayName(ctx context.Context, id string) (string, 
 // simply lacks a load average (Windows has none) is not a reason to deny: the load condition is skipped for it, the
 // same way a missing claude process count skips the process condition.
 func (s *Service) machineFacts(machineID string) (facts loadadmit.ResourceFacts, managed bool, why *i18n.Message) {
-	if s.devs == nil {
-		return loadadmit.ResourceFacts{}, false, nil // no fleet manager: the caller treats this as inert
-	}
-	m, sample, _ := s.devs.MachineResources(machineID)
-	if m == nil {
-		return loadadmit.ResourceFacts{}, false, nil // not retained by the resource layer: nothing to decide on
-	}
-	if sample == nil {
-		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_no_metrics")
-	}
-	if obs := sample.ObservedAt(); obs.IsZero() || time.Since(obs) > admissionSampleFresh {
-		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_stale")
+	m, sample, why := admissionline.FreshMachineSample(s.devs, machineID, admissionSampleFresh)
+	if m == nil || why != nil {
+		return loadadmit.ResourceFacts{}, m != nil, why
 	}
 	cores := 0
 	if m.System != nil {

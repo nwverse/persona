@@ -115,6 +115,8 @@ func (s *Service) Routes(handle func(pattern string, fn http.HandlerFunc)) {
 			writeBodyErr(w, err, err)
 			return
 		}
+		// Public previews always check disk, even when the caller supplies a single machine.
+		in.MachinePinned = false
 		res, err := s.resolveExecutionPool(r.Context(), in, s.h.RequestLang(r))
 		if errors.Is(err, errPoolNotFound) {
 			apierr.Write(w, http.StatusNotFound, poolErr(err))

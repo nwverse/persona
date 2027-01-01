@@ -489,14 +489,16 @@ func (v candidateVerdict) wire(lang i18n.Lang) proto.CombinationVerdict {
 	return v.base.Format(lang)
 }
 
-// poolCandidateMachines returns the ordered list of computers eligible for pool p, narrowed by allowed when non-empty.
-func (s *Service) poolCandidateMachines(ctx context.Context, p proto.ExecutionPoolConfig, decl execDecl, allowed []string) []string {
-	var base []string
+// poolBaseMachines returns the pool's candidate computers before task or project placement filters narrow them.
+func (s *Service) poolBaseMachines(ctx context.Context, p proto.ExecutionPoolConfig, decl execDecl) []string {
 	if p.MemberMode == proto.PoolMembersExplicit {
-		base = s.poolExplicitMachines(ctx, p)
-	} else {
-		base = decl.MachineIDs()
+		return s.poolExplicitMachines(ctx, p)
 	}
+	return decl.MachineIDs()
+}
+
+// narrowPoolMachines restricts base to allowed when allowed is non-empty.
+func (s *Service) narrowPoolMachines(ctx context.Context, base, allowed []string) []string {
 	if len(allowed) == 0 {
 		return base
 	}
@@ -514,6 +516,11 @@ func (s *Service) poolCandidateMachines(ctx context.Context, p proto.ExecutionPo
 		}
 	}
 	return out
+}
+
+// poolCandidateMachines returns the ordered list of computers eligible for pool p, narrowed by allowed when non-empty.
+func (s *Service) poolCandidateMachines(ctx context.Context, p proto.ExecutionPoolConfig, decl execDecl, allowed []string) []string {
+	return s.narrowPoolMachines(ctx, s.poolBaseMachines(ctx, p, decl), allowed)
 }
 
 // resolvePoolCandidateVerdict evaluates one pool candidate on machine using the four-dimension matrix.
@@ -618,25 +625,38 @@ func (s *Service) countPoolActiveTasks(ctx context.Context, p proto.ExecutionPoo
 
 // resolveExecutionPool resolves a pool request to a concrete target with full diagnostics without taking a reservation.
 func (s *Service) resolveExecutionPool(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, error) {
-	out, workingActive, err := s.resolveExecutionPoolWorking(ctx, req, lang)
+	out, _, err := s.resolveWithClaims(ctx, req, lang)
+	return out, err
+}
+
+type poolResolveOutcome struct {
+	workingActive     int
+	diskRefusal       *i18n.Message
+	placementConflict bool
+}
+
+// resolveWithClaims keeps typed routing metadata alongside the public diagnostics.
+func (s *Service) resolveWithClaims(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, poolResolveOutcome, error) {
+	out, outcome, err := s.resolveExecutionPoolWorking(ctx, req, lang)
 	if err != nil {
-		return out, err
+		return out, poolResolveOutcome{}, err
 	}
 	if out.Kind == proto.ExecutionPoolNode {
 		claims, err := s.poolGroupClaims(ctx, poolAdmissionGroupName(out.PoolID))
 		if err != nil {
-			return proto.ExecutionPoolResolveResult{}, err
+			// Task routing must retain a known disk refusal even if claim diagnostics failed.
+			return out, outcome, err
 		}
-		out.ActiveTasks = workingActive + claims
+		out.ActiveTasks = outcome.workingActive + claims
 		out.Saturated = out.MaxConcurrentTasks > 0 && out.ActiveTasks >= out.MaxConcurrentTasks
 	}
-	return out, nil
+	return out, outcome, nil
 }
 
 // reserveExecutionPool resolves a pool request and, for runnable capped node pools, atomically claims one slot
 // so concurrent HTTP starts cannot oversubscribe max_concurrent_tasks.
 func (s *Service) reserveExecutionPool(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, assistantwire.ExecutionPoolReservationID, error) {
-	out, workingActive, err := s.resolveExecutionPoolWorking(ctx, req, lang)
+	out, outcome, err := s.resolveExecutionPoolWorking(ctx, req, lang)
 	if err != nil || out.Kind != proto.ExecutionPoolNode {
 		return out, "", err
 	}
@@ -645,11 +665,11 @@ func (s *Service) reserveExecutionPool(ctx context.Context, req proto.ExecutionP
 		if err != nil {
 			return out, "", err
 		}
-		out.ActiveTasks = workingActive + claims
+		out.ActiveTasks = outcome.workingActive + claims
 		out.Saturated = out.MaxConcurrentTasks > 0 && out.ActiveTasks >= out.MaxConcurrentTasks
 		return out, "", nil
 	}
-	id, inFlight, ok, err := s.reservePoolGroupSlot(ctx, out.PoolID, workingActive, out.MaxConcurrentTasks)
+	id, inFlight, ok, err := s.reservePoolGroupSlot(ctx, out.PoolID, outcome.workingActive, out.MaxConcurrentTasks)
 	if err != nil {
 		return out, "", err
 	}
@@ -664,7 +684,7 @@ type poolHeadroom struct {
 	percent float64
 }
 
-func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, int, error) {
+func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.ExecutionPoolResolveRequest, lang i18n.Lang) (proto.ExecutionPoolResolveResult, poolResolveOutcome, error) {
 	var matchedRoute *proto.ProjectRoute
 	var projMachines []string
 	if proj := strings.TrimSpace(req.Project); proj != "" {
@@ -676,7 +696,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	}
 	ep, ok := s.lookupEffectivePool(ctx, poolRef)
 	if !ok {
-		return proto.ExecutionPoolResolveResult{}, 0, errPoolNotFound
+		return proto.ExecutionPoolResolveResult{}, poolResolveOutcome{}, errPoolNotFound
 	}
 	p := ep.config
 	cands := poolCandidates(p)
@@ -704,7 +724,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 			Level:       proto.CombinationAllowed,
 			Recommended: true,
 		}
-		return out, 0, nil
+		return out, poolResolveOutcome{}, nil
 	}
 
 	decl := s.h.ExecDecl(ctx)
@@ -738,11 +758,19 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	if len(allowed) > 0 {
 		out.AllowedMachines = slices.Clone(allowed)
 	}
+	baseMachines := s.poolBaseMachines(ctx, p, decl)
 	var machines []string
 	if constrained && len(allowed) == 0 {
 		machines = nil
 	} else {
-		machines = s.poolCandidateMachines(ctx, p, decl, allowed)
+		machines = s.narrowPoolMachines(ctx, baseMachines, allowed)
+	}
+	// Only a confirmed conflict between a non-empty pool (with known device inventory) and placement constraints may
+	// trigger repository-clone fallback; transient empty inventory or an unconfigured pool must fail closed.
+	placementConflict := constrained && len(decl.MachineIDs()) > 0 && len(baseMachines) > 0 && len(machines) == 0
+	var checkDisk func(string) *i18n.Message
+	if !req.MachinePinned && len(machines) > 0 {
+		checkDisk = s.h.DiskChecker(ctx)
 	}
 	checkHeadroom := s.h.HeadroomChecker(ctx)
 	now := time.Now()
@@ -760,14 +788,19 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 
 	var viable []option
 	var firstBlocked *option
+	var firstDiskRefusal *i18n.Message
 
 	for _, mID := range machines {
 		online := decl.MachineOnline(mID)
+		var disk *i18n.Message
+		if checkDisk != nil {
+			disk = checkDisk(mID)
+		}
 		for ci, cand := range cands {
 			v := resolvePoolCandidateVerdict(decl, cand, mID, override)
 			vSpec := v.resolvedSpec()
 			var h poolHeadroom
-			if checkHeadroom != nil {
+			if disk == nil && checkHeadroom != nil {
 				h.known, h.h, h.percent = checkHeadroom(mID, v.launcher, cmp.Or(v.wireModel(), vSpec.Model), now)
 			}
 			chk := proto.ExecutionPoolCandidateCheck{
@@ -780,7 +813,12 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 				HeadroomKnown:   h.known,
 				HeadroomPercent: h.percent,
 			}
-			if v.blocked() {
+			if disk != nil {
+				chk.Level, chk.Reason = proto.CombinationBlocked, disk.Text(lang)
+				if firstDiskRefusal == nil {
+					firstDiskRefusal = disk
+				}
+			} else if v.blocked() {
 				w := v.wire(lang)
 				if len(w.Reasons) > 0 {
 					chk.Reason = w.Reasons[0].Text
@@ -809,13 +847,15 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 				}
 				continue
 			}
-			viable = append(viable, opt)
+			if disk == nil {
+				viable = append(viable, opt)
+			}
 		}
 	}
 
 	if len(viable) == 0 {
 		out.Reason = poolReasonNoReadyMachine
-		if firstBlocked != nil {
+		if firstBlocked != nil && firstDiskRefusal == nil {
 			out.Machine = firstBlocked.machine
 			out.Candidate = firstBlocked.candIdx
 			out.Spec = firstBlocked.verdict.resolvedSpec()
@@ -832,7 +872,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 				}},
 			}
 		}
-		return out, active, nil
+		return out, poolResolveOutcome{workingActive: active, diskRefusal: firstDiskRefusal, placementConflict: placementConflict}, nil
 	}
 
 	// Deterministic ranking:
@@ -907,7 +947,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	default:
 		out.Reason = poolReasonFirst
 	}
-	return out, active, nil
+	return out, poolResolveOutcome{workingActive: active}, nil
 }
 
 // ResolveTask resolves a task's pool reference into machine and launch defaults.
@@ -934,11 +974,15 @@ func (s *Service) ResolveTask(ctx context.Context, pool, project, cwd, machine, 
 		if named, ok := s.h.MachineIDByName(ctx, m); ok {
 			explicit = named
 		}
+		req.MachinePinned = true
 		req.StickyMachine, req.AllowedMachines = explicit, []string{explicit}
 	} else if st := strings.TrimSpace(stickyMachine); st != "" {
 		req.StickyMachine = st
 	}
-	res, err := s.resolveExecutionPool(ctx, req, i18n.Lang("en"))
+	res, outcome, err := s.resolveWithClaims(ctx, req, i18n.Lang("en"))
+	if outcome.diskRefusal != nil {
+		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %w", poolID, outcome.diskRefusal)
+	}
 	if err != nil {
 		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %w", poolID, poolErr(err))
 	}
@@ -949,6 +993,9 @@ func (s *Service) ResolveTask(ctx context.Context, pool, project, cwd, machine, 
 		msg := i18n.T(i18n.Lang("en"), "assistant-execution.err_pool_no_ready_machine", i18n.Args{"pool": poolID})
 		if len(res.Verdict.Reasons) > 0 && res.Verdict.Reasons[0].Text != "" {
 			msg = res.Verdict.Reasons[0].Text
+		}
+		if outcome.placementConflict {
+			return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %w", poolID, assistantwire.PoolPlacementConflict(msg))
 		}
 		return "", "", "", "", "", "", "", fmt.Errorf("pool %q: %s", poolID, msg)
 	}

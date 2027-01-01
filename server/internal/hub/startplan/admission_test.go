@@ -1,6 +1,10 @@
 package startplan
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -51,6 +55,36 @@ func TestReservationReleasedOnce(t *testing.T) {
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("reservation not released")
+			}
+		})
+	}
+}
+
+func TestPoolReservationCarriesExplicitMachineIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name, machine, sticky string
+		pinned                bool
+	}{
+		{"automatic with one allowed preference", "", "m1", false},
+		{"explicit with previous preference", "m1", "m2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := Admission[struct{}]{
+				HTTP:    httptest.NewRequest(http.MethodPost, "/api/v1/sessions", nil),
+				Request: Request{Pool: "both", MachineID: tc.machine, AllowedMachines: []string{"m1"}, StickyMachine: tc.sticky},
+			}
+			var got proto.ExecutionPoolResolveRequest
+			h := Pool{
+				Owner:  func(http.ResponseWriter, *http.Request) (string, bool) { return "manager", true },
+				Wait:   func(context.Context, string) bool { return true },
+				Offers: func(string, string) bool { return true },
+				Reserve: func(_ context.Context, _ string, req proto.ExecutionPoolResolveRequest) (proto.ExecutionPoolResolveResult, assistantwire.ExecutionPoolReservationID, error) {
+					got = req
+					return proto.ExecutionPoolResolveResult{Machine: "m1"}, "slot", nil
+				},
+			}
+			if !a.resolvePool(httptest.NewRecorder(), h) || got.MachinePinned != tc.pinned || got.StickyMachine != tc.sticky || !slices.Equal(got.AllowedMachines, []string{"m1"}) {
+				t.Fatalf("reserve request = %+v", got)
 			}
 		})
 	}

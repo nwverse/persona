@@ -140,6 +140,9 @@ type ExecutionPoolResolveRequest struct {
 	// Project optionally names a project ID, display name, or working directory path matched against topology project
 	// placement rules to narrow eligible machines.
 	Project string `json:"project,omitempty"`
+	// MachinePinned is set only by internal callers that bind the start to a specific machine
+	// in AllowedMachines. The public resolve endpoint always clears it.
+	MachinePinned bool `json:"machine_pinned,omitempty"`
 	// StickyMachine prefers this computer when it is eligible, online, and runnable (e.g. retries/continuations).
 	StickyMachine string `json:"sticky_machine,omitempty"`
 	// AllowedMachines optionally restricts resolution to the intersection with this list (e.g. project constraints).
