@@ -414,6 +414,41 @@ func (c *Capabilities) Detail(root Key, groups []string, configErr error) assist
 	return out
 }
 
+// DetailFor builds the detail payload for a resolved root while keeping legacy alias requests (where
+// requested != root, such as builtin_module:<id> or connector:<id> resolving to extension:<id> with no live
+// section) acceptable to strict older and native clients that require item.ref or a section to match the request.
+func (c *Capabilities) DetailFor(requested, root Key, groups []string, configErr error) assistantwire.CapabilityDetail {
+	out := c.Detail(root, groups, configErr)
+	if requested == root {
+		return out
+	}
+	wantRef := assistantwire.CapabilityRef{
+		Manager: out.Item.Ref.Manager,
+		Kind:    assistantwire.CapabilityKind(requested.kind),
+		ID:      assistantwire.CapabilityResourceID(requested.id),
+	}
+	if out.Item.Ref == wantRef || slices.ContainsFunc(out.Sections, func(section assistantwire.CapabilitySection) bool {
+		return section.Ref == wantRef
+	}) {
+		return out
+	}
+	kind := assistantwire.CapabilitySectionKindConfiguration
+	if requested.kind == assistantwire.IntegrationKindConnector || requested.kind == assistantwire.IntegrationKindChannel {
+		kind = assistantwire.CapabilitySectionKindConnection
+	}
+	out.Sections = append(out.Sections, assistantwire.CapabilitySection{
+		Kind:         kind,
+		Ref:          wantRef,
+		Availability: out.Item.Availability,
+		Edit:         assistantwire.CapabilitySectionEditReadOnly,
+	})
+	slices.SortFunc(out.Sections, func(a, b assistantwire.CapabilitySection) int {
+		return cmp.Or(cmp.Compare(slices.Index(assistantwire.CapabilitySectionKinds, a.Kind), slices.Index(assistantwire.CapabilitySectionKinds, b.Kind)),
+			cmp.Compare(a.Ref.Kind, b.Ref.Kind), cmp.Compare(a.Ref.ID, b.Ref.ID))
+	})
+	return out
+}
+
 func capabilityRef(ref assistantwire.IntegrationRef) assistantwire.CapabilityRef {
 	return assistantwire.CapabilityRef{Manager: assistantwire.CapabilityManagerID(ref.Manager),
 		Kind: assistantwire.CapabilityKind(ref.Kind), ID: assistantwire.CapabilityResourceID(ref.ID)}

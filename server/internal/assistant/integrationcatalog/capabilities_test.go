@@ -934,27 +934,45 @@ func TestCapabilityCatalogHiddenPlaceholdersKeepModuleAndLegacyConnectorResoluti
 		t.Fatalf("catalog items = %+v, want all uninstalled placeholders omitted", c.Catalog().Items)
 	}
 
-	// Hidden placeholders still resolve via builtin_module:<id> so rolling-upgrade and deep links do not 404.
+	// Hidden placeholders still resolve via builtin_module:<id> so rolling-upgrade and deep links do not 404,
+	// and DetailFor preserves a matching read-only section so older/native client verifiers accept the alias.
 	for _, id := range []assistantwire.IntegrationResourceID{"health", "recording", "github"} {
-		root, ok := c.Root(Resource(builtinModuleKind, id))
+		requested := Resource(builtinModuleKind, id)
+		root, ok := c.Root(requested)
 		if !ok || root != Resource(assistantwire.IntegrationKindExtension, id) {
 			t.Fatalf("Root(builtin_module:%s) = (%+v, %v), want extension:%s", id, root, ok, id)
 		}
-		detail := c.Detail(root, nil, nil)
+		detail := c.DetailFor(requested, root, nil, nil)
 		assertProviderMissing(t, detail.Item, true)
+		if !slices.ContainsFunc(detail.Sections, func(s assistantwire.CapabilitySection) bool {
+			return s.Ref.Kind == assistantwire.CapabilityKindBuiltinModule && s.Ref.ID == assistantwire.CapabilityResourceID(id) &&
+				s.Edit == assistantwire.CapabilitySectionEditReadOnly
+		}) {
+			t.Fatalf("DetailFor(builtin_module:%s) sections = %+v, want matching read-only alias section", id, detail.Sections)
+		}
+		if direct := c.DetailFor(root, root, nil, nil); len(direct.Sections) != 0 {
+			t.Fatalf("DetailFor(extension:%s) sections = %+v, want empty for direct request", id, direct.Sections)
+		}
 	}
 
 	// Uninstalled retired connector module keeps its historical connector/<id> route resolvable and exposes the
-	// declared contribution name in detail so clients can validate canonical alias resolution.
-	root, ok := c.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	// declared contribution name and a matching read-only alias section for older/native client verifiers.
+	connRequested := Resource(assistantwire.IntegrationKindConnector, "github")
+	root, ok := c.Root(connRequested)
 	if !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
 		t.Fatalf("Root(connector:github) = (%+v, %v), want extension:github", root, ok)
 	}
-	ghDetail := c.Detail(root, nil, nil)
+	ghDetail := c.DetailFor(connRequested, root, nil, nil)
 	if !slices.ContainsFunc(ghDetail.Item.Contributions, func(entry assistantwire.CapabilityContribution) bool {
 		return entry.Point == "connectors" && slices.Contains(entry.Names, "github")
 	}) {
 		t.Fatalf("detail contributions = %+v, want connectors:[github] for canonical alias validation", ghDetail.Item.Contributions)
+	}
+	if !slices.ContainsFunc(ghDetail.Sections, func(s assistantwire.CapabilitySection) bool {
+		return s.Ref.Kind == assistantwire.CapabilityKindConnector && s.Ref.ID == "github" &&
+			s.Kind == assistantwire.CapabilitySectionKindConnection && s.Edit == assistantwire.CapabilitySectionEditReadOnly
+	}) {
+		t.Fatalf("DetailFor(connector:github) sections = %+v, want matching read-only connection alias section", ghDetail.Sections)
 	}
 
 	// Failed connector reads must not be masked as "not installed" by the retired connector alias.

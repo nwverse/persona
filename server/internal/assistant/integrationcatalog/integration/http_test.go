@@ -777,16 +777,17 @@ func TestCapabilityCatalogRetiredExtensionPlaceholdersOverHTTP(t *testing.T) {
 
 	// Direct extension, builtin_module, and retired connector routes still resolve for bookmarks and rolling upgrades.
 	for _, tc := range []struct {
+		kind assistantwire.CapabilityKind
 		id   string
 		path string
 	}{
-		{"github", "/extension/github"},
-		{"github", "/builtin_module/github"},
-		{"github", "/connector/github"},
-		{"imessage", "/extension/imessage"},
-		{"imessage", "/builtin_module/imessage"},
-		{"volc", "/extension/volc"},
-		{"volc", "/builtin_module/volc"},
+		{assistantwire.CapabilityKindExtension, "github", "/extension/github"},
+		{assistantwire.CapabilityKindBuiltinModule, "github", "/builtin_module/github"},
+		{assistantwire.CapabilityKindConnector, "github", "/connector/github"},
+		{assistantwire.CapabilityKindExtension, "imessage", "/extension/imessage"},
+		{assistantwire.CapabilityKindBuiltinModule, "imessage", "/builtin_module/imessage"},
+		{assistantwire.CapabilityKindExtension, "volc", "/extension/volc"},
+		{assistantwire.CapabilityKindBuiltinModule, "volc", "/builtin_module/volc"},
 	} {
 		detail := assistantwire.CapabilityDetail{}
 		if err := json.Unmarshal(catalogGET(t, service, tc.path), &detail); err != nil {
@@ -795,6 +796,13 @@ func TestCapabilityCatalogRetiredExtensionPlaceholdersOverHTTP(t *testing.T) {
 		item := detail.Item
 		if item.Ref.ID != assistantwire.CapabilityResourceID(tc.id) || item.ModuleLifecycle == nil {
 			t.Fatalf("%s detail = %+v", tc.path, item)
+		}
+		matchesRequested := item.Ref.Kind == tc.kind && item.Ref.ID == assistantwire.CapabilityResourceID(tc.id)
+		if !matchesRequested && !slices.ContainsFunc(detail.Sections, func(s assistantwire.CapabilitySection) bool {
+			return s.Ref.Kind == tc.kind && s.Ref.ID == assistantwire.CapabilityResourceID(tc.id) &&
+				s.Edit == assistantwire.CapabilitySectionEditReadOnly
+		}) {
+			t.Fatalf("%s alias detail missing matching read-only section for older/native clients: %+v", tc.path, detail.Sections)
 		}
 		if item.Availability.State != assistantwire.CapabilityStateNeedsSetup || item.Availability.Reason != "" {
 			t.Fatalf("%s availability = %+v, want neutral needs_setup", tc.path, item.Availability)
