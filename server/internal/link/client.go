@@ -409,6 +409,11 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		rateWait, canProbe := retryWait(end, wait)
 		plannedOutageExpired := plannedOutage && !plannedOutageSince.IsZero() &&
 			time.Since(plannedOutageSince) >= plannedOutageMax
+		if plannedOutage && !managerOffline(end) && !plannedOutageStillRelevant(end) {
+			// Terminal or unrelated failures end the planned-outage episode before the switch, preserving ordinary
+			// backoff and the normal recovery probe (for example, pin changes).
+			plannedOutage, plannedOutageSince = false, time.Time{}
+		}
 		var reach func(context.Context) bool
 		switch {
 		case errors.Is(end, errDirectReady):
@@ -422,12 +427,10 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 			plannedOutage = true
 			plannedOutageSince = time.Now()
 			b, wait = backoff{}, plannedRedial()
-		case errors.Is(end, errCredentialRefused), websocket.CloseStatus(end) == CloseRefused:
+		case errors.Is(end, errCredentialRefused):
 			plannedOutage, plannedOutageSince = false, time.Time{}
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_refused", nil)
-		case errors.Is(end, errPin):
-			plannedOutage, plannedOutageSince = false, time.Time{}
 		case !canProbe:
 			wait = rateWait
 		case websocket.CloseStatus(end) == CloseReplaced:
@@ -447,8 +450,6 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 				plannedOutageSince = time.Now()
 			}
 			b, wait = backoff{}, managerRetryWait(end)
-		case plannedOutage && !managerOffline(end) && !plannedOutageStillRelevant(end):
-			plannedOutage, plannedOutageSince = false, time.Time{}
 		case wait > probeOver:
 			reach = hubProbe(c)
 		}

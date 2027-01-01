@@ -207,7 +207,7 @@ func TestPlannedOutageRetriesFallBackToBackoffAfterBudget(t *testing.T) {
 	waitFor(t, statuses, inState("connected"))
 }
 
-func TestPlannedOutageEndsOnTerminalCloseRefused(t *testing.T) {
+func TestPlannedOutageCloseRefusedUsesOrdinaryBackoff(t *testing.T) {
 	prevRetry, prevJitter := managerOfflineRetry, managerOfflineJitter
 	managerOfflineRetry = 10 * time.Millisecond
 	managerOfflineJitter = 0
@@ -229,7 +229,7 @@ func TestPlannedOutageEndsOnTerminalCloseRefused(t *testing.T) {
 		if n == 1 {
 			_ = conn.Close(websocket.StatusGoingAway, "manager stopping")
 		} else {
-			_ = conn.Close(CloseRefused, "machine removed")
+			_ = conn.Close(CloseRefused, "hello refused")
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -237,13 +237,20 @@ func TestPlannedOutageEndsOnTerminalCloseRefused(t *testing.T) {
 	check := make(chan struct{}, 1)
 	statuses := runAgainst(t, srv, "jd_x", Options{Check: check})
 	waitFor(t, statuses, inState("waiting"))
-	select {
-	case check <- struct{}{}:
-	default:
+	var waits []time.Duration
+	for range 4 {
+		select {
+		case check <- struct{}{}:
+		default:
+		}
+		status := waitFor(t, statuses, inState("waiting"))
+		if status.Retry == nil {
+			t.Fatalf("waiting status has no retry: %+v", status)
+		}
+		waits = append(waits, time.Until(*status.Retry))
 	}
-	refused := waitFor(t, statuses, inState("refused"))
-	if refused.Retry == nil || time.Until(*refused.Retry) < 4*time.Minute {
-		t.Fatalf("refused retry = %+v, want the long credential refusal wait, not planned-outage retry", refused.Retry)
+	if waits[len(waits)-1] < 4*time.Second || waits[len(waits)-1] >= refusedWait {
+		t.Fatalf("4003 backoff waits = %v, want ordinary growing backoff below %s", waits, refusedWait)
 	}
 }
 
