@@ -871,6 +871,7 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 		return &wire.View{Title: "记忆体检", Sections: []wire.Section{{Items: []wire.Component{secondary("还没准备好")}}}}, nil
 	}
 	t := a.lang(r)
+	c := a.c
 	st, done := a.read()
 	defer done()
 	v := &wire.View{Title: t.s("记忆体检", "Memory health")}
