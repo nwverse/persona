@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -381,26 +382,29 @@ func TestForceRerunMissingDayBlocksWeekly(t *testing.T) {
 	}
 }
 
-type alwaysFailWeeklyModel struct{}
+type alwaysFailWeeklyModel struct{ calls atomic.Int32 }
 
-func (alwaysFailWeeklyModel) Complete(context.Context, model.Request) (model.Response, error) {
+func (m *alwaysFailWeeklyModel) Complete(context.Context, model.Request) (model.Response, error) {
+	m.calls.Add(1)
 	return model.Response{}, errors.New("synthetic weekly failure")
 }
 
 func TestWeeklyRealFailureBackoffAndRerunProgress(t *testing.T) {
-	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 11, 16, 6, 0, 0, 0, time.UTC)
 	a := newQueueRulingApp(t, &now)
+	seed(a)
 	a.c.Cfg.WeeklyAt = "05:30"
-	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W48"))
+	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W44"))
 	a.ov = nil
-	finishReportLedger(a, "2026-W48")
-	seedWeekDailyRuns(t, a, "2026-W49", "")
-	days, _ := curate.WeekDays("2026-W49")
+	finishReportLedger(a, "2026-W44")
+	seedWeekDailyRuns(t, a, "2026-W45", "")
+	days, _ := curate.WeekDays("2026-W45")
 	day := days[1]
 	if _, err := a.c.QueueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
 		t.Fatal(err)
 	}
-	a.c.Model = alwaysFailWeeklyModel{}
+	failModel := &alwaysFailWeeklyModel{}
+	a.c.Model = failModel
 	weeklyFailures := 0
 	var calls []string
 	a.startPassForTest = func(ctx context.Context, kind, period string) bool {
@@ -413,7 +417,10 @@ func TestWeeklyRealFailureBackoffAndRerunProgress(t *testing.T) {
 	}
 	a.tick(context.Background())
 	waitUntilIdle(t, a, 20*time.Second)
-	if _, failures, ok := a.dailyBackoffUntil(triedKey("weekly", "2026-W49")); !ok || failures != 1 {
+	if failModel.calls.Load() == 0 {
+		t.Fatal("weekly completed without invoking the failing model")
+	}
+	if _, failures, ok := a.dailyBackoffUntil(triedKey("weekly", "2026-W45")); !ok || failures != 1 {
 		t.Fatalf("weekly failure not backed off: ok=%v failures=%d", ok, failures)
 	}
 	now = now.Add(time.Minute)
@@ -423,7 +430,7 @@ func TestWeeklyRealFailureBackoffAndRerunProgress(t *testing.T) {
 	}
 	now = now.Add(5 * time.Minute)
 	a.tick(context.Background())
-	if len(calls) != 2 || calls[1] != "weekly 2026-W49" {
+	if len(calls) != 2 || calls[1] != "weekly 2026-W45" {
 		t.Fatalf("after backoff calls=%v, want weekly retry", calls)
 	}
 }
@@ -452,7 +459,12 @@ func TestWeeklyReportWithWeeklyAtOffAndHighPressure(t *testing.T) {
 			a.hubAPI = h
 			a.hubLoc = time.UTC
 			a.c.OnPublish = nil
+			a.c.Loc = time.UTC
+			a.c.Live = &curate.Live{}
 			a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "05:30"
+			a.c.Cfg.FastMinutes = 0
+			a.c.Cfg.BackfillDays = 0
+			a.c.Cfg.RerunRange = ""
 			now := time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
 			a.c.Now = func() time.Time { return now }
 			a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W47"))
