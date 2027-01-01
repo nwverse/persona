@@ -29,6 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
@@ -65,12 +67,9 @@ type Hub struct {
 	linkPing      [2]time.Duration     // tests: heartbeat interval and timeout of new links
 	listedWait    time.Duration        // tests: how long a started session is awaited in the list (0: listedWaitMax)
 	bus           busState             // the services' connections and the roster (bus.go)
-	// extProofs are the managers' proofs' nonces seen lately, extRoster the roster's answers lately about managers off
-	// the bus that proofs name (extensions_proof.go).
-	extProofs proofNonces
-	extRoster rosterSeen
-	// extLost are when this hub started and when managers' bus connections ended here lately (extensions_proof.go).
-	extLost busLosses
+	extProofs     httpauth.ExtensionProofs
+	proofNow      func() time.Time
+
 	// clarificationProofs are short-lived, one-time full-device web question proofs.
 	clarificationProofs hubClarificationProofBook
 	// tests: replaces os.Hostname
@@ -108,10 +107,12 @@ type Hub struct {
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
 
-	terms           terminals        // the terminal tab's live streams (terminal.go)
-	fulls           fullRelays       // the web's full herdr views (herdrclient.go)
-	backfillGate    readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
-	trust           machineTrust     // the computers waiting to be confirmed (machine_trust.go)
+	terms terminals  // the terminal tab's live streams (terminal.go)
+	fulls fullRelays // the web's full herdr views (herdrclient.go)
+	trust struct {
+		trust.State
+		revocations machineremove.RevokeBook
+	}
 	registryOnce    sync.Once
 	nodeRequests    nodeRequestState
 	machineRegistry *registry.Service[*Machine, *busConn]
@@ -352,8 +353,8 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if h.bus.stats != nil {
 		defer h.bus.stats.flush(true)
 	}
-	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
-	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
+	h.extProofs.Start(time.Now()) // managers' extensions may call before their managers are back (extensions_proof.go)
+	h.teeErrors()                 // the log's error lines become reports while an extension takes them (error_reports.go)
 	defer telemetry.Start("persona-hub", b.Version, cfg.Telemetry, h.telemetryNames, h.logf).Stop()
 	h.builtinLooks = builtinPersonaFS()
 	h.live = newLiveActivities(h)
@@ -397,13 +398,13 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}()
 	h.store = database
 	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
-	if err := h.loadMachineRevocations(ctx); err != nil {
+	if err := h.machineRevocations().Load(ctx); err != nil {
 		return fmt.Errorf("load machine revocations: %w", err)
 	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
-	if err := h.validateFixedManager(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
+	if err := h.managerDirectory().ValidateFixed(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
 		return err
 	}
 	h.startHelloWriters()
@@ -441,10 +442,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
-	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
+	h.machineTrust().Load(ctx)       // before the manager connects them and the assistant asks (machine_trust.go)
 	h.sharing().LoadSharingSite(ctx) // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
-	go h.machineTrustLoop(ctx)
+	go h.machineTrust().Run(ctx, h.expiryPermit, h.retryMachineAssignments)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
@@ -470,7 +471,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		h.upd.start(ctx)
 	}
 	go func() { // the admin UI's first-run setup code, while it has no password (httpauth/admin_setupcode.go)
-		if store, ok := h.adminDB(); ok {
+		if store, ok := h.store.(httpauth.AdminStore); ok && h.store != nil {
 			h.adminCore().Startup(ctx, store)
 		}
 	}()

@@ -46,14 +46,14 @@ func TestAssistantLarkInvalidateDropsOldAllowAndRefreshes(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true)}, nil
 	}, notifyOK)
 	setScriptLark(h, gateRefreshConfig("/old", "allow"), nil)
-	if got := h.n.assistantLark(context.Background()); got.Gates[0].Rules[0].Path != "/old" {
+	if got := h.n.commandLink().Config(context.Background()); got.Gates[0].Rules[0].Path != "/old" {
 		t.Fatalf("initial config = %+v", got)
 	}
 	setScriptLark(h, gateRefreshConfig("/new", "deny"), nil)
 	if err := h.peer.Call(context.Background(), "assistant.lark.invalidate", struct{}{}, nil); err != nil {
 		t.Fatalf("invalidate: %v", err)
 	}
-	at := h.n.policy.Snapshot().FetchedAt()
+	at := h.n.commands.Policy().Snapshot().FetchedAt()
 	cached := h.n.policyConfig()
 	if !at.IsZero() {
 		t.Fatalf("invalidated cache time = %v, want zero", at)
@@ -61,7 +61,7 @@ func TestAssistantLarkInvalidateDropsOldAllowAndRefreshes(t *testing.T) {
 	if len(cached.Gates) != 1 || cached.Gates[0].Rules[0].Action != "deny" {
 		t.Fatalf("invalidated cache retained an old allow: %+v", cached)
 	}
-	got := h.n.assistantLark(context.Background())
+	got := h.n.commandLink().Config(context.Background())
 	if got.Gates[0].Rules[0].Path != "/new" || got.Gates[0].Rules[0].Action != "deny" {
 		t.Fatalf("refreshed config = %+v, want new deny", got)
 	}
@@ -75,18 +75,18 @@ func TestAssistantLarkInvalidatedRefreshFailureFailsClosed(t *testing.T) {
 		return proto.Resolution{Allow: boolp(false)}, nil
 	}, notifyOK)
 	setScriptLark(h, gateRefreshConfig("/old", "allow"), nil)
-	_ = h.n.assistantLark(context.Background())
+	_ = h.n.commandLink().Config(context.Background())
 	setScriptLark(h, gateRefreshConfig("/new", "allow"), func(context.Context, proto.AssistantLark) (proto.AssistantLark, error) {
 		return proto.AssistantLark{}, errors.New("refresh unavailable")
 	})
 	if err := h.peer.Call(context.Background(), "assistant.lark.invalidate", struct{}{}, nil); err != nil {
 		t.Fatalf("invalidate: %v", err)
 	}
-	decision, _, err := h.n.larkCheck(context.Background(), "", "", `ex POST /old '{}'`, proto.Interaction{ExpiresAt: time.Now().Add(time.Minute)})
+	decision, _, err := h.n.commandGate().Check(context.Background(), "", "", `ex POST /old '{}'`, proto.Interaction{ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decision != "deny" {
 		t.Fatalf("gate after failed explicit refresh = %q, %v; want deny", decision, err)
 	}
-	if got := h.n.assistantLark(context.Background()); got.Gates[0].Rules[0].Action != "deny" {
+	if got := h.n.commandLink().Config(context.Background()); got.Gates[0].Rules[0].Action != "deny" {
 		t.Fatalf("failed explicit refresh retained an allow: %+v", got)
 	}
 }
@@ -96,12 +96,12 @@ func TestAssistantLarkOrdinaryTTLFailureKeepsLastGood(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true)}, nil
 	}, notifyOK)
 	setScriptLark(h, gateRefreshConfig("/old", "allow"), nil)
-	_ = h.n.assistantLark(context.Background())
+	_ = h.n.commandLink().Config(context.Background())
 	h.n.setPolicy(h.n.policyConfig(), time.Now().Add(-2*time.Minute))
 	setScriptLark(h, proto.AssistantLark{}, func(context.Context, proto.AssistantLark) (proto.AssistantLark, error) {
 		return proto.AssistantLark{}, errors.New("ordinary refresh unavailable")
 	})
-	got := h.n.assistantLark(context.Background())
+	got := h.n.commandLink().Config(context.Background())
 	if got.Gates[0].Rules[0].Path != "/old" || got.Gates[0].Rules[0].Action != "allow" {
 		t.Fatalf("ordinary TTL outage did not retain the last good config: %+v", got)
 	}
@@ -112,7 +112,7 @@ func TestAssistantLarkInvalidationDiscardsInFlightResponse(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true)}, nil
 	}, notifyOK)
 	setScriptLark(h, gateRefreshConfig("/old", "allow"), nil)
-	_ = h.n.assistantLark(context.Background())
+	_ = h.n.commandLink().Config(context.Background())
 	h.n.setPolicy(h.n.policyConfig(), time.Now().Add(-2*time.Minute))
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -130,7 +130,7 @@ func TestAssistantLarkInvalidationDiscardsInFlightResponse(t *testing.T) {
 		cfg proto.AssistantLark
 	}
 	answered := make(chan answer, 1)
-	go func() { answered <- answer{cfg: h.n.assistantLark(context.Background())} }()
+	go func() { answered <- answer{cfg: h.n.commandLink().Config(context.Background())} }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
@@ -204,7 +204,7 @@ func TestAssistantLarkResponseAcrossResumeCannotRestoreOldAllow(t *testing.T) {
 
 	n.setPolicy(stale, time.Now().Add(-2*time.Minute))
 	answered := make(chan proto.AssistantLark, 1)
-	go func() { answered <- n.assistantLark(context.Background()) }()
+	go func() { answered <- n.commandLink().Config(context.Background()) }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):
@@ -262,7 +262,7 @@ func TestAssistantLarkReconnectFailsClosedUntilRefresh(t *testing.T) {
 	}, notifyOK)
 	keeper := residentOf(first.n)
 	setScriptLark(first, gateRefreshConfig("/old", "allow"), nil)
-	_ = first.n.assistantLark(context.Background())
+	_ = first.n.commandLink().Config(context.Background())
 	first.n.handOverAssistants()
 
 	next := newScriptHub(t, func(context.Context, proto.Interaction) (any, error) {
@@ -273,41 +273,14 @@ func TestAssistantLarkReconnectFailsClosedUntilRefresh(t *testing.T) {
 	setScriptLark(next, gateRefreshConfig("/new", "allow"), func(context.Context, proto.AssistantLark) (proto.AssistantLark, error) {
 		return proto.AssistantLark{}, errors.New("reconnect refresh unavailable")
 	})
-	decision, _, err := next.n.larkCheck(context.Background(), "", "", `ex POST /old '{}'`, proto.Interaction{ExpiresAt: time.Now().Add(time.Minute)})
+	decision, _, err := next.n.commandGate().Check(context.Background(), "", "", `ex POST /old '{}'`, proto.Interaction{ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decision != "deny" {
 		t.Fatalf("gate after reconnect refresh failure = %q, %v; want deny", decision, err)
 	}
 	setScriptLark(next, gateRefreshConfig("/new", "allow"), nil)
-	cfg := next.n.assistantLark(context.Background())
-	if next.n.assistantLarkInvalid() || cfg.Gates[0].Rules[0].Path != "/new" || cfg.Gates[0].Rules[0].Action != "allow" {
-		t.Fatalf("successful reconnect refresh did not recover: invalid = %t, config = %+v", next.n.assistantLarkInvalid(), cfg)
-	}
-}
-
-func TestAssistantLarkTransportChangesDiscardOldAllow(t *testing.T) {
-	n := &Node{}
-	n.setPolicy(gateRefreshConfig("/old", "allow"), time.Time{})
-	n.observeAssistantLarkTransportState(0, true)
-	n.observeAssistantLarkTransportState(0, true)
-	if n.assistantLarkInvalid() {
-		t.Fatal("the first stable transport observation invalidated a cache")
-	}
-	n.observeAssistantLarkTransportState(0, false)
-	if !n.assistantLarkInvalid() || n.policyConfig().Gates[0].Rules[0].Action != "deny" {
-		t.Fatalf("transport loss retained an allow: %+v", n.policyConfig())
-	}
-	for _, state := range []struct {
-		epoch uint64
-		live  bool
-	}{{epoch: 1, live: true}, {epoch: 2, live: true}} {
-		n.mu.Lock()
-		n.setPolicy(gateRefreshConfig("/old", "allow"), n.policy.Snapshot().FetchedAt())
-
-		n.mu.Unlock()
-		n.observeAssistantLarkTransportState(state.epoch, state.live)
-		if !n.assistantLarkInvalid() || n.policyConfig().Gates[0].Rules[0].Action != "deny" {
-			t.Fatalf("transport change to %+v retained an allow: %+v", state, n.policyConfig())
-		}
+	cfg := next.n.commandLink().Config(context.Background())
+	if next.n.commands.Policy().Snapshot().Invalid() || cfg.Gates[0].Rules[0].Path != "/new" || cfg.Gates[0].Rules[0].Action != "allow" {
+		t.Fatalf("successful reconnect refresh did not recover: invalid = %t, config = %+v", next.n.commands.Policy().Snapshot().Invalid(), cfg)
 	}
 }
 
@@ -324,8 +297,8 @@ func TestGateProxyInvalidatedFailureRefusesAndSuccessfulRefreshRecovers(t *testi
 	cfg := gateRefreshConfig("/old", "allow")
 	cfg.Gates[0].Env[cfg.Gates[0].BaseEnv] = api.URL
 	setScriptLark(h, cfg, nil)
-	_ = h.n.assistantLark(context.Background())
-	proxy := h.n.gates()
+	_ = h.n.commandLink().Config(context.Background())
+	proxy := h.n.commandLink().Proxy()
 	t.Cleanup(func() { proxy.Close() })
 	base, release, err := openGate(h.n, "ex", "")
 	if err != nil {
@@ -376,7 +349,7 @@ func TestAssistantRulesKeepPermissionAndMixedCommandBoundaries(t *testing.T) {
 				n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 				n.writeModes(sid, "", mode, "", false, false)
 				fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
-				decision, _, err := n.larkCheck(context.Background(), sid, t.TempDir(), `ex POST /conversations/allowed/messages '{"text":"hi"}'`,
+				decision, _, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), `ex POST /conversations/allowed/messages '{"text":"hi"}'`,
 					proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)})
 				want := "deny"
 				cards := 0
@@ -402,16 +375,16 @@ func TestAssistantRulesKeepPermissionAndMixedCommandBoundaries(t *testing.T) {
 			n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
 			if boundary == "space" {
-				n.gates().MarkSpace(sid)
+				n.commandLink().Proxy().MarkSpace(sid)
 			} else if boundary == "remote" {
-				n.gates().MarkRemote(sid)
+				n.commandLink().Proxy().MarkRemote(sid)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 			command := `ex POST /conversations/allowed/messages '{"text":"hi"}'`
 			if boundary == "mixed" {
 				command = `pwd; ` + command
 			}
-			decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), command,
 				proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)})
 			if boundary == "mixed" {
 				// A compound command carrying an owner send is confirmed as a whole even when the send has a

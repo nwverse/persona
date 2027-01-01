@@ -345,7 +345,7 @@ func workspacePreferenceOf(cfg Settings) string {
 
 func (s *Service) taskWorkspaceResolve(ctx context.Context, machine, path string) (proto.Workspace, error) {
 	key := taskDirCacheKey(machine, path)
-	return s.tasks.dirMeta.workspace.getOrFetch(
+	return s.tasks.dirMeta.workspace.GetOrFetch(
 		ctx,
 		s.taskMetaNow,
 		key,
@@ -749,7 +749,7 @@ func (a *localWorkspaceAdmission) Prepare(ctx context.Context) error {
 	t.Cwd = t.WorkspaceResolved.Path
 	keep := t.Workspace.Mode != workspaceNone || t.WorkspaceResolved.Shared
 	a.originalRepo = t.Repo
-	if t.repoOf != t.Machine+"\x00"+proto.NodeClean(t.Cwd) && (keep || t.rememberKind || t.grantSchedule != "") {
+	if t.repoOf != t.Machine+"\x00"+proto.NodeClean(t.Cwd) && (keep || t.rememberKind) {
 		s.resolveTaskRepo(ctx, t)
 	}
 	return nil

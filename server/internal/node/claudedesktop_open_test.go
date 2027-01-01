@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const desktopLocal = "eeeeeeee-0000-4000-8000-000000000001" // the app's own id of sidA's session: local_<this>
@@ -304,7 +305,7 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	if len(links) != 0 {
 		t.Fatalf("%d links opened", len(links))
 	}
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("send: %v", err)
 	}
 	if _, added := n.withDesktopLauncher(nil); added {

@@ -722,8 +722,16 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn("UpstreamLintPartialResultsDecoupler.decouple(this)", lint_partial)
         self.assertIn("runtimeLintPartialResultsFileCollection", lint_partial)
         self.assertIn("compileLintPartialResultsFileCollection", lint_partial)
+        self.assertIn("configureParallelLintAnalysis()", lint_partial)
         wf = (ROOT / ".github/workflows/android-test.yml").read_text(encoding="utf-8")
         self.assertIn("ANDROID_CI_LINT_HEAP_SIZE: '4g'", wf)
+        self.assertIn("ANDROID_CI_LINT_SHARDS:", wf)
+        self.assertIn("ANDROID_CI_LINT_TEST_SHARDS:", wf)
+        android_sh = (ROOT / "scripts/ci/android.sh").read_text(encoding="utf-8")
+        self.assertIn("ANDROID_CI_LINT_SHARDS", android_sh)
+        self.assertIn("-Ppersona.lintShards=", android_sh)
+        self.assertIn("ANDROID_CI_LINT_TEST_SHARDS", android_sh)
+        self.assertIn("-Ppersona.lintTestShards=", android_sh)
 
     def test_core_install_stored_gzip_writes_valid_rfc1952_stream(self):
         import gzip

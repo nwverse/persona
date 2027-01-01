@@ -55,7 +55,8 @@ test('uninstall and admin-guidance keys ship in all four Harmony resources', () 
     assert.ok(body.includes('/admin'), `${locale} body points to /admin`);
     // Harmony has no delete switch, so its copy must not instruct unchecking one.
     assert.doesNotMatch(body, /uncheck|取消勾选|チェックを外す/, `${locale} offers no uncheck option`);
-    assert.ok(/always keeps|始终保留|常に保持/.test(body), `${locale} states retention is fixed`);
+    assert.ok(/Business data and ordinary preferences can be kept|可保留业务数据和普通偏好|業務データと通常の設定は保持できます/.test(body), `${locale} states what retention covers`);
+    assert.ok(/Sign-in credentials and API keys are cleared|登录凭据和 API Key 会清除|ログイン認証情報と API Key は削除される/.test(body), `${locale} states that credentials are cleared`);
     const choice = values.get('ext_storage_choice_required');
     assert.ok(choice.includes('/admin'), `${locale} choice guidance points to /admin`);
   }

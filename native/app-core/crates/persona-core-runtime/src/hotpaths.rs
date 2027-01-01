@@ -93,6 +93,79 @@ fn cache() {
     });
 }
 
+/// Queue a burst while the worker is busy, then run it on the metered thread. The producer threads
+/// race to enqueue, but not against the disk. Count actual worker allocations, not just dispatch copies.
+#[test]
+#[ignore = "host-only release benchmark with disk IO; see native/app-core/README.md"]
+fn storage_hotpaths() {
+    use std::fs;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::channel;
+    use wire::LaunchSnapshot;
+
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    struct Sandbox(std::path::PathBuf);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "persona-hotpaths-{:010}-{:016x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&path).unwrap();
+    let sandbox = Sandbox(path);
+    let dir = &sandbox.0;
+    let force = wire::encode(&Action::FlushStorage);
+    let mut generation = 0;
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    bench("storage.backlog32", 24, |_, meter| {
+        generation += 1;
+        let (sender, receiver) = channel();
+        let rt = Runtime {
+            sender,
+            shared: Arc::default(),
+            worker: Mutex::new(None),
+            join_on_drop: false,
+        };
+        let mut worker = Worker::new(Arc::new(Quiet), rt.shared.clone());
+        worker.add_scope(String::new(), dir.to_str().unwrap().into());
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let (rt, force) = (&rt, &force);
+                scope.spawn(move || {
+                    for turn in 0..8 {
+                        let snapshot = LaunchSnapshot {
+                            sessions_json: format!(r#"[{{"id":"{i}-{turn}"}}]"#),
+                            saved_at_unix: generation,
+                            ..Default::default()
+                        };
+                        assert!(rt.dispatch_owned(wire::encode(&Action::SaveLaunch {
+                            scope: String::new(),
+                            snapshot
+                        })));
+                        assert!(rt.dispatch(force));
+                    }
+                });
+            }
+        });
+        rt.stop();
+        assert_eq!(rt.shared.pending.load(Ordering::Acquire), 64);
+        meter.run(|| worker.run(receiver));
+        assert!(rt.flush(Duration::ZERO));
+        let bytes = fs::read(dir.join("snapshot.bin")).unwrap();
+        let snapshot: LaunchSnapshot = wire::decode(cache_format::decode(Kind::Launch, &bytes).unwrap()).unwrap();
+        assert_eq!(snapshot.saved_at_unix, generation);
+        assert!(snapshot.sessions_json.contains("-7"));
+    });
+}
+
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]
 fn hotpaths() {
@@ -150,7 +223,7 @@ fn hotpaths() {
     // publications exactly as on the threaded path. The reducer work and drain aren't charged to patch construction.
     let rt = Runtime::new(Arc::new(Quiet));
     let mut worker = Worker::new(Arc::new(Quiet), rt.shared.clone());
-    worker.action(&open);
+    worker.action(&open, |_| unreachable!());
     let first = rt.drain(CHAT);
     let patch: ChatPatch = wire::decode(&first).unwrap();
     assert_eq!(patch.ops.len(), ROWS as usize);

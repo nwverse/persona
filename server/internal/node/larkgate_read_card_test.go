@@ -37,7 +37,7 @@ func TestLarkWholeCommandCardDistinguishesKnownWritesFromUnknownCalls(t *testing
 			n, fh := readCardBypassNode(t, cfg)
 			knowsRisks(t, n, map[string]string{"\x00im +chat-messages-list": "read"})
 			n.writeModes(testThread, "", proto.ModeDefault, "", false, false) // the card is the point: Full access lets it through (#25228)
-			_, _, _ = n.larkCheck(context.Background(), testThread, t.TempDir(), tc.command,
+			_, _, _ = n.commandGate().Check(context.Background(), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			cards := fh.interactions()
 			if len(cards) != 1 || cards[0].GatedCommand == nil || cards[0].GatedCommand.Risk != tc.risk {
@@ -54,7 +54,7 @@ func TestLarkWholeCommandCardDoesNotInferScriptRiskFromOneRead(t *testing.T) {
 	n, fh := readCardBypassNode(t, cfg)
 	knowsRisks(t, n, map[string]string{"\x00im +chat-messages-list": "read"})
 	n.writeModes(testThread, "", proto.ModeDefault, "", false, false) // the card is the point: Full access lets it through (#25228)
-	_, _, _ = n.larkCheck(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
+	_, _, _ = n.commandGate().Check(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	cards := fh.interactions()
 	if len(cards) != 1 || cards[0].GatedCommand == nil || cards[0].GatedCommand.Risk != proto.GatedCommandUnknown ||

@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 )
@@ -43,7 +45,9 @@ func (d gitopsDeps) LookGH() (string, error) { return ghLookPath() }
 
 func (d gitopsDeps) GHMissing(err error) string { return ghMissing(err) }
 
-func (d gitopsDeps) Refuse(code, message string) error { return refusal(code, message, nil) }
+func (d gitopsDeps) Refuse(code, message string) error {
+	return sessionexec.Refusal(code, message, nil)
+}
 
 func (d gitopsDeps) CheckpointRefs(ctx context.Context, root, session string) ([]gitops.CheckpointRef, error) {
 	refs, err := checkpointrewind.Refs(ctx, localws.EnvGit{}.Git, root, session)
@@ -60,3 +64,21 @@ func (d gitopsDeps) CheckpointRefs(ctx context.Context, root, session string) ([
 // gitopsService builds a Service bound to n. The Service holds no per-Node state beyond Deps, so constructing it per
 // call keeps the Node struct unchanged.
 func gitopsService(n *Node) *gitops.Service { return gitops.New(gitopsDeps{n: n}) }
+
+type paneRepository struct{ service *gitops.Service }
+
+func (r paneRepository) Branch(ctx context.Context, dir string) (scan.Branch, error) {
+	st, err := r.service.GitStatus(ctx, dir)
+	if err != nil {
+		return scan.Branch{}, err
+	}
+	return scan.NewBranch(st.IsRepo, st.Root, st.Branch, st.Upstream, st.Ahead, st.Gone), nil
+}
+
+func (r paneRepository) Pull(ctx context.Context, dir string) (bool, error) {
+	result, err := r.service.GitPull(ctx, dir)
+	if err != nil {
+		return false, err
+	}
+	return result.Updated, nil
+}

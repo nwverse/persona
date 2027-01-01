@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,13 +73,13 @@ func (n *Node) ompOfflineCalls(ctx context.Context, method, id string, params js
 	case "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.send": // resumed in herdr, then the message goes there (ompresume.go)
 		// One resume at a time: a second send (a quick double tap, two phones) waits for the first and goes to the omp
 		// it started, rather than opening a second tab with another omp on the same session file.
 		release := n.execution().Recovery().Take(id)
 		defer release()
-		if r, owner, ok := n.runtimes.rowOf(id); ok && owner != nil && r.Status != proto.StatusOffline {
+		if r, owner, ok := n.runtimes.RowOf(id); ok && owner != nil && r.Status != proto.StatusOffline {
 			res, err, _ := n.runtimeHandle(ctx, owner, "session.send", params)
 			return res, err, true
 		}
@@ -85,7 +87,7 @@ func (n *Node) ompOfflineCalls(ctx context.Context, method, id string, params js
 		return res, err, true
 	case "session.interrupt", "session.modes", "session.queue.edit", "session.queue.send_now", "session.rename", "session.close":
 		// A stopped session has no terminal and nothing to rename or stop; a send resumes it.
-		return nil, refusal("omp_stopped", ompStoppedRefusal, nil), true
+		return nil, sessionexec.Refusal("omp_stopped", ompStoppedRefusal, nil), true
 	}
 	return nil, nil, false
 }

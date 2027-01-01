@@ -56,7 +56,7 @@ func (h *Hub) usageRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range devicewire.UsageRoutes {
 		private := devicewire.UsageRouteRequiresDeviceWrite(pattern)
 		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if private && !userDeviceWrite(principalOf(r.Context())) {
+			if private && !principalOf(r.Context()).facts().UserDeviceWrite() {
 				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-devices_routes.usage_private"))
 				return
 			}
@@ -121,7 +121,7 @@ func (h *Hub) transferSource(w http.ResponseWriter, r *http.Request) (ownerOf, b
 		writeErrCode(w, http.StatusConflict, "different_managers", errors.New("these two computers belong to different managers"))
 		return nil, false
 	}
-	return func(r *http.Request) (string, error) { return h.extensionsOwn(r, owner) }, true
+	return func(r *http.Request) (string, error) { return h.managerSelector().Own(r, owner) }, true
 }
 
 // adminUsageRoutesRelayed relays the admin UI's usage sources page (devicewire.AdminUsageRoutes) to the manager. mux
@@ -150,7 +150,7 @@ func (h *Hub) deviceRoutesRelayed(api *http.ServeMux) {
 			continue
 		}
 		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(pattern, "/agy-profiles") && !mayTrust(principalOf(r.Context())) {
+			if strings.HasSuffix(pattern, "/agy-profiles") && !principalOf(r.Context()).machineCaller().Allowed {
 				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-link_switch.forbidden"))
 				return
 			}
@@ -162,7 +162,7 @@ func (h *Hub) deviceRoutesRelayed(api *http.ServeMux) {
 				writeErrCode(w, http.StatusForbidden, proto.CodeReadOnly, i18n.Err("devices-held-starts.read_only"))
 				return
 			}
-			if fullOnly && !mayTrust(principalOf(r.Context())) {
+			if fullOnly && !principalOf(r.Context()).machineCaller().Allowed {
 				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-link_switch.forbidden"))
 				return
 			}

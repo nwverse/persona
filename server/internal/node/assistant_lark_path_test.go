@@ -37,7 +37,7 @@ func TestClaudeAssistantPathRespectsShellStartup(t *testing.T) {
 			n.home, n.dir = home, t.TempDir()
 			writeFile(t, filepath.Join(home, ".claude", "skills", "example", "scripts", "ex.sh"), "echo gated")
 			n.setPolicy(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: configured}, Gates: olGate("example.com")}, time.Now())
-			env, release := n.assistantLarkEnv(home, testThread)
+			env, release := n.commandLaunch().Process(home, testThread)
 			defer release()
 			env = append(env, "HOME="+home, "ZDOTDIR="+home, "PERSONA_ASSISTANT=1")
 			cmd := n.assistantCLICommand(shell, "claude", home, false, []string{"--permission-mode", proto.ModeBypass}, env)

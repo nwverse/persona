@@ -91,16 +91,18 @@ type dreamKnowledgeHost struct {
 	base *platformtest.FakeBase
 }
 
-func (h dreamKnowledgeHost) Hello(ctx context.Context) assistantwire.Hello  { return h.base.Hello(ctx) }
-func (h dreamKnowledgeHost) Store() platform.Store                          { return h.base.Store() }
-func (h dreamKnowledgeHost) Logf(format string, args ...any)                { h.base.Logf(format, args...) }
-func (dreamKnowledgeHost) EventPublisher() knowledge.EventPublisher         { return nil }
-func (dreamKnowledgeHost) SavedZone(context.Context) (*time.Location, bool) { return time.UTC, true }
-func (dreamKnowledgeHost) Owner(context.Context) string                     { return "Example" }
-func (dreamKnowledgeHost) PurposeModel(string) *ai.Client                   { return ai.New(ai.Config{}) }
-func (dreamKnowledgeHost) RecordingHook(*kb.Engine)                         {}
-func (dreamKnowledgeHost) RecordingWait(time.Duration)                      {}
-func (dreamKnowledgeHost) AttendResume(*kb.Engine)                          {}
+func (h dreamKnowledgeHost) Hello(ctx context.Context) assistantwire.Hello { return h.base.Hello(ctx) }
+func (h dreamKnowledgeHost) Store() platform.Store                         { return h.base.Store() }
+func (h dreamKnowledgeHost) Logf(format string, args ...any)               { h.base.Logf(format, args...) }
+func (h dreamKnowledgeHost) Lang(ctx context.Context) i18n.Lang            { return h.base.Lang(ctx) }
+func (h dreamKnowledgeHost) RunCtx() context.Context                       { return h.base.RunCtx() }
+func (dreamKnowledgeHost) SavedProfile(context.Context) (knowledge.SavedProfileView, bool) {
+	return knowledge.NewSavedProfileView(time.UTC, nil), true
+}
+func (dreamKnowledgeHost) RecordingRetention() knowledge.RecordingRetentionView {
+	return knowledge.NewRecordingRetentionView(0, 0, 0)
+}
+func (dreamKnowledgeHost) PurposeModel(string) *ai.Client { return ai.New(ai.Config{}) }
 
 type dreamOwnerStyleHost struct{ ownerstyle.Host }
 

@@ -115,6 +115,14 @@ internal object NativeBridge {
     /** Replays the sidebar sections off the UI thread. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSidebarChats(input: String): String
 
+    /** Fold replays only. Neither method has a JNI export in Android Release. */
+    @JvmStatic external fun projectFoldChanges(input: String): String
+
+    @JvmStatic external fun projectFoldSources(input: String): String
+
+    /** Settled background round replay. An empty string means failure. No Android Release export. */
+    @JvmStatic external fun projectBackgroundFold(input: String): String
+
     /** Ranked local session search replay. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectSessionSearch(input: String): String
 
@@ -123,6 +131,73 @@ internal object NativeBridge {
 
     /** Off-thread Inbox replay; rejected inputs return an empty string. No Android Release export. */
     @JvmStatic external fun projectInbox(input: String): String
+
+    /** Host/debug replay only. Rejected links return JSON; malformed requests return an empty string. */
+    @JvmStatic external fun projectDeepLinks(input: String): String
+
+    /** Off-thread side-session replay. Empty on rejection; no Android Release export. */
+    @JvmStatic external fun projectSideFold(input: String): String
+
+    /** Host/debug card replay only. An absent card returns {}, malformed input an empty string. */
+    @JvmStatic external fun projectCardActions(input: String): String
+
+    /** Offline literal host classification. Host/debug only; not an authorization to open the link. */
+    @JvmStatic external fun projectLinkRouting(input: String): String
+
+    /** Localization key and optional first line only. No Android Release export or approval action. */
+    @JvmStatic external fun projectPermissionTitle(input: String): String
+
+    /** Host/debug fallback only. Ordinary text returns JSON null, rejected input an empty string. */
+    @JvmStatic external fun projectInjected(input: String): String
+
+    /** Host/debug replay only. The caller supplies the device state and clock. */
+    @JvmStatic external fun projectStarPrompt(input: String): String
+
+    /** Display-only replays. An empty result signals rejection. Neither JNI symbol ships in Android Release. */
+    @JvmStatic external fun projectModelNames(input: String): String
+
+    @JvmStatic external fun projectFileKinds(input: String): String
+
+    /** Host/debug replays only. Invalid requests return an empty string. No Android Release exports. */
+    @JvmStatic external fun projectCountsViews(input: String): String
+
+    @JvmStatic external fun projectTokenCount(input: String): String
+
+    /** Host/debug tool replay only. Failure is empty, unlike JSON null, an empty subject or an empty list. */
+    @JvmStatic external fun projectToolNames(input: String): String
+
+    /** Host/debug only. A successful result includes lang (possibly null) and all three translation offers. */
+    @JvmStatic external fun projectReplyLanguage(input: String): String
+
+    /** Host/debug only. Straight sRGB RGBA8 in, JSON seed string out. Invalid buffers return an empty string. */
+    @JvmStatic external fun projectLookColors(rgba: ByteArray): String
+
+    /** Off-thread host/debug replays only. A non-null empty string signals failure, not JSON null, false or []. */
+    @JvmStatic external fun projectNavigation(input: String): String
+
+    @JvmStatic external fun projectUsageWindows(input: String): String
+
+    @JvmStatic external fun projectAgentNames(input: String): String
+
+    /** Off-thread host/debug replays. Failure is an empty string, never null. No Android Release exports. */
+    @JvmStatic external fun projectForward(input: String): String
+
+    @JvmStatic external fun projectTimeRule(input: String): String
+
+    @JvmStatic external fun projectInputClip(input: String): String
+
+    /** Off-thread host/debug rewind decisions and branch views. Failure is a non-null empty string. */
+    @JvmStatic external fun projectRewindEdit(input: String): String
+
+    /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
+    @JvmStatic external fun projectTodoCounts(input: String): String
+
+    @JvmStatic external fun projectPrefScope(input: String): String
+
+    @JvmStatic external fun projectFileTypesExt(input: String): String
+
+    /** Raw bytes to a JSON MIME string. A successful unknown type is two quotes, never an empty result. */
+    @JvmStatic external fun projectFileTypes(head: ByteArray): String
 
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String

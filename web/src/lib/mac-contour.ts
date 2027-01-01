@@ -2,15 +2,15 @@
 // Kept out of lib/mac-chrome.ts so non-macOS browsers do not download this SVG geometry on the first screen;
 // only the already-lazy views/shell/overlays/MacChrome.tsx chunk imports it.
 
-const BAY_ANCHOR_X = 224;
-const BAY_CUTOUT_MAX = 222;
+const BAY_ANCHOR_X = 168;
+const BAY_CUTOUT_MAX = 166;
 const BAY_RAIL_WIDTH = 56;
 const BAY_RAIL_CUTOUT = BAY_ANCHOR_X - BAY_RAIL_WIDTH;
 const BAY_RAMP_BX = 24;
 
 const fmtCoord = (n: number): string => String(Math.round(n * 100) / 100);
 
-/** Computes the Apple G2 continuous-curvature SVG cutout and contour paths at any bay depth `bx` (0 = rounded rect, 168 = rail, 222 = hidden). */
+/** Computes the Apple G2 continuous-curvature SVG cutout and contour paths at any bay depth `bx` (0 = rounded rect, 112 = rail, 166 = hidden). */
 export function appleG2ContourAt(W: number, H: number, bx: number): { clip: string; stroke: string; rim: string } {
   const clipTail = `H ${W - 14} A 14,14 0 0 1 ${W},14 V ${H - 14} A 14,14 0 0 1 ${W - 14},${H} H 14 A 14,14 0 0 1 0,${H - 14}`;
   const strokeTail = `H ${W - 14} A 13.5,13.5 0 0 1 ${W - 0.5},14 V ${H - 14} A 13.5,13.5 0 0 1 ${W - 14},${H - 0.5} H 14 A 13.5,13.5 0 0 1 0.5,${H - 14}`;

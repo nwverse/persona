@@ -1735,12 +1735,12 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		h.Service.inbox.Release()
 
 		for range 20 {
-			got := h.Service.lookupInboxReplyPreview("larkcli", "741234567890", "m_tie", nil)
+			got := h.Service.inboxAccess().ReplyPreview("larkcli", "741234567890", "m_tie", nil)
 			if got != "Tie A preview" {
 				t.Fatalf("lookupInboxReplyPreview = %q, want deterministic %q", got, "Tie A preview")
 			}
 		}
-		if gotOther := h.Service.lookupInboxReplyPreview("mail", "741234567890", "m_tie", nil); gotOther != "" {
+		if gotOther := h.Service.inboxAccess().ReplyPreview("mail", "741234567890", "m_tie", nil); gotOther != "" {
 			t.Fatalf("different channel family leaked preview: %q", gotOther)
 		}
 	})

@@ -614,9 +614,143 @@ struct AssistantTopBarTests {
         #expect(DrawerPan.Coordinator.sidewaysScroller(at: CGPoint(x: 360, y: 120), in: root, towardsRight: true))
         #expect(refusal(360, 120, dx: -20) == nil, "the page's own scroller kept the drag that closes the sidebar")
         #expect(refusal(100, 230, dx: -20) == "a row's swipe")
-        #expect(refusal(100, 230, dx: 20) == nil)
+        #expect(refusal(100, 230, dx: 20) == "a row's swipe")
         #expect(refusal(100, 500, dx: -20) == nil)
         #expect(refusal(100, 120, dx: -20, dy: 30) == "direction")
+    }
+
+    /// Test double whose class name matches UIKit's native `UISwipeActionPullView` family without private API calls.
+    private final class StubSwipeActionPullView: UIView {}
+
+    /// Test double that records whether `isEditing` was toggled to reset a `UICollectionView`'s swipe occurrence.
+    private final class SwipeResetTrackingCollectionView: UICollectionView {
+        var editingTransitions: [Bool] = []
+
+        override var isEditing: Bool {
+            didSet { editingTransitions.append(isEditing) }
+        }
+    }
+
+    /// Every open drawer mode lets swipeable rows both reveal (`dx < 0`) and dismiss (`dx > 0`) their native
+    /// Archive action, yields touches on revealed swipe-action pull views and lists with an open swipe action,
+    /// never blocks non-pan dismissal/tap recognizers, and still closes on leftward drags outside swipe rows.
+    @Test @MainActor func openDrawerYieldsRowSwipeDismissAndPullViewAcrossModes() {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 800))
+        let list = UICollectionView(frame: CGRect(x: 0, y: 60, width: 320, height: 700),
+                                    collectionViewLayout: UICollectionViewFlowLayout())
+        let swipeRow = UICollectionViewCell(frame: CGRect(x: 0, y: 40, width: 240, height: 56))
+        swipeRow.contentView.addSubview(SwipeRowMark.Marker())
+        let plainRow = UICollectionViewCell(frame: CGRect(x: 0, y: 120, width: 320, height: 56))
+        let pullView = StubSwipeActionPullView(frame: CGRect(x: 240, y: 40, width: 80, height: 56))
+        let archiveButton = UIButton(frame: pullView.bounds)
+        pullView.addSubview(archiveButton)
+        let pageCard = UIView(frame: CGRect(x: 320, y: 0, width: 80, height: 800))
+
+        list.addSubview(swipeRow)
+        list.addSubview(plainRow)
+        sidebar.addSubview(list)
+        root.addSubview(sidebar)
+        root.addSubview(pageCard)
+
+        let swipeRowPoint = CGPoint(x: 100, y: 128) // inside swipeRow
+        let pullButtonPoint = CGPoint(x: 280, y: 128) // inside pullView / archiveButton
+        let plainRowPoint = CGPoint(x: 100, y: 208) // inside plainRow
+        let emptyListPoint = CGPoint(x: 100, y: 420) // inside list, outside cells
+        let pageCardPoint = CGPoint(x: 360, y: 208) // outside sidebar/list
+
+        let modes: [(name: String, configure: (AssistantDrawer) -> Void)] = [
+            ("ordinary", { _ in }),
+            ("inPlace", { $0.inPlace = true }),
+            ("history", { $0.history = true }),
+            ("codexTrailing", { $0.codexOverlay = true; $0.codexOverlayOnLeading = false }),
+            ("codexLeading", { $0.codexOverlay = true; $0.codexOverlayOnLeading = true }),
+        ]
+
+        for mode in modes {
+            pullView.removeFromSuperview()
+
+            let drawer = AssistantDrawer()
+            mode.configure(drawer)
+            drawer.sidebarView = sidebar
+            drawer.progress = 1
+            let pan = DrawerPan.Coordinator(drawer: drawer)
+
+            // Resting state (no open swipe action): marked row owns both reveal (dx < 0) and dismiss (dx > 0);
+            // unmarked rows and empty list areas still allow leftward drag to close the drawer.
+            #expect(!DrawerPan.Coordinator.hasOpenSwipeAction(at: emptyListPoint, in: root), "\(mode.name)")
+            #expect(pan.openRefusal(from: swipeRowPoint, dx: -20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: swipeRowPoint, dx: 20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: plainRowPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+            #expect(pan.openRefusal(from: emptyListPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+            #expect(pan.openRefusal(from: pageCardPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+
+            // Revealed Archive button (`UISwipeActionPullView` sibling of cell): both dragging on the button
+            // and dragging inside the list yield to the swipe controller, while dragging the page card still closes.
+            list.addSubview(pullView)
+            #expect(DrawerPan.Coordinator.onSwipeRow(at: pullButtonPoint, in: root), "\(mode.name)")
+            #expect(DrawerPan.Coordinator.hasOpenSwipeAction(at: plainRowPoint, in: root), "\(mode.name)")
+            #expect(pan.openRefusal(from: pullButtonPoint, dx: 20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: pullButtonPoint, dx: -20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: plainRowPoint, dx: 20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: emptyListPoint, dx: -20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: pageCardPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+
+            // Hidden pull view must not keep blocking drawer close.
+            pullView.isHidden = true
+            #expect(!DrawerPan.Coordinator.hasOpenSwipeAction(at: emptyListPoint, in: root), "\(mode.name)")
+            #expect(pan.openRefusal(from: emptyListPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+            pullView.isHidden = false
+
+            // Non-pan recognizers (native tap-to-dismiss and Archive button taps) never wait for DrawerPan.
+            let drawerGesture = DrawerPan.Recognizer()
+            let swipePan = UIPanGestureRecognizer()
+            let tapDismiss = UITapGestureRecognizer()
+            list.addGestureRecognizer(swipePan)
+            list.addGestureRecognizer(tapDismiss)
+            #expect(pan.gestureRecognizer(drawerGesture, shouldBeRequiredToFailBy: swipePan), "\(mode.name)")
+            #expect(!pan.gestureRecognizer(drawerGesture, shouldBeRequiredToFailBy: tapDismiss), "\(mode.name)")
+            list.removeGestureRecognizer(swipePan)
+            list.removeGestureRecognizer(tapDismiss)
+        }
+    }
+
+    /// Closing a drawer automatically clears any open swipe action inside its hidden `sidebarView` so reopening
+    /// never shows a stuck Archive button, and leaves idle lists untouched.
+    @Test @MainActor func closingDrawerDismissesOpenSwipeActionsInSidebarLists() {
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 700))
+        let collection = SwipeResetTrackingCollectionView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 350),
+            collectionViewLayout: UICollectionViewFlowLayout()
+        )
+        let table = UITableView(frame: CGRect(x: 0, y: 350, width: 320, height: 350))
+        sidebar.addSubview(collection)
+        sidebar.addSubview(table)
+
+        let drawer = AssistantDrawer()
+        drawer.codexOverlay = true
+        drawer.reduceMotion = true
+        drawer.sidebarView = sidebar
+
+        // Closing when no swipe action is open does not touch collection editing state.
+        drawer.open()
+        drawer.close()
+        #expect(collection.editingTransitions.isEmpty)
+        #expect(!table.isEditing)
+
+        // Closing with an open swipe action resets both UICollectionView and UITableView cleanly.
+        drawer.open()
+        let pullView = StubSwipeActionPullView(frame: CGRect(x: 240, y: 20, width: 80, height: 56))
+        collection.addSubview(pullView)
+        table.setEditing(true, animated: false)
+        #expect(DrawerPan.Coordinator.hasOpenSwipeAction(in: collection))
+        #expect(DrawerPan.Coordinator.hasOpenSwipeAction(in: table))
+
+        drawer.close()
+        #expect(!drawer.isOut)
+        #expect(collection.editingTransitions == [true, false])
+        #expect(!collection.isEditing)
+        #expect(!table.isEditing)
     }
 
     /// On an iPad the chat's scroll views run on under the sidebar, inset by it on their left: a table wider than what

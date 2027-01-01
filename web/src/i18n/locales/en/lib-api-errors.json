@@ -14,6 +14,8 @@
   "account_restricted": "This account is suspended or disabled",
   "bad_model": "This model isn't available now",
   "safeguards": "The model's safeguards flagged this message",
+  "unconfirmed_failure": "The model request failed (cause unconfirmed)",
+  "unconfirmed_failure_hint": "The cause is unconfirmed, so automatic retry is off. Open Details to inspect the original error.",
   "conversation_invalid": "Conversation invalid: its compacted context belongs to another account. Start a new conversation to continue.",
   "invalid_label": "Invalid conversation",
   "images_too_large": "This conversation has too many or too large pictures.",

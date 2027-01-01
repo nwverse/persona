@@ -51,7 +51,10 @@ func TestWorkReportNegotiatedForEachRecipient(t *testing.T) {
 	}
 	check("agent_start", f.starts[len(f.starts)-1]["prompt"].(string), true)
 	d, df, _ := newDispatchService(t, true)
-	d.devs = closeoutDevices(newFleetDevs())
+	dispatchDevices := newFleetDevs()
+	dispatchDevices.add("mac", "mac")
+	dispatchDevices.setSessions("mac", df.sessions["mac"])
+	d.devs = closeoutDevices(dispatchDevices)
 	closeoutOn(t, d)
 	if r := dispatchCall(d, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review the example."}`); r.IsError {
 		t.Fatal(resultText(r))

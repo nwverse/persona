@@ -1,7 +1,7 @@
 //! The list and bar select the same rows. Only the list needs to order them or produce row references.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,9 @@ impl Mutes {
     }
 
     fn muted(&self, card: &Interaction, space_muted: bool) -> bool {
+        if self.sessions.is_empty() && !space_muted {
+            return false;
+        }
         let key = format!("{}/{}", card.machine_id, card.session_id);
         self.sessions.contains(&key) || (space_muted && !self.allowed.contains(&key))
     }
@@ -118,7 +121,7 @@ impl Filter {
         !self.query.is_empty()
     }
 
-    fn matches(&self, item: &Item, query: &str) -> bool {
+    fn matches(&self, item: &Item, search: &mut Search) -> bool {
         if !self.source.is_empty() && self.source != item.account {
             return false;
         }
@@ -128,39 +131,52 @@ impl Filter {
             Kind::Group => matches!(item.kind.as_str(), "group" | "bot"),
             Kind::Agent => false,
         };
-        kind && matches_text(
-            query,
-            [
-                Some(&item.title),
-                item.sender.as_ref(),
-                Some(&item.preview),
-                item.summary.as_ref(),
-            ],
-        )
+        kind && search.matches([
+            Some(&item.title),
+            item.sender.as_ref(),
+            Some(&item.preview),
+            item.summary.as_ref(),
+        ])
     }
 }
 
 /// Kotlin's `contains(ignoreCase = true)` compares individual characters. Whole-word
 /// lowercasing makes sigma position-dependent; full folding can expand sharp s into two letters.
-fn search_key(text: &str) -> String {
+fn search_key(text: &str, key: &mut String) {
+    key.clear();
     if text.is_ascii() {
-        return text.to_ascii_lowercase();
+        key.push_str(text);
+        key.make_ascii_lowercase();
+        return;
     }
-    text.chars()
-        .map(|ch| {
-            let mut upper = ch.to_uppercase();
-            let single = match (upper.next(), upper.next()) {
-                (Some(only), None) => only,
-                _ => ch,
-            };
-            // Simple lowercase of dotted capital I is i, without the combining dot.
-            single.to_lowercase().next().unwrap_or(single)
-        })
-        .collect()
+    key.extend(text.chars().map(|ch| {
+        if ch.is_ascii() {
+            return ch.to_ascii_lowercase();
+        }
+        let mut upper = ch.to_uppercase();
+        let single = match (upper.next(), upper.next()) {
+            (Some(only), None) => only,
+            _ => ch,
+        };
+        // Simple lowercase of dotted capital I is i, without the combining dot.
+        single.to_lowercase().next().unwrap_or(single)
+    }));
 }
 
-fn matches_text<const N: usize>(query: &str, fields: [Option<&String>; N]) -> bool {
-    query.is_empty() || fields.into_iter().flatten().any(|s| search_key(s).contains(query))
+#[derive(Default)]
+struct Search {
+    query: String,
+    field: String,
+}
+
+impl Search {
+    fn matches<const N: usize>(&mut self, fields: [Option<&String>; N]) -> bool {
+        self.query.is_empty()
+            || fields.into_iter().flatten().any(|text| {
+                search_key(text, &mut self.field);
+                self.field.contains(&self.query)
+            })
+    }
 }
 
 #[derive(Default)]
@@ -185,28 +201,30 @@ impl<S> Snapshot<S> {
     pub(super) fn select(&self, filter: &Filter) -> Result<Rows<'_>, &'static str> {
         validate_items(&self.items)?;
         self.mutes.validate()?;
-        let mut spaces = BTreeMap::new();
+        let mut spaces = HashMap::with_capacity(self.sessions.len());
         for session in &self.sessions {
-            let muted = session.space_name.as_ref().is_some_and(|name| {
-                !name.is_empty() && self.mutes.spaces.contains(&format!("{}/{name}", session.machine_id))
-            });
+            let muted = !self.mutes.spaces.is_empty()
+                && session.space_name.as_ref().is_some_and(|name| {
+                    !name.is_empty() && self.mutes.spaces.contains(&format!("{}/{name}", session.machine_id))
+                });
             let key = (&session.machine_id, &session.session_id);
             if !valid_key(key.0.as_str(), key.1.as_str()) || spaces.insert(key, muted).is_some() {
                 return Err("invalid or duplicate session");
             }
         }
         let mut rows = Rows::default();
-        let query = search_key(&filter.query);
+        let mut search = Search::default();
+        search_key(&filter.query, &mut search.query);
         for item in &self.items {
             let section = item.section();
             // Unlike the bar and section headers this count includes filtered items, never cards.
             rows.action_count += usize::from(section == Section::Action);
-            if filter.matches(item, &query) {
+            if filter.matches(item, &mut search) {
                 rows.items.entry(section).or_default().push(item);
             }
         }
         let show_cards = filter.source.is_empty() && matches!(filter.kind, Kind::Any | Kind::Agent);
-        let mut ids = BTreeSet::new();
+        let mut ids = HashSet::with_capacity(self.interactions.len());
         for card in &self.interactions {
             if !valid_key(card.machine_id.as_str(), card.session_id.as_str())
                 || card.id.as_str().trim().is_empty()
@@ -222,10 +240,7 @@ impl<S> Snapshot<S> {
                 .unwrap_or(false);
             if show_cards
                 && !self.mutes.muted(card, space_muted)
-                && matches_text(
-                    &query,
-                    [card.session_title.as_ref(), card.summary.as_ref(), Some(&card.title)],
-                )
+                && search.matches([card.session_title.as_ref(), card.summary.as_ref(), Some(&card.title)])
             {
                 rows.waiting.push(card);
             }
@@ -237,17 +252,28 @@ impl<S> Snapshot<S> {
 /// Sort only the slots sharing a real instant, even if separated by other rows. Sorting the
 /// whole cache by timestamp would move optimistic updates; a missing timestamp has no peers.
 fn break_update_ties(items: &mut [&Item]) {
-    let mut slots = BTreeMap::<Time, Vec<usize>>::new();
-    for (index, item) in items.iter().enumerate() {
-        if let Some(at) = item.updated_at {
-            slots.entry(at).or_default().push(index);
+    // Group indices, not the rows themselves. Keep positions in input order within a tie and
+    // reuse one scratch list instead of allocating a vector for every distinct instant.
+    let mut slots = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if item.updated_at.is_some() {
+            slots.push(i);
         }
     }
-    for positions in slots.values().filter(|slots| slots.len() > 1) {
-        let mut tied: Vec<_> = positions.iter().map(|&i| items[i]).collect();
-        tied.sort_unstable_by_key(|item| &item.id);
-        for (&index, item) in positions.iter().zip(tied) {
-            items[index] = item;
+    slots.sort_unstable_by_key(|&i| (items[i].updated_at, i));
+    let mut tied = Vec::new();
+    let mut rest = slots.as_slice();
+    while let Some(&first) = rest.first() {
+        let time = items[first].updated_at;
+        let len = rest.iter().take_while(|&&i| items[i].updated_at == time).count();
+        let (positions, tail) = rest.split_at(len);
+        rest = tail;
+        if len > 1 {
+            tied.extend(positions.iter().map(|&i| items[i]));
+            tied.sort_unstable_by_key(|item| &item.id);
+            for (&index, item) in positions.iter().zip(tied.drain(..)) {
+                items[index] = item;
+            }
         }
     }
 }

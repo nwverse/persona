@@ -92,5 +92,9 @@
   "allow_private": "允许访问私有网络",
   "blocked_metadata": "云元数据地址已被阻止。",
   "blocked_private": "访问该私有或本地网络地址需要明确许可。",
-  "blocked_invalid": "无法在远端浏览器中打开此地址。"
+  "blocked_invalid": "无法在远端浏览器中打开此地址。",
+  "transport_label": "预览方式：{transport}",
+  "transport_webrtc": "实时画面",
+  "transport_connecting": "正在连接…",
+  "transport_cdp": "标准画面"
 }

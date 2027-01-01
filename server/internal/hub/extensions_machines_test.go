@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -212,7 +213,6 @@ func TestHubExtensionMachinesPairLinkThroughProxyE2E(t *testing.T) {
 	h.cfg.Machines = append(h.cfg.Machines, confirmed)
 	h.cfg.Security.TrustedCIDRs = []string{"127.0.0.0/8", "::1/128"}
 	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
-	h.trust.pending = map[string]time.Time{}
 
 	tlsSrv := httptest.NewTLSServer(h.routes())
 	t.Cleanup(tlsSrv.Close)
@@ -309,7 +309,7 @@ func TestHubExtensionMachinesPairLinkThroughProxyE2E(t *testing.T) {
 	}
 
 	// 5. Re-issuing a pairing link for an already-confirmed computer is refused with not_pending.
-	_, err = h.hubMachinesPairLink(context.Background(), "", "personal-agent-club",
+	_, err = h.enrollment().PairLink(context.Background(), extensionPairing{h}, "", "personal-agent-club",
 		json.RawMessage(`{"machine_id":"confirmed-box"}`))
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != "not_pending" {
@@ -325,7 +325,6 @@ func setupExtensionMachinesHub(t *testing.T) (*Hub, *memPairTrustStore) {
 	h.bus.idents = store
 	h.cfg.Security.TrustedCIDRs = []string{"127.0.0.0/8", "::1/128"}
 	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
-	h.trust.pending = map[string]time.Time{}
 	rawCfg, err := json.Marshal(map[string]any{
 		"token":    h.cfg.Token,
 		"machines": []map[string]any{},
@@ -350,7 +349,7 @@ func setupExtensionMachinesHub(t *testing.T) (*Hub, *memPairTrustStore) {
 func TestHubExtensionMachinesPairLinkMachineIDOnly(t *testing.T) {
 	h, _ := setupExtensionMachinesHub(t)
 
-	res, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club",
+	res, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-alpha", "personal-agent-club",
 		json.RawMessage(`{"machine_id":"pac-id-only"}`))
 	if err != nil {
 		t.Fatalf("machine_id-only pair_link: %v", err)
@@ -373,7 +372,7 @@ func TestHubExtensionMachinesPairLinkMachineIDOnly(t *testing.T) {
 		{`{}`, "invalid_name"},
 		{`{"machine_id":"bad id!"}`, "invalid_id"},
 	} {
-		_, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club", json.RawMessage(tc.body))
+		_, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-alpha", "personal-agent-club", json.RawMessage(tc.body))
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != tc.wantCode {
 			t.Fatalf("pair_link(%s): got %v, want rpc.Error(%s)", tc.body, err, tc.wantCode)
@@ -385,7 +384,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	h, store := setupExtensionMachinesHub(t)
 
 	// Manager A creates two pending machines: one with explicit ID, one named for slug collision checks.
-	pairA, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club",
+	pairA, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-alpha", "personal-agent-club",
 		json.RawMessage(`{"machine_id":"pac-alpha-1","name":"Alpha Node","os":"linux"}`))
 	if err != nil {
 		t.Fatalf("manager A pair_link: %v", err)
@@ -393,7 +392,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	if pairA.MachineID != "pac-alpha-1" || h.reg().EntryOwner("pac-alpha-1") != "m-alpha" {
 		t.Fatalf("unexpected machine_id/owner: %+v owner=%q", pairA, h.reg().EntryOwner("pac-alpha-1"))
 	}
-	namedA, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club",
+	namedA, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-alpha", "personal-agent-club",
 		json.RawMessage(`{"name":"Alpha Named","os":"linux"}`))
 	if err != nil {
 		t.Fatalf("manager A named pair_link: %v", err)
@@ -417,7 +416,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 		{"m-beta", `{"machine_id":"alpha-named"}`},
 		{"", `{"machine_id":"pac-alpha-1"}`},
 	} {
-		_, err := h.hubMachinesPairLink(context.Background(), tc.from, "other-ext", json.RawMessage(tc.req))
+		_, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, tc.from, "other-ext", json.RawMessage(tc.req))
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != codeOtherManager {
 			t.Fatalf("pair_link(from=%q, %s): got %v, want %s", tc.from, tc.req, err, codeOtherManager)
@@ -425,7 +424,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	}
 
 	// Name-based pair_link by m-beta skips m-alpha's pending "alpha-named" and allocates "alpha-named-2" without revoking m-alpha's token.
-	namedB, err := h.hubMachinesPairLink(context.Background(), "m-beta", "other-ext",
+	namedB, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-beta", "other-ext",
 		json.RawMessage(`{"name":"Alpha Named","os":"linux"}`))
 	if err != nil {
 		t.Fatalf("manager B named pair_link: %v", err)
@@ -436,7 +435,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	if pt, err := store.PairTokenByHash(context.Background(), hashToken(namedAToken)); err != nil || pt == nil {
 		t.Fatalf("m-alpha token was unexpectedly revoked when m-beta added same name: pt=%+v err=%v", pt, err)
 	}
-	namedBRepeat, err := h.hubMachinesPairLink(context.Background(), "m-beta", "other-ext",
+	namedBRepeat, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-beta", "other-ext",
 		json.RawMessage(`{"name":"Alpha Named","os":"linux"}`))
 	if err != nil {
 		t.Fatalf("manager B repeat named pair_link: %v", err)
@@ -446,7 +445,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	}
 
 	// Manager B must be refused on machines.status for m-alpha's machine, while m-alpha succeeds.
-	if _, err := h.hubMachinesStatus("m-beta", json.RawMessage(`{"machine_id":"pac-alpha-1"}`)); err == nil {
+	if _, err := h.enrollment().Status("m-beta", json.RawMessage(`{"machine_id":"pac-alpha-1"}`)); err == nil {
 		t.Fatal("expected machines.status by m-beta to be rejected")
 	} else {
 		var re *rpc.Error
@@ -454,19 +453,19 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 			t.Fatalf("machines.status by m-beta: got %v, want %s", err, codeOtherManager)
 		}
 	}
-	stA, err := h.hubMachinesStatus("m-alpha", json.RawMessage(`{"machine_id":"pac-alpha-1"}`))
+	stA, err := h.enrollment().Status("m-alpha", json.RawMessage(`{"machine_id":"pac-alpha-1"}`))
 	if err != nil || !stA.Exists || !stA.Pending {
 		t.Fatalf("machines.status by m-alpha: st=%+v err=%v", stA, err)
 	}
 
-	// Clear pending quota from the boundary checks so the concurrency burst can exercise up to maxPendingComputers.
+	// Clear pending quota from the boundary checks so the concurrency burst can exercise up to trust.MaxPendingComputers.
 	for _, id := range []string{"pac-alpha-1", "alpha-named", "alpha-named-2"} {
-		_, _ = store.ConfirmMachine(context.Background(), id)
-		h.setPendingLocal(id, time.Time{}, false)
+		ok, err := h.machineTrust().Confirm(t.Context(), id, "test")
+		requireThat(t, ok && err == nil, "confirm %s: %v", id, err)
 	}
 
 	// Concurrent pair_link additions with distinct names under -race select distinct IDs without racing.
-	const workers = maxPendingComputers
+	const workers = trust.MaxPendingComputers
 	var wg sync.WaitGroup
 	ids := make(chan string, workers)
 	errs := make(chan error, workers)
@@ -475,7 +474,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			req := fmt.Sprintf(`{"name":"Concurrent Box %d","os":"linux"}`, idx)
-			res, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club", json.RawMessage(req))
+			res, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-alpha", "personal-agent-club", json.RawMessage(req))
 			if err != nil {
 				errs <- err
 				return
@@ -492,8 +491,8 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 	seenIDs := map[string]bool{}
 	for id := range ids {
 		seenIDs[id] = true
-		_, _ = store.ConfirmMachine(context.Background(), id)
-		h.setPendingLocal(id, time.Time{}, false)
+		ok, err := h.machineTrust().Confirm(t.Context(), id, "test")
+		requireThat(t, ok && err == nil, "confirm %s: %v", id, err)
 	}
 	if len(seenIDs) != workers {
 		t.Fatalf("got %d unique IDs, want %d: %v", len(seenIDs), workers, seenIDs)
@@ -507,7 +506,7 @@ func TestHubExtensionMachinesManagerBoundaryAndConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := h.hubMachinesPairLink(context.Background(), "m-alpha", "personal-agent-club",
+			res, err := h.enrollment().PairLink(context.Background(), extensionPairing{h}, "m-alpha", "personal-agent-club",
 				json.RawMessage(`{"name":"Shared Pending Box","os":"linux"}`))
 			if err != nil {
 				sameErrs <- err

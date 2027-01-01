@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -558,7 +559,7 @@ func (s *Service) MirrorSupport(ctx context.Context) (bool, error) {
 // mirrorsFor assembles the mirror projection with the root read catalogues.
 func mirrorsFor(s *Service) approvaldurable.Mirrors {
 	return approvaldurable.NewMirrors(
-		s, s, &s.fleet.cards, inboxReadOnlyTools, inboxReadOnlyPhoneTools, historyTimeout,
+		s, s, &s.fleet.cards, access.ReadOnlyTools, access.ReadOnlyPhoneTools, historyTimeout,
 	)
 }
 

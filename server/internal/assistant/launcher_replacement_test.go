@@ -446,7 +446,7 @@ func TestReadonlyLaunchersOnIncludesAgyCompanionAndOrdersPriority(t *testing.T) 
 	}
 	s := newStorelessService(t, f)
 	got := s.models().ReadonlyLaunchersOn(context.Background(), f.devices[1].ID, f.devices[1].ClaudeVersion)
-	want := []string{"agy", "work", "claude", "codex"}
+	want := []string{"agy-term", "agy", "work", "claude", "pi", "codex"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("readonlyLaunchersOn = %v, want %v", got, want)
 	}

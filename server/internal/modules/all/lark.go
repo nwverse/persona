@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
-	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -92,12 +91,6 @@ func init() {
 				}
 				return lark.WithChatTransfer(layer, change)
 			}, lark.ConvertBotChat, err
-		},
-		BotSuccessor: capabilitywire.SuccessorDecl{
-			Capability:     larksyncwire.CapabilityBot,
-			Point:          "channel",
-			ExtensionID:    successorExtensionID,
-			ContributionID: capabilitywire.ContributionID(channel.Feishu),
 		},
 		WakeConnectorID: "larkx",
 		NewMeetingService: func(h botport.MeetingHost) botport.MeetingService {

@@ -22,7 +22,7 @@ func (c *Component) StartPresetRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		machine := r.URL.Query().Get("machine")
-		m, ok := c.host.MachineByName(ctx, machine)
+		m, ok := c.machineByName(ctx, machine)
 		if !ok {
 			apierr.Write(w, http.StatusNotFound, ErrUnknownMachine)
 			return

@@ -63,10 +63,14 @@ internal object ChatLinks {
     /** Local files and providers, scripts, inline documents: never followed, from a message or from a page. */
     private val refused = setOf("content", "file", "javascript", "data", "about", "blob", "vbscript")
 
-    fun webUrl(value: String): String? = runCatching {
-        val uri = URI(value.trim())
-        value.trim().takeIf { uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.rawUserInfo == null }
-    }.getOrNull()
+    fun webUrl(value: String): String? {
+        val web = runCatching {
+            val uri = URI(value.trim())
+            value.trim().takeIf { uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.rawUserInfo == null }
+        }.getOrNull()
+        if (persona.core.data.ProjectionAdapters.enabled) observeChatWebLink(value, web)
+        return web
+    }
 
     fun matches(text: String): List<ChatLinkMatch> = pattern.findAll(text).mapNotNull { match ->
         var url = match.value.substringBefore('<').substringBefore('>').substringBefore('"')

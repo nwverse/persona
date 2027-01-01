@@ -39,6 +39,7 @@ func TestClassifyCodedStarts(t *testing.T) {
 		{proto.CodeLauncherIncompatible, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_takeover_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_writable_symlink", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{assistantwire.CodeCodexHomeMismatch, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeCodexEffortTerminal, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"task_workspace_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"bad_request", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
@@ -339,5 +340,29 @@ func TestClassifySignInEvidence(t *testing.T) {
 	compat := Classify(ObserveLauncher("agy 1.6.0 is not compatible with this Persona Antigravity runtime: native: GetCascadeTrajectory: unauthenticated: missing CSRF token."))
 	if compat.Is(KindAuth()) || compat.Is(KindSignedOut()) {
 		t.Fatalf("runtime compatibility failure misclassified as auth/sign-out: %+v", compat)
+	}
+}
+
+func TestClassifyCodexHomeMismatchReasonAndPlainStartFailed(t *testing.T) {
+	wireErr := &rpc.Error{
+		Code: assistantwire.CodeAssistantStartFailed,
+		Data: json.RawMessage(`{"reason":"codex_home_mismatch","delivered":"none","retryable":false}`),
+	}
+	if got := Classify(Observe(wireErr, nil, "")); !got.Is(KindRequestRejected()) || got.evidence != EvidenceStructured() {
+		t.Fatalf("wire codex_home_mismatch = %+v, want structured RequestRejected", got)
+	}
+	fromSession := &proto.Session{
+		StartErrorCode: assistantwire.CodeAssistantStartFailed,
+		StartErrorArgs: map[string]string{"reason": assistantwire.ReasonCodexHomeMismatch},
+	}
+	if got := Classify(Observe(nil, fromSession, "")); !got.Is(KindRequestRejected()) || got.evidence != EvidenceStructured() {
+		t.Fatalf("session codex_home_mismatch = %+v, want structured RequestRejected", got)
+	}
+	plain := &rpc.Error{
+		Code: assistantwire.CodeAssistantStartFailed,
+		Data: json.RawMessage(`{"delivered":"none"}`),
+	}
+	if got := Classify(Observe(plain, nil, "")); !got.Is(KindUnknown()) {
+		t.Fatalf("plain assistant_start_failed = %+v, want Unknown", got)
 	}
 }

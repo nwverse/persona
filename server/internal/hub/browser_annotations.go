@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 type annotationSendKey struct{}
@@ -46,12 +47,12 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 // annotationTarget checks the exact, currently visible row. It is not a lease on
 // the manager or runtime: the normal send can still fail after local admission.
 func (h *Hub) annotationTarget(m *Machine, sid string) bool {
-	if !m.isOnline() || h.machineUntrusted(m.cfg.ID) || m.conversationDeleted(sid) {
+	if !m.isOnline() || h.trust.Untrusted(m.cfg.ID) || m.conversationDeleted(sid) {
 		return false
 	}
 	row, ok := m.session(sid)
 	if !ok || row.SessionID != sid || row.Archived || row.Starting || row.AwaitingFirstMessage || row.LogicalPlaceholder ||
-		row.HiddenByDirectory() || spaceSession(&row) || row.ReadOnlyReason != "" ||
+		row.HiddenByDirectory() || sessionlist.SpaceSession(&row) || row.ReadOnlyReason != "" ||
 		row.Capabilities != nil && !row.Capabilities.Send {
 		return false
 	}

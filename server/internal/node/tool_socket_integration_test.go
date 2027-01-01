@@ -28,6 +28,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -96,12 +98,13 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 	peers, pids := assistantPeerTree(t)
 	assistantID, agentID := engine+"-assistant", engine+"-agent"
 	recordtest.Put(n.state, assistantID, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
-	host := n.runtimes.add(nil)
-	host.ready, host.hello.Runtime, host.hello.Caps.Assistant, host.pid = true, engine, true, pids["runtime"]
-	n.runtimes.claim(host, assistantID)
-	n.runtimes.claim(host, agentID)
+	hello := runtimewire.Hello{Runtime: engine}
+	hello.Caps.Assistant = true
+	host := linkRuntime(t, n.runtimes, nil, pids["runtime"], hello)
+	n.runtimes.Claim(host, assistantID)
+	n.runtimes.Claim(host, agentID)
 	report := func(pids map[string]int) {
-		n.runtimes.setAssistantPIDs(host, pids, func(id string) bool { return n.assistantCallers().RuntimeAssistantChat(host, id) })
+		n.runtimes.SetAssistantPIDs(host, pids, func(id string) bool { return n.assistantCallers().RuntimeAssistantChat(host, id) })
 	}
 	check := func(role, want string) {
 		t.Helper()
@@ -118,7 +121,7 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 	for _, otherID := range []string{agentID, engine + "-assistant-two"} {
 		if otherID != agentID {
 			recordtest.Put(n.state, otherID, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
-			n.runtimes.claim(host, otherID)
+			n.runtimes.Claim(host, otherID)
 		}
 		report(map[string]int{assistantID: pids["worker"], otherID: pids["worker"]})
 		check("assistant", "")
@@ -134,7 +137,7 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 		n.bin = "/opt/example/personad"
 		stateCwd := prepareAssistantForTest(t, n, ".persona/assistant", []string{"example"}, nil)
 		rowCwd := prepareAssistantForTest(t, n, ".persona/health", []string{"other"}, nil)
-		n.runtimes.setSessions(host, []proto.Session{{SessionID: assistantID, Cwd: rowCwd}, {SessionID: agentID}})
+		n.runtimes.SetSessions(host, []proto.Session{{SessionID: assistantID, Cwd: rowCwd}, {SessionID: agentID}})
 		recordtest.Put(n.state, assistantID, recordtest.Row{Cwd: stateCwd})
 		calls := assistantHub(hub)
 		call := func(role, name string) proto.ToolResult {
@@ -155,7 +158,7 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 				t.Errorf("%s was not denied as an unauthorized caller: %+v", role, res)
 			}
 		}
-		n.runtimes.setSessions(host, []proto.Session{{SessionID: assistantID}, {SessionID: agentID}})
+		n.runtimes.SetSessions(host, []proto.Session{{SessionID: assistantID}, {SessionID: agentID}})
 		calls.mu.Lock()
 		defer calls.mu.Unlock()
 		if len(calls.calls) != 2 {
@@ -178,7 +181,7 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 	check("assistant", "")
 	report(map[string]int{assistantID: pids["worker"]})
 	check("assistant", assistantID)
-	n.runtimes.remove(host)
+	n.runtimes.Remove(host)
 	report(map[string]int{assistantID: pids["worker"]})
 	check("assistant", "")
 }
@@ -752,14 +755,10 @@ func TestMCPAssistantFromARuntime(t *testing.T) {
 	check(mcpCall(true, "session-a"), true)
 
 	// Only a session that can be one of this runtime's assistant chats.
-	conn := func(rt string) *runtimeConn {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return n.runtimes.byRuntime(rt)
-	}
-	n.runtimes.claim(conn("plain"), "session-p")
-	n.runtimes.claim(conn("dsh"), "session-w") // the runtime's, an agent's chat
-	n.runtimes.claim(conn("dsh"), "session-r")
+	conn := func(rt string) *runtimeowner.Conn { return n.runtimes.Runtime(rt) }
+	n.runtimes.Claim(conn("plain"), "session-p")
+	n.runtimes.Claim(conn("dsh"), "session-w") // the runtime's, an agent's chat
+	n.runtimes.Claim(conn("dsh"), "session-r")
 	recordtest.Put(n.state, "session-r", recordtest.Row{Cwd: identity.AssistantDir(n.home)})
 	n.mu.Lock()
 	n.processes.Register("", "proc-k", testProc(agentexec.ProcessStart{Cmd: &exec.Cmd{Process: &os.Process{Pid: 1 << 22}}}, func(p *nodeassistant.Process) {
@@ -847,19 +846,17 @@ func TestMCPAssistantWithoutPeer(t *testing.T) {
 	// session-r is an assistant conversation by its directory, but no connected runtime has it.
 	check(map[string]bool{"s1": true, "proc-k": true, "session-r": false, "session-w": false, "other": false, "": false})
 
-	n.runtimes = newRuntimeRegistry()
-	connect := func(rt string, assistant bool) *runtimeConn {
-		h := n.runtimes.add(nil)
-		h.mu.Lock()
-		h.ready, h.hello.Runtime, h.hello.Caps.Assistant = true, rt, assistant
-		h.mu.Unlock()
-		return h
+	n.runtimes = newRuntimeDir()
+	connect := func(rt string, assistant bool) *runtimeowner.Conn {
+		hello := runtimewire.Hello{Runtime: rt}
+		hello.Caps.Assistant = assistant
+		return linkRuntime(t, n.runtimes, nil, 0, hello)
 	}
 	recordtest.Put(n.state, "session-p", recordtest.Row{Cwd: identity.AssistantDir(n.home)})
-	n.runtimes.claim(connect("plain", false), "session-p") // a runtime that runs no assistant
+	n.runtimes.Claim(connect("plain", false), "session-p") // a runtime that runs no assistant
 	dsh := connect("dsh", true)
-	n.runtimes.claim(dsh, "session-r")
-	n.runtimes.claim(connect("dsh2", true), "session-w") // not an assistant conversation
+	n.runtimes.Claim(dsh, "session-r")
+	n.runtimes.Claim(connect("dsh2", true), "session-w") // not an assistant conversation
 	check(map[string]bool{"session-r": true, "session-p": false, "session-w": false})
 	if _, rt, _ := n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, nil, "session-r"); rt != dsh {
 		t.Errorf("session-r: runtime %v, want the one that has it", rt)
@@ -924,35 +921,28 @@ func TestMCPAssistantOfForcesAttestedInboxWorkerSessionID(t *testing.T) {
 	recordtest.Put(n.state, inboxID, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
 	recordtest.Put(n.state, ordinaryID, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
 
-	h := n.runtimes.add(nil)
-	h.ready, h.builtinAgy, h.hello.Runtime, h.hello.Caps.Assistant, h.hello.Caps.InboxPolicy, h.pid = true, true, agyRuntimeID, true, true, 100
-	saidHello(h)
-	n.runtimes.claim(h, ordinaryID)
-	parents := map[int]int{300: 200, 200: 100, 100: 1}
+	h := linkAgy(t, n.runtimes, 7000100, "", "builtin inbox")
+	n.runtimes.Claim(h, ordinaryID)
+	parents := map[int]int{7000300: 7000200, 7000200: 7000100, 7000100: 1}
 	parent := func(pid int) (int, error) {
 		if p, ok := parents[pid]; ok {
 			return p, nil
 		}
 		return 0, os.ErrNotExist
 	}
-	h.mu.Lock()
-	h.attestedPIDs = map[string]attestedWorker{inboxID: {pid: 200}}
-	h.assistantPIDs = map[string]int{inboxID: 200}
-	h.mu.Unlock()
-	n.runtimes.claim(h, inboxID)
+	attestWorker(t, n.runtimes, h, inboxID, 7000200)
+	n.runtimes.Claim(h, inboxID)
 
-	gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(300, nil, parent, ordinaryID)
+	gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(7000300, nil, parent, ordinaryID)
 	if !ok || gotRT != h || gotID != inboxID {
 		t.Fatalf("mcpAssistantOf with forged ordinary session_id = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, inboxID)
 	}
 
 	// 2. End-to-end socket + hub relay check with real descendant processes (runtime -> worker -> assistant).
 	_, pids := assistantPeerTree(t)
-	liveHost := n.runtimes.add(nil)
-	liveHost.ready, liveHost.builtinAgy, liveHost.hello.Runtime, liveHost.hello.Caps.Assistant, liveHost.hello.Caps.InboxPolicy, liveHost.pid =
-		true, true, agyRuntimeID, true, true, pids["runtime"]
-	n.runtimes.claim(liveHost, ordinaryID)
-	if err := n.runtimes.bindAttestedAssistantWorker(liveHost, inboxID, pids["worker"], false); err != nil {
+	liveHost := linkAgy(t, n.runtimes, pids["runtime"], "", "builtin inbox")
+	n.runtimes.Claim(liveHost, ordinaryID)
+	if err := n.runtimes.BindAttestedAssistantWorker(liveHost, inboxID, pids["worker"], false); err != nil {
 		t.Fatalf("bindAttestedAssistantWorker failed: %v", err)
 	}
 
@@ -965,10 +955,8 @@ func TestMCPAssistantOfForcesAttestedInboxWorkerSessionID(t *testing.T) {
 	// When the test runner runs inside an attested inbox worker lineage (simulated with self pid):
 	// - Forging another assistant session_id with assistant=true is refused locally before reaching the hub (#19099).
 	// - Empty or own session_id with assistant=true relays as inboxID with origin="inbox".
-	selfHost := n.runtimes.add(nil)
-	selfHost.ready, selfHost.builtinAgy, selfHost.hello.Runtime, selfHost.hello.Caps.Assistant, selfHost.hello.Caps.InboxPolicy, selfHost.pid =
-		true, true, agyRuntimeID, true, true, os.Getppid()
-	if err := n.runtimes.bindAttestedAssistantWorker(selfHost, inboxID, os.Getpid(), false); err != nil {
+	selfHost := linkAgy(t, n.runtimes, os.Getppid(), "", "builtin inbox")
+	if err := n.runtimes.BindAttestedAssistantWorker(selfHost, inboxID, os.Getpid(), false); err != nil {
 		t.Fatalf("bindAttestedAssistantWorker(self) failed: %v", err)
 	}
 	var impRes proto.ToolResult
@@ -1110,12 +1098,8 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 
 	// Clear Claude-only sessionScope before publishing runtime sessions so Antigravity sessions are listed normally.
 	n.sessionScope = nil
-	rt, err := helloAt(t, n.runtimeHost.path, withInstance(hello, "desktop-main"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rt := dialRuntimeAs(t, n, "", 4000, true, withInstance(hello, "desktop-main"))
 	publishRuntimeSessions(t, n, rt, sessCLI, sessDesk)
-	setRuntimeConnPID(t, n, "desktop-agy", 4000)
 
 	if got := n.agentCallers().A2AAgentCallerOf(301, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, ""); got != sessCLI {
 		t.Fatalf("Antigravity CLI caller = %q, want %q", got, sessCLI)

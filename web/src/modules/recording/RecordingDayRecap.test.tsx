@@ -138,6 +138,23 @@ describe("an all-day recording's recap in Knowledge detail", () => {
     expect(section().querySelector("[data-recap-gaps]")!.textContent).toBe("Not recorded: 09:00–09:10 (paused), 10:00–10:10 (paused), 11:00–11:10 (paused), 12:00–12:10 (paused), 13:00–13:10 (paused), and 3 more");
   });
 
+  it("does not report preserved confirmed gaps as pending watch backlog", async () => {
+    const data = fixture();
+    data.detail.recap!.gaps = [
+      { from: 3000, to: 3600, reason: "pending" },
+      { from: 3600, to: 4800, reason: "paused" },
+      { from: 4800, to: 5400, reason: "stopped" },
+      { from: 5400, to: 6000, reason: "erased" },
+      { from: 6000, to: 6600, reason: "pending" },
+    ];
+    await load(data);
+    const text = section().querySelector("[data-recap-gaps]")!.textContent!;
+    expect(text).toBe("Not recorded: 08:50–09:00 (still on the watch), 09:00–09:20 (paused), 09:20–09:30 (stopped), 09:30–09:40 (erased), and 09:40–09:50 (still on the watch)");
+    expect(text).not.toContain("09:00–09:20 (still on the watch)");
+    expect(text).not.toContain("09:20–09:30 (still on the watch)");
+    expect(text).not.toContain("09:30–09:40 (still on the watch)");
+  });
+
   it("reads every clock in the recording's zone, and in local time for a zone the browser doesn't know", async () => {
     await load();
     const time = section().querySelector<HTMLButtonElement>('[aria-label="Go to transcript at 09:05:12"]')!;

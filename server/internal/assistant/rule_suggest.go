@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/settingshape"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // A rule after the same answer three times (#4929, docs/assistant/unified-entry.md "A rule after the same answer
@@ -703,13 +704,13 @@ func (s *Service) messageSendRuleSuggestion(ctx context.Context, channel, target
 // bot group message_send cards also retain their standing-authorization suggestion until answered or quieted; other
 // tool permissions, personal/user sends, privacy review cards and plans never get one.
 func (s *Service) cardSuggestion(ctx context.Context, ix proto.Interaction, l i18n.Lang) *proto.RuleSuggestion {
-	if ix.Kind == proto.IxPermission && ix.ToolName == "message_send" && !ix.Private && !ix.Secret && len(ix.Fields) == 0 {
+	if ix.Kind == proto.IxPermission && toolcaps.ForTool(ix.ToolName).RuleSuggestion() == toolcaps.RuleSuggestionOutboundMessage() && !ix.Private && !ix.Secret && len(ix.Fields) == 0 {
 		if sg := ix.Suggestion; sg != nil && sg.Kind == ruleKindStanding && sg.Scope.Action == "send" {
 			return s.messageSendRuleSuggestion(ctx, sg.Scope.Machine, sg.Scope.Directory, "assistant_message", "bot", l)
 		}
 		return nil
 	}
-	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 || ix.Secret || ix.ToolName == "ask_user" {
+	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || len(ix.Fields) > 0 || ix.Secret || toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return nil
 	}
 	if len(ix.Questions) == 1 && !ix.Questions[0].MultiSelect {

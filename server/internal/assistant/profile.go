@@ -1042,9 +1042,6 @@ func (s *Service) MigrateRoutineRelayPushQuiet(ctx context.Context) {
 		func(v *Settings, quiet bool) { v.RoutineRelayPushQuiet = new(quiet) }, errAssistantSettingsUnread, s.logf)
 }
 
-// kbTopicsNow is kbTopics for the knowledge base loop: topic curation is always on.
-func (s *Service) kbTopicsNow() bool { return true }
-
 // launcherNow is the launcher new conversations start with: Model configuration › Main chat's, else the assistant's own.
 func (s *Service) launcherNow(ctx context.Context) string {
 	if rec, err := s.models().ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
@@ -1223,7 +1220,6 @@ type assistantView struct {
 	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference"`
 	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
-	ReadonlyMode              string `json:"readonly_mode"`
 	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
 	PermissionTier            string `json:"permission_tier"`
 	assistantwire.PermissionStateView
@@ -1497,7 +1493,6 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
 		PermissionTier:                  v.Permissions.Tier(),
 		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionorigin"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -367,7 +368,7 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
 	if level == "" {
 		level = cardPushLevel(ix)
-		if ix.ToolName != cardAskUser {
+		if !toolcaps.ForQuestion(ix.ToolName).Ask() {
 			// The owner-turn source is Service ask state, not part of proto.Interaction. Keep such six-class cards P0.
 			if cat := cardCategoryOf(src); cat >= cardCatDirection && cat <= cardCatInPerson {
 				level = assistantwire.LevelP0

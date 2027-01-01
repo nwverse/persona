@@ -48,7 +48,7 @@ func (n *Node) signedInResume(ctx context.Context, id, launcher, selected string
 		return selected
 	}
 	profile := n.profiles().ConfigPath(selected)
-	newest := n.transcriptPath(id)
+	newest := n.TranscriptPath(id)
 	if newest == "" || filepath.Base(newest) != id+".jsonl" {
 		return selected
 	}

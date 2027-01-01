@@ -13,11 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -81,7 +85,7 @@ func TestNewAgentWithTheCodexAppLauncherStartsTheChatInTheApp(t *testing.T) {
 	if in := req["input"].([]any)[0].(map[string]any); req["threadId"] != thread || in["text"] != "Fix the CSV export\nand test it" {
 		t.Fatalf("turn %v", req)
 	}
-	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(n.codexHome(), thread, rolloutPath(n.codexHome(), thread))) {
+	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(n.codexHome(), thread, codexhistory.RolloutPath(n.codexHome(), thread))) {
 		t.Fatal("not listed as one of the App's chats")
 	}
 }
@@ -138,7 +142,7 @@ func TestCodexAppSettingsChangeSupersedesPendingSetup(t *testing.T) {
 			default:
 				t.Fatal("settings were not confirmed by the desktop")
 			}
-			if err := n.send(ctx, id, "hello", nil, sendOpts{}); err != nil {
+			if err := n.sender().Send(ctx, id, "hello", nil, inputwire.SendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			if len(bus.settings) != 0 {
@@ -197,7 +201,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	n.state = newRecords()
 	n.codexPool.Connect(n.peer, n.state, n.execution())
 	recordtest.Load(n.state, map[string]recordtest.Row{s.SessionID: saved})
-	if err := n.send(ctx, s.SessionID, "hello", nil, sendOpts{}); refusalCode(err) != "codex_refused" {
+	if err := n.sender().Send(ctx, s.SessionID, "hello", nil, inputwire.SendOptions{}); refusalCode(err) != "codex_refused" {
 		t.Fatalf("retry ignored the failed initial setup: %v", err)
 	}
 	select {
@@ -211,7 +215,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	bus.mu.Lock()
 	bus.refuse = ""
 	bus.mu.Unlock()
-	if err := n.send(ctx, s.SessionID, "hello", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(ctx, s.SessionID, "hello", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatalf("retry could not finish setup on the original native session: %v", err)
 	}
 	seeds := seed.seeded()
@@ -315,7 +319,7 @@ func TestACodexAppStartRefusesWhatTheAppCannotRun(t *testing.T) {
 	n.home = t.TempDir() // a home with no bus: the App is not running for it
 	noFakeCodexBus(t)
 	_, err := startCodexApp(t, n, map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "hi"})
-	if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("no App: %v", err)
 	}
 }

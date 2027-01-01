@@ -501,12 +501,12 @@ func TestLogicalRootTransportSurvivesItsPhysicalMachine(t *testing.T) {
 	physical.add("server", "Target")
 	physical.add("removed-source", "Source").away = true
 	logical := logicalTestDevices(physical, s)
-	if summary, ok := logical.Summary("removed-source"); !ok || !summary.Online || summary.Name != "Source" {
-		t.Fatalf("retained offline source hid active transport: %+v", summary)
+	if summary, ok := logical.Summary("removed-source"); !ok || summary.Online || summary.Reachable || summary.Name != "Source" {
+		t.Fatalf("retained offline source leaked online/reachable: %+v", summary)
 	}
 	for _, summary := range logical.List() {
-		if summary.ID == "removed-source" && !summary.Online {
-			t.Fatal("conversation inventory remained offline")
+		if summary.ID == "removed-source" && (summary.Online || summary.Reachable) {
+			t.Fatalf("offline physical root leaked online/reachable in inventory: %+v", summary)
 		}
 	}
 	if shown, ok := logical.Shown("removed-source"); !ok || !shown.Listed {

@@ -7,6 +7,8 @@
 // that session's chat, with a line saying who asks. A permission from one of Claude Code's own subagents carries its
 // parent's session with `agent_id` / `agent_type` and says which subagent asks too.
 
+import { projectedCardSession, sideRoutesEnabled } from './SideFoldProjection.ts';
+
 type Raw = Record<string, Object>;
 
 function text(raw: Raw, key: string): string {
@@ -46,6 +48,15 @@ export interface RequestHome {
  *  computer), else its own. */
 export function requestHome(raw: Raw, sideFold: boolean): RequestHome {
   const machine = field(raw, 'machine_id'), session = field(raw, 'session_id');
+  if (sideRoutesEnabled()) {
+    const parent = field(raw, 'folded_under');
+    const other = field(raw, 'folded_under_machine_id');
+    if (parent && (!other || other === machine)) {
+      const target = projectedCardSession(machine, session, parent, other, field(raw, 'folded_as'), field(raw, 'folded_side'),
+        sideFold, (): string => requestFoldsUnder(raw, sideFold) || session);
+      return { machine, session: target };
+    }
+  }
   const under = requestFoldsUnder(raw, sideFold);
   if (!under) return { machine, session };
   const underMachine = under === field(raw, 'folded_under') ? field(raw, 'folded_under_machine_id') : '';

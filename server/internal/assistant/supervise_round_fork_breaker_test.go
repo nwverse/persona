@@ -292,7 +292,7 @@ func pauseBackgroundProgress(t *testing.T, s *Service, call ToolCall) func() {
 			<-release
 			return res, err
 		})
-		checkSupervisionIf(t, err != nil || !supervisepure.BackgroundToolProgress(call.Name, result), "%s receipt: %s, err=%v", call.Name, result, err)
+		checkSupervisionIf(t, err != nil || !backgroundToolProgress(call, result), "%s receipt: %s, err=%v", call.Name, result, err)
 	}()
 	<-returned
 	return resume
@@ -345,7 +345,7 @@ func TestBackgroundBreakerFinishTarget(t *testing.T) {
 	wakeRound(s, next(1))
 	checkBackgroundRound(t, s, todo.ID, 1, false, 1)
 	result, failed := toolFrom(t, s, bg, "supervision_finish", map[string]string{"visibility": "silent", "summary": "Checked.", "todo_id": other.ID})
-	failSupervisionIf(t, failed || !supervisepure.BackgroundToolProgress("supervision_finish", result), "finish: %s", result)
+	failSupervisionIf(t, failed || !backgroundToolProgress(ToolCall{Name: "supervision_finish"}, result), "finish: %s", result)
 	checkBackgroundRound(t, s, todo.ID, 1, true, 0)
 	checkBackgroundRound(t, s, other.ID, 1, true, 1)
 	s.backgroundRoundTurnEnded(t.Context(), bg, time.Now())

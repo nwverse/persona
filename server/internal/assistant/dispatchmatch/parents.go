@@ -147,11 +147,13 @@ func NewParentPreviewHost(
 // explicit parent, calls run when any task qualifies for parent or recent-worker preview, and formats the receipt.
 func PreviewPlanParents(count int, taskInfo func(i int) (reuseTodo, continues, partOf string),
 	refsOf func(i int) (map[string]bool, error),
+	launchHint func(int) string,
 	run func(refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error) (string, error) {
 	result, refs := make([]assistantwire.ParentPreview, count), make([]map[string]bool, count)
 	var needsPreview, needsLinks bool
 	for i := range count {
 		reuseTodo, continues, partOf := taskInfo(i)
+		result[i].LaunchHint = launchHint(i)
 		result[i].TaskNumber, result[i].PartOf = i+1, wireids.TodoID(strings.TrimSpace(partOf))
 		if reuseTodo != "" || strings.TrimSpace(continues) != "" {
 			continue

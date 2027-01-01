@@ -574,6 +574,54 @@ func TestMatchPasteByAPI(t *testing.T) {
 	}
 }
 
+// A legacy Responses provider stored at a bare origin matches a pasted Responses base at the same origin: the
+// shared protocol canonicalizer compares both sides, while Chat keeps its own /v1 semantics.
+func TestMatchPasteCanonicalizesLegacyBareResponsesBase(t *testing.T) {
+	const base = "https://gw.example.com"
+	stored := []StoredLauncher{
+		{KeySealed: "resp_v1", ManagedLauncher: proto.ManagedLauncher{Name: "resp_v1", Kind: "api", API: "responses", BaseURL: base + "/v1"}},
+		{KeySealed: "resp_bare", ManagedLauncher: proto.ManagedLauncher{Name: "resp_bare", Kind: "api", API: "responses", BaseURL: base}},
+		{KeySealed: "chat", ManagedLauncher: proto.ManagedLauncher{Name: "chat", Kind: "api", API: "chat", BaseURL: base + "/v1"}},
+	}
+	keys := map[string]string{"resp_v1": pasteKeyB, "resp_bare": pasteKeyB, "chat": pasteKeyA}
+	var opened []string
+	open := func(sealed string) (string, error) {
+		opened = append(opened, sealed)
+		return keys[sealed], nil
+	}
+	for _, draftBase := range []string{base, base + "/", base + "/v1", base + "/v1/"} {
+		drafts := []pasteDraft{{Provider: pastedProvider{Kind: "api", API: "responses", BaseURL: draftBase, APIKey: pasteKeyB}}}
+		if err := matchPaste(drafts, stored, open); err != nil {
+			t.Fatal(err)
+		}
+		want := []PasteMatch{{Name: "resp_v1", SameKey: true}, {Name: "resp_bare", SameKey: true}}
+		if !reflect.DeepEqual(drafts[0].Matches, want) {
+			t.Errorf("%s: %+v, want %+v", draftBase, drafts[0].Matches, want)
+		}
+	}
+	endpointDraft := []pasteDraft{{Provider: pastedProvider{Kind: "api", API: "responses", BaseURL: base + "/v1/responses", APIKey: pasteKeyB}}}
+	if err := matchPaste(endpointDraft, stored, open); err != nil {
+		t.Fatal(err)
+	}
+	if len(endpointDraft[0].Matches) != 0 {
+		t.Errorf("endpoint-shaped draft matched %+v, want none", endpointDraft[0].Matches)
+	}
+	chatDraft := []pasteDraft{{Provider: pastedProvider{Kind: "api", API: "chat", BaseURL: base + "/v1", APIKey: pasteKeyA}}}
+	if err := matchPaste(chatDraft, stored, open); err != nil {
+		t.Fatal(err)
+	}
+	if want := []PasteMatch{{Name: "chat", SameKey: true}}; !reflect.DeepEqual(chatDraft[0].Matches, want) {
+		t.Errorf("chat /v1: %+v, want %+v", chatDraft[0].Matches, want)
+	}
+	rootChat := []pasteDraft{{Provider: pastedProvider{Kind: "api", API: "chat", BaseURL: base, APIKey: pasteKeyA}}}
+	if err := matchPaste(rootChat, stored, open); err != nil {
+		t.Fatal(err)
+	}
+	if len(rootChat[0].Matches) != 0 {
+		t.Errorf("chat bare origin matched %+v, want none", rootChat[0].Matches)
+	}
+}
+
 // Nothing of the text but the key comes back: each case's secret is in no part of the answer, and the answer says
 // what was left out (the fragments).
 func TestParsePasteLeavesSecretsOut(t *testing.T) {

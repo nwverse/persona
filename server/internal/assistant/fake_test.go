@@ -788,6 +788,11 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.guestPrepared = append(f.guestPrepared, a)
 		return json.Marshal(map[string]any{"cwd": "/home/me/.persona/guest"})
+	case proto.MethodGitStatus: // a clean checkout at the commit pipeline tests report
+		if a["identity_only"] == true {
+			break
+		}
+		return json.Marshal(map[string]any{"is_repo": true, "root": a["cwd"], "head": map[string]any{"hash": strings.Repeat("a", 40)}, "files": []any{}})
 	case "worktree.status":
 		return json.Marshal(proto.WorktreeStatus{})
 	case "workspace.resolve":

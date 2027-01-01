@@ -463,12 +463,12 @@ func conversationHolds(n *Node) map[string]func(on bool) {
 			if on {
 				n.retried(testProc(agentexec.ProcessStart{ID: testThread, Agent: "codex"}))
 			} else {
-				n.recoveries().Drop(testThread)
+				n.processes.Recoveries().Drop(testThread)
 			}
 		},
-		"hook": codexapptest.Lasting(func() func() { return n.hookFlights.enter(testThread) }),
+		"hook": codexapptest.Lasting(func() func() { return n.flow.EnterFlight(testThread) }),
 		"live question": codexapptest.Lasting(func() func() {
-			_, leave := n.activeAskTable().Enter(context.Background(), proto.Interaction{SessionID: testThread})
+			_, leave := n.flow.Asks().Enter(context.Background(), proto.Interaction{SessionID: testThread})
 			return func() { leave() }
 		}),
 	}

@@ -62,8 +62,8 @@ func (c *recoveryCase) release(id, model string) {
 		c.owner.RecordMark(c.records, id)
 	}
 }
-func (c *recoveryCase) W122Protected(id string) bool { return c.records.Protected(id) }
-func (c *recoveryCase) W122NoteToolSearchRefused(string, string, string) bool {
+func (c *recoveryCase) Protected(id string) bool { return c.records.Protected(id) }
+func (c *recoveryCase) NoteToolSearchRefused(string, string, string) bool {
 	panic("unexpected tool search failure")
 }
 
@@ -71,7 +71,7 @@ func (c *recoveryCase) failure(p *Process, text string, kinds ...string) (*Attem
 	start := p.StartedWith()
 	asked, e, _ := p.TurnAsked()
 	unavailable := assistantrecovery.ModelRouteUnavailable(text) && c.chains.Switched(p.ID(), nil)
-	v, stop, _ := W122FailureVerdict(c, p.ID(), start.Launcher, p.RunningModel(), start.Endpoint, text, true, unavailable, ProtectedExecution(e), e.Strict, start.ToolSearchOff, start.Agent, asked.ReplyModel, asked.RepliedAt, kinds)
+	v, stop, _ := FailureVerdict(c, p.ID(), start.Launcher, p.RunningModel(), start.Endpoint, text, true, unavailable, ProtectedExecution(e), e.Strict, start.ToolSearchOff, start.Agent, asked.ReplyModel, asked.RepliedAt, kinds)
 	if stop {
 		return nil, false
 	}

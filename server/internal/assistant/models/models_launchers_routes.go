@@ -28,7 +28,7 @@ func (c *Component) LauncherRoutes() {
 	c.host.Handle("GET /api/v1/launchers", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(devicelist.WithCachedDevices(r.Context()), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
-		ctx = c.host.WithRequestDeviceMemo(ctx)
+		ctx = WithRequestDeviceMemo(ctx)
 		extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
 		// Only Connections asks for the live, machine-scoped inventory. Its rows
 		// never go through the legacy launcher detail or mutation APIs.
@@ -727,7 +727,7 @@ func (c *Component) MachineLauncherRoutes() {
 		} else {
 			ctx = devicelist.WithCachedDevices(ctx)
 		}
-		ctx = c.host.WithRequestDeviceMemo(ctx)
+		ctx = WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
 		d, ok := c.host.Device(ctx, mid)
 		if !ok {
@@ -892,7 +892,7 @@ func (c *Component) MachineLauncherRoutes() {
 		} else {
 			ctx = devicelist.WithCachedDevices(ctx)
 		}
-		ctx = c.host.WithRequestDeviceMemo(ctx)
+		ctx = WithRequestDeviceMemo(ctx)
 		mid := r.PathValue("mid")
 		d, ok := c.host.Device(ctx, mid)
 		if !ok {
@@ -980,7 +980,7 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
 	// pickMachine chooses the node to query from a live inventory. WithRequestDeviceMemo also enables WithSettingsMemo.
-	ctx = c.host.WithRequestDeviceMemo(ctx)
+	ctx = WithRequestDeviceMemo(ctx)
 	name, ok := strings.CutPrefix(r.PathValue("id"), "launcher.")
 	if !ok || name == "" {
 		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_models"))

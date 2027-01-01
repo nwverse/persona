@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,7 +35,7 @@ func dispatchOrderHarness(t *testing.T, state string) (*dispatchPolicyHarness, *
 	for part := range strings.SplitSeq(state, "+") {
 		switch part {
 		case "deleted":
-			mustDo(t, st.PutSetting(ctx, deletedConversationsKey, map[string]deletedConversation{runtimeListID("server", self): {}}))
+			mustDo(t, st.PutSetting(ctx, deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("server", self): {}}))
 			d.s.refreshDurableConversationDeletion(ctx, "server", self, deletedConversation{})
 		case "hidden":
 			deny, _ := json.Marshal(moduleTools)

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/netproxy"
 )
 
@@ -24,7 +25,7 @@ func (h *Hub) sourceOf(r *http.Request) source {
 	if f, ok := forwardedOf(r); ok { // a member passed it on, having judged it (peer_http.go)
 		return f.src
 	}
-	if fromPublicProxy(r) || hasForwardingHeaders(r) {
+	if fromPublicProxy(r) || httpauth.HasForwardingHeaders(r) {
 		return sourcePublic
 	}
 	return h.connectionSource(r)
@@ -71,19 +72,10 @@ func (h *Hub) connectionSource(r *http.Request) source {
 	return sourcePublic
 }
 
-func hasForwardingHeaders(r *http.Request) bool {
-	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Real-Ip", "Via", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server", "X-Forwarded-Prefix"} {
-		if len(r.Header.Values(name)) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // httpProxyTransport preserves the existing local HTTPS-termination path without granting local credentials.
 // Headers from an internet peer never permit plaintext; PROXY-protocol public listeners keep their TLS policy.
 func (h *Hub) httpProxyTransport(r *http.Request) bool {
-	if fromPublicProxy(r) || !hasForwardingHeaders(r) {
+	if fromPublicProxy(r) || !httpauth.HasForwardingHeaders(r) {
 		return false
 	}
 	s := h.connectionSource(r)

@@ -88,7 +88,7 @@ func TestOrcaRefusesADirectoryItCannotType(t *testing.T) {
 	}
 	wantPrefix := "cd -- " + shellQuote(dir) + " && echo hello"
 	if runtime.GOOS == "windows" {
-		wantPrefix = (&testLocal{}).DirectoryCommand(dir, "echo hello")
+		wantPrefix = windowsDirectoryCommand(dir, "echo hello")
 	}
 	if w := fake.Writes(); len(w) != 1 || !strings.HasPrefix(w[0].Text, wantPrefix) {
 		t.Errorf("typed %v, want prefix %q", w, wantPrefix)
@@ -99,7 +99,8 @@ func TestOrcaRunSingleUseGrant(t *testing.T) {
 	fake := orcarttest.New(t)
 	fake.SetWorktrees(orcarttest.Worktree("wt-1", "/tmp/repo", "refs/heads/main"))
 	c := &orcart.Client{MetaPath: fake.MetaPath}
-	h := New(c, &testLocal{})
+	local := &testLocal{}
+	h := New(c, local, local)
 
 	created, err := h.CreateSpace(context.Background(), "/tmp/repo", "tab1")
 	if err != nil {
@@ -228,7 +229,8 @@ func TestOrcaRegisterableSeesThroughLinks(t *testing.T) {
 }
 
 func TestOrcaExplicitWorkspaceDoesNotFallBackToAnotherWorkspace(t *testing.T) {
-	h := New(nil, &testLocal{})
+	local := &testLocal{}
+	h := New(nil, local, local)
 	trees := []orcart.Worktree{{WorktreeID: "first", Path: "/work/shared"}, {WorktreeID: "chosen", Path: "/work/shared"}}
 	got, err := h.resolveWorktree(t.Context(), trees, "chosen", "/work/shared/sub")
 	if err != nil || got.WorktreeID != "chosen" {
@@ -242,7 +244,8 @@ func TestOrcaExplicitWorkspaceDoesNotFallBackToAnotherWorkspace(t *testing.T) {
 }
 
 func TestOrcaCdLine(t *testing.T) {
-	h := New(nil, &testLocal{})
+	local := &testLocal{}
+	h := New(nil, local, local)
 	root := t.TempDir()
 	for _, tc := range []struct{ cwd, want string }{
 		{root, ""},
@@ -272,7 +275,7 @@ func TestOrcaLaunchShellNormalizesWindowsPowerShell(t *testing.T) {
 			fake := orcarttest.New(t)
 			fake.SetWorktrees(orcarttest.Worktree("wt-1", root, "refs/heads/main"))
 			local := &testLocal{windowsShell: ps, windowsShellSet: true}
-			h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
+			h := New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 			h.goos = "windows"
 
 			opens := []struct {
@@ -326,7 +329,7 @@ func TestOrcaLaunchShellNormalizesWindowsPowerShell(t *testing.T) {
 			fake := orcarttest.New(t)
 			fake.SetWorktrees(orcarttest.Worktree("wt-1", root, "refs/heads/main"))
 			local := &testLocal{windowsShell: bad.ps, windowsShellSet: true, windowsShellErr: bad.err}
-			h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
+			h := New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 			h.goos = "windows"
 
 			created, err := h.CreateSpace(ctx, root, "tab")
@@ -343,7 +346,8 @@ func TestOrcaLaunchShellNormalizesWindowsPowerShell(t *testing.T) {
 		fake := orcarttest.New(t)
 		fake.SetStatus(map[string]any{"capabilities": []string{"terminal.prompt-delivery.v1"}})
 		fake.SetWorktrees(orcarttest.Worktree("wt-1", root, "refs/heads/main"))
-		h := New(&orcart.Client{MetaPath: fake.MetaPath}, &testLocal{})
+		local := &testLocal{}
+		h := New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 		h.goos = "windows"
 
 		created, err := h.CreateSpace(ctx, root, "tab")
@@ -358,7 +362,8 @@ func TestOrcaLaunchShellNormalizesWindowsPowerShell(t *testing.T) {
 	t.Run("unix-omits-shell", func(t *testing.T) {
 		fake := orcarttest.New(t)
 		fake.SetWorktrees(orcarttest.Worktree("wt-1", root, "refs/heads/main"))
-		h := New(&orcart.Client{MetaPath: fake.MetaPath}, &testLocal{})
+		local := &testLocal{}
+		h := New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 		h.goos = "linux"
 
 		created, err := h.CreateSpace(ctx, root, "tab")
@@ -372,4 +377,13 @@ func TestOrcaLaunchShellNormalizesWindowsPowerShell(t *testing.T) {
 			t.Fatalf("created.Shell = %q, want empty", created.Shell)
 		}
 	})
+}
+
+func TestWindowsDirectoryCommandEscapesUnicodeQuotes(t *testing.T) {
+	dir := `C:\work\it's ‘a’ ‚b‛`
+	got := windowsDirectoryCommand(dir, "claude")
+	want := `Set-Location -LiteralPath 'C:\work\it''s ‘‘a’’ ‚‚b‛‛'; claude`
+	if got != want {
+		t.Fatalf("windowsDirectoryCommand(%q) = %q, want %q", dir, got, want)
+	}
 }

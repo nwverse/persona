@@ -27,9 +27,9 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	if pr := principalOf(r.Context()); pr.Role == roleExtension { // extension_modes.go
-		if why := h.extensionModeRefused(pr, m.cfg.ID, r.PathValue("sid"), p); why != "" {
+		if why := h.modeAccess().ExtensionModeRefused(pr.facts(), m.cfg.ID, r.PathValue("sid"), p); why != "" {
 			mode, _ := p["permission_mode"].(string)
-			h.refuseExtensionMode(w, r, pr, m.cfg.ID, r.PathValue("sid"), mode, why)
+			h.modeAccess().RefuseExtensionMode(w, r, pr.facts(), m.cfg.ID, r.PathValue("sid"), mode, why)
 			return
 		}
 	}
@@ -39,7 +39,7 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 			return
 		}
 	}
-	if restrictedAgentData(r) && !h.publicSessionForControl(m, r.PathValue("sid")) {
+	if principalOf(r.Context()).facts().Restricted() && !h.privateSessions().CanControl(m, r.PathValue("sid")) {
 		writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 		return
 	}

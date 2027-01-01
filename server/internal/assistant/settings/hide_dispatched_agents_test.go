@@ -35,8 +35,8 @@ func TestHideDispatchedAgentsSettingGetSetAndCatalog(t *testing.T) {
 	if CardTitleKeys[HideDispatchedAgentsKey] != "title_hide_dispatched_agents" {
 		t.Fatalf("CardTitleKeys[%q] = %q", HideDispatchedAgentsKey, CardTitleKeys[HideDispatchedAgentsKey])
 	}
-	if ReversibleSettingAutoApproved(HideDispatchedAgentsKey) || InternalFleetAutoApproved(HideDispatchedAgentsKey) {
-		t.Fatalf("the assistant may change %s without asking", HideDispatchedAgentsKey)
+	if !ReversibleSettingAutoApproved(HideDispatchedAgentsKey) {
+		t.Fatalf("%s must be a directly applied reversible display setting", HideDispatchedAgentsKey)
 	}
 	if IsTemplateExcluded(HideDispatchedAgentsKey) {
 		t.Fatalf("a template the owner applies may no longer carry %s", HideDispatchedAgentsKey)
@@ -89,5 +89,61 @@ func TestHideDispatchedAgentsSettingGetSetAndCatalog(t *testing.T) {
 	got, err = get(t.Context())
 	if err != nil || got != "false" {
 		t.Fatalf("get after false = %q, %v", got, err)
+	}
+}
+
+// hideAgentChange is the generic setter's adapted change in these tests.
+type hideAgentChange struct {
+	summary  string
+	cardText func(i18n.Lang) string
+	apply    func(context.Context) (string, error)
+}
+
+func hideAgentAdapt(summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error) (*hideAgentChange, error) {
+	if err != nil {
+		return nil, err
+	}
+	return &hideAgentChange{summary: summary, cardText: cardText, apply: apply}, nil
+}
+
+// The display preference is applied directly and carries a restore call with the previous value, so the decision
+// history can undo the change without an owner approval card.
+func TestHideDispatchedAgentsReversalCarriesPreviousValue(t *testing.T) {
+	prefs := &fakeHideDispatchedStore{on: true}
+	raw, _ := json.Marshal(false)
+
+	before, after, restoreArgs, ok := HideDispatchedAgentsReversal(t.Context(), func() *fakeHideDispatchedStore { return prefs }, raw)
+	if !ok || before != true || after != false {
+		t.Fatalf("reversal = (%v,%v,ok=%v), want true -> false", before, after, ok)
+	}
+	var restore struct {
+		Action string `json:"action"`
+		Key    string `json:"key"`
+		Value  bool   `json:"value"`
+	}
+	if err := json.Unmarshal(restoreArgs, &restore); err != nil {
+		t.Fatalf("restore args: %v (%s)", err, restoreArgs)
+	}
+	if restore.Action != "set" || restore.Key != HideDispatchedAgentsKey || restore.Value != true {
+		t.Fatalf("restore args = %+v, want the previous value true", restore)
+	}
+
+	// Applying the setter's own closure flips the store, and the same value then needs no reversal.
+	set := HideDispatchedAgentsSet(func() *fakeHideDispatchedStore { return prefs }, hideAgentAdapt)
+	ch, err := set(t.Context(), raw)
+	if err != nil || ch.apply == nil {
+		t.Fatalf("set false: %+v %v", ch, err)
+	}
+	if _, err := ch.apply(t.Context()); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if prefs.on {
+		t.Fatalf("store value after apply = %v, want false", prefs.on)
+	}
+	if _, _, _, ok := HideDispatchedAgentsReversal(t.Context(), func() *fakeHideDispatchedStore { return prefs }, raw); ok {
+		t.Fatal("applying the same value again must not need a reversal record")
+	}
+	if _, _, _, ok := HideDispatchedAgentsReversal(t.Context(), func() *fakeHideDispatchedStore { return prefs }, json.RawMessage(`"yes"`)); ok {
+		t.Fatal("an invalid value must not produce a reversal")
 	}
 }

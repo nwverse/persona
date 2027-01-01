@@ -26,6 +26,7 @@ type viewInput struct {
 
 	State, Progress, Error string
 	Busy                   []BusyItem
+	WaitingAfterBackup     bool
 	Attempt                bool
 	Cancelling             bool
 	LastCheck              time.Time
@@ -66,7 +67,7 @@ type ViewInput = viewInput
 func BuildStatusView(in ViewInput) StatusView {
 	selfUpdates, source := in.SelfUpdates, in.Source
 	v := StatusView{SupportsPreview: true, Version: in.Version, Build: in.Build.Number, Channel: in.Build.Channel, CanUpdate: selfUpdates,
-		CanCancel: in.Attempt, Cancelling: in.Cancelling,
+		CanCancel: in.Attempt, Cancelling: in.Cancelling, WaitingAfterBackup: in.WaitingAfterBackup,
 		State: in.State, Progress: in.Progress, Busy: in.Busy, Error: in.Error,
 		Auto:       in.Settings.auto() && selfUpdates,
 		AutoNotice: selfUpdates && !in.Settings.AutoNoticeSeen, HideUpdateNotice: in.Settings.HideUpdateNotice, Confirmed: in.Confirmed,

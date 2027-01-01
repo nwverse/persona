@@ -35,12 +35,6 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		return "", err
 	}
 	machine = s.canonical(machine)
-	// A read-only collaboration role confines the child even when the parent session is writable: no explicit
-	// permission is part of a task_spawn, so the role's contract settles it to Plan instead of failing the handoff.
-	roleReadonly := false
-	if _, roleTier, found, err := s.models().RolePolicy(ctx, a.Tier); err == nil && found && roleTier.Readonly {
-		roleReadonly = true
-	}
 	t, ok := s.spawnTask(ctx, machine, session)
 	if !ok {
 		return "", errors.New("task_spawn requires an active Agent on an open supervised task; ask your supervisor to assign one")
@@ -51,7 +45,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		return "", fmt.Errorf("task_spawn is limited to one supervised handoff layer: you are a spawned child of task %s (%s); do this part of the work here, with your own in-session subagents if it splits, or report to your supervisor (report_to_supervisor) if another supervised task is needed. Nothing was started", t.ID, t.Title)
 	}
 	// Resolve the current assignment once: its prompt is the verbatim-copy baseline, and it also supplies the
-	// permission/model when this caller is that assignment's own Agent. No bound plan (including an ambiguous
+	// model when this caller is that assignment's own Agent. No bound plan (including an ambiguous
 	// binding) falls back to Todo.Notes per #11999; a real plan read failure fails closed instead of comparing
 	// against stale text.
 	plan, planIndex, planErr := s.currentPlanAssignment(ctx, t)
@@ -71,7 +65,6 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if !ok || parent.Assistant || parent.Cwd == "" || parent.Launcher == "" {
 		return "", errors.New("Persona cannot verify this Agent's directory and launcher; ask your supervisor, nothing was started")
 	}
-	ceiling, source := s.callerCapabilityCeiling(ctx, machine, session)
 	assigned := false
 	for _, agent := range t.Agents {
 		if agent.MachineID == machine && agent.SessionID == session && agent.Active() &&
@@ -83,14 +76,12 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if assigned && planErr == nil && planIndex >= 0 && planIndex < len(plan.Tasks) && plan.Tasks[planIndex].Machine == machine {
 		assignment = &plan.Tasks[planIndex]
 	}
-	if roleReadonly {
-		ceiling = "readonly"
+	draft := assistantwire.LaunchDraftInput{Machine: machine, Workdir: parent.Cwd, Todo: t.ID, Preset: a.Tier}
+	caller, bc, err := s.deriveLaunch(ctx, machine, session, "task_spawn", args, &draft)
+	if err != nil {
+		return "", fmt.Errorf("task_spawn: %w; nothing was started", err)
 	}
-	assignedMode := ""
-	if assignment != nil {
-		assignedMode = firstNonEmpty(assignment.StartPermission, assignment.Permission)
-	}
-	mode := dispatchcap.SpawnMode(ceiling, parent.PermissionMode, assignedMode)
+	mode := draft.LegacyPermissionMode
 	project := t.Project
 	if project == "" {
 		if _, d, ok := s.directionForTodo(ctx, t); ok {
@@ -114,15 +105,11 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if launcherDefault {
 		parentDefaults.Model = ""
 	}
-	caller := assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: source, ParentMachine: machine, ParentSession: session, Outbound: "allowed"}
 	child := PlanTask{TodoID: t.ID, Project: project, Supervisor: t.Supervision.Supervisor,
 		Title: a.Title, Prompt: a.Prompt, Machine: machine, Cwd: parent.Cwd,
 		Launcher: parent.Launcher, Model: parentDefaults.Model, Effort: parent.Effort,
-		Permission: mode, Readonly: mode == "plan", preservePermission: true, spawnedSubagent: true,
-		LauncherDefaultModel: launcherDefault, BoundaryConstraints: s.sessionBoundaryConstraints(ctx, machine, session)}
-	if roleReadonly {
-		child.Capability = "readonly"
-	}
+		Permission: mode, Capability: draft.Capability, Readonly: draft.ReadonlyWork, MachinePolicy: machineFixed, Workspace: &TaskWorkspace{Mode: workspaceNone}, preservePermission: true, spawnedSubagent: true,
+		LauncherDefaultModel: launcherDefault, BoundaryConstraints: bc}
 	child.DelegatedReadScopes, err = readAccess(s).Grant(ctx, machine, session, false, a.ReadScopes.Raw())
 	if err != nil {
 		return "", err
@@ -143,7 +130,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		}
 		child.Effort, child.Speed = firstNonEmpty(a.Effort, child.Effort), a.Speed
 	} else if resolved, _, rerr := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-		Draft:   assistantwire.LaunchDraftInput{Machine: machine, Workdir: parent.Cwd, Todo: t.ID, LegacyPermissionMode: mode, ReadonlyWork: mode == "plan"},
+		Draft:   draft,
 		DraftFn: launchadapt.DraftFromTaskSpawn, SpaceDefaults: &parentDefaults,
 		FailClosedReadonly: true, Caller: caller, SkipModelDefaults: launcherDefault,
 	}); rerr == nil {
@@ -182,11 +169,6 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		return "", fmt.Errorf("child %s/%s was not linked: %w; stop result: %v; tell your supervisor", mid, sid, err, stopErr)
 	}
 	s.recordSubagentLink(mid, sid, machine, session, proto.SubagentOriginSpawned)
-	if override && child.Resolved != nil {
-		s.recordCustodyResolvedLaunch(startCtx, mid, sid, *child.Resolved, launchCustodyMeta{
-			ParentMachine: machine, ParentSession: session, Origin: proto.SubagentOriginSpawned, TodoID: t.ID,
-		})
-	}
 	if s.fleetOn() {
 		go s.publishSessions(mid)
 	}
@@ -196,8 +178,9 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	}
 	receipt := map[string]any{"machine_id": mid, "session_id": sid, "todo_id": t.ID,
 		"supervisor": t.Supervision.Supervisor, "parent": machine + "/" + session}
-	if override && child.Resolved != nil {
+	if child.Resolved != nil {
 		receipt["launch"] = child.Resolved
+		receipt["permissions"] = dispatchcap.LaunchReceipt(*child.Resolved, child.NativePermission)
 	}
 	out, _ := json.Marshal(receipt)
 	return string(out), nil

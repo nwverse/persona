@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
@@ -108,7 +109,7 @@ func (c *client) osName() string {
 // admission-constrained roles as admitClient; link/peer/extension keep their own negotiation.
 // Direct unit callers have no live connection (c.conn == nil) and keep normal metadata handling.
 func (h *Hub) helloProtocolRejection(c *client, meta clientMeta) (string, error) {
-	if c.conn == nil || compat.ProtocolExemptRole(c.role) {
+	if !httpauth.Socket(c.role).CheckHello(c.conn != nil) {
 		return "", nil
 	}
 	build := compat.ParseClientBuild(buildText(meta.Build))
@@ -178,7 +179,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 		return
 	}
 	c.canonicalContracts.Store(msg.features[compat.Feature])
-	if c.role != roleReadOnly && c.role != roleScoped && msg.features["ws_notify"] {
+	if httpauth.Socket(c.role).Notify() && msg.features["ws_notify"] {
 		msg.notifyHold = pushburst.NewHelloBuffer(notifyRingMax)
 	}
 	c.meta = msg.clientMeta
@@ -198,23 +199,23 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	}
 	// The initial snapshot can precede client_hello. Refresh only affected
 	// lists on a locale change, after releasing the client and hub locks.
-	if lang := c.lang(); lang != wasLang && !c.listMode && (c.role == roleFull || c.role == roleReadOnly) {
+	if lang := c.lang(); lang != wasLang && !c.listMode && httpauth.Socket(c.role).RefreshLocale() {
 		for _, m := range h.reg().MachinesNow() {
 			if sessioncache.AttentionChanged(m.keptSessions(), wasLang, lang) {
 				h.snapshotSessions(c, m)
 			}
 		}
 	}
-	if c.role != roleReadOnly {
+	if !httpauth.Socket(c.role).ReadOnly() {
 		// Last, after the cards it can now answer: the notify events kept while it had no ws_notify socket (notifyring.go).
 		defer h.replayNotifyRing(c, ring, msg.features)
 		go h.fleetClientsChanged() // its features (elicitation) count now (fleet_link.go)
 		h.noteClientApp(c)         // its version, for the assistant (client_apps.go)
-		if c.role == roleFull && c.hub != nil {
+		if httpauth.Socket(c.role).Full() && c.hub != nil {
 			// Only this device changing its language changes the user's (locale.go); an invalid one changes nothing.
 			c.hub.noteUserLang(deviceLangKey(c, msg.clientMeta), i18n.Lang(msg.Locale))
 		}
-		if c.role == roleFull && wasLang != c.lang() {
+		if httpauth.Socket(c.role).Full() && wasLang != c.lang() {
 			c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.reg().MachineList())))
 		}
 		if !wasElicitation && c.has("elicitation") {

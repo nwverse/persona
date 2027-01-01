@@ -59,13 +59,15 @@ func (s *Service) checkRolePipelineMachine(ctx context.Context, t PlanTask, mach
 			return err
 		}
 	}
-	return s.checkRolePipelineStages(ctx, t, pipe.Stages, machine, checkPresence, allowOffline)
+	return s.checkRolePipelineStages(ctx, t, pipe, machine, checkPresence, allowOffline)
 }
-func (s *Service) checkRolePipelineStages(ctx context.Context, t PlanTask, stages []assistantwire.RolePipelineStage, machine string, checkPresence, allowOffline bool) error {
+func (s *Service) checkRolePipelineStages(ctx context.Context, t PlanTask, p *assistantwire.RolePipeline, machine string, checkPresence, allowOffline bool) error {
 	if m, ok := s.machineByName(ctx, machine); ok {
 		machine = m.ID
 	}
-	return s.models().PipelineStageCompatibility(ctx, s.planTaskLaunchReq(ctx, &t), stages, machine, checkPresence, allowOffline)
+	req := s.planTaskLaunchReq(ctx, &t)
+	req.Draft.PipelineReview = rolepipeline.MayReviewOnInstructions(p) && s.trustsTaskReviews(ctx, &t)
+	return s.models().PipelineStageCompatibility(ctx, req, p.Stages, machine, checkPresence, allowOffline)
 }
 func (s *Service) dispatchRolePipelineForTodo(ctx context.Context, todoID string) {
 	if p, err := s.loadRolePipeline(ctx, todoID); s.rolePipelineOn(ctx) && err == nil && p != nil {
@@ -390,13 +392,14 @@ func (s *Service) bindRoleStageSession(ctx context.Context, todoID string, sessi
 func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire.LaunchDraftInput, confirmed *PlanTask) (assistantwire.ResolvedLaunchWire, *models.TierPick, error) {
 	ctx = s.withVisitorOrigin(ctx, t.Origin)
 	ceiling, source := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, t.Origin, ""), t.Origin, true)
+	d.PipelineReview = d.PipelineReview && s.trustsReviews(ctx, t.Origin, t.InboxItem, rolepipeline.Starting(ctx))
 	var fit models.StartAgent
 	resolved, pick, err := s.models().ResolveTaskPlacement(ctx, models.LaunchResolveReq{OutAgent: &fit, Draft: d, DraftFn: launchadapt.DraftFromTaskPlan, TaskDispatch: true, EntryPoint: "task_plan", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: source, Outbound: "allowed"}})
 	if err != nil {
 		return resolved, nil, err
 	}
-	if d.ReadonlyWork { // its message says so; a role that is only limited to plan is not told, so nothing loosens it
-		resolved = resolved.WithReadonlyMode(s.followupReadonlyMode(ctx, t))
+	if d.ReadonlyWork {
+		resolved = rolepipeline.TaskReadonlyMode(resolved, func() bool { return s.ownerApprovedTodo(ctx, t) }, func() string { return "" })
 	}
 	tp := agentdelivery.CopyOrZero(pick)
 	if err := rolepipeline.CheckResolvedWorker(d, &resolved, fit.SupportsPermissionMode, permconfirm.ErrExecutionPermissionChanged, func() error {
@@ -822,9 +825,9 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo, sta
 		for _, a := range t.Agents {
 			fn(a.MachineID, a.SessionID)
 		}
-	}, err == nil && clear && (p == nil || planInForce(t, p)), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
+	}, err == nil && clear && (p == nil || planInForce(t, p) || (p.State == planStarted && at >= 0 && permconfirm.ValidateReplacementOwner(p.Conversation, t.Origin, pt.Supervisor, supervisorOf(t), func() string { lead, _ := s.defaultPlanSupervisor(ctx, p.Conversation, pt.Parent); return lead }) == nil)), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
 		s.settings(ctx).Permissions.Tier(), ceiling,
-		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin) != (callerRestrictions{}), role, tiers)
+		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin, true) != (callerRestrictions{}), role, tiers)
 }
 
 func (s *Service) roleLinks(todoID string) *roleLinkHost {

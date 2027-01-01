@@ -256,7 +256,7 @@ func TestMachineRelayRevokedAfterAuthentication(t *testing.T) {
 			api := previewTestMux(h)
 			h.portRoutes(api)
 			authed, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			srv := httptest.NewServer(h.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(h.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(ended)
 				close(authed)
 				select {

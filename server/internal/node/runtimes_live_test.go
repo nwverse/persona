@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -77,14 +78,11 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	n, _ := testNode(t)
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	host := &RuntimeHost{reg: n.runtimes, logger: log.New(io.Discard, "", 0)}
 	host.hub.Bind(n)
 
-	h := n.runtimes.add(nil)
-	h.ready = true
-	h.hello.Runtime, h.hello.Agent = "agy", "agy"
-	saidHello(h)
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "agy", Agent: "agy"})
 
 	sendSessions := func(rows ...proto.Session) {
 		b, _ := json.Marshal(map[string]any{"sessions": rows})
@@ -107,8 +105,8 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	}
 
 	// Watch both sessions, but agy-2 is idle so only agy-1 may forward.
-	n.runtimes.watches.Load().Watch(h.serial, "agy-1", 0, "", context.Background())
-	n.runtimes.watches.Load().Watch(h.serial, "agy-2", 0, "", context.Background())
+	n.runtimes.Book().Watch(h.Serial(), "agy-1", 0, "", context.Background())
+	n.runtimes.Book().Watch(h.Serial(), "agy-2", 0, "", context.Background())
 
 	sendLive("agy-2", map[string]any{"verb": "Thinking", "tokens_down": 10, "at": "2026-12-02T07:00:01.250Z"})
 	sendLive("agy-foreign", map[string]any{"verb": "Thinking", "tokens_down": 10, "at": "2026-12-02T07:00:01.250Z"})
@@ -228,10 +226,10 @@ func TestRuntimeLiveCleanupOnUnwatchDisconnectAndHelloFeature(t *testing.T) {
 	}
 	// Wait until the server peer processes runtime.sessions and records ownership.
 	deadline := time.Now().Add(2 * time.Second)
-	for n.runtimes.ownerOf("agy2-a") == nil && time.Now().Before(deadline) {
+	for n.runtimes.OwnerOf("agy2-a") == nil && time.Now().Before(deadline) {
 		runtime.Gosched()
 	}
-	h := n.runtimes.ownerOf("agy2-a")
+	h := n.runtimes.OwnerOf("agy2-a")
 	if h == nil {
 		t.Fatal("runtime did not register agy2-a")
 	}
@@ -298,15 +296,13 @@ func TestRuntimeLiveDoesNotOverrideClaudePane(t *testing.T) {
 	seedAgents(t, n, f, workingClaude())
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	host := &RuntimeHost{reg: n.runtimes, logger: log.New(io.Discard, "", 0)}
 	host.hub.Bind(n)
-	h := n.runtimes.add(nil)
-	h.ready = true
-	h.hello.Runtime = "ext"
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "ext"})
 	b, _ := json.Marshal(map[string]any{"sessions": []proto.Session{{SessionID: sidA, Agent: "claude", Status: proto.StatusWorking}}})
 	host.event(h, "runtime.sessions", b)
-	n.runtimes.watches.Load().Watch(h.serial, sidA, 0, "", context.Background())
+	n.runtimes.Book().Watch(h.Serial(), sidA, 0, "", context.Background())
 
 	lb, _ := json.Marshal(map[string]any{"session_id": sidA, "live": map[string]any{"verb": "Fake", "tokens_down": 123, "at": "2026-12-02T07:00:01.500Z"}})
 	host.event(h, "session.live", lb)

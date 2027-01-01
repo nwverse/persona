@@ -681,7 +681,7 @@ func TestScheduledRunEndTellsTheSetupBlock(t *testing.T) {
 			st := ruleStore{&memStore{}}
 			s := New(Options{Hub: f, Logf: testLogf(t), Store: func() Store { return st }})
 			s.schedule().SetTurnPoll(time.Second)
-			s.runRetry = time.Hour
+			s.schedule().SchedState().RunRetry = time.Hour
 			task := schedule.Task{ID: "morning", Title: "Morning", Prompt: "Brief me", Repeat: schedule.RepeatDaily, Time: "08:00", Enabled: true,
 				MachineID: "server", Facts: true}
 			setTasks(s, task)

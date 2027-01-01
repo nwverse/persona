@@ -53,5 +53,19 @@
   "no_match": "「{query}」を含むサイトはありません。",
   "clear_sites_title_one": "{count}サイトのログインを削除しますか？",
   "clear_sites_title_other": "{count}サイトのログインを削除しますか？",
-  "clear_sites_body": "このMacのego liteでこれらのサイトからログアウトします。ご自身のegoでのログインも同様です。"
+  "clear_sites_body": "このMacのego liteでこれらのサイトからログアウトします。ご自身のegoでのログインも同様です。",
+  "profile_label": "ブラウザーのプロファイル",
+  "profile_default": "既定のアシスタントブラウザー",
+  "profile_remote_strict": "リモートブラウザー — 標準",
+  "profile_remote_private_allowed": "リモートブラウザー — プライベートネットワーク",
+  "remote_hint_strict": "リモートのページ用の独立したブラウザーです。ローカルネットワーク内のサイトはブロックされます。",
+  "remote_hint_private": "リモートのページ用の独立したブラウザーです。ローカルネットワーク内のサイトも許可されます。",
+  "offline_remote": "表示・インポートするにはこのコンピューターがオンラインである必要があります。",
+  "empty_remote": "このブラウザーでログインしているサイトはまだありません。別のコンピューターやブラウザーから書き出したCookieファイルをインポートするとログインできます。",
+  "import_note_remote": "このコンピューターで選択中のブラウザーに取り込まれます。不要になったらここで削除してください。",
+  "privacy_remote": "サイトと件数だけを表示し、Cookieの内容は表示しません。インポートしたファイルはこのページ内で解析され、チェックしたサイトだけが Persona サーバー経由でこのコンピューターに直接送られます。Persona サーバーには保存されず、アシスタントは閲覧もエクスポートもできません。",
+  "clear_site_body_remote": "このコンピューターで選択中のブラウザーからこのサイトをログアウトします。ご自身のブラウザーには影響しません。",
+  "clear_sites_body_remote": "このコンピューターで選択中のブラウザーからこれらのサイトをログアウトします。ご自身のブラウザーには影響しません。",
+  "layout_item_preview_signins": "プレビューのサインイン",
+  "layout_item_preview_signins_desc": "リモート URL プレビューからこのコンピュータのブラウザーのサインインを開きます。"
 }

@@ -12,6 +12,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"strings"
 	"time"
 )
@@ -379,7 +380,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return s.showPrivateCard(ix)
 	}
 	// A private internal ask_user cannot go to a supervisor or fall through as an untagged category-0 owner push.
-	if ix.Private && ix.ToolName == "ask_user" && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
+	if ix.Private && toolcaps.ForQuestion(ix.ToolName).Ask() && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": cardAskUser, "reason": "private_turn"})
 		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_private_unavailable"}, false)
 		return true
@@ -524,7 +525,7 @@ func (s *Service) internalAgentReviewExpected(ctx context.Context, ix proto.Inte
 
 // managerOwnedQuestion identifies manager work/review/tool-loop question cards that keep the owner lifecycle without a reviewer.
 func managerOwnedQuestion(ix proto.Interaction) bool {
-	return cardpolicy.ManagerOwnedQuestion(string(ix.Kind), ix.ToolName)
+	return cardpolicy.ManagerOwnedQuestion(string(ix.Kind), toolcaps.ForQuestion(ix.ToolName))
 }
 
 // unroutedInternalAgentCard reports a non-six-class Agent card that must not fall back to an owner push when its route is unavailable.

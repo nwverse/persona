@@ -52,7 +52,7 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 
 	n.dir = dir
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	resetCodexPool(n)
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")})
 

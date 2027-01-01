@@ -174,13 +174,14 @@ nonisolated struct CompactFloatingChromeState: Equatable, Sendable {
         connection != .online
     }
 
-    /// Pure gating helper for the compact floating top-bar Files shortcut: requires workspace files
-    /// capability and an effective header visibility of `.pinned` (`.more` stays in More; `.hidden` stays hidden).
-    static func showsCompactFilesShortcut(
-        hasFilesPane: Bool,
+    /// Pure gating helper for the compact floating top-bar / folded-rail Session Info shortcut on Agent chats:
+    /// appears when online and the `.overview` header placement is `.pinned` (its iPhone default); `.more`
+    /// keeps Session Overview inside `•••` More and `.hidden` omits it from both.
+    @MainActor static func showsCompactOverviewShortcut(
+        connection: ConnectionStatus.Phase,
         placements: AppleShellPlacements
     ) -> Bool {
-        hasFilesPane && placements.effectiveHeaderVisibility(.files) == .pinned
+        connection == .online && placements.effectiveHeaderVisibility(.overview) == .pinned
     }
 
     /// Pure gating helper for the compact floating bottom-capsule Terminal shortcut: requires an Agent
@@ -478,7 +479,7 @@ struct CompactFloatingTopChrome<Primary: View, Actions: View>: View {
 
 /// Vertical Liquid Glass control rail rendered on iPhone Duo's folded cover screen under `CompactFloatingChrome`.
 /// Aligned to `TabSwitchLayout.systemBarTop(windowWidth:)` and `TabSwitchLayout.sideColumn(inset:)` so the primary
-/// menu button (`≡` / Back) and secondary action group (`...`, offline status, Files) sit directly beneath the
+/// menu button (`≡` / Back) and secondary action group (`...`, offline status, Session Info) sit directly beneath the
 /// Dynamic Island + clock/battery ring and morph smoothly in place into `DuoFoldedCodexRailOverlay` via
 /// `ShellRailDrawerFade`.
 struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
@@ -530,8 +531,6 @@ struct CompactFloatingFoldedRail<Primary: View, Actions: View>: View {
         .scaledFrame(minWidth: Theme.Shell.systemBarItem, minHeight: Theme.Shell.systemBarItem)
         .surface(interactive: true, in: .capsule)
         .overlay(Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
-        .compositingGroup()
-        .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
     }
 }
 
@@ -601,58 +600,43 @@ struct CompactFloatingWaitingDot: View {
     }
 }
 
-/// Offline-only connection status indicator for `CompactFloatingTopCapsule`.
-/// Renders nothing when online so the top-left capsule stays uncluttered; when offline or reconnecting,
-/// shows a caution offline icon that opens connection details.
+/// Connection status & optional Session Info control for `CompactFloatingTopCapsule` and `CompactFloatingFoldedRail`.
+/// Shows a caution offline icon (opening Connection Details) whenever `connection != .online`; when online and
+/// `showsOverview` is true (Agent chats with `.overview` pinned), renders a plain `Theme.Icon.info` button opening
+/// `SessionOverviewSheet`, matching `ChatView.infoTitleButton`.
 struct CompactFloatingOfflineStatus: View {
     @Environment(AppModel.self) private var model
     let connection: ConnectionStatus.Phase
     var id: String = "compact-floating-connection"
+    var showsOverview: Bool = false
+    var overviewID: String = "chat-top-info"
+    var onOverview: (() -> Void)? = nil
     let action: () -> Void
 
     var body: some View {
-        if CompactFloatingChromeState.showsOfflineConnectionButton(connection: connection) {
+        let isOffline = CompactFloatingChromeState.showsOfflineConnectionButton(connection: connection)
+        if isOffline || (showsOverview && onOverview != nil) {
             Button {
                 Haptics.tap()
-                action()
+                if isOffline {
+                    action()
+                } else {
+                    onOverview?()
+                }
             } label: {
                 CompactFloatingTopIconLabel(
-                    symbol: Theme.Icon.offline,
-                    tint: Theme.caution,
-                    font: Theme.Font.captionStrong
+                    symbol: isOffline ? Theme.Icon.offline : Theme.Icon.info,
+                    tint: isOffline ? Theme.caution : .primary,
+                    font: isOffline ? Theme.Font.captionStrong : Theme.Font.secondaryMedium
                 )
             }
             .chromeCircleControl(
-                label: ConnectionLabel.text(connection, hubRestarting: model.hubUpdate?.restarting == true),
-                id: id
+                label: isOffline
+                    ? ConnectionLabel.text(connection, hubRestarting: model.hubUpdate?.restarting == true)
+                    : String(localized: "Session Info"),
+                id: isOffline ? id : overviewID
             )
         }
-    }
-}
-
-/// Soft-tinted circular workspace shortcut button (e.g. Files on Agent chats) for the top-left capsule or folded rail.
-struct CompactFloatingTintedCircleButton: View {
-    @Environment(\.compactFloatingVerticalRail) private var verticalRail
-    let symbol: String
-    let label: String
-    var id: String
-    var tint: Color = Theme.accent
-    let action: () -> Void
-
-    var body: some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            if verticalRail {
-                ChromeCircleLabel(symbol: symbol, tint: tint, style: .tinted, metrics: .compactFloatingTinted)
-                    .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
-                    .contentShape(.circle)
-            } else {
-                ChromeCircleLabel(symbol: symbol, tint: tint, style: .tinted, metrics: .compactFloatingTinted)
-            }
-        }
-        .chromeCircleControl(label: label, id: id)
     }
 }
 

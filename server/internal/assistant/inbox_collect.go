@@ -190,7 +190,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		ctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		defer cancel()
 		policy := record.CompileReplyPolicy(inboxCfg.ReplyPolicy)
-		s.gateReplyPolicyQueue(ctx, policy, time.Time{}, ready...)
+		s.inbox.replyPolicy.GateQueue(ctx, policy, time.Time{}, ready...)
 		s.inbox.SaveWrites(ctx, b.escalateWithPolicy(time.Time{}, time.Now(), policy, ready...), "the recovered items' escalation")
 		if !b.handing.TryLock() {
 			return // an ordinary pass, or the next round, can start the selected queued work
@@ -427,7 +427,7 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 }
 
 func (s *Service) publishDeploymentSkip(ctx context.Context, f assistantwire.DeploymentFailure, now time.Time) (string, error) {
-	return inboxcontext.PublishDeploymentSkip(ctx, f, now, s.lang(ctx), inboxPostSource, s.publishSyntheticInbox)
+	return inboxcontext.PublishDeploymentSkip(ctx, f, now, s.lang(ctx), source.PostSource, s.publishSyntheticInbox)
 }
 
 func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, base string, thing connector.InboxThing) (bool, error) {
@@ -460,7 +460,7 @@ func (s *Service) translationAllowed(ctx context.Context, j source.Untranslated)
 	if !s.inbox.sources.StillShows(j) {
 		return false, nil
 	}
-	return s.inboxItemModelAllowed(ctx, j.ItemID())
+	return s.inboxAccess().IDAllowed(ctx, j.ItemID())
 }
 
 // translateInbox translates what needs it, in the background, one pass at a time.

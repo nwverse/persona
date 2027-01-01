@@ -80,6 +80,6 @@ func WriteAgyProfileStatus(home, id string, asJSON bool, out io.Writer) error {
 // withAgyProfileLaunchers replaces any native agy@ launchers with enabled
 // managed profiles, sorted by priority then id.
 func (n *Node) withAgyProfileLaunchers(list []proto.Launcher) []proto.Launcher {
-	inbox := n.runtimeSupportsInbox(n.runtimes.discoveredAgyAssistant())
-	return profile.WithLaunchers(n.home, list, n.runtimes.supportsEnforcedReadonly(agyAgent), inbox)
+	inbox := n.runtimeSupportsInbox(n.runtimes.DiscoveredAgyAssistant())
+	return profile.WithLaunchers(n.home, list, n.runtimes.SupportsEnforcedReadonly(agyAgent), inbox)
 }

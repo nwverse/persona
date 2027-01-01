@@ -193,6 +193,35 @@ import PersonaWire
         #expect(store.resolve([.agentsNeedsYou], in: [Self.hub: .manager("second")]) == .authoritative(.max))
     }
 
+    /// U8-UNKNOWN-NOT-ZERO: resolving one ID at a time keeps a ready required count available while an absent optional
+    /// ID such as `inbox_unread` stays unknown (unavailable, never 0); a combined read stays unavailable rather than
+    /// silently leaving the unknown ID out as zero.
+    @Test func perIdResolutionKeepsPresentRequiredCountsAvailable() throws {
+        var store = supportedStore()
+        store.receive(try message(count: 2), from: Self.hub)
+        let scope = [Self.hub: CountsViewStore.Scope.manager(Self.manager)]
+
+        #expect(store.resolve([.agentsNeedsYou], in: scope) == .authoritative(2))
+        #expect(store.resolve([.todosNeedsYou], in: scope) == .unavailable)
+        #expect(store.resolve([.inboxUnread], in: scope) == .unavailable)
+        #expect(store.resolve([.inboxAction], in: scope) == .unavailable)
+        // The combined total stays unavailable: an unknown ID is never folded in as 0.
+        #expect(store.resolve([.agentsNeedsYou, .inboxUnread], in: scope) == .unavailable)
+        #expect(store.resolve([.agentsNeedsYou, .todosNeedsYou], in: scope) == .unavailable)
+
+        // Zero is authoritative only when the view supplies it.
+        var zero = supportedStore()
+        zero.receive(try message(count: 0), from: Self.hub)
+        #expect(zero.resolve([.agentsNeedsYou], in: scope) == .authoritative(0))
+        #expect(zero.resolve([.inboxUnread], in: scope) == .unavailable)
+
+        // A legacy hub has no view at all: its ID stays unknown from the view and uses the legacy fallback path.
+        var legacy = CountsViewStore()
+        legacy.applyHello(features: ["managers"], for: Self.hub)
+        #expect(legacy.resolve([.agentsNeedsYou], in: scope) == .legacyHub)
+        #expect(legacy.resolve([.agentsNeedsYou, .inboxUnread], in: scope) == .legacyHub)
+    }
+
     private func read<T: Decodable>(_ name: String, as type: T.Type) throws -> T {
         try JSON.decoder.decode(type, from: Data(contentsOf: Self.fixture.appendingPathComponent(name)))
     }

@@ -26,69 +26,6 @@ func legacyUnionSetClassification(it *record.InboxItem, category, route string) 
 	replyPolicyTestSetReviewed(it, false)
 }
 
-func TestInboxReplyPolicyRoutes(t *testing.T) {
-	cfg := replyPolicyTestConfig()
-	cfg.Sources = []string{"lark"}
-	tests := []struct{ category, want string }{
-		{"personal_transaction", record.ReplyRouteOwnerOnly}, {"security_compliance", record.ReplyRouteOwnerOnly},
-		{"approval_permission", record.ReplyRouteOwnerOnly}, {"decision_delegation", record.ReplyRouteOwnerOnly},
-		{"technical_qa", record.ReplyRouteBot}, {"research", record.ReplyRouteBot}, {"alert_triage", record.ReplyRouteBot}, {"ppe_deploy", record.ReplyRouteBot}, {"mr_precheck", record.ReplyRouteBot},
-		{"ordinary_coordination", record.ReplyRouteOwnerDraft}, {"logistical_followup", record.ReplyRouteOwnerDraft}, {"acknowledgement", record.ReplyRouteOwnerDraft},
-		{"no_reply", record.ReplyRouteNoReply}, {"unknown", record.ReplyRouteOwnerOnly}, {"", record.ReplyRouteOwnerOnly}, {"not-a-category", record.ReplyRouteOwnerOnly},
-	}
-	for _, tc := range tests {
-		if got := record.ReplyRoute(tc.category, cfg); got != tc.want {
-			t.Errorf("record.ReplyRoute(%q) = %q, want %q", tc.category, got, tc.want)
-		}
-	}
-	if got := record.ReplyRoute("ordinary_coordination", assistantwire.InboxReplyPolicyConfig{}); got != "" {
-		t.Fatalf("nil policy route = %q, want legacy behavior", got)
-	}
-	cfg.Enabled = false
-	if got := record.ReplyRoute("ordinary_coordination", cfg); got != "" {
-		t.Fatalf("disabled policy route = %q, want legacy behavior", got)
-	}
-
-	// Upstream categories are owner-configured rather than a second legacy safety enum. Custom names and route changes
-	// are valid, and an empty explicit revision still gets a content digest; the legacy unknown_mode is categories["unknown"].
-	cfg = replyPolicyTestConfig()
-	cfg.Revision = ""
-	cfg.Categories["approval_permission"] = record.ReplyRouteOwnerDraft
-	cfg.Categories["technical_qa"] = record.ReplyRouteOwnerDraft
-	cfg.Categories["unknown"] = record.ReplyRouteOwnerDraft
-	cfg.Categories["no_reply"] = record.ReplyRouteOwnerDraft
-	cfg.Categories["custom_owner_action"] = record.ReplyRouteOwnerOnly
-	if revision := record.CompileReplyPolicy(cfg).Revision(); revision == "" {
-		t.Fatal("digest-only policy revision is empty")
-	}
-	for _, tc := range []struct{ category, want string }{
-		{"approval_permission", record.ReplyRouteOwnerDraft}, {"technical_qa", record.ReplyRouteOwnerDraft},
-		{"unknown", record.ReplyRouteOwnerDraft}, {"no_reply", record.ReplyRouteOwnerDraft},
-		{"custom_owner_action", record.ReplyRouteOwnerOnly}, {"ordinary_coordination", record.ReplyRouteOwnerDraft},
-	} {
-		if got := record.ReplyRoute(tc.category, cfg); got != tc.want {
-			t.Errorf("custom mapping %s = %q, want %q", tc.category, got, tc.want)
-		}
-	}
-	unknownRevision := record.CompileReplyPolicy(cfg).Revision()
-	cfg.Categories["unknown"] = record.ReplyRouteOwnerOnly
-	if record.CompileReplyPolicy(cfg).Revision() == unknownRevision {
-		t.Fatal("changing categories[unknown] did not change the effective revision")
-	}
-
-	cfg = replyPolicyTestConfig()
-	cfg.Categories["research"] = "send"
-	if got := record.ReplyRoute("research", cfg); got != record.ReplyRouteOwnerOnly {
-		t.Fatalf("invalid configured route = %q, want fail-closed owner_only", got)
-	}
-	if got := record.ReplyRoute("ordinary_coordination", cfg); got != record.ReplyRouteOwnerDraft {
-		t.Fatalf("one invalid custom route invalidated an unrelated valid category: %q", got)
-	}
-	if got := record.ReplyRoute("not-configured-anywhere", cfg); got != record.ReplyRouteOwnerOnly {
-		t.Fatalf("unknown classifier output = %q, want fail-closed owner_only", got)
-	}
-}
-
 func TestInboxReplyPolicyOverridesTwinFirst(t *testing.T) {
 	h := agentHub(t)
 	h.enableTwin()
@@ -452,7 +389,7 @@ func TestInboxReplyPolicyClassificationRejectsContextChangeDuringModelCall(t *te
 	h.in.model = modelAt(t, srv.URL)
 	cfg := replyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
+	h.Service.inbox.replyPolicy.GateQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 	if !changed.Load() {
 		t.Fatal("test model did not change the context")
 	}
@@ -622,7 +559,7 @@ func TestInboxReplyPolicyClassificationFailClosed(t *testing.T) {
 				t.Cleanup(srv.Close)
 				h.in.model = modelAt(t, srv.URL)
 			}
-			h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
+			h.Service.inbox.replyPolicy.GateQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 			// An empty row is never classified; it is released below like any row without an owner-draft snapshot.
 			if !tc.emptyContext && (replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != record.ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != record.ReplyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" || replyPolicyTestReviewed(it)) {
 				t.Fatalf("classification failure did not fail closed: %+v", it)
@@ -651,7 +588,7 @@ func TestInboxReplyPolicyReviewRequirementChangeReclassifies(t *testing.T) {
 	it.Source = "lark"
 	legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
 	h.Service.inbox.look().Items()[it.ID] = it
-	h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
+	h.Service.inbox.replyPolicy.GateQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 	if !replyPolicyTestReviewed(it) || it.ReplyPolicy.PolicyRevision != record.CompileReplyPolicy(cfg).Revision() {
 		t.Fatalf("enabling independent review left an unreviewed owner draft current: %+v", it)
 	}
@@ -682,7 +619,7 @@ func TestInboxReplyPolicyIndependentReviewDisagreementFailsClosed(t *testing.T) 
 	it.Source = "lark"
 	it.Agent = &record.InboxAgent{State: record.AgentQueued}
 	h.Service.inbox.look().Items()[it.ID] = it
-	h.Service.gateReplyPolicyQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
+	h.Service.inbox.replyPolicy.GateQueue(context.Background(), record.CompileReplyPolicy(cfg), time.Time{})
 	if calls.Load() != 2 {
 		t.Fatalf("independent review made %d model calls, want 2", calls.Load())
 	}

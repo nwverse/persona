@@ -199,6 +199,7 @@ func (s *controlService) ControlStatus(ctx context.Context) proto.PersonaControl
 		ApprovalRevision: approvalRevision,
 		TreeRevision:     treeRevision,
 		DiffSupported:    false, // PR1 helper does not capture/return frames; frame diff arrives with the video helper.
+		Grounding:        groundingCapability(),
 	}
 	s.sessMu.Lock()
 	out.Accessibility = s.accessibility
@@ -320,6 +321,17 @@ func (s *controlService) control(ctx context.Context, req proto.PersonaControlRe
 			d.LeaseEpoch = resp.LeaseEpoch
 		}
 		return s.decisionResult(req.Op, d, nil), nil
+
+	case "screen":
+		// Read-only native screen snapshot for protected-screen checks. It needs no lease and never writes.
+		resp, _, err := s.callHelper(ctx, req)
+		if err != nil {
+			return s.unavailableResult(req.Op, err), nil
+		}
+		if resp == nil || !resp.OK || resp.Screen == nil {
+			return s.wireFailure(req.Op, resp), nil
+		}
+		return s.wireResult(req.Op, *resp, nil, false, req.Session, target), nil
 
 	case "tree":
 		// Defense in depth: never read a protected target's tree even if the hub gate was bypassed.
@@ -680,6 +692,7 @@ func (s *controlService) wireResult(op string, resp controlWireResponse, rawImg 
 		Code:              resp.Code,
 		Reason:            resp.Reason,
 		Tree:              resp.Tree,
+		Screen:            resp.Screen,
 		LeaseEpoch:        resp.LeaseEpoch,
 		HumanEpoch:        resp.HumanEpoch,
 		ApprovalRevision:  resp.ApprovalRevision,
@@ -718,11 +731,12 @@ func protectedAppName(app string, pid, windowID int) bool {
 // ComputerResult carrying the JSON PersonaControlResult.
 func NativeCall(ctx context.Context, params json.RawMessage) (*proto.ComputerResult, error) {
 	var env struct {
-		Session string                    `json:"session"`
-		Tool    string                    `json:"tool"`
-		Args    json.RawMessage           `json:"args"`
-		Secrets *proto.ComputerSecretFill `json:"secrets"`
-		Diff    bool                      `json:"diff"`
+		Session   string                    `json:"session"`
+		Tool      string                    `json:"tool"`
+		Args      json.RawMessage           `json:"args"`
+		Secrets   *proto.ComputerSecretFill `json:"secrets"`
+		Diff      bool                      `json:"diff"`
+		Grounding string                    `json:"grounding"`
 	}
 	if err := json.Unmarshal(params, &env); err != nil {
 		return nil, err
@@ -740,6 +754,9 @@ func NativeCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRes
 	}
 	if req.Op == "" && env.Tool != "" {
 		req.Op = env.Tool
+	}
+	if req.Grounding == "" {
+		req.Grounding = env.Grounding
 	}
 	// A batch tool may pass the ControlBatch directly as args or inside {"batch": {...}}.
 	if req.Op == "batch" && req.Batch == nil && len(env.Args) > 0 {

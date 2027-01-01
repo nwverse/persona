@@ -236,9 +236,9 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 	// Paged Agents clients use agents_only, a folded summary, or a complete
 	// list with space order. Keep ordinary inventory and explicit background
 	// queries canonical. Bind this choice to the cursor and the count cache.
-	opts.ProjectUnread = sessioncache.ProjectPageUnread(restrictedAgentData(r), opts, r.URL.Query().Has("session_id"), withSpaceOrder)
+	opts.ProjectUnread = sessioncache.ProjectPageUnread(principalOf(r.Context()).facts().Restricted(), opts, r.URL.Query().Has("session_id"), withSpaceOrder)
 	opts.Manager = manager
-	opts.NoPrivate = h.spacesHidden(r) // external Agent clients cannot see a space's conversations, but the user's own extension (#13246)
+	opts.NoPrivate = h.sessionAccess().HideSpaces(r) // external Agent clients cannot see a space's conversations, but the user's own extension (#13246)
 	if values, lookup := r.URL.Query()["session_id"]; lookup {
 		if !sessioncache.ValidExactLookup(values, opts) {
 			sessionListErr(w, errors.New("exact session lookup requires one nonempty session_id and machine_id, without since or cursor"))
@@ -302,7 +302,7 @@ func (h *Hub) pagedSessions(w http.ResponseWriter, r *http.Request, manager stri
 		return
 	}
 	if catalogAsked(r) {
-		catalog, err := h.sessionCatalogOf(r.Context(), index, opts, own, limited, !restrictedAgentData(r))
+		catalog, err := h.sessionCatalogOf(r.Context(), index, opts, own, limited, !principalOf(r.Context()).facts().Restricted())
 		if err != nil {
 			sessionListErr(w, err)
 			return

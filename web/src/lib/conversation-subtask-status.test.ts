@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { taskID, taskManagerID } from "../features/tasks/types";
 import { answeredLookup } from "./answered-lookup";
 import { assistantEntries, decisionLaterKey } from "./assistant-entries";
+import { isNotStartedTask } from "./assistant-entries-tray";
+import type { ConversationTray } from "./conversation-tray-wire";
+import { todoID } from "./ids-wire";
 import {
   computeConversationSubtaskStatuses,
   conversationCanWaitTodos,
@@ -119,7 +122,7 @@ describe("computeConversationSubtaskStatuses", () => {
     const closed = canWait("t-closed", { done_at: AT });
     const waiting = canWait("t-waiting", {
       ask: undefined,
-      view: { phase: "waiting", section: "waiting", reason: "queued", rank: 0 },
+      view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
     });
     const summary = makeTodo({ id: "t-summary", title: "Summary only", origin: "dir-a" });
     const tree: DirectionTree = {
@@ -469,7 +472,7 @@ describe("computeConversationSubtaskStatuses", () => {
     });
   });
 
-  it("never misclassifies parked, waiting, queued, review, or untouched manual to-dos as active", () => {
+  it("never misclassifies parked, externally waiting, review, or untouched manual to-dos as active", () => {
     const todos: Todo[] = [
       makeTodo({
         id: "t-parked", title: "Waiting on PR", origin: "dir-a",
@@ -477,8 +480,14 @@ describe("computeConversationSubtaskStatuses", () => {
         view: { phase: "waiting", section: "waiting", reason: "pr_open", rank: 0 },
       }),
       makeTodo({
-        id: "t-queued", title: "Queued step", origin: "dir-a", plan_id: "p1",
-        view: { phase: "working", section: "waiting", reason: "queued", rank: 0 },
+        id: "t-external", title: "Waiting on external event", origin: "dir-a", plan_id: "p1",
+        wait: { kind: "external_event", reason: "CI run" },
+        view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+      }),
+      makeTodo({
+        id: "t-person", title: "Waiting on reply", origin: "dir-a",
+        wait: { kind: "person_reply", waiting_on: "Alex" },
+        view: { phase: "waiting", section: "waiting", reason: "someone_else", rank: 0 },
       }),
       makeTodo({
         id: "t-manual", title: "Manual reminder", origin: "dir-a",
@@ -493,11 +502,12 @@ describe("computeConversationSubtaskStatuses", () => {
       directions: [{
         id: "dir-a",
         name: "Direction A",
-        counts: { working: 0, needs_you: 0, stuck: 0, review: 1, waiting: 1, planned: 2 },
+        counts: { working: 0, needs_you: 0, stuck: 0, review: 1, waiting: 3, planned: 1 },
         running: false,
         tasks: [
           { id: "t-parked", title: "Waiting on PR", state: "waiting", wait_kind: "pr_merge", agents: [] },
-          { id: "t-queued", title: "Queued step", state: "queued", agents: [] },
+          { id: "t-external", title: "Waiting on external event", state: "waiting", wait_kind: "external_event", agents: [] },
+          { id: "t-person", title: "Waiting on reply", state: "waiting", wait_kind: "person_reply", agents: [] },
           { id: "t-manual", title: "Manual reminder", state: "planned", agents: [] },
           { id: "t-review", title: "Pending review", state: "review", agents: [] },
         ],
@@ -2854,6 +2864,366 @@ describe("computeConversationSubtaskStatuses", () => {
         pureWaitStatuses,
       );
       expect(pureWaitMerged.get("dir-needs-working-agent")).toEqual({ needs_you: 1, running: false });
+    });
+  });
+
+  describe("Progress tray parity for queued and prerequisite-waiting tasks (#52400)", () => {
+    const NOW = Date.parse("2026-12-22T10:35:00Z");
+    const countTrayRunning = (todos: Todo[], sessions: Session[], convId: string, plans: Record<string, TaskPlan> = {}) => {
+      const entries = assistantEntries({
+        conversation: convId, main: "main", todos, sessions, interactions: [], plans, feed: [], now: NOW,
+      });
+      const byId = new Map(todos.map((td) => [td.id, td]));
+      const roots = new Set<string>();
+      for (const item of entries.running) {
+        if (item.kind !== "task") {
+          roots.add(item.key);
+          continue;
+        }
+        if (item.countsOpen && !isNotStartedTask(item, byId, plans)) {
+          roots.add(entries.runningRoots.get(item.todo.id) ?? item.todo.id);
+        }
+      }
+      return { entries, runningCount: roots.size };
+    };
+
+    it("counts 7 running + 1 internal prerequisite-waiting task as 8, matching Progress tray with or without cached trays", () => {
+      const convId = "bugfix-dir";
+      const runningTodos = Array.from({ length: 7 }, (_, i) => makeTodo({
+        id: `t-run-${i + 1}`,
+        title: `Fix bug ${i + 1}`,
+        origin: convId,
+        direction_id: convId,
+        agents: [{ machine_id: "mac", session_id: `s-run-${i + 1}`, linked_at: AT }],
+        view: { phase: "working", section: "working", reason: "agent_running", rank: 0 },
+      }));
+      const prereqTodo = makeTodo({
+        id: "t-wait-8",
+        title: "Verify bug 7 after fix",
+        origin: convId,
+        direction_id: convId,
+        after: ["t-run-7"],
+        prerequisite_blockers: ["t-run-7"],
+        wait: { kind: "todo_handoff", handoff_todo_id: todoID("t-run-7"), waiting_on: "Fix bug 7" },
+        view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+      });
+      const todos = [...runningTodos, prereqTodo];
+      const sessions = runningTodos.map((_, i) => makeSession({
+        machine_id: "mac",
+        session_id: `s-run-${i + 1}`,
+        state: "working",
+        status: "working",
+      }));
+      const tree: DirectionTree = {
+        directions: [{
+          id: convId,
+          name: "Bug fixes",
+          running: true,
+          executing: true,
+          counts: { working: 7, needs_you: 0, stuck: 0, review: 0, waiting: 1 },
+          tasks: [
+            ...runningTodos.map((td, i) => ({
+              id: td.id, title: td.title, state: "working" as const,
+              agents: [{ machine_id: "mac", session_id: `s-run-${i + 1}`, title: `Worker ${i + 1}`, state: "working" }],
+            })),
+            { id: prereqTodo.id, title: prereqTodo.title, state: "waiting" as const, wait_kind: "todo_handoff" as const, agents: [] },
+          ],
+        }],
+      };
+
+      const { runningCount } = countTrayRunning(todos, sessions, convId);
+      expect(runningCount).toBe(8);
+
+      // Without cached trays[convId] (unopened conversation row in sidebar)
+      const withoutTray = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos,
+        sessions,
+        knownConversationIds: new Set([convId]),
+        mainId: "main",
+        now: NOW,
+      }).get(convId);
+      expect(withoutTray).toMatchObject({
+        phase: "running",
+        running: 7,
+        starting: 0,
+        queued: 1,
+        activeCount: 8,
+      });
+      expect(withoutTray?.activeCount).toBe(runningCount);
+      expect(withoutTray?.items.find((it) => it.key === "task:t-wait-8")).toMatchObject({
+        title: "Verify bug 7 after fix",
+        phase: "queued",
+      });
+
+      // With cached trays[convId] carrying hubTray.entries.running.n = 8
+      const cachedTray = {
+        epoch: "e1",
+        rev: 1,
+        as_of: NOW,
+        entries: {
+          running: {
+            n: 8,
+            rows: todos.map((td) => ({ key: `task:${td.id}` })),
+          },
+        },
+      } as unknown as ConversationTray;
+      const withTray = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos,
+        sessions,
+        trays: { [convId]: cachedTray },
+        knownConversationIds: new Set([convId]),
+        mainId: "main",
+        now: NOW,
+      }).get(convId);
+      expect(withTray).toEqual(withoutTray);
+    });
+
+    it("counts Core TaskSummary wait.kind='dependency' with blocked_by as queued and matches Progress tray", () => {
+      const convId = "bugfix-core";
+      const dep = taskSummaryToTodo({
+        id: taskID("t-dep"),
+        title: "Build core package",
+        manager: taskManagerID("assistant"),
+        phase: "working",
+        working: { reason: "running" },
+        effective_direction_id: conversationID(convId),
+        origin: conversationID(convId),
+        created_at: AT,
+        updated_at: AT,
+      } as never);
+      const dependent = taskSummaryToTodo({
+        id: taskID("t-after"),
+        title: "Run integration suite",
+        manager: taskManagerID("assistant"),
+        phase: "waiting",
+        wait: { kind: "dependency", blocked_by: [{ id: taskID("t-dep"), title: "Build core package" }] },
+        effective_direction_id: conversationID(convId),
+        origin: conversationID(convId),
+        created_at: AT,
+        updated_at: AT,
+      } as never);
+      const depSession = makeSession({ machine_id: "mac", session_id: "s-dep", state: "working", status: "working" });
+      const todos: Todo[] = [
+        { ...dep, agents: [{ machine_id: "mac", session_id: "s-dep", linked_at: AT }] },
+        dependent,
+      ];
+      const { runningCount } = countTrayRunning(todos, [depSession], convId);
+      expect(runningCount).toBe(2);
+
+      const status = computeConversationSubtaskStatuses({
+        todos,
+        sessions: [depSession],
+        knownConversationIds: new Set([convId]),
+        mainId: "main",
+        now: NOW,
+      }).get(convId);
+      expect(status).toMatchObject({
+        phase: "running",
+        running: 1,
+        starting: 0,
+        queued: 1,
+        activeCount: 2,
+      });
+    });
+
+    it("counts slot-queued tasks (view.reason='queued', Core idle.reason='queued', PlanTask.queue, tree-only queued) in parity with Progress tray", () => {
+      const convId = "slot-queue-dir";
+      const viewQueued = makeTodo({
+        id: "t-view-q", title: "Queued via view", origin: convId, direction_id: convId,
+        view: { phase: "todo", section: "todo", reason: "queued", rank: 0 },
+      });
+      const coreQueued = taskSummaryToTodo({
+        id: taskID("t-core-q"),
+        title: "Queued via Core idle",
+        manager: taskManagerID("assistant"),
+        phase: "idle",
+        idle: { reason: "queued", since: AT },
+        effective_direction_id: conversationID(convId),
+        origin: conversationID(convId),
+        created_at: AT,
+        updated_at: AT,
+      } as never);
+      const planQueued = makeTodo({
+        id: "t-plan-q", title: "Queued via plan slot", origin: convId, direction_id: convId, plan_id: "p-q",
+      });
+      const plans: Record<string, TaskPlan> = {
+        "p-q": {
+          id: "p-q",
+          conversation: convId,
+          state: "started",
+          tasks: [{
+            title: "Queued via plan slot", prompt: "do it", machine: "mac", cwd: "/work",
+            todo_id: "t-plan-q", queue: { key: "repo:a", reason: "slot busy" },
+          }],
+        },
+      };
+      const todos = [viewQueued, coreQueued, planQueued];
+      const { runningCount } = countTrayRunning(todos, [], convId, plans);
+      expect(runningCount).toBe(3);
+
+      const status = computeConversationSubtaskStatuses({
+        todos,
+        plans,
+        knownConversationIds: new Set([convId]),
+        mainId: "main",
+        now: NOW,
+      }).get(convId);
+      expect(status).toMatchObject({
+        phase: "queued",
+        running: 0,
+        starting: 0,
+        queued: 3,
+        activeCount: 3,
+      });
+      expect(status?.nodeRunning).toBeUndefined();
+
+      // Tree-only queued task before store.todos arrives.
+      const treeOnly = computeConversationSubtaskStatuses({
+        directionTree: {
+          directions: [{
+            id: "tree-q-dir",
+            name: "Tree queued",
+            running: false,
+            counts: { working: 0, needs_you: 0, stuck: 0, review: 0, planned: 1 },
+            tasks: [{ id: "t-unloaded-q", title: "Unloaded queued", state: "queued", agents: [] }],
+          }],
+        },
+        knownConversationIds: new Set(["tree-q-dir"]),
+        mainId: "main",
+        now: NOW,
+      }).get("tree-q-dir");
+      expect(treeOnly).toMatchObject({
+        phase: "queued",
+        running: 0,
+        starting: 0,
+        queued: 1,
+        activeCount: 1,
+      });
+    });
+
+    it("deduplicates queued part_of child tasks under their active parent root", () => {
+      const convId = "dedupe-dir";
+      const parent = makeTodo({
+        id: "t-parent", title: "Parent work", origin: convId, direction_id: convId,
+        agents: [{ machine_id: "mac", session_id: "s-parent", linked_at: AT }],
+      });
+      const queuedChild = makeTodo({
+        id: "t-child-q", title: "Child queued after step", origin: convId, direction_id: convId,
+        part_of: "t-parent",
+        after: ["t-parent"],
+        prerequisite_blockers: ["t-parent"],
+        wait: { kind: "todo_handoff", handoff_todo_id: todoID("t-parent"), waiting_on: "Parent work" },
+        view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+      });
+      const sessions = [makeSession({ machine_id: "mac", session_id: "s-parent", state: "working", status: "working" })];
+      const todos = [parent, queuedChild];
+      const { runningCount } = countTrayRunning(todos, sessions, convId);
+      expect(runningCount).toBe(1);
+
+      const status = computeConversationSubtaskStatuses({
+        todos,
+        sessions,
+        knownConversationIds: new Set([convId]),
+        mainId: "main",
+        now: NOW,
+      }).get(convId);
+      expect(status).toMatchObject({
+        phase: "running",
+        running: 1,
+        starting: 0,
+        queued: 0,
+        activeCount: 1,
+      });
+    });
+
+    it("keeps explicit parked, external waits, unrelated todo_handoff, review, user_check, deferred, shelved, not_started, and failed starts at 0", () => {
+      const convId = "quiet-dir";
+      const staleAt = "2026-12-18T00:00:00Z";
+      const dep = makeTodo({ id: "t-dep-other", title: "Dep", origin: "other-dir" });
+      const todos: Todo[] = [
+        dep,
+        makeTodo({
+          id: "t-parked", title: "Explicit park with after", origin: convId, direction_id: convId,
+          after: ["t-dep-other"], prerequisite_blockers: ["t-dep-other"],
+          supervision: { supervisor: convId, state: "parked", parked: { reason: "Release freeze", waiting_on: "external_event", until: "2026-12-23T10:00:00Z", count: 1 } },
+          wait: { kind: "parked", reason: "Release freeze" },
+          view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-ext", title: "External event", origin: convId, direction_id: convId,
+          wait: { kind: "external_event", reason: "Upstream release" },
+          view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-person", title: "Waiting on person", origin: convId, direction_id: convId,
+          wait: { kind: "person_reply", waiting_on: "Sam" },
+          view: { phase: "waiting", section: "waiting", reason: "someone_else", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-pr", title: "Open PR wait", origin: convId, direction_id: convId,
+          pr_status: { url: "https://example.com/o/r/pull/1", state: "open", draft: false, review: "required", checks: "pending", conflicts: false, checked_at: AT },
+          wait: { kind: "pr_merge", waiting_on: "o/r#1" },
+          view: { phase: "waiting", section: "waiting", reason: "pr_open", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-date", title: "Date wait", origin: convId, direction_id: convId,
+          wait: { kind: "date", until: "2026-12-25T00:00:00Z" },
+          view: { phase: "waiting", section: "waiting", reason: "deferred", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-mismatch-handoff", title: "Unrelated todo handoff", origin: convId, direction_id: convId,
+          prerequisite_blockers: ["t-dep-other"],
+          wait: { kind: "todo_handoff", handoff_todo_id: todoID("t-different"), waiting_on: "Other" },
+          view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-review", title: "Supervisor reviewing", origin: convId, direction_id: convId,
+          supervision: { supervisor: convId, state: "pending_review" },
+        }),
+        makeTodo({
+          id: "t-user-check", title: "User check", origin: convId, direction_id: convId,
+          supervision: { supervisor: convId, state: "user_check" },
+          view: { phase: "ready", section: "just_finished", reason: "verify", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-can-wait", title: "Deferred briefing", origin: convId, direction_id: convId,
+          ask: { outcome: "decide", verdict: "Later", asked_at: AT, for_briefing: true } as Todo["ask"],
+          view: { phase: "needs_you", section: "can_wait", reason: "can_wait", can_wait: true, rank: 0 },
+        }),
+        makeTodo({
+          id: "t-not-started", title: "Untouched manual", origin: convId, direction_id: convId,
+          view: { phase: "todo", section: "todo", reason: "rest", rank: 0 },
+        }),
+        makeTodo({
+          id: "t-shelved", title: "Shelved old queued", origin: convId, direction_id: convId,
+          created_at: staleAt, updated_at: staleAt,
+          after: ["t-dep-other"], prerequisite_blockers: ["t-dep-other"],
+        }),
+        makeTodo({
+          id: "t-closed", title: "Done task", origin: convId, direction_id: convId,
+          done_at: AT, after: ["t-dep-other"],
+        }),
+      ];
+      const { runningCount } = countTrayRunning(todos, [], convId);
+      expect(runningCount).toBe(0);
+
+      const status = computeConversationSubtaskStatuses({
+        todos,
+        knownConversationIds: new Set([convId]),
+        mainId: "main",
+        now: NOW,
+      }).get(convId);
+      expect(status).toMatchObject({
+        phase: "idle",
+        running: 0,
+        starting: 0,
+        queued: 0,
+        activeCount: 0,
+        userCheck: 1,
+        deferred: 1,
+      });
     });
   });
 });

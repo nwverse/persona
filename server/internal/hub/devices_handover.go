@@ -206,6 +206,9 @@ func (h *Hub) AutoUpdateNodes() bool {
 
 func (h *Hub) NodePackages(manager string) (string, string) { return managerPackageSource(h, manager) }
 func (h *Hub) ApplyManagerUpdateConfig(id string, out *devicewire.Config) {
+	if h.cfg != nil && out.NodePackagesURL != "" {
+		out.NodePackagesPullURL = h.cfg.NodePackages.DirectPullURL()
+	}
 	if h.upd == nil {
 		return
 	}
@@ -232,7 +235,7 @@ func (h *Hub) ApplyManagerUpdateConfig(id string, out *devicewire.Config) {
 	}
 	if hold {
 		out.DevelopmentHold = true
-		out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL = false, "", ""
+		out.AutoUpdateNodes, out.HubVersion, out.NodePackagesURL, out.NodePackagesPullURL = false, "", "", nil
 	}
 }
 
@@ -256,8 +259,8 @@ func (h *Hub) ApplyLinkConfig(out *devicewire.Config) {
 
 func (h *Hub) DevicesMesh() *devicewire.Mesh { return h.devicesMesh() }
 func (h *Hub) WarnKeeperOld(manager string)  { h.warnKeeperOld(manager) }
-func (h *Hub) TrustUnknown() bool            { return h.trustUnknown() }
-func (h *Hub) PendingMachineIDs() []string   { return h.pendingMachineIDs() }
+func (h *Hub) TrustUnknown() bool            { return h.trust.Unknown() }
+func (h *Hub) PendingMachineIDs() []string   { return h.trust.PendingIDs() }
 func (h *Hub) Revocations() ([]wireids.MachineID, []devicewire.NodeUID) {
 	return h.trust.revocations.Snapshot()
 }

@@ -623,7 +623,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	if h.ownerExtension(roCtxReq) {
 		t.Fatal("roleReadOnly must never satisfy ownerExtension")
 	}
-	if !h.spacesHidden(roCtxReq) {
+	if !h.sessionAccess().HideSpaces(roCtxReq) {
 		t.Fatal("roleReadOnly must satisfy spacesHidden")
 	}
 }
@@ -1363,7 +1363,7 @@ func TestReactionOwnerOriginAndReadOnlyVisibility(t *testing.T) {
 			}
 		}
 	}
-	if !userDeviceWrite(principal{Role: roleFull, ID: "phone", registeredDevice: true}) || !managerMessageTypes["assistant_message_reactions"] {
+	if !(principal{Role: roleFull, ID: "phone", registeredDevice: true}).facts().UserDeviceWrite() || !managerMessageTypes["assistant_message_reactions"] {
 		t.Fatal("reaction admission missing")
 	}
 }

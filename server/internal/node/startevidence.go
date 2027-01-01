@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -26,12 +28,12 @@ import (
 // whose line never showed there and never ran ends as not delivered (startNotDelivered).
 func startNeedsEvidence(h host.Host) bool { return h != nil && h.Kind() == host.Orca }
 
-// echoed: the start's typed line shows on screen, by the anchor it carries (startLine).
+// echoed: the start's typed line shows on screen, by the anchor it carries (startfile.StartLine).
 func (p *startProbe) echoed(shown string) bool {
 	return p != nil && p.anchor != "" && strings.Contains(shown, p.anchor)
 }
 
-// ran: the tab's shell ran the start's line. Its start file is gone (the file removes itself first, startScript); a
+// ran: the tab's shell ran the start's line. Its start file is gone (the file removes itself first, startfile.StartScript); a
 // command typed out has only its echo to go by.
 func (p *startProbe) ran(shown string) bool {
 	if p.startFile != "" {
@@ -68,9 +70,9 @@ func claudeShown(shown string) bool {
 
 // startNotDelivered is the refusal of a start whose line never showed in its new tab within wait, its start file still
 // unread: the terminal did not deliver it, or the shell never read it. Nothing ran (the file goes with the start,
-// typedStart.done), so it is terminal_not_ready, as for a line the terminal refused: the tab is closed, and a retry,
+// termflow.Typed.Done), so it is terminal_not_ready, as for a line the terminal refused: the tab is closed, and a retry,
 // in a new tab, may work.
 func startNotDelivered(wait time.Duration) error {
-	return refusal(terminalNotReady, fmt.Sprintf("claude did not start within %s: the start line never showed in the new tab "+
+	return sessionexec.Refusal(proto.CodeTerminalNotReady, fmt.Sprintf("claude did not start within %s: the start line never showed in the new tab "+
 		"and its shell never ran it, so the terminal did not deliver it (nothing ran)", wait), map[string]any{"retryable": true})
 }

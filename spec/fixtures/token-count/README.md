@@ -18,4 +18,7 @@ never the language's own units (万 / 亿, 万 / 億).
 - Run: `cd server && go test ./internal/i18n/ -run TestTokensReadTheSharedCases` (the hub's `i18n.TokenCount`);
   `cd web && npx vitest run src/lib/tokens.test.ts` (`formatTokens`); Apple's `PersonaTests/TokenUsageTests`
   (`TokenFormat.count`). Android replays it with #19302.
-- A new case: add it to `cases.json` with its rule in the table above; every replay picks it up.
+- The [shared Rust core](../../../native/app-core/README.md#kept-views-and-token-counts-52479), independent C11 client,
+  host JNI and ArkTS host also replay the table. Outside it, decimal and binary64 readers differ on some ties
+  and on large whole trillions. The core checks each against its own reader without switching production code.
+- A new case: add it to `cases.json` with its rule in the table above and update the [ordered native manifest](../../../native/app-core/tests/counts_manifest.json).

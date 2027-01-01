@@ -213,4 +213,95 @@ struct ChatLayoutTests {
         #expect(Theme.ChatBox.userHex.light != Theme.ChatBox.personaHex.light)
         #expect(Theme.ChatBox.userHex.dark != Theme.ChatBox.personaHex.dark)
     }
+
+    // MARK: Duo & Conversation-first reading layout
+
+    @Test func readingLayoutActivatesAcrossPhoneAndDuoPosturesWhenOptedIn() {
+        // Standard iPhone (`railEdge == nil`, `shell.phoneChats == true`)
+        #expect(ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: true, shellPhoneChats: true))
+        #expect(!ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: false, shellPhoneChats: false))
+
+        // iPhone Duo folded cover screen (`railEdge != nil` -> `shell.phoneChats == false`, `usesPhoneChats == true`)
+        #expect(ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: true, shellPhoneChats: false))
+        #expect(!ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: false, shellPhoneChats: false))
+
+        // iPhone Duo unfolded portrait & landscape (`shell == nil` -> `shellPhoneChats == false`, `usesPhoneChats == true`)
+        #expect(ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: true, shellPhoneChats: false))
+        #expect(!ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: false, shellPhoneChats: false))
+
+        // iPad (`usesPhoneChats` is always false on pad idiom, `shell == nil`)
+        #expect(!ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: false, shellPhoneChats: false))
+
+        // Non-reading surfaces stay unaffected even when `usesPhoneChats == true`
+        #expect(!ChatLayout.usesReading(on: false, backgroundActivity: false, shellChat: true, usesPhoneChats: true, shellPhoneChats: true),
+                "Agent (.dev) chats never enter Assistant reading layout")
+        #expect(!ChatLayout.usesReading(on: true, backgroundActivity: true, shellChat: true, usesPhoneChats: true, shellPhoneChats: true),
+                "Read-only Background Activity sheet never enters reading layout")
+        #expect(!ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: false, usesPhoneChats: true, shellPhoneChats: false),
+                "Embedded extension collaboration sheets (`shellChat == false`) stay unchanged")
+
+        // Reading spacing expands cleanly to `Theme.Space.xl` while off-mode preserves `ChatView.rowSpacing`
+        #expect(ChatLayout(on: true, reading: true).rowSpacing == Theme.Space.xl)
+        #expect(ChatLayout(on: true, reading: false).rowSpacing == ChatView.rowSpacing)
+    }
+
+    @Test func phoneComposerAndPlaceholderAlignmentScopeToCompactWidth() {
+        // Standard iPhone & folded iPhone Duo (compact width): compact reading composer + centered idle placeholder
+        #expect(ChatLayout.usesPhoneComposer(reading: true, shellChat: true, viewingChild: false, inSpace: false, isCompactWidth: true))
+        #expect(ChatLayout.centersComposerPlaceholder(reading: true, phoneComposer: true, focused: false, isCompactWidth: true))
+        #expect(!ChatLayout.centersComposerPlaceholder(reading: true, phoneComposer: true, focused: true, isCompactWidth: true))
+
+        // Unfolded iPhone Duo (regular width, portrait & landscape): keep regular-width composer bar & leading placeholder
+        #expect(!ChatLayout.usesPhoneComposer(reading: true, shellChat: true, viewingChild: false, inSpace: false, isCompactWidth: false))
+        #expect(!ChatLayout.centersComposerPlaceholder(reading: true, phoneComposer: false, focused: false, isCompactWidth: false))
+
+        // Space, child subagent, and opt-out stay non-phone-composer
+        #expect(!ChatLayout.usesPhoneComposer(reading: true, shellChat: true, viewingChild: true, inSpace: false, isCompactWidth: true))
+        #expect(!ChatLayout.usesPhoneComposer(reading: true, shellChat: true, viewingChild: false, inSpace: true, isCompactWidth: true))
+        #expect(!ChatLayout.usesPhoneComposer(reading: false, shellChat: true, viewingChild: false, inSpace: false, isCompactWidth: true))
+        #expect(!ChatLayout.centersComposerPlaceholder(reading: false, phoneComposer: false, focused: false, isCompactWidth: true))
+    }
+
+    @Test func phoneActivityMatchesPhoneProcessAcrossDuoPostures() {
+        // Main Chat on folded & unfolded Duo with toggle ON: both phoneProcess and phoneActivity are true
+        let readingOn = ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: true, shellPhoneChats: false)
+        #expect(ChatLines.usesPhoneProcess(style: .assistant, reading: readingOn, shellChat: true, backgroundActivity: false,
+                                           viewingChild: false, inSpace: false, history: false))
+        #expect(ChatLines.usesPhoneActivity(style: .assistant, isMain: true, viewingChild: false, history: false,
+                                            inSpace: false, usesPhoneChats: true, shellPhoneChats: false))
+
+        // Toggle OFF or iPad: both false
+        let readingOff = ChatLayout.usesReading(on: true, backgroundActivity: false, shellChat: true, usesPhoneChats: false, shellPhoneChats: false)
+        #expect(!ChatLines.usesPhoneProcess(style: .assistant, reading: readingOff, shellChat: true, backgroundActivity: false,
+                                            viewingChild: false, inSpace: false, history: false))
+        #expect(!ChatLines.usesPhoneActivity(style: .assistant, isMain: true, viewingChild: false, history: false,
+                                             inSpace: false, usesPhoneChats: false, shellPhoneChats: false))
+
+        // Non-main, Agent, Space, child, and history views never activate phoneActivity
+        #expect(!ChatLines.usesPhoneActivity(style: .assistant, isMain: false, viewingChild: false, history: false, inSpace: false, usesPhoneChats: true))
+        #expect(!ChatLines.usesPhoneActivity(style: .dev, isMain: true, viewingChild: false, history: false, inSpace: false, usesPhoneChats: true))
+        #expect(!ChatLines.usesPhoneActivity(style: .assistant, isMain: true, viewingChild: true, history: false, inSpace: false, usesPhoneChats: true))
+        #expect(!ChatLines.usesPhoneActivity(style: .assistant, isMain: true, viewingChild: false, history: true, inSpace: false, usesPhoneChats: true))
+        #expect(!ChatLines.usesPhoneActivity(style: .assistant, isMain: true, viewingChild: false, history: false, inSpace: true, usesPhoneChats: true))
+    }
+
+    #if os(iOS)
+    @Test func duoVerticalRailNeverForcesBottomTabBarOrPhoneChatsShell() {
+        // Standard single-screen iPhone (`railEdge == nil`) gets bottom PhoneChatTabs when opted in
+        #expect(ShellView.usesBottomPhoneChatsNavigation(railEdge: nil, usesPhoneChats: true))
+        #expect(ShellView.usesBottomTabBar(railEdge: nil, usesPhoneChats: true, navigation: "separate"))
+        #expect(!ShellView.usesBottomPhoneChatsNavigation(railEdge: nil, usesPhoneChats: false))
+        #expect(!ShellView.usesBottomTabBar(railEdge: nil, usesPhoneChats: false, navigation: "separate"))
+        #expect(ShellView.usesBottomTabBar(railEdge: nil, usesPhoneChats: false, navigation: ""))
+
+        // Folded iPhone Duo & landscape shell (`railEdge != nil`) MUST preserve the vertical side rail & Codex drawer
+        for edge: HorizontalEdge in [.trailing, .leading] {
+            #expect(!ShellView.usesBottomPhoneChatsNavigation(railEdge: edge, usesPhoneChats: true))
+            #expect(!ShellView.usesBottomPhoneChatsNavigation(railEdge: edge, usesPhoneChats: false))
+            #expect(!ShellView.usesBottomTabBar(railEdge: edge, usesPhoneChats: true, navigation: ""))
+            #expect(!ShellView.usesBottomTabBar(railEdge: edge, usesPhoneChats: true, navigation: "tabs"))
+            #expect(!ShellView.usesBottomTabBar(railEdge: edge, usesPhoneChats: false, navigation: ""))
+        }
+    }
+    #endif
 }

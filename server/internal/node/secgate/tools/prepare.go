@@ -21,6 +21,7 @@ import (
 )
 
 type Preparation struct {
+	workspace         string
 	connectors        []string
 	workGuide         bool
 	workGuideFeatures nodeproto.WorkGuideFeatures

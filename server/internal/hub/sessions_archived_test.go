@@ -104,7 +104,7 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	req.SetPathValue("mid", "box")
 	req.SetPathValue("sid", "legacy.ses_offline_001")
 	w := httptest.NewRecorder()
-	h.extensionReadable(h.withMachine(h.sessionInfo))(w, req)
+	h.privateSessions().Readable(h.withMachine(h.sessionInfo))(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("offline archived /info: %d %s", w.Code, w.Body)
 	}
@@ -134,7 +134,7 @@ func TestArchivedExactLookupSearchAndInfoOverlay(t *testing.T) {
 	m.peer = hubSide
 
 	wOnline := httptest.NewRecorder()
-	h.extensionReadable(h.withMachine(h.sessionInfo))(wOnline, req)
+	h.privateSessions().Readable(h.withMachine(h.sessionInfo))(wOnline, req)
 	if wOnline.Code != http.StatusOK {
 		t.Fatalf("online archived /info: %d %s", wOnline.Code, wOnline.Body)
 	}

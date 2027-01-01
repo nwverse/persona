@@ -166,11 +166,13 @@ jobs:
           path: ~/.cache/go-build
           # Key by github.sha instead of hashing thousands of *.go files so 41 concurrent build shards
           # skip 10-54s of full-repo .go hashing; main saves per-commit entries and PRs restore the latest via prefix.
+          # Never fall back to the Linux host `build` cache from cross-platform/tagged shards (`build-windows`,
+          # `build-tags-darwin`, `build-tags`, `build-core`): cache servers that rank restore-keys by recency can return
+          # a newer Linux `build` archive over `build-windows`, forcing a full cold cross-compile of every package (#52266).
           key: server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ env.CI_GO_CACHE }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
             server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ env.CI_GO_CACHE }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ env.CI_GO_CACHE }}-
-            ${{ (startsWith(matrix.shard, 'build-windows') || matrix.shard == 'build-tags' || matrix.shard == 'build-tags-darwin' || matrix.shard == 'build-smoke' || matrix.shard == 'build-core-sample' || matrix.shard == 'build-schedule-sample') && format('server-go-build-v2-{0}-{1}-{2}-build-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
       # Rewind restored Go build cache entries past Go's 1-hour mtimeInterval before Server checks run so Go refreshes
       # only the entries this run actually hits, letting trim-go-cache.sh drop every unused entry with zero accumulation.
       - name: Prepare Go build cache for trimming

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -202,8 +203,8 @@ func TestAnExtensionChangesThePermissionModeOfItsOwnConversationsOnly(t *testing
 		{"approving a card the hub does not hold", scoped, "/api/v1/interactions/no_such_card/resolve", `{"approve":true}`, "not_opened", "bypassPermissions"},
 	} {
 		code, out := do(c.tok, c.path, c.body)
-		if code != http.StatusForbidden || out["code"] != codeModeRefused || out["reason"] != c.reason {
-			t.Fatalf("%s: %d %v, want 403 %s (%s)", c.name, code, out, codeModeRefused, c.reason)
+		if code != http.StatusForbidden || out["code"] != httpauth.CodeModeRefused || out["reason"] != c.reason {
+			t.Fatalf("%s: %d %v, want 403 %s (%s)", c.name, code, out, httpauth.CodeModeRefused, c.reason)
 		}
 		refusals++
 		if n, l := count(`"method":"audit"`), lastAudit(); n != refusals || !strings.Contains(l, `"reason":"`+c.reason+`"`) ||
@@ -242,12 +243,12 @@ func TestAnExtensionChangesThePermissionModeOfItsOwnConversationsOnly(t *testing
 	}
 	onC := principal{Role: roleExtension, Extension: "bx", Manager: c.id,
 		Scopes: []string{extension.ScopeAgentsControl, extension.ScopeAgentsPermissionMode}}
-	if why := h.extensionModeRefused(onC, "mb", "b1", map[string]any{"permission_mode": "plan"}); why != modeRefusedNotOpened {
+	if why := h.modeAccess().ExtensionModeRefused(onC.facts(), "mb", "b1", map[string]any{"permission_mode": "plan"}); why != httpauth.ModeRefusedNotOpened {
 		t.Fatalf("the same extension on another manager, B's conversation's mode: %q", why)
 	}
 	yes := true
 	for _, id := range []string{"plan_own", scrOwn} {
-		if why, _, _, _ := h.extensionResolveRefused(onC, id, proto.Resolution{Approve: &yes, Option: "1"}); why != modeRefusedNotOpened {
+		if why, _, _, _ := h.modeAccess().ExtensionResolveRefused(onC.facts(), id, proto.Resolution{Approve: &yes, Option: "1"}); why != httpauth.ModeRefusedNotOpened {
 			t.Fatalf("the same extension on another manager, %s: %q", id, why)
 		}
 	}
@@ -258,7 +259,7 @@ func TestAnExtensionChangesThePermissionModeOfItsOwnConversationsOnly(t *testing
 	if count("session.modes") != 1 || !strings.Contains(b.log(), `"permission_mode":"plan"`) || count(`"method":"audit"`) != refusals {
 		t.Fatalf("its own conversation's mode:\n%s", b.log())
 	}
-	if code, out := do(scoped, "/api/v1/sessions", `{"machine_id":"mb","resume_session_id":"b1","permission_mode":"plan"}`); out["code"] == codeModeRefused || count(`"method":"audit"`) != refusals {
+	if code, out := do(scoped, "/api/v1/sessions", `{"machine_id":"mb","resume_session_id":"b1","permission_mode":"plan"}`); out["code"] == httpauth.CodeModeRefused || count(`"method":"audit"`) != refusals {
 		t.Fatalf("resuming its own with a mode: %d %v", code, out)
 	}
 	for _, c := range []struct{ name, tok, path, body string }{

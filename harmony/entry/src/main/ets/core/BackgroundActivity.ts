@@ -11,8 +11,34 @@ import { isNoopReviewReceipt, parseInternalCardReviewItem } from './InternalCard
 import { projectUnifiedBackgroundGroups, summarizeUnifiedBackground, resolveToolCall, taskReviewEscalatedToOwner } from './UnifiedBackgroundFold.ts';
 import type { UnifiedBackgroundGroup, UnifiedBackgroundSummaryView } from './UnifiedBackgroundFold.ts';
 export * from './InternalCardReview.ts';
-export { summarizeUnifiedBackground, summarizeServerBackgroundFold, unifiedCategoryLabelKey, isServerBackgroundFold, BackgroundExpansionGeneration, selectStandaloneServerFolds } from './UnifiedBackgroundFold.ts';
-export type { UnifiedBackgroundGroup, UnifiedBackgroundSummaryView, UnifiedCategoryView } from './UnifiedBackgroundFold.ts';
+export {
+  summarizeUnifiedBackground,
+  summarizeUnifiedBackgroundWithFeed,
+  summarizeServerBackgroundFold,
+  unifiedCategoryLabelKey,
+  isServerBackgroundFold,
+  isSentByPersonaFeed,
+  isInboxAutoForwardFeedItem,
+  isConfirmedInboxAutoForwardFeedItem,
+  isAutomatedBackgroundFeedItem,
+  automatedBackgroundFeedCategory,
+  eligibleAutomatedFeedTimelineClass,
+  coalesceInlineBackgroundLines,
+  BackgroundExpansionGeneration,
+  selectStandaloneServerFolds
+} from './UnifiedBackgroundFold.ts';
+export type {
+  AutomatedFeedFoldPolicy,
+  FeedTimelineEntryMetaLike,
+  InlineBackgroundCoalesceOptions,
+  InlineBackgroundCoalescedItem,
+  InlineBackgroundGroupEntry,
+  InlineBackgroundGroupView,
+  InlineBackgroundLineInput,
+  UnifiedBackgroundGroup,
+  UnifiedBackgroundSummaryView,
+  UnifiedCategoryView
+} from './UnifiedBackgroundFold.ts';
 
 /**
  * Phase 4C unified heterogeneous projection over the same transcript the audit sheet reads.

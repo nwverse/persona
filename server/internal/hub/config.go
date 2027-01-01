@@ -19,15 +19,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mdp/qrterminal/v3"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/update"
-
-	"github.com/mdp/qrterminal/v3"
 )
 
 // MachineConfig keeps the historical hub name for registry.Entry.
@@ -37,10 +38,7 @@ type MachineConfig = registry.Entry
 // for (docs/operations/node-update.md "Node packages", docs/operations/docker.md "Node builds"): URL is a release's dl/ (a mirror of the
 // publisher's), "" the hub build's own update URL, "off" never; Proxy an http://[user:pass@]host:port proxy for it
 // (internal/netproxy; "" direct, the environment's proxies are not used).
-type NodePackagesConfig struct {
-	URL   string `json:"url,omitempty"`
-	Proxy string `json:"proxy,omitempty"`
-}
+type NodePackagesConfig = registry.NodePackagesConfig
 
 // UpdateConfig is where the hub looks for its own releases (docs/operations/hub-update.md "Update source"): URL a
 // release's download directory (latest.json and the files it lists, e.g. a GitHub repository's
@@ -148,7 +146,7 @@ type Config struct {
 
 	Security SecurityConfig `json:"security,omitempty"`
 	// Admin is who may open the admin UI (docs/operations/admin.md).
-	Admin AdminConfig `json:"admin,omitempty"`
+	Admin httpauth.AdminConfig `json:"admin,omitempty"`
 	// Tailcat tunes reaching machines over tailcat (tailcat.go).
 	Tailcat TailcatConfig `json:"tailcat,omitempty"`
 	// NodePackages is where node builds the hub has none of come from.

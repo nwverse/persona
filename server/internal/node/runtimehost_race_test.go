@@ -18,8 +18,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/bridgehub"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -106,11 +109,7 @@ func TestRuntimeHostStaleDetachDoesNotInvertHubStateAndPreservesOfflineEdge(t *t
 				release:    release,
 			}
 			recs[i] = rec
-			h := rh.reg.add(rpc.New("r", rec))
-			h.mu.Lock()
-			h.ready = true
-			h.hello.Runtime = fmt.Sprintf("rt-%d", i)
-			h.mu.Unlock()
+			linkRuntime(t, rh.reg, rpc.New("r", rec), 0, runtimewire.Hello{Runtime: fmt.Sprintf("rt-%d", i)})
 		}
 
 		a := &Node{}
@@ -168,11 +167,7 @@ func TestRuntimeHostStaleAttachDoesNotInvertHubState(t *testing.T) {
 				release:    release,
 			}
 			recs[i] = rec
-			h := rh.reg.add(rpc.New("r", rec))
-			h.mu.Lock()
-			h.ready = true
-			h.hello.Runtime = fmt.Sprintf("rt-%d", i)
-			h.mu.Unlock()
+			linkRuntime(t, rh.reg, rpc.New("r", rec), 0, runtimewire.Hello{Runtime: fmt.Sprintf("rt-%d", i)})
 		}
 
 		a := &Node{}
@@ -220,13 +215,8 @@ func TestRuntimeHostWedgedRuntimeDoesNotStarveHealthyRuntimes(t *testing.T) {
 		}
 		healthyRec := &hubEventRecorder{}
 
-		addReady := func(name string, p *rpc.Peer) *runtimeConn {
-			h := rh.reg.add(p)
-			h.mu.Lock()
-			h.ready = true
-			h.hello.Runtime = name
-			h.mu.Unlock()
-			return h
+		addReady := func(name string, p *rpc.Peer) *runtimeowner.Conn {
+			return linkRuntime(t, rh.reg, p, 0, runtimewire.Hello{Runtime: name})
 		}
 		wedgedPeer := rpc.New("r", wedgedRec)
 		addReady("rt-wedged", wedgedPeer)
@@ -397,33 +387,22 @@ func TestRuntimeHostConcurrentAttachHostOffAndWatchesInvariant(t *testing.T) {
 
 	const count = 4
 	recs := make([]*hubEventRecorder, count)
-	conns := make([]*runtimeConn, count)
+	conns := make([]*runtimeowner.Conn, count)
 	peers := make([]*rpc.Peer, count)
 	for i := range count {
 		rec := &hubEventRecorder{}
 		recs[i] = rec
 		peer := rpc.New("r", rec)
 		peers[i] = peer
-		h := rh.reg.add(peer)
-		conns[i] = h
-		h.mu.Lock()
-		h.ready = true
-		h.hello.Runtime = fmt.Sprintf("rt-%d", i)
-		h.mu.Unlock()
+		conns[i] = linkRuntime(t, rh.reg, peer, 0, runtimewire.Hello{Runtime: fmt.Sprintf("rt-%d", i)})
 	}
 	defer func() {
 		for i := range count {
-			rh.reg.remove(conns[i])
+			rh.reg.Remove(conns[i])
 			peers[i].Close(io.EOF)
 		}
 		for _, h := range conns {
-			for {
-				h.mu.Lock()
-				busy := h.hubNotifying
-				h.mu.Unlock()
-				if !busy {
-					break
-				}
+			for h.HubDraining() {
 				runtime.Gosched()
 			}
 		}
@@ -439,11 +418,9 @@ func TestRuntimeHostConcurrentAttachHostOffAndWatchesInvariant(t *testing.T) {
 			// Under rh.mu -> rh.reg.mu, hostOff must always match the currently attached node.
 			rh.mu.Lock()
 			cur := rh.hub.Load()
-			rh.reg.mu.Lock()
-			off := rh.reg.hostOff
-			rh.reg.mu.Unlock()
+			off := rh.reg.HostExcluded(proto.EnginePaseo)
 			rh.mu.Unlock()
-			if cur != nil && (off == nil || off(proto.EnginePaseo) != cur.engineHostOff(proto.EnginePaseo)) {
+			if cur != nil && off != cur.engineHostOff(proto.EnginePaseo) {
 				mismatch.Store(true)
 			}
 		}
@@ -480,20 +457,20 @@ func TestRuntimeHostConcurrentAttachHostOffAndWatchesInvariant(t *testing.T) {
 	a.eng.name = proto.EngineHerdr
 	b := &Node{}
 	b.eng.name = proto.EnginePaseo
-	rh.attach(a)
+	detachA := rh.attach(a)
 	rh.attach(b)
-	rh.reg.watches.Load().Watch(1, "session-b", 11, "", t.Context())
-	detachTestHub(rh, a)
+	rh.reg.Book().Watch(1, "session-b", 11, "", t.Context())
+	detachA()
 
-	rh.reg.mu.Lock()
-	gotSeq := rh.reg.watches.Load().Cursor("session-b")
-	off := rh.reg.hostOff
-	rh.reg.mu.Unlock()
+	gotSeq := rh.reg.Book().Cursor("session-b")
 	if gotSeq != 11 {
 		t.Fatalf("stale detach(a) wiped b's watch: its cursor = %d, want 11", gotSeq)
 	}
-	if off == nil || off(proto.EnginePaseo) {
-		t.Fatalf("hostOff does not match attached Paseo node: off(paseo)=%v", off != nil && off(proto.EnginePaseo))
+	if rh.reg.HostExcluded(proto.EnginePaseo) {
+		t.Fatalf("hostOff does not match attached Paseo node: excluded=true")
+	}
+	if !rh.reg.HostExcluded(proto.EngineCindy) {
+		t.Fatalf("stale detach(a) cleared b's hostOff: Cindy excluded=false, want true")
 	}
 }
 
@@ -523,17 +500,12 @@ func TestRuntimeHostListenFailureAndHubHoldCoalescing(t *testing.T) {
 			rec := &hubEventRecorder{}
 			peer := rpc.New("r", rec)
 			defer peer.Close(io.EOF)
-			h := rh.reg.add(peer)
-			defer rh.reg.remove(h)
-			h.mu.Lock()
-			h.ready = true
-			h.hello.Runtime = "rt-hold"
-			h.hubStateInit = true
-			h.hubLastConnected = false
-			h.hubLastEpoch = 0
+			h := linkRuntime(t, rh.reg, peer, 0, runtimewire.Hello{Runtime: "rt-hold"})
+			defer rh.reg.Remove(h)
+			h.ToldInReply(runtimewire.HostNotices{})
 			// Simulate two overlapping runtime.hello calls holding notifications.
-			h.hubHolders = 2
-			h.mu.Unlock()
+			h.HoldNotices()
+			h.HoldNotices()
 
 			a := &Node{}
 
@@ -554,9 +526,7 @@ func TestRuntimeHostListenFailureAndHubHoldCoalescing(t *testing.T) {
 			}
 
 			// A subsequent overlapping hello that fails registerRuntime must still release and drain queued updates.
-			h.mu.Lock()
-			h.hubHolders++
-			h.mu.Unlock()
+			h.HoldNotices()
 			b := &Node{}
 			rh.attach(b)
 			synctest.Wait()
@@ -605,4 +575,35 @@ func TestRuntimeHostBridgeRegistryConcurrentCalls(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+// A start prepared for a connection must not reach it once its instance or
+// either of the two generations used for admission changes.
+func TestRuntimeAssistantPlainStartRechecksTarget(t *testing.T) {
+	for _, change := range []string{"replace", "profile", "capabilities"} {
+		t.Run(change, func(t *testing.T) {
+			n, _ := testNode(t)
+			n.runtimes = newRuntimeDir()
+			var writes atomic.Int32
+			peer := rpc.New("r", &hookRWC{Reader: bytes.NewReader(nil), w: io.Discard, closeFn: func() error { return nil }, onWrite: func([]byte) { writes.Add(1) }})
+			defer peer.Close(io.EOF)
+			hello := runtimewire.Hello{Runtime: "external", Instance: "one", Caps: runtimewire.HelloCaps{Start: true, Assistant: true}}
+			h := linkRuntime(t, n.runtimes, peer, 0, hello)
+			gen, capGen := h.CurrentProfileGen(), h.CurrentCapGen()
+			switch change {
+			case "replace":
+				linkRuntime(t, n.runtimes, nil, 0, hello)
+			case "profile":
+				n.runtimes.InvalidateDataDir(h, t.TempDir())
+			case "capabilities":
+				n.runtimes.SetLaunchers(h, nil)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, _, err := n.runtimeStartWithAck(ctx, h, map[string]any{"assistant": true}, nil, "", gen, capGen, nil)
+			if err == nil || writes.Load() != 0 {
+				t.Fatalf("stale start: err=%v writes=%d", err, writes.Load())
+			}
+		})
+	}
 }

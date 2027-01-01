@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -207,7 +208,7 @@ func TestCancelDefersStoppingAndArchivingAgents(t *testing.T) {
 	s.todos.todos[todo.ID].DoneAt = &old
 	s.todos.mu.Unlock()
 	s.taskActivity.mu.Lock()
-	s.taskActivity.times[runtimeListID("mac", row.SessionID)] = old
+	s.taskActivity.times[archiveread.RuntimeListID("mac", row.SessionID)] = old
 	s.taskActivity.mu.Unlock()
 	row.Status, row.State, row.PendingInteractions = proto.StatusIdle, proto.StateIdle, 0
 	ft.d.setSessions("mac", []proto.Session{row})

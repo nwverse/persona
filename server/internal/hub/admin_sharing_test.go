@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -360,8 +361,8 @@ func TestAdminOwnerSubjectRenameRealPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix {
-		return []ifacePrefix{{prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
+	h.admin.prefixes = func() []httpauth.InterfacePrefix {
+		return []httpauth.InterfacePrefix{{Prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
 	}
 	mux := h.routes()
 	c := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")

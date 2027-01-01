@@ -4,6 +4,8 @@
  * and `web/src/lib/sidebar-pages.ts`.
  */
 
+import { projectedVisiblePages } from './NavigationProjection.ts';
+
 export const SIDEBAR_PAGES_MAX: number = 256;
 export const SIDEBAR_GROUPS_MAX: number = 32;
 export const SIDEBAR_GROUP_TITLE_MAX: number = 40;
@@ -666,8 +668,8 @@ export function arrangeHarmonyNavigationPages(
         : defaultCanon
     )
   );
-  const orderedCanon = orderNavigationKeys(defaultCanon, canonicalOrder)
-    .filter((key: string) => !omitted.has(key) && enabled.has(key));
+  const orderedCanon = projectedVisiblePages(defaultCanon, canonicalOrder, enabled, omitted, (): string[] =>
+    orderNavigationKeys(defaultCanon, canonicalOrder).filter((key: string) => !omitted.has(key) && enabled.has(key)));
   const shownExplicit = new Set<string>((pages?.shown || []).map((k: string) => canonicalSidebarPageKey(k)));
   const hiddenExplicit = new Set<string>((pages?.hidden || []).map((k: string) => canonicalSidebarPageKey(k)));
   const hiddenHubCanon = new Set<string>();

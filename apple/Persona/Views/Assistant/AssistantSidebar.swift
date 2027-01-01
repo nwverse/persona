@@ -964,10 +964,6 @@ extension AssistantSidebar {
                         Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline)
                     }
                 }
-                .compositingGroup()
-                .shadow(color: isVerticalRailFoot ? StyleSpec.current.softShadow : .clear,
-                        radius: isVerticalRailFoot ? Theme.Space.s : Theme.Space.flush,
-                        y: isVerticalRailFoot ? Theme.Space.xxs : Theme.Space.flush)
             } else if let openSettings {
                 Button(action: openSettings) {
                     ChromeCircleLabel(symbol: Theme.Icon.settings, style: .glass, metrics: .sidebarAvatar)

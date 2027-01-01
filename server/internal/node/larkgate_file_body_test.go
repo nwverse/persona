@@ -197,7 +197,7 @@ func TestLarkFileBodyAuthlessCannotAuthorizeStaleContent(t *testing.T) {
 				no := false
 				return proto.Resolution{Allow: &no}
 			}
-			decision, _, err := n.larkCheck(context.Background(), testThread, cwd, tc.command, proto.Interaction{
+			decision, _, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command, proto.Interaction{
 				SessionID: testThread,
 				ExpiresAt: time.Now().Add(time.Minute),
 			})
@@ -265,7 +265,7 @@ func TestLarkFileBodyBypassModeUnchanged(t *testing.T) {
 				no := false
 				return proto.Resolution{Allow: &no}
 			}
-			decision, _, err := n.larkCheck(context.Background(), testThread, cwd, tc.command, proto.Interaction{
+			decision, _, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command, proto.Interaction{
 				SessionID: testThread,
 				ExpiresAt: time.Now().Add(time.Minute),
 			})

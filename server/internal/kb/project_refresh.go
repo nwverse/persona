@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -128,12 +129,78 @@ type projectDigest struct {
 	Keywords   []string        `json:"keywords"`
 }
 
+// projectStarveAfter is how many cooldowns a project may wait without a rewrite before it goes ahead of
+// higher-relevance projects. Without it a project with relevance 0 (never rewritten, or locked: applyTags keeps its
+// relevance) and a lower-relevance one would never be picked while higher ones come due again every cooldown.
+const projectStarveAfter = 2
+
+// projectWaitStart is since when p has been waiting for a rewrite: its last rewrite, or for a project never rewritten
+// (whose first score is written by the rewrite itself) since it was created (its update when the creation time is
+// missing). A zero start is a project with no recorded time at all.
+func projectWaitStart(p *Project) time.Time {
+	if !p.RewrittenAt.IsZero() {
+		return p.RewrittenAt
+	}
+	if !p.Created.IsZero() {
+		return p.Created
+	}
+	return p.Updated
+}
+
+// projectStarved reports whether p has waited projectStarveAfter cooldowns (or more) since projectWaitStart (its
+// last rewrite, or for a never-rewritten project its creation, or its update when that is missing), so it goes ahead
+// of a project with a higher relevance that has only just come due. A cooldown of zero or less counts as
+// defaultProjectEvery. A project with no recorded time at all has waited longest and is starved at once.
+func projectStarved(p *Project, now time.Time, cooldown time.Duration) bool {
+	start := projectWaitStart(p)
+	if start.IsZero() {
+		return true
+	}
+	if cooldown <= 0 {
+		cooldown = defaultProjectEvery
+	}
+	return now.Sub(start) >= projectStarveAfter*cooldown
+}
+
+// projectRefreshBefore orders the dirty projects a round may rewrite: a refresh the owner or the assistant asked for
+// goes first; then starved projects (waiting projectStarveAfter cooldowns since their last rewrite, or for a project
+// never rewritten since it was created or updated, and at once when it records no time at all), the longest waiting
+// first; then the rest by relevance. Ties go by the oldest rewrite, creation and slug, so the order is deterministic.
+func projectRefreshBefore(a, b *Project, now time.Time, cooldown time.Duration) bool {
+	if a.RefreshAsked != b.RefreshAsked {
+		return a.RefreshAsked
+	}
+	as, bs := projectStarved(a, now, cooldown), projectStarved(b, now, cooldown)
+	if as != bs {
+		return as
+	}
+	if as {
+		if aw, bw := projectWaitStart(a), projectWaitStart(b); !aw.Equal(bw) {
+			return aw.Before(bw)
+		}
+	}
+	if a.Relevance != b.Relevance {
+		return a.Relevance > b.Relevance
+	}
+	if !a.RewrittenAt.Equal(b.RewrittenAt) {
+		return a.RewrittenAt.Before(b.RewrittenAt)
+	}
+	if !a.Created.Equal(b.Created) {
+		return a.Created.Before(b.Created)
+	}
+	return a.Slug < b.Slug
+}
+
 // RefreshProjects updates projects with news, including summaries when enabled. It returns the number refreshed
 // and makes at most max model calls, including failures. A project whose rewrite failed waits like a chat
 // whose compression failed (retryWait), so a model that keeps failing (2026-11-08: a model name the endpoint did not
 // serve, 404 every two minutes) does not cost a call and a log line every round. A project rewritten less than the
 // pacing's project_cooldown ago waits too, still dirty, so the news it gets meanwhile is one rewrite at the end of the
-// cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. Only the knowledge base loop calls it.
+// cooldown (pacing.go); one the owner or the assistant asked to refresh goes first. A project that has waited
+// projectStarveAfter cooldowns without a rewrite (since its last rewrite, or for a never-rewritten project since its
+// creation or update; at once when it records no time at all) goes ahead of higher-relevance ones so none is starved
+// (projectRefreshBefore).
+// Only the knowledge base loop calls it.
 func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 	if e.Model == nil {
 		return 0
@@ -153,10 +220,7 @@ func (e *Engine) RefreshProjects(ctx context.Context, max int) int {
 	}
 	e.retries().projects.keep(live) // done, merged or gone in the meantime
 	sort.Slice(dirty, func(i, j int) bool {
-		if dirty[i].RefreshAsked != dirty[j].RefreshAsked {
-			return dirty[i].RefreshAsked
-		}
-		return dirty[i].Relevance > dirty[j].Relevance
+		return projectRefreshBefore(dirty[i], dirty[j], now, pace.projectEvery)
 	})
 	n, calls := 0, 0
 	for _, p := range dirty {
@@ -199,12 +263,29 @@ func (e *Engine) refreshProject(ctx context.Context, p *Project) error {
 // serially in their own lane, so the longer background budget is cheap; set it back to 3*time.Minute to roll back.
 const projectRefreshTimeout = 6 * time.Minute
 
-// Allow 20% for Markdown on top of the prompt's 1500/2500 character targets.
-func projectSummaryLimit(kind string) int {
+// ProjectSummaryLimit returns the maximum rune count allowed for an auto-generated
+// project summary body (excluding the "# <Name>\n\n" heading added by commitProject).
+// It allows 20% for Markdown on top of the prompt's 1500/2500 character targets.
+func ProjectSummaryLimit(kind string) int {
 	if kind == "long" {
 		return 2500 * 12 / 10
 	}
 	return 1500 * 12 / 10
+}
+
+func projectSummaryHeading(name string) string {
+	return "# " + name + "\n\n"
+}
+
+// ProjectSummaryReadLimit returns the full-mode rune ceiling for reading a project's
+// summary.md. It matches ProjectSummaryLimit(p.Kind) plus the "# <Name>\n\n" heading
+// written by commitProject so any auto-generated summary fits without tail truncation,
+// while oversized manual summaries remain bounded.
+func ProjectSummaryReadLimit(p *Project) int {
+	if p == nil {
+		return ProjectSummaryLimit("")
+	}
+	return ProjectSummaryLimit(p.Kind) + utf8.RuneCountInString(projectSummaryHeading(p.Name))
 }
 
 // refreshProjectCall extracts project fields and optionally rewrites the summary. It reports whether it called the model.

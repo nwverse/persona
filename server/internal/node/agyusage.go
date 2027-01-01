@@ -13,6 +13,7 @@ import (
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -148,14 +149,14 @@ func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *agyRound) {
 		return
 	}
 	var conversation string
-	if s.SourceInstanceID != agyRemoteRuntimeID {
-		if h := n.runtimes.ownerOf(s.SessionID); h != nil {
-			if dir := h.agyDataDir(); dir != "" {
+	if s.SourceInstanceID != runtimeowner.AgyRemoteRuntimeID {
+		if h := n.runtimes.OwnerOf(s.SessionID); h != nil {
+			if dir := h.AgyDataDir(); dir != "" {
 				n.rememberAgyRoot(dir)
 			}
 			if conv, _, ok := n.agyRuntimeConversation(h, s.SessionID); ok {
 				conversation = conv
-			} else if !h.isDaemon() && !h.remoteAgent() {
+			} else if !h.IsDaemon() && !h.RemoteAgent() {
 				conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
 			}
 		} else {

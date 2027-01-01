@@ -23,7 +23,7 @@ var assistantSettle atomic.Int64 // ns; 0 means time.Second (tests only: shortSe
 func settleFor() time.Duration { return cmp.Or(time.Duration(assistantSettle.Load()), time.Second) }
 
 func (n *Node) RoundTranscript(id string) (nodeassistant.RoundAnchor, error) {
-	tr, err := nodeassistant.ParseRoundAnchor(n.transcriptPath(id))
+	tr, err := nodeassistant.ParseRoundAnchor(n.TranscriptPath(id))
 	if err != nil {
 		n.logf("assistant %s: read its transcript for the round: %v", id, err)
 	}
@@ -35,7 +35,7 @@ func (n *Node) InstalledClaude(ctx context.Context) string {
 }
 
 func (n *Node) roundActivity(p *nodeassistant.Process) bool {
-	return n.subagentUnder(p) || n.hookFlights.active(p.ID())
+	return n.subagentUnder(p) || n.flow.InFlight(p.ID())
 }
 
 // settleSoon has p, a round's process that just printed a line, looked at once it may have settled (roundSettled).
@@ -69,7 +69,7 @@ func (n *Node) roundSettled(p *nodeassistant.Process) {
 	}
 	n.settleConversationEdit(p)
 	if retire {
-		n.seat().RetireRound(n.assistantExec(), n.state, n.recoveries(), p, settleFor(), n.roundActivity)
+		n.seat().RetireRound(n.assistantExec(), n.state, n.processes.Recoveries(), p, settleFor(), n.roundActivity)
 	}
 	n.notifySessionsSoon()
 }

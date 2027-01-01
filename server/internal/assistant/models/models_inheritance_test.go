@@ -66,6 +66,7 @@ func newInheritanceTestHost(t *testing.T) (*Component, *inheritanceTestHost, *us
 			{ID: "other-voice", Name: "Other voice", Default: "speech-default", Models: []assistantwire.ModelChoice{{ID: "speech-default"}}},
 		}}
 	c.host = h
+	c.assistantIDFn = h.AssistantID
 	putInheritanceSetting(t, st, LaunchersZshrcKey, f.zshrc)
 	key, err := c.SealKey("example-fixture-key")
 	if err != nil {

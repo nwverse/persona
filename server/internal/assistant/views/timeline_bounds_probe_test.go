@@ -59,15 +59,15 @@ type timelineProbeHost struct {
 
 func (h *timelineProbeHost) RunCtx() context.Context { return h.life }
 
-func (h *timelineProbeHost) TimelineHighlightsEnabled(context.Context) bool { return true }
-
-func (h *timelineProbeHost) ModelPaused(error) (bool, bool) { return false, false }
-
-func (h *timelineProbeHost) InfoTagFailure(error) string { return "synthetic" }
+func (h *timelineProbeHost) ViewSettings(context.Context) SettingsView {
+	return NewSettingsView(false, true, "")
+}
 
 func (h *timelineProbeHost) ConversationEvent(context.Context, string, any) { h.events.Add(1) }
 
-func (h *timelineProbeHost) PurposeModelFingerprint(context.Context, string) (string, error) {
+func (h *timelineProbeHost) TimelineModels() TimelineModels { return h }
+
+func (h *timelineProbeHost) ModelFingerprint(context.Context, string) (string, error) {
 	return h.fp, nil
 }
 
@@ -97,7 +97,7 @@ func (h *timelineProbeHost) Chat(ctx context.Context, r ai.Request) (ai.Reply, e
 	return ai.Reply{Text: string(b)}, nil
 }
 
-func (h *timelineProbeHost) TimelineImportancePurposeModel() *ai.Client {
+func (h *timelineProbeHost) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, h.Chat)
 }
 

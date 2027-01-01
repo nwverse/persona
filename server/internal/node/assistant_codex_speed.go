@@ -33,7 +33,7 @@ func (n *Node) assistantSpeedRow(c *nodeassistant.CodexConn, s *proto.Session) {
 		if nodeassistant.CodexPermissionControlEligible(
 			control, s.SessionID, c.Process().StartedWith().Guest, c.Process().Origin() == originInbox,
 			st.DispatchReadonly(), st.IsSubagent(), st.Guest() != nil, st.Origin() == originInbox,
-			st.AppMode(), st.IsMain(), n.policy.Snapshot().Config().WriteBoundary.IsZero(),
+			st.AppMode(), st.IsMain(), n.commands.Policy().Snapshot().Config().WriteBoundary.IsZero(),
 		) {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true}

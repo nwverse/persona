@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -77,12 +78,12 @@ func (h *Hub) notices() push.Notices {
 		Card:             h.reported.cards.Find,
 		MainConversation: h.isMainForManager, ModuleOff: h.moduleChoiceOff, LinkDesktopOnline: h.linkDesktopOnline,
 		AgentFinished: func(manager, machineID, machine, sessionID, title string) {
-			if !h.sessionHiddenFromExtensions(machineID, sessionID) { // only of a session the extensions are shown (extension_private.go)
+			if !extsocket.SessionHiddenFromExtensions(machineID, sessionID, h.extensionSessionSpace) { // only of a session the extensions are shown (extension_private.go)
 				h.emitToExtensions(manager, "agent.finished", map[string]any{"machine_id": machineID, "machine": machine, "session_id": sessionID, "title": title})
 			}
 		},
 		AgentNeedsYou: func(manager, machine string, ix proto.Interaction, summary string) {
-			if !h.hiddenFromExtensions(ix) { // only of a card the extensions are shown (extension_private.go)
+			if !extsocket.HiddenFromExtensions(ix, h.extensionSessionSpace) { // only of a card the extensions are shown (extension_private.go)
 				h.emitToExtensions(manager, "agent.needs_you", map[string]any{"machine_id": ix.MachineID, "machine": machine, "session_id": ix.SessionID,
 					"interaction_id": ix.ID, "kind": ix.Kind, "summary": summary})
 			}

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Sorting with Persona (docs/assistant/owner-utterances.md "Sorting with Persona", #25733): the owner taps the card's
@@ -505,7 +506,7 @@ func answered(ctx context.Context, st Store, s *sortNote, question string) (bool
 	}
 	for _, r := range recs {
 		ix, res := r.Interaction, r.Resolution
-		if ix.ToolName != "ask_user" || ix.Kind != proto.IxQuestion || ix.CreatedAt.Before(s.Started) || res == nil || res.Cancel ||
+		if !toolcaps.ForQuestion(ix.ToolName).Ask() || ix.Kind != proto.IxQuestion || ix.CreatedAt.Before(s.Started) || res == nil || res.Cancel ||
 			res.Dismiss || res.AnsweredBy != "" {
 			continue
 		}

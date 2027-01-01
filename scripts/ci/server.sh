@@ -269,7 +269,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
   # The built-in modules that run as extension programs (docs/architecture/core-and-modules.md "Provider seams"): left
   # out, the binaries build without their subcommands and the extension host registers no such extension. The modules'
   # own tests do not depend on the tags: they run in the shards.
-  if [ -d server/extensions/volc ] || [ -d server/internal/modules/voice ]; then
+  if [ -d server/internal/modules/voice ] || [ -f server/internal/modules/all/volc.go ]; then
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the speech modules' 900 bash -c 'cd server && for t in persona_without_volc persona_without_voice; do go test -tags "$t" -count=1 -timeout=6m ./internal/builtinext/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=6m -run "Volc|Voice|Transcription|Orphan|ModulesOff" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TranscriptionEndToEnd" ./internal/assistant/ || exit 1; done'
   fi
   if [ -d server/internal/modules/lark ]; then
@@ -278,12 +278,11 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
     # (internal/cliport), and their tests skip; the knowledge base's Lark import (internal/assistant/kblark) skips its
     # runs; the rest of the extension host and the assistant's Feishu paths still pass.
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the Lark module' 900 bash -c 'cd server && for t in persona_without_lark; do go test -tags "$t" -count=1 -timeout=6m ./internal/botport/... ./internal/botcard/... ./internal/larkhost/... ./internal/cliport/... ./internal/cliwire/... ./internal/assistant/kblark/... ./cmd/personad/... ./cmd/persona-manager/... && go test -tags "$t" -count=1 -timeout=8m -run "Lark|Feishu|Bot|Card|Connector|Inbox|Builtin|SelfSettings|Golden" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "Feishu|Bot|Card|Golden|KBLark" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/secrets/ || exit 1; done'
+    ci_run 'Remove the Lark module in a temporary checkout' 1800 bash -ec 'fixture="$(mktemp -d "${TMPDIR:-/tmp}/persona-ci-lark-db.XXXXXX")"; container="persona-ci-lark-db-$(basename "$fixture" | tr "[:upper:]" "[:lower:]")"; trap '"'"'docker rm -fv "$container" >/dev/null 2>&1 || true; rm -f "${fixture:?}/database.json"; rmdir "$fixture" 2>/dev/null || true'"'"' EXIT; docker run --detach --name "$container" -e POSTGRES_USER=persona -e POSTGRES_PASSWORD=ci-only -e POSTGRES_DB=persona_test -p 127.0.0.1::5432 postgres:18-alpine -c max_connections=500 -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null && python3 scripts/ci/postgres.py "$container" "$fixture/database.json" && python3 scripts/test/server_test_env.py --database-file "$fixture/database.json" -- bash scripts/ci/verify_lark_removal.sh'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = managers ]; then
-  if [ -d server/extensions/imessage ]; then
-    # Keep the managers lane's Messages check on the same dependency rules as the full archguard run.
-    ci_run 'Messages stays out of trimmed commands' 180 bash -ec 'cd server; go test -count=1 -run "^TestTrimmedCommandsExcludeOptionalPackages$/^(persona_without_imessage|persona_core_only)$" ./internal/archguard'
+  if [ -f server/internal/modules/all/github.go ] || [ -f server/internal/modules/all/imessage_standard.go ]; then
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/assistant/owndb/ ./internal/node/ || exit 1; done'
   fi
 fi

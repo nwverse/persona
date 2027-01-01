@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -286,16 +287,16 @@ func TestFeaturesFollowAMachineToItsNewManager(t *testing.T) {
 func TestFeaturesChangedWaitsForTheDefaultManager(t *testing.T) {
 	h, store := newProfileTestHub(t, "work")
 	h.bus.features.SetDelay(time.Millisecond)
-	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, 1)) // no id: reading it fails
+	requireNoError(t, store.PutSetting(t.Context(), federation.ManagerDefaultKey, 1)) // no id: reading it fails
 	requireThat(t, h.pushFeatures(), "it tries again with nobody to tell")
-	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, "work"))
+	requireNoError(t, store.PutSetting(t.Context(), federation.ManagerDefaultKey, "work"))
 	helloManager(t, h, "work", "test-flag")
 	page := joinHub(t, h, h.helloFor(principal{Role: roleFull}), roleFull, true, "")
-	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, 1))
+	requireNoError(t, store.PutSetting(t.Context(), federation.ManagerDefaultKey, 1))
 	helloManager(t, h, "work", "test-flag", "test-new")
 	h.managersChanged()
 	<-time.After(200 * time.Millisecond) // many tries: a list without test-flag would be the next one read
-	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, "work"))
+	requireNoError(t, store.PutSetting(t.Context(), federation.ManagerDefaultKey, "work"))
 	nextFeatures(t, page, []string{"test-flag", "test-new"}, nil)
 }
 

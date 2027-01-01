@@ -310,6 +310,7 @@ data class AssistantConversation(
                     when (val member = members.single()) {
                         is UnifiedFoldMember.Round -> emitRoundBlock(only)
                         is UnifiedFoldMember.ServerFold -> out += ChatLine.Extra(member.id, member)
+                        is UnifiedFoldMember.Feed -> out += ChatLine.Extra(member.id, AssistantExtra.Feed(member.item))
                     }
                     return
                 }
@@ -321,36 +322,12 @@ data class AssistantConversation(
                         when (val member = b.member) {
                             is UnifiedFoldMember.Round -> emitRoundBlock(b)
                             is UnifiedFoldMember.ServerFold -> out += ChatLine.Extra(member.id, member)
+                            is UnifiedFoldMember.Feed -> out += ChatLine.Extra(member.id, AssistantExtra.Feed(member.item))
                         }
                     }
                 } else {
                     // Keep the rare role-activity collaboration rows visible under the summary.
                     blocks.forEach { b -> out += b.members.filterIsInstance<ChatLine.Collaboration>() }
-                }
-            }
-
-            /**
-             * A server `scope="background"` placeholder arrives as a `fold` step inside a Work line. Only a line that
-             * consists solely of such placeholders is absorbed into the unified run; mixed work lines keep their normal
-             * fold rendering so no tool step is lost.
-             */
-            fun serverBackgroundBlocks(line: ChatLine.Work): List<FoldedBlock>? {
-                if (!folding.unified) return null
-                val folded = line.steps.mapNotNull { step ->
-                    (step as? persona.core.domain.lines.WorkItem.Folded)?.item?.item?.takeIf {
-                        it.kind == "fold" && it.fold?.scope == "background"
-                    }
-                }
-                if (folded.isEmpty() || folded.size != line.steps.size) return null
-                return folded.map { foldItem ->
-                    val fold = foldItem.fold!!
-                    val member = UnifiedFoldMember.ServerFold(
-                        foldItem = foldItem,
-                        category = serverFoldCounts(fold).firstOrNull()?.kind ?: BackgroundFoldCategories.NOTICE,
-                        rounds = serverFoldRounds(fold),
-                        categories = serverFoldCounts(fold),
-                    )
-                    FoldedBlock(member = member, lineId = foldItem.id, round = null, members = emptyList(), open = false)
                 }
             }
 
@@ -376,6 +353,55 @@ data class AssistantConversation(
                 timelineBySeq = emptyMap()
             }
 
+            /**
+             * A server `scope="background"` placeholder arrives as a `fold` step inside a Work line. Only a line that
+             * consists solely of such placeholders is absorbed into the unified run; mixed work lines keep their normal
+             * fold rendering so no tool step is lost.
+             */
+            fun serverBackgroundBlocks(line: ChatLine.Work): List<FoldedBlock>? {
+                if (!folding.unified) return null
+                val folded = line.steps.mapNotNull { step ->
+                    (step as? persona.core.domain.lines.WorkItem.Folded)?.item?.item?.takeIf {
+                        it.kind == "fold" && it.fold?.scope == "background"
+                    }
+                }
+                if (folded.isEmpty() || folded.size != line.steps.size) return null
+                return folded.map { foldItem ->
+                    val fold = foldItem.fold!!
+                    val counts = serverFoldCounts(fold)
+                    val foldClass = folding.timelinePolicy?.let { policy ->
+                        timelineBySeq[foldItem.seq.toLong()]?.value?.let { assessTimelineEntry(it, policy).classId }
+                    }
+                    val member = UnifiedFoldMember.ServerFold(
+                        foldItem = foldItem,
+                        category = counts.firstOrNull()?.kind ?: BackgroundFoldCategories.NOTICE,
+                        rounds = serverFoldRounds(fold),
+                        categories = counts,
+                        timelineClass = foldClass,
+                    )
+                    FoldedBlock(member = member, lineId = foldItem.id, round = null, members = emptyList(), open = false)
+                }
+            }
+
+            fun appendToGroupBuffer(block: FoldedBlock) {
+                val grouping = folding.timelinePolicy?.grouping
+                if (groupBuffer.isNotEmpty() && grouping != null) {
+                    val canJoin = when (grouping) {
+                        persona.core.contracts.generated.UIPlacementTimelineGrouping.Adjacent -> true
+                        persona.core.contracts.generated.UIPlacementTimelineGrouping.SameClass -> {
+                            val firstClass = groupBuffer.first().member.timelineClass
+                            val nextClass = block.member.timelineClass
+                            firstClass != null && nextClass != null && firstClass == nextClass
+                        }
+                        persona.core.contracts.generated.UIPlacementTimelineGrouping.Single,
+                        is persona.core.contracts.generated.UIPlacementTimelineGrouping.Unknown,
+                        -> false
+                    }
+                    if (!canJoin) flushGroup()
+                }
+                groupBuffer += block
+            }
+
             var i = 0
             while (i < lines.size) {
                 val id = owners[i]
@@ -383,7 +409,7 @@ data class AssistantConversation(
                     val serverBlocks = (lines[i] as? ChatLine.Work)?.let(::serverBackgroundBlocks)
                     if (serverBlocks != null) {
                         // Absorb the placeholder(s) into the current unified run; a later real line flushes it.
-                        groupBuffer += serverBlocks
+                        serverBlocks.forEach(::appendToGroupBuffer)
                         i++; continue
                     }
                     flushGroup()
@@ -456,20 +482,38 @@ data class AssistantConversation(
                     flushGroup()
                     out += members; continue
                 }
+                val resolvedTimelineClass = if (timelinePolicy != null) {
+                    val first = ordered.firstOrNull()
+                    first?.let { opening ->
+                        var best = timelineById["transcript:round:${opening.id}"]
+                        if (opening.seq > 0) {
+                            timelineById["transcript:round:seq:${opening.seq}"]?.let {
+                                if (best == null || it.index < best.index) best = it
+                            }
+                            timelineBySeq[opening.seq.toLong()]?.let {
+                                if (best == null || it.index < best.index) best = it
+                            }
+                        }
+                        best?.value?.let { assessTimelineEntry(it, timelinePolicy).classId }
+                    }
+                } else null
                 val record = members.filterNot { it is ChatLine.Collaboration }
                 val summary = if (live || source.kind == "reaction") null else backgroundSummary(ordered, results, source)
-                val round = BackgroundRound(lineId, source, live, open, record, summary)
+                val round = BackgroundRound(lineId, source, live, open, record, summary, resolvedTimelineClass)
                 val resolvedCategory = category ?: BackgroundFoldCategories.NOTICE
-                groupBuffer += FoldedBlock(
-                    member = UnifiedFoldMember.Round(
+                appendToGroupBuffer(
+                    FoldedBlock(
+                        member = UnifiedFoldMember.Round(
+                            round = round,
+                            category = resolvedCategory,
+                            settledApproval = resolvedCategory == BackgroundFoldCategories.SETTLED_APPROVAL,
+                            timelineClass = resolvedTimelineClass,
+                        ),
+                        lineId = lineId,
                         round = round,
-                        category = resolvedCategory,
-                        settledApproval = resolvedCategory == BackgroundFoldCategories.SETTLED_APPROVAL,
+                        members = members,
+                        open = open,
                     ),
-                    lineId = lineId,
-                    round = round,
-                    members = members,
-                    open = open,
                 )
             }
             flushGroup()

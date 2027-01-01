@@ -35,6 +35,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node"
@@ -69,7 +70,7 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *ar
 		})
 		testPush(h)
 		h.public.id = id
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 		srv := httptest.NewTLSServer(h.routes())
 		port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -151,7 +152,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	makeEnrolled := func(subject string) string {
 		t.Helper()
 		id := "dev_" + randomHex(6)
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Name: "web", Kind: "web", Role: roleFull}, hashToken(raw)); err != nil {
 			t.Fatalf("CreateDeviceToken: %v", err)
 		}
@@ -166,7 +167,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	watchTok := artifactTestDevice(t, store, db.DeviceToken{Name: "watch", Kind: "watch", Role: roleAnswer})
 
 	// Local token present ONLY in member's store (not handed over / unknown to center).
-	memberOnlyTok := "jd_" + randomToken()
+	memberOnlyTok := "jd_" + httpauth.RandomToken()
 	if err := memberStore.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_local_" + randomHex(4), Name: "local-only", Kind: "web", Role: roleFull}, hashToken(memberOnlyTok)); err != nil {
 		t.Fatalf("member CreateDeviceToken: %v", err)
 	}
@@ -527,7 +528,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -987,7 +988,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -1525,7 +1526,7 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	if n := failures(); n != 0 {
 		t.Fatalf("visitor 401s counted as %d token guesses", n)
 	}
-	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + randomToken()}); code != http.StatusUnauthorized || failures() != 1 {
+	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + httpauth.RandomToken()}); code != http.StatusUnauthorized || failures() != 1 {
 		t.Fatalf("a wrong token = %d, counted %d", code, failures())
 	}
 

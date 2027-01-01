@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,7 +18,7 @@ func TestRuntimePlanSanitizationAndForwarding(t *testing.T) {
 	at := time.Date(2026, 12, 1, 22, 30, 0, 0, loc)
 	longTitle := strings.Repeat("🚀", 125) + "\nsecond line"
 
-	h := saidHello(&runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}})
+	h := linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 	rows := normalizeRuntimeSessions(h, []proto.Session{
 		{
 			SessionID: "agy-valid",
@@ -228,9 +229,8 @@ func TestAgyPaneListMergesAndClearsRuntimeRowPlan(t *testing.T) {
 	a["agent_status"] = proto.StatusWorking
 	seedAgents(t, n, f, a)
 
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, agyAgent)
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
 
 	at := time.Date(2026, 12, 1, 14, 40, 0, 0, time.UTC)
 	companionPlan := &proto.PlanInfo{
@@ -249,7 +249,7 @@ func TestAgyPaneListMergesAndClearsRuntimeRowPlan(t *testing.T) {
 		Cwd:       home,
 		Plan:      companionPlan,
 	}
-	n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{row}))
+	n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{row}))
 
 	findPaneRow := func() *proto.Session {
 		for _, s := range listSessions(t, n) {
@@ -274,7 +274,7 @@ func TestAgyPaneListMergesAndClearsRuntimeRowPlan(t *testing.T) {
 	}
 	found.Plan.Done = 99
 	found.Plan.Items[0].Text = "Mutated"
-	stored, _, ok := n.runtimes.agyPaneRuntimeRow(agyAgent + "-" + agyTestID)
+	stored, _, ok := n.runtimes.AgyPaneRuntimeRow(agyAgent + "-" + agyTestID)
 	if !ok || stored.Plan == nil || stored.Plan.Done != 2 || len(stored.Plan.Items) != 2 || stored.Plan.Items[0].Text != "Step 1" {
 		t.Fatalf("runtime row Plan was aliased/mutated: %+v", stored.Plan)
 	}
@@ -286,7 +286,7 @@ func TestAgyPaneListMergesAndClearsRuntimeRowPlan(t *testing.T) {
 		Cwd:       home,
 		Plan:      &proto.PlanInfo{Done: 0, Total: 0},
 	}
-	n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{clearedRow}))
+	n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{clearedRow}))
 	afterClear := findPaneRow()
 	if afterClear == nil {
 		t.Fatalf("merged AGY pane row missing after clear")

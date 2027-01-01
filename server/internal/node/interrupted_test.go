@@ -10,8 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -99,10 +103,10 @@ func TestRecordRunningKeepsRanAt(t *testing.T) {
 func TestNoteResumeFailed(t *testing.T) {
 	n, _ := testNode(t)
 	for id, err := range map[string]error{
-		"gone":  refusal(codexResumeRefused, "Codex could not find its session", nil),
+		"gone":  sessionexec.Refusal(codexhandoff.ResumeRefused, "Codex could not find its session", nil),
 		"fine":  nil,
 		"maybe": modelswitch.UnconfirmedStart(errors.New("no answer from the pane")),
-		"kept":  withKeptTab(refusal(proto.CodeAgentStartStalled, "stalled", nil), "w1:p1", time.Now()),
+		"kept":  withKeptTab(sessionexec.Refusal(proto.CodeAgentStartStalled, "stalled", nil), "w1:p1", time.Now()),
 		"late":  context.DeadlineExceeded,
 		"plain": errors.New("claude did not come up"),
 	} {
@@ -195,8 +199,8 @@ func TestRestartStillMarksAnAgentThatStopped(t *testing.T) {
 	n, f, _ := restartedNode(t)
 	n.boot.node = n.boot.node.Add(-30 * time.Second)
 	mustNoErr(t, os.Chtimes(f.sock, n.boot.node, n.boot.node))
-	n.observeReplay(sockRequest{Pane: restartPane}, hookInput{SessionID: sidA, HookEventName: "UserPromptSubmit"}, n.boot.node.Add(-time.Minute))
-	n.bindPaneSeen(restartPane, sidB, time.Now)
+	n.flow.Observation(n, n, bashGate{n}).Replay(sockRequest{Pane: restartPane}, hookwire.Input{SessionID: sidA, HookEventName: "UserPromptSubmit"}, n.boot.node.Add(-time.Minute))
+	n.BindPaneSeen(restartPane, sidB, time.Now)
 	herdrSilent(f)
 	notInterrupted(t, n, listSessions(t, n), "before herdr answered")
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))

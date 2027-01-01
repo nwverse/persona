@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -70,4 +73,85 @@ func (h Selector) ByTodo(r *http.Request) (string, error) {
 		}
 	}
 	return h.Request(r)
+}
+
+// Own returns owner, the manager of the thing r is about; h.other when r carries an extension's token
+// of another manager (an extension acts on its own manager's things only, as its manager does).
+func (h Selector) Own(r *http.Request, owner string) (string, error) {
+	if id := h.extension(r); id != "" && owner != id {
+		return "", h.other
+	}
+	return owner, nil
+}
+
+// Reach checks, before the request is served, that an extension's token p is about its own manager's
+// things only: a route of a machine ({mid}, machines/{id}), a session ({mid}/{sid}), a pending card
+// (interactions/{id}) or a conversation (assistant/conversations/{id}) of another manager's is h.other. What a
+// route takes in its query or body is the route's to check (TestEveryExtensionRouteIsBounded). This covers the routes the hub serves itself as much
+// as the ones it forwards by owner (byMachine, bySession, byInteraction check the same).
+func (h Selector) Reach(r *http.Request, manager string, mux *http.ServeMux, machine, interaction, conversation func(string) string) error {
+	if manager == "" || mux == nil {
+		return nil
+	}
+	_, pattern := mux.Handler(r)
+	route, values := PathValues(pattern, r)
+	mid := values["mid"]
+	if mid == "" && strings.HasPrefix(route, "/api/v1/machines/{id}") {
+		mid = values["id"]
+	}
+	if mid != "" && machine(mid) != manager {
+		return h.other
+	}
+	if strings.HasPrefix(route, "/api/v1/interactions/{id}") {
+		if o := interaction(values["id"]); o != "" && o != manager {
+			return h.other
+		}
+	}
+	if strings.HasPrefix(route, "/api/v1/assistant/conversations/{id}") {
+		if o := conversation(values["id"]); o != "" && o != manager {
+			return h.other
+		}
+	}
+	return nil
+}
+
+// byConversation: the manager whose conversation {id} is; one no snapshot lists goes by the request.
+// An extension's token reaches only its own manager's conversations.
+func (h Selector) ByConversation(r *http.Request, owner func(string) string) (string, error) {
+	if h.extension(r) != "" {
+		if id := owner(r.PathValue("id")); id != "" {
+			if _, err := h.Own(r, id); err != nil {
+				return "", err
+			}
+		}
+		return h.Request(r)
+	}
+	if named := assistantwire.NamedManager(r); named == "" {
+		if id := owner(r.PathValue("id")); id != "" {
+			return id, nil
+		}
+	}
+	return h.Request(r)
+}
+
+type RosterStore interface {
+	BusIdentityByID(context.Context, string) (*db.BusIdentity, error)
+}
+
+func RosterHas(ctx context.Context, id string, live func(string) (string, bool), store func() RosterStore) (has, sure bool) {
+	if id == assistantwire.AssistantID {
+		return true, true
+	}
+	if role, ok := live(id); ok {
+		return role != bus.RoleComponent, true
+	}
+	s := store()
+	if s == nil {
+		return false, true
+	}
+	b, err := s.BusIdentityByID(ctx, id)
+	if err != nil {
+		return false, false
+	}
+	return b != nil && b.Role == bus.RoleManager, true
 }
