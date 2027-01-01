@@ -19,7 +19,7 @@ type stubRuntimeSkillDeps struct {
 	prepared            bool
 	instructionPrepared bool
 	mu                  sync.Mutex
-	withSkillsCalls     int
+	restoreCalls        int
 	syncTargets         []string
 	logs                []string
 }
@@ -29,11 +29,11 @@ func (s *stubRuntimeSkillDeps) InstructionPrepared(string) bool { return s.instr
 func (s *stubRuntimeSkillDeps) SyncSkillDir(_ string, target string) {
 	s.syncTargets = append(s.syncTargets, target)
 }
-func (s *stubRuntimeSkillDeps) WithSkills(fn func()) {
+func (s *stubRuntimeSkillDeps) RestoreInstructions(cwd string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.withSkillsCalls++
-	fn()
+	s.restoreCalls++
+	RestoreInstructionFallback(cwd, s.Logf)
 }
 func (s *stubRuntimeSkillDeps) Logf(format string, args ...any) {
 	s.logs = append(s.logs, format)
@@ -93,8 +93,8 @@ func TestAssistantRuntimeSkillsForSendRestoresFallbackInsideWithSkills(t *testin
 	deps := &stubRuntimeSkillDeps{prepared: false, instructionPrepared: true}
 	AssistantRuntimeSkillsForSend(deps, cwd)
 
-	if deps.withSkillsCalls != 1 {
-		t.Fatalf("WithSkills calls = %d, want 1", deps.withSkillsCalls)
+	if deps.restoreCalls != 1 {
+		t.Fatalf("RestoreInstructions calls = %d, want 1", deps.restoreCalls)
 	}
 	if len(deps.syncTargets) != 0 {
 		t.Fatalf("unexpected SyncSkillDir calls: %v", deps.syncTargets)

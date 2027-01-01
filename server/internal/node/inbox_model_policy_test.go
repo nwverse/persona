@@ -801,11 +801,11 @@ func TestAutonomousRetriesRequireKnownOrigin(t *testing.T) {
 			f.n.processes.Register(id, "", p)
 			if name == "model recovery" {
 				attempt := f.n.failTurn(p)
-				f.n.stopAssistantOf(p)
+				f.n.seat().StopBound(p)
 				f.n.runAssistantRecovery(p, attempt)
 			} else {
 				_ = os.WriteFile(f.n.TranscriptPath(id), []byte(`{"type":"assistant","uuid":"a1","message":{"id":"msg_a1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1700000,"output_tokens":25}}}`+"\n"), 0o600)
-				f.n.processes.CheckTurnUsage(p, f.n.TranscriptPath(id), f.n.processes.Recoveries().SendsAgain(id), f.n.cacheWarmPool(), f.n.turnUsageActions(), f.n.logger.Printf)
+				f.n.processes.CheckTurnUsage(p, f.n.TranscriptPath(id), f.n.processes.Recoveries().SendsAgain(id), f.n.processes.WarmPool(), f.n.turnUsageActions(), f.n.logger.Printf)
 			}
 			if !strings.Contains(f.log.String(), errAssistantOriginUnknown.Error()) || f.proc(id) != nil || f.file("cli-argv") != "" {
 				t.Fatalf("unattested %s restarted ordinary tools: argv=%q log=%s", name, f.file("cli-argv"), f.log.String())
@@ -1009,20 +1009,20 @@ func TestInboxDoesNotAdoptOrdinaryToolSpare(t *testing.T) {
 	n := assistantNode(t)
 	p := testProc(agentexec.ProcessStart{ID: "spare", Agent: "claude", Launcher: "claude", Cwd: n.home, Born: time.Now(), Fingerprint: n.executionFingerprint("claude", modelExecution{})})
 	n.processes.KeepSpare(p)
-	if got := n.adoptSpareFor(n.home, "claude", "default", modelExecution{Origin: originInbox}); got != nil {
+	if got := n.adoptSpareFor(n.home, "claude", "default", new(string), modelExecution{Origin: originInbox}); got != nil {
 		t.Fatal("Inbox adopted a process started with ordinary built-in tools")
 	}
 	if n.processes.Spare() != p {
 		t.Fatal("the refused spare was consumed")
 	}
-	if got := n.adoptSpareFor(n.home, "claude", "default", modelExecution{}); got != p {
+	if got := n.adoptSpareFor(n.home, "claude", "default", new(string), modelExecution{}); got != p {
 		t.Fatal("ordinary conversation did not retain warm-spare adoption")
 	}
 	// Isolate the explicit guard from the origin-bearing execution fingerprint: even matching metadata must not let an
 	// Inbox conversation adopt a spare whose actual ordinary process already exposed SendMessage.
 	matching := testProc(agentexec.ProcessStart{ID: "matching-spare", Agent: "claude", Launcher: "claude", Cwd: n.home, Born: time.Now(), Fingerprint: n.executionFingerprint("claude", modelExecution{Origin: originInbox})})
 	n.processes.KeepSpare(matching)
-	if got := n.adoptSpareFor(n.home, "claude", "default", modelExecution{Origin: originInbox}); got != nil {
+	if got := n.adoptSpareFor(n.home, "claude", "default", new(string), modelExecution{Origin: originInbox}); got != nil {
 		t.Fatal("matching fingerprint bypassed the explicit ordinary-tool spare guard")
 	}
 	if n.processes.Spare() != matching {
@@ -1031,7 +1031,7 @@ func TestInboxDoesNotAdoptOrdinaryToolSpare(t *testing.T) {
 	ordinaryAlias := testProc(agentexec.ProcessStart{ID: "ordinary-alias-spare", Agent: "claude", Launcher: "claude", Cwd: n.home, Born: time.Now(), Fingerprint: n.executionFingerprint("claude", modelExecution{})})
 	n.processes.TakeSpare()
 	n.processes.KeepSpare(ordinaryAlias)
-	if got := n.adoptSpareFor(n.home, "claude", "default", modelExecution{Origin: "user"}); got != ordinaryAlias {
+	if got := n.adoptSpareFor(n.home, "claude", "default", new(string), modelExecution{Origin: "user"}); got != ordinaryAlias {
 		t.Fatal("an ordinary origin alias rejected a spare with the same built-in tool policy")
 	}
 }

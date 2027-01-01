@@ -65,7 +65,7 @@ func newRevisionRuntime(t *testing.T, policy, role string) *revisionRuntime {
 		t.Fatalf("start: %v, stored %q / %q", err, st.SupervisionInstructions, st.SupervisionRole)
 	}
 	// A frozen opening becomes eligible for refresh after compaction.
-	n.contextCompacted(revisionSession)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, revisionSession)
 	return r
 }
 

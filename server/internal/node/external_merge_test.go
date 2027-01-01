@@ -290,7 +290,7 @@ func TestExternalMergeBusyRoleChangeRefusesWithoutDelivery(t *testing.T) {
 			_, _ = f.n.external.Launchers(t.Context(), true)
 			p.HoldTurn()
 			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
-			f.n.contextCompacted(p.ID())
+			f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, p.ID())
 			before := f.file("external-stdin")
 			execution.SupervisionInstructions = next
 			_, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "must not run under the old policy"))
@@ -321,7 +321,7 @@ func TestExternalMergePolicyChangeUsesCurrentRevision(t *testing.T) {
 			update(binding.Revision)
 			_, _ = f.n.external.Launchers(t.Context(), true)
 			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
-			f.n.contextCompacted(id)
+			f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, id)
 			if _, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "continue under the current policy")); err != nil {
 				t.Fatalf("an idle policy change pinned the old revision instead of starting the current one: %v", err)
 			}
@@ -405,7 +405,7 @@ func TestExternalMergeRequiredRestartUsesCurrentRevision(t *testing.T) {
 				if err := nodeassistant.WriteAssistantInstructionFiles(cwd, "Use the updated conversation instructions.\n", ""); err != nil {
 					t.Fatal(err)
 				}
-				f.n.contextCompacted(id)
+				f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, id)
 			case "permissions":
 				params["permission_mode"] = proto.ModeBypass
 			}
@@ -433,7 +433,7 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 	p := externalMergeStart(t, f, launcher, cwd, execution)
 	state, _ := recordtest.Get(f.n.state, id)
 	keeper := residentOf(f.n)
-	f.n.handOverAssistants()
+	f.n.seat().HandOverConnection(f.n.execution())
 	f.n.external.Close()
 	t.Cleanup(keeper.end)
 	binding := *execution.External
@@ -454,7 +454,7 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 	}
 	t.Cleanup(next.external.Close)
 	t.Cleanup(func() { next.stopAssistant(id) })
-	if adopted := next.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := next.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatal("resident handover lost the native external process")
 	}
 	resolved, current := next.assistantModel(context.Background(), id)

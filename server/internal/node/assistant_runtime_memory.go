@@ -2,21 +2,10 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const (
-	toolMemoryRead  = nodeassistant.MemoryReadTool
-	toolMemoryWrite = nodeassistant.MemoryWriteTool
-)
-
-func isMemoryTool(name string) bool {
-	return nodeassistant.IsMemoryTool(name)
-}
 
 // recordedRuntimeSessionCwd keeps the session/runtime lookup on the node side:
 // the projected state and runtime rows are owned by the root stores.
@@ -37,13 +26,6 @@ func (n *Node) recordedRuntimeSessionCwd(session string) string {
 	return ""
 }
 
-func (n *Node) sessionAllowsMemoryTools(session string) (string, bool) {
-	if n == nil || session == "" {
-		return "", false
-	}
-	return nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, session)
-}
-
 // localMemoryOff applies the owner's assistant.auto_memory switch.
 func (n *Node) localMemoryOff(ctx context.Context, cwd string) bool {
 	return nodeassistant.OneMemory(cwd) && n.sharedMemoryOff(ctx)
@@ -55,17 +37,6 @@ func (n *Node) sharedMemoryOff(ctx context.Context) bool {
 
 func (n *Node) primaryMemoryWriter(ctx context.Context) bool {
 	return n.commandLink().Config(ctx).PrimaryMemoryWriter
-}
-
-func (n *Node) memoryTools() []proto.Tool {
-	return nodeassistant.MemoryTools()
-}
-
-func (n *Node) assistantMemoryTool(_ context.Context, tool, session string, raw json.RawMessage) proto.ToolResult {
-	if n == nil || session == "" {
-		return proto.TextResult("Memory tools require an assistant session", true)
-	}
-	return nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, tool, session, raw)
 }
 
 // memoryToolsDeps adapts the node stores and memory owner to the

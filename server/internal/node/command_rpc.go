@@ -112,5 +112,5 @@ func (n *Node) DocPreparePermAllowed(ctx context.Context, sid, cwd string) bool 
 
 func (n *Node) commandLaunch() approval.Launch {
 	return approval.NewLaunch(n.commandLink(), n.commands.Lookup(larkShellOutput), n.home, n.dir).
-		WithSkills(&n.preparations, &n.assistantState.assistantSkillsMu, n.logger, n.processCategories)
+		WithSkills(&n.preparations, n.logger, n.processCategories)
 }

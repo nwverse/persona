@@ -1,0 +1,29 @@
+{
+  "row": [
+    "an item waits on the user",
+    "a chat of the bot's is stopped on an approval: it needs the user, and asks nothing",
+    "it works, with an Agent the apps do not know",
+    "it is paused",
+    "at rest, and nothing more is known: no list has its chat, it has said nothing, the computer has no name",
+    "its computer is offline: what it said and asked last stays",
+    "it has no chat open",
+    "several things wait, each in the chat that asks: a side chat, a chat Orca has closed, an approval only Orca takes, a chat no list has"
+  ],
+  "order": [
+    "those that wait on the user come first, pinned ones first among them and among the others, then the newest, then the id",
+    "a bot whose computer is away waits on nobody now, whatever it asked last"
+  ],
+  "chats": [
+    "every kind of chat, for one of the user's own apps",
+    "the same computer, for a device that may only read and answer",
+    "an Orca that starts no chats of a bot and opens no closed one"
+  ],
+  "attention": [
+    "badge_rules",
+    "codex_subagent_counts",
+    "deciding_only",
+    "deciding_beside_elicitation",
+    "card_read_after_a_working_row",
+    "nothing_needs_you"
+  ]
+}

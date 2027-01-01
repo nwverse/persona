@@ -289,6 +289,8 @@ function displayReplay<I>(available: () => boolean, project: (input: I) => strin
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectBackgroundFold = displayReplay(() => typeof native.coreProjectBackgroundFold === 'function',
+    (input: string): string => native.coreProjectBackgroundFold(input));
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   // Register the transferable functions themselves, not the replay wrapper's capturing closure.
@@ -331,6 +333,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectFileTypesExt(input));
   hooks.coreProjectFileTypes = displayReplay(() => typeof native.coreProjectFileTypes === 'function',
     (head: Uint8Array): string => native.coreProjectFileTypes(head));
+  hooks.coreProjectAgentBots = displayReplay(() => typeof native.coreProjectAgentBots === 'function',
+    (input: string): string => native.coreProjectAgentBots(input));
+  hooks.coreProjectAttention = displayReplay(() => typeof native.coreProjectAttention === 'function',
+    (input: string): string => native.coreProjectAttention(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -446,21 +452,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   } catch (_) {
     return hooks;
   }
-  // Probe independently: an older native module may throw on access to an absent symbol.
-  try {
-    if (typeof native.coreProjectBackgroundFold === 'function') {
-      hooks.coreProjectBackgroundFold = (input: string): string => {
-        try {
-          return native.coreProjectBackgroundFold(input);
-        } catch (_) {
-          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
-          return '';
-        }
-      };
-    }
-  } catch (_) {
-    return hooks;
-  }
   return hooks;
 }
 
@@ -557,6 +548,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectTaskIndex) names.push('coreProjectTaskIndex');
   if (hooks.coreProjectTurns) names.push('coreProjectTurns');
   if (hooks.coreProjectMarkdown) names.push('coreProjectMarkdown');
+  if (hooks.coreProjectAgentBots) names.push('coreProjectAgentBots');
+  if (hooks.coreProjectAttention) names.push('coreProjectAttention');
   return names;
 }
 
