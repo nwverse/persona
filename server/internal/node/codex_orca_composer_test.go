@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -116,7 +117,7 @@ func codexOrcaSnapshotFixture(t *testing.T, pid int) (*Node, *orcarttest.Fake, *
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
 	procs.set("tab1:leaf1", orca.NewProc(pid, "codex", "", time.Time{}, ""))
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -323,7 +324,7 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 				orcarttest.Agent("tab1:leaf1", "codex", state)))
 			procs.set("tab1:leaf1", orca.NewProc(5153, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
+			n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(t.Context()); err != nil {
 				t.Fatal(err)

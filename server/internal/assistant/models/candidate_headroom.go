@@ -382,7 +382,7 @@ func (c *Component) machineUsageMatchers(ctx context.Context, machine string) (i
 			}
 		}
 	}
-	if dev, ok := c.host.MachineByName(ctx, machine); ok {
+	if dev, ok := c.machineByName(ctx, machine); ok {
 		addID(dev.ID)
 		addName(dev.Name)
 	}

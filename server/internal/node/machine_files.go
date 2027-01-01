@@ -205,7 +205,7 @@ func (h filesHost) Logf(format string, args ...any) {
 func (h filesHost) ResolvePath(path, cwd string) string { return h.n.resolvePath(path, cwd) }
 
 func (h filesHost) BoundaryCheck(sessionID string, requested *proto.BoundaryConstraints, reqCwd string) (func(string) error, bool) {
-	bc := proto.MergeBoundaryConstraints(h.n.sessionBoundaryConstraints(sessionID), requested)
+	bc := proto.MergeBoundaryConstraints(h.n.SessionBoundaryConstraints(sessionID), requested)
 	if !bc.Active() {
 		return nil, false
 	}

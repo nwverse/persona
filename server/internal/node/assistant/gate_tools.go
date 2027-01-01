@@ -1,11 +1,14 @@
-// Wave 12-3 runtime gate-tool and skill/instruction restoration core. The
-// node root owns Lark configuration/credential leases, the phone approval
-// outcome type and the skills mutex; this package runs the gate tool policy,
-// script execution and instruction fallback behind the narrow GateDeps port.
+// Runtime gate-tool and skill/instruction restoration core. The node root owns
+// Lark configuration/credential leases, phone approval evaluation and the
+// skills mutex; this package runs the gate tool policy, script execution and
+// instruction fallback behind narrow ports (RuntimeSkillDeps, GateCatalogDeps,
+// GateExecDeps).
 package assistant
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -19,6 +22,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -88,37 +92,60 @@ func (o LarkGateOutcome) Dismiss() bool { return o.dismiss }
 func (o LarkGateOutcome) UserDenied() bool { return o.userDenied }
 
 // gateScriptDeps is the process preparation runGateScript needs; the node
-// root implements it through GateDeps because it only touches package
-// environment and process-group helpers.
+// root implements it through GateExecDeps for platform-specific child-group
+// setup.
 type gateScriptDeps interface {
-	BaseEnv() []string
 	PrepareCommand(cmd *exec.Cmd)
 }
 
-// GateDeps is the node state the runtime gate/skills core needs.
-type GateDeps interface {
-	gateScriptDeps
-	Lark(ctx context.Context) proto.AssistantLark
-	GateScript(cwd string, g *proto.CommandGate) string
-	StateCwd(session string) string
-	Home() string
-	LarkEnv(cwd, session string) (env []string, release func())
-	RuntimeTitle(session string) (string, bool)
-	EditableCall(cfg proto.AssistantLark, command, cwd string) (call any, original string, editable bool)
-	CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (LarkGateOutcome, error)
-	ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error
+// RuntimeSkillDeps is the node state runtime skill syncing and instruction
+// fallback restoration need. WithSkills runs fn under the node-owned skills
+// mutex without exposing bare lock/unlock methods across the package boundary.
+type RuntimeSkillDeps interface {
 	DirectoryPrepared(cwd string) bool
 	InstructionPrepared(cwd string) bool
 	SyncSkillDir(cwd, target string)
-	LockSkills()
-	UnlockSkills()
+	WithSkills(fn func())
 	Logf(format string, args ...any)
-	RandHex(n int) string
+}
+
+// GateCatalogDeps is the node state gate-tool listing and first-turn runtime
+// instructions need.
+type GateCatalogDeps interface {
+	Lark(ctx context.Context) proto.AssistantLark
+	GateScript(cwd string, g *proto.CommandGate) string
+	Home() string
+}
+
+// GateExecDeps is the node state one gated tool execution needs after approval
+// and optional proxy edit.
+type GateExecDeps interface {
+	gateScriptDeps
+	GateCatalogDeps
+	StateCwd(session string) string
+	LarkEnv(cwd, session string) (env []string, release func())
+	RuntimeTitle(session string) (string, bool)
+	EditableCall(cfg proto.AssistantLark, command, cwd string) (call larkgate.LarkCall, original string, editable bool)
+	CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (LarkGateOutcome, error)
+	ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call larkgate.LarkCall, edited string) error
+}
+
+// gateRandHex returns n random bytes encoded as lowercase hex.
+func gateRandHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// gateScriptBaseEnv strips per-process assistant category variables so a gated
+// skill script receives only the categories explicitly provided in its env.
+func gateScriptBaseEnv() []string {
+	return modelswitch.WithoutEnv(os.Environ(), []string{CategoriesEnv, nodeclient.CategoriesFileEnv})
 }
 
 // RuntimeInstructionsWithTools builds the runtime first-turn instructions and
 // appends the gates whose skill script exists on disk.
-func RuntimeInstructionsWithTools(d GateDeps, cwd, memDir string, memoryTools, writer bool) string {
+func RuntimeInstructionsWithTools(d GateCatalogDeps, cwd, memDir string, memoryTools, writer bool) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cfg := d.Lark(ctx)
@@ -134,7 +161,7 @@ func RuntimeInstructionsWithTools(d GateDeps, cwd, memDir string, memoryTools, w
 // AssistantRuntimeSkillsForSend refreshes skills only while the process still
 // has the prepare connector state; otherwise it restores the instruction
 // fallback.
-func AssistantRuntimeSkillsForSend(d GateDeps, cwd string) {
+func AssistantRuntimeSkillsForSend(d RuntimeSkillDeps, cwd string) {
 	if d.DirectoryPrepared(cwd) {
 		AssistantRuntimeSkills(d, cwd)
 		return
@@ -146,45 +173,45 @@ func AssistantRuntimeSkillsForSend(d GateDeps, cwd string) {
 
 // AssistantRuntimeSkills syncs the assistant skills into a runtime project's
 // .agents/skills directory and restores the instruction fallback.
-func AssistantRuntimeSkills(d GateDeps, cwd string) {
+func AssistantRuntimeSkills(d RuntimeSkillDeps, cwd string) {
 	d.SyncSkillDir(cwd, filepath.Join(cwd, ".agents", "skills"))
 	restoreInstructionFallback(d, cwd)
 }
 
 // restoreInstructionFallback restores the complete instruction files when the
 // views mode was selected and its guide is no longer prepared.
-func restoreInstructionFallback(d GateDeps, cwd string) {
-	d.LockSkills()
-	defer d.UnlockSkills()
-	if assistantskills.ViewsGuideReady(cwd) {
-		return
-	}
-	mode, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionMode))
-	if err != nil || string(mode) != AssistantInstructionModeViews {
-		return // compact view instructions were never selected for this directory
-	}
-	full, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionFallback))
-	if err != nil {
-		d.Logf("assistant: restore complete instructions: %v", err)
-		return
-	}
-	nonClaude, err := os.ReadFile(filepath.Join(cwd, AssistantNonClaudeFallback))
-	if err != nil && !os.IsNotExist(err) {
-		d.Logf("assistant: restore complete non-Claude instructions: %v", err)
-		return
-	}
-	if err := WriteAssistantInstructionFiles(cwd, string(full), string(nonClaude)); err != nil {
-		d.Logf("assistant: restore complete instructions: %v", err)
-		return
-	}
-	// Stay on the complete form until a later prepare verifies the managed skill again.
-	if err := WriteIfChanged(filepath.Join(cwd, AssistantInstructionMode), []byte(AssistantInstructionModeFull)); err != nil {
-		d.Logf("assistant: record complete-instruction fallback: %v", err)
-	}
+func restoreInstructionFallback(d RuntimeSkillDeps, cwd string) {
+	d.WithSkills(func() {
+		if assistantskills.ViewsGuideReady(cwd) {
+			return
+		}
+		mode, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionMode))
+		if err != nil || string(mode) != AssistantInstructionModeViews {
+			return // compact view instructions were never selected for this directory
+		}
+		full, err := os.ReadFile(filepath.Join(cwd, AssistantInstructionFallback))
+		if err != nil {
+			d.Logf("assistant: restore complete instructions: %v", err)
+			return
+		}
+		nonClaude, err := os.ReadFile(filepath.Join(cwd, AssistantNonClaudeFallback))
+		if err != nil && !os.IsNotExist(err) {
+			d.Logf("assistant: restore complete non-Claude instructions: %v", err)
+			return
+		}
+		if err := WriteAssistantInstructionFiles(cwd, string(full), string(nonClaude)); err != nil {
+			d.Logf("assistant: restore complete instructions: %v", err)
+			return
+		}
+		// Stay on the complete form until a later prepare verifies the managed skill again.
+		if err := WriteIfChanged(filepath.Join(cwd, AssistantInstructionMode), []byte(AssistantInstructionModeFull)); err != nil {
+			d.Logf("assistant: record complete-instruction fallback: %v", err)
+		}
+	})
 }
 
 // GateTool finds the command gate offering the runtime tool name.
-func GateTool(d GateDeps, name string) *proto.CommandGate {
+func GateTool(d GateCatalogDeps, name string) *proto.CommandGate {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, g := range d.Lark(ctx).Gates {
@@ -196,7 +223,7 @@ func GateTool(d GateDeps, name string) *proto.CommandGate {
 }
 
 // GateTools lists runtime tools of gates whose skill is present on disk.
-func GateTools(d GateDeps) []proto.Tool {
+func GateTools(d GateCatalogDeps) []proto.Tool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out []proto.Tool
@@ -223,7 +250,7 @@ func gateToolSchema(g proto.CommandGate) json.RawMessage {
 
 // AssistantGateTool runs a gated command after the phone gate decision, then
 // executes its skill script with the gate credentials in its environment.
-func AssistantGateTool(ctx context.Context, d GateDeps, g *proto.CommandGate, session string, raw json.RawMessage) proto.ToolResult {
+func AssistantGateTool(ctx context.Context, d GateExecDeps, g *proto.CommandGate, session string, raw json.RawMessage) proto.ToolResult {
 	var a struct {
 		Args []string `json:"args"`
 	}
@@ -249,7 +276,7 @@ func AssistantGateTool(ctx context.Context, d GateDeps, g *proto.CommandGate, se
 	}
 	command := g.Command + " " + strings.Join(words, " ")
 	ix := proto.Interaction{
-		ID:           "ix_" + d.RandHex(6),
+		ID:           "ix_" + gateRandHex(6),
 		SessionID:    session,
 		Cwd:          cwd,
 		CreatedAt:    time.Now().UTC(),
@@ -359,7 +386,7 @@ func gateToolDenyResult(out LarkGateOutcome) proto.ToolResult {
 // returns its combined output as a tool result.
 func runGateScript(ctx context.Context, d gateScriptDeps, name, script string, args []string, cwd string, env []string) proto.ToolResult {
 	cmd := osproc.BashCommand(ctx, append([]string{script}, args...)...) // Windows: Git Bash, never WSL's bash.exe
-	cmd.Dir, cmd.Env = cwd, append(d.BaseEnv(), env...)
+	cmd.Dir, cmd.Env = cwd, append(gateScriptBaseEnv(), env...)
 	d.PrepareCommand(cmd)
 	out := &cappedBuffer{max: gateOutputCap}
 	cmd.Stdout, cmd.Stderr = out, out // the same comparable writer: exec calls it from one goroutine at a time

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -181,7 +182,7 @@ func TestDirectionFilingDeletedWithAssistantConversation(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("read filing book: found=%v err=%v", found, err)
 	}
-	if _, ok := book[runtimeListID("server", "chat-a")]; ok {
+	if _, ok := book[archiveread.RuntimeListID("server", "chat-a")]; ok {
 		t.Fatalf("deleted conversation kept its filing: %+v", book)
 	}
 }

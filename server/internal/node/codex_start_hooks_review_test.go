@@ -156,7 +156,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 				rf.Responds(codexapptest.ReadOnlyReviewServer(remoteRaw))
 
 				var e error
-				argv, e = n.codexReadonlyArgs("codex", argv, mode)
+				argv, e = n.reportLaunch().CodexArgs("codex", argv, mode)
 				mustNoErr(t, e)
 			}
 			s, err := n.startCodex(ctx, n.defaultHost().(host.Launcher), cwd, "codex", argv, modelExecution{Model: "example", Effort: "low"}, prompt, "w1", "", mode)

@@ -75,7 +75,7 @@ func (c *Component) openRoutedManagedKey(ctx context.Context, l StoredLauncher, 
 	selection, err := launcherkey.Resolve(l.KeySealed, l.Name, via, func() ([]MachineKey, error) {
 		keys, err := c.launcherMachineKeys(ctx)
 		return keys[l.Name], err
-	}, c.host.SameMachine)
+	}, c.samePhysicalMachine)
 	if err != nil {
 		return "", selection.Sealed(), selection.Via(), err
 	}

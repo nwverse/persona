@@ -445,7 +445,7 @@ func (c *Component) ModelConfigRoutes() {
 	c.host.Handle("GET /api/v1/model-config/catalog", c.serveExtensionModelCatalog)
 	c.host.Handle("GET /api/v1/model-config", func(w http.ResponseWriter, r *http.Request) {
 		// Every purpose shares the provider list, settings reads and device inventory.
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := WithRequestDeviceMemo(r.Context())
 		if r.URL.Query().Get("view") == "inheritance" {
 			c.serveInheritanceCatalog(c.withInheritanceSnapshot(ctx), w)
 			return
@@ -558,7 +558,7 @@ func (c *Component) ModelConfigRoutes() {
 		apierr.WriteJSON(w, body)
 	}
 	c.host.Handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		ctx := WithRequestDeviceMemo(r.Context())
 		if r.URL.Query().Get("view") == "inheritance" {
 			ctx = c.withInheritanceSnapshot(ctx)
 		} else {

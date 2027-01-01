@@ -1,10 +1,6 @@
 package node
 
-import (
-	"fmt"
-
-	"github.com/nwverse/persona/server/internal/lazyre"
-)
+import "fmt"
 
 // checkSettingValue validates one row of the shared agent settings wire record.
 // Grok and the other TOML-backed agent pages use the same option shapes.
@@ -33,8 +29,3 @@ func checkSettingValue(def ClaudeSetting, value any) error {
 	}
 	return nil
 }
-
-var (
-	tomlTable = lazyre.New(`^\s*\[`)
-	tomlKV    = lazyre.New(`^\s*([A-Za-z0-9_-]+)\s*=\s*(.*)$`)
-)

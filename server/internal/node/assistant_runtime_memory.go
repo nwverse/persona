@@ -3,12 +3,9 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"os"
 
-	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
-	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,8 +68,8 @@ func (n *Node) assistantMemoryTool(_ context.Context, tool, session string, raw 
 	return nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, tool, session, raw)
 }
 
-// memoryToolsDeps adapts the node stores and memory mutex to the
-// node/assistant MemoryDeps port.
+// memoryToolsDeps adapts the node stores and memory owner to the
+// node/assistant MemorySessionDeps and MemoryToolDeps ports.
 type memoryToolsDeps struct{ n *Node }
 
 func (d memoryToolsDeps) OriginInbox(session string) bool {
@@ -101,23 +98,8 @@ func (d memoryToolsDeps) Mode(session string) string {
 	return mode
 }
 
-func (d memoryToolsDeps) LockMemory()   { d.n.memoryOwner().Lock() }
-func (d memoryToolsDeps) UnlockMemory() { d.n.memoryOwner().Unlock() }
-
-func (d memoryToolsDeps) MergedMemoryDir(cwd string) string {
-	return d.n.memoryOwner().MergedDir(cwd)
-}
-
-func (d memoryToolsDeps) OpenFile(root *os.Root, name string) (*os.File, error) {
-	return localpath.OpenNoBlockInRoot(root, name)
-}
-
-func (d memoryToolsDeps) ValidName(name string) bool {
-	return assistantmemory.ValidName(name)
-}
-
-func (d memoryToolsDeps) InboxWriteRefusal() string {
-	return hooks.InboxMemoryWriteRefusal
+func (d memoryToolsDeps) WithMemoryDir(cwd string, fn func(dir string)) {
+	d.n.memoryOwner().WithMergedDir(cwd, fn)
 }
 
 // memoryHost is the narrow adapter between the memory owner and node-root facts. The owner never imports the root

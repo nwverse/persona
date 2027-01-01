@@ -273,12 +273,12 @@ func TestDismissNoticeClosesOnlyNotices(t *testing.T) {
 		t.Fatalf("without dismiss_notice: %s %v keys %v", code, data, f.keys)
 	}
 	// A dialog an allow left on the terminal: the screen may still show the notice it replaced.
-	n.allowed.m = map[string]*allowWatch{sidA: {pane: "w1:p1", head: "Dangerous rm operation"}}
+	n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), "Dangerous rm operation", false)
 	opts := inputwire.SendOptions{DismissNotice: true, LockedSession: sidA}
 	if code, _ := refusalOf(t, n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), opts)); code != "dialog_open" || len(f.keys) != 0 {
 		t.Fatalf("with another dialog known to wait: %s keys %v", code, f.keys)
 	}
-	n.allowed.m[sidA].head = screen.DialogHead(notice) // the notice itself is what it left
+	n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), screen.DialogHead(notice), false) // the notice itself is what it left
 	if err := n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), opts); err != nil {
 		t.Fatalf("with dismiss_notice: %v", err)
 	}
