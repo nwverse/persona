@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- Passing the token examples did not show that the readers disagreed at `1005` and `Int64.max` (#52479).
+  Send integer request text to every reader before parsing it in JavaScript: converting it to `Number` can move a
+  value across a decimal rounding boundary before the formatter runs. Check ties on both sides of zero.
+
 - In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
   If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
   preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.

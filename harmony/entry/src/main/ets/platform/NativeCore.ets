@@ -129,6 +129,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectModelNames(input));
   hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
     (input: string): string => native.coreProjectFileKinds(input));
+  hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
+    (input: string): string => native.coreProjectCountsViews(input));
+  hooks.coreProjectTokenCount = displayReplay(() => typeof native.coreProjectTokenCount === 'function',
+    (input: string): string => native.coreProjectTokenCount(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -330,6 +334,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
+  if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
+  if (hooks.coreProjectTokenCount) names.push('coreProjectTokenCount');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

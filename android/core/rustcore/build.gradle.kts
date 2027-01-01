@@ -133,6 +133,12 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("deepLinksManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/side_fold_manifest.json"))
             .withPropertyName("sideFoldManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/counts_manifest.json"))
+            .withPropertyName("countsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        // The optional cross-reader differential supplies requests, never fixture answers.
+        providers.gradleProperty("personaCountsTrace").orNull?.let { trace ->
+            jvmArgumentProviders.add(FileContentProperty("persona.counts.trace", files(trace)))
+        }
         inputs.file(coreWorkspace.file("tests/card_actions_manifest.json"))
             .withPropertyName("cardActionsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

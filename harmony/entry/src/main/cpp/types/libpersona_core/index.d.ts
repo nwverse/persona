@@ -31,6 +31,8 @@ export interface PersonaCoreNative {
   coreProjectCardActions(input: string): string;
   coreProjectModelNames(input: string): string;
   coreProjectFileKinds(input: string): string;
+  coreProjectCountsViews(input: string): string;
+  coreProjectTokenCount(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

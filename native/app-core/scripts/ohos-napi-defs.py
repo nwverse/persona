@@ -64,6 +64,8 @@ SIGNATURES = {
     "coreProjectCardActions": [("input", "string")],
     "coreProjectModelNames": [("input", "string")],
     "coreProjectFileKinds": [("input", "string")],
+    "coreProjectCountsViews": [("input", "string")],
+    "coreProjectTokenCount": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],
