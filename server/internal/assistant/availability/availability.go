@@ -561,6 +561,9 @@ type AvailabilityStats struct {
 	// their rework rounds; per day and supervisor conversation, the tasks accepted next to the output
 	// tokens it generated (availability_supervision.go, #5086).
 	Supervision supervisionStats `json:"supervision"`
+	// SupervisionRounds: the supervision messages delivered, their signals and how long those waited
+	// (supervision_rounds.go).
+	SupervisionRounds supervisionRounds `json:"supervision_rounds"`
 	// Rework: per collaboration tier and the worker model/effort that actually did the task, dispatches, first-pass
 	// rate, average rework rounds, escalations and mean duration (rework_stats.go, #31963).
 	Rework reworkStats `json:"rework"`
@@ -824,6 +827,7 @@ func SummarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 		}
 		out.AskOutcome[k[0]][k[1]] = waitsOf(v)
 	}
+	out.SupervisionRounds = summarizeSupervisionRounds(since, events)
 	out.Supervision = SummarizeSupervision(since, since.Add(time.Duration(hours)*time.Hour), events, loc)
 	return out
 }

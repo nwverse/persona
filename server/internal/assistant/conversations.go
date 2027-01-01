@@ -308,7 +308,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relay.M
 		}
 		ctx = context.WithValue(ctx, routedWakeKey{}, routedWake{To: to, Card: msg.Card, At: msg.At, Routed: msg.CardRouted})
 	}
-	s.availability().AvailInput(machine, to, relayKind(msg), time.Now())
+	s.availability().AvailInput(machine, to, relay.SourceOf(msg), time.Now())
 	var res superviseRoundReply
 	background := msg.Tool == relay.SuperviseTool && s.isBackground(ctx, to)
 	var receipt *supervisequeue.Receipt
@@ -411,6 +411,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 		s.backgroundRoundDelivered(ctx, to, msg, time.Now())
 		s.askRelayDelivered(to, msg)
 		if signals, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals); ok {
+			s.availability().SupervisionRound(ctx, to, relay.ClassesOf(signals), msg.QueuedAt, time.Now())
 			s.noteStuckWakeReceived(ctx, to, msg, signals)
 			s.markTaskResultOutcome(ctx, signals, assistantwire.TaskResultDelivered)
 			s.prMergeWakeTold(ctx, signals)

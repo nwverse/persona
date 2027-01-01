@@ -3016,7 +3016,7 @@ follows the same durable-hold model in `held_operations` (`kind = "start"`, `ses
 
 ## Availability metrics (#4924)
 
-Step M1 of `docs/design/proposals/main-chat-availability.md`: four numbers that say whether the main chat stays
+Step M1 of `docs/design/proposals/main-chat-availability.md`: numbers that say whether the main chat stays
 available to the owner while background work grows. They are measured for every assistant conversation and read with
 `GET /api/v1/assistant/availability?hours=168` (full devices only, `docs/protocol/protocol.md`); nothing shows them in
 an app or a briefing yet. Each number in one sentence:
@@ -3032,11 +3032,17 @@ an app or a briefing yet. Each number in one sentence:
   (median, 90th percentile, longest), for all conversations and for the main one alone, plus what is queued right now.
 - **Ask outcome** (`ask_outcome`): per card kind, how many cards each of the owner, a supervisor, the delegate, a
   standing authorization or the default at a decision's deadline answered, and after how many seconds.
+- **Supervision rounds** (`supervision_rounds`, #52088): per role of the supervising conversation (`main`,
+  `background`, `leader`, `conversation`), how many supervision messages were delivered, how many signals they told,
+  how many of those were raised while that message was already waiting (`joined`: they started no round of their own),
+  and the seconds from a signal being raised to its delivery by custody class (`return`, `decision`, `notice`).
+  `recorded_since` is the first round counted; without it nothing was recorded in the period, which is not zero rounds.
 
 How they are recorded (`server/internal/assistant/availability/availability.go`): each is a row in `session_work_events`, kept 30
 days as the triage statistics are, with no new table, no model call and no transcript read. One row per answered
 owner message (`reply_wait`), per ended round (`round`), per delivered queued message (`queue_wait`) and per ended
-card (`ask_outcome`); the read joins `ask_outcome` with the `delegate_start` and `standing_authorized` events that
+card (`ask_outcome`), and one per delivered supervision message (`supervision_round`: counts and seconds, no task or
+text); the read joins `ask_outcome` with the `delegate_start` and `standing_authorized` events that
 already existed and with the task cards of the acceptance book.
 
 Against the proposal's acceptance rows: A1 reads `reply_wait.main_days`, where each day carries its 90th percentile

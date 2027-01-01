@@ -25,14 +25,6 @@ import (
 // relayRetryGap is how long a conversation that did not take a message waits for the next try.
 var relayRetryGap = 30 * time.Second
 
-// relayKind is what a queued message counts as in the availability metrics (availability/availability.go): its message
-func relayKind(msg relay.Message) string {
-	if src := msg.Source(); src != nil {
-		return src.Kind
-	}
-	return roundNotice
-}
-
 func mainBackgroundHoldApplies(cfg Settings, to string, msg relay.Message) bool {
 	return cfg.MainBackground.HoldsTurn() && to != "" && to == cfg.Main && msg.TodoDeliveryID == "" && (msg.Tool != relay.SuperviseTool || !supervisequeue.HasDeliveryTrackedSignal(msg.Signals)) && supervisequeue.HoldsMainTurn(msg.Tool, msg.State, msg.Card, msg.Urgent || relaypriority.IsUrgent(msg.Priority, false), msg.Quote != nil || msg.Handover != "", msg.Answers != "", msg.Interject, msg.Owner)
 }
@@ -524,7 +516,7 @@ func (s *Service) tellPicked(d *relaySend, settled relay.Settled) {
 		s.restoreDigest(d.replay, time.Time{}, time.Time{})
 	}
 	if taken && !d.stale && d.err == nil {
-		s.availability().AvailQueueDelivered(machine, id, relayKind(msg), msg.QueuedAt, msg.Depth, time.Now())
+		s.availability().AvailQueueDelivered(machine, id, relay.SourceOf(msg), msg.QueuedAt, msg.Depth, time.Now())
 	}
 	if headGone && !d.landed && (d.stale || d.confirmExhausted || d.refused || (d.err != nil && d.failure == supervisequeue.FailureGone)) && msg.HoldsSupervisionTurn() {
 		s.dropPendingSupervisionHold(context.Background(), id, supervisionHoldLease{d.installed.At, relay.MessageID(id, msg)})
