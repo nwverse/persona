@@ -157,38 +157,38 @@ func message(id, text string) assistantwire.SendParams {
 }
 
 func TestTake(t *testing.T) {
-	answers := module{outcome: modapi.OwnerMessageAnswer, answer: "Two left."}
+	answers := func() *module { return &module{outcome: modapi.OwnerMessageAnswer, answer: "Two left."} }
 	for name, tc := range map[string]struct {
-		module  module
+		module  *module
 		change  func(*world, *assistantwire.SendParams)
 		taken   bool
 		counted string
 	}{
-		"a question it can answer":       {module: answers, taken: true, counted: "answer model"},
-		"work for the conversation":      {module: module{outcome: modapi.OwnerMessageMain}, counted: "main model"},
-		"a lead's":                       {module: module{outcome: modapi.OwnerMessageLeadTo}, counted: "route model"},
-		"a correction":                   {module: module{outcome: modapi.OwnerMessageSteer}, counted: "steer model"},
-		"a question it cannot answer":    {module: module{outcome: modapi.OwnerMessageAnswer}, counted: "answer no_answer"},
-		"a late decision":                {module: module{outcome: modapi.OwnerMessageAnswer, answer: "a", routing: time.Minute}, counted: "main timeout"},
-		"a late answer":                  {module: module{outcome: modapi.OwnerMessageAnswer, answer: "a", writing: time.Minute}, counted: "answer no_answer"},
-		"an idle conversation":           {module: answers, change: func(w *world, _ *assistantwire.SendParams) { w.works = false }},
-		"no module":                      {module: answers, change: func(w *world, _ *assistantwire.SendParams) { w.lane.router = nil }},
-		"an app that shows no answer":    {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.FrontLane = false }},
-		"another person's":               {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Human = false }},
-		"another owner's computer":       {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.ShareTurnToken = "t" }},
-		"with a picture":                 {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["images"] = []any{"i"} }},
-		"a reply to a card":              {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["approval_reply_to"] = "ix" }},
-		"sent at once by the owner":      {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["steer"] = true }},
-		"shared from another app":        {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["via"] = "share" }},
-		"a command":                      {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["text"] = "/compact" }},
-		"said on a call":                 {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["client_msg_id"] = "voice-1" }},
-		"a message with no id to go by":  {module: answers, change: func(_ *world, p *assistantwire.SendParams) { delete(p.Params, "client_msg_id") }},
-		"a queue the owner asked for":    {module: answers, taken: true, counted: "answer model", change: func(_ *world, p *assistantwire.SendParams) { p.Params["steer"] = false }},
-		"a picked model for the message": {module: answers, change: func(_ *world, p *assistantwire.SendParams) { p.Params["model"] = "other" }},
+		"a question it can answer":       {module: answers(), taken: true, counted: "answer model"},
+		"work for the conversation":      {module: &module{outcome: modapi.OwnerMessageMain}, counted: "main model"},
+		"a lead's":                       {module: &module{outcome: modapi.OwnerMessageLeadTo}, counted: "route model"},
+		"a correction":                   {module: &module{outcome: modapi.OwnerMessageSteer}, counted: "steer model"},
+		"a question it cannot answer":    {module: &module{outcome: modapi.OwnerMessageAnswer}, counted: "answer no_answer"},
+		"a late decision":                {module: &module{outcome: modapi.OwnerMessageAnswer, answer: "a", routing: time.Minute}, counted: "main timeout"},
+		"a late answer":                  {module: &module{outcome: modapi.OwnerMessageAnswer, answer: "a", writing: time.Minute}, counted: "answer no_answer"},
+		"an idle conversation":           {module: answers(), change: func(w *world, _ *assistantwire.SendParams) { w.works = false }},
+		"no module":                      {module: answers(), change: func(w *world, _ *assistantwire.SendParams) { w.lane.router = nil }},
+		"an app that shows no answer":    {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.FrontLane = false }},
+		"another person's":               {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Human = false }},
+		"another owner's computer":       {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.ShareTurnToken = "t" }},
+		"with a picture":                 {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["images"] = []any{"i"} }},
+		"a reply to a card":              {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["approval_reply_to"] = "ix" }},
+		"sent at once by the owner":      {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["steer"] = true }},
+		"shared from another app":        {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["via"] = "share" }},
+		"a command":                      {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["text"] = "/compact" }},
+		"said on a call":                 {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["client_msg_id"] = "voice-1" }},
+		"a message with no id to go by":  {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { delete(p.Params, "client_msg_id") }},
+		"a queue the owner asked for":    {module: answers(), taken: true, counted: "answer model", change: func(_ *world, p *assistantwire.SendParams) { p.Params["steer"] = false }},
+		"a picked model for the message": {module: answers(), change: func(_ *world, p *assistantwire.SendParams) { p.Params["model"] = "other" }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w, p := newWorld(newStore(), &tc.module, map[string]assistantwire.FrontLaneAnswer{}), message("m1", "How many are left?")
+				w, p := newWorld(newStore(), tc.module, map[string]assistantwire.FrontLaneAnswer{}), message("m1", "How many are left?")
 				if tc.change != nil {
 					tc.change(w, &p)
 				}
