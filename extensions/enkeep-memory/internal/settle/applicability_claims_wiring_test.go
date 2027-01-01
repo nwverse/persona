@@ -3,6 +3,7 @@ package settle
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -552,4 +553,288 @@ func TestMemberCycleAndMergeChainInBuildContractMembers(t *testing.T) {
 	if len(deepTops) != 2 || deepTops[0].ID != "synth-depth-1" || deepTops[1].ID != "synth-depth-7" {
 		t.Fatalf("ContractTopEntries(7-level chain) = %+v, want [synth-depth-1, synth-depth-7]", deepTops)
 	}
+}
+
+func TestReadingUserPartialExclusionMemberInheritance(t *testing.T) {
+	const now = "2026-12-15"
+	known := []string{"project-compost", "project-greenhouse"}
+
+	makeLegacyGlobal := func(id string) *entry.Entry {
+		return &entry.Entry{
+			ID: id, Status: entry.Stable, Grain: entry.Action, Origin: entry.Behavior,
+			Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-01",
+				SessionClass: entry.SessionDirectHuman, Role: "user", Who: entry.WhoSelf,
+			}},
+		}
+	}
+	makeDirectGlobal := func(id string) *entry.Entry {
+		ev := []entry.Evidence{{
+			Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-01",
+			SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Role: "user", Who: entry.WhoSelf,
+		}}
+		c := buildClaims(t, obsSpec{
+			key:  entry.ClaimKey{Sc: scGlobal(), Ss: entry.ClaimStated, D: true},
+			unit: "chats/" + id, day: "2026-12-01", rows: []entry.ClaimCoord{mainRow()},
+		})
+		c.SetSeen(ev)
+		return &entry.Entry{ID: id, Status: entry.Stable, Grain: entry.Action, Origin: entry.SelfReport, Evidence: ev, Claims: c}
+	}
+	makeDirectProject := func(id, proj string, to ...string) *entry.Entry {
+		ev := []entry.Evidence{{
+			Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-02", Workspace: proj,
+			SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Role: "user", Who: entry.WhoSelf,
+		}}
+		c := buildClaims(t, obsSpec{
+			key:  entry.ClaimKey{Sc: scProject(proj), Ss: entry.ClaimStated, D: true, To: to},
+			unit: "chats/" + id, day: "2026-12-02", rows: []entry.ClaimCoord{wsRow(proj)},
+		})
+		c.SetSeen(ev)
+		return &entry.Entry{ID: id, Status: entry.Stable, Grain: entry.Action, Origin: entry.SelfReport, Evidence: ev, Claims: c}
+	}
+	makeUnverifiedAgent := func(id, proj string) *entry.Entry {
+		ev := []entry.Evidence{{
+			Source: "S3", Ref: "agents/host/" + id, Day: "2026-12-02", Workspace: proj,
+			SessionClass: entry.SessionCodingAgent, Role: "user",
+		}}
+		c := buildClaims(t, obsSpec{
+			key:  entry.ClaimKey{Sc: scGlobal(), Ss: entry.ClaimStated, D: false},
+			unit: "agents/host/" + id, day: "2026-12-02",
+			rows: []entry.ClaimCoord{{S: "S3", RK: "agents", Ws: proj, Cls: string(entry.SessionCodingAgent), Ro: "user", Ow: -1}},
+		})
+		c.SetSeen(ev)
+		return &entry.Entry{ID: id, Status: entry.Stable, Grain: entry.Action, Origin: entry.Behavior, Evidence: ev, Claims: c}
+	}
+
+	narrowTaskWorkerCorr := []ClaimsCorrection{
+		{Event: ApplicabilityCorrection{ID: "u-p-all", At: "2026-12-05T00:00:00Z", Type: ApplicabilityNotHere, Dimension: CorrectionDimensionPlace, DirectUser: true, All: true}},
+		{Event: ApplicabilityCorrection{ID: "u-p-task", At: "2026-12-05T00:00:01Z", Type: ApplicabilityHereToo, Dimension: CorrectionDimensionPlace, DirectUser: true, Place: &Place{System: SystemPersona, Task: "task-narrow-1"}}},
+		{Event: ApplicabilityCorrection{ID: "u-a-all", At: "2026-12-05T00:00:02Z", Type: ApplicabilityNotHere, Dimension: CorrectionDimensionActor, DirectUser: true, All: true}},
+		{Event: ApplicabilityCorrection{ID: "u-a-worker", At: "2026-12-05T00:00:03Z", Type: ApplicabilityHereToo, Dimension: CorrectionDimensionActor, DirectUser: true, Actor: ActorWorker}},
+	}
+	personaExclCorr := []ClaimsCorrection{
+		{Event: ApplicabilityCorrection{ID: "u-sys-persona", At: "2026-12-05T00:00:00Z", Type: ApplicabilityNotHere, Dimension: CorrectionDimensionPlace, DirectUser: true, Place: &Place{System: SystemPersona}}},
+	}
+	compostExclCorr := []ClaimsCorrection{
+		{Event: ApplicabilityCorrection{ID: "u-proj-compost", At: "2026-12-05T00:00:00Z", Type: ApplicabilityNotHere, Dimension: CorrectionDimensionPlace, DirectUser: true, Place: &Place{System: SystemPersona, Project: "project-compost"}}},
+	}
+	workerExclCorr := []ClaimsCorrection{
+		{Event: ApplicabilityCorrection{ID: "u-act-worker", At: "2026-12-05T00:00:00Z", Type: ApplicabilityNotHere, Dimension: CorrectionDimensionActor, DirectUser: true, Actor: ActorWorker}},
+	}
+
+	t.Run("own_correction_still_blocks", func(t *testing.T) {
+		narrow := makeLegacyGlobal("synth-inh-own-leaf")
+		rLeaf := ReadEntryClaims(narrow, nil, "", ClaimsContext{ID: narrow.ID, Corrections: narrowTaskWorkerCorr})
+		gotLeaf := ReadingUserPartialExclusionReasons(rLeaf, narrowTaskWorkerCorr, now)
+		if !slices.Contains(gotLeaf, UserPartialExclusionWhere) || !slices.Contains(gotLeaf, UserPartialExclusionWho) {
+			t.Fatalf("own corrections on leaf = %v, want where+who", gotLeaf)
+		}
+
+		m1 := makeLegacyGlobal("synth-inh-own-m1")
+		m2 := makeLegacyGlobal("synth-inh-own-m2")
+		cls := &entry.Entry{ID: "synth-inh-own-cls", Status: entry.Stable, Grain: entry.Class, Members: []string{m1.ID, m2.ID}}
+		byID := map[string]*entry.Entry{cls.ID: cls, m1.ID: m1, m2.ID: m2}
+		members := BuildContractMembers([]*entry.Entry{cls}, func(id string) *entry.Entry { return byID[id] }, nil, nil, true)
+		rCls := ReadClaimsMembers(members, ClaimsContext{ID: cls.ID, Corrections: compostExclCorr, KnownProjects: known})
+		gotCls := ReadingUserPartialExclusionReasons(rCls, compostExclCorr, now)
+		if !slices.Contains(gotCls, UserPartialExclusionWhere) {
+			t.Fatalf("own correction on container = %v, want %s", gotCls, UserPartialExclusionWhere)
+		}
+	})
+
+	t.Run("member_exclusion_does_not_taint_supported_container", func(t *testing.T) {
+		narrow := makeLegacyGlobal("synth-inh-ok-narrow")
+		peer := makeLegacyGlobal("synth-inh-ok-peer")
+		cls := &entry.Entry{ID: "synth-inh-ok-cls", Status: entry.Stable, Grain: entry.Class, Members: []string{narrow.ID, peer.ID}}
+		byID := map[string]*entry.Entry{cls.ID: cls, narrow.ID: narrow, peer.ID: peer}
+		corrOf := func(id string) []ClaimsCorrection {
+			if id == narrow.ID {
+				return narrowTaskWorkerCorr
+			}
+			return nil
+		}
+		members := BuildContractMembers([]*entry.Entry{cls}, func(id string) *entry.Entry { return byID[id] }, corrOf, nil, true)
+		rCls := ReadClaimsMembers(members, ClaimsContext{ID: cls.ID, KnownProjects: known})
+		if got := ReadingUserPartialExclusionReasons(rCls, nil, now); len(got) != 0 {
+			t.Fatalf("container with unrestricted owner sibling = %v, want empty", got)
+		}
+		// The narrowed leaf itself remains blocked when read directly.
+		rNarrow := ReadEntryClaims(narrow, nil, "", ClaimsContext{ID: narrow.ID, Corrections: narrowTaskWorkerCorr})
+		if got := ReadingUserPartialExclusionReasons(rNarrow, narrowTaskWorkerCorr, now); !slices.Contains(got, UserPartialExclusionWhere) || !slices.Contains(got, UserPartialExclusionWho) {
+			t.Fatalf("narrowed leaf itself = %v, want where+who", got)
+		}
+	})
+
+	t.Run("unsupported_after_removing_restricted_member_still_blocks", func(t *testing.T) {
+		// 1. Sole member excluded (0 unrestricted remaining).
+		sole := makeLegacyGlobal("synth-inh-sole-leaf")
+		rSole := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{sole}, nil, func(string) []ClaimsCorrection { return personaExclCorr }, nil, true),
+			ClaimsContext{ID: "synth-inh-sole-carrier"},
+		)
+		if got := ReadingUserPartialExclusionReasons(rSole, nil, now); !slices.Contains(got, UserPartialExclusionWhere) {
+			t.Fatalf("sole restricted member = %v, want %s", got, UserPartialExclusionWhere)
+		}
+
+		// 2. All members carry user exclusions (place on one, actor on the other).
+		mPlace := makeLegacyGlobal("synth-inh-all-mp")
+		mActor := makeLegacyGlobal("synth-inh-all-ma")
+		corrBoth := func(id string) []ClaimsCorrection {
+			switch id {
+			case mPlace.ID:
+				return personaExclCorr
+			case mActor.ID:
+				return workerExclCorr
+			}
+			return nil
+		}
+		rBoth := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{mPlace, mActor}, nil, corrBoth, nil, true),
+			ClaimsContext{ID: "synth-inh-all-carrier"},
+		)
+		gotBoth := ReadingUserPartialExclusionReasons(rBoth, nil, now)
+		if !slices.Contains(gotBoth, UserPartialExclusionWhere) || !slices.Contains(gotBoth, UserPartialExclusionWho) {
+			t.Fatalf("all members restricted = %v, want where+who", gotBoth)
+		}
+
+		// 3. Remaining member has only unverified agent evidence (no owner evidence).
+		mRestricted := makeLegacyGlobal("synth-inh-noowner-r")
+		mUnverified := makeUnverifiedAgent("synth-inh-noowner-u", "project-greenhouse")
+		rNoOwner := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{mRestricted, mUnverified}, nil, func(id string) []ClaimsCorrection {
+				if id == mRestricted.ID {
+					return personaExclCorr
+				}
+				return nil
+			}, nil, true),
+			ClaimsContext{ID: "synth-inh-noowner-carrier", KnownProjects: known},
+		)
+		if got := ReadingUserPartialExclusionReasons(rNoOwner, nil, now); !slices.Contains(got, UserPartialExclusionWhere) {
+			t.Fatalf("remaining unverified-agent-only member = %v, want %s", got, UserPartialExclusionWhere)
+		}
+	})
+
+	t.Run("scope_mismatch_or_widening_still_blocks", func(t *testing.T) {
+		// 1. Restricted global (TriUnlimited) + unrestricted project-limited:
+		//    folded scope is any, remaining only supports limited -> must block.
+		mGlobal := makeDirectGlobal("synth-inh-sc-glob")
+		mProj := makeDirectProject("synth-inh-sc-proj", "project-greenhouse")
+		rAnyVsLim := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{mGlobal, mProj}, nil, func(id string) []ClaimsCorrection {
+				if id == mGlobal.ID {
+					return compostExclCorr
+				}
+				return nil
+			}, nil, true),
+			ClaimsContext{ID: "synth-inh-sc-any", KnownProjects: known},
+		)
+		if got := ReadingUserPartialExclusionReasons(rAnyVsLim, nil, now); !slices.Contains(got, UserPartialExclusionWhere) {
+			t.Fatalf("global restricted + limited remaining = %v, want %s", got, UserPartialExclusionWhere)
+		}
+
+		// 2. Restricted unstated + unrestricted project-limited:
+		//    folded scope is unstated, remaining only supports limited -> must block.
+		mUnstated := makeLegacyGlobal("synth-inh-sc-unst")
+		rUnstVsLim := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{mUnstated, mProj}, nil, func(id string) []ClaimsCorrection {
+				if id == mUnstated.ID {
+					return personaExclCorr
+				}
+				return nil
+			}, nil, true),
+			ClaimsContext{ID: "synth-inh-sc-unst-carrier", KnownProjects: known},
+		)
+		if got := ReadingUserPartialExclusionReasons(rUnstVsLim, nil, now); !slices.Contains(got, UserPartialExclusionWhere) {
+			t.Fatalf("unstated restricted + limited remaining = %v, want %s", got, UserPartialExclusionWhere)
+		}
+
+		// 3. Restricted project-compost + unrestricted project-greenhouse:
+		//    folded scope covers both projects, remaining only covers one -> must block.
+		mCompost := makeDirectProject("synth-inh-sc-cp", "project-compost")
+		taskInCompostExcl := []ClaimsCorrection{{Event: ApplicabilityCorrection{
+			ID: "u-task-cp", At: "2026-12-05T00:00:00Z", Type: ApplicabilityNotHere,
+			Dimension: CorrectionDimensionPlace, DirectUser: true,
+			Place: &Place{System: SystemPersona, Project: "project-compost", Task: "task-1"},
+		}}}
+		rTwoProj := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{mCompost, mProj}, nil, func(id string) []ClaimsCorrection {
+				if id == mCompost.ID {
+					return taskInCompostExcl
+				}
+				return nil
+			}, nil, true),
+			ClaimsContext{ID: "synth-inh-sc-2p", KnownProjects: known},
+		)
+		if got := ReadingUserPartialExclusionReasons(rTwoProj, nil, now); !slices.Contains(got, UserPartialExclusionWhere) {
+			t.Fatalf("two-project fold with one restricted = %v, want %s", got, UserPartialExclusionWhere)
+		}
+
+		// 4. Restricted actor-unstated + unrestricted actor-limited [main]:
+		//    folded actor scope is unstated, remaining only supports [main] -> must block.
+		mActorMain := makeDirectProject("synth-inh-sc-am", "project-greenhouse", string(ActorMain))
+		rActorMismatch := ReadClaimsMembers(
+			BuildContractMembers([]*entry.Entry{mUnstated, mActorMain}, nil, func(id string) []ClaimsCorrection {
+				if id == mUnstated.ID {
+					return workerExclCorr
+				}
+				return nil
+			}, nil, true),
+			ClaimsContext{ID: "synth-inh-sc-who", KnownProjects: known},
+		)
+		if got := ReadingUserPartialExclusionReasons(rActorMismatch, nil, now); !slices.Contains(got, UserPartialExclusionWho) {
+			t.Fatalf("unstated actor restricted + limited actor remaining = %v, want %s", got, UserPartialExclusionWho)
+		}
+
+		// 5. Remaining scope strictly wider than original folded scope is also rejected.
+		gLim := ReadEntryClaims(mProj, mProj.Claims, "", ClaimsContext{ID: mProj.ID, KnownProjects: known}).Groups
+		gGlob := ReadEntryClaims(mGlobal, mGlobal.Claims, "", ClaimsContext{ID: mGlobal.ID, KnownProjects: known}).Groups
+		if unrestrictedSupportsWhere(gLim, gGlob) {
+			t.Fatal("unrestrictedSupportsWhere(limited, global) = true, want false (wider remaining scope must fail)")
+		}
+		gTwoLim := append(append([]ClaimGroupReading(nil), gLim...), ReadEntryClaims(mCompost, mCompost.Claims, "", ClaimsContext{ID: mCompost.ID, KnownProjects: known}).Groups...)
+		if unrestrictedSupportsWhere(gLim, gTwoLim) {
+			t.Fatal("unrestrictedSupportsWhere(one-project, two-project) = true, want false (wider limited scope must fail)")
+		}
+	})
+
+	t.Run("multi_hop_merge_chain", func(t *testing.T) {
+		narrow := makeLegacyGlobal("synth-inh-mh-narrow")
+		peer1 := makeLegacyGlobal("synth-inh-mh-peer1")
+		peer2 := makeLegacyGlobal("synth-inh-mh-peer2")
+		cls := &entry.Entry{ID: "synth-inh-mh-cls", Status: entry.Stable, Grain: entry.Class, Members: []string{narrow.ID, peer1.ID}}
+		abs := &entry.Entry{ID: "synth-inh-mh-abs", Status: entry.Stable, Grain: entry.Abstract, Members: []string{cls.ID, peer2.ID}}
+		byID := map[string]*entry.Entry{
+			narrow.ID: narrow, peer1.ID: peer1, peer2.ID: peer2,
+			cls.ID: cls, abs.ID: abs,
+		}
+		lookup := func(id string) *entry.Entry { return byID[id] }
+		corrOf := func(id string) []ClaimsCorrection {
+			if id == narrow.ID {
+				return narrowTaskWorkerCorr
+			}
+			return nil
+		}
+		// 4-hop chain: rule -> abstract -> class -> narrow leaf, with unrestricted siblings.
+		rRule := ReadClaimsMembers(BuildContractMembers([]*entry.Entry{abs}, lookup, corrOf, nil, true), ClaimsContext{ID: "lr-synth-inh-mh", KnownProjects: known})
+		if got := ReadingUserPartialExclusionReasons(rRule, nil, now); len(got) != 0 {
+			t.Fatalf("4-hop chain with unrestricted siblings = %v, want empty", got)
+		}
+
+		// Multi-hop chain with NO unrestricted siblings still blocks.
+		clsOnly := &entry.Entry{ID: "synth-inh-mh-cls-only", Status: entry.Stable, Grain: entry.Class, Members: []string{narrow.ID}}
+		absOnly := &entry.Entry{ID: "synth-inh-mh-abs-only", Status: entry.Stable, Grain: entry.Abstract, Members: []string{clsOnly.ID}}
+		byID[clsOnly.ID], byID[absOnly.ID] = clsOnly, absOnly
+		rOnly := ReadClaimsMembers(BuildContractMembers([]*entry.Entry{absOnly}, lookup, corrOf, nil, true), ClaimsContext{ID: "lr-synth-inh-mh-only", KnownProjects: known})
+		gotOnly := ReadingUserPartialExclusionReasons(rOnly, nil, now)
+		if !slices.Contains(gotOnly, UserPartialExclusionWhere) || !slices.Contains(gotOnly, UserPartialExclusionWho) {
+			t.Fatalf("4-hop chain with only restricted leaf = %v, want where+who", gotOnly)
+		}
+
+		// Direct own correction on the top-level rule still blocks even with unrestricted siblings.
+		rRuleOwn := ReadClaimsMembers(BuildContractMembers([]*entry.Entry{abs}, lookup, corrOf, nil, true), ClaimsContext{ID: "lr-synth-inh-mh", Corrections: compostExclCorr, KnownProjects: known})
+		if got := ReadingUserPartialExclusionReasons(rRuleOwn, compostExclCorr, now); !slices.Contains(got, UserPartialExclusionWhere) {
+			t.Fatalf("4-hop rule with own correction = %v, want %s", got, UserPartialExclusionWhere)
+		}
+	})
 }
