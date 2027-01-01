@@ -7,6 +7,11 @@ on:
         description: 'Optional Playwright grep filter (empty runs all P0 specs)'
         type: string
         default: ''
+  # The full P0 suite stays manual-only. Every PR triggers this workflow so the smoke can back a required check: the
+  # changes selection job decides from the synthetic merge diff whether the strict Core Tasks path moved, and the
+  # suite job is skipped (counted as passed) otherwise. A workflow-level paths filter would leave the check pending on
+  # unrelated PRs, which can never be required (docs/operations/testing.md "Android release compile", #27133).
+  pull_request:
 
 permissions:
   contents: read
@@ -16,8 +21,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Web UI E2E selection
+    runs-on: persona-linux-fast
+    timeout-minutes: 5
+    outputs:
+      core_tasks: ${{ steps.paths.outputs.core_tasks }}
+    steps:
+      # The synthetic merge and its two parents, as Git objects only: the diff below needs no file contents.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          filter: blob:none
+          persist-credentials: false
+          sparse-checkout: /.github/workflows/web-ui-e2e.yml
+          sparse-checkout-cone-mode: false
+      - id: paths
+        name: Select PRs that touch the Core Tasks UI gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A manual run always executes the suite. So does a checkout that is not the two-parent synthetic merge:
+          # selection only skips the smoke for a diff it has read.
+          if [[ "$EVENT_NAME" != pull_request ]] || ! git rev-parse --verify -q HEAD^2 > /dev/null ||
+             git rev-parse --verify -q HEAD^3 > /dev/null; then
+            echo 'core_tasks=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Keep this list mirrored in scripts/ci/test_ci.py and test_ci.py's synthetic-merge selection test.
+          # The smoke boots the whole app shell and visits home/overview, persona chat, the scoped Tasks page and the
+          # Tasks detail page, so any file under web/src (including every lazy route component and shared ui/core
+          # module) can change a surface it asserts. Naming only the directories of one layout had already missed
+          # views/tasks and TodosLinkPages after #45605; the spec itself, Playwright harness, build inputs and the mock
+          # hub are the remaining non-src inputs. (Any web/src change therefore runs this one-spec smoke.)
+          git diff --no-renames --name-only -z HEAD^1 HEAD -- \
+            .github/workflows/web-ui-e2e.yml \
+            scripts/ci/web-ui-e2e.sh \
+            scripts/mock \
+            web/e2e/ui/core-tasks-needs-you.spec.ts \
+            web/playwright.config.ts \
+            web/e2e/ui/fonts-check.ts \
+            web/index.html \
+            web/vite.config.ts \
+            web/package.json \
+            web/package-lock.json \
+            web/src \
+            > "$RUNNER_TEMP/web-ui-e2e-paths"
+          if [[ -s "$RUNNER_TEMP/web-ui-e2e-paths" ]]; then
+            echo 'core_tasks=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'No Core Tasks UI input changed; the smoke is skipped.'
+            echo 'core_tasks=false' >> "$GITHUB_OUTPUT"
+          fi
+
   web-ui-e2e:
     name: Web P0 UI stability suite
+    needs: changes
+    # Only an explicit "false" skips: a selection that failed or never set its output still runs the smoke.
+    if: "!cancelled() && needs.changes.outputs.core_tasks != 'false'"
     runs-on: persona-linux-heavy
     timeout-minutes: 20
     steps:
@@ -54,7 +119,11 @@ jobs:
         env:
           UI_E2E_GREP: ${{ inputs.grep }}
         run: |
-          if [ -n "$UI_E2E_GREP" ]; then
+          # A path-gated PR run keeps the change fast: only the strict Core Tasks smoke spec. Manual dispatch runs the
+          # full P0 suite (or an explicit grep) as before.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            scripts/ci/web-ui-e2e.sh core-tasks-needs-you
+          elif [ -n "$UI_E2E_GREP" ]; then
             scripts/ci/web-ui-e2e.sh --grep "$UI_E2E_GREP"
           else
             scripts/ci/web-ui-e2e.sh
