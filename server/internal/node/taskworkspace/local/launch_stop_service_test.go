@@ -116,7 +116,7 @@ func newLaunchTestService(t *testing.T, runtime RuntimeLaunchSource, records Lau
 	if r, ok := records.(*launchTestRecords); ok {
 		host.sessionRows = r.sessionRows
 	}
-	svc := New(new(State), home, filepath.Join(home, ".persona"), nil, false, host)
+	svc := newTestService(new(State), home, filepath.Join(home, ".persona"), nil, false, host)
 	return svc.WithLaunchEvidence(runtime, records, codex, "readonly")
 }
 
@@ -133,7 +133,7 @@ func TestLaunchStoppedRequiresAllLocalPorts(t *testing.T) {
 		{name: "missing records", launch: &launchPorts{runtime: runtime, codex: codex}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := &Service{launch: tc.launch, host: &launchTestHost{}}
+			svc := &Service{launch: tc.launch, sessions: &launchTestHost{}}
 			if svc.LaunchStopped(t.Context(), t.TempDir(), "session-1", true, true) {
 				t.Fatal("missing launch evidence reported stopped")
 			}
@@ -403,7 +403,7 @@ func TestWorkspaceObservationsAndOrcaIndex(t *testing.T) {
 	home := workspaceTemp(t)
 	svc, _ := newCreateService(t, home)
 	host := &workspaceEvidenceHost{}
-	svc.host = host
+	bindTestHost(svc, host)
 	root := filepath.Join(home, "workspace")
 	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o700); err != nil {
 		t.Fatal(err)

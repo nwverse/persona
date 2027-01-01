@@ -23,7 +23,7 @@ func TestWorkspaceResolveDirectoryFallback(t *testing.T) {
 	open := workspaceDirectoryFromHandle
 	t.Cleanup(func() { workspaceDirectoryFromHandle = open })
 
-	s := New(new(State), dir, dir, nil, false, directoryResolveHost{})
+	s := newTestService(new(State), dir, dir, nil, false, directoryResolveHost{})
 	for _, tc := range []struct {
 		name, path, fallback string
 		wantFallback         bool
