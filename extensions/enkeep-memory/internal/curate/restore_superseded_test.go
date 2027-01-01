@@ -95,6 +95,21 @@ func TestLiveDeltaRestoreSupersededEntryDuringCuration(t *testing.T) {
 	}
 }
 
+func TestLiveDeltaWrongOnlyRestoreKeepsPriorRetirement(t *testing.T) {
+	c := lockedCurator(t)
+	e := &entry.Entry{ID: "wrong-only-retired", Facet: entry.World, Status: entry.Retired,
+		Text: "old rejected hypothesis", Verdicts: []entry.Verdict{{Mark: ActWrong, By: "user", At: "2026-02-06T12:00:00Z"}}}
+	c.St.PutNewEntry(e)
+	if err := c.applyLiveDeltaRestoreLocked(store.LiveDeltaEvent{
+		TargetIDs: []string{e.ID}, MarkedBy: "user", At: "2026-02-07T12:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if e.Status != entry.Retired || e.Live() {
+		t.Fatalf("wrong-only restore must not promote a previously retired entry: %+v", e)
+	}
+}
+
 func TestRestoreDeletedOnlyDoesNotAddRightVerdict(t *testing.T) {
 	c := lockedCurator(t)
 	e := &entry.Entry{ID: "deleted-only", Facet: entry.World, Status: entry.Stable, Deleted: true,

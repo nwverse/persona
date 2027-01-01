@@ -835,7 +835,9 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 			})
 			changed = true
 		}
+		invalidRestore := false
 		if (e.ValidTo != "" || SupersededByID(e) != "") && (!markedWrong(e) || !c.wrongLineageBlocks(e, id, false)) {
+			invalidRestore = true
 			e = c.mutateEntry(id)
 			e.ValidTo = ""
 			e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) })
@@ -854,7 +856,7 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 		if markedWrong(e) && !c.wrongLineageBlocks(e, id, false) {
 			e = c.mutateEntry(id)
 			changed = e.RestoreWrong(verdict) || changed
-			if e.Status == entry.Retired {
+			if invalidRestore && e.Status == entry.Retired {
 				e.Status = entry.Stable
 			}
 		}
