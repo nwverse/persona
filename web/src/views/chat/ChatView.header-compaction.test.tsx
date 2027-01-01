@@ -60,7 +60,7 @@ vi.mock("./useTranscript", () => ({ useTranscript: () => transcriptState }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaDot: () => null }));
 
 const { ChatView } = await import("../shell/chat/ChatView");
-const { getState, reset, upsertSession } = await import("../../lib/store");
+const { getState, reset, upsertSession, setOutbox } = await import("../../lib/store");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
@@ -253,6 +253,11 @@ describe("ChatView inline runtime status", () => {
       id: "old-answer", seq: 1, role: "assistant", kind: "text", text: "Done.", ts: "2026-12-31T00:00:00Z",
     } as Item];
     expect(await renderDirection(supervisedOnly)).toBeNull();
+
+    transcriptState.items = [{
+      id: "current-thinking", seq: 2, role: "assistant", kind: "thinking", text: "Thinking", ts: "2026-12-31T00:01:00Z",
+    } as Item];
+    expect((await renderDirection(supervisedOnly))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
     transcriptState.items = [];
 
     const commandWait: Session = {
@@ -266,6 +271,91 @@ describe("ChatView inline runtime status", () => {
       subagents: [{ id: "sub-1", session_id: "dir-1@sub", running: true, background: true }],
     };
     expect((await renderDirection(subagentWork))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+  });
+
+  it("keeps title, dock, queue hint and Stop count consistent across wait kind and foreground state", async () => {
+    const { outboxKey } = await import("../../lib/outbox");
+    const key = outboxKey("hub", "dir-1");
+    const userItem = {
+      id: "supervision-user", seq: 1, role: "user", kind: "text", text: "Check the report.",
+      source: { kind: "supervision" }, ts: "2026-12-31T00:00:00Z",
+    } as Item;
+    const thinkingItem = {
+      id: "thinking", seq: 2, role: "assistant", kind: "thinking", text: "Thinking", ts: "2026-12-31T00:00:01Z",
+    } as Item;
+    const toolItem = {
+      id: "tool", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "call-1", tool_name: "Bash",
+      tool_input: { command: "echo done" }, ts: "2026-12-31T00:00:01Z",
+    } as Item;
+    const answerItem = {
+      id: "answer", seq: 3, role: "assistant", kind: "text", text: "Done.", ts: "2026-12-31T00:00:02Z",
+    } as Item;
+    const activities = [
+      ["idle", false],
+      ["thinking", true],
+      ["outputting", true],
+      ["tool", true],
+      ["sent", true],
+      ["history-answer", false],
+      ["history-thinking", false],
+    ] as const;
+
+    for (const waitKind of ["task", "command"] as const) {
+      for (const [activity, foreground] of activities) {
+        transcriptState.streaming = activity === "outputting" ? "Writing" : "";
+        transcriptState.items = [userItem];
+        setOutbox(key, []);
+        if (activity === "thinking") transcriptState.items.push(thinkingItem);
+        if (activity === "tool") transcriptState.items.push(toolItem);
+        if (activity === "history-answer") transcriptState.items.push(answerItem);
+        if (activity === "history-thinking") transcriptState.items.push(thinkingItem, answerItem);
+        if (activity === "sent") {
+          setOutbox(key, [{ id: "outbox-1", text: "Follow up", images: [], at: Date.now(), state: "sending" }] as never);
+        }
+
+        const session: Session = {
+          ...directionSession,
+          agent: "agy",
+          capabilities: { ...directionSession.capabilities, interrupt: true },
+          status: "done",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+          ...(waitKind === "command" ? { background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }] } : {}),
+        };
+        upsertSession(session);
+        await act(async () => {
+          root.render(<ChatView mid="hub" sid="dir-1" assistant onToggleSidebar={noop} />);
+        });
+        await flush();
+
+        const title = host.querySelector<HTMLButtonElement>('[data-chat-title-row] button[data-main-runtime]');
+        const dock = host.querySelector("[data-running-status]");
+        const queueNotice = host.querySelector("[data-command-waiting]");
+        const placeholder = host.querySelector<HTMLTextAreaElement>("textarea")?.placeholder ?? "";
+        const stops = [...host.querySelectorAll(
+          '[data-running-status] button[aria-label*="Interrupt"], [data-background-stop-fallback] button[data-testid="composer-stop"], [data-testid="composer-stop"]',
+        )].filter((el) => !el.closest('[hidden],[aria-hidden="true"]'));
+
+        const label = `${waitKind}/${activity}`;
+        expect(Boolean(title), `${label}: title`).toBe(waitKind === "command" || foreground);
+        expect(Boolean(queueNotice), `${label}: queue notice`).toBe(waitKind === "command");
+        const backgroundPlaceholder = t("chat-chatview.queue_placeholder_background");
+        if (waitKind === "command") {
+          expect(placeholder, `${label}: placeholder`).toBe(backgroundPlaceholder);
+        } else {
+          expect(placeholder, `${label}: placeholder`).not.toBe(backgroundPlaceholder);
+        }
+        expect(stops.length, `${label}: stop count`).toBeLessThanOrEqual(1);
+        // Assistant Persona chats show active foreground work in the stream while outgoing/streaming, and the background
+        // dock only owns the post-turn state. The stop-count invariant above catches duplicate host controls.
+        const expectedDock = activity !== "sent" && (waitKind === "command" || foreground);
+        expect(Boolean(dock), `${label}: dock`).toBe(expectedDock);
+      }
+    }
+    setOutbox(key, []);
+    transcriptState.items = [];
+    transcriptState.streaming = "";
   });
 
   it("omits the PersistentAssistantStatus banner underneath the header unless a section or rotation notice exists", async () => {
