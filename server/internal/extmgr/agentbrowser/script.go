@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/browsersite"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/permissionmodel"
 )
 
@@ -50,14 +50,14 @@ func (c runClassification) subDomains() []permissionmodel.SubDomain {
 }
 
 var (
-	cdpWordRe      = regexp.MustCompile(`(?i)(?:\.\s*cdp\s*\(|\[\s*["']cdp["']\s*\]|\bcdp\b)`)
-	cdpDomainRe    = regexp.MustCompile(`\b(?:Page|Browser|Network|Runtime|Target|Storage|DOM|Input|Fetch|Emulation|Log|Security|WebAuthn|IndexedDB|DOMStorage|CacheStorage|IO|Extensions|FileSystem)\.[A-Z][A-Za-z0-9]+`)
-	dangerSchemeRe = regexp.MustCompile(`(?i)\b(?:javascript|data|file|blob|chrome|chrome-extension|ftp|ws|wss|view-source|vbscript|mailto)\s*:`)
-	httpsURLRe     = regexp.MustCompile(`(?i)https://[^\s"'` + "`" + `)\]]+`)
-	httpURLRe      = regexp.MustCompile(`(?i)http://`)
-	moneyWordRe    = regexp.MustCompile(`(?i)\b(checkout|payment|purchase|billing|invoice|stripe|paypal|alipay|wechatpay|transfer|money|price|place order|order now|buy now)\b`)
-	healthWordRe   = regexp.MustCompile(`(?i)\b(health|medical|patient|prescription|diagnosis|clinical|lab result|insurance)\b`)
-	credWordRe     = regexp.MustCompile(`(?i)\b(password|passcode|passwd|otp|mfa|2fa|secret|credential|api[ _-]?key|access[ _-]?token|private key)\b`)
+	cdpWordRe      = lazyre.New(`(?i)(?:\.\s*cdp\s*\(|\[\s*["']cdp["']\s*\]|\bcdp\b)`)
+	cdpDomainRe    = lazyre.New(`\b(?:Page|Browser|Network|Runtime|Target|Storage|DOM|Input|Fetch|Emulation|Log|Security|WebAuthn|IndexedDB|DOMStorage|CacheStorage|IO|Extensions|FileSystem)\.[A-Z][A-Za-z0-9]+`)
+	dangerSchemeRe = lazyre.New(`(?i)\b(?:javascript|data|file|blob|chrome|chrome-extension|ftp|ws|wss|view-source|vbscript|mailto)\s*:`)
+	httpsURLRe     = lazyre.New(`(?i)https://[^\s"'` + "`" + `)\]]+`)
+	httpURLRe      = lazyre.New(`(?i)http://`)
+	moneyWordRe    = lazyre.New(`(?i)\b(checkout|payment|purchase|billing|invoice|stripe|paypal|alipay|wechatpay|transfer|money|price|place order|order now|buy now)\b`)
+	healthWordRe   = lazyre.New(`(?i)\b(health|medical|patient|prescription|diagnosis|clinical|lab result|insurance)\b`)
+	credWordRe     = lazyre.New(`(?i)\b(password|passcode|passwd|otp|mfa|2fa|secret|credential|api[ _-]?key|access[ _-]?token|private key)\b`)
 )
 
 // forbiddenScriptTokens are the hard fail-closed security boundaries. Every other construct
