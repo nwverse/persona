@@ -2,6 +2,7 @@ package permconfirm
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -202,24 +203,31 @@ func ChildDraft(machine string, parent proto.Session, launch assistantwire.Resol
 
 // CheckChildParams checks the final node request against current restrictions.
 // A cached session may veto the request but cannot supply a missing observation.
-func CheckChildParams(parent proto.Session, limit assistantwire.ResolvedLaunchWire, ro bool, r assistantwire.ResolvedLaunchWire, params map[string]any) error {
-	mode, _ := params["permission_mode"].(string)
-	if r.EnforcesReadonly() {
-		if params["enforce_readonly"] != true || mode != r.LegacyMode {
-			return errors.New("missing the required read-only guard")
-		}
-	} else {
-		rank, known := dispatchcap.PermissionModeRank(mode)
-		maxRank, listed := dispatchcap.PermissionModeRank(parent.PermissionMode)
-		if !known || mode != r.LegacyMode || !dispatchcap.Covers(r.Capability, "workspace") {
-			return errors.New("the node request does not match the admitted permissions")
-		}
-		if ro || limit.Capability == "readonly" {
-			return errors.New("the caller is now read-only. Nothing was started")
-		}
-		if listed && rank > maxRank || limit.Capability == "workspace" && r.Capability == "full" {
-			return errors.New("the caller's permissions were reduced before launch. Nothing was started")
-		}
+// namesMode is false for a launcher that cannot be given the admitted mode: its
+// request names none, and the admitted mode still decides what may start.
+func CheckChildParams(parent proto.Session, limit assistantwire.ResolvedLaunchWire, ro bool, roErr error, namesMode bool, r assistantwire.ResolvedLaunchWire, params map[string]any) error {
+	if roErr != nil {
+		return fmt.Errorf("cannot check whether the caller is read-only. Nothing was started: %w", roErr)
+	}
+	mode, named := params["permission_mode"].(string)
+	if !named && !namesMode {
+		mode = r.LegacyMode
+	}
+	readonly, held := r.Capability == "readonly", ro || limit.Capability == "readonly"
+	rank, known := dispatchcap.PermissionModeRank(mode)
+	maxRank, listed := dispatchcap.PermissionModeRank(parent.PermissionMode)
+	if !known || mode != r.LegacyMode || !readonly && !dispatchcap.Covers(r.Capability, "workspace") {
+		return errors.New("the node request does not match the admitted permissions")
+	}
+	if held && !readonly {
+		return errors.New("the caller is now read-only. Nothing was started")
+	}
+	if listed && rank > maxRank || limit.Capability == "workspace" && r.Capability == "full" {
+		return errors.New("the caller's permissions were reduced before launch. Nothing was started")
+	}
+	// Instructions alone do not hold the child of a restricted caller.
+	if (held || parent.PermissionMode == proto.ModePlan) && (!named || mode != proto.ModePlan) {
+		return errors.New("the caller is read-only, and this child would not start in plan mode. Nothing was started")
 	}
 	return nil
 }

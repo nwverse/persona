@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch/claudemodelpick"
@@ -343,4 +344,20 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *lis
 	n.state.ClaimTerminalModel(id, model)
 	switchConnection{n}.NoteSwitchedModel(id, proto.PendingSwitch{Model: model}) // the app's pick in memory is this one, or none
 	s.RequestedModel = &model
+}
+
+// ccPluginSetSettings sends a session-scoped model / effort switch to a live outside Claude session via Persona's
+// plugin, or queues it for a resting Claude Desktop session that will open in the app on next send.
+func (n *Node) ccPluginSetSettings(ctx context.Context, id, model, effort string) (handled bool, err error) {
+	if c, ok := n.outsideClaude(id); ok && outsidePane(c) == "" {
+		return n.pluginDelivery.Settings(ctx, &n.ccPlugins, id, c.pid, model, effort)
+	}
+	if claudeDesktopOpens && readClaudeDesktopIndex(n.home).About[id].Local != "" && ccplugin.DesktopReady(n.claudePluginStatus()) {
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		n.ccPlugins.QueueSettings(id, model, effort)
+		return true, nil
+	}
+	return false, nil
 }

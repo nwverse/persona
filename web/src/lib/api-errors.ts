@@ -189,22 +189,27 @@ function errorValueHasAccountRestriction(v: unknown, depth: number): boolean {
 
 const TERMINAL_STOP_TOKENS = ["safeguards_refusal", "account_hold"];
 
-const STRUCTURED_ERROR_CODE_FIELDS = ["type", "code", "status", "reason", "error_code", "subcode"] as const;
+const STRUCTURED_ERROR_CODE_FIELDS = ["type", "code", "status", "reason", "error_code", "subcode", "turn_error_code"] as const;
 
 function isTerminalStopToken(raw: unknown): boolean {
   const token = normalizeAccountRestrictionToken(raw);
   return token !== null && TERMINAL_STOP_TOKENS.includes(token);
 }
 
-/** Collects the root error body and bounded explicit `error` / `response.error` envelope objects, ignoring arbitrary
- *  sibling or diagnostic fields such as `trace`, `request`, or `echo`. */
-function directErrorObjects(root: Record<string, unknown>): Record<string, unknown>[] {
+/** Collects the root error body and bounded explicit `error` / `response.error` (and optionally `session`) envelope
+ *  objects, ignoring arbitrary sibling or diagnostic fields such as `trace`, `request`, or `echo`. */
+function directErrorObjects(root: Record<string, unknown>, includeSession = false): Record<string, unknown>[] {
   const result: Record<string, unknown>[] = [];
   const visit = (obj: Record<string, unknown>, depth: number) => {
     if (depth > 2 || result.includes(obj)) return;
     result.push(obj);
     if (isPlainObject(obj.error)) visit(obj.error, depth + 1);
     if (isPlainObject(obj.response) && isPlainObject(obj.response.error)) visit(obj.response.error, depth + 1);
+    if (includeSession) {
+      if (isPlainObject(obj.session)) visit(obj.session, depth + 1);
+      if (isPlainObject(obj.details)) visit(obj.details, depth + 1);
+      else if (Array.isArray(obj.details)) for (const d of obj.details) if (isPlainObject(d)) visit(d, depth + 1);
+    }
   };
   visit(root, 0);
   return result;
@@ -234,15 +239,17 @@ export function errorObjectIsNonRetryable(obj: Record<string, unknown>): boolean
   return directErrorObjects(obj).some((target) => target.retryable === false);
 }
 
-/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) on the
- *  root object or a bounded explicit `error` / `response.error` envelope that a retry cannot undo. Quoted diagnostics
- *  and nested traces do not count. */
+/** Whether a gateway error body directly reports a terminal model stop (a refusal, account restriction, or session
+ *  stop state) on the root object or a bounded explicit `error` / `response.error` / `session` / `details` envelope
+ *  that a retry cannot undo. Quoted diagnostics and nested traces do not count. */
 export function errorObjectHasTerminalStop(obj: Record<string, unknown>): boolean {
-  for (const target of directErrorObjects(obj)) {
+  for (const target of directErrorObjects(obj, true)) {
+    if (target.turn_error_after_work === true || target.updates_paused === true) return true;
     const stopType = isPlainObject(target.stop_details) ? target.stop_details.type : undefined;
     const message = target.message;
-    const refusal = [target.stop_reason, stopType].some(value => typeof value === "string" && STOP_REFUSAL_REASONS.includes(value.trim().toLowerCase()))
-      || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
+    const refusal = [target.stop_reason, stopType].some(
+      (value) => typeof value === "string" && STOP_REFUSAL_REASONS.includes(value.trim().toLowerCase()),
+    ) || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
     if (refusal) return true;
     if (STRUCTURED_ERROR_CODE_FIELDS.some((field) => isTerminalStopToken(target[field]))) return true;
     if (errorObjectHasAccountRestriction(target)) return true;

@@ -1,10 +1,21 @@
 package persona.core.domain
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.PeopleLookupPrefix
+import java.io.File
 
 class PersonRefsTest {
     @Test fun parsesExplicitPersonaPersonUris() {
@@ -28,6 +39,67 @@ class PersonRefsTest {
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/"))
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/a/b/c"))
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/lark/bad%0Aid"))
+    }
+
+    @Test fun enforces128CodePointBoundsOnPersonaPersonUrisWithLegacySourcelessFallback() {
+        // Source-less: parsed up to 128-code-point bare ID so older hubs (bare-ID fallback in
+        // PeopleLookupRepository.resolveBatch) can still resolve 112..128-code-point IDs, while
+        // newer hubs skip > 128-code-point wire URIs per item in resolveBatch.
+        val maxSourcelessModernId = "a".repeat(111)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxSourcelessModernId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxSourcelessModernId"),
+        )
+        val longId120 = "u".repeat(120)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$longId120", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$longId120"),
+        )
+        val maxBareId128 = "u".repeat(128)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxBareId128", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxBareId128"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"u".repeat(129)}"))
+
+        // Source-scoped: "persona://person/github/" is 24 code points -> max id is 104 (24 + 104 = 128).
+        val maxGithubId = "b".repeat(104)
+        assertEquals(
+            PersonCandidate(query = "persona://person/github/$maxGithubId", source = "github"),
+            PersonRefs.parsePersonaPersonHref("persona://person/github/$maxGithubId"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/github/${"b".repeat(105)}"))
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/lark/$longId120"))
+
+        // Supplementary Unicode code points count as 1 code point each (matching Go utf8.RuneCountInString).
+        val maxAstralId = "\uD83D\uDE00".repeat(128)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxAstralId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$maxAstralId"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"\uD83D\uDE00".repeat(129)}"))
+
+        // Percent-encoded UTF-8 up to worst-case 128 * 12 = 1536 raw ASCII chars decodes before checking 128 code points.
+        val encodedFits = "%E2%82%AC".repeat(50)
+        assertEquals(
+            PersonCandidate(query = "persona://person/${"\u20AC".repeat(50)}", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$encodedFits"),
+        )
+        val encodedMaxAstral = "%F0%9F%98%80".repeat(128)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxAstralId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$encodedMaxAstral"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"%F0%9F%98%80".repeat(129)}"))
+
+        // Markdown batch extraction skips overlong links (> 128 bare for source-less, > 128 full for scoped)
+        // while keeping 120-code-point source-less URIs reachable for resolveBatch and valid siblings intact.
+        val md = "[TooLong129](persona://person/${"u".repeat(129)}) [TooLongScoped](persona://person/lark/$longId120) " +
+            "[Legacy120](persona://person/$longId120) [Valid](persona://person/alice_chen) and `bob_li`."
+        assertEquals(
+            listOf("persona://person/$longId120", "persona://person/alice_chen", "bob_li"),
+            PersonRefs.extractMarkdownCandidates(md),
+        )
     }
 
     @Test fun extractsValidInlineCodeHandlesAndRejectsCodeNoise() {
@@ -176,5 +248,49 @@ class PersonRefsTest {
         assertNull(PeopleLookupPrefix.parseOrNull("-leading"))
         assertNull(PeopleLookupPrefix.parseOrNull("bad prefix"))
         assertNull(PeopleLookupPrefix.parseOrNull("a".repeat(33)))
+    }
+
+    private fun fixtureFile(): File {
+        System.getProperty("persona.repo.root")?.let { root ->
+            val candidate = File(root, "spec/fixtures/people-lookup-bounds/cases.json")
+            if (candidate.isFile) return candidate
+        }
+        var dir: File? = File(System.getProperty("user.dir")).canonicalFile
+        while (dir != null) {
+            val candidate = File(dir, "spec/fixtures/people-lookup-bounds/cases.json")
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        error("Unable to locate spec/fixtures/people-lookup-bounds/cases.json")
+    }
+
+    private fun expandFixtureString(el: JsonElement): String = when (el) {
+        is JsonPrimitive -> el.content
+        is JsonObject -> el.getValue("prefix").jsonPrimitive.content +
+            el.getValue("repeat").jsonPrimitive.content.repeat(el.getValue("count").jsonPrimitive.int)
+        else -> error("Unexpected fixture string element: $el")
+    }
+
+    @Test fun replaysSharedPeopleLookupBoundsParseHrefFixtures() {
+        val root = JsonCodec.parseToJsonElement(fixtureFile().readText()).jsonObject
+        assertEquals(1, root.getValue("version").jsonPrimitive.int)
+        val cases = root.getValue("parse_href_cases").jsonArray
+        assertTrue(cases.isNotEmpty())
+        for (el in cases) {
+            val tc = el.jsonObject
+            val name = tc.getValue("name").jsonPrimitive.content
+            val href = expandFixtureString(tc.getValue("input").jsonObject.getValue("href"))
+            val expectedEl = tc.getValue("expected")
+            val expected = if (expectedEl is JsonNull) {
+                null
+            } else {
+                val obj = expectedEl.jsonObject
+                PersonCandidate(
+                    query = expandFixtureString(obj.getValue("query")),
+                    source = obj["source"]?.jsonPrimitive?.contentOrNull,
+                )
+            }
+            assertEquals("Fixture case '$name'", expected, PersonRefs.parsePersonaPersonHref(href))
+        }
     }
 }

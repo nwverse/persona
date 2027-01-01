@@ -47,8 +47,9 @@ jobs:
       # 4g Android Lint workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
       # CoreApplicationEnvironment / GC heaps), and parallel UAST source sharding on large lintAnalyzeDebug tasks
       # (6 main / 2 unitTest shards on 217k-LOC lint-spacepro, 4 main / 2 unitTest on lint-feature-settings,
-      # lint-feature-chat, lint-app, and core-alone-lint, and 2 main / 1 unitTest on multi-module lint-core-module,
-      # lint-feature-other, and lint-platform) so core-change cache misses stay under 3 minutes (#52266, #52374).
+      # lint-feature-chat, lint-app, core-alone-lint, and lint-platform where only 89-file :platform:phonetools
+      # crosses the 80-file sharding threshold, and 2 main / 2 unitTest on multi-module lint-feature-other plus
+      # 2 main / 1 unitTest on lint-core-module) so core-change cache misses stay under 3 minutes (#52266, #52374, #52459).
       ANDROID_CI_MAX_WORKERS: '10'
       ANDROID_CI_TEST_FORKS: ${{ (matrix.lane == 'test-feature-settings-shots-1' || matrix.lane == 'test-feature-settings-shots-2' || matrix.lane == 'test-feature-settings-core' || matrix.lane == 'test-feature-chat-core' || matrix.lane == 'core-alone-test-core' || matrix.lane == 'test-app-debug-core' || matrix.lane == 'test-app-release-core') && '8' || '6' }}
       ANDROID_CI_TEST_FORK_EVERY: '80'
@@ -56,8 +57,8 @@ jobs:
       ANDROID_CI_TEST_JVM_CPUS: '2'
       ANDROID_CI_LINT_IN_PROCESS: 'false'
       ANDROID_CI_LINT_HEAP_SIZE: '4g'
-      ANDROID_CI_LINT_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '6' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint') && '4' || ((matrix.lane == 'lint-core-module' || matrix.lane == 'lint-feature-other' || matrix.lane == 'lint-platform') && '2' || '1')) }}
-      ANDROID_CI_LINT_TEST_SHARDS: ${{ (matrix.lane == 'lint-spacepro' || matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint') && '2' || '1' }}
+      ANDROID_CI_LINT_SHARDS: ${{ matrix.lane == 'lint-spacepro' && '6' || ((matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-platform') && '4' || ((matrix.lane == 'lint-core-module' || matrix.lane == 'lint-feature-other') && '2' || '1')) }}
+      ANDROID_CI_LINT_TEST_SHARDS: ${{ (matrix.lane == 'lint-spacepro' || matrix.lane == 'lint-feature-settings' || matrix.lane == 'lint-feature-chat' || matrix.lane == 'lint-app' || matrix.lane == 'core-alone-lint' || matrix.lane == 'lint-feature-other') && '2' || '1' }}
       ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -XX:ActiveProcessorCount=8 -Dfile.encoding=UTF-8'
       ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m -XX:ActiveProcessorCount=8'
       PERSONA_TERMINAL_VT_JOBS: '10'
@@ -71,9 +72,12 @@ jobs:
           set -euo pipefail
           printf '%s\n' "$REQUESTED_COMMIT" | grep -E '^[0-9a-f]{40}$' > /dev/null
           printf 'commit=%s\n' "$REQUESTED_COMMIT" >> "$GITHUB_OUTPUT"
+      # Depth 2 includes the PR merge's main parent so Git negotiates delta packs against the runner's
+      # local alternates mirror (~1-2s fetch instead of ~9-14s at depth 1) (#52459).
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - id: preinstalled
         name: Detect preinstalled Android toolchain and caches

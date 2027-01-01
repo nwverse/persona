@@ -147,7 +147,7 @@ f.register(h)'`, want: ""},
 			if tc.changeCwd {
 				checkCwd = t.TempDir()
 			}
-			decision, reason, err := n.larkCheck(context.Background(), testThread, checkCwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), testThread, checkCwd, tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want {
 				t.Fatalf("decision=%q reason=%q err=%v, want %q", decision, reason, err, tc.want)

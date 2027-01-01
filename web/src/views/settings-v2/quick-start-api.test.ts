@@ -90,13 +90,13 @@ describe("conditional apply request and response parsing", () => {
   it("parses the exact changes shape with unset, boolean and text values", () => {
     const parsed = parseConditionalRequest({
       changes: [
-        { key: "assistant.readonly_mode", before: unset, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: unset, after: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.autopull_idle_directions", before: on, after: off },
       ],
     });
     expect(parsed).toEqual({
       changes: [
-        { key: "assistant.readonly_mode", before: { kind: "unset" }, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: { kind: "unset" }, after: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.autopull_idle_directions", before: { kind: "boolean", boolean: true }, after: { kind: "boolean" } },
       ],
     });
@@ -115,10 +115,10 @@ describe("conditional apply request and response parsing", () => {
       { changes: [{ key: "assistant.autopull_idle_directions", before: null, after: on }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: true, after: on }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: unset, after: { kind: "text", text: "off" } }] },
-      { changes: [{ key: "assistant.readonly_mode", before: unset, after: { kind: "text", text: "unknown" } }] },
+      { changes: [{ key: "assistant.task_workspace_preference", before: unset, after: { kind: "text", text: "unknown" } }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: unset, after: { kind: "future" } }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: unset, after: { kind: "unset", boolean: false } }] },
-      { changes: [{ key: "assistant.readonly_mode", before: unset, after: { kind: "text", text: "sandbox", boolean: false } }] },
+      { changes: [{ key: "assistant.task_workspace_preference", before: unset, after: { kind: "text", text: "prefer-existing", boolean: false } }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: unset, after: { kind: "boolean", text: "" } }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: unset, after: { kind: "boolean", boolean: null } }] },
       { changes: [{ key: "assistant.autopull_idle_directions", before: unset, after: { kind: "boolean", value: true } }] },
@@ -131,7 +131,7 @@ describe("conditional apply request and response parsing", () => {
 
   it("rejects cross-type zero-value members in conditional values", () => {
     const cases = [
-      { key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox", boolean: false } },
+      { key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing", boolean: false } },
       { key: "assistant.autopull_idle_directions", value: { kind: "boolean", text: "" } },
     ];
     for (const { key, value } of cases) {
@@ -163,7 +163,7 @@ describe("conditional apply request and response parsing", () => {
 
   it("parses settings_conflict details with expected and actual values", () => {
     const conflicts = [
-      { key: "assistant.readonly_mode", expected: { kind: "text", text: "prompt" }, actual: { kind: "unset" } },
+      { key: "assistant.task_workspace_preference", expected: { kind: "text", text: "prefer-new" }, actual: { kind: "unset" } },
       { key: "assistant.autopull_idle_directions", expected: on, actual: off },
     ];
     expect(parseConditionalConflicts(conflicts)).toEqual(conflicts);
@@ -171,10 +171,10 @@ describe("conditional apply request and response parsing", () => {
       null,
       [],
       [{ key: "modules", expected: unset, actual: unset }],
-      [{ key: "assistant.readonly_mode", expected: { kind: "text", text: "sandbox" }, actual: unset }, { key: "assistant.readonly_mode", expected: unset, actual: unset }],
-      [{ key: "assistant.readonly_mode", expected: { kind: "text", text: "unknown" }, actual: unset }],
-      [{ key: "assistant.readonly_mode", expected: unset }],
-      [{ key: "assistant.readonly_mode", expected: unset, actual: unset, extra: true }],
+      [{ key: "assistant.task_workspace_preference", expected: { kind: "text", text: "prefer-existing" }, actual: unset }, { key: "assistant.task_workspace_preference", expected: unset, actual: unset }],
+      [{ key: "assistant.task_workspace_preference", expected: { kind: "text", text: "unknown" }, actual: unset }],
+      [{ key: "assistant.task_workspace_preference", expected: unset }],
+      [{ key: "assistant.task_workspace_preference", expected: unset, actual: unset, extra: true }],
     ]) {
       expect(parseConditionalConflicts(bad), JSON.stringify(bad)).toBeNull();
     }
@@ -184,14 +184,14 @@ describe("conditional apply request and response parsing", () => {
 describe("conditional apply transport", () => {
   const request: OnboardPresetConditionalRequest = {
     changes: [
-      { key: "assistant.readonly_mode", before: { kind: "unset" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "unset" }, after: { kind: "text", text: "prefer-existing" } },
       { key: "assistant.autopull_idle_directions", before: { kind: "boolean", boolean: true }, after: { kind: "boolean" } },
     ],
   };
 
   it("posts changes to conditional-apply only and returns the exact undo payload", async () => {
     const calls: { path: string; method: string; body: unknown; manager: string | null }[] = [];
-    const undo = { changes: [{ key: "assistant.readonly_mode", before: { kind: "text", text: "sandbox" }, after: { kind: "unset" } }] };
+    const undo = { changes: [{ key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-existing" }, after: { kind: "unset" } }] };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
       calls.push({
@@ -214,7 +214,7 @@ describe("conditional apply transport", () => {
   });
 
   it("returns parsed conflicts on 409 settings_conflict and never treats it as success", async () => {
-    const conflicts = [{ key: "assistant.readonly_mode", expected: { kind: "text", text: "prompt" }, actual: { kind: "unset" } }];
+    const conflicts = [{ key: "assistant.task_workspace_preference", expected: { kind: "text", text: "prefer-new" }, actual: { kind: "unset" } }];
     vi.stubGlobal("fetch", vi.fn(async () => json({
       code: "settings_conflict", error: "Settings changed", conflicts,
     }, 409)));

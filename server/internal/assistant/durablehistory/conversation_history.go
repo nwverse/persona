@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -227,7 +228,11 @@ type historyCommitWait struct {
 type historyBackgroundReadKey struct{}
 
 func withHistoryBackgroundRead(ctx context.Context) context.Context {
-	return context.WithValue(ctx, historyBackgroundReadKey{}, true)
+	return devicewire.WithBackfillRead(context.WithValue(ctx, historyBackgroundReadKey{}, true))
+}
+
+func isHistoryBackgroundRead(ctx context.Context) bool {
+	return devicewire.IsBackfillRead(ctx) || ctx.Value(historyBackgroundReadKey{}) != nil
 }
 
 func exponentialDelay(base, capDelay time.Duration, attempt int) time.Duration {
@@ -486,7 +491,7 @@ func (c *Component) Generation(ctx context.Context, machine, sid string, through
 }
 
 func (c *Component) historyAfter(ctx context.Context, machine, sid string, after int) (Page, error) {
-	read, cancel := context.WithTimeout(ctx, historyPersistTimeout)
+	read, cancel := context.WithTimeout(withHistoryBackgroundRead(ctx), historyPersistTimeout)
 	defer cancel()
 	var page Page
 	err := c.Source(read, machine, assistantwire.DeviceSessionItems, map[string]any{
@@ -994,21 +999,27 @@ func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Ite
 // time, and every reader still gives up at its own deadline (histguard.Reads). A reader whose context routes the read
 // differently (a logical conversation's physical source) shares only with readers routed the same way.
 func (c *Component) SharedRead(ctx context.Context, machine string, params map[string]any) (Page, error) {
-	if ctx.Value(historyBackgroundReadKey{}) == nil {
+	backfill := isHistoryBackgroundRead(ctx)
+	if !backfill {
 		defer c.beginForegroundRead(machine)()
 	}
 	var page Page
 	key, err := json.Marshal(struct {
-		Machine string         `json:"m"`
-		Logical bool           `json:"l,omitempty"`
-		Only    bool           `json:"o,omitempty"`
-		Params  map[string]any `json:"p"`
-	}{machine, ctx.Value(histguard.LogicalSourceKey{}) != nil, ctx.Value(histguard.LogicalHistoryOnlyKey{}) != nil, params})
+		Machine  string         `json:"m"`
+		Logical  bool           `json:"l,omitempty"`
+		Only     bool           `json:"o,omitempty"`
+		Backfill bool           `json:"b,omitempty"`
+		Params   map[string]any `json:"p"`
+	}{machine, ctx.Value(histguard.LogicalSourceKey{}) != nil, ctx.Value(histguard.LogicalHistoryOnlyKey{}) != nil, backfill, params})
 	if err != nil {
 		return page, c.Source(ctx, machine, assistantwire.DeviceSessionItems, params, &page)
 	}
 	sid, _ := params["session_id"].(string)
-	return c.history.reads.Do(ctx, c.host.RunCtx(), string(key), machine+"\x00"+sid, func(readCtx context.Context) (read Page, err error) {
+	slotKey := machine + "\x00" + sid
+	if backfill {
+		slotKey = "bg\x00" + slotKey
+	}
+	return c.history.reads.Do(ctx, c.host.RunCtx(), string(key), slotKey, func(readCtx context.Context) (read Page, err error) {
 		readCtx, _ = devicelist.LiveContext(readCtx)
 		err = c.Source(readCtx, machine, assistantwire.DeviceSessionItems, params, &read)
 		return read, err
@@ -1050,7 +1061,7 @@ func (c *Component) historyRememberLater(ctx context.Context, st PageStore, mach
 	done := c.history.remembered
 	c.history.mu.Unlock()
 	ctx, _ = devicelist.LiveContext(ctx)
-	ctx = db.Background(context.WithoutCancel(ctx)) // historyRemember bounds itself and stops with the service; folds never edit items
+	ctx = withHistoryBackgroundRead(db.Background(context.WithoutCancel(ctx))) // historyRemember bounds itself and stops with the service; folds never edit items
 	go func() {
 		defer close(ended)
 		defer releaseMachine()
@@ -2390,6 +2401,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 }
 
 func (s *Component) syncWithBudget(ctx context.Context, st PageStore, machine string, c proto.Session, allowPeriodic, applyCommitWait bool) (historySyncOutcome, error) {
+	ctx = withHistoryBackgroundRead(ctx)
 	var outcome historySyncOutcome
 	k := searchKey{machine, c.SessionID}
 	machineKey := s.historyMachineKey(machine)

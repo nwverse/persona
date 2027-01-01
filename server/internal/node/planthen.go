@@ -122,7 +122,7 @@ func (n *Node) exitPlanThen(id string) string {
 	return ""
 }
 
-func (n *Node) prepareExitPlan(id string, raw []byte, ix *proto.Interaction) {
+func (n *Node) PrepareExitPlan(id string, raw []byte, ix *proto.Interaction) {
 	var self bool
 	if n.state != nil {
 		st, _ := n.state.Get(id)

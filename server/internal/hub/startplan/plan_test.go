@@ -43,7 +43,6 @@ func TestAgentStartPlanRejectsOverrides(t *testing.T) {
 		{"runtime requires sync", `{"async":true}`, `{"machine_id":"box","launcher":"codex","async":true}`},
 		{"unknown ceiling", `{"capability":"unknown"}`, `{"machine_id":"box","launcher":"cli","permission_mode":"bypassPermissions"}`},
 		{"permission", `{"permission_mode":"default"}`, `{"machine_id":"box","launcher":"cli","permission_mode":"auto"}`},
-		{"readonly hook removed", `{"capability":"readonly"}`, `{"machine_id":"box","launcher":"cli","permission_mode":"plan"}`},
 		{"workspace", `{"capability":"workspace"}`, `{"machine_id":"box","launcher":"cli","permission_mode":"bypassPermissions"}`},
 		{"post approval", `{"capability":"plan"}`, `{"machine_id":"box","launcher":"cli","permission_mode":"plan","plan_then":"bypassPermissions"}`},
 		{"resume", `{"resume_session_id":"existing"}`, `{"machine_id":"box","launcher":"replacement"}`},
@@ -98,13 +97,13 @@ func TestAgentStartPlanKeepsReadonly(t *testing.T) {
 		name, requested, mode, then string
 		hook, want                  bool
 	}{
-		{"default plan", "", proto.ModePlan, "", true, true},
-		{"explicit bypass", proto.ModeBypass, proto.ModeBypass, "", true, true},
-		{"missing hook", proto.ModeBypass, proto.ModeBypass, "", false, false},
-		{"unsolicited bypass", "", proto.ModeBypass, "", true, false},
-		{"changed mode", proto.ModePlan, proto.ModeBypass, "", true, false},
-		{"bypass with continuation", proto.ModeBypass, proto.ModeBypass, "default", true, false},
-		{"elevated continuation", "", proto.ModePlan, proto.ModeBypass, true, false},
+		{"default plan", "", proto.ModePlan, "", false, true},
+		{"default normal mode", "", proto.ModeDefault, "", false, true},
+		{"explicit bypass", proto.ModeBypass, proto.ModeBypass, "", false, true},
+		{"unsolicited bypass", "", proto.ModeBypass, "", false, false},
+		{"changed mode", proto.ModePlan, proto.ModeBypass, "", false, false},
+		{"bypass with continuation", proto.ModeBypass, proto.ModeBypass, "default", false, false},
+		{"elevated continuation", "", proto.ModePlan, proto.ModeBypass, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var dst assistantwire.AgentStartParams
@@ -118,7 +117,7 @@ func TestAgentStartPlanKeepsReadonly(t *testing.T) {
 			if (err == nil) != tc.want {
 				t.Fatalf("want allowed=%t, got %v", tc.want, err)
 			}
-			if tc.want && (dst.Params["enforce_readonly"] != true || dst.Params["permission_mode"] != tc.mode) {
+			if tc.want && (dst.Params["enforce_readonly"] != nil || dst.Params["permission_mode"] != tc.mode) {
 				t.Fatalf("readonly projection: %v", dst.Params)
 			}
 		})

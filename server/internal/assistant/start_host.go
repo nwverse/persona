@@ -63,9 +63,9 @@ func (s *Service) childCaller(ctx context.Context, machine, session string) (pro
 // admitted result, but never create a grant or select fresh launch defaults.
 func (s *Service) checkChildStart(ctx context.Context, parentMachine, parentSession string, r assistantwire.ResolvedLaunchWire, params map[string]any) error {
 	parent, _ := s.session(ctx, parentMachine, parentSession)
-	ro, _ := s.isReadonlyTaskSession(ctx, parentMachine, parentSession)
+	ro, roErr := s.isReadonlyTaskSession(ctx, parentMachine, parentSession)
 	limit, _ := s.resolvedLaunchFor(ctx, parentMachine, parentSession)
-	if err := permconfirm.CheckChildParams(parent, limit, ro, r, params); err != nil {
+	if err := permconfirm.CheckChildParams(parent, limit, ro, roErr, s.models().NamesMode(ctx, r), r, params); err != nil {
 		return err
 	}
 	bc, cwd := s.sessionBoundaryContext(ctx, parentMachine, parentSession)
@@ -127,7 +127,7 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 		s.models().RecordStartFailure(ctx, mid, cmp.Or(launcher, r.LegacyLauncher, r.Runtime), err)
 	} else if res.Session.SessionID != "" {
 		s.recordCustodyResolvedLaunch(ctx, mid, res.Session.SessionID, r, custody)
-		if isSubagentOrigin(custody.Origin) {
+		if isSubagentOrigin(custody.Origin) && params["permission_mode"] != nil {
 			custody.confirmed = &PlanTask{spawnedSubagent: true, Permission: r.LegacyMode, Capability: r.Capability}
 		}
 		err = s.checkStartedPermission(ctx, custody.confirmed, mid, res.Session, false)

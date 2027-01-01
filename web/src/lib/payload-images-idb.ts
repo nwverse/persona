@@ -116,3 +116,91 @@ export async function closeForTests(): Promise<void> {
   } catch { /* no open database */ }
   connection = undefined;
 }
+
+const tails = new Map<string, Promise<void>>();
+const failedRecords = new Map<string, unknown>();
+
+function recordKey(namespace: string, id: string) {
+  return JSON.stringify([namespace, id]);
+}
+
+function enqueue(namespace: string, id: string, write: () => Promise<void>, recordFailure = true): Promise<void> {
+  const key = recordKey(namespace, id);
+  const previous = tails.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(async () => {
+    await write();
+    failedRecords.delete(key);
+  }).catch((error) => {
+    // Failed deletes do not block a reload: the record is no longer needed for recovery.
+    if (recordFailure) failedRecords.set(key, error);
+    else failedRecords.delete(key);
+  });
+  tails.set(key, next);
+  void next.then(() => { if (tails.get(key) === next) tails.delete(key); });
+  return next;
+}
+
+export function save(namespace: string, id: string, images: readonly PayloadImage[]): Promise<void> {
+  if (!images.length) return del(namespace, id);
+  return enqueue(namespace, id, () => put({ namespace, id, updatedAt: Date.now(), images: images.map((image) => ({ ...image })) }));
+}
+
+export function del(namespace: string, id: string): Promise<void> {
+  failedRecords.delete(recordKey(namespace, id));
+  return enqueue(namespace, id, () => remove(namespace, id), false);
+}
+
+export async function read<T extends PayloadImage = PayloadImage>(namespace: string, id: string): Promise<T[] | undefined> {
+  const key = recordKey(namespace, id);
+  const pending = tails.get(key);
+  if (pending) await pending;
+  try {
+    const record = await get(namespace, id);
+    return record?.images?.length ? record.images.map((image) => ({ ...image })) as T[] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function delNs(namespace: string): Promise<void> {
+  await flush();
+  for (const key of [...failedRecords.keys()]) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (Array.isArray(parsed) && parsed[0] === namespace) failedRecords.delete(key);
+    } catch {
+      // Ignore an unrecognised diagnostics key.
+    }
+  }
+  try {
+    await removeNamespace(namespace);
+  } catch {
+    // Storage may be unavailable; the record is already absent from this page's memory.
+  }
+}
+
+export async function flush(): Promise<boolean> {
+  await Promise.allSettled([...tails.values()]);
+  return failedRecords.size === 0;
+}
+
+export function failures(): number {
+  return failedRecords.size;
+}
+
+export async function clearAll(): Promise<void> {
+  await flush();
+  failedRecords.clear();
+  try {
+    await clear();
+  } catch {
+    // No database or blocked storage: there is nothing this call can remove.
+  }
+}
+
+export async function reset(): Promise<void> {
+  await flush();
+  await closeForTests();
+  tails.clear();
+  failedRecords.clear();
+}

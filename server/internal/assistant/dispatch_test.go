@@ -495,7 +495,7 @@ func TestDispatchStartEnforcesCallerCapabilityCeiling(t *testing.T) {
 	if len(f.starts) != 0 {
 		t.Fatalf("refused dispatches started %v", f.starts)
 	}
-	if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"inspect"}`), false); r.IsError || len(f.starts) != 1 || f.starts[0]["enforce_readonly"] != true || f.starts[0]["permission_mode"] == "bypassPermissions" {
+	if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"inspect"}`), false); r.IsError || len(f.starts) != 1 || f.starts[0]["enforce_readonly"] != nil || f.starts[0]["permission_mode"] == "bypassPermissions" {
 		t.Fatalf("readonly caller omitted capability: %q starts=%v", resultText(r), f.starts)
 	}
 	omitRaw := json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"edit"}`)

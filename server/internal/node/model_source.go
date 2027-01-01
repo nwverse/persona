@@ -27,10 +27,10 @@ func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
 	if n == nil {
 		return nil
 	}
-	return n.gates().Sources()
+	return n.commandLink().Proxy().Sources()
 }
 func (n *Node) existingSourceProxy() *sourceproxy.Lazy {
-	return n.gateOwner().Existing().Sources()
+	return n.commands.Proxies().Existing().Sources()
 }
 func (n *Node) withSessionAgySource(ctx context.Context, id string) context.Context {
 	if sourceproxy.SourceFrom(ctx).Role == "" && id != "" && n.state != nil {

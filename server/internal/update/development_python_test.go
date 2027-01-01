@@ -163,7 +163,11 @@ exec "$FIXTURE_GIT" "$@"
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, python, "-c", developmentHelper)
+	helperPath := filepath.Join(work, "webdev.py")
+	if err := os.WriteFile(helperPath, []byte(developmentHelper), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, python, helperPath)
 	cmd.Stdin = bytes.NewReader(request)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("resolve failed: %v\n%s", err, out)

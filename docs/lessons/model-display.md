@@ -46,6 +46,13 @@ name one step away, never silent about a swap.
 
 Session metadata has two encoders: adding a field to `proto.Session` also requires its line and layout hash in `session_wire.go`. Run the wire/reflection equality and allocation tests together; falling back to reflection preserves data but can break otherwise unrelated session-list allocation budgets.
 
+## Search and attribution use different labels (#52423)
+
+Share the reference parser, not the final string. The local search index preserves whitespace, strips a standalone
+window and can fall back to a launcher. Display requires a model before the window. A tier alias can match either
+of two versions that must not match each other, so reply attribution cannot be a deduplication key. Test all
+ordered pairs, including the blank and placeholder cases, against independently specified groups.
+
 ## A confirmation is not an id, and a pill shows the pick (#26534)
 
 - An older Claude Code's `/model` is a user line, which the transcript parser kept as a message without remembering its
