@@ -112,7 +112,7 @@ func groundingFailureCode(err error) (string, string) {
 
 type somAnnotation struct {
 	Frame     []byte
-	MediaType string
+	MediaType grounding.MediaType
 	Width     int
 	Height    int
 	Marks     []grounding.GroundMark
@@ -332,7 +332,7 @@ func annotateSoMFrame(raw []byte) (somAnnotation, error) {
 	}
 	return somAnnotation{
 		Frame:     buf.Bytes(),
-		MediaType: "image/png",
+		MediaType: grounding.MediaTypePNG,
 		Width:     width,
 		Height:    height,
 		Marks:     marks,

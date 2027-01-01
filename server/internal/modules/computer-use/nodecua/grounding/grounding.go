@@ -23,6 +23,12 @@ type GroundMark struct {
 	CenterY int
 }
 
+// MediaType is the closed set of encoded frame media types carried by a grounding request.
+type MediaType string
+
+// MediaTypePNG is an annotated lossless PNG frame.
+const MediaTypePNG MediaType = "image/png"
+
 // GroundRequest is one visual grounding request. Frame is the annotated PNG produced by the deterministic SoM
 // annotator; Marks describes the numbered markers drawn on it. Target is a short non-secret description of the
 // semantic target lookup. The zero GroundRequest carries no frame or marks.
@@ -30,7 +36,7 @@ type GroundRequest struct {
 	Protocol  string
 	Target    string
 	Frame     []byte
-	MediaType string
+	MediaType MediaType
 	Width     int
 	Height    int
 	Marks     []GroundMark
