@@ -12,12 +12,20 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 )
 
-func TestInvalidateLaterWinsBothOrders(t *testing.T) {
+func aiAct(f entry.Facet, text, ref, day, quote string) *entry.Entry {
+	return &entry.Entry{
+		Facet: f, Grain: entry.Action, Text: text, Domain: entry.Work,
+		Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
+		Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: ref, Day: day, N: 1, Role: "assistant", Quote: quote}},
+	}
+}
+
+func TestSupersedeLaterWinsBothOrders(t *testing.T) {
 	t.Run("old_then_new", func(t *testing.T) {
 		c := lockedCurator(t)
 		oldID := c.Observe(act(entry.World, "project-x uses green build", "chats/c1", "2026-12-20", "quote-old"), "t")
 		newID := c.Observe(act(entry.World, "project-x uses blue build", "chats/c2", "2026-12-25", "quote-new"), "t")
-		if err := c.Invalidate(oldID, newID, "2026-12-25", "t"); err != nil {
+		if err := c.supersede(oldID, newID, "2026-12-25", "t"); err != nil {
 			t.Fatal(err)
 		}
 		older, newer := c.St.S.Entries[oldID], c.St.S.Entries[newID]
@@ -34,7 +42,7 @@ func TestInvalidateLaterWinsBothOrders(t *testing.T) {
 		c := lockedCurator(t)
 		newID := c.Observe(act(entry.World, "project-x uses blue build", "chats/c2", "2026-12-25", "quote-new"), "t")
 		oldID := c.Observe(act(entry.World, "project-x uses green build", "chats/c1", "2026-12-20", "quote-old"), "t")
-		if err := c.Invalidate(newID, oldID, "2026-12-20", "t"); err != nil {
+		if err := c.supersede(newID, oldID, "2026-12-20", "t"); err != nil {
 			t.Fatal(err)
 		}
 		older, newer := c.St.S.Entries[oldID], c.St.S.Entries[newID]
@@ -57,7 +65,7 @@ func TestInvalidateLaterWinsBothOrders(t *testing.T) {
 		}
 		cls.First, cls.Last = "", ""
 		olderID := c.Observe(act(entry.Judgement, "action-earlier", "chats/c1", "2026-12-22", "quote-old"), "t")
-		if err := c.Invalidate(cls.ID, olderID, "2026-12-22", "t"); err != nil {
+		if err := c.supersede(cls.ID, olderID, "2026-12-22", "t"); err != nil {
 			t.Fatal(err)
 		}
 		if !c.St.S.Entries[cls.ID].Live() {
@@ -71,11 +79,192 @@ func TestInvalidateLaterWinsBothOrders(t *testing.T) {
 	})
 }
 
-func TestInvalidateSameDayKeepsIncoming(t *testing.T) {
+func TestInvalidateRemainsPureExecution(t *testing.T) {
+	c := lockedCurator(t)
+	laterID := c.Observe(act(entry.World, "project-x later statement", "chats/c2", "2026-12-25", "quote-later"), "t")
+	earlierID := c.Observe(act(entry.World, "project-x earlier statement", "chats/c1", "2026-12-20", "quote-earlier"), "t")
+	if err := c.Invalidate(laterID, earlierID, "2026-12-20", "t"); err != nil {
+		t.Fatal(err)
+	}
+	later, earlier := c.St.S.Entries[laterID], c.St.S.Entries[earlierID]
+	if later.Live() || later.ValidTo != "2026-12-20" || !slices.Contains(later.Flags, flagSupersededBy+earlierID) {
+		t.Fatalf("Invalidate must execute directly without date comparison: %+v", later)
+	}
+	if !earlier.Live() || earlier.ValidFrom != "2026-12-20" {
+		t.Fatalf("Invalidate winner should stay live: %+v", earlier)
+	}
+}
+
+func TestSupersedeOwnerQuoteBeatsLaterAIQuoteBothOrders(t *testing.T) {
+	t.Run("ai_then_owner", func(t *testing.T) {
+		c := lockedCurator(t)
+		aID := c.Observe(aiAct(entry.World, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a"), "t")
+		bID := c.Observe(act(entry.World, "project-x switched to mode-b", "chats/user", "2026-12-24", "switch to mode-b"), "t")
+		if err := c.supersede(aID, bID, "2026-12-24", "t"); err != nil {
+			t.Fatal(err)
+		}
+		a, b := c.St.S.Entries[aID], c.St.S.Entries[bID]
+		if !b.Live() || b.ValidTo != "" || b.ValidFrom != "2026-12-24" {
+			t.Fatalf("owner quote B must stay live without pushing ValidFrom later: %+v", b)
+		}
+		if a.Live() || a.Deleted || a.ValidTo != "2026-12-30" || !slices.Contains(a.Flags, flagSupersededBy+bID) {
+			t.Fatalf("AI-only A must be superseded with ValidTo >= its last day: %+v", a)
+		}
+	})
+
+	t.Run("owner_then_ai", func(t *testing.T) {
+		c := lockedCurator(t)
+		bID := c.Observe(act(entry.World, "project-x switched to mode-b", "chats/user", "2026-12-24", "switch to mode-b"), "t")
+		aID := c.Observe(aiAct(entry.World, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a"), "t")
+		if err := c.supersede(bID, aID, "2026-12-30", "t"); err != nil {
+			t.Fatal(err)
+		}
+		a, b := c.St.S.Entries[aID], c.St.S.Entries[bID]
+		if !b.Live() || b.ValidTo != "" || b.ValidFrom != "2026-12-24" {
+			t.Fatalf("owner quote B must stay live when AI-only A arrives later: %+v", b)
+		}
+		if a.Live() || a.Deleted || a.ValidTo != "2026-12-30" || !slices.Contains(a.Flags, flagSupersededBy+bID) {
+			t.Fatalf("AI-only A must be superseded with ValidTo >= its last day: %+v", a)
+		}
+	})
+
+	t.Run("consolidate_both_orders", func(t *testing.T) {
+		runOrder := func(t *testing.T, ownerFirst bool) {
+			t.Helper()
+			c := lockedCurator(t)
+			ctx := context.Background()
+			aEntry := aiAct(entry.Tools, "project-x uses mode-a", "chats/ai", "2026-12-30", "assistant repeated mode-a")
+			bEntry := act(entry.Tools, "project-x switched to mode-b", "chats/user", "2026-12-24", "switch to mode-b")
+			first, second := aEntry, bEntry
+			if ownerFirst {
+				first, second = bEntry, aEntry
+			}
+			c.Observe(first, "r1")
+			mFirst := &funcModel{answer: func(step string, in map[string]any) any {
+				its, _ := items(in)
+				return map[string]any{"decisions": []any{map[string]any{
+					"item": its[0]["id"], "action": "new", "reason": "start",
+					"new": map[string]any{"key": "k1", "type": "mode", "text": first.Text},
+				}}}
+			}}
+			if err := c.Consolidate(ctx, mFirst, "2026-12-31", newRunT()); err != nil {
+				t.Fatal(err)
+			}
+			c.Observe(second, "r2")
+			mReplace := &funcModel{answer: func(step string, in map[string]any) any {
+				its, _ := items(in)
+				cands := its[0]["candidates"].([]any)
+				if len(cands) == 0 {
+					t.Fatalf("expected existing tools class candidate for %q", second.Text)
+				}
+				return map[string]any{"decisions": []any{map[string]any{
+					"item": its[0]["id"], "action": "replaces", "entry": cands[0], "reason": "changed mode",
+				}}}
+			}}
+			if err := c.Consolidate(ctx, mReplace, "2026-12-31", newRunT()); err != nil {
+				t.Fatal(err)
+			}
+			var liveClasses, superseded []*entry.Entry
+			for _, e := range c.St.S.Entries {
+				if e.Facet != entry.Tools {
+					continue
+				}
+				if e.Grain == entry.Class && e.Live() {
+					liveClasses = append(liveClasses, e)
+				}
+				if slices.ContainsFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) }) {
+					superseded = append(superseded, e)
+				}
+			}
+			if len(liveClasses) != 1 || liveClasses[0].Text != bEntry.Text ||
+				(liveClasses[0].ValidFrom != "" && liveClasses[0].ValidFrom != "2026-12-24") {
+				t.Fatalf("ownerFirst=%v: want owner B live class without pushed ValidFrom, got %+v", ownerFirst, liveClasses)
+			}
+			if len(superseded) != 1 || superseded[0].Deleted || superseded[0].Live() ||
+				superseded[0].Text != aEntry.Text || superseded[0].ValidTo != "2026-12-30" {
+				t.Fatalf("ownerFirst=%v: want AI-only A superseded on 2026-12-30, got %+v", ownerFirst, superseded)
+			}
+		}
+		runOrder(t, false)
+		runOrder(t, true)
+	})
+}
+
+func TestSupersedeWithoutOwnerQuotesComparesAllEvidenceBothOrders(t *testing.T) {
+	t.Run("old_then_new", func(t *testing.T) {
+		c := lockedCurator(t)
+		oldID := c.Observe(aiAct(entry.World, "project-x ai note old", "chats/ai1", "2026-12-20", "ai-old"), "t")
+		newID := c.Observe(aiAct(entry.World, "project-x ai note new", "chats/ai2", "2026-12-25", "ai-new"), "t")
+		if err := c.supersede(oldID, newID, "2026-12-25", "t"); err != nil {
+			t.Fatal(err)
+		}
+		older, newer := c.St.S.Entries[oldID], c.St.S.Entries[newID]
+		if !newer.Live() || older.Live() || older.ValidTo != "2026-12-25" || !slices.Contains(older.Flags, flagSupersededBy+newID) {
+			t.Fatalf("later non-owner entry should win: old=%+v new=%+v", older, newer)
+		}
+	})
+
+	t.Run("new_then_old", func(t *testing.T) {
+		c := lockedCurator(t)
+		newID := c.Observe(aiAct(entry.World, "project-x ai note new", "chats/ai2", "2026-12-25", "ai-new"), "t")
+		oldID := c.Observe(aiAct(entry.World, "project-x ai note old", "chats/ai1", "2026-12-20", "ai-old"), "t")
+		if err := c.supersede(newID, oldID, "2026-12-20", "t"); err != nil {
+			t.Fatal(err)
+		}
+		older, newer := c.St.S.Entries[oldID], c.St.S.Entries[newID]
+		if !newer.Live() || older.Live() || older.ValidTo != "2026-12-25" || !slices.Contains(older.Flags, flagSupersededBy+newID) {
+			t.Fatalf("later non-owner entry should win in reverse order: old=%+v new=%+v", older, newer)
+		}
+	})
+
+	t.Run("same_day_keeps_incoming", func(t *testing.T) {
+		c := lockedCurator(t)
+		firstID := c.Observe(aiAct(entry.World, "project-x ai draft", "chats/ai1", "2026-12-25", "ai-1"), "t")
+		secondID := c.Observe(aiAct(entry.World, "project-x ai final", "chats/ai2", "2026-12-25", "ai-2"), "t")
+		if err := c.supersede(firstID, secondID, "2026-12-25", "t"); err != nil {
+			t.Fatal(err)
+		}
+		first, second := c.St.S.Entries[firstID], c.St.S.Entries[secondID]
+		if !second.Live() || first.Live() || !slices.Contains(first.Flags, flagSupersededBy+secondID) {
+			t.Fatalf("same-day non-owner incoming should win: first=%+v second=%+v", first, second)
+		}
+	})
+}
+
+func TestSupersedeReversePreservesWinnerValidFrom(t *testing.T) {
+	c := lockedCurator(t)
+	cls := c.create(&entry.Entry{Facet: entry.Judgement, Grain: entry.Class, Text: "rule active since Dec 10",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}}, "t")
+	m1 := c.Observe(act(entry.Judgement, "rule observed Dec 10", "chats/c1", "2026-12-10", "q-dec10"), "t")
+	m2 := c.Observe(act(entry.Judgement, "rule observed Dec 30", "chats/c3", "2026-12-30", "q-dec30"), "t")
+	if err := c.File(m1, cls.ID, "t"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.File(m2, cls.ID, "t"); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.St.S.Entries[cls.ID]; got.First != "2026-12-10" || got.Last != "2026-12-30" || got.ValidFrom != "" {
+		t.Fatalf("unexpected fixture class dates: %+v", got)
+	}
+	earlierID := c.Observe(act(entry.Judgement, "old rule from Dec 20", "chats/c2", "2026-12-20", "q-dec20"), "t")
+	if err := c.supersede(cls.ID, earlierID, "2026-12-20", "t"); err != nil {
+		t.Fatal(err)
+	}
+	winner := c.St.S.Entries[cls.ID]
+	loser := c.St.S.Entries[earlierID]
+	if !winner.Live() || winner.ValidFrom != "2026-12-10" {
+		t.Fatalf("reverse supersede must keep winner ValidFrom at First (2026-12-10), got %+v", winner)
+	}
+	if loser.Live() || loser.Deleted || loser.ValidTo != "2026-12-30" || !slices.Contains(loser.Flags, flagSupersededBy+cls.ID) {
+		t.Fatalf("earlier loser must be preserved with ValidTo >= its last day: %+v", loser)
+	}
+}
+
+func TestSupersedeSameDayKeepsIncoming(t *testing.T) {
 	c := lockedCurator(t)
 	firstID := c.Observe(act(entry.World, "project-x uses draft plan", "chats/c1", "2026-12-22", "quote-1"), "t")
 	secondID := c.Observe(act(entry.World, "project-x uses final plan", "chats/c2", "2026-12-22", "quote-2"), "t")
-	if err := c.Invalidate(firstID, secondID, "2026-12-22", "t"); err != nil {
+	if err := c.supersede(firstID, secondID, "2026-12-22", "t"); err != nil {
 		t.Fatal(err)
 	}
 	first, second := c.St.S.Entries[firstID], c.St.S.Entries[secondID]
@@ -88,7 +277,7 @@ func TestInvalidateSameDayKeepsIncoming(t *testing.T) {
 	}
 }
 
-func TestInvalidateMissingOrInvalidQuoteDateSkips(t *testing.T) {
+func TestSupersedeMissingOrInvalidQuoteDateSkips(t *testing.T) {
 	cases := []struct {
 		name     string
 		oldDay   string
@@ -108,7 +297,7 @@ func TestInvalidateMissingOrInvalidQuoteDateSkips(t *testing.T) {
 			}
 			oldE := c.create(&entry.Entry{Facet: entry.World, Grain: entry.Action, Text: "old-" + tc.name, First: tc.oldDay, Last: tc.oldDay}, "t")
 			newE := c.create(&entry.Entry{Facet: entry.World, Grain: entry.Action, Text: "new-" + tc.name, First: tc.newerDay, Last: tc.newerDay}, "t")
-			err := c.Invalidate(oldE.ID, newE.ID, "2026-12-25", "t")
+			err := c.supersede(oldE.ID, newE.ID, "2026-12-25", "t")
 			if !errors.Is(err, errMissingQuoteDate) {
 				t.Fatalf("got err=%v, want errMissingQuoteDate", err)
 			}
@@ -126,13 +315,13 @@ func TestInvalidateMissingOrInvalidQuoteDateSkips(t *testing.T) {
 	}
 }
 
-func TestInvalidateProtectedEntriesUntouched(t *testing.T) {
+func TestSupersedeProtectedEntriesUntouched(t *testing.T) {
 	t.Run("pinned_old_vs_newer", func(t *testing.T) {
 		c := lockedCurator(t)
 		oldID := c.Observe(act(entry.World, "pinned-old", "chats/c1", "2026-12-20", "q1"), "t")
 		newID := c.Observe(act(entry.World, "unpinned-new", "chats/c2", "2026-12-25", "q2"), "t")
 		c.St.S.Entries[oldID].Pinned = true
-		if err := c.Invalidate(oldID, newID, "2026-12-25", "t"); err == nil {
+		if err := c.supersede(oldID, newID, "2026-12-25", "t"); err == nil {
 			t.Fatal("expected error when target is pinned")
 		}
 		if !c.St.S.Entries[oldID].Live() || !c.St.S.Entries[newID].Live() {
@@ -145,7 +334,7 @@ func TestInvalidateProtectedEntriesUntouched(t *testing.T) {
 		oldID := c.Observe(act(entry.World, "edited-old", "chats/c1", "2026-12-20", "q1"), "t")
 		newID := c.Observe(act(entry.World, "unpinned-new", "chats/c2", "2026-12-25", "q2"), "t")
 		c.St.S.Entries[oldID].User = &entry.UserEdit{Text: "user-edited text", At: "2026-12-21"}
-		if err := c.Invalidate(oldID, newID, "2026-12-25", "t"); err == nil {
+		if err := c.supersede(oldID, newID, "2026-12-25", "t"); err == nil {
 			t.Fatal("expected error when target is user-edited")
 		}
 		if !c.St.S.Entries[oldID].Live() || !c.St.S.Entries[newID].Live() {
@@ -156,13 +345,14 @@ func TestInvalidateProtectedEntriesUntouched(t *testing.T) {
 	t.Run("pinned_earlier_incoming_vs_newer_existing", func(t *testing.T) {
 		c := lockedCurator(t)
 		existingID := c.Observe(act(entry.World, "later-existing", "chats/c2", "2026-12-25", "q2"), "t")
+		c.St.S.Entries[existingID].First = "2026-12-10"
 		incomingID := c.Observe(act(entry.World, "pinned-earlier", "chats/c1", "2026-12-20", "q1"), "t")
 		c.St.S.Entries[incomingID].Pinned = true
-		if err := c.Invalidate(existingID, incomingID, "2026-12-20", "t"); err == nil {
+		if err := c.supersede(existingID, incomingID, "2026-12-20", "t"); err == nil {
 			t.Fatal("expected error when swapped loser is pinned")
 		}
-		if !c.St.S.Entries[existingID].Live() || !c.St.S.Entries[incomingID].Live() {
-			t.Fatalf("both entries should remain live: existing=%+v incoming=%+v", c.St.S.Entries[existingID], c.St.S.Entries[incomingID])
+		if !c.St.S.Entries[existingID].Live() || !c.St.S.Entries[incomingID].Live() || c.St.S.Entries[existingID].ValidFrom != "" {
+			t.Fatalf("both entries should remain untouched: existing=%+v incoming=%+v", c.St.S.Entries[existingID], c.St.S.Entries[incomingID])
 		}
 	})
 
@@ -171,7 +361,7 @@ func TestInvalidateProtectedEntriesUntouched(t *testing.T) {
 		existingID := c.Observe(act(entry.World, "pinned-later", "chats/c2", "2026-12-25", "q2"), "t")
 		incomingID := c.Observe(act(entry.World, "unpinned-earlier", "chats/c1", "2026-12-20", "q1"), "t")
 		c.St.S.Entries[existingID].Pinned = true
-		if err := c.Invalidate(existingID, incomingID, "2026-12-20", "t"); err != nil {
+		if err := c.supersede(existingID, incomingID, "2026-12-20", "t"); err != nil {
 			t.Fatalf("unpinned earlier incoming should be invalidated by pinned later existing: %v", err)
 		}
 		if !c.St.S.Entries[existingID].Live() {

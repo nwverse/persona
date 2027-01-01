@@ -768,7 +768,7 @@ func (c *Curator) applyCard(key string, persons []string, out cardOutput, lineID
 			run.Counts["cards_conflicts"]++
 		}
 		if other := s.Entries[lineIDs[ol.Ends]]; other != nil && other.ID != line.ID && line.Part == entry.PartFact && other.Part == entry.PartFact {
-			if c.Invalidate(other.ID, line.ID, today, run.ID) == nil {
+			if c.supersede(other.ID, line.ID, today, run.ID) == nil {
 				run.Counts["cards_facts_ended"]++
 			}
 		}

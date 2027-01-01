@@ -862,7 +862,7 @@ func (c *Curator) applyDecisions(f entry.Facet, batch []*entry.Entry, ds []consD
 					break
 				}
 			}
-			if err := c.Invalidate(t.ID, a.ID, a.First, run.ID); err != nil {
+			if err := c.supersede(t.ID, a.ID, a.First, run.ID); err != nil {
 				why := "protected"
 				if errors.Is(err, errMissingQuoteDate) {
 					why = "missing_date"
