@@ -392,7 +392,7 @@ private fun GrantList(
     val policySupported = policyState?.supported == true
     JListPage(
         title = if (policySupported) {
-            stringResource(persona.core.designsystem.R.string.settings_perm_home_title)
+            stringResource(persona.core.designsystem.R.string.designsystem_perm_home_title)
         } else {
             stringResource(R.string.settings_standing_title)
         },

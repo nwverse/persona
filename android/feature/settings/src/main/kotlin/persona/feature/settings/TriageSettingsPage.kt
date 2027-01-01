@@ -92,11 +92,11 @@ internal fun TriageSettingsPage(
             val summaryExternal = summary?.externalTier
             val summaryHasPolicy = summary?.hasPolicy == true
             item("automation-summary-header") {
-                JSectionHeader(stringResource(persona.core.designsystem.R.string.settings_perm_automation_summary_title))
+                JSectionHeader(stringResource(persona.core.designsystem.R.string.designsystem_perm_automation_summary_title))
             }
             item("automation-summary-caption") {
                 SettingsCaption(
-                    stringResource(persona.core.designsystem.R.string.settings_perm_automation_summary_detail),
+                    stringResource(persona.core.designsystem.R.string.designsystem_perm_automation_summary_detail),
                     Modifier.testTag("triage-automation-summary-caption"),
                 )
             }
@@ -105,10 +105,10 @@ internal fun TriageSettingsPage(
                 val presetLabel = when {
                     summaryPreset != null -> PermissionPolicyCopy.presetTitle(summaryPreset)
                     summaryLegacy != null -> PermissionPolicyCopy.legacyOrchestrationLabel(summaryLegacy, resources)
-                    else -> stringResource(persona.core.designsystem.R.string.settings_perm_summary_not_set)
+                    else -> stringResource(persona.core.designsystem.R.string.designsystem_perm_summary_not_set)
                 }
                 JRow(
-                    title = stringResource(persona.core.designsystem.R.string.settings_perm_policy_preset),
+                    title = stringResource(persona.core.designsystem.R.string.designsystem_perm_policy_preset),
                     value = presetLabel,
                     chevron = false,
                     modifier = Modifier.testTag("triage-automation-preset"),
@@ -118,7 +118,7 @@ internal fun TriageSettingsPage(
                 if (summaryAutomation != null) {
                     rows += {
                         JRow(
-                            title = stringResource(persona.core.designsystem.R.string.settings_perm_trigger_automation_rules),
+                            title = stringResource(persona.core.designsystem.R.string.designsystem_perm_trigger_automation_rules),
                             value = PermissionPolicyCopy.automationTierTitle(summaryAutomation),
                             chevron = false,
                             modifier = Modifier.testTag("triage-automation-tier"),
@@ -128,7 +128,7 @@ internal fun TriageSettingsPage(
                 if (summaryExternal != null) {
                     rows += {
                         JRow(
-                            title = stringResource(persona.core.designsystem.R.string.settings_perm_trigger_external_input),
+                            title = stringResource(persona.core.designsystem.R.string.designsystem_perm_trigger_external_input),
                             value = PermissionPolicyCopy.externalTierTitle(summaryExternal),
                             chevron = false,
                             modifier = Modifier.testTag("triage-external-tier"),
@@ -138,7 +138,7 @@ internal fun TriageSettingsPage(
             } else if (summaryLegacy != null) {
                 rows += {
                     JRow(
-                        title = stringResource(persona.core.designsystem.R.string.settings_perm_legacy_orchestration),
+                        title = stringResource(persona.core.designsystem.R.string.designsystem_perm_legacy_orchestration),
                         value = PermissionPolicyCopy.legacyOrchestrationLabel(summaryLegacy, resources),
                         chevron = false,
                         modifier = Modifier.testTag("triage-legacy-orchestration"),
@@ -147,7 +147,7 @@ internal fun TriageSettingsPage(
             }
             rows += {
                 JRow(
-                    title = stringResource(persona.core.designsystem.R.string.settings_perm_open_permissions),
+                    title = stringResource(persona.core.designsystem.R.string.designsystem_perm_open_permissions),
                     leadingIcon = PersonaIcons.privacy,
                     enabled = onOpenPermissions != null,
                     chevron = onOpenPermissions != null,

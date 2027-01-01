@@ -264,7 +264,7 @@ class PermissionPolicyModelTest {
         assertFalse(saved.dirty)
         assertEquals(PermissionPreset.FullCustody, saved.savedPreset)
         assertEquals(PermissionPolicySaveStatus.Saved, saved.status)
-        assertEquals(DsR.string.settings_perm_saved_toast, saved.notice?.id)
+        assertEquals(DsR.string.designsystem_perm_saved_toast, saved.notice?.id)
         // The echo was adopted and the full store was refreshed once more after the save.
         assertEquals(2, fake.configCalls)
         assertEquals(fake.config.permissionPolicy, saved.saved)
@@ -421,7 +421,7 @@ class PermissionPolicyModelTest {
         fake.configError = RuntimeException("offline")
         model.load()
         val failed = model.state.value
-        assertEquals(DsR.string.settings_perm_refresh_failed, failed.loadError?.id)
+        assertEquals(DsR.string.designsystem_perm_refresh_failed, failed.loadError?.id)
         assertEquals(before.saved, failed.saved)
         assertEquals(before.draft, failed.draft)
         assertEquals(before.selectedPreset, failed.selectedPreset)
@@ -680,11 +680,12 @@ class PermissionPolicyUiTest {
         model.selectPreset(PermissionPreset.FullCustody)
         runBlocking { model.save() }
         assertTrue(model.state.value.confirming)
+        val pendingState = model.state.value
         var confirmed = false
         rule.setContent {
             PersonaTheme(darkTheme = false, reduceMotion = true) {
                 PermissionPolicyConfirmDialog(
-                    state = model.state.value,
+                    state = pendingState,
                     onConfirm = { confirmed = true },
                     onDismiss = {},
                 )

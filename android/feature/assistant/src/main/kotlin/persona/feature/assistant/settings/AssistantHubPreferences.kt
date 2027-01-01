@@ -181,14 +181,14 @@ internal fun AssistantOrchestrationPolicyManagedCard(
     val value = when {
         policy != null -> PermissionPolicyCopy.presetTitle(policy.preset)
         unifiedTier != null -> assistantPermissionTierLabel(unifiedTier)
-        else -> stringResource(DsR.string.settings_perm_summary_not_set)
+        else -> stringResource(DsR.string.designsystem_perm_summary_not_set)
     }
     val subtitle = if (policy != null) {
         val trigger = policy.policy.trigger
         listOf(
-            stringResource(DsR.string.settings_perm_trigger_automation_rules) + ": " + PermissionPolicyCopy.automationTierTitle(trigger.automationTier),
-            stringResource(DsR.string.settings_perm_trigger_external_input) + ": " + PermissionPolicyCopy.externalTierTitle(trigger.externalTier),
-            stringResource(DsR.string.settings_perm_automation_managed),
+            stringResource(DsR.string.designsystem_perm_trigger_automation_rules) + ": " + PermissionPolicyCopy.automationTierTitle(trigger.automationTier),
+            stringResource(DsR.string.designsystem_perm_trigger_external_input) + ": " + PermissionPolicyCopy.externalTierTitle(trigger.externalTier),
+            stringResource(DsR.string.designsystem_perm_automation_managed),
         ).joinToString("\n")
     } else {
         stringResource(R.string.assistant_settings_permission_unified_managed_hint)
