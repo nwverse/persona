@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -182,7 +181,8 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 	} else {
 		record = ""
 	}
-	return modelswitch.RunModelCommand(ctx, modelCommandPort{claudeSpeedDeps{n}}, id, pane, model, cmd, record, from, recordFrom, queued)
+	port := modelCommandPort{claudeSpeedDeps{n}}
+	return modelswitch.RunModelCommand(ctx, port, port, modelswitch.NewModelCommandTiming(modelLook), id, pane, model, cmd, record, from, recordFrom, queued)
 }
 
 type modelCommandPort struct{ claudeSpeedDeps }
@@ -191,10 +191,8 @@ func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *re
 	return p.n.terminalEdits().InputReady(ctx, id, pane, q)
 }
 
-func (p modelCommandPort) NoteModel(id, model, from string)      { p.n.noteModel(id, model, from) }
-func (p modelCommandPort) AwaitModel(id string, a awaitedModel)  { p.n.awaitModel(id, a) }
-func (p modelCommandPort) WaitForModel(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
-func (p modelCommandPort) DialogRefusal(text string) error       { return termflow.DialogRefusal(text) }
+func (p modelCommandPort) NoteModel(id, model, from string)     { p.n.noteModel(id, model, from) }
+func (p modelCommandPort) AwaitModel(id string, a awaitedModel) { p.n.awaitModel(id, a) }
 func (p modelCommandPort) InputHeld(id, text string) bool {
 	return p.n.terminalAwaitingInput(id) || terminalInputHeld(text)
 }
