@@ -294,8 +294,8 @@ The shared client approach (done on web and Android; for iOS / Mac see the issue
   its existing 40-second budget instead of producing an immediate offline report. Only an explicit pre-execution `node_restarting` refusal or a call suspended
   before writing can retry; writes whose result is unknown cannot. A node still absent after the existing grace is genuinely offline. Persona Link computers
   retain their immediate-offline behavior when their link leaves. When the manager itself stops for planned maintenance, its links receive 1001; a Link that
-  finds the hub answering `assistant_offline` while waiting for that manager retries on a short bounded schedule until the manager is back, so a multi-minute
-  stop does not leave the client waiting out minute-scale exponential backoff. A node-stream handshake is also a fresh connection: if it times out while new
+  finds the hub answering `assistant_offline` while waiting for that manager retries on a short bounded schedule until the manager is back; after 15 minutes
+  of one uninterrupted outage it returns to the ordinary exponential backoff, so a long hub outage does not keep every laptop retrying every second. A node-stream handshake is also a fresh connection: if it times out while new
   connections are being lost, the manager retries that handshake inside its existing connect budget instead of marking the path unavailable and waiting out
   path backoff; Persona Link bounds the stream handshake more tightly than the control WebSocket.
 - A resident reload passes the attach listener and run lock through exec, so the same socket stays listening and reconnects queue in its backlog.

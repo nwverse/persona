@@ -47,6 +47,8 @@ func (e *linkStreamOpenError) Is(target error) bool {
 }
 
 // transientLinkStreamError recognizes network/handshake failures from older Link builds that do not send retryable.
+// Deployed Link binaries are upgraded separately from the Hub/manager, so this text fallback lets a Hub update improve
+// retry behavior for existing Links without requiring a simultaneous connector reinstall.
 func transientLinkStreamError(msg string) bool {
 	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "context deadline exceeded") ||

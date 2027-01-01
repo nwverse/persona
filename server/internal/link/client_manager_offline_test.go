@@ -141,6 +141,72 @@ done:
 	}
 }
 
+func TestPlannedOutageRetriesFallBackToBackoffAfterBudget(t *testing.T) {
+	prevRetry, prevJitter, prevMax := managerOfflineRetry, managerOfflineJitter, plannedOutageMax
+	managerOfflineRetry = 10 * time.Millisecond
+	managerOfflineJitter = 0
+	plannedOutageMax = time.Hour
+	t.Cleanup(func() {
+		managerOfflineRetry, managerOfflineJitter, plannedOutageMax = prevRetry, prevJitter, prevMax
+	})
+
+	var attempts atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != Path || r.Header.Get("Authorization") != "Bearer jd_x" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		n := attempts.Add(1)
+		if n == 1 {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			_, _, _ = conn.Read(r.Context())
+			_ = conn.Close(websocket.StatusGoingAway, "manager stopping")
+			return
+		}
+		if n <= 2 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"code":"assistant_offline"}`)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_, _, _ = conn.Read(r.Context())
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	check := make(chan struct{}, 1)
+	statuses := runAgainst(t, srv, "jd_x", Options{Check: check})
+	first := waitFor(t, statuses, inState("waiting"))
+	if first.Retry == nil || time.Until(*first.Retry) > 2*time.Second {
+		t.Fatalf("planned outage retry = %+v, want short bounded interval", first.Retry)
+	}
+
+	plannedOutageMax = -time.Second // the outage budget has elapsed
+	select {
+	case check <- struct{}{}:
+	default:
+	}
+	expired := waitFor(t, statuses, inState("waiting"))
+	if expired.Retry == nil || time.Until(*expired.Retry) < 400*time.Millisecond {
+		t.Fatalf("retry after outage budget = %+v, want ordinary exponential backoff", expired.Retry)
+	}
+
+	select {
+	case check <- struct{}{}:
+	default:
+	}
+	waitFor(t, statuses, inState("connected"))
+}
+
 func TestManagerOfflineErrorClassification(t *testing.T) {
 	for _, tc := range []struct {
 		name string

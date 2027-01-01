@@ -180,6 +180,9 @@ func plannedStop(end error) bool { return websocket.CloseStatus(end) == websocke
 var (
 	managerOfflineRetry  = time.Second
 	managerOfflineJitter = plannedRedialJitter
+	// plannedOutageMax bounds short retries for one planned manager/hub outage. A hub that stays down for hours must
+	// not make every laptop retry every second forever; after this interval the ordinary exponential backoff returns.
+	plannedOutageMax = 15 * time.Minute
 )
 
 func managerOffline(end error) bool {
@@ -313,6 +316,7 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 	rep.switchTo(ModeActive)
 	memory := routeMemory{path: o.Path, addresses: o.routeAddrs, network: systemDirectNetwork}
 	plannedOutage := false
+	var plannedOutageSince time.Time
 	if memory.addresses == nil {
 		memory.addresses = net.InterfaceAddrs
 	} else {
@@ -338,6 +342,7 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		state := "waiting"
 		if end == nil {
 			plannedOutage = false
+			plannedOutageSince = time.Time{}
 			for {
 				start := time.Now()
 				rep.links++
@@ -377,6 +382,8 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		}
 		wait := b.next()
 		rateWait, canProbe := retryWait(end, wait)
+		plannedOutageExpired := plannedOutage && !plannedOutageSince.IsZero() &&
+			time.Since(plannedOutageSince) >= plannedOutageMax
 		var reach func(context.Context) bool
 		switch {
 		case errors.Is(end, errDirectReady):
@@ -388,6 +395,7 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 			// A planned restart or slot switch: come back at once (plannedRedialJitter); should the hub not answer yet,
 			// the next failure backs off from the start again.
 			plannedOutage = true
+			plannedOutageSince = time.Now()
 			b, wait = backoff{}, plannedRedial()
 		case errors.Is(end, errCredentialRefused):
 			state, wait = "refused", refusedWait
@@ -400,10 +408,13 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 		case websocket.CloseStatus(end) == CloseRevoked:
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_revoked", nil)
-		case managerOffline(end) || plannedOutage:
+		case (managerOffline(end) || plannedOutage) && !plannedOutageExpired:
 			// The hub explicitly says its manager is away, or a planned stop has not reconnected yet. Keep trying on a
-			// short bounded cadence instead of growing to a minute while the manager and its fleet reconnect.
+			// short bounded cadence while the manager and its fleet reconnect; after the outage budget, use backoff.
 			plannedOutage = true
+			if plannedOutageSince.IsZero() {
+				plannedOutageSince = time.Now()
+			}
 			b, wait = backoff{}, managerRetryWait(end)
 		case wait > probeOver:
 			reach = hubProbe(c)
