@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Check the computers before taking the update snapshot (#52440)
+
+An empty restart interruption list can still leave a computer unable to confirm an idle session.
+Ask before pausing writers, then ask again because the first check leaves the computer free to start work.
+Test both refusals with an empty interruption list and verify that a late refusal reuses the snapshot.
+
 ## Keep selector values in the read-only proof (#49366)
 
 Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
