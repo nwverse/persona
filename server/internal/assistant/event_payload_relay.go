@@ -92,7 +92,7 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	// A question, choice or owner answer can occur anywhere in the digest.
 	// Keep the entire actionable digest inline, including older queued text
 	// whose signals do not identify which parts are required.
-	if msg.ReportKind == supervisequeue.UpReportQuestion || msg.ReportKind == supervisequeue.UpReportBlocked || slices.ContainsFunc(signals, supervisionEventActionable) ||
+	if msg.ReportKind == supervisequeue.UpReportQuestion || msg.ReportKind == supervisequeue.UpReportBlocked || slices.ContainsFunc(signals, supervisequeue.EventActionable) ||
 		!known && msg.ReportKind == "" {
 		return text, false, nil
 	}
@@ -131,18 +131,5 @@ func supervisionEventBudget(header string) int {
 // that has no way to read the rest: the tasks after the cut would count as told.
 func (s *Service) supervisionEventClipped(ctx context.Context, machine, to string, signals []supervisequeue.Signal, text string) bool {
 	header := prompts.SupervisionEventHeader(text)
-	return header != "" && len(text) > supervisionEventBudget(header) && !slices.ContainsFunc(signals, supervisionEventActionable) && !s.relayCanExpandEvent(ctx, machine, to)
-}
-
-func supervisionEventActionable(g supervisequeue.Signal) bool {
-	switch g.Kind {
-	case supervisequeue.SigNeedsYou, supervisequeue.SigAsk, supervisequeue.SigEscalated, supervisequeue.SigDecide, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigOwnerCannot, supervisequeue.SigCardlessWait,
-		supervisequeue.SigDecisionReply, supervisequeue.SigOwnerPresent, supervisequeue.SigDeliveryHold, supervisequeue.SigParkDecided, supervisequeue.SigOwnerWords:
-		return true
-	case supervisequeue.SigCheck:
-		return g.Report == supervisequeue.CheckDecidedReport
-	case supervisequeue.SigReport:
-		return g.Report == supervisequeue.UpReportQuestion || g.Report == supervisequeue.UpReportBlocked
-	}
-	return false
+	return header != "" && len(text) > supervisionEventBudget(header) && !slices.ContainsFunc(signals, supervisequeue.EventActionable) && !s.relayCanExpandEvent(ctx, machine, to)
 }

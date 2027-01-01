@@ -621,18 +621,6 @@ func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e
 	return !s.driftCheckPolicyBlocked(ctx, to, t, e, g, "")
 }
 
-func driftCheckSignalEligible(g supervisequeue.Signal) bool {
-	switch g.Kind {
-	case supervisequeue.SigReview, supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigLoopNoop,
-		supervisequeue.SigAllStopped, supervisequeue.SigInterrupted, supervisequeue.SigTimedOut, supervisequeue.SigOverdue, supervisequeue.SigEstimateDue, supervisequeue.SigStuck:
-		return true
-	case supervisequeue.SigReport:
-		return g.Report == supervisequeue.UpReportBlocked || g.Report == supervisequeue.UpReportDone || g.Report == supervisequeue.UpReportQuestion
-	default:
-		return false
-	}
-}
-
 func driftCheckStateEligible(state string) bool {
 	switch state {
 	case "", todobook.ReviewRework, todobook.ReviewPending, reviewTimedOut:
@@ -719,7 +707,7 @@ func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g supervisequeue.S
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false, ""
 	}
-	if !driftCheckStateEligible(v.State) || !driftCheckStateEligible(v.StateOf(t)) || !driftCheckSignalEligible(g) {
+	if !driftCheckStateEligible(v.State) || !driftCheckStateEligible(v.StateOf(t)) || !supervisequeue.DriftCheckEligible(g) {
 		return false, ""
 	}
 	stalled := v.StalledReworkRoundsOf()
@@ -1126,7 +1114,7 @@ func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to strin
 				return
 			}
 			g := kept[i]
-			if g.Todo == "" || g.DriftCheck != "" || !g.Rewound.IsZero() || evaluatedTodos[g.Todo] || !driftCheckSignalEligible(g) {
+			if g.Todo == "" || g.DriftCheck != "" || !g.Rewound.IsZero() || evaluatedTodos[g.Todo] || !supervisequeue.DriftCheckEligible(g) {
 				continue
 			}
 			isFoldedReport := g.Kind == supervisequeue.SigReport && hasStopSignal[g.Todo]

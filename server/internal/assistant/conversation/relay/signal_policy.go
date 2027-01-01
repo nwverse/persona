@@ -54,6 +54,9 @@ func WaitsOnDecision(g supervisequeue.Signal) bool {
 	return SignalClass(g).AtOnce()
 }
 
+// IsDecision: g asks for a decision, so it goes before work that is handed back and before news.
+func IsDecision(g supervisequeue.Signal) bool { return SignalClass(g) == custody.ClassDecision() }
+
 // AnyDecision: one of the signals of a supervision message waits on a decision (Message.Urgent).
 func AnyDecision(list []supervisequeue.Signal) bool {
 	return slices.ContainsFunc(list, func(g supervisequeue.Signal) bool { return WaitsOnDecision(g) })

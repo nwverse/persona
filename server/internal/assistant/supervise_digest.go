@@ -39,20 +39,6 @@ type inboxReminderReader interface {
 	eventUnhandled(context.Context, string) bool
 }
 
-// hasPendingTurnSignalLocked reports whether pending already carries supervisequeue.SigReview or another turn-ending signal for todoID,
-// so a pre-lock activeReviews snapshot never re-holds supervisequeue.SigReport(done) after auto-review has finished.
-func hasPendingTurnSignalLocked(pending map[string]supervisequeue.Signal, todoID string) bool {
-	if _, ok := pending[todoID+"|"+supervisequeue.SigReview]; ok {
-		return true
-	}
-	for _, other := range pending {
-		if other.Todo == todoID && other.TurnSignalKind() {
-			return true
-		}
-	}
-	return false
-}
-
 // sendDigest puts the due signals into their supervisors' conversations, one supervision message each: now, or queued
 // behind its turn (a message still queued takes these in too). A signal goes to its task's leader, to the background
 // supervisor for a task no leader supervises (made here on first use, supervise_background.go), or to the main
@@ -129,7 +115,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	now := time.Now()
 	b.retiring.Retry(now, s.superviseTimings().urgent, s.retirePending, s.armDigestLocked)
 	withReviewDeadline := func(g supervisequeue.Signal) (supervisequeue.Signal, bool) {
-		if g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportDone && !hasPendingTurnSignalLocked(b.pending, g.Todo) {
+		if g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportDone && !supervisequeue.HasPendingTurnSignal(b.pending, g.Todo) {
 			until, active := activeReviews[g.Todo]
 			g.NotBefore = maxTime(g.NotBefore, until)
 			return g, active
@@ -501,9 +487,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 	}
 	toMachine := s.directionMachine(ctx, here, to)
-	if slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) && s.digestDirectBlocked(ctx, toMachine, to, kept, now) {
+	if slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) && s.digestDirectBlocked(ctx, toMachine, to, kept, now) {
 		var reval []supervisequeue.Signal
-		entries, kept, reval = supervisequeue.Queueable(entries, kept, supervisionSignalNeedsRevalidation, func(g supervisequeue.Signal) (string, bool, bool) {
+		entries, kept, reval = supervisequeue.Queueable(entries, kept, supervisequeue.NeedsRevalidation, func(g supervisequeue.Signal) (string, bool, bool) {
 			return g.Todo, g.Kind == supervisequeue.SigAgentSendReplies, supervisequeue.AgentSendReplyCovered(g.Kind)
 		})
 		if len(reval) > 0 {
@@ -650,7 +636,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		!taskapp.RelayImageRefsPresent(queued, func(g supervisequeue.Signal) string { return g.DecisionImageAskKey }) &&
 		!slices.ContainsFunc(queued, func(g supervisequeue.Signal) bool {
 			return g.HasTodoDelivery() || g.TaskResultID != ""
-		}) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+		}) && !slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
 		recheckCtx := supervisequeue.WithQueuedNoticeBatch(ctx, turnSaidBatch(queued))
 		all := supervisequeue.MergeSignals(supervisequeue.MarkQueued(queued, func(g *supervisequeue.Signal) { g.QueuedCopy = true }), kept)
@@ -706,7 +692,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	c, ok := s.session(ctx, toMachine, to)
 	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aHop.A2AOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
-	if blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	if blocked && slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		if s.restoreDeferred(dir.RetryOr(kept), now, prev, supervisequeue.InTurn(c, ok, to)) {
 			s.logf("supervise: %d signal(s) put back until conversation %s can take them", len(entries), short(to))
 		}
@@ -816,15 +802,6 @@ func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, k
 	return s.directRelayBlocked(ctx, machine, c, listed, to, msg)
 }
 
-// supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
-// revalidation rather than being persisted into a rendered queued relay.
-func supervisionSignalNeedsRevalidation(g supervisequeue.Signal) bool {
-	return g.DeadlineWake() || g.MatterWake() || g.Kind == supervisequeue.SigAdmissionWait || g.Kind == supervisequeue.SigParkContactDue || g.Kind == supervisequeue.SigParkPRReviewDue || g.Kind == supervisequeue.SigPRConflict || g.Kind == supervisequeue.SigDraftPR || g.Kind == supervisequeue.SigPREvent || g.Kind == supervisequeue.SigDecisionReply || g.Kind == supervisequeue.SigTopicFollowup ||
-		g.Kind == supervisequeue.SigAgentSendReplies ||
-		g.Kind == supervisequeue.SigNeedsUserExternalInfo && g.PREventID != "" ||
-		g.Kind == supervisequeue.SigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled"
-}
-
 // queueDigest queues msg, the message of signals kept, behind conversation to's turn; at is when sendDigest
 // marked it as the last message and prev the last message before. When the relay queue can't be read nothing is
 // queued (false): the signals wait again, no longer marked told (a newer one of the same task and kind keeps its
@@ -833,7 +810,7 @@ func supervisionSignalNeedsRevalidation(g supervisequeue.Signal) bool {
 func (s *Service) queueDigest(to string, msg relay.Message, kept []supervisequeue.Signal, at, prev time.Time, retrySignals ...[]supervisequeue.Signal) bool {
 	restore := supervisequeue.FirstOrFallback(retrySignals, kept)
 	tried := !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()
-	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		// Rendered relays cannot recheck PR facts, a source acknowledgment or a decision round. Keep untried signals
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in

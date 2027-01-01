@@ -75,7 +75,7 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 // spares a long message the cut can still leave it, so it does not count.
 func (s *Service) splitRound(ctx context.Context, to string, signals []supervisequeue.Signal, entries []prompts.SuperviseEntry, final bool, fresh ...bool) (in, later []int) {
 	machine := s.directionMachine(ctx, s.settings(ctx), to)
-	return supervisequeue.SplitRound(signals, relay.WaitsOnDecision, func(round []int) bool {
+	return supervisequeue.SplitRound(signals, relay.IsDecision, func(round []int) bool {
 		text := s.renderQueuedDigest(ctx, to, supervisequeue.Pick(entries, round), fresh...)
 		var told []supervisequeue.Signal
 		if final {

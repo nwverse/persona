@@ -57,21 +57,6 @@ func outageSignalKey(provider string, since time.Time) string {
 	return fmt.Sprintf("outage@%s@%s", cmp.Or(provider, "provider"), since.UTC().Format(time.RFC3339Nano))
 }
 
-func sessionOutageCaused(c proto.Session) bool {
-	if proto.SilentTurnKind(c.TurnErrorKind) || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
-		return false
-	}
-	if models.SessionTurnErrorCode(c) == proto.TurnErrorUpstreamUnavailable || c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable ||
-		models.SessionTurnErrorCode(c) == proto.TurnErrorCapacityUnavailable || c.TurnErrorCode == proto.TurnErrorCapacityUnavailable {
-		return true
-	}
-	if c.TurnErrorKind == proto.TurnErrorUsageLimit {
-		return true
-	}
-	text, _ := models.LatestTurnError(c)
-	return models.OutageCausedText(text)
-}
-
 func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
 	if g.Kind != supervisequeue.SigInterrupted {
 		return false
@@ -81,10 +66,10 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 	}
 	agents := s.taskAgents(ctx, t)
 	if g.Session != "" {
-		return sessionOutageCaused(supervisequeue.SessionForNotice(agents, g.Machine, g.Session, s.canonical, true))
+		return models.SessionOutageCaused(supervisequeue.SessionForNotice(agents, g.Machine, g.Session, s.canonical, true))
 	}
 	for _, c := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
-		if sessionOutageCaused(c) {
+		if models.SessionOutageCaused(c) {
 			return true
 		}
 	}
@@ -103,7 +88,7 @@ func (s *Service) isOutageCausedUnjudged(ctx context.Context, t Todo, c turns.Ta
 	}
 	agents := s.taskAgents(ctx, t)
 	for _, agent := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
-		if sessionOutageCaused(agent) {
+		if models.SessionOutageCaused(agent) {
 			return true
 		}
 	}
