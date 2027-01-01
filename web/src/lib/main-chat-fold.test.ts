@@ -867,7 +867,7 @@ describe("shared main-chat-background fixture parity (#24004)", () => {
     expect(projected.inlineBackgroundFold).toBe(false);
 
     const feed: FeedItem[] = [
-      { id: "f-patrol", conversation: "main-1", kind: "routed", at: at(2), body: { from: "assistant", title: "Patrol task" } },
+      { id: "f-patrol", conversation: "main-1", kind: "routed", at: at(2), body: { from: "assistant", text: "Patrol task", title: "Patrol task" } },
       { id: "f-owner", conversation: "main-1", kind: "task", at: at(10), body: { title: "Release checklist" } },
     ];
     const split = splitBackgroundActivity(projected.lines, feed);
@@ -1138,8 +1138,8 @@ describe("shared main-chat-background fixture parity (#24004)", () => {
       { ...mine(3, "Next owner msg"), ts: "2026-12-19T10:00:00.000555Z" },
     ], detachOpts).lines;
     const nsFeed: FeedItem[] = [
-      { id: "before-subms", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000111Z", body: { from: "assistant", summary: "Before start" } },
-      { id: "inside-subms", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000444Z", body: { from: "assistant", summary: "Inside round" } },
+      { id: "before-subms", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000111Z", body: { from: "assistant", text: "Before start", summary: "Before start" } },
+      { id: "inside-subms", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000444Z", body: { from: "assistant", text: "Inside round", summary: "Inside round" } },
     ];
     const nsSplit = splitBackgroundActivity(nsLines, nsFeed);
     expect(nsSplit.timelineFeed.map((f) => f.id)).toEqual(["before-subms"]);
@@ -1464,7 +1464,7 @@ describe("shared main-chat-background fixture parity (#24004)", () => {
       { ...progress(2, "Done."), ts: "2026-12-19T10:00:01.000000Z" },
     ], defaultOpts).lines;
     const subMsFeed: FeedItem[] = [
-      { id: "same-ms-earlier-ns", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000100Z", body: { from: "assistant", summary: "Same ms" } },
+      { id: "same-ms-earlier-ns", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000100Z", body: { from: "assistant", text: "Same ms", summary: "Same ms" } },
     ];
     const subMsDefaultSplit = splitBackgroundActivity(subMsDefaultLines, subMsFeed);
     expect(subMsDefaultSplit.activity[0]?.feed.map((f) => f.id)).toEqual(["same-ms-earlier-ns"]);
