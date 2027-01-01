@@ -2,10 +2,12 @@ package schedule
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // An owner app/web create stamps the fingerprint, a forged start_grant body field is ignored, time/title edits keep
@@ -110,5 +112,71 @@ func TestEditorSaveAttestsDefinitionButToggleDoesNot(t *testing.T) {
 	}
 	if afterSave.RunSessionID != "" {
 		t.Fatalf("a newly attested task must start its next run in a fresh conversation, got %q", afterSave.RunSessionID)
+	}
+}
+
+// Only the owner's own signed-in device confirms a task, which lets its rounds start work without Start. Any other
+// credential that may write tasks leaves it unconfirmed on every write route, and its change to a confirmed task's
+// prompt takes the confirmation away. The headers are those the hub sets; it drops a caller's own.
+func TestOnlyTheOwnersDeviceConfirmsATask(t *testing.T) {
+	c, owner := routesL4(t, newFakeHubL4().withMachine(), &platformtest.MemStore{})
+	base := c.host.(*tagsTestHost).FakeBase
+	body := func(prompt string) string {
+		return `{"title":"Daily","prompt":"` + prompt + `","repeat":"daily","time":"09:00","enabled":true,"start_grant":{"config_fingerprint":"forged"}}`
+	}
+	for name, headers := range map[string]map[string]string{
+		"no identity":        nil,
+		"master token":       {assistantwire.RoleHeader: "full"},
+		"extension":          {assistantwire.RoleHeader: "extension", assistantwire.ExtensionHeader: "example-automation"},
+		"extension as owner": {assistantwire.RoleHeader: "full", assistantwire.PersonHeader: "1", assistantwire.ExtensionHeader: "example-automation"},
+		"answer-only device": {assistantwire.RoleHeader: "answer", assistantwire.PersonHeader: "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			do := func(method, pattern, id, body string) []byte {
+				t.Helper()
+				r := httptest.NewRequest(method, strings.Replace(pattern, "{id}", id, 1), strings.NewReader(body))
+				r.SetPathValue("id", id)
+				for k, v := range headers {
+					r.Header.Set(k, v)
+				}
+				w := httptest.NewRecorder()
+				base.Route(method+" "+pattern)(w, r)
+				if w.Code != 200 {
+					t.Fatalf("%s %s: %d %s", method, pattern, w.Code, w.Body)
+				}
+				return w.Body.Bytes()
+			}
+			const tasks, one = "/api/v1/assistant/tasks", "/api/v1/assistant/tasks/{id}"
+			var created struct{ Task Task }
+			if err := json.Unmarshal(do("POST", tasks, "", body("Update deps")), &created); err != nil {
+				t.Fatal(err)
+			}
+			id := created.Task.ID
+			confirmed := func() bool {
+				task, ok := taskByID(c, id)
+				if !ok {
+					t.Fatalf("no task %q", id)
+				}
+				return ownerConfigTrusted(task)
+			}
+			if confirmed() {
+				t.Fatal("its own new task is confirmed")
+			}
+			if do("PUT", one, id, body("Delete old branches")); confirmed() {
+				t.Fatal("its edit confirmed the task")
+			}
+			if do("PUT", "/api/v1/assistant/routines", "", `{"routines":[{"id":"`+id+`",`+body("Update deps")[1:]+`]}`); confirmed() {
+				t.Fatal("its save of the legacy list confirmed the task")
+			}
+			if rec := owner("PUT", tasks+"/"+id, body("Update deps")); rec.Code != 200 || !confirmed() {
+				t.Fatalf("the owner's save did not confirm the task: %d %s", rec.Code, rec.Body)
+			}
+			if do("PUT", one, id, `{"title":"Renamed"}`); !confirmed() {
+				t.Fatal("a rename took the owner's confirmation away")
+			}
+			if do("PUT", one, id, body("Delete old branches")); confirmed() {
+				t.Fatal("its new prompt kept the owner's confirmation")
+			}
+		})
 	}
 }

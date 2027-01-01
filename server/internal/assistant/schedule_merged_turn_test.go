@@ -720,7 +720,7 @@ func TestEditorSaveAttestsDefinitionAndNextRoundAutoStarts(t *testing.T) {
 	stored.OwnerConfigTrust = nil
 	setTasks(g.s, stored)
 	body := `{"title":"Dependency update","prompt":"Update the app's dependencies and open a PR","repeat":"daily","time":"09:00","enabled":true}`
-	rec := request(g.s, "PUT", "/api/v1/assistant/tasks/deps", body)
+	rec := ownerScheduleRequest(g.s, "PUT", "tasks/deps", body)
 	if rec.Code != 200 {
 		t.Fatalf("unchanged editor save: %d %s", rec.Code, rec.Body.String())
 	}
