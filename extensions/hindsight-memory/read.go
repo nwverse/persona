@@ -309,13 +309,16 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	var res recallResponse
 	query := map[string]any{
 		"query": p.Query, "budget": "mid", "max_tokens": p.MaxTokens,
-		"rerank": map[string]bool{"prune": prune},
-		"types":  []string{"world", "experience", "observation"},
-		// Prefer a synthesis to the facts it covers. Every parent is still verified.
-		"prefer_observations": true,
-		// Hindsight rejects a flat tags filter alongside compound groups.
+		"rerank":     map[string]bool{"prune": prune},
+		"types":      []string{"world", "experience"},
 		"tag_groups": groups,
-		"include":    map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}},
+	}
+	// Across all shared projects, observations compete with their own facts
+	// for a bounded reranker shortlist before deduplication can run.
+	if !p.allSharedProjects {
+		query["types"] = []string{"world", "experience", "observation"}
+		query["prefer_observations"] = true
+		query["include"] = map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}}
 	}
 	if floor := cfg.RecallMinScore; floor != nil && *floor > 0 {
 		query["min_scores"] = map[string]float64{"reranker": *floor}
