@@ -419,7 +419,7 @@ the normal underlying call checks for those launches. Current nodes never set th
 
 **Folded meta-call approval equivalence.** When tool folding is active, an Agent's Claude Code sees the two
 meta-tools (they are deliberately absent from `--allowedTools`, so every meta call reaches the PermissionRequest
-hook). The node hook (`node/hooks.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
+hook). The node hook (`node/hook_permission.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
 pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card from the real inner tool name and
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
@@ -428,7 +428,7 @@ sites named in the design — tool-view correlation (`node/tool_views.go`), runt
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
-node's process-memory table (`node/nodekit/fold_grants.go`): a later meta-call wrapping the same original name is allowed
+node's process-memory table (`node/hooks/fold_grants.go`): a later meta-call wrapping the same original name is allowed
 by the hook without another card, while a different inner name still gets its own card. The hook never emits an
 `addRules` rule for `persona_tool_call` (or `persona_call`), so "Always" cannot widen into a wildcard over every
 folded tool; a malformed envelope grants nothing and also writes no meta rule. The table is memory-only, bounded
@@ -1669,3 +1669,14 @@ reference model.
 | Signaling authorization | Only the owner's own signed-in full devices may signal (`userDeviceWrite`, the same predicate as `/open-url` and URL previews): agent, extension, pairing, unscoped, read-only and other-device credentials, and a missing predicate, fail closed with `403` before the body is read and never reach the node. |
 | Transport fallback FSM | Node peers enforce `idle`/`connecting` -> `webrtc` -> `degraded_cdp`/`closed`: connecting is bounded by a 4 s connect timeout (trickle candidates never extend it) and falls back to `degraded_cdp` with `ice_timeout`; explicit error/capability fallbacks go straight to `degraded_cdp`; `close` is idempotent; state rank only moves forward; signals whose `(epoch, generation)` pair is not strictly newer are rejected without changing state. `RTCMachine` in `previeworigin/rtc_fsm.go` stays the property-tested reference model; the Hub runtime does not instantiate it yet. |
 | Shared fixtures | `spec/fixtures/preview-rtc/` holds the deterministic signaling, FSM, rolling-upgrade and DataChannel input cases. `server/internal/hub/previeworigin/rtc_rolling_test.go` loads the three hub fixtures; `server/internal/modules/screen-share/nodescreen` replays signaling, FSM and DataChannel cases, runs real loopback ICE/DTLS/DataChannel integration, independent property tests, and benchmarks against the CDP preview input path. |
+
+## Hub waking readiness hint (`hub_waking` / `hub_status`, #52547)
+
+The `503 hub_waking` error code (`proto.CodeHubWaking`), optional `wake_state` readiness payload (`hubhealth.WriteWakingResponse`), and optional pre-hello WebSocket frame `{"type":"hub_status","state":"waking",...}` (`hubhealth.HubStatusFrame`) are strictly additive and do not raise any client or node protocol floor. Existing `GET /api/v1/health`, `GET /api/v1/ready`, and `GET /healthz` responses keep their existing shapes unchanged.
+
+| Combination | Behavior |
+| --- | --- |
+| New hub or reverse proxy + older client | Older clients ignore unknown `wake_state` fields and unknown pre-hello `hub_status` WebSocket frames without crashing, and reconnect normally using the standard HTTP `503 Service Unavailable` + `Retry-After` contract. |
+| New hub or reverse proxy + new client | New clients branch strictly on the explicit `code: "hub_waking"` / `wake_state` fields or `type: "hub_status"` frame (never by sniffing server version strings) to display calm waking progress feedback and retry per `Retry-After`. |
+| Older hub + new client | Older hubs continue emitting existing `200 {"ready":true}` and `503 {"ready":false,"reason":...}` readiness responses without `hub_waking` or `hub_status`; new clients keep standard reconnect and error handling unchanged. |
+

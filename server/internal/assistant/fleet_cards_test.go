@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/codexq/codexqtest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -1274,6 +1275,170 @@ func TestCodexAsyncQuestionLeavesTheTerminalCard(t *testing.T) {
 			ToolName: "request_user_input_async", ExpiresAt: time.Now().Add(time.Hour)})
 		if got := pendingIDs(s); len(got) != 3 {
 			t.Fatalf("the screen card went: %v", got)
+		}
+	})
+}
+
+func TestCodexAsyncScreenClockDoesNotRingAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft, node := bubbleCardFleet(t)
+		row := proto.Session{SessionID: "s1", Agent: "codex", PaneID: "pane", Status: proto.StatusBlocked}
+		ft.d.setSessions("mac", []proto.Session{row})
+		panel := limitScreen(t, "codex-0.163.0-async-expanded-120.txt")
+		node.setScreen(panel)
+		ft.s.createScreenInteraction("mac", row)
+		first := onlyCard(t, ft.s)
+		node.setScreen(strings.Replace(panel, "19s", "20s", 1))
+		ft.s.createScreenInteraction("mac", row)
+		if id, pushes := onlyCard(t, ft.s), ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); id != first || len(pushes) != 1 {
+			t.Fatalf("clock changed card %s to %s, pushes %d", first, id, len(pushes))
+		}
+	})
+}
+
+func TestCodexAsyncScreenDraftDoesNotRingAgain(t *testing.T) {
+	for _, source := range []string{"screen", "native"} {
+		t.Run(source, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft, node := bubbleCardFleet(t)
+				row := proto.Session{SessionID: "s1", Agent: "codex", PaneID: "pane", Status: proto.StatusBlocked}
+				ft.d.setSessions("mac", []proto.Session{row})
+				panel := limitScreen(t, "codex-0.163.0-async-expanded-120.txt")
+				var first string
+				if source == "native" {
+					question := codexqtest.QueuedQuestion("cxq_color")
+					question.ToolUseID, question.NativeQuestionIndices = "color", []int{0}
+					question.Questions[0] = proto.Question{Question: "Which color should the banner be?",
+						Options: []proto.QuestionOption{{Label: "Red"}, {Label: "Green"}, {Label: "Blue"}}}
+					listCodex(ft.s, question)
+					first = question.ID
+				} else {
+					node.setScreen(panel)
+					ft.s.createScreenInteraction("mac", row)
+					first = onlyCard(t, ft.s)
+				}
+				for _, draft := range []string{"Local", "Local native draft"} {
+					text := strings.Replace(panel, "4. Other", "4. "+draft, 1)
+					node.setScreen(text)
+					ft.s.createScreenInteraction("mac", row)
+					if got := pendingIDs(ft.s); len(got) != 1 || got[first] == "" {
+						t.Errorf("editing the draft changed %s to %v", first, got)
+					}
+					if editor := screen.ParseDialog(text).Option("4"); editor.Label != draft || slices.Contains(editor.Keys, "enter") || editor.Kind == screen.KindTypeSomething {
+						t.Fatalf("draft hidden or submitted by the picker: %+v", editor)
+					}
+				}
+				if pushes := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(pushes) != 1 {
+					t.Fatalf("draft edits caused %d pushes", len(pushes))
+				}
+			})
+		})
+	}
+}
+
+func TestCodexNativeQuestionOwnsDialogUntilReply(t *testing.T) {
+	for _, first := range []string{"screen", "native"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft, node := bubbleCardFleetWithStore(t, true)
+				row := proto.Session{SessionID: "s1", Agent: "codex", PaneID: "pane", Status: proto.StatusBlocked, Rev: 10}
+				ft.d.setSessions("mac", []proto.Session{row})
+				question := proto.Interaction{ID: "cxq_color", SessionID: row.SessionID, Agent: row.Agent, Kind: proto.IxQuestion,
+					ToolName: "request_user_input_async", ToolUseID: "color", NativeQuestionIndices: []int{0, 1},
+					CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour),
+					Questions: []proto.Question{{Question: "Size?"}, {Question: "Which color should `palette.go` use for `Accent`?",
+						Options: []proto.QuestionOption{{Label: "Red"}, {Label: "Deep blue"}}}}}
+				const dialog = "• Queued follow-up inputs\n\n  Which color should palette.go\n  use for Accent?\n\n  › 1. Red\n    2. Deep\n       blue\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt\n"
+				if first == "screen" {
+					node.setScreen(dialog)
+					ft.s.createScreenInteraction("mac", row)
+					onlyCard(t, ft.s)
+					listCodex(ft.s, question)
+				} else {
+					listCodex(ft.s, question)
+					node.setScreen(strings.Replace(dialog, "blue", "green", 1))
+					ft.s.createScreenInteraction("mac", row)
+					if got := pendingIDs(ft.s); len(got) != 2 {
+						t.Fatalf("lost a dialog with different choices: %v", got)
+					}
+					node.setScreen(dialog)
+					ft.s.createScreenInteraction("mac", row)
+				}
+				if got := pendingIDs(ft.s); len(got) != 1 || got[question.ID] != proto.IxQuestion {
+					t.Errorf("want only the native question, got %v", got)
+				}
+				row.Status = proto.StatusWorking
+				row.Rev++
+				row.LastText = "Checking the other files."
+				ft.sessions("mac", row)
+				if _, ok := ft.s.pendingIx(question.ID); !ok {
+					t.Fatal("work continued without a reply but the question disappeared")
+				}
+				fact := proto.CodexQuestionFact{SessionID: "s1", CallID: "color", CreatedAt: question.CreatedAt,
+					Withdrawn: true, WithdrawalReason: proto.CodexQuestionSuperseded}
+				facts := []proto.CodexQuestionFact{fact, fact}
+				facts[1].Index = 1
+				release := ft.s.fleet.codexTurn.Take()
+				go ft.event("mac", "codex.interactions", proto.CodexInteractions{NativeEvidence: true, Interactions: []proto.Interaction{}, Facts: facts})
+				synctest.Wait()
+				if _, ok := ft.s.pendingIx(question.ID); !ok {
+					t.Error("withdrawal overtook the first save")
+				}
+				release()
+				synctest.Wait()
+				listCodex(ft.s, question)
+				if got, ok := ft.s.decoratedSession("mac", row.SessionID); !ok || got.State != proto.StateWorking || len(pendingIDs(ft.s)) != 0 {
+					t.Fatalf("after reply and a stale listing: state %q, cards %v", got.State, pendingIDs(ft.s))
+				}
+				before := len(ft.pushesOf(assistantwire.NotifyInput, 0, 0))
+				row.Status = proto.StatusBlocked
+				ft.d.setSessions("mac", []proto.Session{row})
+				ft.s.createScreenInteraction("mac", row)
+				synctest.Wait()
+				if got := pendingIDs(ft.s); len(got) != 0 || len(ft.pushesOf(assistantwire.NotifyInput, 0, 0)) != before {
+					t.Fatalf("old panel rang again: %v", got)
+				}
+				node.setScreen(limitScreen(t, "codex-0.163.0-async-answered-midturn-120.txt"))
+				ft.s.createScreenInteraction("mac", row)
+				node.setScreen(dialog)
+				ft.s.createScreenInteraction("mac", row)
+				if id := onlyCard(t, ft.s); !strings.HasPrefix(id, "scr_") {
+					t.Fatalf("new occurrence after leaving the panel: %s", id)
+				}
+			})
+		})
+	}
+}
+
+func TestCodexQueuedQuestionSurvivesWorkAndStalePanel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft, node := bubbleCardFleetWithStore(t, true)
+		ft.s.setStore(func() Store { return codexSkipStore{&fleetOver{fleetMem: ft.st}} })
+		row := proto.Session{SessionID: "s1", Agent: "codex", PaneID: "pane", Status: proto.StatusBlocked}
+		ft.d.setSessions("mac", []proto.Session{row})
+		question := codexqtest.QueuedQuestion("cxq_color")
+		question.ToolUseID, question.NativeQuestionIndices = "color", []int{0}
+		question.Questions[0].Options = []proto.QuestionOption{{Label: "Red"}, {Label: "Green"}}
+		listCodex(ft.s, question)
+		node.setScreen("  Color?\n\n  › 1. Red\n    2. Green\n")
+		ft.s.createScreenInteraction("mac", row)
+		node.err = &rpc.Error{Code: proto.CodexAnswerBusy}
+		codexqtest.PostQueuedAnswer(t, ft.s.fleetHandler(http.NotFoundHandler()), question.ID, "Green", "", http.StatusAccepted)
+		synctest.Wait()
+		row.Status, row.Rev = proto.StatusWorking, 1
+		ft.sessions("mac", row)
+		if current, ok := ft.s.pendingIx(question.ID); !ok || !current.AnswerState.IsQueued() {
+			t.Fatal("working discarded the queued answer")
+		}
+		node.mu.Lock()
+		node.err = nil
+		node.mu.Unlock()
+		ft.waitPending(0)
+		codexqtest.CheckQueuedAnswers(t, node.sent(), 0)
+		blockSession(ft, row)
+		elapse(2 * screenCardCodexWait)
+		if got := pendingIDs(ft.s); len(got) != 0 || len(ft.pushesOf(assistantwire.NotifyInput, 0, 0)) != 1 {
+			t.Fatalf("answered panel rang again: %v", got)
 		}
 	})
 }

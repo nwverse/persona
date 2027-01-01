@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func planRepositoryReferences(t PlanTask) (map[string]bool, error) {
@@ -30,6 +29,21 @@ func (s *Service) previewPlanParents(ctx context.Context, machine, self string, 
 	return dispatchmatch.PreviewPlanParents(len(tasks),
 		func(i int) (string, string, string) { return tasks[i].ReuseTodo, tasks[i].Continues, tasks[i].PartOf },
 		func(i int) (map[string]bool, error) { return planRepositoryReferences(tasks[i]) },
+		s.models().PlanLaunchHints(ctx, func() bool {
+			row, ok := s.nodeSession(machine, self)
+			ctx := context.WithValue(ctx, callerSpaceSnapshotKey{}, callerSpaceSnapshot{machine, self, row, ok})
+			if _, known := s.callerSpaceKnown(ctx, machine, self, false); !known || !s.extensionDiscoveryScope(ctx, machine, self) {
+				return false
+			}
+			if s.callerRestrictions(ctx, s.canonical(machine), self) != (callerRestrictions{}) {
+				return false
+			}
+			_, err := s.toolVisibilityRefusal(ctx, machine, self, "machines_list", true)
+			return err == nil
+		}, func(i int) (string, string, string, string) {
+			t := &tasks[i]
+			return placementrank.NormalizeAutoMachine(t.Machine), t.Runtime, t.Channel, t.Launcher
+		}),
 		func(refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error {
 			return s.findPlanParents(ctx, machine, self, tasks, refs, needsLinks, result)
 		})
@@ -49,10 +63,6 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 	current, _ := s.todoOfSession(ctx, machine, self)
 	isHost, isLeader := s.hostDirs(ctx), s.supervisionRoleOf(ctx, self).IsLeader()
 	book, matchIDs, recentTodos, openAgents, latestDone := s.todos.planParentCandidates(current.ID, self, isLeader, now.Add(-dispatchRecentClose))
-	parents := make(map[string]string, len(book))
-	for id, t := range book {
-		parents[id] = t.PartOf
-	}
 	var request *briefs.BriefRequest
 	var selected map[string]bool
 	var batch map[string]*briefs.Entry
@@ -66,19 +76,7 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 			}
 		}
 	}
-	var recList []dispatchmatch.RecentTodoRecord
-	if len(recentTodos) > 0 {
-		stages := s.stages().All(ctx)
-		for _, todo := range recentTodos {
-			var links []dispatchmatch.RecentAgentLink
-			for _, a := range todo.Agents {
-				if a.DismissedAt == nil && a.StartError == "" {
-					links = append(links, dispatchmatch.NewRecentAgentLink(a.MachineID, a.SessionID, a.Cwd, a.LinkedAt))
-				}
-			}
-			recList = append(recList, dispatchmatch.NewRecentTodoRecord(wireids.TodoID(todo.ID), todo.Title, *todo.DoneAt, stages[todo.ID].Readonly, links))
-		}
-	}
+	parents, recList := todobook.ParentPreviewRecords(ctx, book, recentTodos, s.stages().All)
 	return dispatchmatch.RunParentPreview(len(tasks), refs, dispatchmatch.NewParentPreviewHost(
 		wantParents, needsLinks, current.ID, matchIDs, parents,
 		func(id string) string { return book[id].Title },

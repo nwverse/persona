@@ -12,6 +12,7 @@ mod projection_input;
 mod search_card;
 mod todo;
 
+pub mod agent_names;
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
 pub mod agent_view_wire;
@@ -34,20 +35,25 @@ pub mod fold_sources;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
+pub mod injected;
 pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
+pub mod look_colors;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod model_names;
+pub mod navigation;
 pub mod needs_you;
 pub mod permission_title;
 pub mod recents;
+pub mod reply_language;
 #[cfg(feature = "session-search")]
 pub mod session_search;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
+pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;
 pub mod stream_repair;
@@ -59,6 +65,7 @@ pub mod tool_names;
 pub mod transport;
 pub mod triage;
 pub mod turns;
+pub mod usage_windows;
 pub mod viewed_images;
 pub mod wire_envelope;
 

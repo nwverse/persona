@@ -237,7 +237,7 @@ func (c *Component) activeRoleBoundModelFor(ctx context.Context, machine, launch
 func (c *Component) catalogConfirmedChatModel(ctx context.Context, machine, launcher string, target healthTarget) string {
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 	if len(rows) == 0 {
-		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+		if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 			rows = c.cachedLauncherModelRows(ctx, canon, launcher)
 		}
 	}
@@ -402,7 +402,7 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 			}
 		}
 	}
-	for _, name := range []string{c.host.LauncherNow(ctx), d} {
+	for _, name := range []string{c.LauncherNow(ctx), d} {
 		if slices.Contains(runtimes, name) && !slices.Contains(names, name) {
 			names = append(names, name)
 			if whileFailing == nil {
@@ -545,7 +545,7 @@ func (c *Component) recordTransientHealthMiss(ctx context.Context, machine, laun
 // HealthMachineConnected clears machine's cached online state and wakes HealthLoop when a non-OK health record
 // is due for an online recheck, so fast node restarts (< HealthTick) trigger cameOnline recovery promptly.
 func (c *Component) HealthMachineConnected(ctx context.Context, machine string) {
-	id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+	id := cmp.Or(c.canonicalMachine(machine), strings.TrimSpace(machine))
 	if id == "" {
 		return
 	}

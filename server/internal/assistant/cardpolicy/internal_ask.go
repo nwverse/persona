@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // InternalAsk: ix is a question the assistant asked within its own work (ask_user with decision_scope internal), not the user.
 func InternalAsk(ix proto.Interaction) bool {
-	if ix.ToolName != "ask_user" || len(ix.ToolInput) == 0 {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() || len(ix.ToolInput) == 0 {
 		return false
 	}
 	var rights struct {

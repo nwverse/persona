@@ -20,7 +20,7 @@ import (
 func TestUsageLimitScheduledRunIsRetriedAfterTheReset(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = time.Hour // an ordinary failure's retry: not within this test
+	h.schedule().SchedState().RunRetry = time.Hour // an ordinary failure's retry: not within this test
 	var mu sync.Mutex
 	var resets []time.Time
 	h.schedule().SchedState().LimitWait = func(reset, now time.Time) time.Duration {
@@ -44,7 +44,7 @@ func TestUsageLimitScheduledRunIsRetriedAfterTheReset(t *testing.T) {
 func TestUsageLimitScheduledRunThatResumesByItselfIsNotRetried(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = 50 * time.Millisecond
+	h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 	h.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 50 * time.Millisecond }
 	reset := time.Now().Add(time.Hour)
 	watcher := limitRun(t, n, h, func(c *proto.Session) {
@@ -61,7 +61,7 @@ func TestUsageLimitScheduledRunThatResumesByItselfIsNotRetried(t *testing.T) {
 func TestUsageLimitScheduledRunThatWentOnIsNotRetried(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = time.Hour
+	h.schedule().SchedState().RunRetry = time.Hour
 	h.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration {
 		n.mu.Lock()
 		for i := range n.sessions["server"] {
@@ -83,7 +83,7 @@ func TestUsageLimitScheduledRunThatWentOnIsNotRetried(t *testing.T) {
 func TestUsageLimitScheduledRunThatWentOnAfterMissingSessionIsNotRetried(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = time.Hour
+	h.schedule().SchedState().RunRetry = time.Hour
 	hide := false // guarded by n.mu: node answers run under that lock
 	n.answerNode(DeviceSessionItems, func(machine string, params json.RawMessage) (any, error) {
 		var p struct {

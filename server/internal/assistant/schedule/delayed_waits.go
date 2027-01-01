@@ -508,6 +508,20 @@ func (s *Component) PersistFanoutWake(ctx context.Context, sender, target, machi
 	return s.PersistDeferredWake(ctx, sender, target, machine, time.Time{}, now)
 }
 
+func (s *Component) fanoutSenderWindow(sender string, now time.Time) map[string]time.Time {
+	if s.fanoutWoken == nil {
+		return nil
+	}
+	return s.fanoutWoken.SenderWindow(sender, now)
+}
+
+func (s *Component) fanoutSlot(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
+	if s.nextFanoutSlot != nil {
+		return s.nextFanoutSlot(actual, waits, sender, excludeID, beforeAt, now)
+	}
+	return NextFanoutSlot(actual, waits, sender, excludeID, beforeAt, now)
+}
+
 // PersistDeferredWake is the unified durable wake binding for conversation_send: notBefore zero is the fanout-cap
 // queue slot (scheduled through NextFanoutSlot at the back of the sender's window); a non-zero notBefore is a
 // caller wake_by deadline scheduled exactly then. One unclaimed wait per (sender, target) is kept: a new earlier
@@ -532,7 +546,7 @@ func (s *Component) PersistDeferredWake(ctx context.Context, sender, target, mac
 			switch {
 			case deadline.IsZero():
 				// Cap slot: shorten the binding to the back-of-queue slot when earlier (also converts a deadline binding).
-				slot := s.host.NextFanoutSlot(s.host.FanoutSenderWindow(sender, now), doc.Waits, sender, existing.ID, existing.At, now).UTC()
+				slot := s.fanoutSlot(s.fanoutSenderWindow(sender, now), doc.Waits, sender, existing.ID, existing.At, now).UTC()
 				if existing.At.After(slot) {
 					existing.At, existing.Fanout.NotBefore, existing.Replace = slot, time.Time{}, true
 					changed = true
@@ -548,7 +562,7 @@ func (s *Component) PersistDeferredWake(ctx context.Context, sender, target, mac
 		at := deadline
 		fanout := &fanoutWake{Sender: sender, Target: target, MachineID: machine, NotBefore: deadline}
 		if deadline.IsZero() {
-			at = s.host.NextFanoutSlot(s.host.FanoutSenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now).UTC()
+			at = s.fanoutSlot(s.fanoutSenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now).UTC()
 			fanout.NotBefore = time.Time{}
 		}
 		selected = DelayedWait{
@@ -595,7 +609,7 @@ func (s *Component) ReleaseFanoutWakeWait(ctx context.Context, w DelayedWait, to
 				targetAt := minAt.UTC()
 				if useQueue && cur.Fanout != nil {
 					now := time.Now().UTC()
-					slot := s.host.NextFanoutSlot(s.host.FanoutSenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
+					slot := s.fanoutSlot(s.fanoutSenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
 					if slot.After(targetAt) {
 						targetAt = slot
 					}
@@ -742,7 +756,7 @@ func (c *Component) retainBlockedWait(ctx context.Context, wait DelayedWait, cau
 }
 
 func (c *Component) rearmScheduledWait(ctx context.Context, wait DelayedWait, persisted bool, cause error) {
-	if ctx.Err() != nil || c.host.IsStopping() || errors.Is(cause, db.ErrWriterLeaseLost) {
+	if ctx.Err() != nil || c.isStopping() || errors.Is(cause, db.ErrWriterLeaseLost) {
 		return
 	}
 	c.logf("scheduled wait %s: %v", wait.ID, cause)

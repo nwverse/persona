@@ -458,7 +458,7 @@ func (n *Node) handoverReport() *sessionhost.Report {
 // runnerInventory is node.info's runners: every runner-hosted conversation this resident process reads (nil for a
 // node serving one connection, which keeps no resident keeper).
 func (n *Node) runnerInventory() []proto.NodeRunner {
-	if n.handsOn == nil {
+	if n.processes.Resident() == nil {
 		return nil
 	}
 	out := []proto.NodeRunner{}
@@ -496,7 +496,7 @@ func (n *Node) runnerCounts() (before, reattached *int) {
 // the current node no longer announces them. On Windows the gate stays closed while its supervisor's Job Object forbids
 // runner breakaway (fail-closed).
 func (n *Node) announcesHotUpdate() bool {
-	if n.handsOn == nil || !runnerHandoverPossible() || n.updater == nil {
+	if n.processes.Resident() == nil || !runnerHandoverPossible() || n.updater == nil {
 		return false
 	}
 	ok, _ := n.updater.Capability()

@@ -207,7 +207,7 @@ func (c *Component) AuthorizeScriptTask(ctx context.Context, callerMachine, call
 		return Task{}, errScriptApprovalRequired
 	}
 	cardID := "ix_" + randomHex(6)
-	waitFor := c.host.SettingCardWait()
+	waitFor := DefaultSettingCardWait
 	if waitFor <= 0 {
 		waitFor = defaultScriptCardWait
 	}
@@ -397,12 +397,8 @@ func (c *Component) runScriptTaskOnce(t Task, due, now time.Time, manual, retrie
 
 	callCtx, cancel := context.WithTimeout(baseCtx, time.Duration(program.TimeoutSeconds)*time.Second+scriptCallGrace)
 	defer cancel()
-	call := c.host.Call
-	if c.host.NodeLayer() {
-		call = c.host.NodeCall
-	}
 	var result proto.ScheduledScriptResult
-	if err := call(callCtx, machine, proto.MethodScheduledScript, program, &result); err != nil {
+	if err := c.host.NodeCall(callCtx, machine, proto.MethodScheduledScript, program, &result); err != nil {
 		outErr, unknown := classifyScriptCallError(baseCtx, callCtx, err, c.host.SendUnknown)
 		return c.settleScriptOutcome(cur, run, outErr, unknown, "")
 	}

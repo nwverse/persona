@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,7 +47,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 	return codexapptest.StopVetoEnv{
 		ID: id, Home: n.home, ExtHome: extHome, RawThread: runtimeThread, ServerHome: serverHome,
 		Archived: archived, ProbeMaxAge: sessionProbeInventoryMaxAge,
-		State: n.state, Inventory: &n.inventory, Panes: &n.panes, PaneGrants: n.paneGrants(),
+		State: n.state, Inventory: &n.inventory, Panes: &n.panes, PaneGrants: readonlyreport.NewPaneGrants(&n.reportGrants),
 		Pool: func() *codexdaemon.Registry { return n.codexPool }, Exec: n.execution(), Handle: n.handle, SessionInfo: n.sessionInfo,
 		RPCCode: runtimeextras.RPCCode, NotFound: notFoundReason,
 		SetWriter: func(mode string) {
@@ -71,7 +72,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 				n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
 			}
 		},
-		ExternalStart: func() func() { _, finish := n.beginExternalStartup(t.Context(), id); return finish },
+		ExternalStart: func() func() { _, finish := n.processes.BeginExternalStart(t.Context(), id); return finish },
 		RuntimeKnown: func(on bool) {
 			if on {
 				rememberRuntimeSession(t, n.runtimes, "worker", "Worker", id)

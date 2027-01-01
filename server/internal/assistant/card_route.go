@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -538,14 +537,12 @@ func (s *Service) chainDeclines(ctx context.Context, ix proto.Interaction, self 
 		t.Supervision.StateOf(t) != todobook.ReviewAccepted && t.Supervision.StateOf(t) != todobook.ReviewCancelled
 }
 
-// custodyReleaseTools are the tools that stop or close an agent: within the caller's own custody they are the
-// caller's to use (section 3.3.4), not an irreversible step the owner must allow.
-var custodyReleaseTools = []string{"agent_archive", "agent_interrupt"}
-
 // releaseWithinCustody says whether permission ix stops or closes an agent the asking agent answers for (it started
-// it, directly or through agents it started).
+// it, directly or through agents it started). The custody domain recognizes the operation; the chain check below is
+// unchanged and never bypassed by a tool or client declaration.
 func (s *Service) releaseWithinCustody(ctx context.Context, ix proto.Interaction) bool {
-	if ix.Kind != proto.IxPermission || !slices.Contains(custodyReleaseTools, compat.MCPToolIdentity(ix.ToolName)) {
+	release := custodyadapt.ReleaseForTool(compat.MCPToolIdentity(ix.ToolName))
+	if ix.Kind != proto.IxPermission || !release.Valid() {
 		return false
 	}
 	var target struct {

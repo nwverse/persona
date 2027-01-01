@@ -173,3 +173,335 @@ fn projection_hotpaths() {
     #[cfg(feature = "chat-search")]
     messages();
 }
+
+fn inventory() {
+    use persona_core::side_fold;
+    let mut rows = Vec::new();
+    let mut asks = Vec::new();
+    for i in 0..128 {
+        let root = format!("session-{i}");
+        let side = format!("side-{i}");
+        let child = format!("child-{i}");
+        rows.extend([
+            json!({"machine_id":"node","session_id":root,"state":"idle","space_id":"work","slot_id":root,"pane_index":0}),
+            json!({"machine_id":"node","session_id":side,"state":"unread","parent_agent_id":root}),
+            json!({"machine_id":"node","session_id":child,"state":"needs_you","parent_session_id":side,"is_subagent":true}),
+            json!({"machine_id":"node","session_id":format!("worker-{i}"),"state":"working","space_id":"work",
+                "slot_id":root,"pane_index":1,"agent_introduced":true}),
+        ]);
+        asks.push(json!({"machine_id":"node","session_id":child,"id":format!("ask-{i}")}));
+    }
+    let input = serde_json::from_value(json!({"sessions":rows,"interactions":asks})).unwrap();
+    let out = serde_json::to_value(side_fold::project(&input).unwrap()).unwrap();
+    assert_eq!(out["fold"].as_object().unwrap().len(), 512);
+    assert_eq!(out["rows"].as_array().unwrap().len(), 128);
+    assert_eq!(out["rows"][0]["state"], "needs_you");
+    assert_eq!(out["cards"][127]["home"], "node/session-127");
+    assert_eq!(out["cards"][127]["chat"], "node/side-127");
+    bench("side_fold.512+128", SAMPLES, |_, meter| {
+        meter.run(|| side_fold::project(black_box(&input)).unwrap());
+    });
+}
+
+fn background() {
+    use persona_core::background_fold;
+    let mut items = vec![json!({"id":"start","seq":1,"ts":NOW,"kind":"text","role":"user",
+        "source":{"kind":"patrol"},"text":"Check the latest updates."})];
+    for i in 0..256 {
+        let seq = items.len() + 1;
+        let (tool, args) = if i % 4 == 0 {
+            (
+                "persona_tool_call",
+                json!({"name":"task_get","arguments":{"id":format!("t{i}")}}),
+            )
+        } else {
+            ("Read", json!({"file_path":format!("src/notes-{i}.md")}))
+        };
+        items.push(
+            json!({"id":format!("use-{i}"),"seq":seq,"role":"assistant","kind":"tool_use",
+            "tool_use_id":format!("call-{i}"),"tool_name":tool,"tool_input":args}),
+        );
+        items.push(
+            json!({"id":format!("result-{i}"),"seq":seq+1,"role":"user","kind":"tool_result",
+            "tool_use_id":format!("call-{i}"),"is_error":i%17 == 0,"text":"Read the latest status."}),
+        );
+    }
+    items.push(json!({"id":"reply","seq":514,"role":"assistant","kind":"text","text":"The report is ready."}));
+    let input = serde_json::from_value(json!({"items":items})).unwrap();
+    let out = serde_json::to_value(background_fold::project(&input).unwrap()).unwrap();
+    assert_eq!(out, json!({"folds":false,"lock":"owner_content","marked":"reply"}));
+    bench("background_fold.514", SAMPLES, |_, meter| {
+        meter.run(|| background_fold::project(black_box(&input)).unwrap());
+    });
+}
+
+fn tool_run(n: usize, make: impl Fn(usize) -> (&'static str, Value, String)) -> persona_core::fold_changes::Input {
+    let mut items = Vec::new();
+    for i in 0..n {
+        let (name, args, text) = make(i);
+        let id = format!("call-{i}");
+        items.push(json!({"kind":"tool_use","tool_use_id":id,"tool_name":name,"tool_input":args}));
+        items.push(json!({"kind":"tool_result","tool_use_id":id,"text":text}));
+    }
+    serde_json::from_value(json!({"items":items})).unwrap()
+}
+
+fn summaries() {
+    use persona_core::{fold_changes, fold_sources};
+    let changes = tool_run(96, |i| {
+        let path = format!("src/section{}/notes.md", i % 32);
+        let context = "unchanged line\n".repeat(12);
+        let args = if i % 3 == 0 {
+            json!({"file_path":path,"diff":"@@ -1 +1 @@\n-old\n+new\n"})
+        } else {
+            json!({"file_path":path,"old_string":format!("{context}old\n{context}"),
+                "new_string":format!("{context}new\n{context}")})
+        };
+        ("Edit", args, "ok".into())
+    });
+    let files = fold_changes::project(&changes).changes;
+    assert_eq!(files.len(), 32);
+    assert!(files.iter().all(|c| (c.add, c.del, c.exact) == (3, 3, true)));
+    bench("fold_changes.96", SAMPLES, |_, meter| {
+        meter.run(|| fold_changes::project(black_box(&changes)));
+    });
+
+    let sources = tool_run(68, |i| {
+        let url = |id: usize| format!("https://example.org/docs/{id}");
+        if i < 4 {
+            return ("WebFetch", json!({"url":url(i)}), "Page contents".into());
+        }
+        let ids = (0..6).map(|j| (i - 4) * 5 + j);
+        let text = if i % 2 == 0 {
+            let links: Vec<_> = ids
+                .map(|j| json!({"url":url(j),"title":format!("Guide {j}")}))
+                .collect();
+            format!("Links: {}", json!(links))
+        } else {
+            ids.map(|j| format!("Guide {j}  {}\n", url(j))).collect()
+        };
+        ("WebSearch", json!({"query":format!("Guide {i}")}), text)
+    });
+    let pages = fold_sources::project(&sources).sources;
+    assert_eq!(pages.len(), 10);
+    assert!(
+        pages
+            .iter()
+            .enumerate()
+            .all(|(i, entry)| entry.title == format!("Guide {i}"))
+    );
+    bench("fold_sources.68", SAMPLES, |_, meter| {
+        meter.run(|| fold_sources::project(black_box(&sources)));
+    });
+}
+
+// Keep only the parsed requests in a measured corpus. As in sort.corpus, a sample includes
+// the whole loop and each result's destruction, but not fixture access or expectation checks.
+fn corpus<'a, T, U>(name: &str, inputs: &'a [T], project: impl Fn(&'a T) -> U) {
+    bench(name, SAMPLES, |_, meter| {
+        meter.run(|| {
+            for input in inputs {
+                black_box(project(black_box(input)));
+            }
+        });
+    });
+}
+
+fn navigation() {
+    use persona_core::deep_links;
+    let doc: Value = serde_json::from_str(include_str!("../../../../../spec/fixtures/deep-links/cases.json")).unwrap();
+    let mut requests = Vec::new();
+    for case in doc["parse"].as_array().unwrap() {
+        let hubs: Vec<_> = case["hubs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| &doc["hubs"][id.as_str().unwrap()])
+            .collect();
+        let mut expected = json!({"page":case["page"]});
+        for key in ["reason", "route"] {
+            if let Some(value) = case.get(key) {
+                expected[key] = value.clone();
+            }
+        }
+        let input = serde_json::from_value(json!({"operation":"parse","url":case["url"],"hubs":hubs,
+            "desktop":case.get("route").is_some() || case.get("reason").is_some()}))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(deep_links::project(&input).unwrap()).unwrap(),
+            expected
+        );
+        requests.push(input);
+    }
+    assert_eq!(requests.len(), 78);
+    corpus("deep_links.parse78", &requests, |input| {
+        deep_links::project(input).unwrap()
+    });
+
+    #[cfg(feature = "link-routing")]
+    {
+        use persona_core::link_routing::classify_url;
+        let doc: Value = serde_json::from_str(include_str!(
+            "../../../../../spec/fixtures/link-routing/url-classification.json"
+        ))
+        .unwrap();
+        let mut urls = Vec::new();
+        for case in doc["cases"].as_array().unwrap() {
+            let url = case["url"].as_str().unwrap();
+            assert_eq!(json!(classify_url(url)), case["expected"]);
+            urls.push(url);
+        }
+        assert_eq!(urls.len(), 50);
+        corpus("link_routing.urls50", &urls, |url| classify_url(url));
+    }
+}
+
+fn labels() {
+    use persona_core::{file_kinds, model_names};
+    #[derive(serde::Deserialize)]
+    struct Models {
+        display: Vec<(String, String, String)>,
+        same: Vec<(String, String, bool)>,
+        compact: Vec<(String, String)>,
+    }
+    let models: Models =
+        serde_json::from_str(include_str!("../../../../../spec/fixtures/model-names/names.json")).unwrap();
+    let mut ids = Vec::new();
+    let mut pairs = Vec::new();
+    let mut labels = Vec::new();
+    for (id, name, context) in models.display {
+        assert_eq!(model_names::display(&id), model_names::Display { name, context });
+        ids.push(id);
+    }
+    for (a, b, same) in models.same {
+        assert_eq!(model_names::same(&a, &b), same);
+        pairs.push((a, b));
+    }
+    for (label, compact) in models.compact {
+        assert_eq!(model_names::compact(&label), compact);
+        labels.push(label);
+    }
+    assert_eq!((ids.len(), pairs.len(), labels.len()), (56, 31, 77));
+    bench("model_names.corpus164", SAMPLES, |_, meter| {
+        meter.run(|| {
+            for id in &ids {
+                black_box(model_names::display(black_box(id)));
+            }
+            for (a, b) in &pairs {
+                black_box(model_names::same(black_box(a), black_box(b)));
+            }
+            for label in &labels {
+                black_box(model_names::compact(black_box(label)));
+            }
+        });
+    });
+
+    let doc: Value = serde_json::from_str(include_str!("../../../../../spec/fixtures/file-kinds/kinds.json")).unwrap();
+    let mut paths = Vec::new();
+    for row in doc["kinds"].as_array().unwrap() {
+        for ext in row["extensions"].as_array().unwrap() {
+            let ext = ext.as_str().unwrap();
+            for path in [
+                format!("a.{ext}"),
+                format!("/work/Notes 2.{}", ext.to_ascii_uppercase()),
+            ] {
+                let kind = file_kinds::classify(&path);
+                assert_eq!(json!(kind), row["kind"]);
+                assert_eq!(json!(kind.color()), row["color"]);
+                paths.push(path);
+            }
+        }
+    }
+    for path in doc["other"].as_array().unwrap() {
+        let path = path.as_str().unwrap();
+        assert_eq!(file_kinds::classify(path), file_kinds::FileKind::Other);
+        paths.push(path.to_owned());
+    }
+    assert_eq!(paths.len(), 426);
+    corpus("file_kinds.paths426", &paths, |path| file_kinds::classify(path));
+}
+
+fn pending() {
+    use persona_core::{card_actions, permission_title};
+    let mut cards = Vec::new();
+    for raw in [
+        include_str!("../../../../../spec/fixtures/card-actions/cases.json"),
+        include_str!("../../../../../spec/fixtures/card-actions/leader-and-review.json"),
+    ] {
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        for case in doc["cases"].as_array().unwrap() {
+            let input = serde_json::from_value(case["input"].clone()).unwrap();
+            assert_eq!(json!(card_actions::project(&input)), case["expected"]);
+            cards.push(input);
+        }
+    }
+    assert_eq!(cards.len(), 37);
+    corpus("card_actions.corpus37", &cards, card_actions::project);
+
+    let doc: Value =
+        serde_json::from_str(include_str!("../../../../../spec/fixtures/permission-title/cases.json")).unwrap();
+    let mut prompts = Vec::new();
+    for case in doc["cases"].as_array().unwrap() {
+        let text = |key: &str| case["input"][key].as_str().unwrap_or_default();
+        let pair = (text("tool_name"), text("command"));
+        assert_eq!(json!(permission_title::pick(pair.0, pair.1)), case["expected"]);
+        prompts.push(pair);
+    }
+    assert_eq!(prompts.len(), 16);
+    corpus("permission_title.corpus16", &prompts, |&(tool, command)| {
+        permission_title::pick(tool, command)
+    });
+}
+
+fn counts() {
+    use persona_core::{counts_views, token_count::Rounding};
+    let view = |rev, unread| {
+        json!({"epoch":"current","rev":rev,"as_of":1234,"build":"1.0.0",
+        "counts":{"agents_needs_you":{"n":1,"keys":[{"id":"card:ask"}]},"unread":{"n":unread},
+            "working":{"n":3},"reviews":{"n":1},"open":{"n":6},"finished":{"n":8}},
+        "totals":{"unread":unread,"working":3},"extra":true})
+    };
+    let kept: Vec<_> = (0..64)
+        .rev()
+        .map(|i| {
+            json!({"hub":format!("hub-{}", i/8),
+        "manager":format!("manager-{}", i%8),"view":view(1, 2)})
+        })
+        .collect();
+    let request =
+        json!({"given":{"kept":kept},"when":{"event":"arrived","hub":"hub-1","manager":"manager-0","view":view(2, 5)}});
+    let input = serde_json::from_str(&request.to_string()).unwrap();
+    let out = serde_json::to_value(counts_views::project(&input).unwrap()).unwrap();
+    assert_eq!(out["kept"].as_array().unwrap().len(), 64);
+    assert_eq!(out["kept"][8]["view"], view(2, 5));
+    assert_eq!(out["totals"]["unread"], 131);
+    bench("counts_views.8x8", SAMPLES, |_, meter| {
+        meter.run(|| counts_views::project(black_box(&input)).unwrap());
+    });
+
+    let doc: Value = serde_json::from_str(include_str!("../../../../../spec/fixtures/token-count/cases.json")).unwrap();
+    let mut tokens = Vec::new();
+    for case in doc["cases"].as_array().unwrap() {
+        let n = case["input"]["tokens"].as_i64().unwrap();
+        for rounding in [Rounding::Decimal, Rounding::Binary64] {
+            assert_eq!(rounding.count(n), case["expected"]["text"]);
+            tokens.push((rounding, n));
+        }
+    }
+    assert_eq!(tokens.len(), 52);
+    corpus("token_count.labels52", &tokens, |&(rounding, n)| rounding.count(n));
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn shared_projection_hotpaths() {
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    inventory();
+    background();
+    summaries();
+    navigation();
+    labels();
+    pending();
+    counts();
+}

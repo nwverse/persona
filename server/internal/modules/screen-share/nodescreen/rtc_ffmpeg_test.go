@@ -123,7 +123,7 @@ func TestRTCFFmpegArgsBoundedAndArgvOnly(t *testing.T) {
 					t.Fatalf("%s args %v lack %v", kind, args, want)
 				}
 			}
-			scale := "scale='min(3840,iw)':'min(2400,ih)':force_original_aspect_ratio=decrease"
+			scale := "scale='min(3840,iw)':'min(2400,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
 			switch kind {
 			case rtcVideoEncoderVAAPI:
 				if !rtcTestArgsContain(args, "-vaapi_device", "/dev/dri/renderD128") ||
@@ -143,6 +143,50 @@ func TestRTCFFmpegArgsBoundedAndArgvOnly(t *testing.T) {
 				if !rtcTestArgsContain(args, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "1") ||
 					!rtcTestArgsContain(args, "-vf", scale) {
 					t.Fatalf("libx264 args = %v", args)
+				}
+			}
+		})
+	}
+}
+
+func TestRTCFFmpegArgsEvenDimensionsForOddViewports(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  rtcVideoConfig
+		want string
+	}{
+		{
+			name: "odd width viewport bound",
+			cfg:  rtcVideoConfig{MaxWidth: 601, MaxHeight: 400},
+			want: "scale='min(601,iw)':'min(400,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		},
+		{
+			name: "odd height viewport bound",
+			cfg:  rtcVideoConfig{MaxWidth: 400, MaxHeight: 601},
+			want: "scale='min(400,iw)':'min(601,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		},
+		{
+			name: "odd width and height viewport bound",
+			cfg:  rtcVideoConfig{MaxWidth: 601, MaxHeight: 401},
+			want: "scale='min(601,iw)':'min(401,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, kind := range []string{rtcVideoEncoderVAAPI, rtcVideoEncoderNVENC, rtcVideoEncoderLibX264} {
+				args := buildRTCFFmpegArgs(kind, tc.cfg)
+				switch kind {
+				case rtcVideoEncoderVAAPI:
+					if !rtcTestArgsContain(args, "-vf", tc.want+",format=nv12,hwupload") {
+						t.Fatalf("vaapi args = %v, want even-constrained scale %q before format=nv12", args, tc.want)
+					}
+				case rtcVideoEncoderNVENC:
+					if !rtcTestArgsContain(args, "-vf", tc.want+",format=nv12") {
+						t.Fatalf("nvenc args = %v, want even-constrained scale %q before format=nv12", args, tc.want)
+					}
+				case rtcVideoEncoderLibX264:
+					if !rtcTestArgsContain(args, "-vf", tc.want) {
+						t.Fatalf("libx264 args = %v, want even-constrained scale %q", args, tc.want)
+					}
 				}
 			}
 		})

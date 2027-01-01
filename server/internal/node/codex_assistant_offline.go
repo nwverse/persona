@@ -189,7 +189,7 @@ func (n *Node) codexAssistantOwnedElsewhere(id string, src codexdaemon.Source) b
 	proc := n.processes.Has(id)
 	cachedPath := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
-	if agent || proc || n.paneOf(id) != "" || n.externalStarts.has(id) ||
+	if agent || proc || n.paneOf(id) != "" || n.processes.ExternalStartPending(id) ||
 		isClaudeTranscript(cachedPath, id) || n.processes.RoundParent(n.state, id) != "" {
 		return true
 	}

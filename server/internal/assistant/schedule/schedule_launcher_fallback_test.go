@@ -137,6 +137,9 @@ func newFallbackHarness(t *testing.T, on bool, runCtx context.Context) (*Compone
 	h := &fallbackHost{transientTestHost: th, on: on, starts: map[string]error{},
 		launchers: []assistantwire.ModelBinding{{Provider: "launcher.claude"}, {Provider: "launcher.codex"}}}
 	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	c.stopping = &h.stopping
+	c.lastTurnFn = h.LastTurnItems
+	c.taskOriginFn = h.TaskOwnOrigin
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	c.SetTransientRetryPolicy(0, 0, time.Second, time.Second, time.Second, time.Second)

@@ -615,6 +615,7 @@ internal/tmux legacy
 internal/todocli legacy
 internal/tokenuse legacy
 internal/toolcli legacy
+internal/toolcaps refactor-split extracted cross-cutting built-in tool capability declarations from the assistant root package tools.go and card lifecycle policy
 internal/toolfold legacy
 internal/toolschema legacy
 internal/transcribejob legacy

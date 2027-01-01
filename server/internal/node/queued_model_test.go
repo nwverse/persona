@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -96,7 +98,7 @@ func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQ
 	n, home := testNode(t)
 	resetSettingsBook(n)
 	n.transcriptMetaCache.ClearMetaAndScans()
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	f := &modelQueueHost{bareHost: bareHost{kind: host.Herdr}, agent: host.Agent{
 		Agent: "claude", AgentStatus: status, AgentSession: &host.AgentSession{Kind: "id", Value: sidA},
@@ -105,7 +107,7 @@ func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQ
 	n.hosts = host.NewRegistry(f)
 	f.setScreens(screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	n.localTranscripts.Paths().SetNow(sidA, writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), finishedTurn(cwd)...))
-	n.hooks.Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now())
+	n.flow.Turns().Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now())
 	saved := recordtest.Saves(n.state, sidA)
 	if record {
 		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour).UTC()})
@@ -177,8 +179,8 @@ func claudeQueue(t *testing.T, status string, record bool) testkit.ModelQueue {
 			_, recorded := recordtest.Get(n.state, sidA)
 			return recorded
 		},
-		ForgetProcess: func() { n.hooks.Forget(sidA) },
-		TrackProcess:  func(pid int) { n.hooks.Agent(sidA, pid, procStartMark(pid), time.Now()) },
+		ForgetProcess: func() { n.flow.Turns().Forget(sidA) },
+		TrackProcess:  func(pid int) { n.flow.Turns().Agent(sidA, pid, procStartMark(pid), time.Now()) },
 		NoteModel:     func(model string) { n.noteModel(sidA, model, n.transcriptModel(sidA)) },
 		NoteModes:     func(mode, effort string) { n.noteModes(sidA, mode, effort) },
 		SetModes:      func(mode, effort string) error { return setModes(t, n, sidA, mode, effort) },
@@ -397,8 +399,8 @@ func TestQueuedModelAppliesImmediatelyAtRest(t *testing.T) {
 func TestQueuedModelDoesNotApplyWhileDriving(t *testing.T) {
 	n, f, _ := modelQueueFixture(t, proto.StatusWorking, true)
 	queueTestModel(t, n, "opus", "")
-	events := newWatcherSignals()
-	n.hostSig = map[string]*watcherSignals{host.Herdr: events}
+	n.eng.watchers = termherdr.NewWatchers(host.Herdr)
+	events, _ := n.watcherSignal(host.Herdr)
 	stopDriving := n.driveModes(sidA)
 	defer stopDriving()
 	f.setStatus(proto.StatusIdle)

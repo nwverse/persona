@@ -54,6 +54,8 @@
     <string name="settings_hub_ops_backup_purpose_local_managers">本地 Manager 的配置、归属、升级状态及与数据库备份配对的密钥。</string>
     <string name="settings_hub_ops_backup_purpose_assistant_workspace">Manager 为内置助手准备的说明、技能与工作区状态。</string>
     <string name="settings_hub_ops_backup_purpose_manager_assistant_workspace">本机其他本地 Manager 的助手工作区。</string>
+    <string name="settings_hub_ops_backup_purpose_assistant_tmp">助手任务产生的临时工作文件和仓库克隆，可重新生成或再次获取。</string>
+    <string name="settings_hub_ops_backup_purpose_manager_assistant_tmp">本机其他 Manager 助手工作区中的临时工作文件和仓库克隆，可重新生成或再次获取。</string>
     <string name="settings_hub_ops_backup_purpose_assistant_tracks">Manager 引用的助手轨道说明、历史记录与文件。</string>
     <string name="settings_hub_ops_backup_purpose_manager_tracks">本机其他本地 Manager 的轨道工作区。</string>
     <string name="settings_hub_ops_backup_purpose_assistant_settings">当前安装工具加载的助手钩子与设置。</string>

@@ -18,7 +18,7 @@ import (
 
 // listingBridge is a bridge on fake that has listed its chat, as orcaStartHubID.
 func listingBridge(t *testing.T, fake *orcarttest.Fake) *Bridge {
-	b := NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, nil, readLocal{}, func(string, ...any) {})
+	b := NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, nil, readDeps(), func(string, ...any) {})
 	b.peer = rpc.New("o", io.Discard)
 	b.bots.at, b.tabsPoll, b.botsPoll = time.Now(), time.Hour, time.Hour
 	b.refresh(t.Context())

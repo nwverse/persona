@@ -15,42 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestCursorHooksRespectTheOptOut(t *testing.T) {
-	home := t.TempDir()
-	dir := filepath.Join(home, ".persona")
-	if err := os.MkdirAll(filepath.Join(home, ".cursor"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PERSONA_CURSOR_HOME", "")
-	n := &Node{home: home, dir: dir, bin: "/opt/personad"}
-	// Disabled (no history, no Cursor launcher): ensureCursorHooks does not touch ~/.cursor/hooks.json.
-	n.ensureCursorHooks()
-	if _, err := os.Stat(n.cursorHooksFile()); !os.IsNotExist(err) {
-		t.Fatal("wrote the hooks while Cursor was disabled")
-	}
-
-	// Enabled, but opted out: neither ensureCursorHooks nor ensureCursorHooksForLaunch writes hooks.json.
-	n.cursor.on.Store(true)
-	if err := os.WriteFile(filepath.Join(dir, cursor.ECursorHooksOffFile), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n.ensureCursorHooks()
-	n.ensureCursorHooksForLaunch()
-	if _, err := os.Stat(n.cursorHooksFile()); !os.IsNotExist(err) {
-		t.Fatal("wrote the hooks with the opt-out file there")
-	}
-	if err := os.Remove(filepath.Join(dir, cursor.ECursorHooksOffFile)); err != nil {
-		t.Fatal(err)
-	}
-	n.ensureCursorHooks()
-	if st, _ := cursor.ECursorHooksState(n.cursorHooksFile(), cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); st != "installed" {
-		t.Fatalf("state = %s", st)
-	}
-}
-
 // Node startup (Serve) must not write ~/.cursor/hooks.json or block on cursorHookBin's version probe simply because
 // Cursor is installed on the machine.
 func TestCursorHooksNotInstalledOnServeWhenDisabled(t *testing.T) {
@@ -86,7 +50,6 @@ func TestCursorHooksNotInstalledOnServeWhenDisabled(t *testing.T) {
 	}
 	n.bin = personad
 	t.Cleanup(n.starts.close)
-	t.Cleanup(n.cursor.hooksWait.Wait)
 	n.logger.SetOutput(io.Discard)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -113,8 +76,8 @@ func TestCursorHooksNotInstalledOnServeWhenDisabled(t *testing.T) {
 	if buildCalls.Load() != 0 {
 		t.Fatalf("Serve called cursorHookBuild %d time(s), want 0", buildCalls.Load())
 	}
-	if _, err := os.Stat(n.cursorHooksFile()); !os.IsNotExist(err) {
-		t.Fatalf("Serve wrote %s even though Cursor was disabled", n.cursorHooksFile())
+	if _, err := os.Stat(cursor.HooksFile(n.home)); !os.IsNotExist(err) {
+		t.Fatalf("Serve wrote %s even though Cursor was disabled", cursor.HooksFile(n.home))
 	}
 }
 
@@ -155,19 +118,24 @@ func TestCursorHooksInstallOnEnableOrLaunchOnly(t *testing.T) {
 			<-release
 			return "v1", nil
 		})
+		waitCh := make(chan func(), 1)
 		t.Cleanup(func() {
 			select {
 			case <-release:
 			default:
 				close(release)
 			}
-			n.cursor.hooksWait.Wait()
+			select {
+			case wait := <-waitCh:
+				wait()
+			default:
+			}
 			restoreHookBuild()
 		})
 
 		done := make(chan struct{})
 		go func() {
-			n.setCursorHistory(true)
+			waitCh <- n.setCursorHistory(true)
 			close(done)
 		}()
 		select {
@@ -181,9 +149,9 @@ func TestCursorHooksInstallOnEnableOrLaunchOnly(t *testing.T) {
 			t.Fatal("background hook installation did not start")
 		}
 		close(release)
-		n.cursor.hooksWait.Wait()
+		(<-waitCh)()
 
-		if st, err := cursor.ECursorHooksState(n.cursorHooksFile(), cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); err != nil || st != "installed" {
+		if st, err := cursor.ECursorHooksState(cursor.HooksFile(n.home), cursor.ECursorHooksWanted(n.bin, n.dir, n.home, stableAgyHookBinIn)); err != nil || st != "installed" {
 			t.Fatalf("hooks state after history enable = %q, %v", st, err)
 		}
 	})
@@ -192,24 +160,21 @@ func TestCursorHooksInstallOnEnableOrLaunchOnly(t *testing.T) {
 		n, _, _ := setup(t)
 		t.Cleanup(setCursorHookBuildForTest(func(_ context.Context, _ string) (string, error) { return "v1", nil }))
 
-		n.setCatalog([]proto.ManagedLauncher{{Name: "claude-gw", Agent: "claude"}, {Name: "codex-gw", Agent: "codex"}})
-		n.cursor.hooksWait.Wait()
-		if _, err := os.Stat(n.cursorHooksFile()); !os.IsNotExist(err) {
+		(n.setCatalog([]proto.ManagedLauncher{{Name: "claude-gw", Agent: "claude"}, {Name: "codex-gw", Agent: "codex"}}))()
+		if _, err := os.Stat(cursor.HooksFile(n.home)); !os.IsNotExist(err) {
 			t.Fatal("non-Cursor catalog installed Cursor hooks")
 		}
 
-		n.setCatalog([]proto.ManagedLauncher{{Name: "work-cursor", Agent: cursorAgent}})
-		n.cursor.hooksWait.Wait()
-		if st, err := cursor.ECursorHooksState(n.cursorHooksFile(), cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); err != nil || st != "installed" {
+		(n.setCatalog([]proto.ManagedLauncher{{Name: "work-cursor", Agent: cursorAgent}}))()
+		if st, err := cursor.ECursorHooksState(cursor.HooksFile(n.home), cursor.ECursorHooksWanted(n.bin, n.dir, n.home, stableAgyHookBinIn)); err != nil || st != "installed" {
 			t.Fatalf("hooks state after Cursor catalog = %q, %v", st, err)
 		}
 
-		if err := os.Remove(n.cursorHooksFile()); err != nil {
+		if err := os.Remove(cursor.HooksFile(n.home)); err != nil {
 			t.Fatal(err)
 		}
-		n.setManaged([]proto.ManagedLauncher{{Name: "legacy-cursor", Agent: cursorAgent}})
-		n.cursor.hooksWait.Wait()
-		if st, err := cursor.ECursorHooksState(n.cursorHooksFile(), cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); err != nil || st != "installed" {
+		(n.setManaged([]proto.ManagedLauncher{{Name: "legacy-cursor", Agent: cursorAgent}}))()
+		if st, err := cursor.ECursorHooksState(cursor.HooksFile(n.home), cursor.ECursorHooksWanted(n.bin, n.dir, n.home, stableAgyHookBinIn)); err != nil || st != "installed" {
 			t.Fatalf("hooks state after Cursor managed launchers = %q, %v", st, err)
 		}
 	})
@@ -218,8 +183,8 @@ func TestCursorHooksInstallOnEnableOrLaunchOnly(t *testing.T) {
 		n, _, _ := setup(t)
 		t.Cleanup(setCursorHookBuildForTest(func(_ context.Context, _ string) (string, error) { return "v1", nil }))
 
-		n.ensureCursorHooksForLaunch()
-		if st, err := cursor.ECursorHooksState(n.cursorHooksFile(), cursor.ECursorHooksWanted(n.bin, n.dir, n.home)); err != nil || st != "installed" {
+		n.cursor.EnsureHooksForLaunch(n.cursorHookSettings(), n.logf)
+		if st, err := cursor.ECursorHooksState(cursor.HooksFile(n.home), cursor.ECursorHooksWanted(n.bin, n.dir, n.home, stableAgyHookBinIn)); err != nil || st != "installed" {
 			t.Fatalf("hooks state after launch install = %q, %v", st, err)
 		}
 	})

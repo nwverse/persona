@@ -108,7 +108,7 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
 	}
-	if !c.host.UserOpened(ctx, session) {
+	if !c.userOpened(ctx, session) {
 		return nil, false
 	}
 	var res proto.TurnOriginPage

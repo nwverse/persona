@@ -30,6 +30,7 @@ func TestCallerRolesChannelInOwnerConversation(t *testing.T) {
 	page := proto.TurnOriginPage{Items: []proto.Item{user}}
 	host := &turnOriginTestHost{page: page, sent: map[string]string{user.ClientMsgID: user.Text}}
 	c := New(host)
+	c.userOpenedFn = host.UserOpened
 	c.sched.Loaded = true
 	if !c.InteractiveConnectorTurn(t.Context(), "box", "main") {
 		t.Fatal("ordinary user turn refused")
@@ -51,6 +52,7 @@ func TestCallerRolesChannelInOwnerConversation(t *testing.T) {
 func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	host := &anchorReadHost{}
 	c := New(host)
+	c.userOpenedFn = host.UserOpened
 	c.sched.Loaded = true
 	ctx := t.Context()
 	owner := ownerItem("u1", proto.KindText, "c-words")

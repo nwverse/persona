@@ -541,16 +541,29 @@ fn replay_failure_keeps_the_empty_string_sentinel() {
 
 #[cfg(not(feature = "release-android"))]
 fn replay_json<'a>(
-    mut env: JNIEnv<'a>,
+    env: JNIEnv<'a>,
     input: JString<'a>,
     project: fn(&str) -> Result<String, &'static str>,
 ) -> JString<'a> {
+    replay_string(env, |env| {
+        if input.is_null() {
+            return None;
+        }
+        let chars = env.get_string(&input).ok()?;
+        // JavaStr's String conversion replaces unpaired surrogates. Reject them rather
+        // than recognizing or returning a different message from the one supplied.
+        let input = cesu8::from_java_cesu8(chars.to_bytes()).ok()?;
+        project(&input).ok()
+    })
+}
+
+#[cfg(not(feature = "release-android"))]
+fn replay_string<'a>(mut env: JNIEnv<'a>, project: impl FnOnce(&mut JNIEnv<'a>) -> Option<String>) -> JString<'a> {
     let output = replay_value(|| {
         if env.exception_check().ok()? {
             return None;
         }
-        let input: String = env.get_string(&input).ok()?.into();
-        project(&input).ok()
+        project(&mut env)
     });
     // Conversion or projection may have failed without a JVM exception. In that
     // case Kotlin still needs a real empty string. Never allocate with an exception
@@ -584,6 +597,26 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPermission
     input: JString<'a>,
 ) -> JString<'a> {
     replay_json(env, input, persona_core_domain::permission_title::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInjected<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::injected::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectStarPrompt<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::star_prompt::project_json)
 }
 
 /// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.
@@ -639,6 +672,63 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<
     input: JString<'a>,
 ) -> JString<'a> {
     replay_json(env, input, persona_core_domain::tool_names::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectReplyLanguage<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::reply_language::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLookColors<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    rgba: JByteArray<'a>,
+) -> JString<'a> {
+    use persona_core_domain::look_colors;
+    replay_string(env, |env| {
+        let length = usize::try_from(env.get_array_length(&rgba).ok()?).ok()?;
+        if !look_colors::valid_length(length) {
+            return None;
+        }
+        look_colors::project_json(&env.convert_byte_array(&rgba).ok()?).ok()
+    })
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectNavigation<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::navigation::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectUsageWindows<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::usage_windows::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAgentNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::agent_names::project_json)
 }
 
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no

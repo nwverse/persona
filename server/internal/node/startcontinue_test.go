@@ -268,7 +268,7 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Second, time.Second)
-	n.handsOn = newResidentShare().kept
+	joinTestResident(n, newResidentShare())
 	ticket := stagedTicket(t, n)
 	watchShell(n)
 	n.shellAsk, n.shellQuiet = 300*time.Millisecond, 200*time.Millisecond

@@ -52,7 +52,7 @@ func (n *Node) readErr(id string, err error) error {
 // readReason is why the node has no transcript of session id to read (missing: the session whose transcript it looked
 // for): proto.NotFoundNoTranscript for a session it knows (knownSession), proto.NotFoundUnknownSession for one it has
 // no record of. A subagent ("<session>@<agent>") goes by its session. None until the node's records have come from the
-// hub on this connection (recordsLoaded: a session missing from them may still be Persona's), nor for a session an
+// hub on this connection (RecordsLoaded: a session missing from them may still be Persona's), nor for a session an
 // Agent runtime runs: registered ownership, a transcript the runtime names, or a runtime assistant conversation. The
 // runtime-shaped id test is only a fallback for an unrecorded id: the node's own record can use that shape too (#11470).
 func (n *Node) readReason(id, missing string) string {
@@ -67,7 +67,7 @@ func (n *Node) readReason(id, missing string) string {
 	if n.knownSession(id) || n.StartingSession(id) {
 		return proto.NotFoundNoTranscript
 	}
-	if runtimeowner.SessionID(session) || !n.recordsLoaded() {
+	if runtimeowner.SessionID(session) || !n.RecordsLoaded() {
 		return ""
 	}
 	return proto.NotFoundUnknownSession
@@ -117,7 +117,7 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 
 // stopBaseClear checks the non-list guards shared by stopInventoryClear and workspace release.
 func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bool) bool {
-	if !n.recordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
+	if !n.RecordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
 		n.switching().UnderWay(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
 		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
@@ -174,7 +174,7 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 	n.mu.Lock()
 	proc := n.processes.Has(id)
 	n.mu.Unlock()
-	if _, live := n.agent(id); proc || live || n.externalStarts.has(id) || n.starts.get(id) != nil ||
+	if _, live := n.agent(id); proc || live || n.processes.ExternalStartPending(id) || n.starts.get(id) != nil ||
 		n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
 		return true
 	}
@@ -212,10 +212,10 @@ func (n *Node) codexLoaded(id string) bool {
 	return err == nil
 }
 
-// recordsLoaded: this connection has the hub's copy of the node's records (stateReady): not while it loads, nor after
+// RecordsLoaded: this connection has the hub's copy of the node's records (stateReady): not while it loads, nor after
 // a load that failed and is tried again (reloadState) with none of them. A node outside Serve (a test, a command) has
 // them once it is not loading.
-func (n *Node) recordsLoaded() bool {
+func (n *Node) RecordsLoaded() bool {
 	if n.state.IsLoading() {
 		return false
 	}

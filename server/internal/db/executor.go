@@ -118,3 +118,39 @@ func (h SQLHandle) ReadSnapshot(ctx context.Context, fn func(pgx.Tx) error) erro
 	}
 	return ReadSnapshot(ctx, h.db, fn)
 }
+
+// RequireWriterLeaseTx verifies inside tx that the database holds an active, live manager writer
+// lease, locking the lease row FOR KEY SHARE and stamping persona.writer_epoch for the rest of tx.
+// Unlike checkProjectionWriter, it fails closed with ErrWriterLeaseLost when no writer lease is bound
+// to the database or when tx was not opened with a lease.
+func RequireWriterLeaseTx(ctx context.Context, tx pgx.Tx) error {
+	w, ok := tx.(*writerTx)
+	if !ok || w.db == nil || w.lease == nil {
+		return ErrWriterLeaseLost
+	}
+	return w.db.checkWriterLeaseTx(ctx, w, w.lease)
+}
+
+// FencedWriteTx runs fn in a transaction over exec and, when exec is a SQLHandle backed by a leased
+// manager *DB, fences the write with fenceWriterTx under the DB's observe/enforce WriterFenceMode
+// (with zero extra lock/query overhead on HubSet or when unleased). Any other non-nil Executor runs
+// fn via TransactionContext; a nil or detached executor fails closed with ErrNilExecutor.
+func FencedWriteTx(ctx context.Context, exec Executor, tableName string, fn func(context.Context, pgx.Tx) error) error {
+	if exec == nil {
+		return ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return h.db.fencedWriteTx(ctx, tableName, fn)
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return h.db.fencedWriteTx(ctx, tableName, fn)
+	default:
+		return exec.TransactionContext(ctx, fn)
+	}
+}

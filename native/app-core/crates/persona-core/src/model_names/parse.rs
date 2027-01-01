@@ -22,8 +22,16 @@ pub(crate) fn without_ansi(mut s: &str) -> Cow<'_, str> {
     clean.into()
 }
 
+// Both delimiters are ASCII. A matching window therefore starts and ends on scalar
+// boundaries, even in a reference with a non-ASCII model or route.
+fn find_ascii(s: &str, delimiter: &str) -> Option<usize> {
+    s.as_bytes()
+        .windows(delimiter.len())
+        .position(|part| part.eq_ignore_ascii_case(delimiter.as_bytes()))
+}
+
 pub(crate) fn reference(clean: &str) -> &str {
-    let saved = clean.to_ascii_lowercase().find(" and saved as ").filter(|&i| i > 0);
+    let saved = find_ascii(clean, " and saved as ").filter(|&i| i > 0);
     unwrapped(&clean[..saved.unwrap_or(clean.len())])
 }
 
@@ -63,15 +71,15 @@ pub(crate) fn window(s: &str) -> (&str, &str) {
 pub(crate) fn base(s: &str) -> &str {
     let base = s.rsplit('/').next().unwrap_or_default();
     let base = base.strip_prefix('~').unwrap_or(base);
-    let folded = base.to_ascii_lowercase();
-    let base = match folded.split_once("anthropic.") {
-        Some((prefix, tail))
-            if prefix.is_empty()
-                || prefix.strip_suffix('.').is_some_and(|region| {
+    const PREFIX: &str = "anthropic.";
+    let base = match find_ascii(base, PREFIX) {
+        Some(i)
+            if i == 0
+                || base[..i].strip_suffix('.').is_some_and(|region| {
                     (1..=8).contains(&region.len()) && region.bytes().all(|c| c.is_ascii_alphabetic())
                 }) =>
         {
-            &base[base.len() - tail.len()..]
+            &base[i + PREFIX.len()..]
         }
         _ => base,
     };

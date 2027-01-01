@@ -15,7 +15,7 @@ import (
 // and its row names the other hosts it is also open in (proto.Session.AlsoOpenIn) so the apps can warn of the
 // conflict. The owner, in order:
 //
-//  1. the pane whose own claude process runs the session (~/.claude/sessions/<pid>.json, sessionFromProcess);
+//  1. the pane whose own claude process runs the session (~/.claude/sessions/<pid>.json, sessionFromProcessIn);
 //  2. else the pane whose SessionStart hook named the session last;
 //  3. else the pane in the machine's default host;
 //  4. else the first host in proto.EngineHostIDs' order, then the lowest pane id (stable across refreshes).
@@ -36,8 +36,8 @@ type paneStart struct {
 	at      time.Time
 }
 
-// noteSessionStart remembers a SessionStart hook from a pane (rule 2).
-func (n *Node) noteSessionStart(pane, id string) {
+// NoteSessionStart remembers a SessionStart hook from a pane (rule 2).
+func (n *Node) NoteSessionStart(pane, id string) {
 	if pane == "" || !validID(id) {
 		return
 	}
@@ -118,7 +118,7 @@ func (n *Node) ownerOf(id string, cands []host.Agent) host.Agent {
 	// 1. the pane whose own claude runs it
 	var byProcess []host.Agent
 	for _, a := range cands {
-		if n.sessionFromProcess(a.PaneID) == id {
+		if n.sessionFromProcessIn(a.PaneID, nil) == id {
 			byProcess = append(byProcess, a)
 		}
 	}

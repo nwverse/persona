@@ -44,7 +44,7 @@ const (
 	dbRootMethodsFix     = "put the new domain store in its own bounded-context package over db.Executor / db.NewExecutor(d) (or db.Querier / db.TxRunner) instead of adding an exported method to *db.DB"
 	dbRootImportsWhy     = "every business or *wire package imported by server/internal/db pulls domain vocabulary into the shared database layer linked by persona-hub and persona-manager"
 	dbRootImportsFix     = "keep the domain's wire/type mapping in the domain's own store package over db.Executor / db.NewExecutor(d) instead of importing another internal package from server/internal/db"
-	dbRootGoodExample    = "server/internal/db/executor.go (db.NewExecutor / db.Executor) and server/internal/assistant/dispatch/dispatchwaitpg/store.go"
+	dbRootGoodExample    = "server/internal/db/executor.go (db.NewExecutor / db.Executor) and server/internal/assistant/bgjob/jobstore/store.go"
 	dbExportedMethodsKey = "db_exported_methods"
 )
 

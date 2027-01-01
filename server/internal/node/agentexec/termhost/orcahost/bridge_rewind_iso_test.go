@@ -40,7 +40,7 @@ func TestOrcaIsolatedRewindFiles(t *testing.T) {
 	if err := o.Client.CreateChat(ctx, "persona-"+firstID, "", "id:"+o.Space, "grok", "one", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	r := runBridgeOn(t, o.Client, &bookBridgeLocal{book: orca.OpenBook("")}, 50*time.Millisecond)
+	r := runBridgeOn(t, o.Client, (&bookBridgeLocal{book: orca.OpenBook("")}).deps(), 50*time.Millisecond)
 	within := func(what string, ok func() bool) {
 		t.Helper()
 		for end := time.Now().Add(20 * time.Second); !ok(); <-time.After(20 * time.Millisecond) {

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 )
@@ -85,7 +86,7 @@ func (s portSources) CodexThread(thread string, line []int, parent func(int) (in
 
 func (s portSources) DesktopPIDs() []int            { return s.n.agyDesktopHostPIDs() }
 func (s streamSite) PaneSession(pane string) string { return s.n.PaneCaller(pane) }
-func (s streamSite) LiveTerminals() []string        { return s.n.livePanes() }
+func (s streamSite) LiveTerminals() []string        { return termherdr.LivePanes(s.n.panes.View()) }
 func (s streamSite) ShellLineage(lookup context.Context, pane string, line, ancestors []int) bool {
 	h, ref, err := s.n.paneHost(pane)
 	classic, ok := h.(*herdrHost)

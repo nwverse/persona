@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Check the computers before taking the update snapshot (#52440)
+
+An empty restart interruption list can still leave a computer unable to confirm an idle session.
+Ask before pausing writers, then ask again because the first check leaves the computer free to start work.
+Test both refusals with an empty interruption list and verify that a late refusal reuses the snapshot.
+
 ## Keep selector values in the read-only proof (#49366)
 
 Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
@@ -2696,7 +2702,7 @@ Official extension catalogs embed payload and signatures in one document. Reject
 - Rule: **user sessions outliving their initiating request, connection, or daemon belong in their own transient units** (Linux: `systemd-run --user --unit=…`, fallback `setsid` without user bus).
   Linux `setsid` detaches process groups, not cgroups; default `KillMode=control-group` (Persona hub/node units don't set `KillMode`) kills all same-cgroup processes on service stop/restart.
 - How Persona currently meets this (code review and real-machine checks, 2026-11-04):
-  - herdr server and all panes / Agents: `launchHerdrServer` (`server/internal/node/herdrstart_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
+  - herdr server and all panes / Agents: `LaunchServer` (`server/internal/node/agentexec/termhost/herdr/launcher_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
     then launches `systemd-run --user --quiet --collect --unit=persona-herdr-server` into that unit's cgroup, unaffected by hub/node stop or update;
     environments without user systemd (containers etc.) fall back to `setsid`. Real `personad.service` cgroup contained only hub, local `node --stdio`, and `assistant`, no herdr, claude, codex.
   - node self-update rollback: `nodeupdate/watch.go` uses `systemd-run --user --unit=persona-node-update-<id>` ("persona-link passive mode and node service" above).

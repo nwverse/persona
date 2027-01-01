@@ -31,11 +31,18 @@ export interface PersonaCoreNative {
   coreProjectCardActions(input: string): string;
   coreProjectLinkRouting(input: string): string;
   coreProjectPermissionTitle(input: string): string;
+  coreProjectInjected(input: string): string;
+  coreProjectStarPrompt(input: string): string;
   coreProjectModelNames(input: string): string;
   coreProjectFileKinds(input: string): string;
   coreProjectCountsViews(input: string): string;
   coreProjectTokenCount(input: string): string;
   coreProjectToolNames(input: string): string;
+  coreProjectReplyLanguage(input: string): string;
+  coreProjectLookColors(rgba: Uint8Array): string;
+  coreProjectNavigation(input: string): string;
+  coreProjectUsageWindows(input: string): string;
+  coreProjectAgentNames(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

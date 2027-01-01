@@ -411,6 +411,10 @@ a late release response cannot overwrite a development selection or active insta
 
 Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
+The hub asks each computer without reserving it before taking a development snapshot. It asks again after
+the snapshot and still confirms at handover. If work starts in between, the update waits again and reuses
+that snapshot. In this wait, the status response and event include `waiting_after_backup: true` so Settings
+keeps Backup checked even after a reload. The regular `backup` receipt can belong to an earlier update.
 A local runtime can report `capabilities.independent_turn` on a working session when it observes a turn
 that runs independently of Persona. The session still shows as working. An update can proceed only when the runtime
 confirms that observation again during the native idle check. A missing launch record alone cannot clear a blocker.
@@ -431,8 +435,10 @@ asked through it, so they confirm that they are idle, and take no new work for s
 question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
 started again.
 After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
-every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
-without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for
+every 30 seconds until the installed program passes its upgrade check and no computer is in the way. Sessions on a
+computer with a resident node survive the replacement and do not hold it, so it usually takes place within a minute.
+A computer without one, or one that the hub cannot tell, has to confirm that it is idle, without a deadline
+([hub-restart.md](hub-restart.md#what-the-edges-replacement-waits-for)). The hub's log says what the wait is for when a reason is new, and then at most once an hour for
 each; `personad hub doctor` names the reason, the computer if one is in the way, and how long the hub that runs now has
 waited in all.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
@@ -1260,6 +1266,8 @@ Which features are on is a separate choice, each assistant's feature channel ([f
 
 - **Feed contract**: the official stable feed is `https://github.com/<owner>/<repo>/releases/latest/download`. Beta uses the independent prerelease pointer `https://github.com/<owner>/<repo>/releases/download/beta-channel/latest.json`; it never moves the stable `releases/latest` pointer. Its manifest has `"channel":"beta"` and a `X.Y.Z-beta.N` version. Stable manifests without a `channel` remain valid only on the stable source. The hub rejects a stable/beta manifest or pointer mix-up rather than silently falling back. Custom/private `update.url` sources have no automatic beta replacement.
 - **Immutable files**: `beta-channel` carries only the index. `scripts/operations/beta_channel_release.py` verifies the immutable prerelease's source, manifest and remote index digests, then points it at the newest verified beta. Actual programs still download from `releases/download/vX.Y.Z-beta.N/`, so a subsequent prerelease cannot replace bytes selected by an earlier check. Beta build numbers are UTC timestamps like stable ones and must increase; the channel choice is not permission to downgrade silently.
+- **Mainline only**: the pointer accepts only a beta whose tagged commit is on `origin/main`. A beta cut from an off-main release pin stays available as its immutable prerelease but never moves the pointer.
+- **Leaving an off-main predecessor**: a pointer already on an off-main pin (#39464) moves only with a reviewed `--recovery-receipt <file>`. The JSON must equal `{"previous":{"tag","commit"},"next":{"tag","commit"},"off_main_files":[...]}` for this exact move, with the sorted paths the pin changed since it left `main`. Every other check still applies, and the next beta must be newer and contain the point where the pin left `main`. The release administrator reviews that diff and keeps the receipt with the release evidence. The publication workflow never supplies one.
 - **Android**: the same selection controls `GET /api/v1/app/android/latest`. Stable keeps the existing `apps/android/` cache; beta uses a separate `apps/android/beta/` signed-APK cache. This avoids a higher stable `versionCode` blocking a return to stable, or a beta APK masquerading as the stable offer. Package and signing-certificate checks remain mandatory. A beta without `android.json` never falls back to the stable APK. Android installation still asks the user; no device is silently upgraded.
 - **Publisher**: use a new immutable `vX.Y.Z-beta.N` tag and GitHub prerelease, not an existing stable tag or `beta-channel` as the version tag. Build with `RELEASE_CHANNEL=beta scripts/release/publish.sh` so `latest.json` declares the channel, and use the normal formal Android signing pipeline (`--version X.Y.Z-beta.N`). Only after those verified assets exist may the pointer publisher run. A Release marked stable is rejected for a beta tag.
 - **Apple**: TestFlight has its own signed beta build/review lifecycle. A GitHub prerelease does not make an iPhone or Watch beta available; report `VALID`, Internal availability and external Beta App Review separately. Formal stable and beta IPA/TestFlight identities are never inferred from a development IPA.
@@ -1339,8 +1347,8 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
    packages or writing history. A restart before the rename repeats the checks. After the rename, the installed build resumes
    the remaining work. If the watchdog or edge claimed the marker first, confirmation stops.
 
-   After confirmation cleanup, a local slot checks every 30 seconds for idle before [refreshing the replaced edge](hub-restart.md#blue-green-switching-the-hubs-edge-internalhubedge).
-   An offline computer can delay that refresh without holding up confirmation or node updates.
+   After confirmation cleanup, a local slot checks every 30 seconds whether it can [refresh the replaced edge](hub-restart.md#what-the-edges-replacement-waits-for).
+   A session that the refresh would cut delays it without holding up confirmation or node updates.
    This separate handoff never uses the earlier **Update Now** override. The replacement edge advertises its own controlled cutover protocol.
 
    **Finishing record**: `update/development/adopting.json` with `install_complete: true` and either no `controlled_attempt` or one

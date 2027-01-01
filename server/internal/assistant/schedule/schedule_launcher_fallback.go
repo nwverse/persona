@@ -183,7 +183,7 @@ func (c *Component) fallbackRerun(ctx context.Context, h LauncherFallbackHost, t
 	rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, ok := c.RetryStillDue(rctx, t.ID, run)
 	cancel()
-	if !ok || c.host.IsStopping() {
+	if !ok || c.isStopping() {
 		return true // the owner acted on the task meanwhile: nothing more runs for this failure
 	}
 	next := list[i]

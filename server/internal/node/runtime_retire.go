@@ -91,7 +91,7 @@ func (n *Node) checkRetireRuntimeIdle(ctx context.Context, id string) error {
 	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
 		return sessionexec.Refusal(termflow.NotRetirable, "still starting", nil)
 	}
-	if n.activeAskTable().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) {
+	if n.flow.Asks().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) {
 		return sessionexec.Refusal(termflow.NotRetirable, "session has pending interaction or input", nil)
 	}
 	return nil

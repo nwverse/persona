@@ -242,7 +242,7 @@ pub fn project(input: &Input) -> Result<impl Serialize, &'static str> {
             let mut seen = BTreeSet::new();
             for hub in hubs {
                 let id = hub.id.as_str();
-                if id.trim().is_empty() || id.chars().any(char::is_control) || !seen.insert(id) {
+                if id.trim().is_empty() || id.chars().any(char::is_control) || (hubs.len() > 1 && !seen.insert(id)) {
                     return Err("deep_links: invalid hub inventory");
                 }
             }

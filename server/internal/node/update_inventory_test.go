@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -26,8 +27,7 @@ func updateInventoryFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarg
 	close(n.stateReady)
 	n.runtimes = newRuntimeDir()
 	n.configured()
-	off := false
-	n.eng.botmux = &off
+	n.eng.botmux.Choose(false, false)
 	n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
 	return n, nodeclient.UpdateInventoryTarget{Manager: "m-fixture", Main: remoteRaw, Machine: n.machineID, MachineUID: n.uid, AuthorityRevision: strings.Repeat("a", 64)}
 }
@@ -48,7 +48,7 @@ func TestUpdateInventoryReadsThisNodesOwners(t *testing.T) {
 		"runtime":          func(n *Node) { n.runtimes.Open(runtimeowner.OpenConn{}) },
 		"no runtimes":      func(n *Node) { n.runtimes = nil },
 		"no hosts":         func(n *Node) { n.hosts = nil },
-		"host choice":      func(n *Node) { n.eng.botmux = nil },
+		"host choice":      func(n *Node) { n.eng.botmux = scan.BotmuxChoice{} },
 		"host fails": func(n *Node) {
 			n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}, snapshotErr: errors.New("unavailable")})
 		},

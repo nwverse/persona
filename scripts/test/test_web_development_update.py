@@ -210,14 +210,40 @@ if program == 'npm' and args == ['run', 'build:development'] and pathlib.Path.cw
     pathlib.Path('dist').mkdir(); pathlib.Path('dist/index.html').write_text('fixture web')
 if program == 'node':
     if any(arg.endswith('typecheck.mjs') for arg in args):
+        role = 'typecheck'
+    elif any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+        role = 'vite'
+    else:
+        role = None
+    overlap_dir = os.environ.get('FIXTURE_OVERLAP_DIR')
+    directory = pathlib.Path(overlap_dir) if role and overlap_dir else None
+    started = time.monotonic() if directory is not None else None
+    if directory is not None:
+        # Rendezvous at entry: the peer only needs its marker, which is written before any work, so a serial run
+        # deadlocks here and fails instead of relying on wall-clock thresholds (#52574).
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / (role + '.ready')).write_text(str(os.getpid()), encoding='utf-8')
+        peer = 'vite' if role == 'typecheck' else 'typecheck'
+        deadline = time.monotonic() + 20
+        peer_ready = directory / (peer + '.ready')
+        while time.monotonic() < deadline and not peer_ready.exists():
+            time.sleep(0.01)
+        if not peer_ready.exists():
+            raise SystemExit(role + ' never observed ' + peer + ' running')
+    if role == 'typecheck':
         subprocess.check_call([sys.executable, '../scripts/privacy_check.py'])
         if os.environ.get('FIXTURE_TYPECHECK_SLEEP'):
             time.sleep(float(os.environ['FIXTURE_TYPECHECK_SLEEP']))
-    if any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+    if role == 'vite':
         pathlib.Path('dist').mkdir(exist_ok=True)
-        pathlib.Path('dist/index.html').write_text('fixture web')
+        pathlib.Path('dist/index.html').write_text('fixture web', encoding='utf-8')
         if os.environ.get('FIXTURE_VITE_SLEEP'):
             time.sleep(float(os.environ['FIXTURE_VITE_SLEEP']))
+    if directory is not None:
+        with open(directory / 'timings.jsonl', 'a', encoding='utf-8') as log:
+            log.write(json.dumps({'role': role, 'started': started,
+                                  'rendezvous': time.monotonic(),
+                                  'finished': time.monotonic()}) + '\\n')
     if os.environ.get('FIXTURE_NODE_SLEEP'):
         time.sleep(float(os.environ['FIXTURE_NODE_SLEEP']))
 if program == 'go' and args[0] == 'build':
@@ -503,11 +529,10 @@ if args == ['tool', 'dist', 'list']:
                 self.error = error
                 self.failed.set()
 
-        started = time.monotonic()
         with patch.object(webdev, "run_timed", side_effect=fake_run):
             webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=True)
+        # The lock-protected peak concurrency is the deterministic overlap proof; no wall-clock bound.
         self.assertGreaterEqual(max_active, 2)
-        self.assertLess(time.monotonic() - started, 0.5)
 
     def test_early_go_waits_for_web_on_low_memory(self):
         root = self.root / "pool-low-memory"
@@ -623,15 +648,29 @@ if args == ['tool', 'dist', 'list']:
         work = self.root / "web-parallel"
         work.mkdir()
         commit = self.git("rev-parse", "HEAD")
-        started = time.monotonic()
+        overlap_dir = self.root / "overlap"
         with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
                 patch.dict(os.environ, {
-                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1"}):
+                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1",
+                    "FIXTURE_OVERLAP_DIR": str(overlap_dir)}):
             webdev.build({
                 "platforms": [], "work": str(work), "candidate": {"commit": commit},
                 "version": "web-dev-fixture", "build": 202611130001, "platform": "linux-amd64",
             }, webdev.Progress("building"))
-        self.assertLess(time.monotonic() - started, 1.8)
+        # The fixture processes rendezvous through their ready markers and record monotonic intervals.
+        # Both markers and the overlapping intervals prove real concurrency without a wall-clock total.
+        records = {}
+        for line in (overlap_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            records[record["role"]] = record
+        self.assertEqual(set(records), {"typecheck", "vite"})
+        typecheck = records["typecheck"]
+        vite = records["vite"]
+        self.assertLess(max(typecheck["started"], vite["started"]),
+                        min(typecheck["finished"], vite["finished"]),
+                        "typecheck and vite ran sequentially, not concurrently")
+        self.assertTrue((overlap_dir / "typecheck.ready").is_file())
+        self.assertTrue((overlap_dir / "vite.ready").is_file())
 
     def test_process_registry_terminates_child_group(self):
         process = subprocess.Popen(
@@ -1334,6 +1373,8 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
+            "assistant/tmp/clone/.git/objects/pack/tmp_pack_fixture",
+            "assistant-m-a1b2c3/tmp/clone/file",
             "extensions/cache/packages/cached", "extensions/run/worker/state",
             "extensions/demo/checkpoints/stage1-snapshot.json.gz",
             "managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz",
@@ -1360,6 +1401,9 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
         (runtime / "extensions/demo/checkpoints/state.json").write_text("rollback")
         (runtime / "managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz.old").touch()
         (runtime / "uploads/image").write_text("stored upload")
+        # Only the tmp subtrees leave the two Assistant workspaces; their state stays archived.
+        (runtime / "assistant/workspace-state.json").write_text("assistant state")
+        (runtime / "assistant-m-a1b2c3/workspace-state.json").write_text("manager state")
         # External host-tool symlinks inside extensions/machine-tools/ (and legacy/manager variants)
         # must be pruned without failing archive symlink containment validation, while downloaded
         # tools under extensions/tools/ (including names starting with "machine-") remain archived.
@@ -1397,6 +1441,11 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
         self.assertEqual(manifest["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
         self.assertIn("web/", manifest["backup_scope"]["runtime_paths"])
         self.assertIn("task-workspaces/", manifest["backup_scope"]["runtime_exclusions"])
+        self.assertIn("assistant/tmp/", manifest["backup_scope"]["runtime_exclusions"])
+        self.assertIn(
+            "assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/",
+            manifest["backup_scope"]["runtime_exclusions"],
+        )
         self.assertIn("finished-terminal-tails/", manifest["backup_scope"]["runtime_exclusions"])
         self.assertIn(".search/", manifest["backup_scope"]["knowledge_exclusions"])
         self.assertIn("outbound_compose.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
@@ -1407,6 +1456,8 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             self.assertEqual(archive.extractfile("root-0/extensions/demo/checkpoints/state.json").read(), b"rollback")
             self.assertIn("root-0/managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz.old", names)
             self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")
+            self.assertEqual(archive.extractfile("root-0/assistant/workspace-state.json").read(), b"assistant state")
+            self.assertEqual(archive.extractfile("root-0/assistant-m-a1b2c3/workspace-state.json").read(), b"manager state")
             self.assertEqual(
                 archive.extractfile("root-0/extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision").read(),
                 b"downloaded tool",
@@ -1432,7 +1483,9 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
                  "docker/unrelated/state", "data/.search/index", "uploads/terminal/paste",
                  "data/outbound_compose.jsonl", "data/outbound_compose.jsonl.1",
                  "data/outbound_doc_writes.jsonl", "data/outbound_doc_writes.jsonl.1",
-                 "data/recordings/meeting/attachments/audio/segment", "tls/hub.key")
+                 "data/recordings/meeting/attachments/audio/segment", "tls/hub.key",
+                 "assistant/workspace-state.json", "assistant/tmp/repo/HEAD",
+                 "assistant-m-a1b2c3/workspace-state.json", "assistant-m-a1b2c3/tmp/repo/HEAD")
         for name in files:
             file = runtime / name
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -1468,7 +1521,7 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             self.assertEqual(root["hub.json"]["purpose_key"], "hub_config")
             self.assertTrue(root["Hub database"]["included"])
             self.assertTrue(any(e["kind"] == "program" for e in root.values()))
-            for name in ("data", "extensions", "uploads", "docker"):
+            for name in ("data", "extensions", "uploads", "docker", "assistant"):
                 self.assertTrue(root[name]["included"])
                 self.assertTrue(root[name]["has_nested_exclusions"])
                 self.assertNotIn("size", root[name])
@@ -1476,6 +1529,16 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             self.assertEqual(root["task-workspaces"]["purpose_key"], "task_workspaces")
             self.assertEqual(root["new-workspace"]["purpose_key"], "undeclared")
             self.assertIn("excluded", root["new-workspace"]["purpose"])
+
+            assistant = browse("assistant")[1]
+            self.assertTrue(assistant["workspace-state.json"]["included"])
+            self.assertFalse(assistant["tmp"]["included"])
+            self.assertEqual(assistant["tmp"]["purpose_key"], "assistant_tmp")
+            self.assertTrue(assistant["tmp"]["has_children"])
+            manager_assistant = browse("assistant-m-a1b2c3")[1]
+            self.assertTrue(manager_assistant["workspace-state.json"]["included"])
+            self.assertFalse(manager_assistant["tmp"]["included"])
+            self.assertEqual(manager_assistant["tmp"]["purpose_key"], "manager_assistant_tmp")
 
             _, extensions = browse("extensions")
             self.assertEqual(set(extensions), {"cache", "installed", "machine-tools"})
@@ -1917,6 +1980,51 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
         (snapshot/"program-personad.gz").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "checksum"):
             webdev.prepare_backup(dict(request, work=str(work), backup_id=snapshot.name))
+
+    def test_assistant_tmp_is_excluded_and_restore_keeps_live_tmp(self):
+        request = self.history_fixture()
+        request.update(from_version="web-dev-old", from_commit="b"*40, from_build=202611120001,
+                       from_updated_at="2026-11-12T10:00:00Z", platform="linux-amd64")
+        runtime = Path(request["runtime"])
+        kept = {
+            "assistant/AGENTS.md": b"assistant instructions",
+            "assistant-m-a1b2c3/AGENTS.md": b"manager instructions",
+        }
+        live_tmp = {
+            "assistant/tmp/clone/repo/.git/HEAD": b"temporary clone",
+            "assistant-m-a1b2c3/tmp/clone/file": b"manager temporary clone",
+        }
+        for name, content in {**kept, **live_tmp}.items():
+            path = runtime / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        receipt = webdev.snapshot(request)
+        snapshot = runtime / "update/development-backups" / receipt["id"]
+        webdev.verify(snapshot)
+        with tarfile.open(snapshot / "files.tar.gz") as archive:
+            names = set(archive.getnames())
+            for name, content in kept.items():
+                self.assertEqual(archive.extractfile("root-0/" + name).read(), content)
+            for name in live_tmp:
+                self.assertNotIn("root-0/" + name, names)
+        # Archiving never removes live temporary files.
+        for name, content in live_tmp.items():
+            self.assertEqual((runtime / name).read_bytes(), content)
+        # Preparing the update restore stages programs only and leaves runtime state untouched.
+        work = self.root / "prepare"
+        work.mkdir()
+        staged = webdev.prepare_backup(dict(request, work=str(work), backup_id=receipt["id"], candidate=None))
+        self.assertEqual(staged["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
+        for name, content in live_tmp.items():
+            self.assertEqual((runtime / name).read_bytes(), content)
+        # Offline history extraction writes only archived members and never creates the tmp trees.
+        destination = self.root / "restored"
+        webdev.extract_history(snapshot, destination)
+        restored = destination / "root-0"
+        for name, content in kept.items():
+            self.assertEqual((restored / name).read_bytes(), content)
+        for name in live_tmp:
+            self.assertFalse((restored / name).exists())
 
     def test_stale_staging_is_removed_only_under_lock_without_recovery_marker(self):
         request = self.history_fixture()

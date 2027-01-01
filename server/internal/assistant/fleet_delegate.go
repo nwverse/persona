@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -53,7 +54,7 @@ func (s *Service) delegable(ix proto.Interaction) (forget func()) {
 	if s.delegatePolicyBlocked(ctx, ix, sessionPtr) {
 		return nil
 	}
-	if (ix.ToolName == "ask_user" || hasSession && c.Assistant) && !delegateRulesConfigured(hello) {
+	if (toolcaps.ForQuestion(ix.ToolName).Ask() || hasSession && c.Assistant) && !delegateRulesConfigured(hello) {
 		return nil
 	}
 	forget, ok := s.claimDelegate(ctx, ix)

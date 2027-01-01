@@ -7,6 +7,7 @@ import { AGENT_EMBED_MAX_HEIGHT_WIDE, GSTATIC_TAILWIND_URL } from "../lib/agent-
 import { clearAgentEmbedPathApprovals } from "../lib/agent-embed-trust";
 import { closePanel, getPanel } from "../lib/panel";
 import { resetPathPresence } from "../lib/path-presence";
+import { applyMachine, getState } from "../lib/store";
 import { AgentEmbed, AGENT_EMBED_SANDBOX } from "./AgentEmbed";
 import { Markdown } from "./Markdown";
 import { forgetMarkdown } from "./markdown-cache";
@@ -58,6 +59,7 @@ beforeEach(async () => {
   resetPathPresence();
   forgetMarkdown();
   closePanel();
+  Object.assign(getState(), { machines: [] });
   setToken("tok-embed-test");
   await import("./AgentEmbed");
   host = document.createElement("div");
@@ -70,6 +72,7 @@ afterEach(() => {
   closePanel();
   act(() => root.unmount());
   host.remove();
+  Object.assign(getState(), { machines: [] });
   clearAgentEmbedPathApprovals();
   localStorage.clear();
   resetPathPresence();
@@ -793,6 +796,105 @@ describe("Markdown <agent-embed> integration", () => {
     for (const u of siblingRequests) {
       expect(u).toContain(`within=${encodeURIComponent("/Users/alice/.persona/assistant/reports")}`);
     }
+  });
+
+  it("includes conversation cwd in htmlReadScope for subfolder reports and re-inlines when cwd or machineHome changes", async () => {
+    const OrigBlob = globalThis.Blob;
+    class JsdomTextBlob extends OrigBlob {
+      override text(): Promise<string> {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? ""));
+          reader.onerror = () => reject(reader.error ?? new Error("blob read failed"));
+          reader.readAsText(this, "utf-8");
+        });
+      }
+    }
+    vi.stubGlobal("Blob", JsdomTextBlob);
+    Object.assign(getState(), {
+      machines: [{ id: "m1", name: "Mac", online: true, home: "/Users/alice" }],
+    });
+
+    const reportPath = "/Users/alice/repo/reports/report.html";
+    const html = [
+      "<!DOCTYPE html><html><head>",
+      '<link rel="stylesheet" href="../css/x.css">',
+      "</head><body>",
+      '<img src="../assets/logo.png" alt="Logo">',
+      '<img src="../../outside.png" alt="Outside">',
+      '<img src="../.secret/key.png" alt="Hidden">',
+      "</body></html>",
+    ].join("");
+    const requestedUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("report.html")) return makeHtmlResponse(html);
+      if (url.includes("css%2Fx.css")) return makeHtmlResponse("h1{color:teal}", 200, "text/css");
+      if (url.includes("assets%2Flogo.png")) return makeHtmlResponse("LOGOPNG", 200, "image/png");
+      return makeHtmlResponse("not found", 404, "text/plain");
+    });
+
+    // Render through Markdown to verify cwd is forwarded from Markdown -> AgentEmbed -> htmlReadScope.
+    const md = `<agent-embed src="file://${reportPath}"></agent-embed>`;
+    await act(async () => {
+      root.render(<Markdown text={md} mid="m1" cwd="/Users/alice/other-repo" />);
+    });
+    await settle();
+
+    // Approve the untrusted project report path once.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-agent-embed-load]")?.click();
+    });
+    await settle();
+
+    // Under a different conversation cwd, ../css/x.css and ../assets/logo.png lie outside both roots.
+    const firstSrcDoc = host.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+    expect(firstSrcDoc).not.toContain("h1{color:teal}");
+    expect(firstSrcDoc).not.toContain("data:image/png;base64,");
+    expect(requestedUrls.some((u) => u.includes("css%2Fx.css"))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes("assets%2Flogo.png"))).toBe(false);
+
+    // Switching conversation cwd to the report's project root re-runs inlining and allows sibling assets inside cwd.
+    requestedUrls.length = 0;
+    await act(async () => {
+      root.render(<Markdown text={md} mid="m1" cwd="/Users/alice/repo" />);
+    });
+    await settle();
+
+    const secondSrcDoc = host.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+    expect(secondSrcDoc).toContain("h1{color:teal}");
+    expect(secondSrcDoc).toContain("data:image/png;base64,");
+    // Parent traversal outside cwd and hidden directories inside cwd remain blocked.
+    expect(requestedUrls.some((u) => u.includes("outside.png"))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes(".secret"))).toBe(false);
+
+    const siblingRequests = requestedUrls.filter((u) => !u.includes("report.html"));
+    expect(siblingRequests).toHaveLength(2);
+    const expectedWithin = `&within=${encodeURIComponent("/Users/alice/repo/reports")}&within=${encodeURIComponent("/Users/alice/repo")}`;
+    for (const u of siblingRequests) {
+      expect(u).toContain(expectedWithin);
+    }
+
+    // Also verify late-arriving machineHome triggers re-inlining for absolute paths when cwd becomes active.
+    Object.assign(getState(), {
+      machines: [{ id: "m1", name: "Mac", online: true }],
+    });
+    requestedUrls.length = 0;
+    await act(async () => {
+      root.render(<AgentEmbed mid="m1" cwd="/Users/alice/repo" path={reportPath} />);
+    });
+    await settle();
+    expect(requestedUrls.some((u) => u.includes("css%2Fx.css"))).toBe(false);
+
+    requestedUrls.length = 0;
+    await act(async () => {
+      applyMachine({ id: "m1", name: "Mac", online: true, home: "/Users/alice" });
+    });
+    await settle();
+    const afterHomeSrcDoc = host.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+    expect(afterHomeSrcDoc).toContain("h1{color:teal}");
+    expect(requestedUrls.some((u) => u.includes("css%2Fx.css") && u.includes(expectedWithin))).toBe(true);
   });
 
   it("falls back to reading sibling assets without within when an older node responds 409 node_outdated", async () => {

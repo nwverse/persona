@@ -81,11 +81,11 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	workThread := "22222222-2222-4222-8222-222222222222"
 	ephemeralRollout, workRollout := codexapptest.SeedDirectoryScan(t, defaultCodex, ephemeral, workCodex, ephemeralThread, workThread)
 
+	t.Setenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES", "1")
 	n, err := New("test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.allowTempCodexHomes = true
 	n.bin = "/usr/local/bin/personad"
 	setProcesses(n, func() []codexdiscovery.Process {
 		return []codexdiscovery.Process{
@@ -244,11 +244,11 @@ func TestBlockingCodexDirsReportsTheInventoryAtOnce(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	ephemeral := filepath.Join(home, "multica_workspaces_abc", "ws1", "issue-42", "codex-home")
 	workCodex := filepath.Join(home, ".codex-work")
+	t.Setenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES", "1")
 	n, err := New("test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.allowTempCodexHomes = true
 	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	var reported []proto.CodexConfig
 	fixtureReport(n, func(cfg proto.CodexConfig) { reported = append(reported, cfg) })

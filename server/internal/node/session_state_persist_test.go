@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -80,7 +81,7 @@ func TestBindingAndScanCommitBeforeUnlock(t *testing.T) {
 				close(checked)
 			})
 		})
-		n.bindPaneSeen("w1:p1", sidA, time.Now)
+		n.BindPaneSeen("w1:p1", sidA, time.Now)
 		awaitState(t, checked, "binding did not persist")
 	})
 	t.Run("scan commit", func(t *testing.T) {
@@ -475,14 +476,14 @@ func TestARecordKeepsThePaneItsSessionLeft(t *testing.T) {
 	pane := herdr.QualifyID("work", "w1:p1")
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: home, RuntimeAssistant: true})
 	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "claude", Cwd: home})
-	n.bindPaneSeen(pane, sidA, time.Now) // the user took the assistant's conversation into a terminal
+	n.BindPaneSeen(pane, sidA, time.Now) // the user took the assistant's conversation into a terminal
 	recordtest.Edit(n.state, sidA, func(v *recordtest.Row) bool { v.PersonaTab = true; return true })
-	n.bindPaneSeen(pane, sidB, time.Now)
+	n.BindPaneSeen(pane, sidB, time.Now)
 	n.reclaimer().MoveTab(t.Context(), n.hosts.Get(host.Herdr).(*herdrHost), pane, sidA, sidB)
 	if st, _ := recordtest.Get(n.state, sidB); !st.PersonaTab {
 		t.Error("the tab's mark did not go on to the session that has it now")
 	}
-	n.herdrBlocked.SetNames([]string{"work"})
+	n.setBlockedHerdrSessions([]string{"work"})
 	if !n.herdrSessionIDBlocked(sidA) || n.isAssistantSession(sidA) {
 		t.Errorf("blocked %v, an assistant's %v", n.herdrSessionIDBlocked(sidA), n.isAssistantSession(sidA))
 	}
@@ -511,14 +512,14 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 				pane, id := rapid.SampledFrom([]string{"w1:p1", "w1:p2"}).Draw(t, "pane"), rapid.SampledFrom(sessions).Draw(t, "session")
 				switch op := rapid.SampledFrom([]string{"bind", "scan", "scan a start", "write"}).Draw(t, "op"); {
 				case op == "bind":
-					both.Go(func() { n.bindPaneSeen(pane, id, clock) })
+					both.Go(func() { n.BindPaneSeen(pane, id, clock) })
 				case op == "write" && len(late) > 0:
 					i := rapid.IntRange(0, len(late)-1).Draw(t, "which")
 					both.Go(late[i].do)
 					late = slices.Delete(late, i, i+1)
 				case op != "write":
 					both.Wait() // what it finds is of now
-					n.panes.ReleaseIf(n.paneGrants(), n.panes.View().PaneOf(id, ""), id)
+					n.panes.ReleaseIf(readonlyreport.NewPaneGrants(&n.reportGrants), n.panes.View().PaneOf(id, ""), id)
 					start := ""
 					matchedAtScan := false
 					if op == "scan a start" {
@@ -532,8 +533,8 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 					}
 					left := relabelPane(n, pane, id)
 					late = append(late, write{pane, id, func() {
-						if start == "" || !n.state.TransferPaneStart(id, pane, start, matchedAtScan, clock, n.observePlacement, left) {
-							n.state.RecordPaneMove(id, pane, clock, n.observePlacement, left)
+						if start == "" || !n.state.TransferPaneStart(id, pane, start, matchedAtScan, clock, n.bindings().Observe, left) {
+							n.state.RecordPaneMove(id, pane, clock, n.bindings().Observe, left)
 						}
 					}})
 				}
@@ -558,7 +559,7 @@ func TestRestartRestoresTheBindings(t *testing.T) {
 				} else if v.Pane != pane || !reflect.DeepEqual(sent[id], v) || hub.Panes()[pane] != id {
 					t.Fatalf("%s runs %s: recorded in %q, sent %q, restored %s", pane, id, v.Pane, sent[id].Pane, hub.Panes()[pane])
 				}
-				n.bindPaneSeen(pane, id, time.Now)
+				n.BindPaneSeen(pane, id, time.Now)
 			}
 		}
 	})
@@ -593,8 +594,8 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 			defer n.mu.Unlock()
 			left := n.panes.View().Session(pane)
 			plan := seedPlan(n, map[string]host.Agent{real: {PaneID: pane}}, map[string]bool{}).WithRelabel(pane, real).WithAlias(fallback, panes.NewAlias(real, pane))
-			n.panes.CommitScan(seedGrants{n.paneGrants()}, plan)
-			late = func() { n.state.TransferPaneStart(real, pane, fallback, false, time.Now, n.observePlacement, left) }
+			n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, plan)
+			late = func() { n.state.TransferPaneStart(real, pane, fallback, false, time.Now, n.bindings().Observe, left) }
 		}
 		asked := &proto.Session{SessionID: fallback}
 		writes := []func(){
@@ -649,14 +650,14 @@ func TestRestartRestoresTheLastBinding(t *testing.T) {
 	recordtest.Set(n.state, sidA, recordtest.Row{Pane: "w1:p1", StartedAt: now.Add(-2 * time.Hour), RanAt: now.Add(-time.Minute).Unix()})
 	recordtest.Set(n.state, sidB, recordtest.Row{Pane: "w1:p1", StartedAt: now.Add(-3 * time.Hour), RanAt: now.Add(-time.Hour).Unix()})
 	recordtest.Set(n.state, sidC, recordtest.Row{})
-	n.bindPaneSeen("w1:p1", sidC, func() time.Time { return time.Time{} })
+	n.BindPaneSeen("w1:p1", sidC, func() time.Time { return time.Time{} })
 	n.processes.Register(sidC, "", testProc(agentexec.ProcessStart{ID: sidC}))
-	n.state.RecordPaneMove(sidC, "w1:p1", time.Now, n.observePlacement)
-	if n.bindPaneSeen("w1:p2", sidC, time.Now); recordtest.Of(n.state, sidC).RanAt != 0 {
+	n.state.RecordPaneMove(sidC, "w1:p1", time.Now, n.bindings().Observe)
+	if n.BindPaneSeen("w1:p2", sidC, time.Now); recordtest.Of(n.state, sidC).RanAt != 0 {
 		t.Fatalf("recorded as run at %d", recordtest.Of(n.state, sidC).RanAt)
 	}
 	for _, id := range []string{sidB, sidA} {
-		n.bindPaneSeen("w1:p1", id, time.Now)
+		n.BindPaneSeen("w1:p1", id, time.Now)
 		for range 20 { // a map's order
 			if got := n.state.Panes()["w1:p1"]; got != id {
 				t.Fatalf("restored %s, want %s, bound last", got, id)
@@ -672,9 +673,9 @@ func TestBindsOfOneSessionAreRecordedInTheirOrder(t *testing.T) {
 	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "claude", Cwd: f.cwd})
 	f.h.mu.Lock() // the bind stops here, at the old session's Orca mark
 	first := make(chan struct{})
-	go func() { n.bindPaneSeen(f.owner.Pane, sidB, time.Now); close(first) }()
+	go func() { n.BindPaneSeen(f.owner.Pane, sidB, time.Now); close(first) }()
 	waitFor(t, "the first binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.View().Session(f.owner.Pane) == sidB })
-	n.bindPaneSeen("w1:p9", sidB, time.Now)
+	n.BindPaneSeen("w1:p9", sidB, time.Now)
 	f.h.mu.Unlock()
 	<-first
 	if st, _ := recordtest.Get(n.state, sidB); st.Pane != "w1:p9" || n.panes.View().Session("w1:p9") != sidB {
@@ -689,8 +690,8 @@ func TestANewTabForgetsABindingUnderWay(t *testing.T) {
 	n := &Node{state: newRecords()}
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude"})
 	var forgotten chan struct{}
-	n.bindPaneSeen(pane, sidA, func() time.Time { // bound, its record not written yet
-		forgotten = crossing(func() { n.forgetPane(pane) })
+	n.BindPaneSeen(pane, sidA, func() time.Time { // bound, its record not written yet
+		forgotten = crossing(func() { n.bindings().Forget(pane) })
 		return time.Now()
 	})
 	<-forgotten

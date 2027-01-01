@@ -543,11 +543,6 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 	return s.dedupeAssistantConversations(here, list), here.Main
 }
 
-// ListScopeIncludes lets the schedule host share the conversation tool's scope validation.
-func (scheduleHost) ListScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
-	return spaceprofileadapt.CheckListScope(scope, raw) == nil
-}
-
 func (s *Service) resolveListScopeJSON(ctx context.Context, self string, raw json.RawMessage) (string, spaceprofile.ListScope, error) {
 	callerSpace, _ := s.knownSpace(ctx, self)
 	resolved, f := kitoutcome.Unpack(spaceprofileadapt.ResolveListScopeJSON(callerSpace, string(raw)))

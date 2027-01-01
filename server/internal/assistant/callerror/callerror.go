@@ -102,7 +102,7 @@ func WithStartupDelivery(err error) error {
 		}
 	}
 	switch code {
-	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
+	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, assistantwire.CodeCodexHomeMismatch, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
 		if data["delivered"] != nil {
 			return err
 		}

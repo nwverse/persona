@@ -5,7 +5,6 @@ package node
 import (
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -72,7 +72,7 @@ func TestSessionClearClaude(t *testing.T) {
 		if c.Method == "pane.process_info" && token == "" && len(drove(f)) > 0 { // it quit, and another session's hook took the pane
 			token = bindReadonlyReport(t, n, clearPaneID, sidC)
 		} else if c.Method == "pane.send_input" && token != "" && bound == "" {
-			bound, ended = boundTo(n, clearPaneID), !n.readonlyReports.Make().Has(token)
+			bound, ended = boundTo(n, clearPaneID), !n.reportGrants.Make().Has(token)
 		}
 	})
 
@@ -310,7 +310,7 @@ func TestSessionClearRollback(t *testing.T) {
 		n, f, _, cwd := clearCodexNode(t)
 		waiting := agentOf("codex", "", proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, "")
 		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
-		n.forgetPane(clearPaneID)
+		n.bindings().Forget(clearPaneID)
 		id := n.openCodexWait(t.Context(), clearPaneID, cwd, "codex", "", modelExecution{}, time.Now(), "").SessionID
 		old := n.panes.View().WaitByID(id)
 		secondStart(f, waiting)
@@ -323,8 +323,8 @@ func TestSessionClearRollback(t *testing.T) {
 			n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{old}, false)
 		}
 		st, _ := recordtest.Get(n.state, id)
-		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.readonlyReports.Make().Has(token) || st.Pane != clearPaneID {
-			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.readonlyReports.Make().Has(token), st.Pane)
+		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.reportGrants.Make().Has(token) || st.Pane != clearPaneID {
+			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.reportGrants.Make().Has(token), st.Pane)
 		}
 		n.mu.Lock()
 		n.panes = boundPanes(n.state.Panes()) // a restart

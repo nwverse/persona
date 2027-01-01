@@ -5,8 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,6 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -495,7 +497,7 @@ func TestAgyHoldResumeEnsuresAgyHooks(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	f.reply("pane.report_agent", map[string]any{})
 	file := n.agyHooksFile()
-	n.holdResume(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), "w1:p2", "agy-w1-p2", claudeLaunch{Agent: agyAgent, Launcher: agyAgent})
+	n.holdResume(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), "w1:p2", "agy-w1-p2", termherdr.Launch{Agent: agyAgent, Launcher: agyAgent})
 	if st, _ := agyHooksState(file, mustWanted(t, n)); st != "installed" {
 		t.Fatalf("agy-hooks state after holdResume = %q, want installed", st)
 	}
@@ -600,7 +602,9 @@ func TestAgyHookSubagentPreservesParentReport(t *testing.T) {
 		defer n.mu.Unlock()
 		return n.panes.View().AgyReport("w1:p1")
 	}
-	clearReport := func() { n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(n.paneGrants(), "w1:p1", "")...) }
+	clearReport := func() {
+		n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), "w1:p1", "")...)
+	}
 	send(nodeclient.AgyReport{Event: "PreInvocation", Conversation: parentID, PromptDigest: "d-main", InvocationSteps: 12, LoopbackAddr: "127.0.0.1:43210", PID: 1001})
 	for _, ev := range []string{"PreInvocation", "PostToolUse", "Stop"} {
 		got := send(nodeclient.AgyReport{Event: ev, Conversation: subA, PromptDigest: "d-sub", Settled: true, LoopbackAddr: "127.0.0.1:54321", PID: 2002})
@@ -699,7 +703,7 @@ func TestAgyToolsAreNotLetInByTheHostsBeforeASwitch(t *testing.T) {
 		deps.Starting = func(string) bool { // the first thing asked
 			if switched {
 				n.mu.Lock()
-				n.panes.SwitchHosts(seedGrants{n.paneGrants()})
+				n.panes.SwitchHosts(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)})
 				n.mu.Unlock()
 			}
 			return false

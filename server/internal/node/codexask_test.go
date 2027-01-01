@@ -798,6 +798,32 @@ func TestTerminalCodexAnswerChecksRolloutWhileScreenLooksIdle(t *testing.T) {
 	}
 }
 
+func TestCodexScreenAnswerPreservesLocalDraft(t *testing.T) {
+	node, terminal, _ := codexNode(t, proto.StatusBlocked)
+	panel := screenFixture(t, "codex-0.163.0-async-expanded-120.txt")
+	terminal.setScreen(cxPane, panel)
+	card := codexApprovalCapture(t, node, cxID, true, "", "")
+	answer := map[string]any{"session_id": cxID, "rev": card["dialog_rev"], "option": "4"}
+	for _, draft := range []string{"Local draft", "Other\n\n       second line"} {
+		terminal.reset()
+		terminal.setScreen(cxPane, strings.Replace(panel, "4. Other", "4. "+draft, 1))
+		_, err := request(t, node, "session.keys", answer)
+		if writes := terminal.trace("pane.send_keys", "pane.send_text"); refusalCode(err) != screen.InputDraft || len(writes) != 0 {
+			t.Errorf("draft %q: refusal %q, writes %v", draft, refusalCode(err), writes)
+		}
+	}
+	terminal.reset()
+	terminal.setScreen(cxPane, panel)
+	if _, err := request(t, node, "session.keys", answer); err != nil || len(terminal.trace("pane.send_keys")) != 1 {
+		t.Fatalf("empty editor: %v, keys %v", err, terminal.trace("pane.send_keys"))
+	}
+	terminal.setScreen(cxPane, "  Choose a main prompt?\n  › 1. Short\n    2. Long\n")
+	ordinary := codexApprovalCapture(t, node, cxID, true, "", "")
+	if _, err := request(t, node, "session.keys", map[string]any{"session_id": cxID, "rev": ordinary["dialog_rev"], "option": "1"}); err != nil {
+		t.Fatalf("independent dialog: %v", err)
+	}
+}
+
 func TestTerminalCodexNativeBusyAnswer(t *testing.T) {
 	for _, outcome := range []string{"confirmed", "inline code", "different code", "custom", "wrong question", "unknown pane", "lost receipt", "draft", "custom draft", "compaction", "multiple questions", "legacy manager", "native draft choice"} {
 		t.Run(outcome, func(t *testing.T) {

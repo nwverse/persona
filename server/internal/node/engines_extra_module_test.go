@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -214,7 +215,7 @@ func TestEnginesExtraDisabledDegradesCleanly(t *testing.T) {
 		byID[e.ID] = e
 	}
 	choice := proto.EngineChoice{Hosts: []string{proto.EngineHerdr, proto.EngineTern, proto.EngineRex}, Default: proto.EngineHerdr}
-	hs := engineHostsFor(choice, nil)
+	hs := engineDrivers.hosts(choice, nil)
 	if len(hs) != 1 || hs[0].Kind() != host.Herdr {
 		t.Fatalf("disabled hosts: %v, want only herdr", hs)
 	}
@@ -281,7 +282,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	}
 	seedLiveAgent(n, "tern", claudeIn("tern:11", "tern", proto.StatusWorking))
 	seedLiveAgent(n, "rex", claudeIn("rex:block:old", "rex", proto.StatusWorking))
-	for _, id := range []string{"herdr", "orca", "core", "tern", panePrefix + "rex:block:old"} {
+	for _, id := range []string{"herdr", "orca", "core", "tern", scan.PanePrefix + "rex:block:old"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
 		termContexts[id] = ctx
@@ -315,7 +316,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 		t.Errorf("off: agents %v, layouts=%d", n.panes.View().AgentsSnapshot(), len(maps.Collect(n.panes.View().Layouts())))
 	}
 	n.mu.Unlock()
-	for _, id := range []string{"tern", panePrefix + "rex:block:old"} {
+	for _, id := range []string{"tern", scan.PanePrefix + "rex:block:old"} {
 		if n.terms.Of(id) != nil || termContexts[id].Err() != context.Canceled {
 			t.Errorf("off: %s terminal stream survived", id)
 		}
@@ -338,7 +339,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 }
 
 func watchDriver(kind string) engineport.Driver {
-	return engineport.NewDriver(kind, func(engineLog) *watchStubHost { return newWatchHost(kind) },
+	return engineport.NewDriver(kind, func(func(string, ...any)) *watchStubHost { return newWatchHost(kind) },
 		func(context.Context) (bool, string) { return true, "test" })
 }
 
@@ -390,8 +391,8 @@ func TestEnginesExtraStaleHostRefreshDropped(t *testing.T) {
 	if err := n.refreshHosts(ctx, old); err != nil {
 		t.Fatalf("late refresh of the removed host = %v", err)
 	}
-	if err := n.refreshHostForPaneStrict(ctx, old, "tern:11"); !errors.Is(err, errHostGone) {
-		t.Fatalf("strict refresh of the removed host = %v, want errHostGone", err)
+	if err := n.refreshHostForPaneStrict(ctx, old, "tern:11"); !errors.Is(err, scan.ErrHostGone) {
+		t.Fatalf("strict refresh of the removed host = %v, want scan.ErrHostGone", err)
 	}
 	agents := n.panes.View().HostAnswered(host.Tern)
 	_, layout := n.panes.View().LayoutOf(host.Tern)
@@ -508,14 +509,14 @@ func TestEnginesExtraRuntimeAvailabilityReports(t *testing.T) {
 
 	n, _ := testNode(t)
 	events := hubEvents(t, n, proto.EventEnginesChanged)
-	n.engRep.extraKick = make(chan struct{}, 1)
+	n.engRep.Prepare()
 	core := proto.Engine{ID: proto.EngineHerdr, Name: proto.EngineNames[proto.EngineHerdr], Available: true, Version: "test"}
-	n.engRep.said([]proto.Engine{core, ternEngine(t.Context()), rexEngine(t.Context())})
+	n.engRep.Said([]proto.Engine{core, ternEngine(t.Context()), rexEngine(t.Context())})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		n.watchEngineReports(ctx)
+		n.engRep.Watch(ctx, n.peer, currentOrca, extraProbes)
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 
@@ -541,7 +542,7 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 	n.sessionListingPending.Store(true)
 	n.eng.name = proto.EngineTern
 	n.hosts = host.NewRegistry(&bareHost{kind: host.Tern})
-	n.terms.Set(panePrefix+"tern:11", newTestStream(func() {}, nil))
+	n.terms.Set(scan.PanePrefix+"tern:11", newTestStream(func() {}, nil))
 	seedHostAnswer(n, host.Herdr, 1, nil, nil)
 	seedHostAnswer(n, host.Tern, 1, nil, nil)
 	token := bindReadonlyReport(t, n, "tern:11", sidA)
@@ -576,9 +577,9 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 			return false
 		}
 		defer n.mu.Unlock()
-		return n.terms.Of(panePrefix+"tern:11") == nil
+		return n.terms.Of(scan.PanePrefix+"tern:11") == nil
 	})
-	if n.readonlyReports.Get().Has(token) {
+	if n.reportGrants.Get().Has(token) {
 		t.Fatal("the removed host's pane kept its grant")
 	}
 	if err := reader.Close(); err != nil {

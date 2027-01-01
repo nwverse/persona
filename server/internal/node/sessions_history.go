@@ -65,7 +65,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 	if err := n.state.Loaded(ctx); err != nil {
 		return historywire.Answer{}, err
 	}
-	linkedCursor := n.cursorPanes.LinkedIDs()
+	linkedCursor := n.cursor.LinkedPanes()
 	exclude := func(s *proto.Session) bool {
 		return linkedCursor[s.SessionID] || (ownedOnly && !n.startedByPersona(s)) || n.listBlockedIn(s.SessionID, s.Cwd, nil)
 	}
@@ -114,7 +114,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 	if wants(historySourceOmp) {
 		local(historySourceOmp, n.ompHistory(q, ownedOnly, runtimeHistoryIDs))
 	}
-	if wants(historySourceCursor) && n.cursor.on.Load() {
+	if wants(historySourceCursor) && n.cursor.HistoryEnabled() {
 		local(historySourceCursor, n.cursorHistory(q, ownedOnly, runtimeHistoryIDs))
 	}
 	ans := historyread.Answer(parts, sources, q.Limit)

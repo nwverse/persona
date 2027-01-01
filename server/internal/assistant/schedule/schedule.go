@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -663,11 +664,13 @@ type Schedule struct {
 	deletedBy map[string]taskDeletion
 	// LimitWait: tests' wait before retrying a run a usage limit stopped (nil: until the reset, limitRetryWait).
 	LimitWait func(reset, now time.Time) time.Duration `json:"-"`
-	// RetryWait, RecoveryWait: tests' delays before this schedule tries again a usage-limit retry it could not check
-	// (0: DelayedWaitRetryAt's 5 s), and a usage-limit retry or receipt recheck whose release or rearm failed (0:
-	// DelayedWaitRecoveryDelay). Per schedule: a package variable raced with the waits earlier tests left running.
+	// RetryWait, RecoveryWait, RunRetry: tests' delays before this schedule tries again a usage-limit retry it could not
+	// check (0: DelayedWaitRetryAt's 5 s), a usage-limit retry or receipt recheck whose release or rearm failed (0:
+	// DelayedWaitRecoveryDelay), and a failed run's automatic retry (0: RunRetryDelay). Per schedule: a package variable
+	// raced with the waits earlier tests left running.
 	RetryWait    time.Duration `json:"-"`
 	RecoveryWait time.Duration `json:"-"`
+	RunRetry     time.Duration `json:"-"`
 	// now: tests' clock override for scheduled-dispatch recovery (nil: time.Now).
 	now func() time.Time
 }
@@ -1713,7 +1716,7 @@ func (sc *Schedule) noteDeletionLocked(id, sessionID string, now time.Time) {
 }
 
 func (c *Component) scheduleSpaceVisible(ctx context.Context, caller string, scope spaceprofile.ListScope, task string) bool {
-	return c.host.ListScopeIncludes(scope, task) && !c.host.CrossSpaceDenied(ctx, caller, task)
+	return spaceprofileadapt.CheckListScope(scope, task) == nil && !c.host.CrossSpaceDenied(ctx, caller, task)
 }
 
 func (c *Component) DescribeSchedule(ctx context.Context, space string) string {
@@ -2390,7 +2393,7 @@ func (s *Component) askBriefingNotice(ctx context.Context, machine, self string,
 		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
 		ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
 		Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
-		CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
+		CreatedAt: askedAt, ExpiresAt: askedAt.Add(DefaultSettingCardWait),
 	})
 	return err == nil && answer.UserAllowed(), err
 }
@@ -2700,7 +2703,7 @@ func taskSpaceDisabled(host any, task Task) bool {
 var errTaskSpaceDisabled = errors.New("task space module is disabled")
 
 func (c *Component) RunDue(ctx context.Context, now time.Time) {
-	if ctx.Err() != nil || c.host.IsStopping() || schedulesPaused(ctx, c.host) {
+	if ctx.Err() != nil || c.isStopping() || schedulesPaused(ctx, c.host) {
 		return // before reading/planning due tasks: nothing is admitted, advanced, skipped or recorded
 	}
 	loc := c.host.Location(ctx)
@@ -2964,7 +2967,7 @@ func (c *Component) runTaskAttempt(t Task, due, now time.Time, manual, retried b
 	}
 	kernel := dispatchKernel{
 		state: &c.sched, verify: c.verifyDispatchLocked, executor: c,
-		stopped: c.host.IsStopping, logf: c.logf, retry: c.transientRetryPolicy(), jitter: c.transientJitterRand(),
+		stopped: c.isStopping, logf: c.logf, retry: c.transientRetryPolicy(), jitter: c.transientJitterRand(),
 	}
 	return kernel.run(t, due, now, manual, retried, initialAttempt, dispatch)
 }
@@ -2989,7 +2992,7 @@ func (s *Component) resumeOwn(ctx context.Context, machine, sid string, params m
 	if err := s.host.ValidateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
 		return err
 	}
-	s.host.ClearConversationOriginDevice(sid)
+	s.clearOriginDevice(sid)
 	if err := dispatch.check(ctx); err != nil {
 		return err
 	}
@@ -3178,7 +3181,7 @@ func (c *Component) stateWithoutManagerCards(machine, id string) (state string, 
 		d.State = ""
 	}
 	d.PendingInteractions = 0
-	d.State, _ = c.host.StateWithBackground(c.host.AgentState(d, d.SeenAt), d)
+	d.State, _ = fleetstate.StateWithBackground(fleetstate.AgentState(d, d.SeenAt), d)
 	return logicalrow.DeliveryState(&d), true
 }
 
@@ -3340,7 +3343,7 @@ func (c *Component) startScheduledRunTracked(run ScheduleRun, t Task, m *assista
 		c.briefing.Sent(sent, t)
 	}
 	if !t.PushesOnlyAsked() {
-		c.host.NoteReportTurn(run.SessionID) // its answer is pushed however quick it was (#3438)
+		c.noteReportTurn(run.SessionID) // its answer is pushed however quick it was (#3438)
 	}
 	run.Phase = assistantwire.ScheduleAccepted
 	if m == nil {
@@ -3555,7 +3558,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		if device, ok := c.host.Device(checkCtx, m.ID); !ok || !device.Online {
 			return nil
 		}
-		items, read := c.host.LastTurnItems(checkCtx, m.ID, run.SessionID)
+		items, read := c.lastTurnItems(checkCtx, m.ID, run.SessionID)
 		if !read || checkCtx.Err() != nil {
 			return nil
 		}
@@ -3694,7 +3697,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		if text != "" && run.Phase != "" {
 			// Never replay the schedule for an error belonging to a later input.
-			if items, read := c.host.LastTurnItems(ctx, m.ID, run.SessionID); read && len(items) > 0 && items[0].Role == "user" && items[0].Kind == proto.KindText && !matchesRun(items, run, t.StateRunKey) {
+			if items, read := c.lastTurnItems(ctx, m.ID, run.SessionID); read && len(items) > 0 && items[0].Role == "user" && items[0].Kind == proto.KindText && !matchesRun(items, run, t.StateRunKey) {
 				unconfirmed()
 				cancelVerify()
 				return
@@ -3715,7 +3718,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			// WaitTurnEndTracked also serves page refreshes and retains its historical weak-terminal exits. A scheduled
 			// run additionally needs this run's own terminal output before it can fail as no_output or commit success. Every
 			// weak exit (working-to-idle, NeedsYou and bounded unknown reads) stays open here until the hard watch deadline.
-			if items, read := c.host.LastTurnItems(ctx, m.ID, run.SessionID); read {
+			if items, read := c.lastTurnItems(ctx, m.ID, run.SessionID); read {
 				turnItems = items
 				_, turn := splitLastTurn(items)
 				_, body := t.promptParts()
@@ -3729,7 +3732,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 				run.emptyAnswer = true
 				// Its failure is pushed below. NoteAsked holds back the conversation's finished pushes for the next three
 				// minutes (notifyFinished), so the turn's own "Morning briefing · done" does not go out next to it.
-				c.host.NoteAsked(run.SessionID)
+				c.noteAsked(run.SessionID)
 			}
 		}
 		if text == "" {
@@ -3937,7 +3940,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		finishWatch()
 		c.host.Logf("task %s run %s transient failure (%d/%d), retrying in %s: %s",
 			t.ID, run.ID, nextAttempt, retryPolicy.watchMaxRetries, delay.Round(time.Second), text)
-		if c.sched.waitRetry(baseCtx, t.ID, delay, nil) != nil || c.host.IsStopping() {
+		if c.sched.waitRetry(baseCtx, t.ID, delay, nil) != nil || c.isStopping() {
 			return
 		}
 		if c.hasPendingTransientWake(m.ID, run.SessionID) {
@@ -3946,7 +3949,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		cur, ok := c.RetryStillDue(rctx, t.ID, run)
 		rcancel()
-		if !ok || c.host.IsStopping() {
+		if !ok || c.isStopping() {
 			return
 		}
 		c.sched.startInflight()
@@ -4070,10 +4073,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		c.host.Logf("task %s run %s: non-retryable or already-notified failure; skipping automatic retry", t.ID, run.ID)
 		return
 	}
-	delay := RunRetryDelay
-	if c.host.RunRetry() > 0 {
-		delay = c.host.RunRetry()
-	}
+	delay := c.runRetryDelay()
 	if c.sched.waitRetry(baseCtx, t.ID, delay, nil) != nil {
 		return
 	}
@@ -4086,7 +4086,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, ok := c.RetryStillDue(rctx, t.ID, run)
 	rcancel()
-	if !ok || c.host.IsStopping() {
+	if !ok || c.isStopping() {
 		return
 	}
 	c.sched.startInflight()
@@ -4821,7 +4821,7 @@ func (c *Component) ScheduleRoutes() {
 		}
 		t.SessionID, t.Push, t.Inbox, t.RunIf, t.Delivery = "", push, inbox, runIf, delivery
 		t.Facts = in.Facts
-		if hasPush && t.Push == PushEvery && c.host.OwnerFindingDropRequest(r) {
+		if hasPush && t.Push == PushEvery && requestrole.OwnPersonFullDevice(r) {
 			t.EveryRunNotice = true
 		}
 		t.InboxSource, t.InboxFolder = in.InboxSource, in.InboxFolder
@@ -4853,7 +4853,7 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Call(w, err)
 			return
 		}
-		if (t.EveryRunNotice || t.Facts) && c.host.OwnerFindingDropRequest(r) {
+		if (t.EveryRunNotice || t.Facts) && requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
 		if err := c.commitTaskExecutionEdit(r.Context(), nil, t, edit); err != nil {
@@ -4963,7 +4963,7 @@ func (c *Component) ScheduleRoutes() {
 		}
 		if has { // an app that does not know the field leaves it out: the task keeps its push
 			t.Push = push
-			t.EveryRunNotice = push == PushEvery && (t.EveryRunNotice || c.host.OwnerFindingDropRequest(r))
+			t.EveryRunNotice = push == PushEvery && (t.EveryRunNotice || requestrole.OwnPersonFullDevice(r))
 		}
 		if mode, has, err := inboxIn(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -4992,7 +4992,7 @@ func (c *Component) ScheduleRoutes() {
 				return
 			}
 		}
-		if t.NoticeGrant != "" && !c.host.OwnerFindingDropRequest(r) {
+		if t.NoticeGrant != "" && !requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = ""
 		}
 		applyUntil(&t, end, hasUntil, clearUntil)
@@ -5018,7 +5018,7 @@ func (c *Component) ScheduleRoutes() {
 				return
 			}
 		}
-		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && c.host.OwnerFindingDropRequest(r) {
+		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {

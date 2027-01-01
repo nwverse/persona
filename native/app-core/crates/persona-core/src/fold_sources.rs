@@ -40,6 +40,11 @@ pub fn project(input: &Input) -> Projection {
         }
     }
     for result in searches {
+        // Searches cannot displace opened pages or replace a nonempty title. A full
+        // list alone is not enough: a later search can still name an untitled page.
+        if pages.sources.len() == MAX_SOURCES && pages.sources.iter().all(|page| !page.title.is_empty()) {
+            break;
+        }
         pages.search(result);
     }
     pages

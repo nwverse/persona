@@ -447,7 +447,7 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
 		return true
 	}
-	if n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) {
+	if n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) {
 		return true
 	}
 	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || !st.StartedAt().IsZero() && time.Since(st.StartedAt()) < n.startWait()) {
@@ -511,7 +511,7 @@ func (n *Node) hasOwnSession(id string) bool {
 	if n.TranscriptPath(id) != "" {
 		return true
 	}
-	if n.cursor.on.Load() && n.cursor.history.Handles(n.home, id) {
+	if n.cursor.HistoryEnabled() && n.cursor.Handles(n.home, id) {
 		return true
 	}
 	for _, p := range []string{n.codexPath(id), n.traexPath(id)} {

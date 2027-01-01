@@ -268,7 +268,7 @@ func (c *Component) CheckTaskContent(ctx context.Context, ex TaskInputTarget, pr
 		Valid bool `json:"valid"`
 	}
 	params := ex.environmentParams()
-	params["text"], params["skill_owner"] = prefix, c.host.SkillOwner()
+	params["text"], params["skill_owner"] = prefix, c.skillOwner()
 	if ex.strict {
 		params["task_execution"] = true
 	}

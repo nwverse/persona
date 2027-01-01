@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
@@ -47,7 +48,7 @@ func TestOrcaWorktreeRefusesARepositoryWithoutCommits(t *testing.T) {
 		if branch == "" {
 			branch = "devuser/" + str(p["name"])
 		}
-		if out, err := gitRun(t.Context(), empty, gitOpTimeout, "worktree", "add", "-b", branch, "--", path, str(p["baseBranch"])); err != nil {
+		if out, err := scan.GitRun(t.Context(), empty, scan.GitOpTimeout, "worktree", "add", "-b", branch, "--", path, str(p["baseBranch"])); err != nil {
 			return orcarttest.Fail{Code: out}
 		}
 		return map[string]any{"worktree": map[string]any{"id": "repo2::" + path, "path": path, "branch": "refs/heads/" + branch}}

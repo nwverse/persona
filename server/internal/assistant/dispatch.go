@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Cross-machine dispatch (dispatch_start / dispatch_read); off unless agents.dispatch.enabled is true.
@@ -165,8 +166,8 @@ func (s *Service) dispatchTool(ctx context.Context, machine, session, name strin
 	machine = s.canonical(machine)
 	var res string
 	var err error
-	if name == "dispatch_start" {
-		if err := s.guardRefusal(ctx, machine, session, "agent_start"); err != nil {
+	if operation := toolcaps.ForTool(name).GuardOperation(); operation != "" {
+		if err := s.guardRefusal(ctx, machine, session, operation); err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
 		res, err = s.dispatchStart(ctx, machine, session, args, time.Now())

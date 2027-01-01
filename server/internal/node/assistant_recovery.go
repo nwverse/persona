@@ -19,14 +19,6 @@ import (
 // A failed turn is recovered before its idle state reaches the manager and the scheduled-run watcher. What was tried and
 // what comes next is the owner's (nodeassistant.Recoveries); the node sends it and says what came of it.
 
-// recoveries is shared by every connection of a resident node and its keeper (#33387); callers hold n.mu.
-func (n *Node) recoveries() *nodeassistant.Recoveries {
-	if n.assistantState.recoveries == nil {
-		n.assistantState.recoveries = nodeassistant.NewRecoveries() // hand-built node
-	}
-	return n.assistantState.recoveries
-}
-
 type assistantRecoveryContextKey struct{}
 
 type assistantRecoveryCall struct {
@@ -57,7 +49,7 @@ func (n *Node) noteAssistantRecoveryProcess(ctx context.Context, p *nodeassistan
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.recoveries().Follows(recovery, p)
+	n.processes.Recoveries().Follows(recovery, p)
 }
 
 // claudeResultKinds reads what the transcript says of the just-ended failed turn (transcript.claudeErrorKind): a result
@@ -84,8 +76,8 @@ func (n *Node) clearAssistantRecovery(p *nodeassistant.Process, answered bool) {
 		return
 	}
 	n.mu.Lock()
-	if n.assistantState.recoveryClosed && n.processes.Session(p.ID()) != p {
-		n.recoveries().OverBetween(p.ID(), p) // the result handler may clear busy only after adopt has inspected it
+	if n.processes.RecoveryClosed() && n.processes.Session(p.ID()) != p {
+		n.processes.Recoveries().OverBetween(p.ID(), p) // the result handler may clear busy only after adopt has inspected it
 		owner := ownerOf(p, n)
 		n.mu.Unlock()
 		if owner != n { // the result handler read the old owner before adoption; finish on the current one
@@ -96,7 +88,7 @@ func (n *Node) clearAssistantRecovery(p *nodeassistant.Process, answered bool) {
 	needPersist := false
 	var completed *nodeassistant.Recovery
 	if n.processes.Session(p.ID()) == p { // a replaced process's late result cannot clear its replacement's recovery
-		completed, needPersist = n.recoveries().FinishModel(&n.processes, n.recoveryRecords(), p, answered)
+		completed, needPersist = n.processes.Recoveries().FinishModel(&n.processes, n.recoveryRecords(), p, answered)
 	}
 	n.mu.Unlock()
 	p.LeaveRecovery(completed) // the next queued turn must not inherit the finished turn's chain
@@ -115,7 +107,7 @@ func (n *Node) cancelAssistantRecovery(id string) {
 		return
 	}
 	n.mu.Lock()
-	n.recoveries().Cancel(id, n.seat().Holder(id)) // also between two connections: a Codex stays there after a Stop
+	n.processes.Recoveries().Cancel(id, n.seat().Holder(id)) // also between two connections: a Codex stays there after a Stop
 	n.mu.Unlock()
 }
 
@@ -146,7 +138,7 @@ func (n *Node) reserveRecovery(p *nodeassistant.Process, expected *nodeassistant
 	// the gateway only failed momentarily (#5234). Predicates live in the node-free assistantrecovery core; here are the
 	// lock reads and side effects (tool-search memory, budgets, goroutine).
 	n.mu.Lock()
-	recoveries := n.recoveries()
+	recoveries := n.processes.Recoveries()
 	n.mu.Unlock()
 	unavailable := failed && assistantrecovery.ModelRouteUnavailable(result) && recoveries.Switched(p.ID(), nil)
 	asked, ran, _ := p.TurnAsked()
@@ -165,7 +157,7 @@ func (n *Node) reserveRecovery(p *nodeassistant.Process, expected *nodeassistant
 	}
 	failure := nodeassistant.NewFailure(result, kinds)
 	n.mu.Lock()
-	if n.assistantState.recoveryClosed {
+	if n.processes.RecoveryClosed() {
 		owner := ownerOf(p, n)
 		if owner != n { // a result that read the old owner just before adoption continues on the new one
 			n.mu.Unlock()
@@ -285,7 +277,7 @@ func (n *Node) finishAssistantRecoveryOnExit(p *nodeassistant.Process, r *nodeas
 	defer n.execution().Writes().Take(p.ID())()
 	n.mu.Lock()
 	current := n.processes.Session(p.ID())
-	recoveries := n.recoveries()
+	recoveries := n.processes.Recoveries()
 	valid := recoveries.Of(p.ID()) == r
 	n.mu.Unlock()
 	if valid && current == nil {

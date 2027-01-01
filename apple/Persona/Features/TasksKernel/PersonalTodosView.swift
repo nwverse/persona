@@ -668,6 +668,10 @@ struct PersonalTodoDetailView: View {
             .navigationDestination(item: $openedCoreTask) { route in
                 CoreTaskDetailView(address: route.address, session: session)
             }
+            .onChange(of: openedCoreTask != nil) { _, active in
+                guard inSplitDetail else { return }
+                session.setNestedStackPush("personal.\(itemID.rawValue).coreTask", active: active)
+            }
             .sheet(isPresented: $showEdit) {
                 if let item = detailState.value {
                     PersonalTodoEditorSheet(mode: .edit(item), session: session)

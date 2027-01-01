@@ -1158,10 +1158,10 @@ func TestRuntimeSendLogsUnexpectedCompanionError(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "one"}); err == nil {
 		t.Fatal("expected busy error")
 	}
-	// Send timing is recorded for both successful and refused calls.
+	// Only the companion-exception line is forbidden; unrelated async inventory logs (e.g. list completeness) are not send errors.
 	for line := range strings.Lines(logs.String()) {
-		if !strings.HasPrefix(line, "send_timing trace=") {
-			t.Fatalf("unexpected log for coded refusal: %q", line)
+		if strings.Contains(line, "session.send failed (session="+sid+")") {
+			t.Fatalf("coded refusal logged as an unexpected companion exception: %q", line)
 		}
 	}
 

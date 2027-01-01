@@ -90,6 +90,7 @@ import * as store from "../lib/store";
 import { AllChatsPopover } from "./shell/navigation/AllChatsPopover";
 import { AssistantSwitcherMenu } from "./AssistantSwitcherMenu";
 import { Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
+import { SidebarDerived } from "./shell/navigation/SidebarDerived";
 import { SidebarRowDisplayMenu } from "./SidebarDisplayMenus";
 import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
@@ -1166,6 +1167,47 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     const fsBtn = host.querySelector<HTMLButtonElement>("[data-sidebar-fullscreen-btn]")!;
     act(() => fsBtn.click());
     expect(enterFullscreen).toHaveBeenCalledOnce();
+  });
+
+  it("wraps the header tool group for icon-label variants while leaving the icon-only default unwrapped", () => {
+    const labeledSnapshot = () =>
+      makeSnapshot([
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          order: [
+            uIPlacementID(NAV_SEARCH_CHATS),
+            uIPlacementID(NAV_OPEN_SPLIT),
+            uIPlacementID(NAV_THEME),
+            uIPlacementID(NAV_FULLSCREEN),
+          ],
+          entries: [
+            { id: uIPlacementID(NAV_SEARCH_CHATS), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_OPEN_SPLIT), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_THEME), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label") },
+          ],
+        },
+      ]);
+    const toolGroup = () =>
+      host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_SEARCH_CHATS}"]`)?.parentElement ?? null;
+
+    for (const Header of [Sidebar, SidebarDerived]) {
+      placementsState.value = makeSnapshot();
+      act(() => {
+        root.render(<Header route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      expect(toolGroup(), "icon-only tool group").not.toBeNull();
+      expect(toolGroup()!.className).not.toContain("flex-wrap");
+
+      placementsState.value = labeledSnapshot();
+      act(() => {
+        root.render(<Header route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      const group = toolGroup();
+      expect(group, "icon-label tool group").not.toBeNull();
+      expect(group!.className).toContain("flex-wrap");
+    }
   });
 
   it("honors sidebar-conversations action visibility, order, and Recent list Limit (5 default -> 3 -> 0 unlimited)", () => {

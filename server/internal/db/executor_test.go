@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -150,5 +151,173 @@ func TestSQLHandleTransactionContextEnforcesReentrantGuard(t *testing.T) {
 	})
 	if !errors.Is(err, ErrReentrantPoolAcquire) {
 		t.Fatalf("re-entrant SQLHandle.QueryRow inside TransactionContext = %v, want ErrReentrantPoolAcquire", err)
+	}
+}
+
+func TestRequireWriterLeaseTxFailClosedWithoutLease(t *testing.T) {
+	if err := RequireWriterLeaseTx(context.Background(), nil); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("RequireWriterLeaseTx(nil) = %v, want ErrWriterLeaseLost", err)
+	}
+}
+
+func TestRequireWriterLeaseTxEnforcesLiveEpoch(t *testing.T) {
+	d := open(t)
+	exec := NewExecutor(d)
+	ctx := t.Context()
+
+	// Unleased DB must fail closed inside Transaction.
+	if err := exec.Transaction(ctx, func(tx pgx.Tx) error {
+		return RequireWriterLeaseTx(ctx, tx)
+	}); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("unleased RequireWriterLeaseTx = %v, want ErrWriterLeaseLost", err)
+	}
+
+	lease, err := d.AcquireManagerWriterLease(ctx, "exec-test", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetWriterLease(lease)
+	if err := exec.Transaction(ctx, func(tx pgx.Tx) error {
+		return RequireWriterLeaseTx(ctx, tx)
+	}); err != nil {
+		t.Fatalf("active lease RequireWriterLeaseTx = %v, want nil", err)
+	}
+
+	if _, err := connectTestDB(t).TakeoverManagerWriterLease(ctx, "exec-next", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Transaction(ctx, func(tx pgx.Tx) error {
+		return RequireWriterLeaseTx(ctx, tx)
+	}); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("superseded lease RequireWriterLeaseTx = %v, want ErrWriterLeaseLost", err)
+	}
+}
+
+type stubTxExecutor struct {
+	Executor
+	called int
+	txErr  error
+}
+
+func (s *stubTxExecutor) TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	s.called++
+	if s.txErr != nil {
+		return s.txErr
+	}
+	return fn(ctx, nil)
+}
+
+func TestFencedWriteTxFailClosedAndNonHandleExecutor(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			err := FencedWriteTx(ctx, tc.exec, "kb_source_events", func(context.Context, pgx.Tx) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("FencedWriteTx() err = %v, want ErrNilExecutor", err)
+			}
+			if called {
+				t.Fatal("callback invoked on nil/detached executor")
+			}
+		})
+	}
+
+	stub := &stubTxExecutor{}
+	ran := false
+	if err := FencedWriteTx(ctx, stub, "kb_source_events", func(context.Context, pgx.Tx) error {
+		ran = true
+		return nil
+	}); err != nil {
+		t.Fatalf("FencedWriteTx(stub) = %v, want nil", err)
+	}
+	if stub.called != 1 || !ran {
+		t.Fatalf("stub.called=%d ran=%v, want 1 / true", stub.called, ran)
+	}
+
+	sentinel := errors.New("tx boom")
+	stubErr := &stubTxExecutor{txErr: sentinel}
+	if err := FencedWriteTx(ctx, stubErr, "kb_source_events", func(context.Context, pgx.Tx) error {
+		return nil
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("FencedWriteTx(stubErr) = %v, want %v", err, sentinel)
+	}
+}
+
+func TestFencedWriteTxPreservesUnleasedObserveAndEnforceSemantics(t *testing.T) {
+	d1 := open(t)
+	d2 := connectTestDB(t)
+	ctx := t.Context()
+	exec := NewExecutor(d1)
+
+	// Unleased DB runs with zero fence checks.
+	if err := FencedWriteTx(ctx, exec, "kb_source_events", func(txCtx context.Context, tx pgx.Tx) error {
+		var one int
+		return tx.QueryRow(txCtx, `SELECT 1`).Scan(&one)
+	}); err != nil {
+		t.Fatalf("unleased FencedWriteTx = %v", err)
+	}
+	if got := d1.WriterFenceStats().CheckedTotal; got != 0 {
+		t.Fatalf("unleased CheckedTotal = %d, want 0", got)
+	}
+
+	// Active lease stamps persona.writer_epoch and counts one check.
+	l1, err := d1.AcquireManagerWriterLease(ctx, "fenced-exec-1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1.SetWriterLease(l1)
+	var epoch string
+	if err := FencedWriteTx(ctx, exec, "kb_source_events", func(txCtx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(txCtx, `SELECT current_setting('persona.writer_epoch', true)`).Scan(&epoch)
+	}); err != nil {
+		t.Fatalf("active lease FencedWriteTx = %v", err)
+	}
+	if epoch != "1" {
+		t.Fatalf("persona.writer_epoch = %q, want %q", epoch, "1")
+	}
+
+	// Supersede d1's lease with d2.
+	if _, err := d2.TakeoverManagerWriterLease(ctx, "fenced-exec-2", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// Observe mode logs/counts stale write and allows fn to run.
+	d1.SetWriterFenceMode(WriterFenceModeObserve)
+	d1.SetWriterFenceLogf(func(string, ...any) {})
+	ran := false
+	if err := FencedWriteTx(ctx, exec, "kb_source_events", func(context.Context, pgx.Tx) error {
+		ran = true
+		return nil
+	}); err != nil {
+		t.Fatalf("observe mode stale FencedWriteTx = %v, want nil", err)
+	}
+	if !ran || d1.WriterFenceStats().ObservedStaleTotal != 1 {
+		t.Fatalf("observe mode ran=%v observed=%d, want true / 1", ran, d1.WriterFenceStats().ObservedStaleTotal)
+	}
+
+	// Enforce mode fails closed with ErrWriterLeaseLost and increments EnforcedStaleTotal.
+	d1.SetWriterFenceMode(WriterFenceModeEnforce)
+	ran = false
+	if err := FencedWriteTx(ctx, exec, "kb_source_events", func(context.Context, pgx.Tx) error {
+		ran = true
+		return nil
+	}); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("enforce mode stale FencedWriteTx = %v, want ErrWriterLeaseLost", err)
+	}
+	if ran || d1.WriterFenceStats().EnforcedStaleTotal != 1 {
+		t.Fatalf("enforce mode ran=%v enforced=%d, want false / 1", ran, d1.WriterFenceStats().EnforcedStaleTotal)
 	}
 }

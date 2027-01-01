@@ -102,20 +102,20 @@ func (s *Service) autonomyRoutes() {
 func (s *Service) autonomousCaller(ctx context.Context, machine, session string, ownerChannel ...bool) autonomy.TrustDecision {
 	cfg, ok := s.savedSettings(ctx)
 	if !ok {
-		return autonomy.EvaluateCaller(autonomy.NewCallerContext("", machine, session).WithTrustVerificationError(true))
+		return autonomy.EvaluateCaller(autonomy.NewCallerContext("", machine, session).WithTrustVerificationError(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
 	}
 	eff := s.effective(ctx, cfg)
 	policy := eff.Permissions.Policy()
 	if st := s.store(); st != nil {
 		var live Settings
 		if _, err := st.Setting(ctx, settingsKey, &live); err != nil {
-			return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithTrustVerificationError(true))
+			return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithTrustVerificationError(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
 		}
 		eff = s.effective(ctx, live)
 		policy = eff.Permissions.Policy()
 	}
 	if machine == "" || session == "" {
-		return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithUnauthenticated(true))
+		return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithUnauthenticated(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
 	}
 	canon := s.canonical(machine)
 	allowChannel := len(ownerChannel) > 0 && ownerChannel[0]
@@ -136,7 +136,7 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string,
 	}
 	cc = cc.WithTrustVerificationError(restrictions.failed || trustErr || originErr)
 	return autonomy.EvaluateCallerTrust(cc.WithGuest(restrictions.guest).WithExternalWatchWake(restrictions.waking).
-		WithExternalOrigin(restrictions.external).WithExternalDataTurn(restrictions.tainted).
+		WithExternalOrigin(restrictions.external).WithExternalDataTurn(restrictions.tainted).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), restrictions.tainted, restrictions.guest, restrictions.waking, restrictions.external)).WithPermissionPolicy(eff.Permissions.CurrentPolicy()).
 		WithRoles(isMain, isLeader, isBg, supervised).WithTrustedSchedule(sched).WithOwnerConversation(owner))
 }
 

@@ -1262,7 +1262,7 @@ func TestCheckTurnUsageWaitsForAMessageOnItsWay(t *testing.T) {
 	modelProbeCache.Lock()
 	go func() {
 		defer close(done)
-		nodeassistant.CheckTurnUsage(p, n.TranscriptPath(p.ID()), n.recoveries().SendsAgain(id), &n.usageRetried, n.cacheWarmPool(), n.turnUsageActions(), n.logger.Printf)
+		n.processes.CheckTurnUsage(p, n.TranscriptPath(p.ID()), n.processes.Recoveries().SendsAgain(id), n.cacheWarmPool(), n.turnUsageActions(), n.logger.Printf)
 	}()
 	<-preparing
 	waitFor(t, "the refused turn's end", func() bool { return p.Stopped() || goroutineAt("select", "keyqueue.(*Queue).Take(") })
@@ -1285,9 +1285,9 @@ func TestStaleResultDoesNotReplaceUsageRetryToken(t *testing.T) {
 	_, _, proc := refusedTurn(t, n, id)
 	old := proc(alreadyEnded)
 	current := proc(alreadyEnded)
-	want := n.recoveries().SendsAgain(id)
+	want := n.processes.Recoveries().SendsAgain(id)
 	n.AssistantLine(old, []byte(`{"type":"result","is_error":true,"result":"Prompt is too long"}`))
-	if !n.recoveries().Due(want) {
+	if !n.processes.Recoveries().Due(want) {
 		t.Fatal("a replaced process's late result overwrote the current process's usage-retry token")
 	}
 	if n.processes.Session(id) != current {
@@ -1732,9 +1732,7 @@ func TestAssistantCacheWarmTripRecyclesClaude(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("the tripped CLI never exited")
 				}
-				f.n.mu.Lock()
-				failure := f.n.exitErrors[id].text
-				f.n.mu.Unlock()
+				failure := assistantExitErrorRow(f.n, id, proto.StatusIdle).TurnError
 				if failure != "502 upstream request failed" {
 					t.Fatalf("turn failure at recycle = %q", failure)
 				}
@@ -2141,9 +2139,8 @@ func TestCacheWarmRecyclingRetainsFailureBeforeReplacement(t *testing.T) {
 	if !n.recycleTrippedCacheWarm(p) || !p.Stopped() {
 		t.Fatal("idle CLI was not stopped")
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if got := n.exitErrors[p.ID()].text; got != p.LastState().TurnErr.Text {
+	row := assistantExitErrorRow(n, p.ID(), proto.StatusIdle)
+	if got := row.TurnError; got != p.LastState().TurnErr.Text {
 		t.Fatalf("failure available to the next send = %q, want %q", got, p.LastState().TurnErr.Text)
 	}
 }
