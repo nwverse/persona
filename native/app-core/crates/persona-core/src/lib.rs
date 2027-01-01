@@ -32,9 +32,12 @@ pub mod entries;
 pub mod file_kinds;
 pub mod fold_changes;
 pub mod fold_sources;
+pub mod forward;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
+pub mod injected;
+pub mod input_clip;
 pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
@@ -52,11 +55,13 @@ pub mod session_search;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
+pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;
 pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
+pub mod time_rule;
 pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;

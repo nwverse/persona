@@ -38,6 +38,10 @@ export interface CoreProjectionHooks {
   coreProjectLinkRouting?: (input: string) => string;
   /** Background reuse of an equivalent local title spec, never a replacement for a hub summary. */
   coreProjectPermissionTitle?: (input: string) => string;
+  /** Replay only. JSON null is ordinary text, not a missing or failed hook. */
+  coreProjectInjected?: (input: string) => string;
+  /** One caller-timed prompt event, without updating the device. */
+  coreProjectStarPrompt?: (input: string) => string;
   /** Display only. A successful empty label or false comparison is still JSON. */
   coreProjectModelNames?: (input: string) => string;
   coreProjectFileKinds?: (input: string) => string;
@@ -54,6 +58,10 @@ export interface CoreProjectionHooks {
   coreProjectNavigation?: (input: string) => string;
   coreProjectUsageWindows?: (input: string) => string;
   coreProjectAgentNames?: (input: string) => string;
+  /** Optional off-thread message replays. A missing hook leaves the pure-TS reader in control. */
+  coreProjectForward?: (input: string) => string;
+  coreProjectTimeRule?: (input: string) => string;
+  coreProjectInputClip?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -93,6 +101,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
   if (source.coreProjectLinkRouting) next.coreProjectLinkRouting = source.coreProjectLinkRouting;
   if (source.coreProjectPermissionTitle) next.coreProjectPermissionTitle = source.coreProjectPermissionTitle;
+  if (source.coreProjectInjected) next.coreProjectInjected = source.coreProjectInjected;
+  if (source.coreProjectStarPrompt) next.coreProjectStarPrompt = source.coreProjectStarPrompt;
   if (source.coreProjectModelNames) next.coreProjectModelNames = source.coreProjectModelNames;
   if (source.coreProjectFileKinds) next.coreProjectFileKinds = source.coreProjectFileKinds;
   if (source.coreProjectCountsViews) next.coreProjectCountsViews = source.coreProjectCountsViews;
@@ -103,6 +113,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectNavigation) next.coreProjectNavigation = source.coreProjectNavigation;
   if (source.coreProjectUsageWindows) next.coreProjectUsageWindows = source.coreProjectUsageWindows;
   if (source.coreProjectAgentNames) next.coreProjectAgentNames = source.coreProjectAgentNames;
+  if (source.coreProjectForward) next.coreProjectForward = source.coreProjectForward;
+  if (source.coreProjectTimeRule) next.coreProjectTimeRule = source.coreProjectTimeRule;
+  if (source.coreProjectInputClip) next.coreProjectInputClip = source.coreProjectInputClip;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -154,6 +167,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
   if (hooks.coreProjectLinkRouting) merged.coreProjectLinkRouting = hooks.coreProjectLinkRouting;
   if (hooks.coreProjectPermissionTitle) merged.coreProjectPermissionTitle = hooks.coreProjectPermissionTitle;
+  if (hooks.coreProjectInjected) merged.coreProjectInjected = hooks.coreProjectInjected;
+  if (hooks.coreProjectStarPrompt) merged.coreProjectStarPrompt = hooks.coreProjectStarPrompt;
   if (hooks.coreProjectModelNames) merged.coreProjectModelNames = hooks.coreProjectModelNames;
   if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
   if (hooks.coreProjectCountsViews) merged.coreProjectCountsViews = hooks.coreProjectCountsViews;
@@ -164,6 +179,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectNavigation) merged.coreProjectNavigation = hooks.coreProjectNavigation;
   if (hooks.coreProjectUsageWindows) merged.coreProjectUsageWindows = hooks.coreProjectUsageWindows;
   if (hooks.coreProjectAgentNames) merged.coreProjectAgentNames = hooks.coreProjectAgentNames;
+  if (hooks.coreProjectForward) merged.coreProjectForward = hooks.coreProjectForward;
+  if (hooks.coreProjectTimeRule) merged.coreProjectTimeRule = hooks.coreProjectTimeRule;
+  if (hooks.coreProjectInputClip) merged.coreProjectInputClip = hooks.coreProjectInputClip;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -235,6 +253,18 @@ export function projectReplyLanguageOrFallback<T>(input: string, decode: (json: 
   return replayOrFallback(activeHooks.coreProjectReplyLanguage, input, decode, pureTS);
 }
 
+export function projectForwardOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectForward, input, decode, pureTS);
+}
+
+export function projectTimeRuleOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTimeRule, input, decode, pureTS);
+}
+
+export function projectInputClipOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectInputClip, input, decode, pureTS);
+}
+
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {
   return replayOrFallback(activeHooks.coreProjectLookColors, rgba, (json: string): string | undefined => {
     const seed = JSON.parse(json) as string;
@@ -269,6 +299,15 @@ export function projectLinkRoutingOrFallback(input: string): LinkUrlClass {
  * permission_run_fallback so pureTS can still name those actions. Do not replace the Hub summary. */
 export function projectPermissionTitleOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectPermissionTitle, input, decode, pureTS);
+}
+
+// An unrecognized message decodes to null. Only undefined requests the local reader.
+export function projectInjectedOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectInjected, input, decode, pureTS);
+}
+
+export function projectStarPromptOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectStarPrompt, input, decode, pureTS);
 }
 
 /** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */

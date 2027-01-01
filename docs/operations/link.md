@@ -81,7 +81,7 @@ curl -fsSL <site>/install.sh | sh -s -- --node --listen [:18663] [--addr <addres
 `persona-link install --node-bin <bundled persona-node>`, which installs the connector LaunchAgent `com.persona.link` and the resident-node LaunchAgent `com.persona.node`.
 The connector is copied to `~/.persona/bin/persona-link`, the fixed path the menu bar App runs. An existing node agent is left unchanged (for example one from `scripts/deploy/node-launchd.sh install`); one that runs personad moves over with `persona-link node switch`. A deleted node service is not silently reinstalled.
 The agent it writes has `ProcessType=Interactive` (the same as `node-launchd.sh`), so launchd doesn't throttle the node like a background job. Since an existing installation is left unchanged, one written before #5944 lacks it: `personad node doctor` reports it and `personad node doctor --fix` adds it (docs/server/server.md "Scheduling and privacy on the Mac").
-App updates don't replace the installed resident node. Nodes supporting the update protocol can be remotely updated by the hub over the existing connection, with backup, rollback and online confirmation; first-time local upgrades for old nodes, progress and installation boundaries are in [node-update.md](node-update.md) (#1158).
+App updates don't replace the installed resident node. Nodes supporting the update protocol can be remotely updated by the hub over the existing connection, with backup, rollback and online confirmation; first-time local upgrades for old nodes, progress and installation boundaries are in [node-update.md](node-update.md) (#1158). Node updates do not replace `persona-link`; upgrade the connector separately by running a new `persona-link install`.
 
 **Windows** (Orca engine, [windows.md](windows.md) ("Install and start at logon")): download `persona-link-windows-amd64.exe.gz` or `persona-link-windows-arm64.exe.gz` from the GitHub release, verify and unpack it using the PowerShell commands there, then run `persona-link install [--personad <personad.exe>] [--pair '<link>']`, without admin privileges.
 Registers the current user's scheduled task **Persona Link**, starting at sign-in and checked every 5 minutes; it runs a windowless supervisor (`persona-link supervise`), which starts
@@ -191,7 +191,7 @@ persona-link ── WSS /api/v1/link ──▶ hub TLS port (public.tls_listen)
                                                Sent on connect and again when hub addresses, linked group, heartbeat, pending status or this computer's name changes
   ← open {id}                                  hub wants to connect to node
       persona-link connects ~/.persona/node-attach.sock first, then opens WSS /api/v1/link/stream?id=<id>, forwarding bytes unchanged both ways
-  → open_failed {id, error}                    Can't open (resident node not running, etc.); hub records the reason as this computer's error
+  → open_failed {id, error, retryable?, retry_after_ms?} Can't open (resident node not running, etc.); `retryable` marks a transient stream-handshake failure the manager may retry; `retry_after_ms` carries the server's requested delay
   ← node {online, error}                       Whether hub connected to node, reported by `persona-link status`: sent when the
                                                node's connection changes or is resumed, and on connect when it is already up (#11262)
   → rename {id, machine_name}                  Asks the hub to call this computer machine_name ("": its id again); see "The computer's name"
@@ -206,8 +206,9 @@ Both sides ignore a message type they don't know.
 - Link gives an automatically supplied public address up to 200 ms before trying the next address in the same group.
   An authenticated WebSocket upgrade and pong verify each racing connection. After the first verified result, Link compares
   attempts already under way in that group for up to another 200 ms and keeps the quickest. LAN and manual entries retain
-  their ranked positions and the existing 300 ms stagger and first-success behavior. Each candidate has an 8-second
-  timeout, and unused connections are closed.
+  their ranked positions and the existing 300 ms stagger and first-success behavior. TCP connection setup times out after
+  2 seconds and is retried with a fresh source port; the TLS and WebSocket handshake keeps the 8-second budget, and
+  unused connections are closed.
 - Reconnects start with the last verified preference within each eligible automatic group for the current network. Link
   uses smoothed round-trip times to rank known routes and still verifies every connection. This history stays in memory,
   scoped to the pairing, active interfaces and their usable addresses. An IPv6 privacy address change within the same
