@@ -118,7 +118,9 @@ func (b *AssistantBridgeBindings) ReadonlyPolicy() ReadonlyPolicy {
 	return b.policy
 }
 
-type currentReadonlyPolicy struct{ current func() *AssistantBridgeBindings }
+type currentReadonlyPolicy struct {
+	current func() *AssistantBridgeBindings
+}
 
 func (p currentReadonlyPolicy) get() ReadonlyPolicy {
 	if h := p.current(); h != nil {

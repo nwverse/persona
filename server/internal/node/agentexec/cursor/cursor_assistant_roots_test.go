@@ -333,8 +333,8 @@ type fakeAssistantBridgeRuntime struct {
 	contextWindow   int
 }
 
-func (r *fakeAssistantBridgeRuntime) NodeInfo() (string, string)       { return r.bin, r.dir }
-func (r *fakeAssistantBridgeRuntime) PreCompactPath() string           { return r.preCompactPath }
+func (r *fakeAssistantBridgeRuntime) NodeInfo() (string, string)        { return r.bin, r.dir }
+func (r *fakeAssistantBridgeRuntime) PreCompactPath() string            { return r.preCompactPath }
 func (r *fakeAssistantBridgeRuntime) PreCompactStore() *PreCompactStore { return r.preCompactStore }
 func (r *fakeAssistantBridgeRuntime) AssistantRootStore() *AssistantRootStore {
 	return r.rootStore
