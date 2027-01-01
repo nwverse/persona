@@ -623,6 +623,52 @@ test('only a real failed-start receipt with the server retry facts can be retrie
   assert.equal(feed.canRetryReceipt('not-the-clicked-receipt', failedTodo.id), false);
 });
 
+test('assistant feed requests timeline_meta=1 on capable managers and retains page and live timeline_entries', async () => {
+  const meta1 = {
+    id: 'feed:r-pr',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-pr' }
+  };
+  const meta2 = {
+    id: 'feed:r-live',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-live' }
+  };
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      return {
+        items: [feedItem('r-pr', 'routed', { body: { from: 'assistant', text: 'PR update' } })],
+        plans: {},
+        timeline_entries: [meta1]
+      };
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, { features: ['assistant_timeline_v1'] });
+  const feed = new AssistantFeedModel();
+  await feed.open(f.model, f.row);
+  const feedCall = f.repository.calls.find(c => c.path.includes('/feed'));
+  assert.ok(feedCall && feedCall.path.includes('timeline_meta=1'), feedCall?.path);
+  assert.equal(feed.timelineEntries.length, 1);
+  assert.equal(feed.timelineEntries[0].id, 'feed:r-pr');
+
+  // Live assistant_feed event merges its pushed timeline_entries.
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: feedItem('r-live', 'routed', { body: { from: 'assistant', text: 'Rework' } }),
+      timeline_entries: [meta2]
+    }));
+  }
+  assert.deepEqual(feed.timelineEntries.map(e => e.id), ['feed:r-pr', 'feed:r-live']);
+  feed.close();
+  assert.deepEqual(feed.timelineEntries, []);
+});
+
 async function waitFor(predicate, timeoutMs = 2000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {

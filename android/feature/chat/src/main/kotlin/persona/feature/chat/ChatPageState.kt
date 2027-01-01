@@ -588,10 +588,15 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     }
     val plainMainChat = LocalNativeTemplateStore.current?.state?.collectAsStateWithLifecycle()?.value?.plainMainChat == true &&
         renderStyle == ChatRenderStyle.Assistant
+    val feedTimelineEntriesMap by (tasks?.feedTimelineEntries ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, List<persona.core.contracts.generated.TimelineEntryMeta>>())
+    }).collectAsStateWithLifecycle()
+    val feedTimelineEntries = feedTimelineEntriesMap[key.sessionId].orEmpty()
     val replyModelProjection = remember(assistantPresentation, search.selected, resolvedJumpItem, feed, tasks, taskPlans, taskTodos,
         taskCardProjection, renderStyle, inlineRecords, nestedSubagents, viewedStrips, modelChanges, places, snapshot.hasOlder,
         earliest, openWork, collaborationRoles, session?.requestedModel, session?.modelPick, session?.agent, session?.launcher,
-        session?.model, session?.modelFallback, session?.reportedModels, snapshot.loading, snapshot.error, plainMainChat) {
+        session?.model, session?.modelFallback, session?.reportedModels, snapshot.loading, snapshot.error, plainMainChat,
+        backgroundFolding, feedTimelineEntries) {
         val base = searchVisibleLines(assistantPresentation.foreground, search.selected?.itemId ?: resolvedJumpItem)
             .let {
                 when {
@@ -601,7 +606,13 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
                     else -> persona.core.domain.tasks.AssistantLines.lines(it,
                         persona.core.domain.tasks.SentToAgents.shown(feed), earliest = earliest)
                 }
-            }.let { if (plainMainChat) filterPlainMainChatLines(it) else it }
+            }
+            .let {
+                if (renderStyle.compactToolSummary && backgroundFolding?.unified == true) {
+                    persona.core.domain.tasks.coalesceBackgroundLines(it, backgroundFolding, feedTimelineEntries)
+                } else it
+            }
+            .let { if (plainMainChat) filterPlainMainChatLines(it) else it }
             .let { persona.core.domain.lines.Subagents.withNested(it, nestedSubagents) }
             .let { persona.core.domain.lines.ChildSessionCards.lines(it, places, !snapshot.hasOlder, openWork) }
             // The strip of what a turn's work looked at is Glass's, as iOS draws it (#4339 C9); Brief and Board keep their lines.

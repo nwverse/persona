@@ -33,6 +33,7 @@ export interface FeedPathOptions {
   readonly pendingCursor?: string;
   readonly beforeClear?: boolean;
   readonly plansRef?: boolean;
+  readonly timelineMeta?: boolean;
 }
 
 export interface PagedFeedSnapshot {
@@ -43,6 +44,7 @@ export interface PagedFeedSnapshot {
   readonly hydratedItems: Record<string, Object>[];
   readonly hydratedPendingItems: Record<string, Object>[];
   readonly plans: Record<string, Record<string, Object>>;
+  readonly timelineEntries: Record<string, Object>[];
   readonly hasMore: boolean;
   readonly nextCursor: string;
   readonly olderCursor: string;
@@ -123,17 +125,18 @@ export function buildConversationFeedPath(
   const olderCursor = (options?.olderCursor || '').trim();
   const hasTailCount = options?.tail !== undefined && Number.isFinite(options.tail) && options.tail > 0;
   const plansSuffix = options?.plansRef ? '&plans=' + PLANS_REF_VALUE : '';
+  const timelineMetaSuffix = options?.timelineMeta ? '&timeline_meta=1' : '';
   const managerSuffix = manager ? '&manager=' + encodeSegment(manager) : '';
 
   if (pendingCursor) {
-    return base + 'pending_cursor=' + encodeSegment(pendingCursor) + managerSuffix + plansSuffix;
+    return base + 'pending_cursor=' + encodeSegment(pendingCursor) + managerSuffix + plansSuffix + timelineMetaSuffix;
   }
   if (olderCursor) {
-    return base + 'older_cursor=' + encodeSegment(olderCursor) + managerSuffix + plansSuffix;
+    return base + 'older_cursor=' + encodeSegment(olderCursor) + managerSuffix + plansSuffix + timelineMetaSuffix;
   }
   if (hasTailCount) {
     const clamped = clampFeedTailLimit(options!.tail!);
-    return base + 'tail=' + String(clamped) + managerSuffix + plansSuffix;
+    return base + 'tail=' + String(clamped) + managerSuffix + plansSuffix + timelineMetaSuffix;
   }
 
   let path = base + 'paginate=1' + managerSuffix;
@@ -141,6 +144,7 @@ export function buildConversationFeedPath(
   else if (since) path += '&since=' + encodeSegment(since);
   if (options?.beforeClear) path += '&before_clear=1';
   if (plansSuffix) path += plansSuffix;
+  if (timelineMetaSuffix) path += timelineMetaSuffix;
   return path;
 }
 
@@ -283,6 +287,16 @@ export function parsePagedFeedSnapshot(
     }
   }
 
+  const rawTimelineEntries = source['timeline_entries'];
+  const timelineEntries: Record<string, Object>[] = [];
+  if (Array.isArray(rawTimelineEntries)) {
+    const arr = rawTimelineEntries as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const rec = asRecord(arr[i]);
+      if (rec) timelineEntries.push(rec);
+    }
+  }
+
   return {
     clearFloorSeq: wireClearFloor(source),
     clearFloorAt: validFeedTime(source['clear_floor_at']),
@@ -291,6 +305,7 @@ export function parsePagedFeedSnapshot(
     hydratedItems,
     hydratedPendingItems,
     plans,
+    timelineEntries,
     hasMore,
     nextCursor,
     olderCursor,
