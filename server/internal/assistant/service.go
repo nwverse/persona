@@ -483,7 +483,7 @@ type Service struct {
 	mainAutoCompact  maincompact.Book                         // main_auto_compact.go
 	archived         atomic.Pointer[archive.Archive]          // conversations.go, made at first use
 	tags             convtags.Book[storedSettings]            // conversation_tags.go
-	directionFilings directionSessionsBook                    // direction_sessions.go
+	directionFilings convpins.Shelf                           // direction_sessions.go
 	originsBook      atomic.Pointer[origins.Book]             // where the conversations come from, made on first use (origins.go)
 	webPublish       webPublishing                            // the web publishing port, and the Agents other callers started (origins.go)
 	guests           guestBook                                // larkx_dm.go

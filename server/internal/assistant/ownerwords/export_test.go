@@ -1,8 +1,11 @@
 package ownerwords
 
 import (
+	"context"
+	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/triage"
 )
 
@@ -14,7 +17,11 @@ func SetWindowPolls(cleanup func(func()), poll, busyWait, busyPoll time.Duration
 	cleanup(func() { windowPoll, windowBusyWait, windowBusyPoll = p, w, b })
 }
 
-// WithoutOpened is st without the tasks opened (--without-opened).
+// WithoutOpened is st without the tasks opened (--without-opened). st has no seats to read.
 func WithoutOpened(st triage.DryStore, opened []string) triage.DryStore {
-	return withoutOpened{DryStore: st, opened: opened}
+	return withoutOpened{dryStore: seatless{st}, opened: opened}
 }
+
+type seatless struct{ triage.DryStore }
+
+func (seatless) Transaction(context.Context, func(pgx.Tx) error) error { return errors.New("no seats") }

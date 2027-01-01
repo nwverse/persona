@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1045,7 +1046,7 @@ func TestDirectionRemovalMarkerPastItsWeekIsNoUndo(t *testing.T) {
 		name string
 		age  time.Duration
 		want int
-	}{{"past its week", directionRemovedKeep + time.Hour, http.StatusNotFound}, {"within it", directionRemovedKeep - time.Hour, http.StatusOK}} {
+	}{{"past its week", convpins.FilingRemovedKeep + time.Hour, http.StatusNotFound}, {"within it", convpins.FilingRemovedKeep - time.Hour, http.StatusOK}} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := directionFilingEnv(t, nil)
 			removed := time.Now().Add(-tc.age).UTC()
@@ -1055,9 +1056,7 @@ func TestDirectionRemovalMarkerPastItsWeekIsNoUndo(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			e.s.directionFilings.mu.Lock()
-			e.s.directionFilings.loaded = false // read the book as stored
-			e.s.directionFilings.mu.Unlock()
+			e.s.directionFilings.Reread()
 			e.f.setSessions("box") // its computer does not list it: only an Undo needs no row
 			if out := directionFilingPut(e.s, roleFull, "", "box", "agent-gone", "conv_lead_a"); out.Status != tc.want {
 				t.Fatalf("a write naming the marker's direction: %d %s, want %d", out.Status, out.Raw, tc.want)

@@ -690,7 +690,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	if err != nil {
 		return nil, err
 	}
-	records, err := s.directionSessionRecords(ctx)
+	filed, err := s.filings(ctx).All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -706,8 +706,8 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	if err != nil {
 		return nil, err
 	}
-	for key, e := range s.directionEntries(records) {
-		owners.File(key, e.Direction, e.live())
+	for key, e := range filed {
+		owners.File(key, e.Lead(), true)
 	}
 	links, _ := s.todos.agentLinks()
 	for _, l := range links {

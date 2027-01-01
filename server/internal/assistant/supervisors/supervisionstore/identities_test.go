@@ -265,6 +265,48 @@ func TestIdentitiesWithoutSeats(t *testing.T) {
 	}
 }
 
+// x handed its direction to y; c gave up its own for d's. What a caller names and what is stored are two readings of the
+// same text, and a key that would come back as another direction's is not shown.
+func TestStoredKeysAreNotReadAsNames(t *testing.T) {
+	s := seatDB(t)
+	s.pin(`["x","d","c"]`, `{}`)
+	s.pin(`["x","d"]`, `{}`)
+	s.handOver("x", "y", "x")
+	s.handOver("d", "c", "d")
+	const none = "-"
+	shown := func(conversation string, ok bool) string {
+		if !ok {
+			return none + conversation
+		}
+		return conversation
+	}
+	check := func(when string, want map[string][5]string) {
+		t.Helper()
+		ids := s.ids()
+		for id, w := range want {
+			if got := [5]string{ids.Fixed(id), ids.Led(id), shown(ids.Current(id)), shown(ids.Shown(id)), shown(ids.Filed(id))}; got != w {
+				t.Errorf("%s: %q is fixed, led, current, shown, filed %q, want %q", when, id, got, w)
+			}
+		}
+	}
+	check("x leads nothing", map[string][5]string{
+		"x": {"x", "", "y", "y", "y"}, "y": {"x", "x", "y", none, "y"},
+		"d": {"d", "", "c", "c", "c"}, "c": {"d", "d", "c", none, none},
+		"main-1": {"main-1", "main-1", "main-1", "main-1", "main-1"}, "A name": {"A name", "A name", "A name", "A name", "A name"}, "": {},
+	})
+	s.pin(`["y","c","x"]`, `{}`)
+	own := directionidadapt.Store(s.ids().Of("x")).ID
+	check("x leads another", map[string][5]string{"x": {own, own, "x", "y", "y"}, own: {own, "", "x", "x", "x"}, "y": {"x", "x", "y", none, "y"}})
+
+	ids, err := ReadIdentities(t.Context(), s.DB)
+	if err != nil || ids.Fixed("y") != "x" {
+		t.Errorf("read from the store alone, y's direction is %q (%v)", ids.Fixed("y"), err)
+	}
+	if ids, err := ReadIdentities(t.Context(), struct{}{}); err != nil || ids.Fixed("y") != "y" {
+		t.Errorf("without seats, y's direction is %q (%v)", ids.Fixed("y"), err)
+	}
+}
+
 // Whatever the order of pins and takeovers: an id once given is never given to another direction, a takeover keeps it,
 // and the conversation a direction is answered with names that direction again, so a write sent back with it cannot
 // reach another one.
@@ -305,7 +347,15 @@ func TestIdentitiesProperties(t *testing.T) {
 					rt.Fatalf("active lead %s reaches %q", c, lead)
 				}
 			}
+			shownBy := map[string]string{}
 			for d := range ids.lead {
+				key := directionidadapt.Store(d).ID
+				if lead, ok := ids.Shown(key); ok {
+					if ids.Fixed(lead) != key || shownBy[lead] != "" {
+						rt.Fatalf("%s is shown as %s, as is %q, and saved as %s", key, lead, shownBy[lead], ids.Fixed(lead))
+					}
+					shownBy[lead] = key
+				}
 				if lead, ok := ids.Lead(d); ok && ids.Of(lead) != d {
 					rt.Fatalf("%v is answered with %s, which names %v", d, lead, ids.Of(lead))
 				}

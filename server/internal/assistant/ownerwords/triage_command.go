@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/triage"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -56,13 +57,20 @@ const (
 // TriageStore is what the triage's dry run reads, read-only: the backfill's stores, the triage's, and the settings.
 type TriageStore interface {
 	BackfillStore
-	triage.DryStore
+	dryStore
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	TriageOpenedTaskIDs(ctx context.Context) ([]string, error)
 	OwnerUtterances(ctx context.Context, q db.OwnerUtteranceQuery) ([]db.OwnerUtteranceRow, error)
 }
 
 var _ TriageStore = (*db.DB)(nil)
+
+// dryStore is a dry run's store with the seats, which tell the direction of a filing
+// (supervisionstore.ReadIdentities). What narrows the store keeps them.
+type dryStore interface {
+	triage.DryStore
+	Transaction(ctx context.Context, fn func(pgx.Tx) error) error
+}
 
 // modelFile is the model a dry run calls: PERSONA_LIVE_AI's shape and the provider it is in the manager's settings.
 type modelFile struct {
@@ -190,18 +198,18 @@ func triageCommand(ctx context.Context, args []string, stdout, stderr io.Writer,
 			fmt.Fprintln(stdout, "warning: the chat search index has more lines in this window than one run reads: narrow it")
 		}
 	}
-	var dry triage.DryStore = st
+	var dry dryStore = st
 	if *leaveOutOpened {
 		ids, err := st.TriageOpenedTaskIDs(ctx)
 		if err != nil {
 			return fmt.Errorf("read the tasks the triage opened: %w", err)
 		}
 		fmt.Fprintf(stdout, "left out: %d tasks the triage opened itself\n", len(ids))
-		dry = withoutOpened{DryStore: st, opened: ids}
+		dry = withoutOpened{dryStore: st, opened: ids}
 	}
 	if *noCorrections {
 		fmt.Fprintln(stdout, "left out: the owner's corrections")
-		dry = withoutCorrections{DryStore: dry}
+		dry = withoutCorrections{dryStore: dry}
 	}
 	return triage.DryRun(ctx, dry, client, lang, lines, stdout, *rows, *concurrency)
 }
@@ -236,7 +244,7 @@ func readQueue(ctx context.Context, st TriageStore, since, until time.Time) ([]d
 }
 
 // withoutCorrections is a dry run's store that has none of the owner's corrections (--without-corrections).
-type withoutCorrections struct{ triage.DryStore }
+type withoutCorrections struct{ dryStore }
 
 // OwnerUtteranceCorrections are none.
 func (withoutCorrections) OwnerUtteranceCorrections(context.Context, int) ([]db.OwnerUtteranceRow, error) {
@@ -245,13 +253,13 @@ func (withoutCorrections) OwnerUtteranceCorrections(context.Context, int) ([]db.
 
 // withoutOpened is a dry run's store without the tasks the triage opened itself (--without-opened).
 type withoutOpened struct {
-	triage.DryStore
+	dryStore
 	opened []string
 }
 
 // TriageTasks are the span's tasks but those, still at most limit.
 func (s withoutOpened) TriageTasks(ctx context.Context, span db.TriageTaskSpan, limit int) ([]db.TriageTask, error) {
-	tasks, err := s.DryStore.TriageTasks(ctx, span, limit+len(s.opened))
+	tasks, err := s.dryStore.TriageTasks(ctx, span, limit+len(s.opened))
 	if err != nil {
 		return nil, err
 	}

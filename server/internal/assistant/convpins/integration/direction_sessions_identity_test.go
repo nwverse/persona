@@ -206,7 +206,7 @@ func TestDirectionSessionsDropStaleLeadSpelling(t *testing.T) {
 	svc, _ := sessionPGService(t, store, idleAssistant("keep-fixed"), idleAssistant("keep-current"), idleAssistant("drop-old"))
 	ensureSeat(t, observer, "x")
 	book := map[string]any{
-		`["mac","keep-fixed"]`:  map[string]any{"direction": "x", "at": time.Now().UTC()},
+		`["mac","keep-fixed"]`:   map[string]any{"direction": "x", "at": time.Now().UTC()},
 		`["mac","keep-current"]`: map[string]any{"direction": "y", "at": time.Now().UTC()},
 		`["mac","drop-old"]`:     map[string]any{"direction": "x-old-lead", "at": time.Now().UTC()},
 	}

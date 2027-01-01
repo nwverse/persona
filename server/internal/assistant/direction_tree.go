@@ -223,9 +223,9 @@ func (s *Service) directionSessionsOn(ctx context.Context, machine string, list 
 	}
 	cfg := s.settings(ctx)
 	current := func(id string) bool { return id != "" && id != cfg.Main && slices.Contains(cfg.Leaders, id) }
-	if records, err := s.directionSessionRecords(ctx); err == nil {
-		for k, e := range s.directionEntries(records) {
-			if k[0] == machine && e.live() && current(e.Direction) {
+	if filed, err := s.filings(ctx).All(ctx); err == nil {
+		for k, e := range filed {
+			if k[0] == machine && current(e.Lead()) {
 				return true
 			}
 		}

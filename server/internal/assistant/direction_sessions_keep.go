@@ -29,13 +29,13 @@ func (s *Service) directionKeep(ctx context.Context, cfg Settings) ([]SessionRef
 	if err != nil {
 		return nil, err
 	}
-	records, err := s.directionSessionRecords(ctx)
+	filed, err := s.filings(ctx).All(ctx)
 	if err != nil {
 		return nil, err
 	}
 	look := newDirectionLook(s, nil)
 	look.Freeze()
-	placed, err := s.directionPlacements(ctx, rules, records, current, look)
+	placed, err := s.directionPlacements(ctx, rules, filed, current, look)
 	if err != nil {
 		return nil, err
 	}
@@ -66,13 +66,13 @@ func (s *Service) directionFiledSessions(ctx context.Context, cfg Settings) (map
 	if !slices.ContainsFunc(cfg.Leaders, current) {
 		return nil, nil
 	}
-	records, err := s.directionSessionRecords(ctx)
+	filed, err := s.filings(ctx).All(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := map[[2]string]bool{}
-	for k, e := range s.directionEntries(records) {
-		if e.live() && current(e.Direction) {
+	for k, e := range filed {
+		if current(e.Lead()) {
 			out[k] = true
 		}
 	}

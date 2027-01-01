@@ -116,15 +116,7 @@ func (d Directory) Identities(ctx context.Context, known []string) (Identities, 
 	if s, err := d.readKnown(ctx); err == nil {
 		return s.identities, s.identitiesErr
 	}
-	var ids Identities
-	var invalid error
-	if err := d.repo.Transaction(ctx, func(tx pgx.Tx) (err error) {
-		ids, invalid, err = readIdentities(ctx, tx)
-		return err
-	}); err != nil {
-		return Identities{}, err
-	}
-	return ids, invalid
+	return readTransaction(ctx, d.repo.Transaction)
 }
 
 // readIdentities tells a takeover that does not hold (invalid) from a failed read: the seats themselves are still good

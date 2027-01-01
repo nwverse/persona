@@ -1,31 +1,106 @@
 package supervisionstore
 
 import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 )
 
-// Fixed maps a wire id to its stable stored id. When the id names no direction (a main/ordinary conversation or an
-// origin) it is returned unchanged, so callers that historically accepted those keep byte-identical behaviour.
-// Callers read Identities once and share the result; this method does no I/O.
+// What is kept by direction is stored under the id the direction keeps, and shown under the conversation that leads it
+// now. The same text can be both, for two directions: x handed its direction to y and leads another since. So each
+// method here takes one of the two, never either: Fixed, Led and Current what a caller named; Shown and Filed a stored
+// key. None reads anything: a request reads the identities once and hands these methods on.
+
+// Fixed is the key to store what a caller names id under. An id that names no direction (the main conversation, a name
+// written by hand) is its own key.
 func (i Identities) Fixed(id string) string {
 	if d := i.Of(id); d != direction("") {
-		if fixed := directionidadapt.Store(d).ID; fixed != "" {
-			return fixed
-		}
+		return directionidadapt.Store(d).ID
 	}
 	return id
 }
 
-// Shown maps a stored key to the conversation that leads it for display. With no current lead, a key that is unknown
-// or still names itself is shown verbatim; a key that resolves to a different direction is hidden (ok=false) so saving
-// what the owner sees cannot write the old direction's settings onto another one.
-func (i Identities) Shown(key string) (string, bool) {
-	if lead, ok := i.Lead(direction(key)); ok && lead != "" {
-		return lead, true
+// Led is the key of the direction conversation itself leads or led last, for what a conversation may do. It is empty for
+// one that handed its direction over and leads none since, which Fixed would take for the direction named after it, and
+// the conversation's own id for one that never led any.
+func (i Identities) Led(conversation string) string {
+	if d := i.held(conversation); d != direction("") {
+		return directionidadapt.Store(d).ID
 	}
-	d := i.Of(key)
-	if d == direction("") || directionidadapt.Store(d).ID == key {
-		return key, true
+	if i.known(conversation) {
+		return ""
+	}
+	return conversation
+}
+
+// Current is the conversation that leads what a caller names id now; id itself when it names no direction. It is false
+// when no conversation stands for that direction any more.
+func (i Identities) Current(id string) (conversation string, ok bool) { return i.Shown(i.Fixed(id)) }
+
+// Shown is a stored setting's key as its owner reads it. It is false for a key that must not be shown, as saving it
+// again would write the setting of another direction: a direction whose last lead leads another now, and the id an older
+// manager wrote for a conversation that leads under another key.
+func (i Identities) Shown(key string) (conversation string, ok bool) {
+	if i.known(key) {
+		return i.shown(key)
+	}
+	if i.held(key) != direction("") {
+		return "", false
+	}
+	return key, true
+}
+
+// Filed is the conversation that leads the direction one stored record belongs to. It is Shown, but a key that is no
+// direction's id is the conversation an older manager wrote: a record of its own takes nothing from another's.
+func (i Identities) Filed(key string) (conversation string, ok bool) {
+	if i.known(key) {
+		return i.shown(key)
+	}
+	return key, true
+}
+
+// shown is Lead without the last lead of a direction none leads: that conversation now stands for another.
+func (i Identities) shown(key string) (string, bool) {
+	if conversation, ok := i.Lead(direction(key)); ok {
+		return conversation, true
 	}
 	return "", false
+}
+
+func (i Identities) known(key string) bool {
+	_, known := i.lead[direction(key)]
+	return known
+}
+
+// Fixed is Identities.Fixed of one id, read for it alone.
+func (d Directory) Fixed(ctx context.Context, id string) (string, error) {
+	ids, err := d.Identities(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	return ids.Fixed(id), nil
+}
+
+// ReadIdentities reads them from the seats of store, for a component that holds the store and no Directory. A store
+// without seats has no direction that changed hands: every key stands for itself.
+func ReadIdentities(ctx context.Context, store any) (Identities, error) {
+	seats, ok := store.(interface {
+		Transaction(context.Context, func(pgx.Tx) error) error
+	})
+	if !ok {
+		return Identities{}, nil
+	}
+	return readTransaction(ctx, seats.Transaction)
+}
+
+func readTransaction(ctx context.Context, transaction func(context.Context, func(pgx.Tx) error) error) (ids Identities, err error) {
+	var invalid error
+	if err := transaction(ctx, func(tx pgx.Tx) (err error) {
+		ids, invalid, err = readIdentities(ctx, tx)
+		return err
+	}); err != nil {
+		return Identities{}, err
+	}
+	return ids, invalid
 }
