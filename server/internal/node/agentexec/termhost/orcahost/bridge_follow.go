@@ -230,7 +230,7 @@ func (b *Bridge) follow(ctx context.Context, o *openChat) {
 		case <-o.nudged:
 		}
 		t.Stop()
-		if ctx.Err() != nil || !b.local.Watched(o.persona) {
+		if ctx.Err() != nil || !b.runtime.Watched(o.persona) {
 			return
 		}
 		pause = b.look(ctx, o, b.now())

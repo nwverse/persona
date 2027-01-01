@@ -29,7 +29,6 @@ type promptViewsHost struct {
 	store platform.Store
 }
 
-func (host promptViewsHost) AssistantID() string   { return "" }
 func (host promptViewsHost) Store() platform.Store { return host.store }
 func (host promptViewsHost) Logf(string, ...any)   {}
 

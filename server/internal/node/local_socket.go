@@ -38,7 +38,7 @@ import (
 var hookPeerPID = peer.SocketPeerPID
 
 func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBinding) {
-	if n.restrictReadonlySocket(ctx, c) {
+	if readonlyreport.RestrictSocket(ctx, c, n.serveReadonlyTool) {
 		c.Close()
 		return
 	}
@@ -59,7 +59,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			_ = json.NewEncoder(c).Encode(readonlyreport.FailureResult(req.Kind, readonlyreport.PeerRefusalMessage))
 			return
 		}
-		_ = json.NewEncoder(c).Encode(n.readonlyReportSocketRPC(ctx, req, pid))
+		_ = json.NewEncoder(c).Encode(n.reports().SocketRPC(ctx, req, pid, readonlyreport.NodePeer(processExecPath, updateProcessArgv), portSources{n}))
 		return
 	}
 	if req.Kind == agyProfileDrainKind {
@@ -100,7 +100,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	}
 
 	if req.Kind == "hook" && n.replayed != nil {
-		n.ahead.Note(req) // a deferred replay leaves newer live hooks alone
+		n.flow.Ahead().Note(req) // a deferred replay leaves newer live hooks alone
 	}
 
 	var resp any
@@ -127,10 +127,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			p := n.processes.Session(id)
 			return p.ProvesHooks()
 		}
-		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
-			out, postWrite = n.toolGate.Receipts().Attach(ctx, id, tool, out, owns, n.peer.Call)
-			return out
-		})
+		return n.hookRequest(ctx, req, owns, &postWrite)
 	}
 	if result, handled := hooks.RouteHook(ctx, req, live, n.toolGate.Authorizer()); handled {
 		if result.Output != nil {
@@ -144,11 +141,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
 			resp = n.agyHookKind(req)
 		case nodeclient.CodexBoundaryKind:
-			resp = n.handleCodexBoundaryHook(ctx, sent)
+			resp = n.boundaryRequest(ctx, sent)
 		case nodeclient.CursorHookKind: // a Cursor CLI hook's report of the pane's conversation and turn (cursor_pane.go)
 			resp = n.cursorHookKind(req)
 		case nodeclient.CodexHookKind:
-			resp = map[string]any{"ok": n.handleCodexHook(req)}
+			resp = map[string]any{"ok": n.hookDriver().Handle(req.Pane, req.Input)}
 		case "claude-plugin.status": // which sessions' Persona plugin polls this node (ccplugin.go): installers, doctor
 			resp = n.ccPluginStatusNow()
 		case "ping": // personad node doctor, persona-link node switch: a round trip that changes nothing
@@ -177,7 +174,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
 			resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
 		case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
-			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), codexHookSource{n: n}); ok {
+			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), n.hookSource()); ok {
 				resp = check
 			} else {
 				resp = map[string]any{}
@@ -189,13 +186,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), "node-larkgate.runtime_denied")}
 			}
 		case "ask":
-			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Ask(ctx, req, n.localOwner(ctx, c), n.ask)
+			resp = hooks.NewScripts(n.peer, n.flow.Outbox(), n).Ask(ctx, req, n.localOwner(ctx, c), n.ask)
 		case "notify":
-			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Notify(ctx, req, n.localOwner(ctx, c), n.spool, n.replay)
+			resp = hooks.NewScripts(n.peer, n.flow.Outbox(), n).Notify(ctx, req, n.localOwner(ctx, c), n.flow.Spool(), n.replay)
 		case "direction.create", "direction.progress", "conversation.quiet_send", "conversation.daemon_alert", nodeclient.DirectionFileKind, nodeclient.DirectionFilingKind:
 			resp = hooks.Direction(ctx, n.peer, req, n.localOwner(ctx, c), n)
 		case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
-			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Decision(ctx, req, n.localOwner(ctx, c))
+			resp = hooks.NewScripts(n.peer, n.flow.Outbox(), n).Decision(ctx, req, n.localOwner(ctx, c))
 		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
 			if !n.localOwner(ctx, c) {
 				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: hooks.ScriptRefusal}
@@ -240,12 +237,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
-			if req.A2AToken != "" {
+			if req.A2AToken != "" || req.AgentBrowserToken != "" {
 				if !n.localOwner(ctx, c) {
 					resp = map[string]any{"tools": []proto.Tool{}}
 					break
 				}
-				resp = n.scopedA2AMCP(ctx, req)
+				if req.AgentBrowserToken != "" {
+					resp = n.scopedAgentBrowserMCP(ctx, req)
+				} else {
+					resp = n.scopedA2AMCP(ctx, req)
+				}
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {
@@ -354,7 +355,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// shortcut: a gate that comes or goes while the hub's tools stay the same shows at their next change.
 				visibility := localext.DiscoveryVisibility(res)
 				visitor := n.sessionFlags().Visitor(session)
-				if res.Tools != nil && rt != nil && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
+				nativeCodexGate := rt == nil && assistant && n.assistantOrigin(session) != originInbox && n.processes.NativeCodexGate(session, true) != nil
+				if res.Tools != nil && (rt != nil || nativeCodexGate) && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 				}
 				if res.Tools != nil && detectedGuest {
@@ -387,12 +389,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
-			if req.A2AToken != "" {
+			if req.A2AToken != "" || req.AgentBrowserToken != "" {
 				if req.CodeWriteHash != "" || !n.localOwner(ctx, c) {
 					resp = proto.TextResult("A2A requires the runtime to own this session", true)
 					break
 				}
-				resp = n.scopedA2AMCP(ctx, req)
+				if req.AgentBrowserToken != "" {
+					resp = n.scopedAgentBrowserMCP(ctx, req)
+				} else {
+					resp = n.scopedA2AMCP(ctx, req)
+				}
 				break
 			}
 			if err := n.awaitStateLoaded(ctx); err != nil {
@@ -521,9 +527,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = n.saveMailAttachment(ctx, req.Args, sid, assistant, guest)
 				break
 			}
-			// A command gate's tool runs here for one of the runtime's assistant conversations only, as on the runtime
+			// A command gate's tool runs here for a runtime's or native Codex's assistant conversation, as on the runtime
 			// socket (runtimehost.go): through the gate (larkCheck), then the skill's script.
-			if rt != nil && !guest && req.ToolSet == "" && n.assistantCallers().RuntimeAssistantChat(rt, sid) && n.assistantCallers().RuntimeWorkerCaller(c, rt, sid) {
+			runtimeGate := rt != nil && n.assistantCallers().RuntimeAssistantChat(rt, sid) && n.assistantCallers().RuntimeWorkerCaller(c, rt, sid)
+			nativeCodexGate := rt == nil && assistant && n.assistantOrigin(sid) != originInbox && n.processes.NativeCodexGate(sid, false) != nil
+			if !guest && !n.sessionFlags().Visitor(sid) && req.ToolSet == "" && (runtimeGate || nativeCodexGate) {
 				if g := n.gateTool(req.Name); g != nil {
 					if !n.catalog().Visible(ctx, sid, req.Name) {
 						resp = toolgate.Denied()

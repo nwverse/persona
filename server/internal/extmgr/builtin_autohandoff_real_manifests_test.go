@@ -36,9 +36,9 @@ func realAutoHandoffHub(t *testing.T, id string, optIn bool) (h *Manager, old *e
 	store := &marketTestStore{extensionStore: newExtensionStore()}
 	h.store = store
 	h.opts.Store = store
-	raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
+	raw, err := os.ReadFile(filepath.Join("../../../extensions", id, "persona-extension.json"))
 	if err != nil {
-		t.Fatalf("read built-in manifest %s: %v", id, err)
+		t.Fatalf("read package manifest %s: %v", id, err)
 	}
 	desc := builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: raw, AutoHandoff: optIn}
 	reg, ctx := restartWithBuiltin(t, h, id, desc), t.Context()

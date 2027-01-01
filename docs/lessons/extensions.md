@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- A retired Manager registration cannot tell a test whether the standalone extension is available (#52382).
+  Run the real program for connector tests and register its old slot only on the test Manager that needs it.
+  Run the Assistant archive tests with the same fixture. Schedule both trim checks from connector metadata.
+
 - An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
 
 - A historical package can match its signed checksum and still report the wrong version
@@ -363,6 +367,10 @@
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
+
+- Identical usage totals can cover one recorded date or a whole week (#52825).
+  Track matching dates in both periods after filtering. Test a day with requests
+  and zero tokens alongside a day with no matching records.
 
 - The largest daily total can belong to a different model than the leader
   over several dates (#51338). Aggregate all matching records before ranking.

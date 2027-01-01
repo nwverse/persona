@@ -110,8 +110,8 @@ const hub = (o: Partial<HubUpdateStatus> = {}): HubUpdateStatus => ({
 describe("Persona server update", () => {
   it("names the channel, the state and the history", () => {
     expect([channelTitle("release"), channelTitle("docker"), channelTitle("")]).toEqual(["发布版", "Docker", "开发版"]);
-    expect(updateStateTitle(hub({ state: "waiting_idle" }))).toBe("等待助手和 Agent 进入空闲状态");
-    expect(updateStateTitle(hub({ state: "waiting_idle", busy: [{ machine_id: "m", machine: "M", title: "t" }] }))).toBe("等待 1 个进行中的任务完成");
+    expect(updateStateTitle(hub({ state: "waiting_idle" }))).toBe("正在检查重启影响");
+    expect(updateStateTitle(hub({ state: "waiting_idle", busy: [{ machine_id: "m", machine: "M", title: "t" }] }))).toBe("重启前正在检查 1 项");
     expect(updateStateTitle(hub())).toBe("已是最新");
     expect([recordTitle("updated"), recordTitle("held"), recordTitle("failed")]).toEqual(["已更新", "未自动安装", "更新失败"]);
     expect([recordTone("updated"), recordTone("rolled_back"), recordTone("held"), recordTone("failed")]).toEqual(["green", "orange", "orange", "red"]);

@@ -8,6 +8,10 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.api.ManagerRoster
+import persona.core.contracts.api.UsageAccount
+import persona.core.domain.counts.CountsViewEvent
+import persona.core.domain.counts.KeptCountsViews
 import persona.core.domain.inbox.InboxBar
 import persona.core.domain.inbox.InboxGroup
 import persona.core.domain.inbox.InboxItem
@@ -22,6 +26,11 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    internal fun sidebarAlias(raw: String, local: String) = Unit
+    internal fun restoredSidebarKeys(keys: List<String>) = Unit
+    fun usageWindows(accounts: List<UsageAccount>, now: Instant, live: List<UsageAccount>) = Unit
+    internal fun countsViews(before: KeptCountsViews, event: CountsViewEvent, after: KeptCountsViews) = Unit
+    internal fun countsRoster(before: KeptCountsViews, hub: String, features: Set<String>, roster: ManagerRoster, after: KeptCountsViews) = Unit
     fun sideFold(rows: List<AgentSession>, listed: List<AgentSession>, hierarchy: Boolean) = Unit
     fun sidePanel(parent: Session?, children: List<Session>, held: List<Session>, local: SideRollup) = Unit
     fun cardRoutes(cards: List<Interaction>, sideFold: Boolean) = Unit

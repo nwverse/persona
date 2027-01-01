@@ -112,7 +112,7 @@ func TestInboxGroupPutEventDoesNotReopenMergedMember(t *testing.T) {
 	if len(g.appends) != 1 || g.appends[0].Event != member.ID {
 		t.Fatalf("appends %+v, want the forced member append", g.appends)
 	}
-	if member.DoneAt != nil || slices.Contains(chainKinds(member), ChainReopened) {
+	if member.DoneAt != nil || slices.Contains(chainKinds(member), record.ChainReopened) {
 		t.Fatalf("merged member was reopened: %+v, chain %v", member, chainKinds(member))
 	}
 	if !survivor.Open() || survivor.DoneBy != "" {

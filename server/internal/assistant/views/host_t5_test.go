@@ -62,11 +62,6 @@ func (h *cardHost) Handle(pattern string, fn http.HandlerFunc) {
 
 func (h *cardHost) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
 
-// HandleModuleCardAction handles no cards in these tests: none of these tests' cards belongs to Health or owner-words progress.
-func (h *cardHost) HandleModuleCardAction(http.ResponseWriter, *http.Request, ViewActionStore, string, string, wire.ViewActionInput) bool {
-	return false
-}
-
 // pagesSettings are the fields of the root's Settings that the views read in these tests (Service.settings): the
 // Dashboards switch. pagesTestService also saves the assistant's machine, the main conversation main-1 on "server" and
 // the time zone UTC; no method these tests reach reads MainChat (left to the nil Host), and the root's location in UTC
@@ -86,9 +81,6 @@ type pagesHost struct {
 }
 
 func (h *pagesHost) Store() platform.Store { return h.store }
-
-// AssistantID is the root's Service.id: none, as newServiceOn passes Options{}.
-func (h *pagesHost) AssistantID() string { return "" }
 
 // ViewSettings is the root's ViewSettings for pagesTestService: Dashboards from h.set, UTC timezone.
 func (h *pagesHost) ViewSettings(context.Context) SettingsView {
@@ -113,7 +105,9 @@ func (pagesHostRoutines) Deleted(_ context.Context, _ string, routineID string) 
 	noPageRoutine(routineID)
 }
 
-func (h *pagesHost) PageRoutines() PageRoutines { return pagesHostRoutines{} }
+func (h *pagesHost) routinesOption() Option {
+	return WithPageRoutines(func() PageRoutines { return pagesHostRoutines{} })
+}
 
 func noPageRoutine(routineID string) {
 	if routineID != "" {
@@ -147,7 +141,7 @@ func pagesTestService(t *testing.T) (*Component, *pagesHost, *db.DB) {
 	f.base.SetWebBase("https://hub.example.com")
 	on := true
 	h := &pagesHost{fakeHub: f, store: repositorystore.New(database), set: pagesSettings{Dashboards: &on}}
-	return New(h), h, database
+	return New(h, h.routinesOption()), h, database
 }
 
 // setSettings is the root's setSettings for the views: fn applied to the settings the host answers from, read again

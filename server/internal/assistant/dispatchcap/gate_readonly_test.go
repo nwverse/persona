@@ -15,6 +15,10 @@ import (
 
 type externalTestGate struct{ extensionlarkgate.Classifier }
 
+func (g externalTestGate) Actor(args []string) (bot bool, label string) {
+	return g.CLIBotActor(args), g.ActorLabel(args)
+}
+
 func (g externalTestGate) CLIBotOutbound(path string, args []string) bool {
 	return (path == "/im/+messages-send" || path == "/im/+messages-reply") && g.CLIBotActor(args)
 }

@@ -152,3 +152,15 @@ func (b *Book) ViewsOf(session string) []fleetstate.ActiveCardView {
 	}
 	return out
 }
+
+// PermissionWaiting reports whether session has a pending permission card of its own. Display mirrors in other
+// conversations are not the blocking card.
+func (b *Book) PermissionWaiting(session string) bool {
+	for _, view := range b.ViewsOf(session) {
+		ix := view.Ix()
+		if ix.MirrorOf == "" && ix.Kind == proto.IxPermission {
+			return true
+		}
+	}
+	return false
+}

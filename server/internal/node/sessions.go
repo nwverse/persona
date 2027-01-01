@@ -603,7 +603,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 		s.SetEngineHistory(st.EngineHistory()) // sessionexec/switchflow/move.go
 	}
 	pc, _ := n.ccPlugins.Compaction(s.SessionID)
-	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
+	n.flow.Turns().ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, peer.PluginCompactionTTL, func() { n.ccPlugins.EndCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
 	n.processes.ShowMark(n.recoveryRecords(), s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
 	n.processes.DecorateExitError(s)
 	if hasState && st.TaskExecution() {
@@ -920,8 +920,8 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 		s.Model = n.codexPool.ModelNow(id, c, thread, s.Model)
 		s.Capabilities.Model = proto.Bool(true)
 	}
-	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout) // joined on its app-server: its effort (codex_effort.go)
-	n.codexTerminalRow(id, s, rollout)                   // on the terminal route: typed /model (codex_terminal_modes.go)
+	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout)          // joined on its app-server: its effort (codex_effort.go)
+	n.terminalModes().TerminalRow(id, s, rollout.terminalFacts()) // on the terminal route: typed /model (codex_terminal_modes.go)
 	n.codexPool.SpeedRow(s)
 	if s.ServiceTier == "" {
 		s.ServiceTier = rollout.speed.Tier

@@ -21,7 +21,6 @@ import {
   answeredItems,
   cardFiled,
   cardSent,
-  dayLabel,
   field,
   feedNotice,
   getFeedState,
@@ -252,7 +251,6 @@ const PLAN_REMEMBER_CLASS = "text-[12.5px]";
 
 export function PlanCard({ plan }: { plan: TaskPlan }) {
   const [remember, setRemember] = useState(false);
-  const [scheduleGrant, setScheduleGrant] = useState(false);
   const [editing, setEditing] = useState(false);
   const [ultraChoice, setUltraChoice] = useState<Record<number, boolean>>({});
   const [workspaceChoice, setWorkspaceChoice] = useState<Record<number, TaskWorkspace>>({});
@@ -260,12 +258,10 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
     <AssistantPlanCard
       plan={plan}
       remember={remember}
-      scheduleGrant={scheduleGrant}
       editing={editing}
       ultraChoice={ultraChoice}
       workspaceChoice={workspaceChoice}
       setRemember={setRemember}
-      setScheduleGrant={setScheduleGrant}
       setEditing={setEditing}
       setUltraChoice={setUltraChoice}
       setWorkspaceChoice={setWorkspaceChoice}
@@ -1075,8 +1071,6 @@ export const RouteChip = memo(function RouteChip({ conversation }: { conversatio
   );
 });
 
-export function DayLine({ date }: { date: Date }) {
-  return <div className="py-1 text-center text-label text-ink-3">{dayLabel(date)}</div>;
-}
+export { DayLine } from "../chat/DayLine";
 
 export { TaskMark, place };

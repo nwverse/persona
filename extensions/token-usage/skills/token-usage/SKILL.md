@@ -151,9 +151,17 @@ tool cannot report changes for that date, explain the limitation without substit
 ## Other usage questions
 
 - Use `usage_summary` with `today`, `7d` or `30d` for today, the last seven days or the last
-  30 days. Compare `total` with `before` for the preceding equal number of days.
-  For example, `{"range":"7d"}` includes all breakdowns. Add `group_by` to request
-  just `model`, `machine`, `launcher` or `day`.
+  30 days. To compare `total` with `before`, add `include_coverage`, for example
+  `{"range":"7d","include_coverage":true}`. Keep any requested filters. Add
+  `group_by` to request just `model`, `machine`, `launcher` or `day`.
+  State how many days had matching records in `coverage.current` and `coverage.previous`.
+  Flag gaps before drawing conclusions. If either period has no records, skip
+  the comparison. If both have records and the previous count was zero,
+  report only the absolute change. Today is still in progress.
+- For questions about missing dates in any summary, use `include_coverage` and
+  report `dates_without_records` in `coverage.time_zone`. A recorded day can have
+  zero tokens. Never infer inactivity or complete sync from these dates. If the
+  command lacks this option, explain that date coverage is unavailable.
 - For a ranking, use `usage_top`, for example `{"range":"30d","dim":"model","n":5}`.
   Choose `model`, `machine` or `launcher` for `dim`.
 - Use the model and computer names. An empty launcher means the session started directly in a terminal.

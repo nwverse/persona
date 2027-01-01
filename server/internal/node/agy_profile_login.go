@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 )
 
 // Login/status rendering for managed profiles. The token inspection, OAuth URL
@@ -23,7 +24,7 @@ func agyProfileBinding(identity string, signedIn bool) string {
 
 // LoginAgyProfile invokes the installed CLI's OAuth login in the profile HOME.
 func LoginAgyProfile(ctx context.Context, home, id string, noBrowser bool, in io.Reader, out io.Writer) error {
-	return profile.LoginWith(ctx, home, id, noBrowser, in, out, findAgyExecutable)
+	return profile.LoginWith(ctx, home, id, noBrowser, in, out, func() string { return companions.FindAgyExecutable(userHome(), agentSystemDirs) })
 }
 
 // Profile home/data layout and environment construction. The pure path,

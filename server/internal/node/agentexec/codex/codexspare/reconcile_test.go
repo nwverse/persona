@@ -1,25 +1,14 @@
 package codexspare
 
-import (
-	"reflect"
-	"testing"
-)
-
-type fakePort struct {
-	abandoned []string
-	locked    []string
-}
-
-func (f *fakePort) AbandonFreshStart(id string) { f.abandoned = append(f.abandoned, id) }
-func (f *fakePort) Lock(id string) func()       { f.locked = append(f.locked, id); return func() {} }
+import "testing"
 
 func TestBeforeColdStartDropsRecycledAdoptedSpare(t *testing.T) {
-	f := &fakePort{}
-	if got := BeforeColdStart(f, false, "codex", "spare-id"); got != "" {
+	got, abandoned := BeforeColdStart(false, "codex", "spare-id")
+	if got != "" {
 		t.Fatalf("BeforeColdStart returned %q, want an empty id", got)
 	}
-	if !reflect.DeepEqual(f.abandoned, []string{"spare-id"}) {
-		t.Fatalf("abandoned = %v, want [spare-id]", f.abandoned)
+	if abandoned != "spare-id" {
+		t.Fatalf("abandoned = %v, want [spare-id]", abandoned)
 	}
 }
 
@@ -33,29 +22,22 @@ func TestBeforeColdStartKeepsResumeAndOtherAgents(t *testing.T) {
 		{resume: false, agent: "claude", id: "spare-id"},
 		{resume: false, agent: "codex", id: ""},
 	} {
-		f := &fakePort{}
-		if got := BeforeColdStart(f, tt.resume, tt.agent, tt.id); got != tt.id {
+		got, abandoned := BeforeColdStart(tt.resume, tt.agent, tt.id)
+		if got != tt.id {
 			t.Fatalf("BeforeColdStart(%v, %q, %q) = %q, want %q", tt.resume, tt.agent, tt.id, got, tt.id)
 		}
-		if len(f.abandoned) != 0 {
-			t.Fatalf("BeforeColdStart(%v, %q, %q) abandoned %v", tt.resume, tt.agent, tt.id, f.abandoned)
+		if len(abandoned) != 0 {
+			t.Fatalf("BeforeColdStart(%v, %q, %q) abandoned %v", tt.resume, tt.agent, tt.id, abandoned)
 		}
 	}
 }
 
 func TestLockForTakesTheFinalConversationLock(t *testing.T) {
-	f := &fakePort{}
-	unlock := LockFor(f, "spare-id", "new-id")
-	unlock()
-	if !reflect.DeepEqual(f.locked, []string{"new-id"}) {
-		t.Fatalf("locked = %v, want [new-id]", f.locked)
+	if !NeedsFinalLock("spare-id", "new-id") {
+		t.Fatal("missing lock for new-id")
 	}
-
-	f = &fakePort{}
-	unlock = LockFor(f, "same-id", "same-id")
-	unlock()
-	if len(f.locked) != 0 {
-		t.Fatalf("LockFor locked %v when the id did not change", f.locked)
+	if NeedsFinalLock("same-id", "same-id") {
+		t.Fatal("would take the same lock twice")
 	}
 }
 
@@ -63,23 +45,20 @@ func TestLockForTakesTheFinalConversationLock(t *testing.T) {
 // the adopted spare's id and its lifecycle lock, the spare is recycled, the
 // fresh start drops the never-run id, and the final lock names the new id.
 func TestFreshSendAfterRecycledAdoptedSpare(t *testing.T) {
-	f := &fakePort{}
+
 	const spareID = "spare-id"
 	const newID = "new-id"
 	lockedID := spareID
 
-	id := BeforeColdStart(f, false, "codex", spareID)
+	id, abandoned := BeforeColdStart(false, "codex", spareID)
 	if id != "" {
 		t.Fatalf("recycled spare id survived the fresh-start guard: %q", id)
 	}
 	id = newID
-	unlock := LockFor(f, lockedID, id)
-	unlock()
-
-	if !reflect.DeepEqual(f.abandoned, []string{spareID}) {
-		t.Fatalf("abandoned = %v, want [%s]", f.abandoned, spareID)
+	if abandoned != spareID {
+		t.Fatalf("abandoned = %v, want %s", abandoned, spareID)
 	}
-	if !reflect.DeepEqual(f.locked, []string{newID}) {
-		t.Fatalf("locked = %v, want [%s]", f.locked, newID)
+	if !NeedsFinalLock(lockedID, id) {
+		t.Fatalf("missing final lock for %s", id)
 	}
 }

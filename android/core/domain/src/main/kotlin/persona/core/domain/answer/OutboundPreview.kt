@@ -4,6 +4,7 @@ import persona.core.contracts.CoreText
 import persona.core.contracts.CoreText.Key
 import persona.core.contracts.Interaction
 import persona.core.contracts.MessagePreview
+import persona.core.contracts.OutboundReviewState
 import persona.core.contracts.SenderOption
 
 /** Outward channels that make a permission card an outward write (U1-V1, `docs/review/ux-invariants.md`). */
@@ -96,15 +97,83 @@ val Interaction.isOutboundCard: Boolean
         isOutboundMessageChannel(toolName) ||
         isOutboundMessageChannel(degradedPreviewChannel)
 
-/** Any outward card, truncation, or review floor that must be reviewed on the full card before Allow. */
+/**
+ * Rule 1 message indicators: an outward gated command, one of the eight outward channels (card tool name or
+ * remembered degraded channel) or a canonical preview (present or degraded) is always a message card; when a review
+ * state is declared, manager-owned outbound message metadata (`editable_text` present — including an empty string,
+ * which is still a declared message draft — `sender_options`, `default_sender`, `draft_sha256`, `lint_report`) also
+ * makes it a message card. A message-indicator card is never exempted by `external_operation_complete`; a legacy
+ * card without a declared state keeps its existing U1-V7 behavior.
+ */
+val Interaction.isOutboundMessageIndicator: Boolean
+    get() {
+        if ((gatedCommand != null && outwardWrite == true) ||
+            isOutboundMessageChannel(toolName) ||
+            isOutboundMessageChannel(degradedPreviewChannel) ||
+            messagePreview != null ||
+            degradedOutboundPreview) return true
+        if (outboundReviewState == null) return false
+        return editableText != null ||
+            !senderOptions.isNullOrEmpty() ||
+            !defaultSender.isNullOrBlank() ||
+            !draftSha256.isNullOrBlank() ||
+            lintReport != null
+    }
+
+/**
+ * Normalized outward review state mirroring `proto.Interaction.NormalizeOutboundReviewState` with the Android
+ * message-indicator precedence: Rule 1 indicators always resolve to [OutboundReviewState.Message]; otherwise a
+ * declared `external_operation_complete` with a blank summary downgrades to
+ * [OutboundReviewState.ExternalOperationIncomplete]; `null` (older hub) stays `null` for the legacy U1-V7 floor.
+ */
+val Interaction.normalizedOutboundReviewState: OutboundReviewState?
+    get() {
+        if (isOutboundMessageIndicator) return OutboundReviewState.Message
+        return when (outboundReviewState) {
+            null -> null
+            OutboundReviewState.ExternalOperationComplete ->
+                if (summary.isNullOrBlank()) OutboundReviewState.ExternalOperationIncomplete
+                else OutboundReviewState.ExternalOperationComplete
+            OutboundReviewState.Message, OutboundReviewState.ExternalOperationIncomplete,
+            OutboundReviewState.OpaqueAgentProxy, OutboundReviewState.Unknown -> outboundReviewState
+        }
+    }
+
+/**
+ * Full-card approval floor (Allow, Always and OwnerReply) across Rule 1/2/3:
+ * Rule 1 message indicators need a canonical outbound body; otherwise a declared review state only lets an
+ * `external_operation_complete` card with a non-blank summary approve without a message preview (all other states
+ * fail closed); a legacy card (`outboundReviewState == null`) keeps the existing outward-card body floor.
+ */
+val Interaction.blocksFullCardOutboundApproval: Boolean
+    get() = when {
+        isOutboundMessageIndicator -> !hasCanonicalOutboundBody
+        outboundReviewState != null ->
+            normalizedOutboundReviewState != OutboundReviewState.ExternalOperationComplete
+        else -> isOutboundCard && !hasCanonicalOutboundBody
+    }
+
+/**
+ * Declared non-message outbound review states (`external_operation_complete`, `external_operation_incomplete`,
+ * `opaque_agent_proxy`, `unknown`) never offer or resolve a persistent session `Always`; they approve only a
+ * one-shot full-card Allow. Based on the raw declared [Interaction.outboundReviewState] so a contradictory message
+ * indicator cannot relax it; `null` keeps the legacy U1-V7 behavior and [OutboundReviewState.Message] keeps the
+ * existing complete-preview message card behavior.
+ */
+val Interaction.blocksAlwaysForOutboundReviewState: Boolean
+    get() = outboundReviewState != null && outboundReviewState != OutboundReviewState.Message
+
+/** Any outward card, truncation, review floor or declared outbound review state that must be reviewed on the full card before Allow. */
 val Interaction.requiresFullPreviewReview: Boolean
-    get() = isOutboundCard || requiresReview || outboundPreviewState == OutboundPreviewState.Truncated
+    get() = isOutboundCard || requiresReview || outboundPreviewState == OutboundPreviewState.Truncated ||
+        outboundReviewState != null
 
 /**
  * Server refresh that drops `message_preview` to summary-only (U1-V3). When the card was outward (including a
  * channel-only outward card without `outward_write`) and has no non-blank `editable_text`, the review floor
  * `requires_review=true` is enforced on the degraded card. The remembered channel and outward marker keep the
- * degraded card outward so a missing canonical body stays fail-closed (`Absent` and blocked).
+ * degraded card outward so a missing canonical body stays fail-closed (`Absent` and blocked). A declared outbound
+ * review state is preserved and always strengthens the review floor.
  */
 fun Interaction.degradeOutboundPreview(): Interaction {
     val outward = isOutboundCard
@@ -114,7 +183,7 @@ fun Interaction.degradeOutboundPreview(): Interaction {
         messagePreview = null,
         degradedPreviewChannel = channel,
         degradedOutboundPreview = degradedOutboundPreview || outward,
-        requiresReview = requiresReview || (outward && !keepEditable),
+        requiresReview = requiresReview || (outward && !keepEditable) || outboundReviewState != null,
     )
 }
 
@@ -226,6 +295,7 @@ fun Interaction.outboundQuickAllowBlockReasons(shownFullBody: Boolean = false): 
     if (requiresReview) reasons += "requires_review"
     if (!senderOptions.isNullOrEmpty()) reasons += "sender_options"
     if (isOutboundCard) reasons += "outward"
+    if (outboundReviewState != null) reasons += "outbound_review_state"
     return reasons
 }
 

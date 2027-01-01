@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/spendcap"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 type memWindowStore struct {
@@ -204,14 +205,15 @@ func TestSpendCapRealPostgresRestartPersistence(t *testing.T) {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, url, db.AllSets)
+	database, err := db.Open(ctx, url, db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(store.Close)
-	if err := store.TruncateForTest(ctx); err != nil {
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
+	store := budgetstore.NewFromDB(database)
 
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	pricer := func(string) *proto.ModelPrice { return &proto.ModelPrice{Input: 10.0, Output: 10.0} }

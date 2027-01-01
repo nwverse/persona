@@ -43,6 +43,8 @@ MOVED = {
         [],
         ["AppVersion", "RequestClientMetadata"],
     ),
+    # The host keeps the file as an adapter, not the value type (#50991).
+    ("PersonaDesign", "PersonaDesign"): ("Shared/Design", [], [], ["SidebarMetrics"]),
     ("PersonaSettings", "PersonaSettings"): (
         "Persona/Views/Settings",
         ["ExtensionFieldValues.swift", "ExtensionChartGeometry.swift"],
@@ -191,6 +193,25 @@ class MovedCodeStaysMoved(unittest.TestCase):
             self.assertNotRegex(code, r'@_exported\s+import\s+PersonaAssistant\b', str(f))
             if reference.search(code):
                 self.assertRegex(code, r'(?m)^import PersonaAssistant$', str(f))
+
+    def test_sidebar_values_move_but_the_adapter_and_platform_checks_stay(self):
+        package = APPLE / 'Packages/PersonaDesign'
+        source = blank((package / 'Sources/PersonaDesign/SidebarMetrics.swift').read_text())
+        self.assertIn('public nonisolated struct SidebarMetrics: Sendable', source)
+        self.assertNotRegex(source, r'\bstatic\b|\bvar\b')
+        adapter = blank((APPLE / 'Shared/Design/SidebarMetrics.swift').read_text())
+        self.assertIn('import PersonaDesign', adapter.splitlines())
+        self.assertIn('nonisolated enum Sidebar', adapter)
+        self.assertIn('private static let metrics = SidebarMetrics()', adapter)
+        self.assertNotRegex(adapter, r'\bstruct Metrics\b|@_exported\b')
+        pure = blank((package / 'Tests/PersonaDesignTests/SidebarMetricsTests.swift').read_text())
+        self.assertEqual(set(re.findall(r'\bimport\s+(\w+)', pure)), {'PersonaDesign', 'Testing'})
+        self.assertIn('SidebarMetrics()', pure)
+        hosted = (APPLE / 'PersonaTests/SidebarMetricsTests.swift').read_text()
+        for marker in ('@testable import Persona', 'rowHeightsComeFromTheSidebarTokens', 'everyRowHasTheSidebarPadding',
+                       'noLiteralSizesOrFontPoints', 'Theme.Sidebar.row >= Theme.Size.tapTarget', 'UIFont.preferredFont',
+                       'PingFangSC-Regular', 'font.lineHeight <= room'):
+            self.assertIn(marker, hosted)
 
     def test_types_are_not_defined_again(self):
         owners = {t: target for (_, target), (_, _, _, types) in MOVED.items() for t in types}

@@ -86,20 +86,16 @@ func (s *Component) PageCallerOf(ctx context.Context, machine, session string, l
 	if machine == "" || session == "" {
 		return PageCaller{}, RefusePage("only an assistant conversation makes dashboards.")
 	}
-	if _, guest, err := s.host.GuestOf(ctx, machine, session); err != nil || guest {
+	block := s.host.PageCallerBlock(ctx, machine, session, listing, true)
+	switch block {
+	case PageCallerGuest:
 		return PageCaller{}, RefusePage("a meeting guest does not make dashboards.")
-	}
-	var outward, startingRoutine, starting bool
-	if listing {
-		outward, startingRoutine, starting = s.host.StartingPageScope(ctx, machine, session)
-	}
-	if outward || !starting && s.host.OutwardReader(ctx, machine, session) {
+	case PageCallerOutward:
 		return PageCaller{}, RefusePage("a conversation that writes to other people (the Inbox's, Lark /agent's, an extension's) does not make dashboards; the owner can ask for one in the main conversation.")
-	}
-	if s.host.IsBackgroundSupervisor(ctx, session) {
+	case PageCallerBackgroundSupervisor:
 		return PageCaller{}, RefusePage("the background supervisor does not make dashboards.")
 	}
-	if routine, err := s.host.PageRoutines().RoutineConversation(ctx, machine, session); err != nil || routine || startingRoutine {
+	if routine, err := s.pageRoutines().RoutineConversation(ctx, machine, session); err != nil || routine || block == PageCallerStartingRoutine {
 		return PageCaller{}, RefusePage("a scheduled routine's run does not make dashboards; the conversation the owner talks in does.")
 	}
 	if !listing {
@@ -126,13 +122,13 @@ func (c *Component) PageToolListed(ctx context.Context, machine, session string,
 // caller gets tools without the page-routine-dependent ones: only those fail closed, every
 // other tool stays listed. Discovery must not turn that list into a cacheable one (mcpdiscovery gives it no revision).
 func (c *Component) PageToolListedChecked(ctx context.Context, machine, session string, tools []proto.Tool) ([]proto.Tool, error) {
-	if routine, routinePage, ok, err := c.host.PageRoutines().Of(ctx, machine, session); err != nil {
+	if routine, routinePage, ok, err := c.pageRoutines().Of(ctx, machine, session); err != nil {
 		if pageRoutineAttested(ctx) {
 			return nil, err
 		}
 		return routineTools(tools, "", false), err
 	} else if ok {
-		page, _, _, _, allowedErr := c.host.PageRoutines().Grant(ctx, machine, session, routine, routinePage, "", "", true)
+		page, _, _, _, allowedErr := c.pageRoutines().Grant(ctx, machine, session, routine, routinePage, "", "", true)
 		out := routineTools(tools, routinePage, allowedErr == nil && pageOwnerSupported(page))
 		return out, nil
 	}
@@ -158,13 +154,7 @@ func (c *Component) WebPublishListed(ctx context.Context, machine, session strin
 	if !c.PagesManager() || machine == "" || session == "" {
 		return false
 	}
-	if _, guest, err := c.host.GuestOf(ctx, machine, session); err != nil || guest {
-		return false
-	}
-	if outward, _, starting := c.host.StartingPageScope(ctx, machine, session); starting {
-		return !outward
-	}
-	return !c.host.OutwardReader(ctx, machine, session)
+	return c.host.PageCallerBlock(ctx, machine, session, true, false) == PageCallerAllowed
 }
 
 // The database reserves owner kinds for later Managers. Only these two
@@ -265,10 +255,10 @@ func (s *Component) ToolPage(ctx context.Context, machine, self string, args jso
 	if len(in.FromView) != 0 && in.Action != "create" {
 		return "", errors.New("from_view: only page create accepts a source card")
 	}
-	if routine, routinePage, ok, err := s.host.PageRoutines().Of(ctx, machine, self); err != nil {
+	if routine, routinePage, ok, err := s.pageRoutines().Of(ctx, machine, self); err != nil {
 		return "", err
 	} else if ok {
-		page, runMachine, runSession, runID, err := s.host.PageRoutines().Grant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
+		page, runMachine, runSession, runID, err := s.pageRoutines().Grant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
 		if err != nil {
 			return "", err
 		}
@@ -408,7 +398,7 @@ func (s *Component) pageCreate(ctx context.Context, st PageStore, callMachine st
 	}
 	stored, _ = keyNewPageView(stored, nil)
 	l := s.host.Lang(ctx)
-	preview := PagePreviewWatch(v, watch, s.host.PageRoutines().Rule(ctx, "", l), title, why, l)
+	preview := PagePreviewWatch(v, watch, s.pageRoutines().Rule(ctx, "", l), title, why, l)
 	card := "view_" + randomHex(8)
 	draft := db.NewAssistantPage{ID: db.NewAssistantPageID(), Title: title, Icon: icon, OwnerKind: db.AssistantPageOwnerMain,
 		CreatedMachine: c.machine, CreatedSession: c.session, OfferView: card, Why: why, View: stored, Watch: storedWatch, Note: note, At: time.Now()}
@@ -714,8 +704,7 @@ func (c *Component) pageOwnerSpaceHidden(ctx context.Context, callerSpace string
 	if p.OwnerKind != db.AssistantPageOwnerConversation || p.OwnerRef == "" {
 		return false
 	}
-	sp, known := c.host.ConversationSpace(ctx, p.OwnerRef)
-	return sp != "" && sp != callerSpace && (!known || c.host.DenyMainRead(ctx, sp))
+	return c.host.PageOwnerSpaceHidden(ctx, callerSpace, p.OwnerRef)
 }
 
 func (s *Component) pageRemove(ctx context.Context, st PageStore, c PageCaller, in pageToolInput) (string, error) {
@@ -737,7 +726,7 @@ func (s *Component) pageRemove(ctx context.Context, st PageStore, c PageCaller, 
 			return "", PageWriteError(err)
 		}
 		s.closePageOffer(ctx, row, "offer_withdrawn")
-		s.host.PageRoutines().Deleted(ctx, row.ID, cmp.Or(row.RoutineID, p.RoutineID))
+		s.pageRoutines().Deleted(ctx, row.ID, cmp.Or(row.RoutineID, p.RoutineID))
 		return assistantwire.ToolJSON(map[string]any{"status": row.Status})
 	}
 	var row *db.AssistantPageRow
@@ -751,7 +740,7 @@ func (s *Component) pageRemove(ctx context.Context, st PageStore, c PageCaller, 
 		return "", PageWriteError(err)
 	}
 	if changed {
-		s.host.PageRoutines().Removed(ctx, row.ID, row.RoutineID)
+		s.pageRoutines().Removed(ctx, row.ID, row.RoutineID)
 		s.pageOverviewChanged(row)
 	}
 	s.pagesTold(ctx, row.ID, changed)
@@ -966,7 +955,7 @@ func (c *Component) RedrawPageOffer(ctx context.Context, p *db.AssistantPageRow,
 		watch, _ = wire.ParsePageWatch(p.Watch)
 	}
 	l := c.host.Lang(ctx)
-	preview := PagePreviewWatch(v, watch, c.host.PageRoutines().Rule(ctx, p.RoutineID, l), p.Title, p.Why, l)
+	preview := PagePreviewWatch(v, watch, c.pageRoutines().Rule(ctx, p.RoutineID, l), p.Title, p.Why, l)
 	if err := c.RewriteView(ctx, p.CreatedSession, p.OfferView, func(card *wire.View) bool {
 		*card = preview
 		return true
@@ -1038,7 +1027,7 @@ func (c *Component) applyPageOffer(w http.ResponseWriter, r *http.Request, st Vi
 			return true
 		}
 		if declined != nil {
-			c.host.PageRoutines().Deleted(ctx, declined.ID, cmp.Or(declined.RoutineID, p.RoutineID))
+			c.pageRoutines().Deleted(ctx, declined.ID, cmp.Or(declined.RoutineID, p.RoutineID))
 		}
 		return false
 	}
@@ -1079,7 +1068,7 @@ func (c *Component) applyPageOffer(w http.ResponseWriter, r *http.Request, st Vi
 	if changed {
 		if kept.RoutineID != "" {
 			if granted, err := ps.HasAssistantPageDataGrant(ctx, kept.ID, db.AssistantPageGrantRoutine, kept.RoutineID); err == nil && granted {
-				c.host.PageRoutines().Arm(ctx, kept.ID, kept.RoutineID, now)
+				c.pageRoutines().Arm(ctx, kept.ID, kept.RoutineID, now)
 			}
 		}
 		c.PagesListChanged(ctx)
@@ -1146,7 +1135,7 @@ func (c *Component) ExpirePageOffers(ctx context.Context, expired []db.Assistant
 	for i := range expired {
 		c.closePageOffer(ctx, &expired[i], "offer_expired")
 		if expired[i].RoutineID != "" {
-			c.host.PageRoutines().Deleted(ctx, expired[i].ID, expired[i].RoutineID)
+			c.pageRoutines().Deleted(ctx, expired[i].ID, expired[i].RoutineID)
 		}
 	}
 }

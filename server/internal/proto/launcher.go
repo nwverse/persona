@@ -504,6 +504,30 @@ type ManagedLauncher struct {
 	// Program is what a Local launcher runs: a name on PATH, an absolute path or a "~/" path, never a command line;
 	// "" is claude.
 	Program string `json:"program,omitempty"`
+	// RelayViaHub (delivered to remote nodes announcing nodeproto.ModelRelay only): requests to this provider must be
+	// routed through the node's local loopback model-relay proxy over streams.Mux to the manager instead of dialing
+	// BaseURL directly. Always false on the hub's own computer and never sent to older nodes without model_relay_v1.
+	RelayViaHub bool `json:"relay_via_hub,omitempty"`
+}
+
+// HubRelayMode controls opt-in hub-relayed model gateway routing for remote computers.
+type HubRelayMode string
+
+// The values of HubRelayMode for StoredLauncher / StoredChannel / ChannelConfig.
+const (
+	HubRelayOff      HubRelayMode = "off"
+	HubRelayAll      HubRelayMode = "all"
+	HubRelaySelected HubRelayMode = "selected"
+)
+
+// Valid reports whether m is a recognized HubRelayMode (empty means default/off).
+func (m HubRelayMode) Valid() bool {
+	switch m {
+	case "", HubRelayOff, HubRelayAll, HubRelaySelected:
+		return true
+	default:
+		return false
+	}
 }
 
 // The values of ManagedLauncher.Delivery and OwnService.
@@ -658,7 +682,8 @@ func (l ManagedLauncher) MessagesBase() bool {
 // LaunchBaseURL is the Base URL as the provider's agent or direct API takes it: a Messages base through
 // MessagesBaseURL, a Chat Completions or Responses base through APIBaseURL, and any other as stored. The hub stores
 // and delivers it, and the node launches with it, so a provider saved before the hub dropped a trailing /v1 or pasted
-// endpoint path still reaches what Test connection called.
+// endpoint path still reaches what Test connection called. A Responses base with a bare origin gains /v1 so Codex
+// posts to /v1/responses through CanonicalProtocolURL.
 func (l ManagedLauncher) LaunchBaseURL() string {
 	if l.Kind == KindFallback {
 		return ""
@@ -685,21 +710,13 @@ func AnthropicAPI(base string) bool {
 	return err == nil && strings.EqualFold(u.Hostname(), AnthropicAPIHost)
 }
 
-// APIBaseURL normalizes a gateway Base URL for api ("messages"/empty, "responses", or "chat"), stripping a pasted
-// trailing endpoint path while keeping /v1 on OpenAI-compatible bases ("https://host/v1/v1/chat/completions" →
-// "https://host/v1/v1") and preserving bare /responses deployment prefixes ("https://gw/responses" stays unchanged;
-// "https://gw/v1/responses" → "https://gw/v1").
+// APIBaseURL normalizes a gateway Base URL for api ("messages"/empty, "responses", or "chat"). It delegates to
+// CanonicalProtocolURL, the single source of truth for protocol Base URL normalization: a pasted trailing
+// endpoint path is stripped while /v1 is kept on OpenAI-compatible bases, a bare origin gains /v1 for
+// "responses" ("https://host" -> "https://host/v1"), and custom prefixes such as /api/v1, /v1beta or an Azure
+// deployment keep their path without a second /v1.
 func APIBaseURL(base, api string) string {
-	switch api {
-	case "", "messages":
-		return MessagesBaseURL(base)
-	case "chat":
-		return trimSinglePathSuffix(base, "/chat/completions")
-	case "responses":
-		return trimVersionedEndpointSuffix(base, "/responses")
-	default:
-		return strings.TrimRight(strings.TrimSpace(base), "/")
-	}
+	return CanonicalProtocolURL(base, api)
 }
 
 // MessagesBaseURL is a gateway address as ANTHROPIC_BASE_URL takes it. Unlike APIBaseURL for "chat" and "responses",

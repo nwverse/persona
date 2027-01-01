@@ -951,11 +951,12 @@ func TestPreCommitQueuedReconnectRejectsUnrelatedHandover(t *testing.T) {
 	}
 
 	t.Run("post_commit_failed_timeout_preserves_tx_for_late_confirm_and_rejects_other_tx", func(t *testing.T) {
-		origTimeout, origPoll := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll
+		origTimeout, origPoll, origReconnect := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateReconnectTimeout
 		nodeUpdateConfirmTimeout = 40 * time.Millisecond
 		nodeUpdateConfirmPoll = 5 * time.Millisecond
+		nodeUpdateReconnectTimeout = 80 * time.Millisecond
 		t.Cleanup(func() {
-			nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll = origTimeout, origPoll
+			nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateReconnectTimeout = origTimeout, origPoll, origReconnect
 		})
 
 		ctx := t.Context()
@@ -2310,11 +2311,12 @@ func newReconnectTrialFixture(hubVer string, devHold bool) (*Devices, *memStore,
 }
 
 func TestReconnectConvergenceTransitionsRapid(t *testing.T) {
-	origConfirmTimeout, origConfirmPoll := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll
+	origConfirmTimeout, origConfirmPoll, origReconnect := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateReconnectTimeout
 	nodeUpdateConfirmTimeout = 30 * time.Millisecond
 	nodeUpdateConfirmPoll = 5 * time.Millisecond
+	nodeUpdateReconnectTimeout = 50 * time.Millisecond
 	t.Cleanup(func() {
-		nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll = origConfirmTimeout, origConfirmPoll
+		nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateReconnectTimeout = origConfirmTimeout, origConfirmPoll, origReconnect
 	})
 
 	type confirmAttempt struct {
@@ -2580,11 +2582,12 @@ func TestReconnectConvergenceTransitionsRapid(t *testing.T) {
 }
 
 func TestReconnectConfirmOwnershipRegression(t *testing.T) {
-	origConfirmTimeout, origConfirmPoll := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll
+	origConfirmTimeout, origConfirmPoll, origReconnect := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateReconnectTimeout
 	nodeUpdateConfirmTimeout = 30 * time.Millisecond
 	nodeUpdateConfirmPoll = 5 * time.Millisecond
+	nodeUpdateReconnectTimeout = 50 * time.Millisecond
 	t.Cleanup(func() {
-		nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll = origConfirmTimeout, origConfirmPoll
+		nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateReconnectTimeout = origConfirmTimeout, origConfirmPoll, origReconnect
 	})
 
 	t.Run("resumed switching worker owns deploy and converges on acknowledged confirm", func(t *testing.T) {

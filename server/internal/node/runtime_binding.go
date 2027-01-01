@@ -39,7 +39,7 @@ type runtimeEndpoint interface {
 	ensureAgyDesktopMCPForRuntime()
 	releaseClaimedCodex()
 	cursorDefaultPermissionMode() string
-	cursorBridgeHost() cursor.AssistantBridgeHost
+	cursorBridgeBindings() *cursor.AssistantBridgeBindings
 	runtimeAsk(context.Context, *runtimeowner.Conn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, runtimeToolCall) (any, error)
@@ -47,7 +47,7 @@ type runtimeEndpoint interface {
 	attestSessionGuest(*runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
 	allowRuntimeToken(*runtimeowner.Conn, string) error
 	visitorCommandSource(context.Context) (string, func(string) bool, error)
-	recordsLoaded() bool
+	RecordsLoaded() bool
 	assistantCallers() toolgate.Assistants[runtimeowner.Conn]
 	foundTranscripts(map[string]string) map[string]string
 	normalizeRuntimeSessionsWithForkDenied(*runtimeowner.Conn, []proto.Session, map[string]bool) ([]proto.Session, runtimeowner.RowNotes)
@@ -339,7 +339,7 @@ func runtimeRows(n runtimeEndpoint, h *runtimeowner.Conn, list []proto.Session, 
 // OS process-tree ancestry when peer PID is available, persists Origin=inbox in node state, and binds the worker PID
 // before replying so the first MCP or permission callback sees the attested Inbox boundary with zero startup window.
 func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
-	if n.state != nil && !n.recordsLoaded() {
+	if n.state != nil && !n.RecordsLoaded() {
 		return nil, &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
 	}
 	if !n.runtimeSupportsInbox(h) {
@@ -457,7 +457,7 @@ func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.
 // GuestRoomID in node state, and binds the worker PID before replying so the first MCP callback sees the attested
 // guest boundary with zero startup window.
 func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
-	if n.state != nil && !n.recordsLoaded() {
+	if n.state != nil && !n.RecordsLoaded() {
 		return nil, &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
 	}
 	if !n.runtimeSupportsGuest(h) {

@@ -680,7 +680,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 		}
 	}
 	b.publishBotHomes(homes)
-	b.local.BotsChanged(ofBots) // the manager may have been told that one is nobody's
+	b.runtime.BotsChanged(ofBots) // the manager may have been told that one is nobody's
 	b.settleItemCards(live, read)
 	b.tellItems(bots, waiting)
 }
@@ -741,7 +741,7 @@ func (b *Bridge) tellBotHomes(homes *BotHomes) {
 	changed := !b.bots.homes.Same(homes)
 	b.bots.mu.Unlock()
 	if changed {
-		b.local.PublishBotHomes(homes)
+		b.runtime.PublishBotHomes(homes)
 	}
 	b.bots.mu.Lock()
 	b.bots.homes = homes // once the node has them: whoever waits for a new chat to be the bot's own looks here

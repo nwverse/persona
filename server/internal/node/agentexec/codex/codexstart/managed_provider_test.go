@@ -64,6 +64,48 @@ func TestProviderArgsTOML(t *testing.T) {
 	}
 }
 
+func TestProviderArgsCanonicalResponsesBaseURL(t *testing.T) {
+	cases := []struct {
+		name, base, want string
+	}{
+		{"bare origin", "https://gateway.example", "https://gateway.example/v1"},
+		{"bare origin slash", "https://gateway.example/", "https://gateway.example/v1"},
+		{"bare origin trailing space before slash", "https://gateway.example/ /", "https://gateway.example/v1"},
+		{"existing v1", "https://gateway.example/v1", "https://gateway.example/v1"},
+		{"existing v1 slash", "https://gateway.example/v1/", "https://gateway.example/v1"},
+		{"custom api v1", "https://gateway.example/api/v1", "https://gateway.example/api/v1"},
+		{"custom openai v1 slash", "https://gateway.example/openai/v1/", "https://gateway.example/openai/v1"},
+		{"v1beta", "https://gateway.example/v1beta", "https://gateway.example/v1beta"},
+		{"opencode go", "https://gateway.example/inference/go/openai/v1", "https://gateway.example/inference/go/openai/v1"},
+		{"azure with query", "https://gateway.example/openai/deployments/demo?api-version=2024-10-21", "https://gateway.example/openai/deployments/demo?api-version=2024-10-21"},
+		{"uppercase scheme host", "HTTPS://Gateway.Example", "HTTPS://Gateway.Example/v1"},
+		{"userinfo", "https://user:pass@gateway.example/v1", "https://user:pass@gateway.example/v1"},
+		{"query and fragment", "https://gateway.example/v1?x=1#top", "https://gateway.example/v1?x=1#top"},
+		{"pasted responses endpoint", "https://gateway.example/v1/responses", "https://gateway.example/v1"},
+		{"invalid control", "https://gateway.example/v1/\x00x", "https://gateway.example/v1/\x00x"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := ProviderArgs(tc.base, true, "", nil, proto.CodexProviderOptions{})
+			var decoded map[string]any
+			if err := toml.Unmarshal([]byte(args[3]), &decoded); err != nil {
+				t.Fatalf("decode %q: %v", args[3], err)
+			}
+			table := decoded["model_providers"].(map[string]any)["persona-launcher"].(map[string]any)
+			if table["base_url"] != tc.want || table["wire_api"] != "responses" {
+				t.Fatalf("base %q: table base_url=%q wire_api=%q, want %q", tc.base, table["base_url"], table["wire_api"], tc.want)
+			}
+			env := []string{"OPENAI_BASE_URL=" + tc.base, "OPENAI_API_KEY=test"}
+			if managed := ManagedProviderArgs(nil, env, "", proto.CodexProviderOptions{}); !slices.Equal(managed, args) {
+				t.Fatalf("base %q: ManagedProviderArgs=%q, want %q", tc.base, managed, args)
+			}
+			if again := ProviderArgs(tc.want, true, "", nil, proto.CodexProviderOptions{}); !slices.Equal(again, args) {
+				t.Fatalf("base %q not idempotent: %q then %q", tc.base, args, again)
+			}
+		})
+	}
+}
+
 func TestManagedProviderOverridePrecedence(t *testing.T) {
 	const ws = "model_providers.persona-launcher.supports_websockets"
 	const caps = "model_providers.persona-launcher.capabilities"

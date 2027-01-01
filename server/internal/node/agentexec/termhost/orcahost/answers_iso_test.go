@@ -114,7 +114,7 @@ func TestOrcaIsolatedChatAnswers(t *testing.T) {
 	}
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- peer.Serve(runCtx, nodeEnd) }()
-	b := orcahost.NewBridge(o.Client, bridgeEnd, &bookBridgeLocal{book: orca.OpenBook("")}, t.Logf)
+	b := orcahost.NewBridge(o.Client, bridgeEnd, (&bookBridgeLocal{book: orca.OpenBook("")}).deps(), t.Logf)
 	go func() {
 		bridgeDone <- b.Run(runCtx, "test", "inst", 100*time.Millisecond, 200*time.Millisecond, time.Hour)
 	}()

@@ -194,7 +194,7 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	}
 	prompt := prompts.RenderLauncherRepair(in)
 	params := map[string]any{"cwd": cwd, "prompt": prompt, "tab_name": "launcher-repair", "permission_mode": cfg.Repair.Permission}
-	sctx, cancel := context.WithTimeout(ctx, c.host.TaskStartTimeout())
+	sctx, cancel := context.WithTimeout(ctx, c.taskStartTimeout())
 	defer cancel()
 	resolved, _, err := c.ResolveLaunch(devicelist.WithSeededDevices(sctx, am), LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{

@@ -5,18 +5,7 @@
 #
 # This list only loses lines: python3 scripts/ci/lower_baselines.py --only node-interface-escapes drops the ones that
 # are gone.
-agentexec/codex/codexspare.Port.Lock lock-method
-computerport.CuaBridge.Clipboard any-result
-computerport.CuaBridge.Cursor any-result
 computerport.CuaBridge.Lock lock-method
-computerport.CuaBridge.NoLock any-result
 computerport.CuaBridge.NoLock lock-method
-computerport.CuaHostBridge.Clipboard any-result
 computerport.CuaHostBridge.LockScreen lock-method
 computerport.CuaHostBridge.SetNoLock lock-method
-screenport.HelperInstaller.InstallHelper any-result
-screenport.Media.Dial any-result
-screenport.Media.Phone any-result
-secgate/readonlyreport.Host.AcceptReport any-result
-taskworkspace/local.Host.GitCall any-result
-taskworkspace/local.Host.StartSession any-result

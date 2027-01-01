@@ -533,7 +533,7 @@ func TestBotmuxSendRoutesThroughPort(t *testing.T) {
 		writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
 		listSessions(t, n)
 		if c.asks {
-			n.activeAskTable().Enter(t.Context(), proto.Interaction{SessionID: sidA})
+			n.flow.Asks().Enter(t.Context(), proto.Interaction{SessionID: sidA})
 		}
 		if err := n.sender().Send(context.Background(), sidA, "继续", nil, c.opts); err != nil {
 			t.Fatalf("%s steer=%v: %v", c.status, c.opts.Steer, err)

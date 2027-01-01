@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -433,7 +435,7 @@ func (c codexCLI) turnFresh(id string) bool {
 func (c codexCLI) compactCollides(ctx context.Context, id, pane string, busy bool) bool {
 	working := false
 	if pane != "" {
-		sc, err := c.n.codexScreen(ctx, pane)
+		sc, err := c.n.composer().Screen(ctx, pane)
 		working = err == nil && sc.Working && !sc.Compacting
 	}
 	return compactliveness.NewTurnFacts(busy, c.turnFresh(id), working).Collision()
@@ -441,7 +443,7 @@ func (c codexCLI) compactCollides(ctx context.Context, id, pane string, busy boo
 
 func (c codexCLI) compactSigns(ctx context.Context, id, pane string) (terminal, evidence bool) {
 	if pane != "" {
-		if sc, err := c.n.codexScreen(ctx, pane); err != nil {
+		if sc, err := c.n.composer().Screen(ctx, pane); err != nil {
 			terminal = isTerminalPaneError(err)
 		} else {
 			evidence, terminal = compactliveness.ScreenEvidence(sc.View, sc.Working, sc.Compacting, false)
@@ -496,14 +498,14 @@ func (c codexCLI) composerReady(ctx context.Context, id string) error {
 		return nil
 	}
 	return compactliveness.WaitCodexComposerReady(
-		ctx, compactPoll, codexComposerWait, codexDialogPause, compactliveness.GoneTicks,
+		ctx, compactPoll, codexComposerWait, codexdialog.DialogPause, compactliveness.GoneTicks,
 		func() bool { _, live := n.agent(id); return live },
 		func(w context.Context) compactliveness.Observation {
 			return n.compactLivenessObservation(w, id, a.PaneID, false)
 		},
 		func(w context.Context) (string, error) { return n.readPane(w, a.PaneID, "visible", screen.DialogLines) },
 		func(w context.Context, keys ...string) error { return n.paneIO().SendKeys(w, a.PaneID, keys...) },
-		func(w context.Context) (screen.CodexScreen, error) { return n.codexScreen(w, a.PaneID) },
+		func(w context.Context) (screen.CodexScreen, error) { return n.composer().Screen(w, a.PaneID) },
 		func(c context.Context) error {
 			return n.agentExited(c, a.PaneID, "after it was resumed, before it showed its input box")
 		},
@@ -518,7 +520,7 @@ func (c codexCLI) composerReady(ctx context.Context, id string) error {
 // is skipped (Esc) when it shows within codexStartupLook; anything else is left for the next send's checks.
 func (n *Node) settleCodexStartup(ctx context.Context, pane string) {
 	compactliveness.SettleCodexStartup(
-		ctx, codexStartupLook, codexStep,
+		ctx, codexStartupLook, codexdialog.Step,
 		func(l context.Context) (string, error) { return n.readPane(l, pane, "visible", screen.DialogLines) },
 		func(l context.Context, keys ...string) error { return n.paneIO().SendKeys(l, pane, keys...) },
 		func() { n.logf("pane %s: skipped Codex's update offer after its start", pane) },
