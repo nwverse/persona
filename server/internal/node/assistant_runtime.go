@@ -903,7 +903,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		}
 		if !noOwnerData && st.AwaitingFirstMessage() {
 			memoryTools := h.RemoteAgent() && origin != originInbox && n.guests(nil).Tools(id) == nil && !visitor && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
-			if inst := nodeassistant.RuntimeInstructionsWithTools(w123GateDeps{n}, cwd, firstMemory, memoryTools, writer && (!standing || memDir == "")); inst != "" {
+			if inst := nodeassistant.RuntimeInstructionsWithTools(gateToolsDeps{n}, cwd, firstMemory, memoryTools, writer && (!standing || memDir == "")); inst != "" {
 				live = strings.TrimSpace(inst + "\n" + live)
 			}
 		}
@@ -1331,31 +1331,31 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeowner.Conn, pa
 	return s, isolated, nil
 }
 func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool) string {
-	return nodeassistant.RuntimeInstructionsWithTools(w123GateDeps{n}, cwd, memDir, memoryTools, nodeassistant.OneMemory(cwd) && n.primaryMemoryWriter(context.Background()))
+	return nodeassistant.RuntimeInstructionsWithTools(gateToolsDeps{n}, cwd, memDir, memoryTools, nodeassistant.OneMemory(cwd) && n.primaryMemoryWriter(context.Background()))
 }
 
 // assistantRuntimeSkillsForSend refreshes skills only while this process still has the prepare's connector state.
 // After a restart, disk state can prove only the instruction fallback; running a full sync then would treat forgotten
 // connectors as signed out and remove their skills before the manager's next prepare.
 func (n *Node) assistantRuntimeSkillsForSend(cwd string) {
-	nodeassistant.AssistantRuntimeSkillsForSend(w123GateDeps{n}, cwd)
+	nodeassistant.AssistantRuntimeSkillsForSend(gateToolsDeps{n}, cwd)
 }
 
 // assistantRuntimeSkills puts the assistant's skills where agent runtimes look for a project's (<cwd>/.agents/skills),
 // beside Claude's (.claude/skills, assistantLarkEnv).
 func (n *Node) assistantRuntimeSkills(cwd string) {
-	nodeassistant.AssistantRuntimeSkills(w123GateDeps{n}, cwd)
+	nodeassistant.AssistantRuntimeSkills(gateToolsDeps{n}, cwd)
 }
 
 // gateTool is the command gate offering the runtime tool name, nil when none does.
 func (n *Node) gateTool(name string) *proto.CommandGate {
-	return nodeassistant.GateTool(w123GateDeps{n}, name)
+	return nodeassistant.GateTool(gateToolsDeps{n}, name)
 }
 
 // gateTools are the runtime tools of the command gates whose skill is on this machine (the user's skills, or already
 // in the assistant's directory).
 func (n *Node) gateTools() []proto.Tool {
-	return nodeassistant.GateTools(w123GateDeps{n})
+	return nodeassistant.GateTools(gateToolsDeps{n})
 }
 
 // assistantGateTool runs a gated command for an assistant conversation on a runtime: the gate decides first, as for a
@@ -1363,7 +1363,7 @@ func (n *Node) gateTools() []proto.Tool {
 // the phone with editable text for eligible proxy-authenticated send/reply calls, the configured rules deny), then the
 // skill's script runs here with the gate's credentials in its environment only.
 func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, session string, raw json.RawMessage) proto.ToolResult {
-	return nodeassistant.AssistantGateTool(ctx, w123GateDeps{n}, g, session, raw)
+	return nodeassistant.AssistantGateTool(ctx, gateToolsDeps{n}, g, session, raw)
 }
 
 func fileExists(p string) bool {
@@ -1373,43 +1373,43 @@ func transcriptFileExistsIn(p string, pass *listFS) bool {
 	return runtimeextras.FileExists(p, pass.pathPresence)
 }
 
-// w123GateDeps adapts the node's state, skill mutex and Lark gate machinery to
+// gateToolsDeps adapts the node's state, skill mutex and Lark gate machinery to
 // the node/assistant gate-tool port. The core keeps the tool policy; the root
 // keeps credential leases, the phone outcome type and process preparation.
-type w123GateDeps struct{ n *Node }
+type gateToolsDeps struct{ n *Node }
 
-func (d w123GateDeps) BaseEnv() []string {
+func (d gateToolsDeps) BaseEnv() []string {
 	return modelswitch.WithoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
 }
-func (d w123GateDeps) PrepareCommand(cmd *exec.Cmd) {
+func (d gateToolsDeps) PrepareCommand(cmd *exec.Cmd) {
 	killGroupOnCancel(cmd)
 	osproc.MSYSCmdLine(cmd)
 }
-func (d w123GateDeps) Lark(ctx context.Context) proto.AssistantLark {
+func (d gateToolsDeps) Lark(ctx context.Context) proto.AssistantLark {
 	return d.n.commandLink().Config(ctx)
 }
-func (d w123GateDeps) GateScript(cwd string, g *proto.CommandGate) string {
+func (d gateToolsDeps) GateScript(cwd string, g *proto.CommandGate) string {
 	return approval.Script(d.n.dir, d.n.home, cwd, g)
 }
-func (d w123GateDeps) StateCwd(session string) string {
+func (d gateToolsDeps) StateCwd(session string) string {
 	st, _ := d.n.state.Get(session)
 	return st.Cwd()
 }
-func (d w123GateDeps) Home() string { return d.n.home }
-func (d w123GateDeps) LarkEnv(cwd, session string) ([]string, func()) {
+func (d gateToolsDeps) Home() string { return d.n.home }
+func (d gateToolsDeps) LarkEnv(cwd, session string) ([]string, func()) {
 	return d.n.commandLaunch().Process(cwd, session)
 }
-func (d w123GateDeps) RuntimeTitle(session string) (string, bool) {
+func (d gateToolsDeps) RuntimeTitle(session string) (string, bool) {
 	if row, _, ok := d.n.runtimes.RowOf(session); ok {
 		return row.Title, true
 	}
 	return "", false
 }
-func (d w123GateDeps) EditableCall(cfg proto.AssistantLark, command, cwd string) (any, string, bool) {
+func (d gateToolsDeps) EditableCall(cfg proto.AssistantLark, command, cwd string) (any, string, bool) {
 	call, _, original, editable := d.n.commandGate().EditableCall(cfg, command, cwd)
 	return call, original, editable
 }
-func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
+func (d gateToolsDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
 	out, err := d.n.commandGate().Evaluate(ctx, session, cwd, command, ix)
 	if err != nil {
 		return nodeassistant.LarkGateOutcome{}, err
@@ -1417,17 +1417,17 @@ func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command st
 	return nodeassistant.NewLarkGateOutcome(out.Decision(), out.Reason(), out.UserNote(),
 		out.EditedText(), out.EditedFrom(), out.Card(), out.Pending(), out.Dismiss(), out.UserDenied()), nil
 }
-func (d w123GateDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
+func (d gateToolsDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
 	return d.n.commandGate().ApplyProxyEdit(ctx, cfg, session, card, call.(larkgate.LarkCall), edited)
 }
-func (d w123GateDeps) DirectoryPrepared(cwd string) bool { return d.n.preparations.Prepared(cwd) }
-func (d w123GateDeps) InstructionPrepared(cwd string) bool {
+func (d gateToolsDeps) DirectoryPrepared(cwd string) bool { return d.n.preparations.Prepared(cwd) }
+func (d gateToolsDeps) InstructionPrepared(cwd string) bool {
 	return d.n.assistantInstructionDirectoryPrepared(cwd)
 }
-func (d w123GateDeps) SyncSkillDir(cwd, target string) {
+func (d gateToolsDeps) SyncSkillDir(cwd, target string) {
 	d.n.preparations.SyncRuntime(cwd, target, &d.n.assistantState.assistantSkillsMu, d.n.logger)
 }
-func (d w123GateDeps) LockSkills()                     { d.n.assistantState.assistantSkillsMu.Lock() }
-func (d w123GateDeps) UnlockSkills()                   { d.n.assistantState.assistantSkillsMu.Unlock() }
-func (d w123GateDeps) Logf(format string, args ...any) { d.n.logger.Printf(format, args...) }
-func (d w123GateDeps) RandHex(n int) string            { return randHex(n) }
+func (d gateToolsDeps) LockSkills()                     { d.n.assistantState.assistantSkillsMu.Lock() }
+func (d gateToolsDeps) UnlockSkills()                   { d.n.assistantState.assistantSkillsMu.Unlock() }
+func (d gateToolsDeps) Logf(format string, args ...any) { d.n.logger.Printf(format, args...) }
+func (d gateToolsDeps) RandHex(n int) string            { return randHex(n) }

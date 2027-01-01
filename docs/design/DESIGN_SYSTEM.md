@@ -2614,6 +2614,28 @@ or rerunning with another role uses outlined secondary buttons with a pressed st
 confirmation. With Collaboration roles on in Labs, delegated roles appear at the same level as supervision.
 Both use the same disclosure row with the role name badge and background status. Other work stays in the work summary.
 
+**Automated hub notices and inter-agent envelopes** (web, #52475) serve both Assistant parent conversations
+(`SentLine` / `SentText` in `web/src/views/assistant/Sent.tsx`, `SentText.tsx`) and Agent child sessions
+(`SourceMessage` in `web/src/views/chat/SourceMessage.tsx`) through one shared lazy component, `AutomatedNoticeCard`
+(`web/src/views/chat/AutomatedNoticeCard.tsx`) backed by the strict pure parser `web/src/views/chat/automated-notice.ts`.
+It follows the **original-behind-plain-facts** rule in 3.10.1 and the quiet borderless surface grammar:
+
+- **Collapsed state**: replaces raw protocol headers (`[Persona PR Event …]`, `[Persona wait_until …]`,
+  `[Node recovery]`, `[Persona system notice for resource_lane …]`, `[sentinel-recovery]`, supervision rework
+  prefixes, forwarded Inbox envelopes, and inter-agent wrappers) with one localized human summary (status badge,
+  key check/review counts, short PR label, or first substantive requirement). `SourceMessage` localizes English
+  hub source titles (`PR event`, `Wait until`, `Node recovery`, `Inbox`) via `chat-automated-notice.json` (`en`,
+  `zh-Hans`, `ja`).
+- **Expanded state**: uses existing status-tint pills (`bg-danger-wash text-ink`, `bg-orange-tint text-orange`,
+  `bg-green-tint text-green`, `bg-accent-tint text-accent-ink`), 7-char commit SHAs, compact Markdown-routed link
+  chips, failing-check / acceptance-check lists, preserved Inbox subject lines, and unwrapped review/comment prose
+  with no nested bordered boxes.
+- **Raw prompt disclosure**: model-facing boilerplate, XML taint tags (`<untrusted_external_content>`), internal
+  `todo_` IDs, and safety guardrails stay untouched on the wire and remain one click away behind a closed-by-default
+  `"View original prompt sent to Agent"` toggle (`aria-expanded`, monospace `bg-inset` well) paired with `"Copy original"`.
+- **Bundle budget**: the parser, card renderer, and `chat-automated-notice` catalog stay strictly off the first-screen
+  bundle in lazy chunks (`SentText` / `SourceMessage`).
+
 ### Web skill mentions (#5357)
 
 Reuse the composer's existing `ComposerPanel` surface for `@` and `SlashPalette` surface for `/`, their neutral sliding

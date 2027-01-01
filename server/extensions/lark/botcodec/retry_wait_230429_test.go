@@ -25,42 +25,42 @@ func TestRetryWaitOpRateLimited230429(t *testing.T) {
 			name:    "http 400 with 230429 honors X-Ogw-Ratelimit-Reset",
 			headers: map[string]string{"X-Ogw-Ratelimit-Reset": "4"},
 			status:  http.StatusBadRequest,
-			code:    codeOpRateLimited,
+			code:    CodeOpRateLimited,
 			want:    4 * time.Second,
 		},
 		{
 			name:    "http 200 with 230429 honors X-Ogw-Ratelimit-Reset",
 			headers: map[string]string{"X-Ogw-Ratelimit-Reset": "6"},
 			status:  http.StatusOK,
-			code:    codeOpRateLimited,
+			code:    CodeOpRateLimited,
 			want:    6 * time.Second,
 		},
 		{
 			name:    "http 429 with 230429 honors X-Ogw-Ratelimit-Reset",
 			headers: map[string]string{"X-Ogw-Ratelimit-Reset": "5"},
 			status:  http.StatusTooManyRequests,
-			code:    codeOpRateLimited,
+			code:    CodeOpRateLimited,
 			want:    5 * time.Second,
 		},
 		{
 			name:    "http 400 with 230429 takes longer of Retry-After and reset",
 			headers: map[string]string{"Retry-After": "9", "X-Ogw-Ratelimit-Reset": "3"},
 			status:  http.StatusBadRequest,
-			code:    codeOpRateLimited,
+			code:    CodeOpRateLimited,
 			want:    9 * time.Second,
 		},
 		{
 			name:    "http 200 with 230429 lets longer reset win over Retry-After",
 			headers: map[string]string{"Retry-After": "2", "X-Ogw-Ratelimit-Reset": "8"},
 			status:  http.StatusOK,
-			code:    codeOpRateLimited,
+			code:    CodeOpRateLimited,
 			want:    8 * time.Second,
 		},
 		{
 			name:    "http 400 with 230429 clamps huge reset without overflow",
 			headers: map[string]string{"X-Ogw-Ratelimit-Reset": strconv.FormatInt(math.MaxInt64, 10)},
 			status:  http.StatusBadRequest,
-			code:    codeOpRateLimited,
+			code:    CodeOpRateLimited,
 			want:    time.Duration(math.MaxInt64),
 		},
 		{
@@ -104,7 +104,7 @@ func TestRapidRetryWait230429(t *testing.T) {
 	codes := []int{
 		0,
 		CodeRateLimited,
-		codeOpRateLimited,
+		CodeOpRateLimited,
 		CodeChatRateLimited,
 		CodeMessageBeingSent,
 		CodeMonthlyQuotaExceeded,
@@ -183,7 +183,7 @@ func TestRapidRetryWait230429(t *testing.T) {
 		}
 
 		resetDelay, resetOK := parseDeltaSeconds(resetVal)
-		isRateLimited := status == http.StatusTooManyRequests || code == CodeRateLimited || code == codeOpRateLimited
+		isRateLimited := status == http.StatusTooManyRequests || code == CodeRateLimited || code == CodeOpRateLimited
 		if isRateLimited && resetOK && resetDelay > 0 && got < resetDelay {
 			rt.Fatalf("RetryWait %v < reset delay %v for throttled status=%d code=%d", got, resetDelay, status, code)
 		}

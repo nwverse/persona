@@ -27,7 +27,11 @@ func (tc ChildCase) Modeless() bool { return slices.Contains(modelessAgents, tc.
 
 // Launchers is the target computer's list.
 func (tc ChildCase) Launchers() []proto.Launcher {
-	return []proto.Launcher{{Name: tc.Launcher(), Agent: tc.Launcher()}}
+	l := proto.Launcher{Name: tc.Launcher(), Agent: tc.Launcher()}
+	if tc.Name == "overwide-narrow" { // lists fewer modes than the start names
+		l.PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass)
+	}
+	return []proto.Launcher{l}
 }
 
 func ChildCases(tool, source string) []ChildCase {
@@ -78,7 +82,11 @@ func ChildCases(tool, source string) []ChildCase {
 				ChildCase{agent + "-accept", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"},
 				ChildCase{agent + "-missing", "full", "bypassPermissions", "", "", ""},
 			)
+			if tool != "a2a_send" { // refuses after it answered
+				cases = append(cases, ChildCase{agent + "-readonly", "readonly", "plan", "", "", ""})
+			}
 		}
+		cases = append(cases, ChildCase{"overwide-narrow", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"})
 		if tool == "a2a_send" {
 			cases = append(cases, ChildCase{"explicit-accept", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"})
 		}
@@ -150,6 +158,7 @@ func (tc ChildCase) Caller(row proto.Session, tool, source, dir string) proto.Se
 }
 
 func (tc ChildCase) Reply(args map[string]any, row *proto.Session) *proto.StartInstead {
+	row.Agent = tc.Launcher()
 	if id, ok := args["session_id"].(string); ok {
 		row.SessionID = id
 	}
@@ -157,7 +166,7 @@ func (tc ChildCase) Reply(args map[string]any, row *proto.Session) *proto.StartI
 	switch tc.Name {
 	case "unreported":
 		row.PermissionMode = ""
-	case "overwide":
+	case "overwide", "overwide-narrow":
 		row.PermissionMode = proto.ModeBypass
 	}
 	return nil
@@ -197,7 +206,7 @@ func (tc ChildCase) Check(t *testing.T, tool, source, dir string, starts []map[s
 	if len(starts) != wantStarts {
 		t.Fatalf("%d starts: %s", len(starts), text)
 	}
-	if tc.Name == "overwide" {
+	if strings.HasPrefix(tc.Name, "overwide") {
 		for _, c := range calls {
 			if c.Method == "session.interrupt" && failed {
 				return
@@ -208,13 +217,12 @@ func (tc ChildCase) Check(t *testing.T, tool, source, dir string, starts []map[s
 	if failed {
 		t.Fatal(text)
 	}
-	readonly := tc.Want == "readonly"
 	var sent any = tc.Mode
 	if tc.Modeless() {
 		sent = nil
 	}
 	for i, start := range starts {
-		if start["permission_mode"] != sent || (start["enforce_readonly"] == true) != readonly || start["cwd"] != dir || tc.Name == "planning" && start["plan_then"] != "acceptEdits" {
+		if start["permission_mode"] != sent || start["enforce_readonly"] != nil || start["cwd"] != dir || tc.Name == "planning" && start["plan_then"] != "acceptEdits" {
 			t.Fatalf("start mode=%v readonly=%v then=%v cwd=%v receipt=%s", start["permission_mode"], start["enforce_readonly"], start["plan_then"], start["cwd"], text)
 		}
 		if tc.Name == "full" || tc.Name == "workspace" || tc.Name == "rechecked" {
@@ -228,7 +236,7 @@ func (tc ChildCase) Check(t *testing.T, tool, source, dir string, starts []map[s
 	if tc.Name == "unreported" || tc.Modeless() {
 		observed = "unverified"
 	}
-	for _, token := range []string{"capability=" + tc.Want, "permission_mode=" + tc.Mode, fmt.Sprintf("enforce_readonly=%t", readonly), "observed=" + observed} {
+	for _, token := range []string{"capability=" + tc.Want, "permission_mode=" + tc.Mode, "enforce_readonly=false", "observed=" + observed} {
 		if !strings.Contains(text, token) {
 			t.Errorf("missing %q in %s", token, text)
 		}
