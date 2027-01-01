@@ -83,6 +83,9 @@ PersonaCoreBytes persona_core_project_entries(const uint8_t *input, size_t lengt
 // Projects one {operation, input} request: triage (section, rule, last), groups (rows and counts),
 // or related (ordered keys). The first two require input.now. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_triage(const uint8_t *input, size_t length);
+// Projects sidebar_chats::Input off the UI thread into {directions, pinned, groups, waiting, recent}.
+// A successful empty sidebar has five empty arrays. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_sidebar_chats(const uint8_t *input, size_t length);
 // Searches a session_search::Input off the UI thread. Returns an ordered JSON array of
 // {machine_id, session_id, score}, including [] for no hits. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_session_search(const uint8_t *input, size_t length);
