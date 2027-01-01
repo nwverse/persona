@@ -417,6 +417,9 @@ func (botAttachmentStubGate) CLIBotActor(args []string) bool {
 	}
 	return false
 }
+func (g botAttachmentStubGate) Actor(args []string) (bot bool, label string) {
+	return g.CLIBotActor(args), g.ActorLabel(args)
+}
 func (botAttachmentStubGate) CLIBotOutbound(path string, args []string) bool {
 	return botAttachmentStubGate{}.IsMessageSend("CLI", path) && botAttachmentStubGate{}.CLIBotActor(args)
 }

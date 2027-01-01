@@ -781,6 +781,35 @@ func TestCLISendFlagsProperty(t *testing.T) {
 	})
 }
 
+func TestLarkMediaUploadTarget(t *testing.T) {
+	for _, tc := range []struct{ method, route, kind, chatID string }{
+		{"POST", "/conversations/oc_team/files", "file", "oc_team"},
+		{"POST", "/conversations/oc_team/images", "image", "oc_team"},
+		{"POST", "/conversations/oc_team/image-uploads", "image", "oc_team"},
+		{"POST", "/conversations/oc_team/videos", "video", "oc_team"},
+		{"POST", "/conversations/oc_team/voice", "audio", "oc_team"},
+		{"POST", "/conversations/oc_team/voice/", "audio", "oc_team"},
+		{"POST", "conversations/oc_team/voice", "audio", "oc_team"},
+		{"GET", "/conversations/oc_team/voice", "", ""},
+		{"POST", "/conversations/oc_team/voice-settings", "", ""},
+		{"POST", "/conversations/oc_team/my-voice", "", ""},
+		{"POST", "/conversations/oc_team/voice/extra", "", ""},
+		{"POST", "/conversations/oc_team/extra/voice", "", ""},
+		{"POST", "/conversations/oc_team//voice", "", ""},
+		{"POST", "/conversations//voice", "", ""},
+		{"POST", "/conversations/../voice", "", ""},
+		{"POST", "/conversations/voice", "", ""},
+		{"POST", "/messages/om_1/voice", "", ""},
+		{"POST", "/v1/conversations/oc_team/voice", "", ""},
+		{"POST", "/voice", "", ""},
+		{"POST", "", "", ""},
+	} {
+		if kind, chatID := larkMediaUploadTarget(tc.method, tc.route); kind != tc.kind || chatID != tc.chatID {
+			t.Errorf("larkMediaUploadTarget(%q, %q) = (%q, %q), want (%q, %q)", tc.method, tc.route, kind, chatID, tc.kind, tc.chatID)
+		}
+	}
+}
+
 func TestUploadConflictIncompleteProperty(t *testing.T) {
 	cfg := proto.AssistantLark{OutboundPreviewReviewFloor: true}
 	gates := []proto.CommandGate{{Command: "ex", BaseEnv: "EX_BASE"}}

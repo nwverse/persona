@@ -322,26 +322,30 @@ func larkCLIPlainTextDetails(c LarkCall) (body, target, replyTo string, ok bool)
 	return flags.body, target, replyTo, true
 }
 
+// larkMediaUploadRoutes maps the conversation upload routes of a command gate to the media kind they send.
+var larkMediaUploadRoutes = []struct{ suffix, kind string }{
+	{suffix: "/files", kind: "file"},
+	{suffix: "/images", kind: "image"},
+	{suffix: "/image-uploads", kind: "image"},
+	{suffix: "/videos", kind: "video"},
+	{suffix: "/voice", kind: "audio"},
+}
+
+// larkMediaUploadTarget reads the media kind and chat id of a POST /conversations/{id}/<upload> route.
+// Every other method or route returns empty values.
 func larkMediaUploadTarget(method, route string) (mediaKind, chatID string) {
 	if method != "POST" {
 		return "", ""
 	}
-	parts := strings.Split(strings.Trim(route, "/"), "/")
-	if len(parts) != 3 || parts[0] != "conversations" {
+	rest, ok := strings.CutPrefix(strings.Trim(route, "/"), "conversations/")
+	if !ok {
 		return "", ""
 	}
-	if !SafeGatePathID(parts[1]) {
-		return "", ""
-	}
-	switch parts[2] {
-	case "files":
-		return "file", parts[1]
-	case "images", "image-uploads":
-		return "image", parts[1]
-	case "videos":
-		return "video", parts[1]
-	case "voice":
-		return "audio", parts[1]
+	for _, r := range larkMediaUploadRoutes {
+		// SafeGatePathID rejects an empty id and any "/", so only the exact three-segment route matches.
+		if id, found := strings.CutSuffix(rest, r.suffix); found && SafeGatePathID(id) {
+			return r.kind, id
+		}
 	}
 	return "", ""
 }
