@@ -55,57 +55,22 @@ export interface AutoLoadEarlierGuard {
 /** How near the top, in px, older history pages in by itself. */
 export const EARLIER_REACH = 300;
 
-/** Minimum scrollable headroom below the viewport before a rewrite may keep the auto-paging lock armed. */
-export const VIEWPORT_FILL_BUFFER = EARLIER_REACH;
-
-/** Bounded automatic fill cap while the viewport is already filled or the fill loop stalls (#36511). */
-export const MAX_AUTO_EARLIER_FILLS = 4;
-
-/** Bounded automatic fill cap while an under-filled viewport still needs rows to reach safe headroom. */
-export const MAX_AUTO_EARLIER_FILLS_UNDERFILLED = 12;
-
 /** Dynamic upward prefetch reach: at least EARLIER_REACH and three quarters of a viewport. */
 export function earlierPrefetchReach(clientHeight: number): number {
   return clientHeight > 0 ? Math.max(EARLIER_REACH, Math.round(clientHeight * 0.75)) : EARLIER_REACH;
 }
 
-/** True when rendered content already fills the viewport with safe scrollable headroom. */
-export function viewportHasSafeHeadroom(scrollHeight: number, clientHeight: number): boolean {
-  return clientHeight > 0 && scrollHeight >= clientHeight + EARLIER_REACH;
-}
-
 /** True when rendered content is under-filled and needs older pages to fill the screen. */
 export function viewportUnderfilled(scrollHeight: number, clientHeight: number): boolean {
-  return clientHeight > 0 && scrollHeight < clientHeight + VIEWPORT_FILL_BUFFER;
-}
-
-/** Bounded automatic fill cap: a stalled or already-filled read never exceeds the #36511 cap. */
-export function autoEarlierFillCap(args: { underfilled: boolean; stalled: boolean }): number {
-  return args.underfilled && !args.stalled ? MAX_AUTO_EARLIER_FILLS_UNDERFILLED : MAX_AUTO_EARLIER_FILLS;
-}
-
-export interface PostRewriteGuardInput {
-  hub: boolean;
-  hasMore: boolean;
-  collapsed: boolean;
-  hasVisibleSurface: boolean;
-  scrollHeight: number;
-  clientHeight: number;
-}
-
-export interface PostRewriteGuard {
-  suppressAutoEarlier: boolean;
-  rewriteGuardArmed: boolean;
+  return clientHeight > 0 && scrollHeight < clientHeight + EARLIER_REACH;
 }
 
 /** Post-rewrite cascade guard: arm the auto-paging lock only when the replacement already fills the viewport
  *  with safe scrollable headroom. An under-filled page keeps auto-fill armed until it is filled or exhausted. */
-export function postRewriteAutoEarlierGuard(args: PostRewriteGuardInput): PostRewriteGuard {
-  if (!args.hasMore) return { suppressAutoEarlier: true, rewriteGuardArmed: false };
-  const filled = viewportHasSafeHeadroom(args.scrollHeight, args.clientHeight);
-  const underfilled = viewportUnderfilled(args.scrollHeight, args.clientHeight);
-  const guard = args.hub && args.hasVisibleSurface && filled && !underfilled;
-  return { suppressAutoEarlier: guard, rewriteGuardArmed: guard };
+export function postRewriteAutoEarlierGuard(
+  hub: boolean, hasMore: boolean, hasVisibleSurface: boolean, scrollHeight: number, clientHeight: number,
+): boolean {
+  return hasMore && hub && hasVisibleSurface && clientHeight > 0 && scrollHeight >= clientHeight + EARLIER_REACH;
 }
 
 /** Preconditions for automatically paging older history when the reader scrolls near the top. */

@@ -653,7 +653,7 @@ describe("main conversation first-screen cache", () => {
     writeFeedCache(scope, saved());
     render();
     await answer({ items: saved().items, history: "v1", has_more: true });
-    push({ items: [item("new-history", 1, "preliminary")], history: "v2" });
+    push({ items: [], history: "v2" });
     expect(ids()).toEqual(["question", "answer"]);
     expect(shown.loading).toBe(false);
     expect(readFeedCache(scope)).toBeNull();
@@ -1946,27 +1946,17 @@ describe("Batch 2 cached continuation and reconcile fencing", () => {
     expect(ids()).toEqual(["fresh-1"]);
   });
 
-  it("keeps the previous frame visible when a cached reconcile reports a history rotation", async () => {
-    const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
-    const originalRun = runner.run;
-    vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) => {
-      if (op === 6) return Promise.resolve({ status: "authoritative", reason: "history" });
-      return originalRun(op, ...args);
-    });
-
-    seedComplete();
+  it("keeps the previous frame visible while a live history rewrite replacement is pending", async () => {
     render();
-    expect(calls[0].path).toContain("after_seq=11");
-    await answer({ history: "v1", items: [item("late-12", 12)], to_seq: 12 });
-    await settle();
-
-    // The previous frame stays visible in replacing state until the replacement page commits.
+    await answer({ history: "v1", items: saved().items, has_more: true, to_seq: 11 });
+    // A live history token rotation runs through rewritten(): the old frame stays visible in replacing state until
+    // the replacement page commits.
+    push({ items: [], history: "v2" });
     expect(ids()).toEqual(["question", "answer"]);
     expect(shown.replacing).toBe(true);
     expect(calls[0].path).toContain("turns=2");
 
     await answer({ history: "v2", items: [item("fresh-1", 1, "Fresh", "user")], to_seq: 1, has_more: false });
-    await settle();
     expect(ids()).toEqual(["fresh-1"]);
     expect(shown.replacing).toBe(false);
   });

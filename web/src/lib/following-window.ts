@@ -13,6 +13,8 @@ const FOLLOWING_KEEP_VIEWS = 2;
 export interface FollowingViewport {
   contentHeight: number;
   viewportHeight: number;
+  /** Rendered view unit used by `viewsDown`: clientHeight + earlierPrefetchReach(clientHeight). */
+  viewUnit?: number;
 }
 
 /** Where a followed chat's window starts: about its newest 128 items, from the beginning of a turn. Nothing after an
@@ -23,8 +25,10 @@ export interface FollowingViewport {
  *  its cards, and a short rest pages the cut part in again. They go some at a time, so a chat does not change between a
  *  window of rows and all of them at every turn. Supervision, background and wake rounds start their own turn boundary,
  *  so a chat made only of those rounds trims whole rounds instead of falling through to a mid-turn hard cut.
- *  `viewport`: rendered content and viewport heights. When present, live trimming is refused below 2.5 viewport
- *  heights and the kept tail must stay at least 2 viewport heights tall. */
+ *  `viewport`: rendered content, viewport heights and the viewsDown unit. When present, live trimming is refused
+ *  below 2.5 viewport heights. With measured `viewsDown` rows, the kept tail must have a real measured height of at
+ *  least 2 viewport heights and a cut inside one visual fold group is skipped; if no measured safe cut exists, the
+ *  trim fails closed and returns 0. */
 export function followingWindowStart(
   rows: Item[],
   expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>,
@@ -36,7 +40,9 @@ export function followingWindowStart(
   const contentHeight = viewport?.contentHeight ?? 0;
   const hasLayout = viewportHeight > 0;
   if (hasLayout && contentHeight < viewportHeight * FOLLOWING_TRIM_MIN_VIEWS) return 0;
-  const fillFloor = hasLayout
+  const measured = hasLayout && Boolean(viewsDown);
+  const viewUnit = viewport?.viewUnit ?? viewportHeight;
+  const fillFloor = hasLayout && !measured
     ? Math.max(FOLLOWING_WINDOW_ITEMS, Math.ceil(rows.length * (viewportHeight * FOLLOWING_KEEP_VIEWS) / Math.max(1, contentHeight)))
     : FOLLOWING_WINDOW_ITEMS;
   // Every non-queued user input starts a turn boundary, including injected supervision and background rounds, and a
@@ -63,31 +69,44 @@ export function followingWindowStart(
     boundaries.push({ at, from, down });
     at = from;
   }
-  // When the DOM cannot measure any turn row (for example grouped supervision rows without a data-line id), fall back
-  // to turn counting so whole turns still go instead of a destructive hard cut.
-  if (!boundaries.some((boundary) => boundary.down !== undefined)) {
+  // When the DOM cannot measure any turn row and no layout measurement is requested, fall back to turn counting so
+  // whole turns still go instead of a destructive hard cut. With a measured viewport, no measurable tail fails closed.
+  if (!measured && !boundaries.some((boundary) => boundary.down !== undefined)) {
     boundaries.forEach((boundary, index) => { boundary.down = -index; });
   }
-  const minTail = hasLayout ? fillFloor : FOLLOWING_WINDOW_ITEMS / 2;
+  const minTail = hasLayout && !measured ? fillFloor : FOLLOWING_WINDOW_ITEMS / 2;
   let start = -1, newest: number | undefined;
-  for (const boundary of boundaries) {
+  for (let index = 0; index < boundaries.length; index++) {
+    const boundary = boundaries[index];
     const down = boundary.down;
     if (newest === undefined) newest = down;
     else if (down !== undefined && newest - down >= 1 && rows.length - boundary.at >= minTail) {
+      if (measured) {
+        const startTop = down * viewUnit;
+        const previous = boundaries.slice(index + 1).find((next) => next.down !== undefined);
+        // A cut inside one visual fold group (the previous measurable row shares or exceeds this offset) is unsafe.
+        if (previous && previous.down! * viewUnit >= startTop) continue;
+        // Validate the retained tail with the real measured row offset, never a row-count height estimate.
+        if (contentHeight - startTop < viewportHeight * FOLLOWING_KEEP_VIEWS) continue;
+      }
       start = boundary.from;
       break;
     }
   }
-  if (start <= 0 && viewsDown && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
-  if (start <= 0) { // no safe turn boundary (for example one very long turn): a hard newest window
-    start = rows.length - Math.max(FOLLOWING_WINDOW_ITEMS, fillFloor);
+  if (measured) {
     if (start <= 0) return 0;
-    if (cutsExpanded(start)) return 0;
-  }
-  if (hasLayout) {
-    const tail = rows.length - start;
-    if (tail < fillFloor) return 0;
-    if (contentHeight * tail / rows.length < viewportHeight * FOLLOWING_KEEP_VIEWS) return 0;
+  } else {
+    if (start <= 0 && viewsDown && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
+    if (start <= 0) { // no safe turn boundary (for example one very long turn): a hard newest window
+      start = rows.length - Math.max(FOLLOWING_WINDOW_ITEMS, fillFloor);
+      if (start <= 0) return 0;
+      if (cutsExpanded(start)) return 0;
+    }
+    if (hasLayout) {
+      const tail = rows.length - start;
+      if (tail < fillFloor) return 0;
+      if (contentHeight * tail / rows.length < viewportHeight * FOLLOWING_KEEP_VIEWS) return 0;
+    }
   }
   const startsSubagent = (row: Item) => row.kind === "tool_use" && (row.tool_name === "Task" || row.tool_name === "Agent");
   const tasks = rows.some(startsSubagent) ? buildTaskIndex(rows) : undefined;

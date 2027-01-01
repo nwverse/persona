@@ -568,7 +568,7 @@ export function useTranscript(mid: string, sid: string, opts: {
   const trimmedSequence = useRef<number | undefined>(undefined);
   const recoverWindow = useRef<(sequence: number, recovered: Item[]) => void>(() => {});
   const mergeEarlierIntoCache = useRef<(older: Item[], nextHasMore: boolean) => void>(() => {});
-  const restoreEarlierFromMemory = useRef<(before: number) => { page: symbol; rows: Item[] } | undefined>(() => undefined);
+  const restoreEarlierFromMemory = useRef<(before: number) => symbol | undefined>(() => undefined);
   const trimVisible = useRef<(rows: Item[]) => void>(undefined);
   const foldBackgroundRef = useRef(foldBackground);
   foldBackgroundRef.current = foldBackground;
@@ -1189,25 +1189,20 @@ export function useTranscript(mid: string, sid: string, opts: {
     restoreEarlierFromMemory.current = (before) => {
       if (!ready || !authoritative || partialPage || replacing.current || holed || expandedClear.current ||
           coming.current !== drawnRef.current || foldReads.current.size || pendingGapFill || gapTimer.current !== undefined) return undefined;
-      const first = itemsRef.current[0];
-      if (!first) return undefined;
-      const at = latest.findIndex((row) => row.id === first.id);
+      const first = itemsRef.current[0], at = first ? latest.findIndex((row) => row.id === first.id) : -1;
       if (at <= 0) return undefined;
       const available = latest.slice(0, at);
-      if (!available.length || available[available.length - 1].seq > before) return undefined;
-      let from = Math.max(0, available.length - 128);
+      if (available[at - 1].seq > before) return undefined;
+      let from = Math.max(0, at - 128);
       while (from > 0 && available[from].seq === available[from - 1].seq) from--;
-      const older = available.slice(from);
-      if (!older.length) return undefined;
-      const page = Symbol();
+      const older = available.slice(from), page = Symbol();
       coalescer.current?.flush();
       trimAfterPush.current = false;
       landed.current = { before, rows: older };
-      const sequence = trimmedSequence.current;
-      if (sequence !== undefined && older.some((row) => row.seq === sequence)) trimmedSequence.current = undefined;
+      if (older.some((row) => row.seq === trimmedSequence.current)) trimmedSequence.current = undefined;
       apply(older, () => setEarlierPage(page));
       updateHasMore(from > 0 || latestMore);
-      return { page, rows: older };
+      return page;
     };
     // Keep this session's last committed view on screen while the new history is read. Old answers to
     // page, fold and gap reads cannot join it. The socket keeps collecting pushes for the replacement.
@@ -2451,26 +2446,15 @@ export function useTranscript(mid: string, sid: string, opts: {
             // partial snapshot before more_after catch-up closes.
             if (p.more_after) queueGapFill();
           } else {
-            const clearReset = verdict?.status === "authoritative" && verdict.reason === "clear";
-            const historyReset = verdict?.status === "authoritative" && verdict.reason === "history";
-            if (clearReset) {
-              // The clear boundary advanced: hide the stale frame immediately and take a full page.
+            const hardReset = verdict?.status === "authoritative" && (verdict.reason === "history" || verdict.reason === "clear");
+            if (hardReset) {
+              // History rotated or the clear boundary advanced: hide the stale frame immediately and take a full page.
               dropCachedPage();
               seedItems = []; latest = []; latestMore = false;
               history.current = ""; clearFloor.current = undefined; covered.current = 0;
               disownReads();
               comes();
               setItems([]); updateHasMore(false);
-              setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
-            } else if (historyReset) {
-              // History rotated (for example an auto-fresh segment): keep the previous frame visible in replacing state
-              // until the replacement page commits, just like rewritten(), instead of blanking the screen.
-              dropCachedPage();
-              seedItems = []; latest = []; latestMore = false;
-              history.current = ""; clearFloor.current = undefined; covered.current = 0;
-              disownReads();
-              comes();
-              setReplacing(true);
               setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
             } else {
               // Untrusted range, same-generation shrink, impossible cursor or a failed lazy module: keep the rendered
@@ -2848,14 +2832,11 @@ export function useTranscript(mid: string, sid: string, opts: {
     const canAsk = () => (before = cursor()) !== undefined && (crossingClear || (hasMoreRef.current && (expandedClear.current || stalledEarlier.current !== stallKey())));
     if (!waits) {
       before = cursor();
-      if (before !== undefined && !crossingClear && !expandedClear.current) {
-        const restored = restoreEarlierFromMemory.current(before);
-        if (restored) {
-          earlierRetryAt.current = 0;
-          earlierWait.current = 0;
-          setError("");
-          return Promise.resolve(restored.page);
-        }
+      const restored = before !== undefined && !crossingClear && !expandedClear.current ? restoreEarlierFromMemory.current(before) : undefined;
+      if (restored) {
+        earlierRetryAt.current = earlierWait.current = 0;
+        setError("");
+        return Promise.resolve(restored);
       }
     }
     if ((delay > 0 && !options?.waitForRetry) || (!waits && (historyMissing.current || !canAsk()))) return Promise.resolve(undefined);

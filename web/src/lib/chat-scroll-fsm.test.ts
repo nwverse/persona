@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  autoEarlierFillCap,
   canAutoLoadEarlier,
   canPinEndInLayout,
   clearAtQuery,
@@ -10,11 +9,8 @@ import {
   EARLIER_REACH,
   isScrollbarTrackPress,
   LONG_JUMP_MIN_PX,
-  MAX_AUTO_EARLIER_FILLS,
-  MAX_AUTO_EARLIER_FILLS_UNDERFILLED,
   postRewriteAutoEarlierGuard,
   SCROLLBAR_EDGE_HIT_PX,
-  viewportHasSafeHeadroom,
   viewportUnderfilled,
   writeScrollTop,
   type ScrollMode,
@@ -78,33 +74,24 @@ describe("chat-scroll-fsm", () => {
   });
 
   it("arms the post-rewrite cascade guard only when the replacement fills the viewport with safe headroom", () => {
-    const base = { hub: true, hasMore: true, collapsed: false, hasVisibleSurface: true, scrollHeight: 350, clientHeight: 800 };
     // One tiny folded supervision row visible in an under-filled viewport keeps auto-fill armed.
-    expect(postRewriteAutoEarlierGuard(base)).toEqual({ suppressAutoEarlier: false, rewriteGuardArmed: false });
+    expect(postRewriteAutoEarlierGuard(true, true, true, 350, 800)).toBe(false);
     // Filled with safe scrollable headroom arms the guard.
-    expect(postRewriteAutoEarlierGuard({ ...base, scrollHeight: 1100 })).toEqual({ suppressAutoEarlier: true, rewriteGuardArmed: true });
-    // No visible surface never arms the guard, and exhausted history always suppresses paging.
-    expect(postRewriteAutoEarlierGuard({ ...base, scrollHeight: 2000, hasVisibleSurface: false }))
-      .toEqual({ suppressAutoEarlier: false, rewriteGuardArmed: false });
-    expect(postRewriteAutoEarlierGuard({ ...base, scrollHeight: 2000, hasMore: false }))
-      .toEqual({ suppressAutoEarlier: true, rewriteGuardArmed: false });
-    expect(postRewriteAutoEarlierGuard({ ...base, scrollHeight: 2000, hub: false }))
-      .toEqual({ suppressAutoEarlier: false, rewriteGuardArmed: false });
+    expect(postRewriteAutoEarlierGuard(true, true, true, 1100, 800)).toBe(true);
+    // No visible surface never arms the guard, and exhausted history never arms it either.
+    expect(postRewriteAutoEarlierGuard(true, true, false, 2000, 800)).toBe(false);
+    expect(postRewriteAutoEarlierGuard(true, false, true, 2000, 800)).toBe(false);
+    expect(postRewriteAutoEarlierGuard(false, true, true, 2000, 800)).toBe(false);
+    expect(postRewriteAutoEarlierGuard(true, true, true, 2000, 0)).toBe(false);
   });
 
-  it("classifies viewport fill and bounds the automatic fill loop by progress", () => {
-    expect(viewportHasSafeHeadroom(1099, 800)).toBe(false);
-    expect(viewportHasSafeHeadroom(1100, 800)).toBe(true);
+  it("classifies viewport fill and scales the upward prefetch reach", () => {
     expect(viewportUnderfilled(1099, 800)).toBe(true);
     expect(viewportUnderfilled(1100, 800)).toBe(false);
     expect(viewportUnderfilled(0, 0)).toBe(false);
     expect(earlierPrefetchReach(0)).toBe(EARLIER_REACH);
     expect(earlierPrefetchReach(400)).toBe(EARLIER_REACH);
     expect(earlierPrefetchReach(800)).toBe(600);
-    expect(autoEarlierFillCap({ underfilled: true, stalled: false })).toBe(MAX_AUTO_EARLIER_FILLS_UNDERFILLED);
-    expect(autoEarlierFillCap({ underfilled: true, stalled: true })).toBe(MAX_AUTO_EARLIER_FILLS);
-    expect(autoEarlierFillCap({ underfilled: false, stalled: false })).toBe(MAX_AUTO_EARLIER_FILLS);
-    expect(MAX_AUTO_EARLIER_FILLS_UNDERFILLED).toBeGreaterThan(MAX_AUTO_EARLIER_FILLS);
   });
 
   it("scales the upward prefetch reach with the viewport height", () => {

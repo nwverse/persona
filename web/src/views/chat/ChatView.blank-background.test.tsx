@@ -251,6 +251,52 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     expect(loadEarlier).not.toHaveBeenCalled();
   });
 
+  it("resets the automatic fill budget on a new under-filled history rewrite", async () => {
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    Object.assign(transcript, { loadEarlier });
+    renderChat();
+    await flush();
+    expect(loadEarlier).not.toHaveBeenCalled();
+    const replacement = (seq: number): Item[] => [
+      { id: `rw-u-${seq}#0`, seq, ts: "2026-12-07T09:00:00Z", role: "user", kind: "text", text: "What changed?" },
+      { id: `rw-a-${seq}#0`, seq: seq + 1, ts: "2026-12-07T09:00:10Z", role: "assistant", kind: "text", text: "The replacement page." },
+    ];
+
+    // The first under-filled rewrite starts automatic filling.
+    size = { scrollHeight: 350, clientHeight: 800 };
+    top = 0;
+    Object.assign(transcript, { items: replacement(100), history: "h2", replaceEpoch: 1 });
+    renderChat();
+    await flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    // Progressing under-filled fills exhaust the bounded budget (12 fills while the viewport stays short).
+    for (let i = 0; i < 14; i++) {
+      size = { scrollHeight: 370 + i * 20, clientHeight: 800 };
+      top = 0;
+      Object.assign(transcript, { items: replacement(200 + i * 10) });
+      renderChat();
+      await flush();
+    }
+    const exhausted = loadEarlier.mock.calls.length;
+    expect(exhausted).toBeGreaterThan(1);
+    expect(exhausted).toBeLessThanOrEqual(12);
+
+    // The exhausted budget holds for further under-filled updates without a history rewrite.
+    size = { scrollHeight: 900, clientHeight: 800 };
+    Object.assign(transcript, { items: replacement(500) });
+    renderChat();
+    await flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(exhausted);
+
+    // A new under-filled history rewrite resets the fill count, cursor and height baseline and pages again.
+    size = { scrollHeight: 350, clientHeight: 800 };
+    Object.assign(transcript, { items: replacement(600), history: "h3", replaceEpoch: 2 });
+    renderChat();
+    await flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(exhausted + 1);
+  });
+
   it("pages on PageUp when the rewritten view cannot scroll", async () => {
     const loadEarlier = vi.fn(() => Promise.resolve(undefined));
     Object.assign(transcript, { loadEarlier });

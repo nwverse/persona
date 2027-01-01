@@ -101,6 +101,50 @@ describe("followingWindowStart viewport and turn boundaries", () => {
     expect(2000 * tail / rows.length).toBeGreaterThanOrEqual(1600);
   });
 
+  it("rejects a compact folded tail whose measured height is below two viewport heights", () => {
+    const rows: Item[] = [];
+    for (let i = 0; i < 5; i++) rows.push(item(`tall-${i}`, i + 1));
+    rows.push(userInput("tail-start", 100));
+    for (let i = 0; i < 190; i++) rows.push(item(`compact-${i}`, 101));
+    rows.push(userInput("tail-newest", 102));
+    // A row-count ratio over the 192-row tail would look like ~4093 px and approve the cut, but the real measured
+    // offset puts the tail at 1400 px, below the 2 x 800 px viewport height requirement.
+    const down: Record<string, number> = { "tail-start": 2, "tail-newest": 3 };
+    const viewsDown = (block: string) => down[block];
+    expect(followingWindowStart(rows, emptyExpanded, viewsDown, {
+      contentHeight: 4200, viewportHeight: 800, viewUnit: 1400,
+    })).toBe(0);
+  });
+
+  it("skips a cut inside one visual fold group and keeps the group start", () => {
+    const rows: Item[] = [];
+    for (let i = 0; i < 70; i++) rows.push(item(`prefix-${i}`, i + 1));
+    rows.push(userInput("group-start", 100));
+    for (let i = 0; i < 60; i++) rows.push(item(`between-${i}`, 101));
+    rows.push(userInput("group-middle", 102));
+    for (let i = 0; i < 70; i++) rows.push(item(`after-middle-${i}`, 103));
+    rows.push(userInput("newest", 104));
+    for (let i = 0; i < 10; i++) rows.push(item(`end-${i}`, 105));
+    // The middle and start rows share one visual fold offset; cutting at the middle row is inside that group.
+    const down: Record<string, number> = { "group-start": 1, "group-middle": 1, newest: 2 };
+    const start = followingWindowStart(rows, emptyExpanded, (block) => down[block], {
+      contentHeight: 4200, viewportHeight: 800, viewUnit: 1400,
+    });
+    expect(start).toBe(70);
+    expect(rows[start].id).toBe("group-start");
+  });
+
+  it("fails closed when the measured tail has no measurable rendered row", () => {
+    const rows: Item[] = [];
+    for (let turn = 0; turn < 140; turn++) {
+      rows.push(userInput(`ask-${turn}`, turn * 2 + 1));
+      rows.push(item(`say-${turn}`, turn * 2 + 1));
+    }
+    expect(followingWindowStart(rows, emptyExpanded, () => undefined, {
+      contentHeight: 4000, viewportHeight: 800, viewUnit: 1400,
+    })).toBe(0);
+  });
+
   it("raises the hard-cut item floor for a tool-heavy single turn so it never trims away the screen", () => {
     const rows = Array.from({ length: 300 }, (_, index) => item(`step-${index}`, index + 1, {
       kind: "tool_use", tool_name: "Read",

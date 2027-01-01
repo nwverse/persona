@@ -116,7 +116,6 @@ import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
 import { REPIN_AT_BOTTOM, REPIN_NEAR, anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
 import {
-  autoEarlierFillCap,
   canAutoLoadEarlier,
   canPinEndInLayout,
   clearAtQuery,
@@ -1011,7 +1010,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const requestFoldBackground = timelineEffective
     ? Boolean(adoptedPolicy?.foldClasses)
     : foldPolicyOn && foldSurface;
-  const transcriptScrollerRef = useRef<HTMLDivElement | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
   const live = useTranscript(mid, sid, {
     starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
     cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
@@ -1025,10 +1024,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
     reading: () => readingItems.current?.(),
     viewsDown: useCallback((block: string) => viewsDown.current(block), []),
-    viewport: useCallback(() => {
-      const el = transcriptScrollerRef.current;
-      return el ? { contentHeight: el.scrollHeight, viewportHeight: el.clientHeight } : undefined;
-    }, []),
+    viewport: () => {
+      const el = scroller.current;
+      return el ? { contentHeight: el.scrollHeight, viewportHeight: el.clientHeight, viewUnit: el.clientHeight + earlierPrefetchReach(el.clientHeight) } : undefined;
+    },
   });
   const recoveryScope = useMemo<ChatRecoveryScope>(() => ({}), [mid, sid, shownManager, mainCache?.scope]);
   useLayoutEffect(() => {
@@ -1962,7 +1961,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
 
   // ── scrolling (lib/disclosure.ts "following the end"): the end stays in view until the reader scrolls away from it;
   // older pages landing above keep the view still ──
-  const scroller = useRef<HTMLDivElement>(null);
   // the element itself, for the effects that listen on it: once the session arrives the page's frame can change (a
   // terminal to switch to) and React then draws the chat in another element, so listeners left on the first one stop
   // following the end (an agent's page opened by its address did not keep its live text in view, #1309)
@@ -1970,7 +1968,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   useChatScrollbar(scrollEl);
   const scrollRef = useCallback((el: HTMLDivElement | null) => {
     scroller.current = el;
-    transcriptScrollerRef.current = el;
     if (el) setScrollEl(el);
   }, []);
   const virtualRef = useRef<VirtualTranscriptController | null>(null);
@@ -1983,30 +1980,14 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     const el = scroller.current;
     if (!el) return undefined;
     const line = `seg:${block}`;
-    const rowKey = viewsRowKey.current.get(line) ?? viewsRowKey.current.get(block);
-    let top: number | undefined;
-    if (virtualRef.current) {
-      top = virtualRef.current.offsetOfLine(line);
-      if (top === undefined && rowKey) top = virtualRef.current.rangeOfKey(rowKey)?.start;
-      if (top === undefined) top = virtualRef.current.offsetOfLine(block);
-    }
-    const escape = (key: string) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key.replace(/["\\]/g, "\\$&"));
-    const findRow = (key: string) => {
-      const wrapped = el.querySelector<HTMLElement>(`[data-virtual-key="${escape(key)}"]`) ??
-        el.querySelector<HTMLElement>(`[data-flow-row="${escape(key)}"]`);
-      if (wrapped) return wrapped;
-      return chatLineRow(el, key) ?? null;
-    };
+    let top = virtualRef.current?.offsetOfLine(line);
     if (top === undefined) {
-      const row = findRow(line) ?? (rowKey ? findRow(rowKey) : null) ?? findRow(block);
-      if (row) {
-        const scrollerRect = el.getBoundingClientRect();
-        top = row.getBoundingClientRect().top - scrollerRect.top + el.scrollTop;
-      }
+      const key = (viewsRowKey.current.get(line) ?? line).replace(/["\\]/g, "\\$&");
+      const row = el.querySelector<HTMLElement>(`[data-flow-row="${key}"],[data-virtual-key="${key}"]`);
+      if (row) top = (row.firstElementChild ?? row).getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
     }
     const height = el.clientHeight;
-    if (top === undefined || height <= 0) return undefined;
-    return top / Math.max(1, height + earlierPrefetchReach(height));
+    return top === undefined || height <= 0 ? undefined : top / (height + earlierPrefetchReach(height));
   };
   const semanticAnchor = useRef<SemanticAnchor | null>(null);
   const decisionScroll = useRef<DecisionScroll>(null);
@@ -2862,6 +2843,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // The transcript cursor when the last automatic fill was requested. A cursor that moves older is progress; a
   // repeated cursor is a stalled read that stays under the small #36511 cap.
   const autoEarlierCursorRef = useRef("");
+  const autoEarlierHeightRef = useRef(0);
   // When the reader last scrolled by hand (a wheel, a finger, a key): only that re-arms the automatic earlier pages
   // below. The scroll that keeps the reader's place after a page lands is not the reader's (#36511).
   const readerScrolledAt = useRef(0);
@@ -2869,6 +2851,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   useEffect(() => {
     autoEarlierCountRef.current = 0;
     autoEarlierCursorRef.current = "";
+    autoEarlierHeightRef.current = 0;
     setAutoEarlierExhausted(false);
   }, [sessionKey]);
   const [showCollapseEarlierPill, setShowCollapseEarlierPill] = useState(false);
@@ -3123,16 +3106,18 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     if (scrollingUp) {
       autoEarlierCountRef.current = 0;
       autoEarlierCursorRef.current = "";
+      autoEarlierHeightRef.current = 0;
       setAutoEarlierExhausted(false);
     } else {
-      const cursor = `${tr.items[0]?.seq ?? "none"}|${earlier.stretches.length}|${earlier.stretches[0]?.items[0]?.seq ?? "none"}`;
-      const stalled = autoEarlierCountRef.current > 0 && autoEarlierCursorRef.current === cursor;
-      const cap = autoEarlierFillCap({ underfilled: viewportUnderfilled(el.scrollHeight, el.clientHeight), stalled });
+      const cursor = `${tr.items[0]?.seq}|${earlier.stretches.length}|${earlier.stretches[0]?.items[0]?.seq}`;
+      const stalled = autoEarlierCountRef.current > 0 && (autoEarlierCursorRef.current === cursor || el.scrollHeight <= autoEarlierHeightRef.current);
+      const cap = viewportUnderfilled(el.scrollHeight, el.clientHeight) && !stalled ? 12 : 4;
       if (autoEarlierCountRef.current >= cap) {
         if (detachBackground) setAutoEarlierExhausted(true);
         return;
       }
       autoEarlierCursorRef.current = cursor;
+      autoEarlierHeightRef.current = el.scrollHeight;
       autoEarlierCountRef.current += 1;
     }
     if (!atEnd.current && !jumping.current && scrollMode.current !== "landing_target" && !kept.current.place && !pendingTarget.current && nonScrollable) follow(true);
@@ -3180,6 +3165,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     if (byReader && el.scrollTop >= earlierPrefetchReach(el.clientHeight) && autoEarlierCountRef.current > 0) {
       autoEarlierCountRef.current = 0;
       autoEarlierCursorRef.current = "";
+      autoEarlierHeightRef.current = 0;
     }
     loadEarlierNearTop(byReader && delta < 0);
   };
@@ -4729,17 +4715,6 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       : NO_DISPLAY_LINES),
     [assistant, assistantLines, inlineBackgroundFold, adoptedFoldClasses, insideFeedIds, timelineVerdictIds, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
   );
-  // Grouped background/supervision rows have no `data-line` wrapper of their own; map each member line to its group
-  // row key so viewsDown can measure the rendered group row instead of returning undefined.
-  const groupedRowKeys = useMemo(() => {
-    const map = new Map<string, string>();
-    if (!assistant) return map;
-    for (const d of groupedAssistantLines) {
-      if (d.kind === "background_group") for (const l of d.lines) map.set(l.id, d.id);
-    }
-    return map;
-  }, [assistant, groupedAssistantLines]);
-  viewsRowKey.current = groupedRowKeys;
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
   // must not lock older-page paging in that case (#25188).
@@ -4801,16 +4776,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         timelineHasVisibleRows || shownPending.length > 0 || renderedOutbox.length > 0 || Boolean(bannerError);
       // With no page of the hub's before, this is the chat's first one: what it replaces is a saved copy, or nothing
       // when the main chat read it again the way it folds its rounds.
-      const guard = postRewriteAutoEarlierGuard({
-        hub: Boolean(prevHistory.hub),
-        hasMore: earlier.hasMore,
-        collapsed,
-        hasVisibleSurface: replacementHasVisibleSurface,
-        scrollHeight: height,
-        clientHeight: el.clientHeight,
-      });
-      suppressAutoEarlier.current = guard.suppressAutoEarlier;
-      rewriteGuardArmed.current = guard.rewriteGuardArmed;
+      const guard = postRewriteAutoEarlierGuard(Boolean(prevHistory.hub), earlier.hasMore, replacementHasVisibleSurface, height, el.clientHeight);
+      suppressAutoEarlier.current = guard || !earlier.hasMore;
+      rewriteGuardArmed.current = guard;
+      autoEarlierCountRef.current = 0;
+      autoEarlierCursorRef.current = "";
+      autoEarlierHeightRef.current = 0;
+      setAutoEarlierExhausted(false);
     }
 
     if (pendingCollapseScrollRef.current && collapsed) {
@@ -5665,7 +5637,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   useEffect(() => {
     const wasRewrite = rewriteGuardArmed.current;
     if (!wasRewrite && !detachBackground) return;
-    if (!wasRewrite && autoEarlierCountRef.current >= autoEarlierFillCap({ underfilled: viewportUnderfilled(scroller.current?.scrollHeight ?? 0, scroller.current?.clientHeight ?? 0), stalled: false })) {
+    if (!wasRewrite && autoEarlierCountRef.current >= (viewportUnderfilled(scroller.current?.scrollHeight ?? 0, scroller.current?.clientHeight ?? 0) ? 12 : 4)) {
       if (!timelineHasVisibleRows && earlier.hasMore && !earlier.loadingEarlier && !tr.loading && !tr.replacing && !tr.error) {
         setAutoEarlierExhausted(true);
       }
@@ -6756,10 +6728,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} scroller={scrollEl} widthBucket={widthBucket} onRowSizeChange={onVirtualRowSize} holdRows={holdRows} /></Suspense>}
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
                 {(() => {
+                  viewsRowKey.current.clear();
                   if (assistant) groupedAssistantLines.forEach((d) => {
                     if (d.kind === "chat") pushFailedRows(d.id, renderUndelivered);
                     if (d.kind === "background_group") {
-                      for (const l of d.lines) pushFailedRows(l.id, renderUndelivered);
+                      for (const l of d.lines) { viewsRowKey.current.set(l.id, d.id); pushFailedRows(l.id, renderUndelivered); }
                       transcriptRows.push({
                         key: d.id,
                         kind: "background_group",
