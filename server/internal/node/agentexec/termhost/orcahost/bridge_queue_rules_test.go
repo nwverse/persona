@@ -51,7 +51,7 @@ func TestOrcaQueueMoves(t *testing.T) {
 // When a chat's queue is read with its head: at every refresh while the chat works; at rest once the chat changed, after a
 // change made here, and now and then while a message waits; not again right after it could not be read.
 func TestOrcaQueueDue(t *testing.T) {
-	b := NewBridge(nil, nil, nil, nil)
+	b := NewBridge(nil, nil, BridgeDeps{}, nil)
 	chat := func(state string, rev int64) orcaChat {
 		return orcaChat{orca: "chat", agent: "codex", row: &orcart.AgentRow{State: state}, rev: rev}
 	}
@@ -101,7 +101,7 @@ func TestOrcaQueueDue(t *testing.T) {
 // refusing first rows, unchanged refreshes, or edits after the settle window passes.
 func TestOrcaQueueRowSettleTimestamps(t *testing.T) {
 	now := time.UnixMilli(1795756224333)
-	b := NewBridge(nil, nil, nil, nil)
+	b := NewBridge(nil, nil, BridgeDeps{}, nil)
 	b.now = func() time.Time { return now }
 	st := &orcart.Status{Capabilities: []string{orcart.CapChatQueue, orcart.CapChatQueueOrder}}
 	b.queues["chat"] = &orcaQueue{}

@@ -17,14 +17,13 @@ import (
 
 type launchRefusalHost struct {
 	testHost
-	startSession func(ctx context.Context, params json.RawMessage) (*proto.Session, any, error)
+	startSession func(ctx context.Context, params json.RawMessage) (*proto.Session, json.RawMessage, error)
 }
 
-func (launchRefusalHost) DesktopLauncher(string) bool { return false }
 func (launchRefusalHost) Sessions(context.Context, bool) []proto.Session {
 	return nil
 }
-func (h launchRefusalHost) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, any, error) {
+func (h launchRefusalHost) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, json.RawMessage, error) {
 	return h.startSession(ctx, params)
 }
 
@@ -38,7 +37,7 @@ func prepareAcquiredLaunchWorkspace(t *testing.T, host launchRefusalHost) (*Serv
 	home := workspaceTemp(t)
 	remote := workspaceRemote(t, "main")
 	plan := workspacePlan(t, home, repository.LayoutContainer, remote)
-	svc := New(&State{}, home, filepath.Join(home, ".persona"), nil, false, host)
+	svc := newTestService(&State{}, home, filepath.Join(home, ".persona"), nil, false, host)
 	req := taskworkspace.Request{
 		WorkspaceID:  "ws_t3_refusal",
 		OperationID:  "op_t3_refusal",
@@ -114,7 +113,7 @@ func TestTaskWorkspaceLaunchClearsReceiptAndPreservesRefusal(t *testing.T) {
 			var req taskworkspace.Request
 			attempts := 0
 			h := launchRefusalHost{
-				startSession: func(ctx context.Context, _ json.RawMessage) (*proto.Session, any, error) {
+				startSession: func(ctx context.Context, _ json.RawMessage) (*proto.Session, json.RawMessage, error) {
 					attempts++
 					b := LaunchFrom(ctx)
 					if b == nil {
@@ -131,7 +130,8 @@ func TestTaskWorkspaceLaunchClearsReceiptAndPreservesRefusal(t *testing.T) {
 						Cwd:       req.Plan.RootPath,
 						Status:    proto.StatusWorking,
 					}
-					return s, sessionReply{Session: s}, nil
+					raw, _ := json.Marshal(sessionReply{Session: s})
+					return s, raw, nil
 				},
 			}
 			svc, req = prepareAcquiredLaunchWorkspace(t, h)
@@ -184,8 +184,9 @@ func TestTaskWorkspaceLaunchClearsReceiptAndPreservesRefusal(t *testing.T) {
 			if err != nil {
 				t.Fatalf("retry start failed: %v", err)
 			}
-			reply, ok := out.(sessionReply)
-			if !ok || reply.Session == nil || reply.Session.SessionID != startedID {
+			rawReply, ok := out.(json.RawMessage)
+			var reply sessionReply
+			if !ok || json.Unmarshal(rawReply, &reply) != nil || reply.Session == nil || reply.Session.SessionID != startedID {
 				t.Fatalf("retry start reply = %#v, want session %q", out, startedID)
 			}
 		})
@@ -198,7 +199,7 @@ func TestTaskWorkspaceLaunchUncertainAndNonPreservedRefusals(t *testing.T) {
 	t.Run("error without delivered:none stays fail-closed with operation_unknown and retains Launch", func(t *testing.T) {
 		const expectedID = "0e000000-0000-4000-8000-000000000102"
 		h := launchRefusalHost{
-			startSession: func(ctx context.Context, _ json.RawMessage) (*proto.Session, any, error) {
+			startSession: func(ctx context.Context, _ json.RawMessage) (*proto.Session, json.RawMessage, error) {
 				if err := LaunchFrom(ctx).BeforeDispatch(expectedID); err != nil {
 					return nil, nil, err
 				}
@@ -235,7 +236,7 @@ func TestTaskWorkspaceLaunchUncertainAndNonPreservedRefusals(t *testing.T) {
 	t.Run("non-preserved delivered:none refusal clears Launch and returns engine_start_failed", func(t *testing.T) {
 		const expectedID = "0e000000-0000-4000-8000-000000000103"
 		h := launchRefusalHost{
-			startSession: func(ctx context.Context, _ json.RawMessage) (*proto.Session, any, error) {
+			startSession: func(ctx context.Context, _ json.RawMessage) (*proto.Session, json.RawMessage, error) {
 				if err := LaunchFrom(ctx).BeforeDispatch(expectedID); err != nil {
 					return nil, nil, err
 				}
@@ -276,7 +277,7 @@ func TestObservedForReadonlyStart(t *testing.T) {
 	for mode, answers := range map[string]bool{"": true, proto.ModeDefault: true, proto.ModePlan: true, "readonly": true, "read-only": true,
 		proto.ModeBypass: false, "acceptEdits": false, "auto": false, "unheard of": false} {
 		h := listingHost{row: proto.Session{SessionID: id, Cwd: root, Status: proto.StatusIdle, PermissionMode: mode}}
-		e := &Executor{n: &Service{host: h}}
+		e := &Executor{n: &Service{sessions: h}}
 		e.journal.Plan.RootPath, e.journal.Launch = root, &taskworkspace.Launch{SessionID: id}
 		if got := e.observedFor(t.Context(), true) != nil; got != answers {
 			t.Errorf("mode %q answers a read-only start: %v, want %v", mode, got, answers)

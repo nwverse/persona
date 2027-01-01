@@ -123,7 +123,7 @@ func newQueueMachine(rt *rapid.T, t *testing.T, o *orcaisotest.Chats, session st
 	if rapid.Bool().Draw(rt, "row behind") {
 		m.q.Lag()
 	}
-	m.b = NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, queueLocal{}, func(string, ...any) {})
+	m.b = NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, queueDeps(), func(string, ...any) {})
 	m.b.now = m.now
 	m.b.peer = rpc.New("o", m.app)
 	m.b.bots.at, m.b.tabsPoll, m.b.botsPoll = time.Now(), time.Hour, time.Hour // the chat alone, no bots
@@ -155,11 +155,11 @@ func (m *queueMachine) pass(t *rapid.T) {
 }
 
 // queueLocal is as much of the node as the bridge needs for a chat's messages: a picture's data is its file here.
-type queueLocal struct{ BridgeLocal }
+type queueLocal struct {
+	ChatBook
+	BridgeRuntime
+}
 
-func (queueLocal) StartPrefix() string                 { return "persona-" }
-func (queueLocal) Preview(s string) string             { return s }
-func (queueLocal) LauncherModelLimit() int             { return 10 }
 func (queueLocal) PublishChats(map[string]string)      {}
 func (queueLocal) PublishBotHomes(*BotHomes)           {}
 func (queueLocal) BotsChanged(map[string]proto.BotRef) {}
@@ -174,17 +174,23 @@ func (queueLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry
 func (queueLocal) AppendClosed(rows []*orcawire.SessionRow, _ map[string]bool, _ map[string]string, _ map[string]bool, _ time.Time) []*orcawire.SessionRow {
 	return rows
 }
-func (queueLocal) Images(images []proto.Image) (paths []string, err error) {
-	for _, img := range images {
-		paths = append(paths, img.Data)
-	}
-	return paths, nil
-}
-func (queueLocal) Pictures(paths []string) (images []proto.Image) {
-	for _, p := range paths {
-		images = append(images, proto.Image{Mime: "image/png", Data: p})
-	}
-	return images
+
+func queueDeps() BridgeDeps {
+	l := queueLocal{}
+	return NewBridgeDeps(l, l, nil).withImages(
+		func(images []proto.Image) (paths []string, err error) {
+			for _, img := range images {
+				paths = append(paths, img.Data)
+			}
+			return paths, nil
+		},
+		func(paths []string) (images []proto.Image) {
+			for _, p := range paths {
+				images = append(images, proto.Image{Mime: "image/png", Data: p})
+			}
+			return images
+		},
+	)
 }
 
 // clientView is one waiting-list snapshot a client may hold: supersededAt is zero while it is still the latest row.

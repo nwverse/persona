@@ -5,16 +5,14 @@
 //persona:layer library
 package codexspare
 
-// Port is the node primitives the reconciliation needs. The node keeps the
+// Port is the node primitive the reconciliation needs. The node keeps the
 // session-state tables and the per-conversation lifecycle lock; this package
-// decides which id a fresh Codex cold start may use and which lock must cover
-// the remainder of the send.
+// decides which id a fresh Codex cold start may use and whether the lock owner
+// must acquire a final lock for a new conversation id.
 type Port interface {
 	// AbandonFreshStart removes the pre-written session state and the
 	// thread-path and mode entries for a fresh Codex id that never ran a turn.
 	AbandonFreshStart(id string)
-	// Lock takes the conversation's lifecycle lock and returns its release.
-	Lock(id string) func()
 }
 
 // BeforeColdStart returns the id a fresh Codex cold start must run under. A
@@ -29,13 +27,14 @@ func BeforeColdStart(p Port, resume bool, agent, id string) string {
 	return id
 }
 
-// LockFor returns the release for the conversation's final lifecycle lock. The
-// send already holds lockedID's lock from before the cold start; when the
-// conversation moved to a new id, the final id's lock is taken for the
-// remainder of the send.
-func LockFor(p Port, lockedID, id string) func() {
+// FinalLockTarget decides whether the node must acquire an additional
+// lifecycle lock after the cold start. The send already holds lockedID's lock
+// from before the cold start; when the conversation moved to a different id,
+// it returns (id, true) so the lock owner takes id's lock for the remainder of
+// the send.
+func FinalLockTarget(lockedID, id string) (string, bool) {
 	if id == lockedID {
-		return func() {}
+		return "", false
 	}
-	return p.Lock(id)
+	return id, true
 }

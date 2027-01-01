@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,7 +18,8 @@ const orcaCwd = "/tmp/orcaproj"
 const orcaShellPID = 7001
 
 type testLocal struct {
-	Local
+	ProcessProbe
+	LaunchLocal
 	table           map[string][]Process
 	scans           int
 	maxAge          time.Duration
@@ -42,10 +42,7 @@ func (*testLocal) ShellName(pid int) string {
 }
 func (*testLocal) ForgetOwner(string)                   {}
 func (*testLocal) TaskWorkspace(context.Context) string { return "" }
-func (*testLocal) BackendLaunch(context.Context) bool   { return false }
 func (*testLocal) NewID() string                        { return "0e000000-0000-4000-8000-000000000001" }
-func (*testLocal) Quote(value string) string            { return shellQuote(value) }
-func (*testLocal) RealPath(value string) string         { return realPath(value) }
 func (local *testLocal) WindowsShell() (string, error) {
 	if local.windowsShellErr != nil {
 		return "", local.windowsShellErr
@@ -54,12 +51,6 @@ func (local *testLocal) WindowsShell() (string, error) {
 		return local.windowsShell, nil
 	}
 	return `C:\Program Files\PowerShell\7\pwsh.exe`, nil
-}
-func (*testLocal) DirectoryCommand(dir, command string) string {
-	return "Set-Location -LiteralPath '" + strings.ReplaceAll(dir, "'", "''") + "'; " + command
-}
-func (*testLocal) Refusal(code, message string, data *orcawire.RefusalData) error {
-	return &rpc.Error{Code: code, Message: message}
 }
 
 type typingKey struct{}
@@ -73,7 +64,8 @@ func (*testLocal) TypingPane(ctx context.Context) string {
 }
 
 func testHost(fake *orcarttest.Fake) *Host {
-	return New(&orcart.Client{MetaPath: fake.MetaPath}, &testLocal{})
+	local := &testLocal{}
+	return New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 }
 
 func plainHost(t *testing.T) (*orcarttest.Fake, *Host, *testLocal) {
@@ -82,7 +74,7 @@ func plainHost(t *testing.T) (*orcarttest.Fake, *Host, *testLocal) {
 	fake.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x", "✳ term_1", ""))
 	fake.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
 	local := &testLocal{}
-	driver := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
+	driver := New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 	if _, err := driver.Snapshot(t.Context()); err != nil {
 		t.Fatal(err)
 	}

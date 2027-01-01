@@ -51,7 +51,7 @@ func (c *Component) admitDueLocked(ctx context.Context, sc *Schedule, batch dueB
 		err := sc.commitDue(writeCtx, cas, batch, pending)
 		c.delayedMu.Unlock()
 		if err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 		}
 		return pending, err
 	}
@@ -367,7 +367,7 @@ func (c *Component) saveRunsCandidateReplayLocked(ctx context.Context, sc *Sched
 	cas, ok := st.(settingRevisionCAS)
 	if !ok {
 		err := st.PutSetting(ctx, RunsKey, target)
-		c.host.ObserveStoreWriteErr(err)
+		c.observeStoreWriteErr(err)
 		if err == nil {
 			sc.persistedRuns, sc.persistedRunsLoaded = cloneRuns(target), true
 		}
@@ -380,7 +380,7 @@ func (c *Component) saveRunsCandidateReplayLocked(ctx context.Context, sc *Sched
 	for range maxSettingCASAttempts {
 		newRev, saved, err := cas.CompareSettingRevision(ctx, RunsKey, rev, cur)
 		if err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			return err
 		}
 		if saved {
@@ -455,7 +455,7 @@ func (c *Component) saveTasksAndRunsCASLocked(ctx context.Context, sc *Schedule,
 				map[string]int64{TasksKey: tasksRev, RunsKey: runsRev},
 				map[string]any{TasksKey: curTasks, RunsKey: curRuns})
 			if err != nil {
-				c.host.ObserveStoreWriteErr(err)
+				c.observeStoreWriteErr(err)
 				c.host.Logf("save tasks and intentional skips: %v", err)
 				return wrapScheduleSaveErr(err)
 			}
@@ -491,7 +491,7 @@ func (c *Component) saveTasksAndRunsCASLocked(ctx context.Context, sc *Schedule,
 	for range maxSettingCASAttempts {
 		newRev, saved, err := cas.CompareSettingRevision(ctx, TasksKey, tasksRev, curTasks)
 		if err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks: %v", err)
 			return wrapScheduleSaveErr(err)
 		}
