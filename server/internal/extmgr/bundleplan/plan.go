@@ -267,6 +267,7 @@ func Choose(ctx context.Context, l i18n.Lang, root *extension.Manifest, market s
 		walk(root.ID, 0)
 		next := map[string]Choice{root.ID: {manifest: root}}
 		skipped := map[string]error{}
+		// Starts empty each round: what an earlier round could not resolve may no longer be needed.
 		var failures []string
 		fail := func(id string, why error) { failures = append(failures, Unresolved(l, id, why)) }
 		leaveOut := func(id string, why error) {

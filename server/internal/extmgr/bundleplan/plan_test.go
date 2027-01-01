@@ -138,3 +138,30 @@ func TestChooseKeepsInstalledPackWithNoCompatibleMember(t *testing.T) {
 		t.Fatalf("skipped %v", got)
 	}
 }
+
+// What only the replaced version of a dependency needed does not block the plan, though an early round looked it up.
+func TestChooseDropsFailuresOfEarlierRounds(t *testing.T) {
+	installed := []*extension.Extension{{Full: depending("dep", "gone"),
+		Record: extension.Record{ID: "dep", Version: "1.0.0", Source: extension.SourceInstalled}}}
+	root := depending("root")
+	root.Depends = []extension.Dependency{{ID: "dep", Version: ">=2.0.0"}}
+	lookedUp := false
+	plan := Choose(t.Context(), i18n.En, root, "market", installed, func(id string, _ Requirements) (Choice, error) {
+		if id == "gone" {
+			lookedUp = true
+			return Choice{}, errors.New("not offered")
+		}
+		newer := depending(id)
+		newer.Version = "2.0.0"
+		return Offer(extension.MarketRecord{ID: "market"}, &extension.MarketEntry{Parsed: newer}), nil
+	})
+	if !lookedUp {
+		t.Fatal("no round looked up what the installed version needs")
+	}
+	if got := plan.Installs(); !slices.Equal(got, []string{"dep", "root"}) || len(plan.Unresolved()) != 0 || len(plan.Skipped()) != 0 {
+		t.Fatalf("installs %v, unresolved %q, skipped %v", got, plan.Unresolved(), plan.Skipped())
+	}
+	if got := plan.Downloads(); len(got) != 1 || got[0].Manifest().Version != "2.0.0" {
+		t.Fatalf("downloads %+v", got)
+	}
+}
