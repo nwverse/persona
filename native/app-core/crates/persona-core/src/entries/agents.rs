@@ -170,6 +170,7 @@ impl Session {
             }
             if !multiple
                 || !waiting
+                || state == AgentState::Working
                 || self.turn_error_kind.as_deref() == Some("unrecoverable")
                 || self.turn_error_code.as_deref() == Some("compaction_sealed")
             {
@@ -188,10 +189,16 @@ impl Session {
     }
 }
 
+// A folded request can block both runs, but only its routed home gets the card's place in line.
+#[derive(Default)]
+struct Cards {
+    user_pending: bool,
+    first_ask: Option<Time>,
+}
+
 pub(super) struct Agents<'a> {
     sessions: HashMap<Pair<'a>, &'a Session>,
-    // A pending card without an owner timestamp is held by the Assistant or supervisor.
-    cards: HashMap<Pair<'a>, Option<Time>>,
+    cards: HashMap<Pair<'a>, Cards>,
     homes: HashMap<Pair<'a>, &'a TodoID>,
 }
 
@@ -235,7 +242,19 @@ impl<'a> Agents<'a> {
                 }
             }
         }
-        let mut cards = HashMap::new();
+        let conversation = input.conversation.as_str();
+        let machine = input
+            .conversation_machine
+            .as_ref()
+            .filter(|id| !id.as_str().is_empty())
+            .or_else(|| {
+                input
+                    .sessions
+                    .iter()
+                    .find(|s| s.key.session_id.as_str() == conversation)
+                    .map(|s| &s.key.machine_id)
+            });
+        let mut cards: HashMap<_, Cards> = HashMap::new();
         for c in &input.interactions {
             if c.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
                 || c.question_source_unavailable == Some(true)
@@ -243,14 +262,23 @@ impl<'a> Agents<'a> {
             {
                 continue;
             }
-            // A folded child's card belongs to its parent. An Agent folded into the conversation
-            // itself can still be the only one of the two with a task row.
             let origin = c.key.pair();
-            let home = c.fold.parent(&c.key).filter(|key| {
-                key.1.as_str() != input.conversation.as_str() || homes.contains_key(key) || !homes.contains_key(&origin)
-            });
-            let first = cards.entry(home.unwrap_or(origin)).or_insert(None::<Time>);
-            if CardOwner::of(&c.kind, c.delegating == Some(true)) == CardOwner::User {
+            let home = c.fold.parent(&c.key).unwrap_or(origin);
+            let user = CardOwner::of(&c.kind, c.delegating == Some(true)) == CardOwner::User;
+            cards.entry(origin).or_default().user_pending |= user;
+            if home != origin {
+                cards.entry(home).or_default().user_pending |= user;
+            }
+            // A worker folded directly under this conversation keeps its own task's request.
+            // A session with the same ID on another machine is not this conversation.
+            if user {
+                let under_chat = machine == Some(home.0) && home.1.as_str() == conversation;
+                let routed = if under_chat && !homes.contains_key(&home) && homes.contains_key(&origin) {
+                    origin
+                } else {
+                    home
+                };
+                let first = &mut cards.entry(routed).or_default().first_ask;
                 *first = Some(first.unwrap_or(c.created_at).min(c.created_at));
             }
         }
@@ -273,7 +301,9 @@ impl<'a> Agents<'a> {
             return None;
         }
         match session.folded_state(session.state()) {
-            AgentState::NeedsYou if self.cards.get(&key) == Some(&None) => Some(Status::Working),
+            AgentState::NeedsYou if self.cards.get(&key).is_some_and(|cards| !cards.user_pending) => {
+                Some(Status::Working)
+            }
             AgentState::NeedsYou => Some(Status::NeedsYou),
             AgentState::Working => Some(Status::Working),
             _ => None,
@@ -283,8 +313,7 @@ impl<'a> Agents<'a> {
     pub fn first_ask(&self, session: &Session) -> Time {
         self.cards
             .get(&session.key.pair())
-            .copied()
-            .flatten()
+            .and_then(|cards| cards.first_ask)
             .unwrap_or_default()
     }
 
@@ -306,25 +335,27 @@ impl<'a> Agents<'a> {
                 continue;
             }
             let own = self.homes.get(&key).copied() == Some(&todo.id);
-            let card = self.cards.get(&key);
-            if own && let Some(&Some(at)) = card {
+            let cards = self.cards.get(&key);
+            if own && let Some(at) = cards.and_then(|c| c.first_ask) {
                 first_ask = Some(first_ask.unwrap_or(at).min(at));
             }
-            let Some(session) = self.sessions.get(&key) else {
-                continue;
-            };
-            last = last
-                .max(session.updated_at)
-                .max(session.state_since.unwrap_or_default());
-            background.add(session);
+            let session = self.sessions.get(&key);
+            if let Some(session) = session {
+                last = last
+                    .max(session.updated_at)
+                    .max(session.state_since.unwrap_or_default());
+                background.add(session);
+            }
             if agent.start_error.as_ref().is_some_and(|error| !error.is_empty()) {
                 continue;
             }
-            background_working |= session.background_working == Some(true);
-            let state = match card {
-                Some(Some(_)) => Status::NeedsYou,
-                Some(None) => Status::Working,
-                None => session.status(multiple),
+            background_working |= session.is_some_and(|s| s.background_working == Some(true));
+            // A pending card can precede the session page that contains its source.
+            let state = match (cards, session) {
+                (Some(c), _) if c.user_pending => Status::NeedsYou,
+                (Some(_), _) => Status::Working,
+                (None, Some(s)) => s.status(multiple),
+                (None, None) => continue,
             };
             if !own && state == Status::NeedsYou {
                 shared_ask = true;

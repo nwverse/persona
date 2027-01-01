@@ -19,7 +19,7 @@ class EntriesBindingFixtureTest {
 
     @Test fun allRowsAndCountsThroughJni() {
         val manifest = Json.parseToJsonElement(root.resolve("native/app-core/tests/entries_manifest.json").readText()).jsonObject
-        val suites = mapOf("cases.json" to 64, "tray/cases.json" to 12)
+        val suites = mapOf("cases.json" to 64, "tray/cases.json" to 13)
         assertEquals(suites.keys, manifest.keys)
         val seen = mutableSetOf<String>()
         for ((file, count) in suites) {
@@ -43,7 +43,7 @@ class EntriesBindingFixtureTest {
             }
             println("JNI entries/$file: ${cases.size}/$count complete results")
         }
-        assertEquals(76, seen.size)
+        assertEquals(77, seen.size)
     }
 
     @Test fun invalidSnapshotsReturnTheFailureString() {

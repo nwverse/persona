@@ -1324,7 +1324,8 @@
             "state": "idle",
             "status": "idle",
             "updated_at": "2026-11-10T08:00:00Z",
-            "turn_error": "Turn interrupted"
+            "turn_error": "Turn interrupted",
+            "work": {"phase": "blocked", "on": "transient", "wait": "Retrying after an interruption"}
           },
           {
             "machine_id": "m",
@@ -1332,7 +1333,8 @@
             "state": "idle",
             "status": "idle",
             "updated_at": "2026-11-10T09:00:00Z",
-            "turn_error": "Turn interrupted"
+            "turn_error": "Turn interrupted",
+            "work": {"phase": "blocked", "on": "transient", "wait": "Retrying after an interruption"}
           },
           {
             "machine_id": "m",
@@ -1355,6 +1357,83 @@
               {"key": "task:led"},
               {"key": "task:own"}
             ]
+          },
+          "verify": {"n": 0},
+          "parked": {"n": 0},
+          "review": {"n": 0},
+          "finished": {"n": 0}
+        }
+      }
+    },
+    {
+      "name": "a_working_child_is_not_a_waiting_replacement",
+      "description": "A second idle Agent cannot cover a parent's interruption. With a working child the blocked parent is not a waiting replacement, so the supervisor's interrupted task ranks ahead of working tasks.",
+      "source": [
+        "server/internal/assistant/tray/todos.go status",
+        "web/src/lib/todos.ts todoStatus"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "draft",
+            "title": "Check the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T08:00:00Z",
+            "agents": [
+              {"machine_id": "m", "session_id": "lead"},
+              {"machine_id": "m", "session_id": "next"}
+            ],
+            "supervision": {"state": "rework", "supervisor": "main"}
+          },
+          {
+            "id": "active",
+            "title": "Check the build",
+            "origin": "main",
+            "created_at": "2026-11-10T07:00:00Z",
+            "updated_at": "2026-11-10T07:00:00Z",
+            "agents": [{"machine_id": "m", "session_id": "active"}]
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "lead",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:00:00Z",
+            "children": {"total": 1, "working": 1},
+            "work": {"phase": "blocked", "on": "external"},
+            "turn_error": "503 Service Unavailable"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "next",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:00:00Z"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "active",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T07:00:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "tray": {
+          "running": {
+            "n": 2,
+            "rows": [{"key": "task:draft"}, {"key": "task:active"}]
           },
           "verify": {"n": 0},
           "parked": {"n": 0},

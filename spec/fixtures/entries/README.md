@@ -34,8 +34,8 @@ counts for each entry and the documented platform differences. Each client suppl
   For the two snapshots with named spaces, the caller sets `input.excluded_cross_chat_spaces` to `["health"]`.
   This supplies the native projection with the existing Go, web and Apple policy. Those readers ignore the field
   and apply their own filters. Only Main looks beyond its conversation, never on Android. An omitted list keeps
-  the old native behavior (only unscoped plans cross chats). An empty list lets every space cross. Neither
-  form hides a local plan.
+  the old native behavior (only unscoped plans cross chats). An empty list lets every space cross. The
+  list must contain nonblank space IDs. Exclusions never hide a local plan.
 - `expected` lists row keys in order: `task:<todo id>`, `agent:<machine id>/<session id>`, `plan:<plan id>`,
   `message:<feed item id>`. `needs_you`: asking tasks and Agents first (oldest card first), then plans, then the tasks
   waiting for a decision (the To-dos page's rank, newest first), then message cards. `running`: tasks (the To-dos page's
@@ -72,7 +72,7 @@ counts for each entry and the documented platform differences. Each client suppl
 ## Replay the shared cases
 
 `cases.json` contains 64 full snapshots, including twelve source-derived boundaries from #51978. All readers
-use that file directly. `tray/cases.json` adds twelve manager tray tests. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
+use that file directly. `tray/cases.json` adds thirteen manager tray tests. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
 contains names, not inputs or expected results. Apple uses the action bar's message state decision without
 local Inbox or Later overrides. Android applies `expected.android` before separating parked and verify rows.
 
@@ -93,11 +93,24 @@ activity count takes the larger of the reported and folded subagent counts, not 
 `waiting` flag alone does not make an idle turn wait; the tray checks blocked work. A supervised interruption
 stays open for the supervisor unless a replacement is working or waiting, or the supervisor parked it.
 The earlier acceptance example is tray-only: Apple reads the raw bound session for task triage, not the manager's folded row.
+`tray/a_working_child_is_not_a_waiting_replacement` distinguishes the parent's own turn error from a
+replacement's wait. If the parent's folded state is working, its retry metadata cannot suppress the error.
+A second Agent that really works still takes priority.
+
+For incomplete session pages the native projection follows the manager. `conversation_machine`, or the
+first matching session when omitted, identifies the conversation together with `conversation`. A folded
+card can still block its source task, but only a request routed to that task sets its first-card time.
+Without a known machine Go keeps the folded home; web can fall back to the conversation ID alone.
+With a task binding but no parent session in the page, Go can list a working child that is not marked as a
+subagent. Web's local dock also checks task bindings and may hide that child. Neither reader hides a
+child with an independently counted view just because it names a parent.
 
 `tray/a_park_state_without_a_hold_suppresses_old_interruptions` checks both the owner decision and the
 supervised row's rank. The raw `parked` state suppresses a previous turn error even without a hold record.
 Go and web need the record to file the task under Parked, so both idle rows follow active work in the running
-tray. Android's local split can still park by state alone. Its `withTrayRunning` applies the manager's row order.
+tray. The single idle Agent still carries a transient retry, which is not a replacement. Android checks
+that wait to keep a local running root. The Rust matrix also removes the retry and checks the bare error,
+including a missing, empty or nonempty supervisor.
 
 Rust also checks plan scope, interruption order, acceptance, folded-child and inactivity rules over bounded combinations of review states and verdicts,
 Agent states, independent delivery, background-working and command-count flags, Seen receipts and times
@@ -131,8 +144,8 @@ Apple compares its own split without reading `tray`.
   - `fresh: true` marks a Finished row nobody has opened since it finished.
 - `shelved` (In progress only) lists the folded rows nobody worked on for 48 hours. They are never counted, but a
   counted step under a shelved parent counts as the parent's group.
-- `tray/cases.json` holds the manager tray cases, with `expected.tray` only: interruptions without a current hold,
-  working children after an earlier acceptance, steps under their parent, steps whose parent
+- `tray/cases.json` holds the manager tray cases, with `expected.tray` only: interruption order with and without a hold,
+  folded work during a retry or after acceptance, steps under their parent, steps whose parent
   is missing, closed, parked or waiting for the owner, folding through a closed step, cycles, a stale parent, a parked
   task's idle steps, another conversation's own tasks, and a group with nothing started. It sits in a folder of its own
   so that Android's `FixtureReader`, which reads every JSON file in `entries/`, and Apple do not replay it until they

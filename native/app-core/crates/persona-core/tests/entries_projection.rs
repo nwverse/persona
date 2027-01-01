@@ -73,7 +73,7 @@ fn exact_manifest_and_complete_entries() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
     assert_eq!(manifest.as_object().unwrap().len(), 2);
     let mut names = HashSet::new();
-    for (file, count) in [("cases.json", 64), ("tray/cases.json", 12)] {
+    for (file, count) in [("cases.json", 64), ("tray/cases.json", 13)] {
         let doc = read(file);
         assert_eq!(doc["version"], 1);
         let cases = doc["cases"].as_array().unwrap();
@@ -95,7 +95,7 @@ fn exact_manifest_and_complete_entries() {
             assert_eq!(got, c["expected"], "{file}/{name}");
         }
     }
-    assert_eq!(names.len(), 76);
+    assert_eq!(names.len(), 77);
 }
 
 /// Exhaustive finite model, independent of the projection's status, time and bucket helpers. The tray
@@ -207,6 +207,8 @@ fn bounded_park_interruption_and_rank() {
     for key in ["todos", "sessions"] {
         base[key].as_array_mut().unwrap().remove(1);
     }
+    // Exercise the bare turn error too, without the retry metadata in the shared tray.
+    base["sessions"][0].as_object_mut().unwrap().remove("work");
     let mut checked = 0;
     for supervisor in [None, Some(""), Some("main")] {
         for flags in 0..32 {
@@ -415,6 +417,122 @@ fn a_summary_flag_is_not_a_wait_and_a_supervised_interruption_is_not_acceptance(
 }
 
 #[test]
+fn a_blocked_replacement_only_covers_an_interruption_when_not_folded_into_work() {
+    let case = suite_case("tray/cases.json", "a_working_child_is_not_a_waiting_replacement");
+    for flags in 0..16 {
+        let child = flags & 1 != 0;
+        let blocked = flags & 2 != 0;
+        let other_working = flags & 4 != 0;
+        let supervised = flags & 8 != 0;
+        let mut input = case["input"].clone();
+        if !supervised {
+            input["todos"][0].as_object_mut().unwrap().remove("supervision");
+        }
+        if !child {
+            input["sessions"][0].as_object_mut().unwrap().remove("children");
+        }
+        if !blocked {
+            input["sessions"][0].as_object_mut().unwrap().remove("work");
+        }
+        if other_working {
+            input["sessions"][1]["state"] = json!("working");
+        }
+        let got = result(&input).unwrap();
+        let interrupted = !other_working && (child || !blocked);
+        let owner = interrupted && !supervised;
+        assert_eq!(
+            got["needs_you"],
+            if owner { json!(["task:draft"]) } else { json!([]) },
+            "{input}"
+        );
+        let running = if owner {
+            json!(["task:active"])
+        } else if interrupted || other_working {
+            json!(["task:draft", "task:active"])
+        } else {
+            json!(["task:active", "task:draft"])
+        };
+        assert_eq!(got["running"], running, "{input}");
+        assert_unique(&got);
+    }
+}
+
+#[test]
+fn a_fold_under_a_different_machine_keeps_the_run_pending_but_not_the_card_time() {
+    let mut base = case("task_agent_question_only_in_needs_you")["input"].clone();
+    let mut second = base["todos"][0].clone();
+    second["id"] = json!("second");
+    second["agents"][0]["session_id"] = json!("other");
+    base["todos"].as_array_mut().unwrap().push(second);
+    let mut later = base["interactions"][0].clone();
+    later["id"] = json!("later");
+    later["session_id"] = json!("other");
+    later["created_at"] = json!("2026-11-10T08:59:00Z");
+    base["interactions"].as_array_mut().unwrap().push(later);
+    base["sessions"][0]["state"] = json!("idle");
+    base["sessions"][0]["status"] = json!("idle");
+    base["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_interactions");
+    base["interactions"][0]["folded_under"] = base["conversation"].clone();
+    for parent in ["local", "remote"] {
+        for (listed, supplied) in [
+            (true, None),
+            (false, None),
+            (false, Some("local")),
+            (true, Some("remote")),
+        ] {
+            let mut input = base.clone();
+            input["interactions"][0]["folded_under_machine_id"] = json!(parent);
+            if listed {
+                let row = json!({"session_id":input["conversation"], "machine_id":"local", "assistant":true,
+                    "state":"idle", "updated_at":input["now"]});
+                input["sessions"].as_array_mut().unwrap().push(row);
+            }
+            if let Some(machine) = supplied {
+                input["conversation_machine"] = json!(machine);
+            }
+            // The manager needs a known machine to identify the conversation. A card routed to
+            // another parent still leaves this task waiting, but behind the row with its own card.
+            let first = supplied.or(listed.then_some("local")) == Some(parent);
+            let got = result(&input).unwrap();
+            let order = if first {
+                json!(["task:t-ask", "task:second"])
+            } else {
+                json!(["task:second", "task:t-ask"])
+            };
+            assert_eq!(got["needs_you"], order, "{input}");
+            assert_unique(&got);
+        }
+    }
+}
+
+#[test]
+fn a_manager_dock_only_folds_into_a_listed_parent() {
+    let base = &case("folded_child_keeps_a_parked_task_in_progress_once")["input"];
+    for listed in [false, true] {
+        for subagent in [false, true] {
+            let mut input = base.clone();
+            input["sessions"][1]["is_subagent"] = json!(subagent);
+            if !listed {
+                input["sessions"].as_array_mut().unwrap().remove(0);
+            }
+            // Go foldRows uses the session page, not the set of assigned Agents. A task link
+            // alone does not prove the row that would carry this work was loaded.
+            let got = result(&input).unwrap();
+            let shown = listed || !subagent;
+            assert_eq!(got["tray"]["running"]["n"], usize::from(shown), "{input}");
+            if shown {
+                let key = if listed { "task:draft" } else { "agent:other/helper" };
+                assert_eq!(got["tray"]["running"]["rows"][0]["key"], key);
+            }
+            assert_unique(&got);
+        }
+    }
+}
+
+#[test]
 fn folded_child_cards_keep_one_home_with_or_without_the_child_row() {
     let base = &case("folded_child_keeps_a_parked_task_in_progress_once")["input"];
     for flags in 0..32 {
@@ -573,7 +691,13 @@ fn rejects_missing_time_wrong_types_and_ambiguous_snapshots() {
     let mut parked = input.clone();
     parked["todos"][0]["supervision"] = json!({"state":"parked", "parked":true});
     assert!(result(&parked).is_err());
-    for policy in [json!("local"), json!(["local", 7]), json!([null])] {
+    for policy in [
+        json!("local"),
+        json!(["local", 7]),
+        json!([null]),
+        json!([""]),
+        json!(["  "]),
+    ] {
         let mut invalid = input.clone();
         invalid["excluded_cross_chat_spaces"] = policy;
         assert!(result(&invalid).is_err());

@@ -12,6 +12,7 @@ use crate::ids_wire::{ConversationID, InteractionID, MachineID, SessionID, TodoI
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub(super) conversation: ConversationID,
+    pub(super) conversation_machine: Option<MachineID>,
     pub(super) main: ConversationID,
     pub(super) now: Time,
     pub(super) todos: Vec<Todo>,
@@ -354,6 +355,13 @@ impl Input {
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         if self.conversation.as_str().trim().is_empty() || self.main.as_str().trim().is_empty() {
             return Err("missing conversation identity");
+        }
+        if self
+            .excluded_cross_chat_spaces
+            .as_ref()
+            .is_some_and(|spaces| spaces.iter().any(|id| id.trim().is_empty()))
+        {
+            return Err("empty excluded space identity");
         }
         let mut ids = HashSet::new();
         for t in &self.todos {
