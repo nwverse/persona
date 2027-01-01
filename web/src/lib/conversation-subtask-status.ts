@@ -111,10 +111,16 @@ const treeAgentWorks = (row: DirectionAgentState) => row.state === "working" && 
 const hasWorkingTreeAgent = (agents: readonly DirectionAgent[] | undefined): boolean =>
   Boolean(agents?.some((a) => treeAgentWorks(a) || hasWorkingTreeAgent(a.children)));
 
-const hasActiveBackgroundWork = (s: Session): boolean => Boolean(
-  (s.children?.working ?? 0) > 0 || (s.running_subagents ?? 0) > 0 || (s.running_workflows ?? 0) > 0 ||
-  s.subagents?.some((a) => a.running) || s.workflows?.some((w) => w.running),
-);
+const hasActiveBackgroundWork = (s: Session): boolean => {
+  if (typeof s.waiting === "boolean") {
+    // Summary rows may retain older detail arrays; the scalar counters are authoritative for running agents/workflows.
+    return (s.children?.working ?? 0) > 0 || (s.running_subagents ?? 0) > 0 || (s.running_workflows ?? 0) > 0;
+  }
+  return Boolean(
+    (s.children?.working ?? 0) > 0 || (s.running_subagents ?? 0) > 0 || (s.running_workflows ?? 0) > 0 ||
+    s.subagents?.some((a) => a.running) || s.workflows?.some((w) => w.running),
+  );
+};
 
 export const isPureBackgroundWait = (s: Session): boolean => backgroundWaiting(s) && !hasActiveBackgroundWork(s);
 
