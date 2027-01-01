@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubhealth"
@@ -239,6 +240,17 @@ func (d *doctorReport) config(dir string) *Config {
 		default:
 			d.ok("security.proxy_protocol", i18n.T(l, "hub-doctor.proxy_protocol_ok",
 				i18n.Args{"sources": strings.Join(pp.From, i18n.T(l, "hub-doctor.list_separator"))}))
+		}
+	}
+	if tp := cfg.Security.TrustedProxy; tp != nil {
+		if v, err := httpauth.NewProxyAssertionVerifier(tp, nil); err != nil {
+			d.problem("security.trusted_proxy", i18n.T(l, "hub-doctor.trusted_proxy_invalid", i18n.Args{"error": err.Error()}))
+		} else {
+			d.ok("security.trusted_proxy", i18n.T(l, "hub-doctor.trusted_proxy_ok", i18n.Args{
+				"header":  v.HeaderName(),
+				"sources": strings.Join(v.FromStrings(), i18n.T(l, "hub-doctor.list_separator")),
+				"keys":    v.KeyCount(),
+			}))
 		}
 	}
 	certFile, keyFile := cfg.Public.CertFile, cfg.Public.KeyFile

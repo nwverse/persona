@@ -47,7 +47,8 @@ type publicState struct {
 	// testPlaintext is an already-bound listener injected by a test. serveHTTP takes ownership of it as it does of a
 	// listener it opened itself; nil keeps the production bind unchanged.
 	testPlaintext net.Listener
-	proxy         *proxyPolicy // security.proxy_protocol, read by startPublic
+	proxy         *proxyPolicy                     // security.proxy_protocol, read by startPublic
+	trustedProxy  *httpauth.ProxyAssertionVerifier // security.trusted_proxy, compiled by startPublic
 	proxyLog      proxyLog
 	addresses     addressSource
 	endpoints     []Endpoint
@@ -111,6 +112,16 @@ func (h *Hub) startPublic(ctx context.Context) error {
 		if proxy.tls && !proxy.http && h.cfg.Public.TLSListen == "" {
 			h.logf("hub: security.proxy_protocol is for the TLS listener, and public.tls_listen is not set: no header is read")
 		}
+	}
+	trustedProxy, err := httpauth.NewProxyAssertionVerifier(h.cfg.Security.TrustedProxy, h.proofNow)
+	if err != nil {
+		return err
+	}
+	h.public.mu.Lock()
+	h.public.trustedProxy = trustedProxy
+	h.public.mu.Unlock()
+	if trustedProxy != nil {
+		h.logf("hub: trusted proxy assertions enabled (%s)", trustedProxy)
 	}
 	var ln net.Listener
 	var activated bool
