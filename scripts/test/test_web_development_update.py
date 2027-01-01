@@ -179,13 +179,15 @@ class DevelopmentFixtures(unittest.TestCase):
             "server/build-tags.txt": "public", "web/package.json": "{}", "config.example.json": "{}",
             "server/internal/upgrade/hub-preflight.json": "not a compiled declaration",
             "scripts/privacy_check.py": (ROOT / "scripts/privacy_check.py").read_text(),
-            "sdk/go/go.mod": "module example.com/fixture", "browser-extension/runtime-files.json": "[]",
+            "sdk/go/go.mod": "module example.com/fixture", "extensions/imessage/go.mod": "module example.com/imessage",
+            "browser-extension/runtime-files.json": "[]",
             "spec/desktop-bridge.d.ts": "export {}", "spec/fixtures/example.json": "{}",
             "schema/configuration/example.json": "{}", "schema/extension/view.schema.json": "{}",
             "integrations/runtime-sdk/index.js": "export {}", "integrations/claude-code-plugin/plugin.json": "{}",
         }
         self.omitted = {f"{name}/unused": name for name in ("apple", "android", "harmony", "native", "docs")}
         self.omitted["sdk/examples/sample/go.mod"] = "module example.com/sample"
+        self.omitted["extensions/other/go.mod"] = "module example.com/other"
         for relative, content in (self.inputs | self.omitted).items():
             file = self.repo / relative
             file.parent.mkdir(parents=True, exist_ok=True)

@@ -71,7 +71,7 @@ PROTOCOL_CONST_LINE = re.compile(
     r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(" + PROTOCOL_INT_LITERAL + r")"
     r"\s*(?://[^\n]*|/\*.*?\*/)?\s*$"
 )
-BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "integrations", "scripts",
+BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "extensions/imessage", "integrations", "scripts",
                "schema/extension", "schema/configuration", "spec/fixtures")
 PROGRESS_INTERVAL = 0.75
 # Web development builds overlap at most two Go targets. The Node heap cap keeps

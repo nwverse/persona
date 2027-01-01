@@ -282,6 +282,7 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                          checkout / "spec", checkout / "apple", checkout / "web/src/i18n/locales/en",
                          checkout / "docs", checkout / "scripts/ci", checkout / "scripts/release",
                          checkout / "sdk/go/ext", checkout / "sdk/go/wire/schema",
+                         checkout / "extensions/imessage/legacy",
                          checkout / "sdk/templates/go", checkout / "sdk/ts/src", checkout / "sdk/ts/node_modules/typescript",
                          checkout / "schema/extension/examples/invalid", tools, profile):
                 path.mkdir(parents=True)
@@ -302,6 +303,11 @@ class ServerTestEnvironmentTests(unittest.TestCase):
             (sdk / "wire/schema/view.schema.json").write_text('{"fixture":true}\n')
             sdk_capture = root / "sdk-sync.json"
             remote_sdk = remote / ".cache/persona-test-checkout/sdk/go"
+            imessage = checkout / "extensions/imessage"
+            (imessage / "go.mod").write_text("module example.invalid/fixture-imessage\n")
+            (imessage / "legacy/reader.go").write_text("package legacy\n")
+            imessage_capture = root / "imessage-sync.json"
+            remote_imessage = remote / ".cache/persona-test-checkout/extensions/imessage"
             schema = checkout / "schema/extension"
             (schema / "examples/View.fixture.json").write_text('{"valid":true}\n')
             (schema / "examples/invalid/View.fixture.json").write_text('{"valid":false}\n')
@@ -384,6 +390,8 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                  " shutil.copytree(source,destination,dirs_exist_ok=True,ignore=shutil.ignore_patterns(*skip) if skip else None)\n"
                  "if str(source)=='sdk/go':\n"
                  f" pathlib.Path({str(sdk_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                 "if str(source)=='extensions/imessage':\n"
+                 f" pathlib.Path({str(imessage_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
                  "if str(source)=='schema/extension':\n"
                  f" pathlib.Path({str(schema_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
                  "if str(source)=='schema/wire':\n"
@@ -415,6 +423,10 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                  "assert (sdk/'go.mod').read_text()=='module example.invalid/fixture-sdk\\n'\n"
                  "assert (sdk/'wire/schema/view.schema.json').read_text()=='{\"fixture\":true}\\n'\n"
                  "assert not (sdk/'stale.go').exists()\n"
+                 "imessage=base/'extensions/imessage'\n"
+                 "assert (imessage/'go.mod').read_text()=='module example.invalid/fixture-imessage\\n'\n"
+                 "assert (imessage/'legacy/reader.go').read_text()=='package legacy\\n'\n"
+                 "assert not (imessage/'stale.go').exists()\n"
                  "schema=base/'schema/extension'\n"
                  "assert (schema/'examples/View.fixture.json').read_text()=='{\"valid\":true}\\n'\n"
                  "assert (schema/'examples/invalid/View.fixture.json').read_text()=='{\"valid\":false}\\n'\n"
@@ -477,6 +489,8 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                 (checkout / "scripts/mock/inbox_events.json").write_text(inbox_source)
                 if index and remote_sdk.is_dir():
                     (remote_sdk / "stale.go").write_text("package stale\n")
+                if index and remote_imessage.is_dir():
+                    (remote_imessage / "stale.go").write_text("package stale\n")
                 if index and remote_schema.is_dir():
                     (remote_schema / "stale.json").write_text("{}\n")
                 if index and remote_wire.is_dir():
@@ -507,6 +521,10 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                     self.assertEqual(json.loads(sdk_capture.read_text()),
                                      ["-a", "--delete", "sdk/go/", "fake-hub:.cache/persona-test-checkout/sdk/go/"])
                     self.assertFalse((remote_sdk / "stale.go").exists())
+                    self.assertEqual(json.loads(imessage_capture.read_text()),
+                                     ["-a", "--delete", "extensions/imessage/",
+                                      "fake-hub:.cache/persona-test-checkout/extensions/imessage/"])
+                    self.assertFalse((remote_imessage / "stale.go").exists())
                     self.assertEqual(json.loads(schema_capture.read_text()),
                                      ["-a", "--delete", "schema/extension/",
                                       "fake-hub:.cache/persona-test-checkout/schema/extension/"])
