@@ -397,6 +397,7 @@ export struct Conversation {
     this.messages.documents.clear();
     this.messages.openProcesses = position?.openProcesses || [];
     this.messages.openBackgroundGroups = [];
+    this.messages.clearBackgroundGroupHeaders();
     this.messages.expanded = position?.expandedTools || [];
     this.messages.closedSoloGroups = position?.closedSoloGroups || [];
     this.messages.hiddenProcessAnchors.clear();
@@ -1330,37 +1331,15 @@ export struct Conversation {
     if (this.mounted) this.syncTimeline();
   }
   @LocalBuilder processHeader(entry: RepeatItem<ConversationLine>) {
-    if (entry.item.backgroundGroup) {
-      Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-        Row({ space: 5 }) {
-          DisclosureChevron({ open: this.messages.backgroundGroupOpen(entry.item.backgroundGroup!.id), tint: Colors.activity, chevronSize: '12vp' })
-          Text(this.messages.backgroundGroupLabel(entry.item.backgroundGroup!))
-            .fontSize(Tokens.progressBody)
-            .minFontScale(Tokens.typeMinScaleFor(Tokens.progressBody))
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.progressBody))
-            .fontColor(Colors.activity)
-            .fontWeight(FontWeight.Normal)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-        }.constraintSize({ minHeight: Tokens.touch }).width('100%').justifyContent(FlexAlign.Start)
-      }.width('100%').height('auto').padding(0).backgroundColor(Color.Transparent)
-        .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-        .accessibilityText(this.messages.backgroundGroupLabel(entry.item.backgroundGroup!))
-        .accessibilityStateDescription(tr(this.messages.backgroundGroupOpen(entry.item.backgroundGroup!.id) ? 'work_expanded' : 'work_collapsed'))
-        .onClick((): void => this.messages.toggleBackgroundGroup(entry.item.backgroundGroup!))
-        .id('chat.background.group.' + entry.item.backgroundGroup!.id)
-    } else {
-      Button({type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL}) {
-        Row({space:5}) {
-          DisclosureChevron({ open: this.messages.processOpen(entry.item.processReply!.itemId), tint: Colors.activity, chevronSize: '12vp' })
-          Text(this.messages.processLabel(entry.item.processReply!)).fontSize(Tokens.progressBody).minFontScale(Tokens.typeMinScaleFor(Tokens.progressBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.progressBody)).fontColor(Colors.activity).fontWeight(FontWeight.Normal)
-        }.constraintSize({minHeight:Tokens.touch}).width('100%').justifyContent(FlexAlign.Start)
-      }.width('100%').height('auto').padding(0).backgroundColor(Color.Transparent)
-        .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
-        .accessibilityText(this.messages.processLabel(entry.item.processReply!)).accessibilityStateDescription(tr(this.messages.processOpen(entry.item.processReply!.itemId) ? 'work_expanded' : 'work_collapsed'))
-        .onClick((): void => this.messages.toggleProcess(entry.item.processReply!)).id('chat.turn.process.' + entry.item.processReply!.itemId)
-    }
+    Button({type:ButtonType.Normal, buttonStyle:ButtonStyleMode.TEXTUAL}) {
+      Row({space:5}) {
+        DisclosureChevron({ open: this.messages.processOpen(entry.item.processReply!.itemId), tint: Colors.activity, chevronSize: '12vp' })
+        Text(this.messages.processLabel(entry.item.processReply!)).fontSize(Tokens.progressBody).minFontScale(Tokens.typeMinScaleFor(Tokens.progressBody)).maxFontScale(Tokens.interfaceScaleFor(Tokens.progressBody)).fontColor(Colors.activity).fontWeight(FontWeight.Normal)
+      }.constraintSize({minHeight:Tokens.touch}).width('100%').justifyContent(FlexAlign.Start)
+    }.width('100%').height('auto').padding(0).backgroundColor(Color.Transparent)
+      .responseRegion(ButtonStyles.touchRegion(Tokens.touch))
+      .accessibilityText(this.messages.processLabel(entry.item.processReply!)).accessibilityStateDescription(tr(this.messages.processOpen(entry.item.processReply!.itemId) ? 'work_expanded' : 'work_collapsed'))
+      .onClick((): void => this.messages.toggleProcess(entry.item.processReply!)).id('chat.turn.process.' + entry.item.processReply!.itemId)
   }
   @Monitor('model.memoryTrimGeneration') onMemoryTrim(): void { this.model.trimDocumentCache(this.messages.documents, this.environment.activePaneCount, this.active); }
   aboutToAppear(): void {

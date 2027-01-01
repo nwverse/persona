@@ -10,6 +10,7 @@ import type { DriverDescriptorWire } from '../core/DriverDescriptor';
 import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
 import type { EngineSwitchContext } from '../core/EngineSwitch';
+import type { InlineBackgroundGroupView } from '../core/BackgroundActivity';
 import type { BotmuxMessage } from '../core/BotmuxPresentation';
 import type { MachineDesktopInfo } from '../core/MachineDesktop';
 import type { ScreenVideoAdvertiseInfo } from '../core/ScreenVideoProtocol';
@@ -431,6 +432,7 @@ export interface ConversationRecapItem {
 export class ChatMessage {
   collaboration?: CollaborationCall;
   supervisionActivity?: SupervisionActivity;
+  backgroundGroup?: InlineBackgroundGroupView;
   turnChanges?: TurnChangeSet;
   botmux?: BotmuxMessage;
   id: string = '';
@@ -491,6 +493,7 @@ export class ChatMessage {
     const copy = new ChatMessage(this.id, this.role, this.text);
     copy.collaboration = this.collaboration;
     copy.supervisionActivity = this.supervisionActivity;
+    copy.backgroundGroup = this.backgroundGroup;
     copy.botmux = this.botmux;
     copy.recaps = this.recaps;
     copy.terminalRecap = this.terminalRecap;

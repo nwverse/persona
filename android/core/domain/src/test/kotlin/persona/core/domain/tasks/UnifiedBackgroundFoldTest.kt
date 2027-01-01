@@ -1304,6 +1304,9 @@ class UnifiedBackgroundFoldTest {
             }),
             routedFeed("failed-forward", 16, buildJsonObject { put("from", "assistant"); put("todo_forward_status", "failed"); put("text", "Inbox auto-forward (failed): err") }),
             routedFeed("fallback-forward", 17, buildJsonObject { put("from", "assistant"); put("todo_forward_status", "fallback"); put("text", "Inbox auto-forward (fallback): err") }),
+            routedFeed("empty-text", 17, buildJsonObject { put("from", "assistant"); put("text", "") }),
+            routedFeed("whitespace-text", 17, buildJsonObject { put("from", "assistant"); put("text", "   \n\t  ") }),
+            routedFeed("missing-text", 17, buildJsonObject { put("from", "assistant") }),
             routedFeed("active-plan", 18, buildJsonObject { put("from", "assistant"); put("text", "Plan") }, kind = "plan"),
             routedFeed("active-task", 19, buildJsonObject { put("from", "assistant"); put("text", "Task") }, kind = "task"),
         )

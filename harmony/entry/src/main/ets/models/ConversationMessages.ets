@@ -219,6 +219,7 @@ export class ConversationMessages {
   readonly documents: ConversationMarkdownCache = new ConversationMarkdownCache();
   private workBatches: WeakMap<ToolTurnProjection, WorkInspectionStep[][]> = new WeakMap();
   private readonly workHeaders: WeakMap<ChatMessage, ChatMessage> = new WeakMap();
+  private readonly backgroundGroupHeaders: Map<string, ChatMessage> = new Map();
   readonly hiddenProcessAnchors: Map<string, string> = new Map();
 
   get model(): ClientModel { return this.host.model(); }
@@ -762,13 +763,30 @@ export class ConversationMessages {
       active
     });
     const out: ConversationLine[] = [];
+    const ownerTarget = this.model.target();
+    const seenGroupIds = new Set<string>();
     for (let i = 0; i < coalesced.length; i++) {
       const entry = coalesced[i];
       if (entry.kind === 'line') {
         out.push(entry.line);
       } else {
+        seenGroupIds.add(entry.group.id);
+        const label = this.backgroundGroupLabel(entry.group);
+        const cached = this.backgroundGroupHeaders.get(entry.group.id);
+        let reply: ChatMessage;
+        if (cached && cached.ownerTarget === ownerTarget && cached.liveSummary === label &&
+          cached.backgroundGroup?.open === entry.group.open && cached.backgroundGroup?.count === entry.group.count) {
+          reply = cached;
+        } else {
+          reply = new ChatMessage(entry.group.id, 'work');
+          reply.itemId = entry.group.id;
+          reply.ownerTarget = ownerTarget;
+          reply.backgroundGroup = entry.group;
+          reply.liveSummary = label;
+          this.backgroundGroupHeaders.set(entry.group.id, reply);
+        }
         const header = new ConversationLine(entry.group.id);
-        header.backgroundGroup = entry.group;
+        header.processReply = reply;
         out.push(header);
         if (entry.group.open) {
           for (let j = 0; j < entry.members.length; j++) out.push(entry.members[j]);
@@ -779,7 +797,14 @@ export class ConversationMessages {
         }
       }
     }
+    this.backgroundGroupHeaders.forEach((_: ChatMessage, id: string): void => {
+      if (!seenGroupIds.has(id)) this.backgroundGroupHeaders.delete(id);
+    });
     return out;
+  }
+
+  clearBackgroundGroupHeaders(): void {
+    this.backgroundGroupHeaders.clear();
   }
 
   backgroundGroupOpen(groupId: string): boolean {
@@ -808,10 +833,17 @@ export class ConversationMessages {
   }
 
   processOpen(itemId: string): boolean {
+    if (!this.viewingHistory && this.openBackgroundGroups.includes(itemId)) return true;
+    const bgHeader = !this.viewingHistory ? this.backgroundGroupHeaders.get(itemId) : undefined;
+    if (bgHeader?.backgroundGroup?.open) return true;
     return (this.viewingHistory ? this.historyProcesses : this.openProcesses).includes(itemId);
   }
   toggleProcess(reply: ChatMessage): void {
     if (!this.active || reply.ownerTarget !== this.model.target()) return;
+    if (reply.backgroundGroup) {
+      this.toggleBackgroundGroup(reply.backgroundGroup);
+      return;
+    }
     const historical = this.viewingHistory, disclosure = this.historyDisclosure;
     if (historical && (!reply.historical || (!this.lastBranchMessages.includes(reply) &&
       !this.lines.some((line: ConversationLine): boolean => line.processReply === reply)))) return;

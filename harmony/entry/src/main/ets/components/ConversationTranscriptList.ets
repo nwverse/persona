@@ -146,7 +146,7 @@ export struct ConversationTranscriptList {
   private lineTemplateId(line: ConversationLine): string {
     if (this.firstUnreadLineId && line.id === this.firstUnreadLineId) return 'unread_wrapped';
     if (line.modelChange) return 'model_change';
-    if (line.processReply || line.backgroundGroup) return 'process_reply';
+    if (line.processReply) return 'process_reply';
     if (line.message?.nextStep) return 'next_step';
     if (line.plan) return 'plan';
     if (line.continuation) return 'continuation';
@@ -196,7 +196,7 @@ export struct ConversationTranscriptList {
                   reason: this.modelChangeReasonLabel(entry.item.modelChange!),
                   standaloneRefusal: entry.item.modelChange!.standaloneRefusalOnly === true
                 })
-              } else if (entry.item.processReply || entry.item.backgroundGroup) this.processHeader(entry)
+              } else if (entry.item.processReply) this.processHeader(entry)
               else if (entry.item.message?.nextStep) {
                 NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
                   choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
@@ -222,7 +222,7 @@ export struct ConversationTranscriptList {
               }
               else if (entry.item.decision) this.questionCard(entry)
             }.width('100%')
-          }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.backgroundGroup || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)
+          }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)
             .onSizeChange((): void => this.reading.followReading())
         })
         .template('message', (entry: RepeatItem<ConversationLine>): void => {
@@ -276,7 +276,7 @@ export struct ConversationTranscriptList {
         .template('process_reply', (entry: RepeatItem<ConversationLine>): void => {
           ListItem() {
             Column() {
-              if (entry.item.processReply || entry.item.backgroundGroup) this.processHeader(entry)
+              if (entry.item.processReply) this.processHeader(entry)
             }.width('100%')
           }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: 0 }).id('chat.line.' + entry.item.id)
             .onSizeChange((): void => this.reading.followReading())

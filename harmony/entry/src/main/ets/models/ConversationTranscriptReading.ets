@@ -4,7 +4,6 @@ import type { AgentReadingHeader } from './AgentReadingHeader';
 import { isQuestionAnswerUnread, questionEntryKey } from '../core/QuestionReads';
 import { NativeEnvironment } from '../platform/NativeEnvironment';
 import type { TranscriptItem, WorkInspectionStep } from '../core/Domain';
-import type { InlineBackgroundGroupView } from '../core/BackgroundActivity';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { AssistantFeedModel } from './AssistantFeed';
 import { TimelinePositionIndex } from '../core/ConversationTimeline';
@@ -71,14 +70,13 @@ export class ConversationLine {
   /** The plan stays under the newest content because the owner wrote after it (planPinned). */
   planPinned: boolean = false;
   processReply?: ChatMessage;
-  backgroundGroup?: InlineBackgroundGroupView;
   modelChange?: ModelChangePoint;
   cardReplyAttachedKey: string = '';
   cardReplyReceiptKey: string = '';
   summaryViewKey: string = '';
   static same(a: ConversationLine, b: ConversationLine): boolean {
     return a.workBatch === b.workBatch && a.joinsNext === b.joinsNext && a.message === b.message && a.card === b.card && a.decision === b.decision && a.plan === b.plan && a.planPinned === b.planPinned &&
-      a.processReply === b.processReply && a.backgroundGroup === b.backgroundGroup && a.hasProcess === b.hasProcess && a.soleProcessGroup === b.soleProcessGroup && a.modelChange === b.modelChange &&
+      a.processReply === b.processReply && a.hasProcess === b.hasProcess && a.soleProcessGroup === b.soleProcessGroup && a.modelChange === b.modelChange &&
       a.cardReplyAttachedKey === b.cardReplyAttachedKey && a.cardReplyReceiptKey === b.cardReplyReceiptKey && a.summaryViewKey === b.summaryViewKey;
   }
   hasProcess: boolean = false;

@@ -971,7 +971,9 @@ test('isAutomatedBackgroundFeedItem enforces fail-visible safety guards for rout
   assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-or', { owner_referenced: true })), false);
   assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-oref', { owner_reference: { id: 'm1' } })), false);
   assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-nested-oq', { source: { owner_quoted: true } })), false);
-  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-empty', { text: '   ' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-empty', { text: '' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-whitespace', { text: '   \n\t  ' })), false);
+  assert.equal(isAutomatedBackgroundFeedItem({ id: 'r-no-text', kind: 'routed', body: { from: 'assistant' } }), false);
   assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-fail', { todo_forward_status: 'failed', text: 'Inbox auto-forward (failed): err' })), false);
   assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-fb', { todo_forward_status: 'fallback', text: 'Inbox auto-forward (fallback): err' })), false);
   assert.equal(isAutomatedBackgroundFeedItem(autoRouted('r-fwd-unc', { todo_forward_status: 'uncertain', text: 'Inbox auto-forward (uncertain): err' })), false);
