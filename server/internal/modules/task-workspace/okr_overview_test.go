@@ -19,6 +19,7 @@ func overviewListed(ids ...string) []modapi.WorkspaceDirection {
 	for i, id := range ids {
 		out = append(out, modapi.WorkspaceDirection{
 			ID:   modapi.WorkspaceDirectionID(id),
+			Key:  modapi.WorkspaceDirectionKey(id),
 			Name: "Direction " + id,
 			At:   time.Date(2026, 12, 1, 0, i, 0, 0, time.UTC),
 		})
@@ -48,8 +49,8 @@ func seedOverviewMainAndReceipt(t *testing.T, records *commitCountRecords, id, n
 		ImportedAt: now,
 	}
 	ops := []modapi.RecordOperation{
-		seedOpWithData(directionOKRCollection, okrMainKey(id), []byte(okrMainKey(id)), mustMarshal(t, okr)),
-		seedOpWithData(directionOKRCollection, okrImportKey(id), []byte(okrImportKey(id)), mustMarshal(t, receipt)),
+		seedOpWithData(directionOKRCollection, okrMainKey(modapi.WorkspaceDirectionKey(id)), []byte(okrMainKey(modapi.WorkspaceDirectionKey(id))), mustMarshal(t, okr)),
+		seedOpWithData(directionOKRCollection, okrImportKey(modapi.WorkspaceDirectionKey(id)), []byte(okrImportKey(modapi.WorkspaceDirectionKey(id))), mustMarshal(t, receipt)),
 	}
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
 		t.Fatalf("seed overview %s: %v", id, err)
@@ -70,19 +71,19 @@ func TestOverviewItemsFollowDirectionsOrderAndFiltering(t *testing.T) {
 	seedOverviewMainAndReceipt(t, records, "dir-jp", "日语学习", true)
 	seedOverviewMainAndReceipt(t, records, "dir-code", "代码重构", true)
 	// Metrics enabled but OKR never enabled: no row.
-	if _, err := store.saveMetrics(t.Context(), metricsSaveInput{
-		DirectionID: "dir-metrics", Enabled: boolPtr(true),
+	if _, err := store.saveMetrics(t.Context(), dirNamed("dir-metrics"), metricsSaveInput{
+		Enabled: boolPtr(true),
 	}); err != nil {
 		t.Fatalf("save metrics-only: %v", err)
 	}
 	// OKR enabled then turned off: no row.
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-disabled", Enabled: boolPtr(true), Objective: strPtr("Temporary"),
+	if _, err := store.saveOKR(t.Context(), dirNamed("dir-disabled"), okrSaveInput{
+		Enabled: boolPtr(true), Objective: strPtr("Temporary"),
 	}); err != nil {
 		t.Fatalf("enable disabled dir: %v", err)
 	}
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-disabled", Enabled: boolPtr(false),
+	if _, err := store.saveOKR(t.Context(), dirNamed("dir-disabled"), okrSaveInput{
+		Enabled: boolPtr(false),
 	}); err != nil {
 		t.Fatalf("disable dir: %v", err)
 	}
@@ -263,13 +264,13 @@ func TestOverviewLegacyChangedIsScopedPerDirectionAndHeadsComputedOnce(t *testin
 		{ID: "dir-b", Name: "B"},
 	}
 	// Real imports establish receipts and digests for both enabled directions.
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-a", Enabled: boolPtr(true), Objective: strPtr("A"),
+	if _, err := store.saveOKR(t.Context(), dirNamed("dir-a"), okrSaveInput{
+		Enabled: boolPtr(true), Objective: strPtr("A"),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-b", Enabled: boolPtr(true), Objective: strPtr("B"),
+	if _, err := store.saveOKR(t.Context(), dirNamed("dir-b"), okrSaveInput{
+		Enabled: boolPtr(true), Objective: strPtr("B"),
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,8 @@ func TestDirectionHandoffRefusesAnotherSpace(t *testing.T) {
 	}
 }
 
-// lead-x handed its direction to lead-y. Who may write its OKR is who sits in its seat, not who is spelled like its id.
+// lead-x handed its direction to lead-y, and its OKR goes along. Who may write it is who sits in the seat, not who is
+// spelled like the id.
 func TestOKRIsWrittenByWhoLeads(t *testing.T) {
 	store, observer, _ := postgres(t)
 	for key, value := range map[string]any{
@@ -56,6 +57,29 @@ func TestOKRIsWrittenByWhoLeads(t *testing.T) {
 	if !slices.Contains(svc.Routes(), "GET /api/v1/modules/task-workspace/okr/overview") {
 		t.Skip("task-workspace is not in this build")
 	}
+	save := func(session, direction, objective string) (string, bool) {
+		t.Helper()
+		args, err := json.Marshal(map[string]any{"direction_id": direction, "enabled": true, "objective": objective})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := svc.Tool(t.Context(), assistant.ToolCall{MachineID: "mac", SessionID: session, Name: "workspace_okr_save", Arguments: args})
+		return out.Content[0].Text, !out.IsError
+	}
+	okr := func(direction string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/modules/task-workspace/directions/"+direction+"/okr", nil)
+		req.Header.Set(w.RoleHeader, "full")
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("OKR of %s: %d %s", direction, rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	if text, ok := save("lead-x", "lead-x", "Ship it"); !ok {
+		t.Fatalf("the first lead writes: %s", text)
+	}
 	if _, err := observer.Exec(t.Context(), `WITH ended AS (
 			UPDATE assistant_supervisors SET ended_at=now() WHERE conversation_id='lead-x' RETURNING seat_id
 		), began AS (
@@ -64,15 +88,6 @@ func TestOKRIsWrittenByWhoLeads(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc = open()
-	save := func(session, direction string) (string, bool) {
-		t.Helper()
-		args, err := json.Marshal(map[string]any{"direction_id": direction, "enabled": true, "objective": "Ship it"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := svc.Tool(t.Context(), assistant.ToolCall{MachineID: "mac", SessionID: session, Name: "workspace_okr_save", Arguments: args})
-		return out.Content[0].Text, !out.IsError
-	}
 	for _, tc := range []struct {
 		session, direction string
 		allowed            bool
@@ -83,15 +98,31 @@ func TestOKRIsWrittenByWhoLeads(t *testing.T) {
 		{"lead-x", "lead-y", false},
 		{"main-0001", "lead-y", false},
 	} {
-		if text, ok := save(tc.session, tc.direction); ok != tc.allowed {
+		if text, ok := save(tc.session, tc.direction, "Ship it"); ok != tc.allowed {
 			t.Errorf("%s writes %s: %v, want %v: %s", tc.session, tc.direction, ok, tc.allowed, text)
 		}
 	}
+	if got := okr("lead-y"); !strings.Contains(got, "Ship it") || strings.Contains(got, `"direction_id":"lead-x"`) {
+		t.Errorf("the next lead is not told of the direction's OKR under its own id: %s", got)
+	}
+
+	// Pinned again, lead-x leads another direction: one id, two meanings, and two OKRs.
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/modules/task-workspace/directions/lead-y/okr", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/lead-x/pin", nil)
 	req.Header.Set(w.RoleHeader, "full")
-	svc.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Ship it") {
-		t.Errorf("the lead's OKR: %d %s", rec.Code, rec.Body)
+	if svc.ServeHTTP(rec, req); rec.Code != http.StatusOK {
+		t.Fatalf("pin the old lead again: %d %s", rec.Code, rec.Body)
+	}
+	if got := okr("lead-x"); strings.Contains(got, "Ship it") {
+		t.Errorf("the old lead is told of the direction it handed over: %s", got)
+	}
+	if text, ok := save("lead-x", "lead-x", "Start over"); !ok {
+		t.Fatalf("the old lead writes its new direction: %s", text)
+	}
+	if x, y := okr("lead-x"), okr("lead-y"); !strings.Contains(x, "Start over") || !strings.Contains(y, "Ship it") || strings.Contains(y, "Start over") {
+		t.Errorf("a write reached the other direction:\n%s\n%s", x, y)
+	}
+	if text, ok := save("lead-y", "lead-x", "Ship it"); ok {
+		t.Errorf("lead-y writes what lead-x leads now: %s", text)
 	}
 }

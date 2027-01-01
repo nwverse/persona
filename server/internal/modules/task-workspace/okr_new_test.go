@@ -16,11 +16,11 @@ import (
 
 func newSeededOKR(t *testing.T, store *okrStore) {
 	t.Helper()
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy",
-		Enabled:     boolPtr(true),
-		Objective:   strPtr("Ship lightweight OKRs"),
-		KeyResults:  &[]keyResultPatch{{ID: "kr1", Title: strPtr("KR one")}},
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+
+		Enabled:    boolPtr(true),
+		Objective:  strPtr("Ship lightweight OKRs"),
+		KeyResults: &[]keyResultPatch{{ID: "kr1", Title: strPtr("KR one")}},
 	}); err != nil {
 		t.Fatalf("create OKR: %v", err)
 	}
@@ -55,12 +55,12 @@ func TestSaveBareKRWithoutCriteriaEvidenceCommitOrRevision(t *testing.T) {
 
 func TestSaveRequiresChangeAndObjectiveOnCreate(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{DirectionID: "dir-legacy"}); err == nil ||
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{}); err == nil ||
 		!strings.Contains(err.Error(), okrCodeInvalidArgument) {
 		t.Fatalf("empty save err = %v", err)
 	}
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true),
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		Enabled: boolPtr(true),
 	}); err == nil {
 		t.Fatal("create without objective must fail")
 	}
@@ -71,8 +71,8 @@ func TestRevisionConflictReplayAndIDConflict(t *testing.T) {
 	newSeededOKR(t, store)
 
 	stale := uint64(99)
-	_, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", Revision: &stale, Objective: strPtr("Changed"),
+	_, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		Revision: &stale, Objective: strPtr("Changed"),
 	})
 	if err == nil || !strings.Contains(err.Error(), okrCodeRevisionConflict) ||
 		!strings.Contains(err.Error(), "current revision 1") {
@@ -80,16 +80,16 @@ func TestRevisionConflictReplayAndIDConflict(t *testing.T) {
 	}
 
 	note := okrNoteInput{DirectionID: "dir-legacy", KRID: "kr1", ID: "n1", Text: "first"}
-	first, err := store.appendNote(t.Context(), note)
+	first, err := store.appendNote(t.Context(), legacyDir, note)
 	if err != nil || first.Revision != 2 || first.ID != "n1" {
 		t.Fatalf("first note: %+v err=%v", first, err)
 	}
-	replay, err := store.appendNote(t.Context(), note)
+	replay, err := store.appendNote(t.Context(), legacyDir, note)
 	if err != nil || !replay.Replayed || replay.Revision != 2 {
 		t.Fatalf("replay = %+v err=%v", replay, err)
 	}
 	note.Text = "different"
-	if _, err := store.appendNote(t.Context(), note); err == nil ||
+	if _, err := store.appendNote(t.Context(), legacyDir, note); err == nil ||
 		!strings.Contains(err.Error(), okrCodeIDConflict) {
 		t.Fatalf("same id different content err = %v", err)
 	}
@@ -100,15 +100,15 @@ func TestNotePagination513(t *testing.T) {
 	newSeededOKR(t, store)
 	for i := 0; i < 513; i++ {
 		id := "n" + padID(i)
-		if _, err := store.appendNote(t.Context(), okrNoteInput{
-			DirectionID: "dir-legacy", KRID: "kr1", ID: id, Text: "note",
+		if _, err := store.appendNote(t.Context(), legacyDir, okrNoteInput{
+			KRID: "kr1", ID: id, Text: "note",
 		}); err != nil {
 			t.Fatalf("note %d: %v", i, err)
 		}
 	}
 
 	// Default embedded view keeps only the newest 3.
-	full, err := store.getOKR(t.Context(), okrGetInput{DirectionID: "dir-legacy"})
+	full, err := store.getOKR(t.Context(), legacyDir, okrGetInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +125,8 @@ func TestNotePagination513(t *testing.T) {
 	seen := map[string]bool{}
 	var cursor string
 	for {
-		pageAny, err := store.getOKR(t.Context(), okrGetInput{
-			DirectionID: "dir-legacy", KRID: "kr1", Limit: 100, Cursor: cursor,
+		pageAny, err := store.getOKR(t.Context(), legacyDir, okrGetInput{
+			KRID: "kr1", Limit: 100, Cursor: cursor,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -175,7 +175,7 @@ func TestImportCapacityRejectsWithoutHalfCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := records.commitCount()
-	_, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	_, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err == nil || !strings.Contains(err.Error(), okrCodeTooLarge) {
 		t.Fatalf("capacity err = %v", err)
 	}
@@ -227,7 +227,7 @@ func TestConcurrentFirstImport(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, err := store.ensureLegacyImport(context.Background(), "dir-legacy")
+			r, err := store.ensureLegacyImport(context.Background(), legacyDir)
 			if err != nil {
 				errs <- err
 				return
@@ -281,7 +281,7 @@ func TestImportBudgetStopsAtBatchLimit(t *testing.T) {
 func TestLegacyChangedDoesNotDecodeCorruptSnapshot(t *testing.T) {
 	records, store, _, _ := newTestStore(t)
 	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
-	if _, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+	if _, err := store.ensureLegacyImport(t.Context(), legacyDir); err != nil {
 		t.Fatal(err)
 	}
 	// Corrupt the selected snapshot bytes after import; change detection hashes raw bytes and
@@ -308,7 +308,7 @@ func TestLegacyChangedDoesNotDecodeCorruptSnapshot(t *testing.T) {
 func TestOtherDirectionChangeDoesNotFlagLegacyChanged(t *testing.T) {
 	records, store, _, _ := newTestStore(t)
 	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
-	if _, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+	if _, err := store.ensureLegacyImport(t.Context(), legacyDir); err != nil {
 		t.Fatal(err)
 	}
 
@@ -343,13 +343,13 @@ func TestOtherDirectionChangeDoesNotFlagLegacyChanged(t *testing.T) {
 func TestDisableAndReenableRetainsData(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
 	newSeededOKR(t, store)
-	if _, err := store.appendNote(t.Context(), okrNoteInput{
-		DirectionID: "dir-legacy", KRID: "kr1", ID: "n1", Text: "keep me",
+	if _, err := store.appendNote(t.Context(), legacyDir, okrNoteInput{
+		KRID: "kr1", ID: "n1", Text: "keep me",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(false),
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		Enabled: boolPtr(false),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -361,8 +361,8 @@ func TestDisableAndReenableRetainsData(t *testing.T) {
 	if len(notes) != 1 {
 		t.Fatalf("notes removed on disable: %d", len(notes))
 	}
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true),
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		Enabled: boolPtr(true),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -374,27 +374,27 @@ func TestDisableAndReenableRetainsData(t *testing.T) {
 
 func TestMetricZeroValueAndOutOfOrderReadings(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
-	if _, err := store.saveMetrics(t.Context(), metricsSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true),
+	if _, err := store.saveMetrics(t.Context(), legacyDir, metricsSaveInput{
+		Enabled: boolPtr(true),
 		Metrics: &[]metricPatch{{ID: "m1", Title: strPtr("Score")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	older := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	newer := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	if _, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "p-old", Value: okrFloatPtr(5), At: &older,
+	if _, err := store.recordPoint(t.Context(), legacyDir, metricRecordInput{
+		MetricID: "m1", ID: "p-old", Value: okrFloatPtr(5), At: &older,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Zero is a real value and must be retained.
-	if _, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "p-zero", Value: okrFloatPtr(0), At: &newer,
+	if _, err := store.recordPoint(t.Context(), legacyDir, metricRecordInput{
+		MetricID: "m1", ID: "p-zero", Value: okrFloatPtr(0), At: &newer,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pageAny, err := store.getOKR(t.Context(), okrGetInput{
-		DirectionID: "dir-legacy", MetricID: "m1", Limit: 100,
+	pageAny, err := store.getOKR(t.Context(), legacyDir, okrGetInput{
+		MetricID: "m1", Limit: 100,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +403,7 @@ func TestMetricZeroValueAndOutOfOrderReadings(t *testing.T) {
 	if len(page.Items) != 2 || page.Items[0].Value != 0 || page.Items[1].Value != 5 {
 		t.Fatalf("points order/values: %+v", page.Items)
 	}
-	full, err := store.getOKR(t.Context(), okrGetInput{DirectionID: "dir-legacy"})
+	full, err := store.getOKR(t.Context(), legacyDir, okrGetInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,14 +415,14 @@ func TestMetricZeroValueAndOutOfOrderReadings(t *testing.T) {
 
 func TestMetricsIndependentOfOKR(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
-	if _, err := store.saveMetrics(t.Context(), metricsSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true),
+	if _, err := store.saveMetrics(t.Context(), legacyDir, metricsSaveInput{
+		Enabled: boolPtr(true),
 		Metrics: &[]metricPatch{{ID: "m1", Title: strPtr("Score")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// No OKR record exists yet; reading metrics must work and OKR stays null.
-	resp, err := store.getOKR(t.Context(), okrGetInput{DirectionID: "dir-legacy"})
+	resp, err := store.getOKR(t.Context(), legacyDir, okrGetInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
