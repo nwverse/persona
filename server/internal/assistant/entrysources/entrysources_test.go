@@ -153,7 +153,7 @@ func (h *fakeHost) RecallExtensionMemory(_ context.Context, machine, session, pr
 	h.call("RecallExtensionMemory %s %s %q %q", machine, session, project, q.Tag())
 	return h.extension
 }
-func (h *fakeHost) JournalMemory(_ context.Context, session, role, scene string, entries []proto.AssistantEntry) {
+func (h *fakeHost) JournalMemory(_ context.Context, session, role, scene string, entries []proto.AssistantEntry, _ map[string]int) {
 	var delivered []string
 	for _, e := range entries {
 		item := string(e.ID) + "/" + e.MemoryExtension

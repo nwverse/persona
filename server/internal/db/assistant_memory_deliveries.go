@@ -17,10 +17,13 @@ func (d *DB) InsertAssistantMemoryDelivery(ctx context.Context, extensionID stri
 	if extensionID == "" || len(entryIDs) == 0 {
 		return errors.New("memory delivery: extension and entry ids are required")
 	}
+	if row.TotalBytes < 0 {
+		return errors.New("memory delivery: total bytes must not be negative")
+	}
 	_, err := d.pool.Exec(ctx, `INSERT INTO assistant_memory_deliveries
-		(delivered_at, extension_id, entry_ids, conversation_id, role, space, project, scene)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		row.DeliveredAt, extensionID, entryIDs, string(row.ConversationID), string(row.Actor), row.Space, row.Project, row.Scene)
+		(delivered_at, extension_id, entry_ids, conversation_id, role, space, project, scene, total_bytes)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		row.DeliveredAt, extensionID, entryIDs, string(row.ConversationID), string(row.Actor), row.Space, row.Project, row.Scene, row.TotalBytes)
 	return err
 }
 
@@ -47,7 +50,7 @@ func (d *DB) ListAssistantMemoryDeliveries(ctx context.Context, extensionID stri
 	for i, id := range p.EntryIDs {
 		entryIDs[i] = string(id)
 	}
-	rows, err := d.pool.Query(ctx, `SELECT delivered_at, entry_ids, conversation_id, role, space, project, scene
+	rows, err := d.pool.Query(ctx, `SELECT delivered_at, entry_ids, conversation_id, role, space, project, scene, total_bytes
 		FROM assistant_memory_deliveries
 		WHERE extension_id = $1
 		  AND delivered_at >= $2
@@ -64,7 +67,7 @@ func (d *DB) ListAssistantMemoryDeliveries(ctx context.Context, extensionID stri
 		var r proto.AssistantMemoryDelivery
 		var ids []string
 		var conversation, role string
-		if err := rows.Scan(&r.DeliveredAt, &ids, &conversation, &role, &r.Space, &r.Project, &r.Scene); err != nil {
+		if err := rows.Scan(&r.DeliveredAt, &ids, &conversation, &role, &r.Space, &r.Project, &r.Scene, &r.TotalBytes); err != nil {
 			return nil, err
 		}
 		r.ConversationID = proto.AssistantMemoryConversationID(conversation)

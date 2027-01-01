@@ -95,7 +95,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 				TotalBytes: 64,
 			}, nil
 		}, nil, dedup)
-		section, delivered := mainScene.DynamicWithRecall(out, entries, "en", 512, dedup, norm, noTail, withStyles)
+		section, delivered, _ := mainScene.DynamicWithRecall(out, entries, "en", 512, dedup, norm, noTail, withStyles)
 		if !strings.Contains(section, "Unified recall: verify read-only facts before editing.") {
 			t.Fatalf("missing recall line:\n%s", section)
 		}
@@ -123,7 +123,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 				TotalBytes: 48,
 			}, nil
 		}, nil, dedup)
-		section, delivered := spaceScene.DynamicWithRecall(out, entries, "en", 1024, dedup, norm, noTail, func() []string {
+		section, delivered, _ := spaceScene.DynamicWithRecall(out, entries, "en", 1024, dedup, norm, noTail, func() []string {
 			styleCalled = true
 			return []string{styleLine}
 		})
@@ -147,7 +147,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 
 		mainDedup := memrecall.NewTurnDedup()
 		mainOut := runRecall(true, mainOwn, 0, zeroHandle, nil, mainDedup)
-		mainSec, mainDel := mainScene.DynamicWithRecall(mainOut, entries, "en", 512, mainDedup, norm, noTail, withStyles)
+		mainSec, mainDel, _ := mainScene.DynamicWithRecall(mainOut, entries, "en", 512, mainDedup, norm, noTail, withStyles)
 		if !strings.Contains(mainSec, styleLine) {
 			t.Fatalf("main space style line lost on 0-item recall:\n%s", mainSec)
 		}
@@ -162,7 +162,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 
 		spaceDedup := memrecall.NewTurnDedup()
 		spaceOut := runRecall(true, spaceOwn, 0, zeroHandle, nil, spaceDedup)
-		spaceSec, spaceDel := spaceScene.DynamicWithRecall(spaceOut, entries, "en", 1024, spaceDedup, norm, noTail, withStyles)
+		spaceSec, spaceDel, _ := spaceScene.DynamicWithRecall(spaceOut, entries, "en", 1024, spaceDedup, norm, noTail, withStyles)
 		if spaceSec != "" || len(spaceDel) != 0 {
 			t.Fatalf("expected empty section on 0-item special space recall, got sec=%q del=%+v", spaceSec, spaceDel)
 		}
@@ -178,7 +178,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 			}, nil
 		}, nil, dedup)
 		styleCalled := false
-		section, _ := mainScene.DynamicWithRecall(out, entries, "en", len(recallText), dedup, norm, noTail, func() []string {
+		section, _, _ := mainScene.DynamicWithRecall(out, entries, "en", len(recallText), dedup, norm, noTail, func() []string {
 			styleCalled = true
 			return []string{styleLine}
 		})
@@ -221,7 +221,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				dedup := memrecall.NewTurnDedup()
 				out := runRecall(true, spaceOwn, tc.timeout, tc.handle, tc.isUnsupported, dedup)
-				sec, delivered := spaceScene.DynamicWithRecall(out, entries, "en", 1024, dedup, norm, noTail, withStyles)
+				sec, delivered, rendered := spaceScene.DynamicWithRecall(out, entries, "en", 1024, dedup, norm, noTail, withStyles)
 				for _, want := range []string{"Legacy scene stance", "Legacy entity fact", "Legacy body match"} {
 					if !strings.Contains(sec, want) {
 						t.Fatalf("%s fallback missing %q:\n%s", tc.name, want, sec)
@@ -229,6 +229,17 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 				}
 				if len(delivered) != 3 {
 					t.Fatalf("%s fallback delivered = %d, want 3", tc.name, len(delivered))
+				}
+				for _, e := range delivered {
+					wantBytes := 0
+					for _, source := range entries {
+						if string(e.ID) == memoryapp.ExtensionEntryIDPrefix+source.ID() {
+							wantBytes = len(memoryapp.FactLine(source.PromptText("en")))
+						}
+					}
+					if got := rendered[string(e.ID)]; got != wantBytes || wantBytes == 0 {
+						t.Fatalf("%s rendered bytes for %s = %d, want %d", tc.name, e.ID, got, wantBytes)
+					}
 				}
 			})
 		}
@@ -251,7 +262,7 @@ func TestSceneDynamicWithRecallNoLegacyBackfill(t *testing.T) {
 				goldenSec, goldenDel := tc.scene.Dynamic(entries, "en", 1024, memrecall.NewTurnDedup(), norm, noTail, withStyles)
 				dedup := memrecall.NewTurnDedup()
 				offOut := runRecall(false, tc.own, 0, noopHandle, nil, dedup)
-				gotSec, gotDel := tc.scene.DynamicWithRecall(offOut, entries, "en", 1024, dedup, norm, noTail, withStyles)
+				gotSec, gotDel, _ := tc.scene.DynamicWithRecall(offOut, entries, "en", 1024, dedup, norm, noTail, withStyles)
 				if gotSec != goldenSec {
 					t.Fatalf("switch-off section drifted:\ngot:\n%s\nwant:\n%s", gotSec, goldenSec)
 				}

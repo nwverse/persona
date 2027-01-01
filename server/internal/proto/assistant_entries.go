@@ -284,10 +284,11 @@ type AssistantMemoryDeliveriesParams struct {
 }
 
 // AssistantMemoryDelivery is one recorded delivery round of one calling
-// extension. It carries entry ids and assembly metadata only, never entry
-// text. ConversationID is empty for a dispatched worker or background path
-// with no receiving assistant conversation; Space and Project are empty when
-// the assembly could not establish them.
+// extension. It carries entry ids, the rendered byte total for this row's ids
+// and assembly metadata only, never entry text. TotalBytes is zero for rows
+// written by older binaries. ConversationID is empty for a dispatched worker
+// or background path with no receiving assistant conversation; Space and
+// Project are empty when the assembly could not establish them.
 type AssistantMemoryDelivery struct {
 	DeliveredAt    time.Time                     `json:"delivered_at"`
 	EntryIDs       []AssistantMemoryEntryID      `json:"entry_ids"`
@@ -296,6 +297,7 @@ type AssistantMemoryDelivery struct {
 	Space          string                        `json:"space"`
 	Project        string                        `json:"project"`
 	Scene          string                        `json:"scene"`
+	TotalBytes     int                           `json:"total_bytes,omitempty"`
 }
 
 // AssistantMemoryDeliveriesResult is the read-only answer: matching rounds

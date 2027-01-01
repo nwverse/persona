@@ -728,6 +728,11 @@
         "scene": {
           "type": "string",
           "maxLength": 32
+        },
+        "total_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rendered entry-line bytes attributable to the ids in this delivery chunk; zero for rows written by older binaries."
         }
       },
       "required": [

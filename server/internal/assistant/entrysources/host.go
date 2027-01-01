@@ -54,8 +54,9 @@ type Host interface {
 	// tag, under the project it resolves from project (or, without one, from the conversation): each with its id, its
 	// text and its extension.
 	RecallExtensionMemory(ctx context.Context, machine, session, project string, q RecallQuery) []proto.AssistantEntry
-	// JournalMemory records the memory extension's entries delivered to conversation session by role in scene.
-	JournalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry)
+	// JournalMemory records the memory extension's entries delivered to conversation session by role in scene, with
+	// their rendered byte counts keyed by full entry id.
+	JournalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, rendered map[string]int)
 }
 
 // Component is the ledger's sources on their Host. It holds no state.

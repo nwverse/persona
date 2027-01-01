@@ -263,7 +263,7 @@ func (c *Component) Tool(ctx context.Context, machine, session, name string, arg
 					memory = append(memory, recalledMemory{ID: string(m.ID), Text: m.Text})
 					delivered = append(delivered, proto.AssistantEntry{ID: m.ID, MemoryExtension: m.MemoryExtension})
 				}
-				c.host.JournalMemory(ctx, session, "", "recall", delivered)
+				c.host.JournalMemory(ctx, session, "", "recall", delivered, memoryapp.RenderedBytes("recall", recalled))
 			}
 		}
 		b, err := json.Marshal(struct {

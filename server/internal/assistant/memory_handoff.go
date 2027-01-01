@@ -93,7 +93,7 @@ func (s *Service) noteHandOffMemory(ctx context.Context, supervisor, todoID stri
 	if len(a.Entries) == 0 {
 		return
 	}
-	s.journalMemory(ctx, supervisor, "worker", "handoff", a.Entries, a.project, todoID)
+	s.journalMemory(ctx, supervisor, "worker", "handoff", a.Entries, nil, a.project, todoID)
 	brief, ok := s.tbriefs.OfTodo(s, todoID)
 	if todoID == "" || !ok {
 		s.logf("task %s: memory: %d entries carried, no brief to note them in", todoID, len(a.Entries))

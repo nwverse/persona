@@ -309,7 +309,7 @@ func TestMainFactsCarryEveryEntryOnce(t *testing.T) {
 		t.Fatal("query evidence")
 	}
 	d := memrecall.NewTurnDedup()
-	text, sent, shown := MainFactsWithInjections(entries, "English", d, strings.ToLower)
+	text, sent, shown, _ := MainFactsWithInjections(entries, "English", d, strings.ToLower)
 	if len(sent) != 5 || len(shown) != len(sent) || strings.Count(text, "today") != 1 || !strings.Contains(text, "xxx") || !strings.Contains(text, "next week") {
 		t.Fatalf("sent %d, shown %d", len(sent), len(shown))
 	}

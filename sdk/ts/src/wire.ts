@@ -12383,6 +12383,7 @@ export interface AssistantMemoryDelivery {
   space: string;
   project: string;
   scene: string;
+  total_bytes?: number;
 }
 
 export interface AssistantMemoryDeliveriesResult {

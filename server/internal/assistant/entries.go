@@ -129,8 +129,8 @@ func (h *entrySourcesHost) ListEntries(ctx context.Context, p proto.AssistantEnt
 func (h *entrySourcesHost) RecallMemory(ctx context.Context, session string, entries []proto.AssistantEntry) []proto.AssistantEntry {
 	return h.s.recallMemory(ctx, session, entries).Entries
 }
-func (h *entrySourcesHost) JournalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry) {
-	h.s.journalMemory(ctx, session, role, scene, entries)
+func (h *entrySourcesHost) JournalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, rendered map[string]int) {
+	h.s.journalMemory(ctx, session, role, scene, entries, rendered)
 }
 
 // RecallExtensionMemory is recallExtensionMemoryFor (memory_extension_source.go) under the project resolveRecallProject

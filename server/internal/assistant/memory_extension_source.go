@@ -183,7 +183,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 		f.renderStanding = true
 		section, entries = memoryapp.StandingAll(s.assembleExtension(ctx, f, b).Entries, f.MemoryLang)
 		kbtools.ObserveStanding(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, section)
-		s.journalMemory(ctx, session, "", "standing", entries)
+		s.journalMemory(ctx, session, "", "standing", entries, nil)
 		for _, e := range entries {
 			dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
 		}
@@ -223,7 +223,7 @@ func (s *Service) agentStartMemory(ctx context.Context, machine, query string) s
 	if len(a.Entries) == 0 {
 		return ""
 	}
-	s.journalMemory(ctx, "", "worker", "agent_start", a.Entries)
+	s.journalMemory(ctx, "", "worker", "agent_start", a.Entries, nil)
 	return memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale))
 }
 
@@ -243,7 +243,7 @@ func (s *Service) inboxMemoryContext(ctx context.Context, query string) []prompt
 	if len(entries) == 0 {
 		return nil
 	}
-	s.journalMemory(ctx, "", "background", "inbox", entries)
+	s.journalMemory(ctx, "", "background", "inbox", entries, nil)
 	return memoryapp.RenderInboxContext(entries, b.Names)
 }
 
