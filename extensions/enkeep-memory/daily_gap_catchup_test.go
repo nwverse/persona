@@ -355,6 +355,80 @@ func (m *classRecordingModel) Complete(ctx context.Context, r model.Request) (mo
 	return m.Model.Complete(ctx, r)
 }
 
+func TestDailyGapPlanUsesPureDatesInLocalZone(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	now := time.Date(2027, 1, 6, 9, 0, 0, 0, loc)
+	a := gapTestApp(t, now)
+	a.c.Loc = loc
+	a.c.Cfg.DailyAt = "23:00"
+	seedValidCompletedDailyRun(a, "2026-12-01", time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC))
+	calls := capturePasses(a)
+	a.tick(context.Background())
+	wantGapCalls(t, calls, "daily 2026-12-23")
+
+	plan := a.dailyGapPlan(now, true, false)
+	for _, day := range append(append([]string{}, plan.waiting...), plan.inactive...) {
+		if day == "2027-01-05" {
+			t.Fatalf("yesterday must stay with the existing scheduler: %+v", plan)
+		}
+	}
+	count := 0
+	for _, day := range plan.waiting {
+		if day == "2026-12-23" {
+			count++
+		}
+	}
+	for _, day := range plan.inactive {
+		if day == "2026-12-23" {
+			count++
+		}
+	}
+	if count != 1 || !slices.Contains(plan.waiting, "2026-12-23") || slices.Contains(plan.inactive, "2026-12-23") {
+		t.Fatalf("cutoff day must appear once in waiting: %+v", plan)
+	}
+}
+
+func TestDailyGapPlanExcludesYesterdayAfterFirstRun(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	now := time.Date(2027, 1, 6, 9, 0, 0, 0, loc)
+	a := gapTestApp(t, now)
+	a.c.Loc = loc
+	seedValidCompletedDailyRun(a, "2027-01-01", time.Date(2027, 1, 2, 4, 0, 0, 0, time.UTC))
+
+	plan := a.dailyGapPlan(now, true, false)
+	for _, day := range append(append([]string{}, plan.waiting...), plan.inactive...) {
+		if day == "2027-01-05" {
+			t.Fatalf("yesterday must stay with the existing scheduler: %+v", plan)
+		}
+	}
+}
+
+func TestStartCatchupClassSurvivesStoreLockContention(t *testing.T) {
+	now := time.Date(2026, 11, 9, 6, 0, 0, 0, time.UTC)
+	a := gapTestApp(t, now)
+	seedGapRunRange(t, a, "2026-11-03", "2026-11-08", "2026-11-04")
+	recorder := &classRecordingModel{Model: a.c.Model}
+	a.c.Model = recorder
+
+	a.c.St.Lock()
+	startedCh := make(chan bool, 1)
+	go func() { startedCh <- a.start(context.Background(), "daily", "2026-11-04") }()
+	time.Sleep(50 * time.Millisecond)
+	a.c.St.Unlock()
+	if !<-startedCh {
+		t.Fatal("daily start was not accepted")
+	}
+	waitUntilIdle(t, a, 15*time.Second)
+	if len(recorder.classes) == 0 {
+		t.Fatal("synthetic catch-up made no model calls")
+	}
+	for _, class := range recorder.classes {
+		if class != model.ClassRegular {
+			t.Fatalf("model classes = %v, want all %q", recorder.classes, model.ClassRegular)
+		}
+	}
+}
+
 func TestRealCatchupUsesScheduledDailyClass(t *testing.T) {
 	now := time.Date(2026, 11, 9, 6, 0, 0, 0, time.UTC)
 	a := gapTestApp(t, now)

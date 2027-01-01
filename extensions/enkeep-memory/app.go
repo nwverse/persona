@@ -1926,7 +1926,7 @@ func (a *app) tick(ctx context.Context) {
 			log.Printf("enkeep-memory: weekly report: %v", err)
 		}
 	}
-	gaps := a.dailyGapPlan(now, false)
+	gaps := a.dailyGapPlan(now, false, false)
 	if weeklyEnabled {
 		nextDue := next != "" && next <= lastWeek && !pending && !weeklyBackoff &&
 			!a.dailyInBackoff(triedKey("weekly", next), nowFn()) &&
@@ -1936,11 +1936,8 @@ func (a *app) tick(ctx context.Context) {
 			if yesterdayPending {
 				dailySet[yesterday] = true
 			}
-			for _, day := range gaps.waiting {
-				dailySet[day] = true
-			}
 			rerun, _, _, locked := a.rerunTickDays(today)
-			for _, day := range rerun {
+			for _, day := range slices.Concat(gaps.waiting, rerun) {
 				dailySet[day] = true
 			}
 			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
@@ -2446,7 +2443,7 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	}
 	yesterday := nowFn().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
 	forced := a.forcedDailyReruns()[period]
-	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn().In(loc)), period) || slices.Contains(a.owedDays(), period) || slices.Contains(a.dailyGapPlan(nowFn().In(loc), false).waiting, period)
+	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn().In(loc)), period) || slices.Contains(a.owedDays(), period) || slices.Contains(a.dailyGapPlan(nowFn().In(loc), false, true).waiting, period)
 	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished)
 	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && !scheduledDaily
 	if rerun {

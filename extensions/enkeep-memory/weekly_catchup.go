@@ -80,26 +80,24 @@ type dailyGapPlan struct {
 	inactive []string
 }
 
-// dailyGapPlan finds never-started days after the first known daily run.
-// Yesterday, pending days and manual claims keep their existing owners.
-func (a *app) dailyGapPlan(now time.Time, withOld bool) dailyGapPlan {
+// dailyGapPlan finds never-started days after the first known daily run; existing owners keep theirs.
+func (a *app) dailyGapPlan(now time.Time, withOld, waitForLock bool) dailyGapPlan {
 	var out dailyGapPlan
 	if _, enabled := curate.ParseScheduleTime(a.c.Config().DailyAt, now, a.c.Loc); !enabled {
 		return out
 	}
 	today := now.Format("2006-01-02")
-	_, planned, forced, locked := a.rerunTickDays(today)
-	if !locked {
-		return out
-	}
-	excluded := slices.Concat(planned, forced, a.pendingUnfinishedDailyDays(now), a.owedDays())
-	claimed := make(map[string]bool, len(excluded))
-	for _, day := range excluded {
-		claimed[day] = true
-	}
+	todayDay, _ := time.Parse("2006-01-02", today)
+	configured := a.c.Config().RerunDays()
+	owned := slices.Concat(a.pendingUnfinishedDailyDays(now), a.owedDays())
+	claimed := map[string]bool{}
 	done := map[string]bool{}
-	first := ""
-	if !a.withStateNonBlocking(func(s *store.State) {
+	first := today
+	readState := func(s *store.State) {
+		manual := curate.RerunPlanDays(configured, s.RerunQueue)
+		for _, day := range slices.Concat(manual, s.ForceReruns, owned) {
+			claimed[day] = true
+		}
 		for _, r := range s.Runs {
 			if r == nil || r.Kind != "daily" || r.Period >= today {
 				continue
@@ -108,18 +106,22 @@ func (a *app) dailyGapPlan(now time.Time, withOld bool) dailyGapPlan {
 				continue
 			}
 			done[r.Period] = true
-			if first == "" || r.Period < first {
-				first = r.Period
-			}
+			first = min(first, r.Period)
 		}
-	}) || first == "" {
+	}
+	if waitForLock {
+		a.c.St.Lock()
+		readState(a.c.St.S)
+		a.c.St.Unlock()
+	} else if !a.withStateNonBlocking(readState) {
 		return out
 	}
-	firstDay, err := time.Parse("2006-01-02", first)
-	if err != nil {
+	if first == today {
 		return out
 	}
-	cutoff := now.AddDate(0, 0, -curate.DefaultUnfinishedDailyMaxAgeDays)
+	firstDay, _ := time.Parse("2006-01-02", first)
+	cutoff := todayDay.AddDate(0, 0, -curate.DefaultUnfinishedDailyMaxAgeDays)
+	yesterday := todayDay.AddDate(0, 0, -1)
 	missing := func(day string) bool {
 		return !done[day] && !claimed[day]
 	}
@@ -133,17 +135,16 @@ func (a *app) dailyGapPlan(now time.Time, withOld bool) dailyGapPlan {
 	if firstDay.Before(cutoff) {
 		firstDay = cutoff
 	}
-	yesterday := now.AddDate(0, 0, -1)
 	for d := firstDay; d.Before(yesterday); d = d.AddDate(0, 0, 1) {
 		day := d.Format("2006-01-02")
 		if !missing(day) {
 			continue
 		}
+		days := &out.waiting
 		if _, failures, _ := a.dailyBackoffUntil(day); failures >= len(dailyBackoffSchedule) {
-			out.inactive = append(out.inactive, day)
-		} else {
-			out.waiting = append(out.waiting, day)
+			days = &out.inactive
 		}
+		*days = append(*days, day)
 	}
 	return out
 }
