@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -421,6 +422,9 @@ private fun UIPlacementPatch.requiresEntryPresentation() = operations.any { oper
 
 private fun UIPlacementLeaf.isPresentation() = this == UIPlacementLeaf.Slot || this == UIPlacementLeaf.EntryVariant
 
+// Required zero-valued fields such as `set_limit` with `limit = 0` must remain on the wire; nullable fields stay omitted.
+private val PlacementPatchJson = Json(JsonCodec) { encodeDefaults = true }
+
 private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
     socket: SocketHello,
     owner: UIPlacementOwnerRef,
@@ -428,7 +432,7 @@ private suspend inline fun <reified T> OkHttpHubConnection.placementRequest(
 ): T = withContext(RequestManager("")) {
     val selected = route.value ?: throw HubFailure(HubError.NoNetwork)
     if (currentHello.value?.generation != socket.generation) throw HubFailure(HubError.NoNetwork)
-    val body = patch?.let { JsonCodec.encodeToString(UIPlacementPatch.serializer(), it).toRequestBody("application/json".toMediaType()) }
+    val body = patch?.let { PlacementPatchJson.encodeToString(UIPlacementPatch.serializer(), it).toRequestBody("application/json".toMediaType()) }
     val path = if (owner.kind == UIPlacementOwnerKind.AssistantPrivate) {
         HttpUrl.Builder().scheme("https").host("example.com").addPathSegments("api/v1/managers")
             .addPathSegment(owner.managerId.raw).addPathSegments("navigation/placements").build().encodedPath

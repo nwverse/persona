@@ -32,6 +32,7 @@ import persona.feature.chat.ComposerModelVariant
 import persona.feature.chat.ComposerTool
 import persona.feature.chat.ComposerFixedSlot
 import persona.feature.chat.ConversationHeaderAction
+import persona.feature.chat.ConversationHeaderLimitOptions
 import persona.feature.chat.ConversationShell
 import persona.feature.chat.LocalSavedPromptPlacements
 import persona.feature.chat.LocalSavedPrompts
@@ -40,6 +41,7 @@ import persona.feature.chat.MessageProcessBlock
 import persona.feature.chat.SavedPromptPlacement
 import persona.feature.chat.backgroundActivityVisibility
 import persona.feature.settings.ConversationPlacements
+import persona.feature.settings.PlacementLimitRow
 import persona.feature.settings.PlacementRow
 import persona.feature.settings.PlacementSection
 import persona.feature.settings.PromptSection
@@ -64,7 +66,13 @@ internal object AppConversationPlacements : ConversationPlacements {
                 fixedPosition = fixedMenuOnly,
             )
         }
-        return PlacementSection(rows, layout.restore())
+        val limit = PlacementLimitRow(
+            title = stringResource(R.string.settings_layout_limit_header_actions),
+            current = layout.limit,
+            options = ConversationHeaderLimitOptions,
+            target = layout.limitTarget(),
+        )
+        return PlacementSection(rows, layout.restore(), limit = limit)
     }
 
     @Composable

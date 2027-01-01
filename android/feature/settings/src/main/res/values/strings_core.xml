@@ -532,6 +532,12 @@
     <string name="settings_layout_model_provider_example">Claude</string>
     <string name="settings_layout_toolbar">Show in toolbar</string>
     <string name="settings_layout_restore_section">Restore defaults for this section</string>
+    <string name="settings_layout_limit_header_actions">Header actions limit</string>
+    <string name="settings_layout_limit_all_more">All → More (0)</string>
+    <string name="settings_layout_limit_unit">%1$d</string>
+    <string name="settings_layout_limit_unlimited">Unlimited</string>
+    <string name="settings_layout_undo">Undo</string>
+    <string name="settings_layout_undo_saved_area">Updated “%1$s”</string>
     <string name="settings_layout_undo_last_change">Undo last layout change</string>
     <string name="settings_layout_undo_preset_compact_focus">Undo Compact Focus</string>
     <string name="settings_layout_preset_compact_focus">Compact Focus</string>

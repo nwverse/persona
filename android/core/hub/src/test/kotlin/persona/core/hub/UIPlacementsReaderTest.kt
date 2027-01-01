@@ -91,6 +91,7 @@ import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
+import persona.core.contracts.generated.UIPlacementSetLimit
 import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementUndoGroupedAdoption
@@ -798,6 +799,29 @@ class UIPlacementsReaderTest {
         val restored = ready()
         assertEquals(UIPlacementRevision("restored"), restored.layout.revision)
         assertNull(restored.protectedUndo)
+        assertNoRequests()
+    }
+
+    @Test fun setLimitZeroSerializesExplicitLimitFieldAndOmitsEntryId() = withHub {
+        request("GET")
+        val preview = ready()
+        val target = UIPlacementTarget(
+            scope = UIPlacementScope("android:compact"),
+            regionId = UIPlacementRegionID("core/conversation.header"),
+        )
+        patchReply.set(receipt("limit-zero"))
+        getReply.set(MockResponse().setBody(body(owner, "limit-zero")))
+        val edit = UIPlacementBatchEdit(listOf(UIPlacementSetLimit(target = target, limit = 0)))
+        assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, edit))
+
+        val rawPatch = request("PATCH").body.readUtf8()
+        assertTrue("limit=0 must be emitted on the wire: $rawPatch", rawPatch.contains("\"limit\":0"))
+        assertFalse("region target must omit entry id: $rawPatch", rawPatch.contains("\"id\""))
+        val decoded = JsonCodec.decodeFromString<UIPlacementPatch>(rawPatch)
+        assertEquals(UIPlacementRevision("initial"), decoded.revision)
+        assertEquals(UIPlacementSetLimit(target = target, limit = 0), decoded.operations.single())
+        request("GET")
+        assertEquals(UIPlacementRevision("limit-zero"), ready().layout.revision)
         assertNoRequests()
     }
 

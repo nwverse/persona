@@ -38,6 +38,7 @@ import java.nio.file.Files
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -73,6 +74,7 @@ import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
+import persona.core.contracts.generated.UIPlacementSetLimit
 import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementUndoGroupedAdoption
@@ -83,6 +85,8 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.WindowLayout
 import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.UIPlacementFormFactor
+import persona.core.moduleapi.limitTarget
 import persona.feature.chat.ConversationHeaderAction as Action
 import persona.feature.chat.ComposerTool
 import persona.feature.chat.ComposerFixedSlot
@@ -189,6 +193,330 @@ class ConversationPlacementSettingsTest {
         rule.runOnIdle {
             assertEquals(1, editor.refreshes)
             assertEquals(1, editor.visibilityEdits.size)
+        }
+    }
+
+    @Test fun headerLimitSendsSetLimitSupportsUndoAndResetAcrossScopes() {
+        val baseWithLimit = snapshot("rev-1").let { snap ->
+            val withLimitBaseline = baseline.map { it.copy(limit = 4) }
+            snap.copy(
+                layout = snap.layout.copy(baseline = withLimitBaseline),
+                recommendation = UIPlacementRecommendation("recommendation", withLimitBaseline),
+            )
+        }
+        fun limitSnapshot(rev: String, vararg limits: Pair<UIPlacementScope, Int>) = baseWithLimit.copy(
+            layout = baseWithLimit.layout.copy(
+                revision = UIPlacementRevision(rev),
+                overrides = limits.map { (scope, limit) -> UIPlacementBucket(scope, region, limit = limit) },
+            ),
+        )
+
+        editor.state.value = UIPlacementEditorState(baseWithLimit, UIPlacementAccess.Ready)
+        show {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ConversationHeaderPlacementSettings(editor)
+            }
+        }
+        row("Header actions limit", "4").assertIsEnabled()
+
+        // Selecting 0 sends set_limit(0) for android:compact with the preview revision.
+        open("Header actions limit")
+        choice("4").assertIsSelected()
+        choice("Restore default").assertIsNotEnabled()
+        choice("All → More (0)").performClick()
+        rule.onNodeWithText("Saving layout…").assertExists()
+        row("Header actions limit", "4").assertIsNotEnabled()
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.single()
+            val patch = edit.patch(preview)
+            assertEquals(UIPlacementRevision("rev-1"), patch.revision)
+            assertEquals(
+                UIPlacementSetLimit(target = UIPlacementTarget(phone, region), limit = 0),
+                patch.operations.single(),
+            )
+            editor.complete(limitSnapshot("rev-2", phone to 0))
+        }
+        row("Header actions limit", "All → More (0)").assertIsEnabled()
+
+        // Undo after changing from default clears the limit override against the committed revision.
+        rule.onNodeWithText("Updated “Header actions limit”").assertExists()
+        rule.onNodeWithText("Undo").performClick()
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            val patch = edit.patch(preview)
+            assertEquals(UIPlacementRevision("rev-2"), patch.revision)
+            assertEquals(
+                UIPlacementClearOverride(target = UIPlacementTarget(phone, region), leaf = UIPlacementLeaf.Limit),
+                patch.operations.single(),
+            )
+            editor.complete(limitSnapshot("rev-3"))
+        }
+        row("Header actions limit", "4").assertIsEnabled()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+
+        // Changing from one override (2) to another (5) undoes back to 2 via set_limit(2).
+        rule.runOnIdle { editor.state.value = UIPlacementEditorState(limitSnapshot("rev-4", phone to 2), UIPlacementAccess.Ready) }
+        row("Header actions limit", "2").assertIsEnabled()
+        select("Header actions limit", "5")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            assertEquals(UIPlacementRevision("rev-4"), preview.layout.revision)
+            assertEquals(UIPlacementSetLimit(target = UIPlacementTarget(phone, region), limit = 5), edit.patch(preview).operations.single())
+            editor.complete(limitSnapshot("rev-5", phone to 5))
+        }
+        row("Header actions limit", "5").assertIsEnabled()
+        rule.onNodeWithText("Undo").performClick()
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            assertEquals(UIPlacementRevision("rev-5"), preview.layout.revision)
+            assertEquals(UIPlacementSetLimit(target = UIPlacementTarget(phone, region), limit = 2), edit.patch(preview).operations.single())
+            editor.complete(limitSnapshot("rev-6", phone to 2))
+        }
+        row("Header actions limit", "2").assertIsEnabled()
+
+        // Per-control Restore default sends clear_override(limit) for the current scope.
+        select("Header actions limit", "Restore default")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            assertEquals(
+                UIPlacementClearOverride(target = UIPlacementTarget(phone, region), leaf = UIPlacementLeaf.Limit),
+                edit.patch(preview).operations.single(),
+            )
+            editor.complete(limitSnapshot("rev-7"))
+        }
+        row("Header actions limit", "4").assertIsEnabled()
+
+        // Regular window scope writes android:regular and section reset clears its limit override too.
+        rule.runOnIdle {
+            regular.value = true
+            editor.state.value = UIPlacementEditorState(limitSnapshot("rev-8", phone to 2, tablet to 3), UIPlacementAccess.Ready)
+        }
+        row("Header actions limit", "3").assertIsEnabled()
+        rule.onNodeWithText("Restore defaults for this section").performScrollTo().performClick()
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            assertEquals(
+                UIPlacementClearOverride(target = UIPlacementTarget(tablet, region), leaf = UIPlacementLeaf.Limit),
+                edit.patch(preview).operations.single(),
+            )
+            editor.complete(limitSnapshot("rev-9", phone to 2))
+            regular.value = false
+        }
+        row("Header actions limit", "2").assertIsEnabled()
+    }
+
+    @Test fun headerLimitIsUnavailableWhenAwayAndShowsConflictMessageOnRevisionConflict() {
+        val baseWithLimit = snapshot("rev-1").let { snap ->
+            val withLimitBaseline = baseline.map { it.copy(limit = 4) }
+            snap.copy(
+                layout = snap.layout.copy(baseline = withLimitBaseline),
+                recommendation = UIPlacementRecommendation("recommendation", withLimitBaseline),
+            )
+        }
+        val reconciled = baseWithLimit.copy(
+            layout = baseWithLimit.layout.copy(
+                revision = UIPlacementRevision("rev-conflict"),
+                overrides = listOf(UIPlacementBucket(phone, region, limit = 6)),
+            ),
+        )
+        showPublic(baseWithLimit)
+        select("Header actions limit", "2")
+        rule.runOnIdle {
+            editor.complete(reconciled, UIPlacementEditResult.Conflict)
+        }
+        rule.onNodeWithText("The layout has changed. Review the current choice and try again.").assertExists()
+        row("Header actions limit", "6").assertIsEnabled()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+
+        // Save succeeds, then assistant goes away: both limit row and Undo action become unavailable.
+        val savedTwo = reconciled.copy(
+            layout = reconciled.layout.copy(
+                revision = UIPlacementRevision("rev-saved-2"),
+                overrides = listOf(UIPlacementBucket(phone, region, limit = 2)),
+            ),
+        )
+        select("Header actions limit", "2")
+        rule.runOnIdle { editor.complete(savedTwo) }
+        rule.onNodeWithText("Undo").assertExists()
+
+        rule.runOnIdle { editor.state.value = editor.state.value.copy(access = UIPlacementAccess.Unavailable) }
+        rule.onNodeWithText("Layout editing is temporarily unavailable.", substring = true).assertExists()
+        row("Header actions limit", "2").assertIsNotEnabled()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+
+        // Return to Ready and verify Undo conflict shows the existing conflict message.
+        rule.runOnIdle { editor.state.value = editor.state.value.copy(access = UIPlacementAccess.Ready) }
+        rule.onNodeWithText("Undo").performClick()
+        val concurrentFive = savedTwo.copy(
+            layout = savedTwo.layout.copy(
+                revision = UIPlacementRevision("rev-undo-conflict"),
+                overrides = listOf(UIPlacementBucket(phone, region, limit = 5)),
+            ),
+        )
+        rule.runOnIdle { editor.complete(concurrentFive, UIPlacementEditResult.Conflict) }
+        rule.onNodeWithText("The layout has changed. Review the current choice and try again.").assertExists()
+        row("Header actions limit", "5").assertIsEnabled()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+    }
+
+    @Test fun headerLimitConcurrentOverwriteDuringRereadSuppressesInlineUndo() {
+        val baseWithLimit = snapshot("rev-1").let { snap ->
+            val withLimitBaseline = baseline.map { it.copy(limit = 4) }
+            snap.copy(
+                layout = snap.layout.copy(baseline = withLimitBaseline),
+                recommendation = UIPlacementRecommendation("recommendation", withLimitBaseline),
+            )
+        }
+        fun limitSnapshot(rev: String, limit: Int?) = baseWithLimit.copy(
+            layout = baseWithLimit.layout.copy(
+                revision = UIPlacementRevision(rev),
+                overrides = limit?.let { listOf(UIPlacementBucket(phone, region, limit = it)) }.orEmpty(),
+            ),
+        )
+
+        showPublic(baseWithLimit)
+        // User writes set_limit(2), PATCH commits, then another client overwrites to 5 before readLatest().
+        select("Header actions limit", "2")
+        rule.runOnIdle {
+            editor.complete(limitSnapshot("rev-concurrent-5", 5), UIPlacementEditResult.Saved)
+        }
+        row("Header actions limit", "5").assertIsEnabled()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+        rule.onNodeWithText("Updated “Header actions limit”").assertDoesNotExist()
+
+        // User taps Restore default (expectedOverride = null), but reread observes another writer's 3 -> no Undo.
+        select("Header actions limit", "Restore default")
+        rule.runOnIdle {
+            editor.complete(limitSnapshot("rev-concurrent-3", 3), UIPlacementEditResult.Saved)
+        }
+        row("Header actions limit", "3").assertIsEnabled()
+        rule.onNodeWithText("Undo").assertDoesNotExist()
+    }
+
+    @Test fun regionsWithoutWebAndroidLimitDoNotShowLimitControl() {
+        val state = UIPlacementEditorState(chatSnapshot(accepted = true), UIPlacementAccess.Ready)
+        val prompts = listOf(review)
+        val privateEditor = Editor().apply { this.state.value = privateState(work, prompts, UIPlacementVisibility.More) }
+        val privateSource = SavedPromptPlacementSource(work, privateEditor) { prompts }
+        val sections = mutableMapOf<String, PlacementSection?>()
+        show {
+            CompositionLocalProvider(LocalSavedPromptPlacements provides privateSource, LocalSavedPrompts provides prompts) {
+                for (form in UIPlacementFormFactor.entries) {
+                    sections["header:${form.name}"] = AppConversationPlacements.header(state, form)
+                    sections["messages:${form.name}"] = AppConversationPlacements.messages(state, form)
+                    sections["composer:${form.name}"] = AppConversationPlacements.composer(state, form)
+                    sections["processBlocks:${form.name}"] = AppConversationPlacements.processBlocks(state, form)
+                    sections["prompts:${form.name}"] = AppConversationPlacements.prompts(form)?.options
+                }
+            }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ConversationHeaderPlacementSettings(editor, collapsible = true)
+                MessagePlacementSettings(editor)
+                ComposerPlacementSettings(editor)
+                CompositionLocalProvider(LocalSavedPromptPlacements provides privateSource, LocalSavedPrompts provides prompts) {
+                    SavedPromptPlacementSettings("Work", collapsible = true)
+                }
+            }
+        }
+        rule.runOnIdle {
+            editor.state.value = state
+            for (form in UIPlacementFormFactor.entries) {
+                assertNotNull("header(${form.name}) must expose limit", sections["header:${form.name}"]?.limit)
+                assertNull("messages(${form.name}) must not expose limit", sections["messages:${form.name}"]?.limit)
+                assertNull("composer(${form.name}) must not expose limit", sections["composer:${form.name}"]?.limit)
+                assertNull("processBlocks(${form.name}) must not expose limit", sections["processBlocks:${form.name}"]?.limit)
+                assertNull("prompts(${form.name}) must not expose limit", sections["prompts:${form.name}"]?.limit)
+            }
+        }
+        open("Message actions")
+        rule.onNodeWithText("Header actions limit").assertDoesNotExist()
+        open("Message actions")
+        open("Composer tools")
+        rule.onNodeWithText("Header actions limit").assertDoesNotExist()
+        open("Composer tools")
+        open("Saved prompt shortcuts")
+        rule.onNodeWithText("Header actions limit").assertDoesNotExist()
+    }
+
+    @Test fun secondaryRegionsWithoutWebAndroidLimitDoNotShowLimitControl() {
+        val snap = secondarySnapshot("sec-1", accepted = true)
+        for (surface in SecondaryPlacementRegion.entries) {
+            assertTrue("${surface.name} must have empty limitOptions", surface.region.limitOptions.isEmpty())
+            for (form in UIPlacementFormFactor.entries) {
+                assertNull("${surface.name}(${form.name}) must not expose limitTarget", snap.limitTarget(surface.region, form))
+            }
+        }
+        showSecondaryPages(snap)
+        open("Conversation list")
+        rule.onNodeWithText("Header actions limit").assertDoesNotExist()
+        open("Agents")
+        open("Agents list")
+        rule.onNodeWithText("Header actions limit").assertDoesNotExist()
+    }
+
+    @Test fun headerLimitStatesCaptureLightAndDark() {
+        val baseWithLimit = snapshot("rev-shot-1").let { snap ->
+            val withLimitBaseline = baseline.map { it.copy(limit = 4) }
+            snap.copy(
+                layout = snap.layout.copy(
+                    baseline = withLimitBaseline,
+                    overrides = listOf(UIPlacementBucket(phone, region, limit = 2)),
+                ),
+                recommendation = UIPlacementRecommendation("recommendation", withLimitBaseline),
+            )
+        }
+        val savedThree = baseWithLimit.copy(
+            layout = baseWithLimit.layout.copy(
+                revision = UIPlacementRevision("rev-shot-2"),
+                overrides = listOf(UIPlacementBucket(phone, region, limit = 3)),
+            ),
+        )
+        val output = File(
+            System.getenv("PERSONA_PLACEMENT_SHOTS") ?: "build/reports/tests/conversation-layout-shots",
+            "header-limit-states",
+        ).apply { mkdirs() }
+        fun savePng(name: String, bitmap: Bitmap) {
+            File(output, "$name.png").outputStream().use {
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        }
+
+        editor.state.value = UIPlacementEditorState(baseWithLimit, UIPlacementAccess.Ready)
+        show {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ConversationHeaderPlacementSettings(editor)
+            }
+        }
+
+        // 1. Numeric limit row ("2") in light and dark mode.
+        for (isDark in listOf(false, true)) {
+            rule.runOnIdle { appStyle.value = AppStyle.Glass; dark.value = isDark }
+            row("Header actions limit", "2").assertIsEnabled()
+            val theme = if (isDark) "dark" else "light"
+            savePng("header-limit-row-$theme", rule.onNodeWithTag("editor").captureToImage().asAndroidBitmap())
+        }
+
+        // 2. Choice sheet (0, 2, 3, 4, 5, 6 + Restore default) in light and dark mode.
+        open("Header actions limit")
+        for (isDark in listOf(false, true)) {
+            rule.runOnIdle { appStyle.value = AppStyle.Glass; dark.value = isDark }
+            choice("All → More (0)").assertIsEnabled()
+            choice("2").assertIsSelected()
+            choice("Restore default").assertIsEnabled()
+            val theme = if (isDark) "dark" else "light"
+            savePng("header-limit-sheet-$theme", rule.onNode(isDialog()).captureToImage().asAndroidBitmap())
+        }
+
+        // 3. Inline Undo notice after saving limit = 3 in light and dark mode.
+        choice("3").performClick()
+        rule.runOnIdle { editor.complete(savedThree) }
+        for (isDark in listOf(false, true)) {
+            rule.runOnIdle { appStyle.value = AppStyle.Glass; dark.value = isDark }
+            rule.onNodeWithText("Updated “Header actions limit”").assertExists()
+            rule.onNodeWithText("Undo").assertExists()
+            row("Header actions limit", "3").assertIsEnabled()
+            val theme = if (isDark) "dark" else "light"
+            savePng("header-limit-undo-$theme", rule.onNodeWithTag("editor").captureToImage().asAndroidBitmap())
         }
     }
 

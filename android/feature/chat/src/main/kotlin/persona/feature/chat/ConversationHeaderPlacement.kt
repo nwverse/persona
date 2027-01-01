@@ -9,6 +9,7 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.UIPlacementRegion
+import persona.core.moduleapi.limitTarget
 import persona.core.moduleapi.project
 import persona.core.moduleapi.restoreRegion
 import persona.core.moduleapi.visibilityTarget
@@ -47,10 +48,14 @@ enum class ConversationHeaderAction(
         }
 }
 
+/** Options matching the Web workbench catalog for `core/conversation.header`. */
+val ConversationHeaderLimitOptions: List<Int> = listOf(0, 2, 3, 4, 5, 6)
+
 internal val conversationHeader = UIPlacementRegion(
     UIPlacementRegionID("core/conversation.header"),
     ConversationHeaderAction.entries.mapTo(linkedSetOf()) { it.id },
     nativeVisibility = ConversationHeaderAction.entries.associate { it.id to it.nativeVisibility },
+    limitOptions = ConversationHeaderLimitOptions,
 )
 
 /** Both Android window sizes pin New Chat and Topics. Each host supplies the actions it can offer. */
@@ -61,12 +66,16 @@ class ConversationHeaderPlacement internal constructor(
     private val projection = snapshot?.project(conversationHeader, form)
     private val choices = projection?.entries.orEmpty().associate { it.id to it.visibility }
 
+    val limit: Int? get() = projection?.limit?.takeUnless { it == Int.MAX_VALUE }
+
     fun choice(action: ConversationHeaderAction): UIPlacementVisibility = choices[action.id] ?: action.nativeVisibility
 
     /** Boolean display gate used by non-header hosts such as the conversation status sheet. */
     fun shown(action: ConversationHeaderAction): Boolean = choice(action) != UIPlacementVisibility.Hidden
 
     fun restore() = snapshot?.restoreRegion(conversationHeader, form)
+
+    fun limitTarget() = snapshot?.limitTarget(conversationHeader, form)
 
     fun target(action: ConversationHeaderAction) = snapshot?.visibilityTarget(conversationHeader, form, action.id)
 

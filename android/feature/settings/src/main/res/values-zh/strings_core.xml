@@ -523,6 +523,12 @@
     <string name="settings_layout_model_provider_example">Claude</string>
     <string name="settings_layout_toolbar">在工具栏显示</string>
     <string name="settings_layout_restore_section">恢复此区域的默认设置</string>
+    <string name="settings_layout_limit_header_actions">顶栏外露按钮上限</string>
+    <string name="settings_layout_limit_all_more">全部 → 更多 (0)</string>
+    <string name="settings_layout_limit_unit">%1$d 项</string>
+    <string name="settings_layout_limit_unlimited">不限</string>
+    <string name="settings_layout_undo">撤销</string>
+    <string name="settings_layout_undo_saved_area">已更新「%1$s」</string>
     <string name="settings_layout_undo_last_change">撤销上次布局更改</string>
     <string name="settings_layout_undo_preset_compact_focus">撤销「简洁聚焦」</string>
     <string name="settings_layout_preset_compact_focus">简洁聚焦</string>

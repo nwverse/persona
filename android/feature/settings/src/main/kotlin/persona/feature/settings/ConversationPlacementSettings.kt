@@ -45,6 +45,7 @@ import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementGroupedUndoEdit
 import persona.core.contracts.api.SidebarNavigationStore
+import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementIndent
 import persona.core.contracts.generated.UIPlacementIndentAnchor
@@ -57,7 +58,10 @@ import persona.core.contracts.generated.UIPlacementPlanSource
 import persona.core.contracts.generated.UIPlacementPlanSourceKind
 import persona.core.contracts.generated.UIPlacementPlanValue
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSetLimit
+import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementTimelineClassID
 import persona.core.contracts.generated.UIPlacementTimelinePlanChange
 import persona.core.contracts.generated.UIPlacementTimelinePosition
@@ -86,6 +90,7 @@ import persona.core.moduleapi.SecondaryPlacement
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.secondaryPlacementSnapshot
 import persona.core.moduleapi.UIPlacementFormFactor
+import persona.core.moduleapi.UIPlacementLimitTarget
 import persona.core.moduleapi.UIPlacementVisibilityTarget
 import persona.core.moduleapi.moveBefore
 import persona.core.moduleapi.restoreRegion
@@ -104,9 +109,17 @@ interface ConversationPlacements {
 
 val LocalConversationPlacements = staticCompositionLocalOf<ConversationPlacements?> { null }
 
+data class PlacementLimitRow(
+    val title: String,
+    val current: Int?,
+    val options: List<Int>,
+    val target: UIPlacementLimitTarget?,
+)
+
 data class PlacementSection(
     val rows: List<PlacementRow>,
     val restore: UIPlacementEdit?,
+    val limit: PlacementLimitRow? = null,
     val moveBefore: ((UIPlacementID, UIPlacementID, List<UIPlacementID>) -> UIPlacementEdit?)? = null,
 )
 
@@ -985,7 +998,7 @@ fun ConversationHeaderPlacementSettings(editor: UIPlacementEditor, collapsible: 
         val scopeHint = if (collapsible) overflow else "${windowScope(form)}\n$overflow"
         PlacementSettingsSection(
             editor, state, stringResource(R.string.settings_layout_conversation_header), scopeHint, section?.rows.orEmpty(),
-            collapsible = collapsible, restore = section?.restore,
+            collapsible = collapsible, restore = section?.restore, limit = section?.limit,
         )
     }
 }
@@ -1154,6 +1167,27 @@ data class PlacementRow(
 
 internal data class PlacementMoves(val up: (() -> Unit)?, val down: (() -> Unit)?)
 
+internal data class PendingLimitUndo(
+    val target: UIPlacementTarget,
+    val previousOverride: Int?,
+    val committedRevision: UIPlacementRevision?,
+) {
+    fun toEdit(): UIPlacementEdit = if (previousOverride == null) {
+        UIPlacementBatchEdit(listOf(UIPlacementClearOverride(target = target, leaf = UIPlacementLeaf.Limit)))
+    } else {
+        UIPlacementBatchEdit(listOf(UIPlacementSetLimit(target = target, limit = previousOverride)))
+    }
+}
+
+private const val PlacementLimitRowId = "__region_limit__"
+
+@Composable
+private fun formatPlacementLimit(limit: Int?): String = when {
+    limit == null || limit == Int.MAX_VALUE -> stringResource(R.string.settings_layout_limit_unlimited)
+    limit == 0 -> stringResource(R.string.settings_layout_limit_all_more)
+    else -> stringResource(R.string.settings_layout_limit_unit, limit)
+}
+
 @Composable
 private fun PlacementSettingsSection(
     editor: UIPlacementEditor,
@@ -1169,12 +1203,15 @@ private fun PlacementSettingsSection(
     groupReset: List<UIPlacementEdit> = emptyList(),
     moveBefore: ((UIPlacementID, UIPlacementID, List<UIPlacementID>) -> UIPlacementEdit?)? = null,
     sharedMenu: Boolean = false,
+    limit: PlacementLimitRow? = null,
 ) {
     if (collapsible && !PlacementDisclosure(title)) return
     val scope = rememberCoroutineScope()
     var editing by remember(editor) { mutableStateOf<UIPlacementID?>(null) }
+    var editingLimit by remember(editor) { mutableStateOf(false) }
     var saving by remember(editor) { mutableStateOf(false) }
     var result by remember(editor) { mutableStateOf<UIPlacementEditResult?>(null) }
+    var pendingLimitUndo by remember(editor) { mutableStateOf<PendingLimitUndo?>(null) }
     val preview = state.snapshot
     val ready = state.access == UIPlacementAccess.Ready && !saving
     val pinned = stringResource(if (privatePrompts) R.string.settings_layout_prompt_pinned else pinLabel)
@@ -1188,6 +1225,7 @@ private fun PlacementSettingsSection(
         if (!ready || saving || preview == null || changes.isEmpty()) return
         saving = true
         result = null
+        pendingLimitUndo = null
         scope.launch {
             try {
                 var current = preview
@@ -1203,6 +1241,57 @@ private fun PlacementSettingsSection(
         }
     }
     fun save(change: UIPlacementEdit?) = save(listOfNotNull(change))
+
+    fun saveLimit(
+        limitTarget: UIPlacementLimitTarget,
+        change: UIPlacementEdit?,
+        previousOverride: Int?,
+        expectedOverride: Int?,
+    ) {
+        if (!ready || saving || preview == null || change == null) return
+        saving = true
+        result = null
+        pendingLimitUndo = null
+        scope.launch {
+            try {
+                val outcome = editor.edit(preview, change)
+                result = outcome
+                if (outcome == UIPlacementEditResult.Saved) {
+                    val latest = editor.state.value.snapshot
+                    val actualOverride = latest?.layout?.overrides?.firstOrNull {
+                        it.regionId == limitTarget.target.regionId && it.scope == limitTarget.target.scope
+                    }?.limit
+                    if (latest != null && latest.layout.owner == preview.layout.owner && actualOverride == expectedOverride) {
+                        pendingLimitUndo = PendingLimitUndo(
+                            target = limitTarget.target,
+                            previousOverride = previousOverride,
+                            committedRevision = latest.layout.revision,
+                        )
+                    }
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
+
+    fun undoLimit(pending: PendingLimitUndo) {
+        val current = editor.state.value.snapshot
+        if (!ready || saving || current == null) return
+        saving = true
+        result = null
+        scope.launch {
+            try {
+                val outcome = editor.edit(current, pending.toEdit())
+                result = outcome
+                if (outcome == UIPlacementEditResult.Saved || outcome == UIPlacementEditResult.Conflict) {
+                    pendingLimitUndo = null
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
 
     // Bots has a place of its own on top of the Agents list: there is no order to move it in.
     val movable = movablePlacementRows(rows)
@@ -1222,12 +1311,18 @@ private fun PlacementSettingsSection(
         )
     }
 
+    val activeLimitUndo = pendingLimitUndo?.takeIf { pending ->
+        limit != null &&
+            pending.target == limit.target?.target &&
+            (pending.committedRevision == null || preview?.layout?.revision == pending.committedRevision)
+    }
+
     Column {
         if (!collapsible && groupReset.isEmpty()) JSectionHeader(title)
         if (scopeHint != null) Text(scopeHint, style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
         val fallbackStatus = when {
             rows.isEmpty() && privatePrompts -> R.string.settings_layout_prompt_empty
-            rows.isNotEmpty() && rows.all { it.target == null } -> R.string.settings_layout_unsupported
+            rows.isNotEmpty() && rows.all { it.target == null } && limit?.target == null -> R.string.settings_layout_unsupported
             else -> null
         }
         PlacementStatusFeedback(
@@ -1237,7 +1332,27 @@ private fun PlacementSettingsSection(
             fallbackStatus = fallbackStatus,
             onRetry = editor::refresh,
         )
-        val sectionItems = rows.map { row ->
+        if (activeLimitUndo != null && limit != null) {
+            Spacer(Modifier.height(Tokens.Space.s))
+            JNotice(
+                text = stringResource(R.string.settings_layout_undo_saved_area, limit.title),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                status = Status.Idle,
+                actionLabel = if (ready) stringResource(R.string.settings_layout_undo) else null,
+                onAction = if (ready) ({ undoLimit(activeLimitUndo) }) else null,
+                inlineAction = true,
+            )
+        }
+        val limitItem = limit?.let { row ->
+            PlacementSectionItem(
+                id = PlacementLimitRowId,
+                title = row.title,
+                value = formatPlacementLimit(row.current),
+                enabled = ready && row.target != null,
+                onClick = { editingLimit = true },
+            )
+        }
+        val sectionItems = listOfNotNull(limitItem) + rows.map { row ->
             val value = row.choiceLabels?.get(row.choice) ?: labels.getValue(row.choice)
             val actions = moves(row)
             PlacementSectionItem(
@@ -1262,6 +1377,23 @@ private fun PlacementSettingsSection(
             onReset = if (resetLabel != null) {
                 { if (groupReset.isEmpty()) save(restore) else save(groupReset) }
             } else null,
+        )
+    }
+    if (editingLimit && limit != null && limit.target != null && ready) {
+        val limitTarget = limit.target
+        PlacementChoiceSheet(
+            title = limit.title,
+            options = limit.options.map { option ->
+                PlacementChoiceOption(
+                    label = formatPlacementLimit(option),
+                    checked = limit.current == option,
+                    enabled = limit.current != option || !limitTarget.hasOverride,
+                    onSelect = { saveLimit(limitTarget, limitTarget.change(option), limitTarget.overrideLimit, option) },
+                )
+            },
+            onDismiss = { editingLimit = false },
+            restoreEnabled = limitTarget.hasOverride,
+            onRestore = { saveLimit(limitTarget, limitTarget.change(null), limitTarget.overrideLimit, null) },
         )
     }
     if (picked != null && target != null && ready) {

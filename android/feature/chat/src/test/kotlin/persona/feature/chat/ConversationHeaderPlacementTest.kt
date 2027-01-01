@@ -7,11 +7,16 @@ import org.junit.Test
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.generated.UIPlacementBinding
 import persona.core.contracts.generated.UIPlacementBucket
+import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementLayout
+import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSetLimit
+import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.feature.chat.ConversationHeaderAction as Action
@@ -80,6 +85,61 @@ class ConversationHeaderPlacementTest {
         assertEquals(emptySet<Action>(), tablet.pinned(available))
         assertTrue(tablet.inMore(Action.Share, tablet.pinned(available)))
         assertFalse(tablet.target(Action.Files)?.hasOverride == true)
+    }
+
+    @Test fun liveHeaderFollowsNewLimitAndTreatsUnlimitedSentinelAsNull() {
+        val pinnedActions = listOf(Action.Overview, Action.Files, Action.NewChat, Action.Share, Action.Find)
+        val rec = listOf(bucket("global", all.map {
+            bound(it, if (it in pinnedActions) UIPlacementVisibility.Pinned else UIPlacementVisibility.More)
+        }, limit = 4))
+        fun headerWith(scope: String, limit: Int?, form: UIPlacementFormFactor): ConversationHeaderPlacement {
+            val overrides = limit?.let { listOf(bucket(scope, emptyList(), limit = it)) }.orEmpty()
+            val snap = UIPlacementSnapshot(
+                UIPlacementLayout(revision = UIPlacementRevision("rev-h"), baseline = rec, overrides = overrides),
+                UIPlacementRecommendation("rec", rec),
+            )
+            return ConversationHeaderPlacement(snap, form)
+        }
+
+        // Production ChatChrome allows up to 4 header slots; phone Assistant allows up to 2.
+        val capTwo = headerWith("android:compact", 2, UIPlacementFormFactor.Compact)
+        assertEquals(2, capTwo.limit)
+        val pinnedTwo = capTwo.pinned(all, room = 4)
+        assertEquals(setOf(Action.Overview, Action.Files), pinnedTwo)
+        assertTrue(capTwo.inMore(Action.NewChat, pinnedTwo))
+
+        val capZero = headerWith("android:compact", 0, UIPlacementFormFactor.Compact)
+        assertEquals(0, capZero.limit)
+        val pinnedZero = capZero.pinned(all, room = 4)
+        assertEquals(emptySet<Action>(), pinnedZero)
+        assertTrue(capZero.inMore(Action.Overview, pinnedZero))
+
+        // Higher catalog limits (e.g. 5/6) remain bounded by the host's physical room on narrow phone headers.
+        val capFivePhone = headerWith("android:compact", 5, UIPlacementFormFactor.Compact)
+        assertEquals(setOf(Action.Overview, Action.Files), capFivePhone.pinned(all, room = 2))
+        assertEquals(setOf(Action.Overview, Action.Files, Action.NewChat, Action.Share), capFivePhone.pinned(all, room = 4))
+
+        // Regular (tablet) Assistant passes room = actions.size, so higher limits (e.g. 5) take full effect.
+        val capFiveTablet = headerWith("android:regular", 5, UIPlacementFormFactor.Regular)
+        assertEquals(5, capFiveTablet.limit)
+        assertEquals(pinnedActions.toSet(), capFiveTablet.pinned(all, room = pinnedActions.size))
+        val setOp = requireNotNull(capFiveTablet.limitTarget()?.change(3))
+            .patch(UIPlacementSnapshot(UIPlacementLayout(revision = UIPlacementRevision("rev-h")), UIPlacementRecommendation("rec", rec)))
+            .operations.single()
+        assertEquals(
+            UIPlacementSetLimit(target = UIPlacementTarget(UIPlacementScope("android:regular"), region), limit = 3),
+            setOp,
+        )
+        val clearOp = requireNotNull(capFiveTablet.restore())
+            .patch(UIPlacementSnapshot(UIPlacementLayout(revision = UIPlacementRevision("rev-h")), UIPlacementRecommendation("rec", rec)))
+            .operations.single()
+        assertEquals(
+            UIPlacementClearOverride(target = UIPlacementTarget(UIPlacementScope("android:regular"), region), leaf = UIPlacementLeaf.Limit),
+            clearOp,
+        )
+
+        val unlimited = headerWith("android:regular", Int.MAX_VALUE, UIPlacementFormFactor.Regular)
+        assertEquals(null, unlimited.limit)
     }
 
     private fun bucket(scope: String, entries: List<UIPlacementEntry>, limit: Int? = null) =
