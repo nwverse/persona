@@ -113,7 +113,7 @@ func (n *Node) promptFilesSupported(h *runtimeowner.Conn) bool {
 // whether it is a verified local built-in Antigravity runtime eligible for task file references.
 func (n *Node) promptFileRuntimeFor(id, launcher string, onRuntime *runtimeowner.Conn, runs bool) (*runtimeowner.Conn, bool) {
 	if id != "" {
-		if !runs || n.isRemoteRuntimeSession(id) {
+		if !runs || n.RemoteSession(id) {
 			return nil, false
 		}
 		if launcher != "" && onRuntime == nil {

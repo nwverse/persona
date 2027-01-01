@@ -174,7 +174,7 @@ Core code that only calls a port in `larkhost` is not listed. It works the same 
 | Step | State domain | Files | Responsibility and handoff |
 | --- | --- | --- | --- |
 | A-L02 | Command classification | node/larkgate/*.go, node/larkgateport/*.go | Parse and classify commands and word their cards. The module supplies the rules through the port. |
-| CORE | Core policy and contracts | node/larkgate*.go, node/larkcli_runtime.go, nodeclient/larkcli.go | Ask for approval, keep credentials out of the assistant's process and run the approved command. The general command gate keeps working with the module absent. |
+| CORE | Core policy and contracts | node/larkgate/approval/*.go, node/larkcli_runtime.go, nodeclient/larkcli.go | Ask for approval, keep credentials out of the assistant's process and run the approved command. The general command gate keeps working with the module absent. |
 
 ### Database and contracts
 
@@ -272,7 +272,7 @@ The server resolves the classifier through the local replacement in `server/go.m
 1.25 workspace in `server/extensions/lark/go.work` so it can be tested independently. The server workspace guard
 allows only the server and SDK as workspace members.
 
-The **node** in `server/internal/node/larkgate.go` derives session identity, mode, Inbox origin and space, remote
+The **node** in `server/internal/node/larkgate/approval/review.go` derives session identity, mode, Inbox origin and space, remote
 and guest restrictions. Only the host calls `AccessFor` in `server/internal/node/larkgateport/access.go` to decide
 `LocalNonInbox`, `InboxReadOnly`, `Bypass`, `FullAccess`, `Mixed` and `BypassConfirmation`.
 Keep generic shell and HTTP parsing, owner verification, approval, grant issuance and enforcement there.
