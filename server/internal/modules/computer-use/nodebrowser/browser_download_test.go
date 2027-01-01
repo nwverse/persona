@@ -560,7 +560,7 @@ func TestCDPTaskFinishRunnerWrapperAndCleanupScript(t *testing.T) {
 
 func TestCDPReadOnlyRuntimeGateOmitsMutatingMethodsAndRejectsHostOps(t *testing.T) {
 	wrapper := cdpRunnerWrapperExprMode("return await page.title();", true)
-	for _, forbidden := range []string{"goto:", "reload:", "click:", "fill:", "press:", "evaluate:", "keyboard:", "mouse:", "cdp:", "newPage:", "finish:"} {
+	for _, forbidden := range []string{"goto:", "reload:", "click:", "fill:", "press:", "evaluate:", "keyboard:", "mouse:", "cdp:", "newPage:", "finish:", "screenshot:"} {
 		if strings.Contains(wrapper, forbidden) {
 			t.Fatalf("read-only CDP wrapper exposed %q:\n%s", forbidden, wrapper)
 		}
@@ -605,6 +605,7 @@ func TestCDPReadOnlyRuntimeGateOmitsMutatingMethodsAndRejectsHostOps(t *testing.
 			{"keyboard.type", []any{"text"}},
 			{"mouse.click", []any{1.0, 1.0}},
 			{"evaluate", []any{"() => 1", nil, true}},
+			{"screenshot", []any{map[string]any{"path": "/tmp/pwn"}}},
 			{"cdp", []any{"Page.navigate", map[string]any{"url": "https://allowed.example/"}}},
 			{"newPage", nil},
 			{"finish", []any{map[string]any{"keep": []any{}}}},

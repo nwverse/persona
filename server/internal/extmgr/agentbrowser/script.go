@@ -274,8 +274,8 @@ func (p *jsParser) punct(val string) bool { return p.accept(jsTokPunct, val) }
 var readOnlyPageMethods = map[string]bool{
 	"url": true, "title": true, "snapshot": true, "content": true, "textContent": true,
 	"innerText": true, "getAttribute": true, "hasAttribute": true, "count": true, "exists": true,
-	"isVisible": true, "isEnabled": true, "isChecked": true, "ariaSnapshot": true, "screenshot": true,
-	"waitForSelector": true, "waitForURL": true, "waitForEvent": true, "locator": true,
+	"isVisible": true, "isEnabled": true, "isChecked": true, "ariaSnapshot": true,
+	"waitForSelector": true, "waitForURL": true, "locator": true,
 	"getByRole": true, "getByText": true, "getByLabel": true, "getByPlaceholder": true,
 	"getByTestId": true, "allTextContents": true, "allInnerTexts": true, "text": true,
 }
@@ -288,7 +288,7 @@ var readOnlyValueMethods = map[string]bool{
 	"text": true, "allTextContents": true, "allInnerTexts": true, "count": true, "getAttribute": true,
 	"hasAttribute": true, "isVisible": true, "isEnabled": true, "isChecked": true, "exists": true,
 	"ariaSnapshot": true, "snapshot": true, "url": true, "title": true, "content": true,
-	"innerText": true, "textContent": true, "waitForSelector": true, "waitForURL": true, "screenshot": true,
+	"innerText": true, "textContent": true, "waitForSelector": true, "waitForURL": true,
 	"join": true, "split": true, "trim": true, "toLowerCase": true, "toUpperCase": true, "replace": true,
 	"startsWith": true, "endsWith": true, "padStart": true, "padEnd": true, "toString": true,
 	"slice": true, "includes": true, "indexOf": true, "at": true, "concat": true, "substring": true,

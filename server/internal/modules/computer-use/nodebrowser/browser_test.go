@@ -341,6 +341,8 @@ func TestBrowserScriptReadOnlyRuntimeGate(t *testing.T) {
 		`await page.evaluate("() => 1"); return "ran";`,
 		`await page.reload(); return "ran";`,
 		`await page.click("@1"); return "ran";`,
+		`await page.screenshot({ path: "/tmp/pwn" }); return "ran";`,
+		`const p = await task.page("p1"); await p.screenshot({ path: "/tmp/pwn" }); return "ran";`,
 		`const fn = Reflect.get(page, 'goto'); await fn('https://allowed.example/'); return 'ran';`,
 		`const { goto } = page; await goto('https://allowed.example/'); return 'ran';`,
 		`const p = task.newPage(); return "ran";`,
@@ -1269,4 +1271,11 @@ func TestBrowserDesktopStateProbeAndFastRefusal(t *testing.T) {
 			t.Fatalf("Linux CDP Status().Desktop = %q, want empty", b.Desktop)
 		}
 	})
+}
+
+func TestBrowserScriptReadOnlyRejectsScreenshotWrite(t *testing.T) {
+	text, result := runBrowserReadOnlyScript(t, `await page.screenshot({ path: "/tmp/pwn" }); return "ran";`)
+	if result["value"] == "ran" || result["code"] != "browser_read_only_denied" {
+		t.Fatalf("read-only screenshot write = %+v console=%q", result, text)
+	}
 }

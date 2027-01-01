@@ -964,7 +964,7 @@ function __personaBrowserSiteInit(policy, sites, session, readOnlyArg) {
     return error;
   };
   const readOnlyPageProps = new nativeSet([
-    "url", "title", "snapshot", "screenshot", "content", "textContent", "innerText",
+    "url", "title", "snapshot", "content", "textContent", "innerText",
     "getAttribute", "hasAttribute", "count", "exists", "isVisible", "isEnabled", "isChecked",
     "ariaSnapshot", "waitForSelector", "waitForURL", "waitForTimeout", "locator", "getByRole",
     "getByText", "getByLabel", "getByPlaceholder", "getByTestId", "allTextContents", "allInnerTexts", "text"
@@ -973,7 +973,7 @@ function __personaBrowserSiteInit(policy, sites, session, readOnlyArg) {
   const readOnlyResultProps = new nativeSet([
     "text", "allTextContents", "allInnerTexts", "count", "getAttribute", "hasAttribute", "isVisible",
     "isEnabled", "isChecked", "exists", "ariaSnapshot", "url", "title", "content", "innerText",
-    "textContent", "waitForSelector", "waitForURL", "screenshot", "locator", "getByRole", "getByText",
+    "textContent", "waitForSelector", "waitForURL", "locator", "getByRole", "getByText",
     "getByLabel", "getByPlaceholder", "getByTestId", "first", "last", "nth", "filter", "join", "split",
     "trim", "toLowerCase", "toUpperCase", "replace", "startsWith", "endsWith", "padStart", "padEnd",
     "toString", "slice", "includes", "indexOf", "at", "concat", "substring", "charAt", "keys", "values",
@@ -1540,7 +1540,7 @@ try {
 	b.WriteString("const __denied = __personaSite.denied();\n")
 	b.WriteString("if (__denied) { __r.error = \"browser_site_denied: \" + __denied.origin; __r.code = \"browser_site_denied\"; __r.origin = __denied.origin; }\n")
 	b.WriteString("try { __r.url = await page.url(); __r.title = await page.title(); } catch (e) {}\n")
-	if screenshot {
+	if screenshot && !mode.readOnly {
 		b.WriteString("try { await page.screenshot({ path: " + jsString(shot) + " }); } catch (e) {}\n")
 	}
 	b.WriteString("__personaLog(" + jsString(browserMark) + " + __personaStringify(__r));\n")

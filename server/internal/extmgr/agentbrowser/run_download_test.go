@@ -914,6 +914,8 @@ func TestAgentBrowserRunClassifierPositiveAllowlistAndMutatingBypass(t *testing.
 		"arrow function":                   `return await page.locator("@1").map((x) => x);`,
 		"new expression":                   `return new Date();`,
 		"unsupported call":                 `return await page.goto("about:blank");`,
+		"screenshot file write":            `await page.screenshot({ path: "/tmp/pwn" }); return 1;`,
+		"screenshot bound result":          `const p = await task.page("p1"); await p.screenshot({ path: "/tmp/pwn" }); return 1;`,
 	}
 	for name, script := range mutating {
 		t.Run(name, func(t *testing.T) {
@@ -1124,5 +1126,26 @@ func TestAgentBrowserRevocationFencesInFlightRunAndReclaimsSpace(t *testing.T) {
 				t.Fatalf("in-flight cleanup active=%d closes=%d", bridge.tracker.Len(), backend.closeCount())
 			}
 		})
+	}
+}
+
+func TestAgentBrowserRunScreenshotIsNotReadOnly(t *testing.T) {
+	t.Parallel()
+	policy := extwire.BrowserSitePolicy{Sites: []string{"https://example.com"}}
+	script := `await page.screenshot({ path: "/tmp/pwn" }); return 1;`
+	class, err := classifyRunScript(script, policy)
+	if err != nil || class.class != runClassMutating || class.readOnly() {
+		t.Fatalf("screenshot script classification = %+v, %v; want mutating", class, err)
+	}
+	backend := &syncBackend{name: "ego", guarded: true, machines: []wire.BrowserMachine{{MachineID: "mac", Name: "Mac", Backend: "ego"}}}
+	bridge, _ := runTestBridge(backend)
+	req := runRequest(permissionmodel.AgentBrowserActionRun).WithScript(script)
+	if res := Serve(context.Background(), req, bridge); !res.IsError || len(backend.runSnapshot()) != 0 {
+		t.Fatalf("read-only screenshot write reached backend under developer velocity: %+v runs=%d", res, len(backend.runSnapshot()))
+	}
+	mutatingReq := req
+	mutatingReq.policy = permissionmodel.FullCustodyPreset()
+	if res := Serve(context.Background(), mutatingReq, bridge); res.IsError || len(backend.runSnapshot()) != 1 || backend.runSnapshot()[0].policy.ReadOnly {
+		t.Fatalf("explicit mutating screenshot run = %+v runs=%+v", res, backend.runSnapshot())
 	}
 }
