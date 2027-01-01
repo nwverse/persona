@@ -366,6 +366,32 @@ class DiffParsingAndAnchoringTests(unittest.TestCase):
         )
         self.assertIsNone(ai_review.anchor_finding_to_diff(outside, added_lines, hunk_right))
 
+        # Cross-hunk range (lines 12..25 where 16..19 are absent) must NOT span across the hunk gap.
+        two_hunk_added = {"server/app.py": {12, 22, 23}}
+        two_hunk_valid = {"server/app.py": {11, 12, 13, 21, 22, 23, 24}}
+        cross_hunk = ai_review.NormalizedFinding(
+            fingerprint="f5",
+            fp_hash="55555555555555555555",
+            title="[P1] Cross hunk",
+            body="Body",
+            severity="P1",
+            priority=1,
+            confidence_score=0.9,
+            path="server/app.py",
+            start_line=12,
+            end_line=23,
+        )
+        self.assertEqual(
+            ai_review.anchor_finding_to_diff(cross_hunk, two_hunk_added, two_hunk_valid),
+            {
+                "path": "server/app.py",
+                "start_line": 22,
+                "start_side": "RIGHT",
+                "line": 23,
+                "side": "RIGHT",
+            },
+        )
+
 
 class JsonExtractionAndNormalizationTests(unittest.TestCase):
     def test_extract_json_handles_strict_fenced_and_wrapped_prose(self):
@@ -738,8 +764,9 @@ class EndToEndDriverFlowTests(unittest.TestCase):
         self.assertNotIn(cfg.ark_api_key, check_summary)
         self.assertNotIn(gh.token, check_summary)
 
-    def test_out_of_diff_p1_cannot_block_and_clean_rerun_dismisses_stale_change_request(self):
-        # An out-of-diff P1 finding must be discarded before blocking; existing bot CHANGES_REQUESTED is dismissed.
+    def test_out_of_diff_p1_fails_closed_without_clearing_stale_change_request(self):
+        # An out-of-diff P1 finding must neither block with REQUEST_CHANGES nor falsely pass /
+        # dismiss an existing bot CHANGES_REQUESTED review (REVIEW.md:14-15 fail-closed).
         agent_json = json.dumps(
             {
                 "summary": "Only an out-of-diff location was returned.",
@@ -771,11 +798,37 @@ class EndToEndDriverFlowTests(unittest.TestCase):
             gh_factory=lambda *a, **kw: gh,
             ark_factory=lambda *a, **kw: ark,
         )
-        self.assertEqual(outcome["conclusion"], "success")
+        self.assertEqual(outcome["conclusion"], "neutral")
         self.assertEqual(outcome["findings_total"], 0)
         self.assertEqual(outcome["discarded_unanchored"], 1)
-        self.assertEqual(outcome["dismissed_reviews"], 1)
+        self.assertEqual(outcome["dismissed_reviews"], 0)
         self.assertEqual(len(gh.created_reviews), 0)
+        self.assertEqual(gh.dismissed_reviews, [])
+
+    def test_clean_rerun_dismisses_stale_bot_change_request_only(self):
+        agent_json = json.dumps(
+            {
+                "summary": "All prior findings fixed.",
+                "findings": [],
+                "overall_correctness": "patch is correct",
+                "overall_explanation": "Clean patch.",
+            }
+        )
+        gh = FakeGitHubClient(
+            pr=make_pr(),
+            reviews=[
+                {"id": 701, "state": "CHANGES_REQUESTED", "user": {"login": "personaside-bot[bot]"}},
+                {"id": 702, "state": "CHANGES_REQUESTED", "user": {"login": "human-reviewer"}},
+            ],
+        )
+        ark = FakeArkClient(agent_json)
+        outcome = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh,
+            ark_factory=lambda *a, **kw: ark,
+        )
+        self.assertEqual(outcome["conclusion"], "success")
+        self.assertEqual(outcome["dismissed_reviews"], 1)
         self.assertEqual([r[1] for r in gh.dismissed_reviews], [701])
 
     def test_non_blocking_notes_capped_at_two_per_pr_accounting_for_existing(self):

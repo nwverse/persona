@@ -1109,8 +1109,9 @@ def anchor_finding_to_diff(
     """Return a GitHub PR review comment anchor dict only if the finding overlaps a changed (`+`) line.
 
     Untouched context lines alone are NOT eligible anchors (REVIEW.md S1). When a multi-line range
-    covers at least one changed line, context lines inside the same diff hunk may still serve as
-    valid GitHub comment range endpoints.
+    covers at least one changed line, GitHub requires every line from `start_line` through `line`
+    to lie within a single contiguous diff hunk; if the requested range crosses a hunk boundary,
+    narrow to the single hunk containing the last changed line.
     """
     if not finding.path or finding.start_line is None:
         return None
@@ -1130,7 +1131,8 @@ def anchor_finding_to_diff(
     if start == end:
         return {"path": finding.path, "line": start, "side": "RIGHT"}
 
-    if start in valid_hunk and end in valid_hunk:
+    # Every line in [start, end] must be in valid_hunk so the comment never crosses a hunk gap.
+    if all(line in valid_hunk for line in range(start, end + 1)):
         return {
             "path": finding.path,
             "start_line": start,
@@ -1138,13 +1140,23 @@ def anchor_finding_to_diff(
             "line": end,
             "side": "RIGHT",
         }
-    if len(changed_hits) == 1:
-        return {"path": finding.path, "line": changed_hits[0], "side": "RIGHT"}
+
+    # Narrow to the contiguous hunk slice containing the latest changed line in [start, end].
+    anchor_end = changed_hits[-1]
+    anchor_start = anchor_end
+    while anchor_start - 1 >= start and (anchor_start - 1) in valid_hunk:
+        anchor_start -= 1
+    # Trim leading context lines if we want the tightest changed-line span when the original range
+    # had to be narrowed across a hunk gap.
+    in_hunk_changed = [line for line in changed_hits if anchor_start <= line <= anchor_end]
+    narrow_start, narrow_end = in_hunk_changed[0], in_hunk_changed[-1]
+    if narrow_start == narrow_end:
+        return {"path": finding.path, "line": narrow_end, "side": "RIGHT"}
     return {
         "path": finding.path,
-        "start_line": changed_hits[0],
+        "start_line": narrow_start,
         "start_side": "RIGHT",
-        "line": changed_hits[-1],
+        "line": narrow_end,
         "side": "RIGHT",
     }
 
@@ -1301,6 +1313,8 @@ def render_summary_comment(
 
     if conclusion == "success":
         verdict_badge = "✅ **Pass** — patch looks correct"
+    elif conclusion == "neutral":
+        verdict_badge = "ℹ️ **Inconclusive** — unanchored blocking finding(s) discarded; manual check advised"
     else:
         verdict_badge = "⚠️ **Action Required** — blocking issues found"
 
@@ -1670,20 +1684,23 @@ def publish_review_outputs(
     _, published_nb_fps = count_published_non_blocking_notes(threads)
 
     # Enforce REVIEW.md S1 (changed-line anchoring) and the P2<=2 non-blocking note cap BEFORE
-    # blocking/conclusion decisions so out-of-diff or pre-existing locations can never block a PR.
+    # blocking/conclusion decisions so hallucinated/pre-existing locations never trigger
+    # REQUEST_CHANGES, while also failing closed (neutral check, never clearing prior change
+    # requests) when the model reported unanchored blocking findings (REVIEW.md:14-15).
     eligible_findings, discarded_unanchored = filter_and_cap_findings(
         review.findings,
         added_lines,
         hunk_right_lines,
         already_published_non_blocking_fps=published_nb_fps,
     )
-    had_raw_blocking = any(f.priority in (0, 1) for f in review.findings)
+    unanchored_blocking = [f for f in discarded_unanchored if f.priority in (0, 1)]
     effective_has_blocking = any(f.priority in (0, 1) for f in eligible_findings)
     if effective_has_blocking:
         effective_correctness = "patch is incorrect"
-    elif had_raw_blocking and not effective_has_blocking:
-        # All blocking findings were outside changed diff lines and discarded.
-        effective_correctness = "patch is correct"
+    elif unanchored_blocking:
+        # Unanchored blocking findings are inconsistent review output: do not block with
+        # REQUEST_CHANGES, and do NOT convert to a passing approval or dismiss prior reviews.
+        effective_correctness = "patch is incorrect"
     else:
         effective_correctness = review.overall_correctness
 
@@ -1702,7 +1719,11 @@ def publish_review_outputs(
         unresolved_bot_threads,
         hunk_right_lines=hunk_right_lines,
     )
-    conclusion = decide_check_conclusion(effective_review)
+    if not effective_has_blocking and unanchored_blocking:
+        # Fail closed without falsely passing or blocking on unverified locations.
+        conclusion = "neutral"
+    else:
+        conclusion = decide_check_conclusion(effective_review)
 
     # Only non-blocking unanchored notes that fit within the PR's remaining non-blocking budget are
     # surfaced as informational fallback in Summary; discarded out-of-diff P0/P1 findings never block.
@@ -1714,15 +1735,18 @@ def publish_review_outputs(
     ]
 
     resolved_count = 0
+    # Do not auto-resolve prior open threads when the review itself was inconclusive due to
+    # unanchored blocking findings (fail closed).
+    threads_to_resolve = [] if conclusion == "neutral" else thread_ids_to_resolve
     if not dry_run:
-        for thread_id in thread_ids_to_resolve:
+        for thread_id in threads_to_resolve:
             gh.resolve_review_thread(
                 thread_id,
                 reply_body=f"Auto-resolved: this finding no longer reproduces on `{head_sha[:12]}`.",
             )
             resolved_count += 1
     else:
-        resolved_count = len(thread_ids_to_resolve)
+        resolved_count = len(threads_to_resolve)
 
     summary_body = render_summary_comment(
         effective_review,
@@ -1779,7 +1803,11 @@ def publish_review_outputs(
                         "title": (
                             "No blocking issues found"
                             if conclusion == "success"
-                            else f"Blocking issues found ({len(effective_review.findings)} finding(s))"
+                            else (
+                                "Review inconclusive (unanchored blocking finding discarded)"
+                                if conclusion == "neutral"
+                                else f"Blocking issues found ({len(effective_review.findings)} finding(s))"
+                            )
                         ),
                         "summary": effective_review.summary[:65000],
                         "annotations": annotations,
