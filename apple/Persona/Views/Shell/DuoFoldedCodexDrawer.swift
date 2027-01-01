@@ -231,8 +231,6 @@ struct DuoFoldedCodexRail: View {
                     .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
                     .surface(interactive: true, in: .circle)
                     .overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
-                    .compositingGroup()
-                    .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
                     .contentShape(.circle)
             }
             .buttonStyle(.plain)

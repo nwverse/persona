@@ -2,51 +2,12 @@ package hub
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/managerconf"
 )
-
-// AdminConfig is hub.json's "admin" section. The record and its rules live in hub/httpauth/admin_config.go; the root
-// keeps this alias so every existing construction (AdminConfig{Access: accessLAN, …}) and JSON tag stays identical.
-type AdminConfig = httpauth.AdminConfig
-
-const firstSetupCode = httpauth.FirstSetupCode
-
-const (
-	accessLoopback = httpauth.AccessLoopback
-	accessLAN      = httpauth.AccessLAN
-	accessCIDRs    = httpauth.AccessCIDRs
-	accessAny      = httpauth.AccessAny
-)
-
-func validAccess(s string) bool { return httpauth.ValidAccess(s) }
-
-func parseCIDRs(list []string) ([]netip.Prefix, error) { return httpauth.ParseCIDRs(list) }
-
-func splitList(s string) []string { return httpauth.SplitList(s) }
-
-func adminEnv() *AdminConfig { return httpauth.AdminEnv() }
-
-// jsonObject is hub.json as an edit sees it; the manager's editor is the same one the package uses.
-type jsonObject = httpauth.JSONObject
-
-var (
-	parseJSONObject = managerconf.ParseObject
-	marshalNoEscape = managerconf.MarshalNoEscape
-)
-
-func editHubJSON(dir string, edit func(o *jsonObject) error) error {
-	return httpauth.EditHubJSON(dir, edit)
-}
-
-func readHubJSON(dir string) (*jsonObject, error) { return httpauth.ReadHubJSON(dir) }
 
 // The overview page's restart comparison lives in hub/httpauth; the root supplies the disk and running facts and
 // the live machine-presence checks. The five admin overview/hub/doctor/restart routes are registered there too.
@@ -110,46 +71,4 @@ func (h *Hub) pendingRestart(l i18n.Lang) httpauth.RestartView {
 			},
 		}
 	})
-}
-
-// configuredHubName is hub.json's "name" as the admin UI last set it ("" when unset): hubName reads it through here so
-// a change shows without a restart (h.cfg never changes while the hub runs).
-func (h *Hub) configuredHubName() string {
-	h.admin.mu.Lock()
-	defer h.admin.mu.Unlock()
-	if h.admin.name != nil {
-		return *h.admin.name
-	}
-	return strings.TrimSpace(h.cfg.Name)
-}
-
-// adminReload reads hub.json's "admin" and "name" again: what `personad hub admin access` changed on this machine.
-func (h *Hub) adminReload() error {
-	o, err := readHubJSON(h.cfg.dir)
-	if err != nil {
-		return err
-	}
-	var file AdminConfig
-	if raw, ok := o.Get("admin"); ok {
-		if err := json.Unmarshal(raw, &file); err != nil {
-			return err
-		}
-	}
-	var name string
-	if raw, ok := o.Get("name"); ok {
-		_ = json.Unmarshal(raw, &name)
-	}
-	h.adminInit()
-	h.admin.mu.Lock()
-	name = strings.TrimSpace(name)
-	h.admin.file, h.admin.name, h.admin.env = file, &name, adminEnv()
-	h.admin.mu.Unlock()
-	h.logf("admin: access is now %s", h.adminScope().access)
-	return nil
-}
-
-// adminHubRoutes is the white-box registration seam the admin mux calls; the HTTP mechanics live in hub/httpauth
-// behind Deps.
-func (h *Hub) adminHubRoutes(mux *http.ServeMux) {
-	h.adminCore().RegisterHubRoutes(mux)
 }

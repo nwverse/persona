@@ -68,7 +68,7 @@ func TestClientAdmissionIdentity(t *testing.T) {
 				if p = principalOfPeer(id); p.signed == nil {
 					return "signature lost"
 				}
-				if h.admitClient(w, r, p) != nil {
+				if h.clientAdmission().Admit(w, r, p) != nil {
 					return ""
 				}
 				return errorResponse(t, w)["code"].(string)
@@ -141,7 +141,7 @@ func TestClientAdmissionStandardA2ANeedsNoPersonaHeaders(t *testing.T) {
 		{http.MethodGet, "/api/v1/sessions", true},
 	} {
 		rec := httptest.NewRecorder()
-		got := h.admitClient(rec, httptest.NewRequest(c.m, c.p, nil), who)
+		got := h.clientAdmission().Admit(rec, httptest.NewRequest(c.m, c.p, nil), who)
 		if c.block && (got != nil || rec.Code != http.StatusConflict || errorResponse(t, rec)["code"] != "app_too_old") || !c.block && got == nil {
 			t.Fatalf("%s: admitted=%v code=%d %s", c.p, got != nil, rec.Code, rec.Body)
 		}
@@ -289,7 +289,7 @@ func TestClientAdmissionRecoveryWiring(t *testing.T) {
 	admit := func(method, path string, who principal, hdr http.Header) *http.Request {
 		r := httptest.NewRequest(method, path, nil)
 		r.Header = hdr.Clone()
-		return h.admitClient(httptest.NewRecorder(), r, who)
+		return h.clientAdmission().Admit(httptest.NewRecorder(), r, who)
 	}
 	if admit("POST", "/api/v1/hub/update/check", principal{}, oldHub) == nil {
 		t.Fatal("hub_too_old update check blocked")

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -786,12 +787,18 @@ func (c *Component) refuseModelEdit(ctx context.Context, w http.ResponseWriter, 
 // addPermissionState projects the single server-derived permission and orchestration state on model-config responses.
 func addPermissionState(body map[string]any, sv SettingsView, lang i18n.Lang) {
 	state := sv.PermissionState()
+	if state.PermissionPolicy.Preset == "" {
+		state.PermissionPolicy, state.PermissionMigration = permissions.ProjectLegacyState(
+			sv.permissionTier, sv.defaultPermissionMode, string(state.AssistantPolicy), nil, nil)
+	}
 	body["permission_tier_explicit"] = state.PermissionTierExplicit
 	body["effective_tier"] = state.EffectiveTier
 	body["legacy_mixed"] = state.LegacyMixed
 	body["reconciliation_required"] = state.ReconciliationRequired
 	body["legacy_agent_mode"] = state.LegacyAgentMode
 	body["assistant_policy"] = state.AssistantPolicy
+	body["permission_policy"] = state.PermissionPolicy
+	body["permission_migration"] = state.PermissionMigration
 	if state.ReconciliationRequired {
 		body["permission_tier_migration_hint"] = i18n.T(lang, assistantwire.PermissionTierMigrationHintKey)
 	}

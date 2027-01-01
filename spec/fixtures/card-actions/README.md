@@ -6,7 +6,8 @@ for an Agent's cards, the reply draft and the write-back; `server/internal/assis
 decisions), and the web and iPhone clients can read the same file when they move to these fields.
 
 `cases.json` has `schema_version: 1` and `cases`. Each case has a descriptive `name`, a `description`, an `input`, the
-`expected` card (`PendingCard`: `card_class` and the ordered `actions`, each `{key, disabled?}`; `{}` for no card at
+`expected` card (`PendingCard`: `card_class`, optional `requires_review` and ordered `actions`, each
+`{key, disabled?, target?}`; `{}` for no card at
 all), `today`, what each client did before it read `card`, and, where they differed, `decided`: the behaviour decided
 (`rule`) and what each client changes to follow it (`web`, `ios`; absent when nothing).
 
@@ -18,6 +19,16 @@ all), `today`, what each client did before it read `card`, and, where they diffe
 | `interaction` | `Interaction.card`, written by the card's own JSON | `interaction`: the card as the wire carries it |
 | `reply_draft` | the `message` feed item's `body.card` | nothing: every waiting draft has the same card |
 | `write_back` | the `inbox_suggestion` feed item's `body.card` | nothing: the class only; its buttons are the item's suggestion's `offers.actions` (`spec/fixtures/inbox-offers/suggestions.json`, `later` among them) |
+
+## Native host replay (#52322)
+
+The [shared core](../../../native/app-core/README.md#pending-card-actions-52322), C11, host JNI and both ArkTS host
+paths compare all 33 original inputs in [manifest order](../../../native/app-core/tests/card_actions_manifest.json).
+[Four more cases](leader-and-review.json) cover current and former direction owners, a dismissal expressed in another
+time zone and a read-only permission with `requires_review`. They use the same shape without the historical notes.
+`input.direction_leaders` is an optional list of current leader conversation IDs supplied for a decision replay.
+An absent or null list acts like the plain Go caller without a predicate. Select the first nonblank ID before checking
+membership. A stale explicit direction must not fall through to another conversation.
 
 ## What the actions are
 

@@ -121,6 +121,10 @@ type Registry struct {
 	kick          chan struct{}
 	reconnect     chan struct{} // idle daemon recovery wakes the connection loop, independent of publication
 	lastHomePrune time.Time
+	// prunedHomes retains retired non-legacy homes so stop checks can still verify
+	// read-only disk rollout absence, writer locks, and runtime raw thread mappings.
+	prunedHomes     map[string]time.Time
+	onExternalHomes func([]string)
 	// claimed: server id -> the runtime that claims the instance, which the node keeps no connection to
 	// (codex_instance_claims.go); kept per Node, so a new hub connection logs each claim once more. attach serializes
 	// checking the claims with attaching, so an instance a runtime claims meanwhile is not dialled after the claim
@@ -247,6 +251,58 @@ func (r *Registry) Connect(peer *rpc.Peer, state *record.Store, exec *sessionexe
 }
 func (r *Registry) BindResident(kept *codexask.KeptAnswers, archives *codexask.ArchiveWatch) {
 	r.kept, r.archiveWatch = kept, archives
+}
+func (r *Registry) ObserveExternalHomes(fn func([]string)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onExternalHomes = fn
+	r.mu.Unlock()
+}
+func (r *Registry) KnownExternalHomes() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	legacy := r.config.LegacyHome
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range r.config.Homes {
+		if h != "" && h != legacy && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	for h := range r.prunedHomes {
+		if h != "" && h != legacy && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+func (r *Registry) noteExternalHomes(homes []string) {
+	if r == nil || len(homes) == 0 {
+		return
+	}
+	r.mu.Lock()
+	legacy, cb := r.config.LegacyHome, r.onExternalHomes
+	r.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	var ext []string
+	for _, h := range homes {
+		if h != "" && h != legacy {
+			ext = append(ext, h)
+		}
+	}
+	if len(ext) > 0 {
+		cb(ext)
+	}
 }
 func (r *Registry) Archives() *codexask.ArchiveWatch { return r.archiveWatch }
 func (r *Registry) Exits() *ExitBook                 { return r.exits }

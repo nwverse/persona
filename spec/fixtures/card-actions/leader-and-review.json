@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "supervisor-is-current",
+      "input": {
+        "shape": "decision", "expired": false, "direction_leaders": ["other", "leader"],
+        "facts": {
+          "direction_id": " ", "origin": "other",
+          "supervision": { "state": "needs_user", "supervisor": " leader " },
+          "ask": { "outcome": "decide", "verdict": "Choose", "options": [{ "label": "A" }, { "label": "B" }] }
+        }
+      },
+      "expected": {
+        "card_class": "answer",
+        "actions": [
+          { "key": "later" }, { "key": "dismiss", "disabled": true }, { "key": "ask_in_main" },
+          { "key": "ask_in_direction", "target": "leader" }, { "key": "write_other" }
+        ]
+      }
+    },
+    {
+      "name": "expired-owner-does-not-fall-through",
+      "input": {
+        "shape": "decision", "expired": false, "direction_leaders": ["leader"],
+        "facts": {
+          "direction_id": "previous", "origin": "leader", "decision_review": {},
+          "supervision": { "state": "needs_user", "supervisor": "leader" },
+          "ask": { "outcome": "decide", "verdict": "Choose", "options": [{ "label": "A" }, { "label": "B" }] }
+        }
+      },
+      "expected": {
+        "card_class": "answer",
+        "actions": [{ "key": "later" }, { "key": "dismiss" }, { "key": "ask_in_main" }, { "key": "write_other" }]
+      }
+    },
+    {
+      "name": "dismissal-is-the-same-instant",
+      "input": {
+        "shape": "decision", "expired": false, "direction_leaders": ["leader"],
+        "facts": {
+          "direction_id": "leader",
+          "supervision": { "state": "needs_user", "reviews": [{ "at": "2026-12-01T09:00:00.000000001Z" }] },
+          "decision_review": { "dismissal_id": "round", "review_at": "2026-12-01T10:00:00.000000001+01:00" },
+          "ask": { "outcome": "decide", "verdict": "Choose", "options": [{ "label": "A" }, { "label": "B" }] }
+        }
+      },
+      "expected": {
+        "card_class": "answer",
+        "actions": [{ "key": "later" }, { "key": "dismiss" }, { "key": "write_other" }]
+      }
+    },
+    {
+      "name": "review-required-without-secondary-actions",
+      "input": {
+        "shape": "interaction",
+        "interaction": { "kind": "permission", "delegating": true, "requires_review": true }
+      },
+      "expected": { "card_class": "approve", "requires_review": true }
+    }
+  ]
+}

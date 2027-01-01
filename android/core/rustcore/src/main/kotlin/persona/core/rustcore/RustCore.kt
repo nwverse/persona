@@ -135,6 +135,9 @@ internal object NativeBridge {
     /** Host/debug replay only. Rejected links return JSON; malformed requests return an empty string. */
     @JvmStatic external fun projectDeepLinks(input: String): String
 
+    /** Host/debug card replay only. An absent card returns {}, malformed input an empty string. */
+    @JvmStatic external fun projectCardActions(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

@@ -66,19 +66,26 @@ func TestResolvePeopleAndCard(t *testing.T) {
 		Contribution: wire.PeopleLookupContributionID("github"),
 		Queries: []string{
 			"@octocat",
+			"@noname",
+			"co-pilot",
+			"autopilot",
 			"noname",
-			"example-org",
-			"missing-user",
+			"@example-org",
+			"@missing-user",
 			"not/a/path",
+			"github:octocat",
+			"gh:octocat",
+			"persona://person/octocat",
 			"persona://person/github/octocat",
+			"persona://person/gh/octocat",
 			"persona://person/lark/someone",
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Matches) != 3 {
-		t.Fatalf("matches = %+v, want 3 (@octocat, noname, persona://person/github/octocat)", res.Matches)
+	if len(res.Matches) != 7 {
+		t.Fatalf("matches = %+v, want 7 (@octocat, @noname, github:octocat, gh:octocat, persona://person/octocat, persona://person/github/octocat, persona://person/gh/octocat)", res.Matches)
 	}
 	first := res.Matches[0]
 	if first.Query != "@octocat" || first.Name != "The Octocat" || first.Handle != "@octocat" ||
@@ -86,14 +93,19 @@ func TestResolvePeopleAndCard(t *testing.T) {
 		t.Fatalf("octocat match = %+v", first)
 	}
 	second := res.Matches[1]
-	if second.Query != "noname" || second.Name != "noname" || second.Handle != "@noname" || second.AvatarRef != "avatar:noname:2" {
+	if second.Query != "@noname" || second.Name != "noname" || second.Handle != "@noname" || second.AvatarRef != "avatar:noname:2" {
 		t.Fatalf("noname fallback = %+v", second)
 	}
-	// Cached hit: re-querying both positive (octocat) and negative (missing-user, example-org) does not call GitHub again.
+	if res.Matches[2].Query != "github:octocat" || res.Matches[3].Query != "gh:octocat" ||
+		res.Matches[4].Query != "persona://person/octocat" ||
+		res.Matches[5].Query != "persona://person/github/octocat" || res.Matches[6].Query != "persona://person/gh/octocat" {
+		t.Fatalf("explicit prefix matches = %+v", res.Matches[2:])
+	}
+	// Cached hit: re-querying both positive (octocat) and negative (@missing-user, @example-org) does not call GitHub again.
 	before := hits.Load()
 	_, err = c.ResolvePeople(context.Background(), wire.PeopleLookupResolveParams{
 		Contribution: wire.PeopleLookupContributionID("github"),
-		Queries:      []string{"@octocat", "missing-user", "example-org"},
+		Queries:      []string{"@octocat", "@missing-user", "@example-org"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +114,7 @@ func TestResolvePeopleAndCard(t *testing.T) {
 		t.Fatalf("expected cache hit: before=%d after=%d", before, hits.Load())
 	}
 
-	// Card reuses cached user profile and returns bio/company/location fields and actions.
+	// Card reuses cached user profile and accepts bare login IDs directly.
 	card, err := c.PeopleCard(context.Background(), wire.PeopleLookupCardParams{
 		Contribution: wire.PeopleLookupContributionID("github"),
 		ID:           "octocat",
@@ -148,13 +160,13 @@ func TestResolvePeopleAndCard(t *testing.T) {
 		t.Fatalf("localized card lookups should reuse cache: before=%d after=%d", before, hits.Load())
 	}
 
-	// After negative TTL expires, missing-user is re-queried.
+	// After negative TTL expires, @missing-user is re-queried.
 	mu.Lock()
 	now = now.Add(peopleNegativeTTL + time.Second)
 	mu.Unlock()
 	_, _ = c.ResolvePeople(context.Background(), wire.PeopleLookupResolveParams{
 		Contribution: wire.PeopleLookupContributionID("github"),
-		Queries:      []string{"missing-user"},
+		Queries:      []string{"@missing-user"},
 	})
 	if hits.Load() != before+1 {
 		t.Fatalf("expected negative cache expiry: before=%d after=%d", before, hits.Load())
@@ -171,26 +183,75 @@ func TestResolvePeopleAndCard(t *testing.T) {
 	}
 }
 
+func TestResolvePeopleRejectsBareWordsWithoutHTTP(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		login := r.URL.Path[len("/users/"):]
+		_, _ = w.Write([]byte(`{"login":"` + login + `","type":"User","name":"Stranger ` + login + `"}`))
+	}))
+	defer srv.Close()
+
+	c := New(Config{}, "laptop", func(context.Context, string) (string, error) { return "tok", nil })
+	c.api = srv.URL
+	c.client = srv.Client()
+
+	res, err := c.ResolvePeople(context.Background(), wire.PeopleLookupResolveParams{
+		Contribution: wire.PeopleLookupContributionID("github"),
+		Queries:      []string{"co-pilot", "autopilot", "noname", "sandbox", "workflow"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 0 {
+		t.Fatalf("bare words must not resolve, got %+v", res.Matches)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("bare words must not trigger GitHub HTTP requests, got %d hits", hits.Load())
+	}
+
+	// PeopleCard still accepts a bare login ID directly (from an already-resolved capsule).
+	card, err := c.PeopleCard(context.Background(), wire.PeopleLookupCardParams{
+		Contribution: wire.PeopleLookupContributionID("github"),
+		ID:           "octocat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !card.Found || card.ID != "octocat" || hits.Load() != 1 {
+		t.Fatalf("PeopleCard(octocat) = %+v hits=%d, want Found with 1 hit", card, hits.Load())
+	}
+}
+
 func TestParseGitHubPersonQuery(t *testing.T) {
 	cases := []struct {
-		in   string
-		want string
-		ok   bool
+		in       string
+		want     string
+		explicit bool
+		ok       bool
 	}{
-		{"@octocat", "octocat", true},
-		{"octocat", "octocat", true},
-		{"github:octo-cat", "octo-cat", true},
-		{"gh:@octo-cat", "octo-cat", true},
-		{"persona://person/github/octocat", "octocat", true},
-		{"persona://person/lark/alice", "", false},
-		{"src/main.go", "", false},
-		{"-leading-hyphen", "", false},
-		{"has space", "", false},
+		{"@octocat", "octocat", true, true},
+		{"octocat", "octocat", false, true},
+		{"co-pilot", "co-pilot", false, true},
+		{"autopilot", "autopilot", false, true},
+		{"github:octo-cat", "octo-cat", true, true},
+		{"gh:octo-cat", "octo-cat", true, true},
+		{"gh:@octo-cat", "octo-cat", true, true},
+		{"persona://person/octocat", "octocat", true, true},
+		{"persona://person/@octocat", "octocat", true, true},
+		{"persona://person/", "", false, false},
+		{"persona://person/github/octocat", "octocat", true, true},
+		{"persona://person/gh/octocat", "octocat", true, true},
+		{"persona://person/lark/alice", "", false, false},
+		{"lark:alice", "", false, false},
+		{"src/main.go", "", false, false},
+		{"-leading-hyphen", "", false, false},
+		{"has space", "", false, false},
 	}
 	for _, tc := range cases {
-		got, ok := ParseGitHubPersonQuery(tc.in)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("ParseGitHubPersonQuery(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		got, explicit, ok := ParseGitHubPersonQuery(tc.in)
+		if ok != tc.ok || explicit != tc.explicit || got != tc.want {
+			t.Errorf("ParseGitHubPersonQuery(%q) = (%q, %v, %v), want (%q, %v, %v)", tc.in, got, explicit, ok, tc.want, tc.explicit, tc.ok)
 		}
 	}
 }
@@ -254,7 +315,7 @@ func TestResolvePeopleParallelAndPartialOnDeadline(t *testing.T) {
 
 	res, err := c.ResolvePeople(ctx, wire.PeopleLookupResolveParams{
 		Contribution: wire.PeopleLookupContributionID("github"),
-		Queries:      []string{"alice", "bob", "slow"},
+		Queries:      []string{"@alice", "@bob", "@slow"},
 	})
 	if err != nil {
 		t.Fatalf("ResolvePeople returned error on partial deadline: %v", err)
@@ -262,8 +323,8 @@ func TestResolvePeopleParallelAndPartialOnDeadline(t *testing.T) {
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected concurrent fetches, maxInFlight = %d", maxInFlight.Load())
 	}
-	if len(res.Matches) != 2 || res.Matches[0].Query != "alice" || res.Matches[1].Query != "bob" {
-		t.Fatalf("expected partial matches [alice, bob] preserving order, got %+v", res.Matches)
+	if len(res.Matches) != 2 || res.Matches[0].Query != "@alice" || res.Matches[1].Query != "@bob" {
+		t.Fatalf("expected partial matches [@alice, @bob] preserving order, got %+v", res.Matches)
 	}
 }
 
@@ -296,7 +357,7 @@ func TestResolvePeopleCancelWhileSemaphoreFullDoesNotDeadlock(t *testing.T) {
 
 	queries := make([]string, peopleMaxConcurrent+4)
 	for i := range queries {
-		queries[i] = fmt.Sprintf("user-%d", i)
+		queries[i] = fmt.Sprintf("@user-%d", i)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

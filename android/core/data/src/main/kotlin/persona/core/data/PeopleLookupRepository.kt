@@ -17,11 +17,13 @@ import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupApi
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupFeature
+import persona.core.contracts.api.PeopleLookupPrefix
 import persona.core.contracts.api.PeopleLookupState
 import persona.core.contracts.api.PeopleLookupStore
 import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
 import persona.core.contracts.generated.ExtensionMessagingChatOpened
+import persona.core.domain.PersonRefs
 
 /**
  * Pairing-scoped client batching, TTL cache, and invalidation store for `people_lookup`
@@ -55,6 +57,7 @@ class PeopleLookupRepository(
     private var generation: Long = 0L
     private var stateCache: StateCache? = null
     private var stateFlight: CompletableDeferred<PeopleLookupState>? = null
+    private var knownPrefixes: Set<PeopleLookupPrefix> = emptySet()
     @Volatile private var advertisedFeatures: Set<String> = connection?.lastHello?.features.orEmpty().toSet()
 
     private val _revision = MutableStateFlow(0L)
@@ -131,6 +134,21 @@ class PeopleLookupRepository(
         }
     }
 
+    override fun prefixes(): Set<PeopleLookupPrefix> = synchronized(lock) { knownPrefixes }
+
+    override fun prefetchState() {
+        if (!hasFeature()) return
+        val at = now()
+        val gen: Long
+        synchronized(lock) {
+            val cached = stateCache
+            if (cached != null && at - cached.at < STATE_TTL_MS) return
+            if (stateFlight != null) return
+            gen = generation
+        }
+        scope.launch { ensureAvailable(gen) }
+    }
+
     override fun ask(queries: Collection<String>) {
         if (queries.isEmpty() || !hasFeature()) return
         val at = now()
@@ -188,6 +206,7 @@ class PeopleLookupRepository(
             asking.clear()
             stateCache = null
             stateFlight = null
+            knownPrefixes = emptySet()
         }
         _revision.value = _revision.value + 1L
     }
@@ -231,13 +250,22 @@ class PeopleLookupRepository(
                 return false
             }
             val finishedAt = now()
+            var prefixesChanged = false
             synchronized(lock) {
                 if (stateFlight === flight) stateFlight = null
                 if (gen == generation) {
                     stateCache = StateCache(fetched, finishedAt)
+                    val nextPrefixes = fetched.declaredPrefixes()
+                    if (nextPrefixes != knownPrefixes) {
+                        knownPrefixes = nextPrefixes
+                        prefixesChanged = true
+                    }
                 }
             }
             flight.complete(fetched)
+            if (prefixesChanged) {
+                _revision.value = _revision.value + 1L
+            }
             return fetched.available
         }
         return try {
@@ -272,12 +300,28 @@ class PeopleLookupRepository(
     }
 
     private suspend fun resolveBatch(gen: Long, queries: List<String>) {
+        val supportsSourceless: Boolean
         synchronized(lock) {
             if (gen != generation) return
             asking.addAll(queries)
+            supportsSourceless = stateCache?.value?.supportsSourcelessUri == true
+        }
+        // Rolling-upgrade compatibility (new client -> older hub): older hubs do not rewrite
+        // source-less `persona://person/<id>` URIs before calling pre-upgrade providers, so fall
+        // back to sending the bare `<id>` on the wire and map matches back to the original query key.
+        val wireByOrig = LinkedHashMap<String, String>(queries.size)
+        val wireQueries = ArrayList<String>(queries.size)
+        val wireSeen = HashSet<String>(queries.size)
+        for (q in queries) {
+            val bare = if (!supportsSourceless) PersonRefs.sourcelessPersonaPersonId(q) else null
+            val wq = bare ?: q
+            wireByOrig[q] = wq
+            if (wireSeen.add(wq)) {
+                wireQueries.add(wq)
+            }
         }
         val matched: Map<String, ResolvedPerson>? = try {
-            api.resolve(queries).associateBy { it.query }
+            api.resolve(wireQueries).associateBy { it.query }
         } catch (cancelled: CancellationException) {
             synchronized(lock) { asking.removeAll(queries.toSet()) }
             throw cancelled
@@ -292,7 +336,9 @@ class PeopleLookupRepository(
             if (gen != generation || matched == null) return
             for (q in queries) {
                 val prev = known[q]?.person
-                val next = matched[q]
+                val wq = wireByOrig[q] ?: q
+                val rawHit = matched[wq]
+                val next = rawHit?.let { if (it.query == q) it else it.copy(query = q) }
                 known.remove(q)
                 known[q] = CacheEntry(person = next, at = at)
                 if (prev?.id != next?.id ||

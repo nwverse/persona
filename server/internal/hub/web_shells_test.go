@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
@@ -23,7 +24,7 @@ func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
 		"sw.js":            {Data: []byte(`self.addEventListener("fetch",()=>{});`)},
 		"pake/client.wasm": {Data: []byte("WASM_BYTES")},
 	}
-	builtin := webFrom(t.TempDir(), builtinFS)
+	builtin := testWebApp(t.TempDir(), builtinFS)
 
 	customEnabled := true
 	bundle := extwire.WebShellBundle{
@@ -38,11 +39,11 @@ func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
 		},
 	}
 	bundle.Digest = extension.WebShellDigest(bundle.Files)
-	cached, err := buildCachedWebShell("", "assistant", bundle, extension.WebShellItem{ID: "focus-4layer", Name: "Focus Workspace", Dir: "web"})
+	cached, err := httpauth.BuildCachedWebShell("", "assistant", bundle, extension.WebShellItem{ID: "focus-4layer", Name: "Focus Workspace", Dir: "web"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := webWithShells(builtin, func(_ context.Context, ext, id string) (*cachedWebShell, bool) {
+	h := httpauth.WebWithShells(builtin, gzipWanted, func(_ context.Context, ext, id string) (*httpauth.CachedWebShell, bool) {
 		if customEnabled && ext == "focus-ui" && id == "focus-4layer" {
 			return cached, true
 		}
@@ -76,18 +77,18 @@ func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
 	}
 
 	// 3. Same-origin cookie (both raw "ext/id" and percent-encoded "ext%2Fid") activates the custom shell + headers + /pake/* fallback, while blocking SW registration.
-	shellCookie := &http.Cookie{Name: webShellCookie, Value: "focus-ui/focus-4layer"}
+	shellCookie := &http.Cookie{Name: httpauth.WebShellCookie, Value: "focus-ui/focus-4layer"}
 	for _, cookieVal := range []string{"focus-ui/focus-4layer", "focus-ui%2Ffocus-4layer"} {
 		req := httptest.NewRequest("GET", "/agents/123?safe_ui=0", nil)
-		req.AddCookie(&http.Cookie{Name: webShellCookie, Value: cookieVal})
+		req.AddCookie(&http.Cookie{Name: httpauth.WebShellCookie, Value: cookieVal})
 		req.Header.Set("X-Forwarded-Prefix", "/persona")
 		w = httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "CUSTOM_FOCUS") || !strings.Contains(w.Body.String(), `<base href="/persona/" />`) {
 			t.Fatalf("custom shell SPA index for cookie %q: %d %q", cookieVal, w.Code, w.Body.String())
 		}
-		if got := w.Header().Get(webShellHeader); got != "focus-ui/focus-4layer" {
-			t.Fatalf("expected %s header, got %q", webShellHeader, got)
+		if got := w.Header().Get(httpauth.WebShellHeader); got != "focus-ui/focus-4layer" {
+			t.Fatalf("expected %s header, got %q", httpauth.WebShellHeader, got)
 		}
 		if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "private") || !strings.Contains(cc, "no-cache") {
 			t.Fatalf("custom shell Cache-Control must be private no-cache, got %q", cc)
@@ -108,8 +109,8 @@ func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
 	reqAsset.AddCookie(shellCookie)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, reqAsset)
-	if w.Code != http.StatusOK || w.Body.String() != "window.__focus=1;" || w.Header().Get(webShellHeader) != "focus-ui/focus-4layer" {
-		t.Fatalf("custom shell asset: %d %q %q", w.Code, w.Body.String(), w.Header().Get(webShellHeader))
+	if w.Code != http.StatusOK || w.Body.String() != "window.__focus=1;" || w.Header().Get(httpauth.WebShellHeader) != "focus-ui/focus-4layer" {
+		t.Fatalf("custom shell asset: %d %q %q", w.Code, w.Body.String(), w.Header().Get(httpauth.WebShellHeader))
 	}
 	if cc := w.Header().Get("Cache-Control"); cc != "private, no-cache" || w.Header().Get("ETag") == "" {
 		t.Fatalf("custom shell assets must revalidate via ETag across upgrades, got Cache-Control=%q ETag=%q", cc, w.Header().Get("ETag"))
@@ -163,7 +164,7 @@ func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
 		t.Fatalf("escape hatch should clear cache only, got %q", csd)
 	}
 	escCookies := w.Result().Cookies()
-	if len(escCookies) != 1 || escCookies[0].Name != webShellCookie || escCookies[0].MaxAge >= 0 {
+	if len(escCookies) != 1 || escCookies[0].Name != httpauth.WebShellCookie || escCookies[0].MaxAge >= 0 {
 		t.Fatalf("escape hatch should expire cookie, got %+v", escCookies)
 	}
 
@@ -190,20 +191,20 @@ func TestWebShellServingSecurityAndEscapeHatch(t *testing.T) {
 }
 
 func TestWebShellSafeUI(t *testing.T) {
-	builtin := webFrom(t.TempDir(), fstest.MapFS{
+	builtin := testWebApp(t.TempDir(), fstest.MapFS{
 		"index.html": {Data: []byte(`<html><base href="/" />BUILTIN</html>`)},
 	})
-	h := webWithShells(builtin, func(context.Context, string, string) (*cachedWebShell, bool) {
+	h := httpauth.WebWithShells(builtin, gzipWanted, func(context.Context, string, string) (*httpauth.CachedWebShell, bool) {
 		t.Fatal("safe UI consulted the custom shell")
 		return nil, false
 	})
 	serve := func(target string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", "https://example.test"+target, nil)
-		r.AddCookie(&http.Cookie{Name: webShellHostCookie, Value: "focus-ui/focus-4layer"})
+		r.AddCookie(&http.Cookie{Name: httpauth.WebShellHostCookie, Value: "focus-ui/focus-4layer"})
 		r.Header.Set("X-Forwarded-Prefix", "/persona")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Header().Get(webShellHeader) != "" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Clear-Site-Data") != `"cache"` {
+		if w.Header().Get(httpauth.WebShellHeader) != "" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Clear-Site-Data") != `"cache"` {
 			t.Fatalf("expected an uncacheable built-in response clearing only caches, got %v", w.Header())
 		}
 		cookies := w.Result().Cookies()
@@ -213,11 +214,11 @@ func TestWebShellSafeUI(t *testing.T) {
 				t.Fatalf("expected only expired secure host-only shell cookies, got %+v", cookies)
 			}
 			switch {
-			case ck.Name == webShellHostCookie && ck.Path == "/":
+			case ck.Name == httpauth.WebShellHostCookie && ck.Path == "/":
 				sawHost = true
-			case ck.Name == webShellCookie && ck.Path == "/persona/":
+			case ck.Name == httpauth.WebShellCookie && ck.Path == "/persona/":
 				sawLegacyScoped = true
-			case ck.Name == webShellCookie && ck.Path == "/":
+			case ck.Name == httpauth.WebShellCookie && ck.Path == "/":
 				sawLegacyRoot = true
 			default:
 				t.Fatalf("unexpected cookie in safe UI reset: %+v", ck)
@@ -265,11 +266,11 @@ func TestWebShellMultiManagerPrecedenceAndDedup(t *testing.T) {
 	})
 
 	// 1. Serving resolution: shared-ext/main resolves to default manager m-beta; alpha-only/solo resolves to m-alpha.
-	mgr, ref, _, ok := h.resolveWebShellRef(context.Background(), "shared-ext", "main")
+	mgr, ref, _, ok := h.webShells().ResolveWebShellRef(context.Background(), "shared-ext", "main")
 	if !ok || mgr != "m-beta" || ref.Version != "2.0.0" {
 		t.Fatalf("shared shell should resolve to default manager m-beta, got ok=%v mgr=%q ver=%q", ok, mgr, ref.Version)
 	}
-	mgr, ref, _, ok = h.resolveWebShellRef(context.Background(), "alpha-only", "solo")
+	mgr, ref, _, ok = h.webShells().ResolveWebShellRef(context.Background(), "alpha-only", "solo")
 	if !ok || mgr != "m-alpha" || ref.Digest != "d-solo" {
 		t.Fatalf("non-default shell should resolve to m-alpha, got ok=%v mgr=%q digest=%q", ok, mgr, ref.Digest)
 	}
@@ -308,7 +309,7 @@ func TestWebShellMultiManagerPrecedenceAndDedup(t *testing.T) {
 
 	// 3. When default manager m-beta is offline (fetch error) and uncached, serving falls through to online m-alpha
 	// (matching mergeList skipping 503 managers).
-	shell, ok := h.findWebShellWithFetch(context.Background(), "shared-ext", "main", func(_ context.Context, mgrID string) (extwire.WebShellBundle, error) {
+	shell, ok := h.webShells().FindWebShellWithFetch(context.Background(), "shared-ext", "main", func(_ context.Context, mgrID string) (extwire.WebShellBundle, error) {
 		if mgrID == "m-beta" {
 			return extwire.WebShellBundle{}, errors.New("assistant_offline")
 		}
@@ -323,7 +324,7 @@ func TestWebShellMultiManagerPrecedenceAndDedup(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected offline default manager to fall through to online m-alpha, got ok=%v", ok)
 	}
-	index, err := fs.ReadFile(shell.fs, "index.html")
+	index, err := fs.ReadFile(shell, "index.html")
 	if err != nil || !strings.Contains(string(index), "ALPHA_FALLBACK") {
 		t.Fatalf("expected m-alpha's index, got %q (%v)", index, err)
 	}

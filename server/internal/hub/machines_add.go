@@ -10,11 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -108,20 +111,20 @@ func (h *Hub) PrepareMachineAdd(mc *MachineConfig) error {
 
 // StageMachine writes the hub.json fallback when no online keeper accepts the entry.
 func (h *Hub) StageMachine(mc *MachineConfig, by string, exists bool) error {
-	err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-		list, err := machineEntries(o)
+	err := httpauth.EditHubJSON(h.cfg.dir, func(o *httpauth.JSONObject) error {
+		list, err := httpauth.MachineEntries(o)
 		if err != nil {
 			return err
 		}
 		for _, raw := range list {
-			if machineEntryID(raw) == mc.ID {
+			if httpauth.MachineEntryID(raw) == mc.ID {
 				exists = true
 			}
 		}
 		if exists {
 			return nil
 		}
-		entry, err := marshalNoEscape(*mc)
+		entry, err := managerconf.MarshalNoEscape(*mc)
 		if err != nil {
 			return err
 		}
@@ -169,9 +172,9 @@ func (h *Hub) addTarget(ctx context.Context, id string) error {
 	if id == "" || id == h.devicesOwner() {
 		return nil
 	}
-	m, err := h.managerByID(ctx, id)
+	m, err := h.managerDirectory().ByID(ctx, id)
 	switch {
-	case errors.Is(err, errNoManager):
+	case errors.Is(err, federation.ErrNoManager):
 		return refuseAdd(http.StatusNotFound, "no_manager", i18n.Err("hub-pairing.no_assistant"))
 	case err != nil:
 		return refuseAdd(http.StatusServiceUnavailable, "", err)
@@ -317,7 +320,7 @@ func (h *Hub) computerForScoped(ctx context.Context, machine string, add *machin
 		if h.isMachineRevoked(wireids.MachineID(id), "") {
 			return "", false, refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 		}
-		if !adminMachineID.MatchString(id) {
+		if !httpauth.AdminMachineID.MatchString(id) {
 			return "", false, refuseAdd(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
 		}
 		if mc := h.knownEntry(id); mc != nil {

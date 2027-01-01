@@ -512,6 +512,7 @@ type Params struct {
 	Turns              int    `json:"turns"`
 	LazyImages         bool   `json:"lazy_images"`
 	SkipBackground     bool   `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
+	SummaryOnly        bool   `json:"summary_only,omitempty"`
 	FoldWork           bool   `json:"fold_work"`
 	FoldBackground     bool   `json:"fold_background"`
 	// TimelineMeta opts this answer into source-authoritative display metadata. FoldClasses is an optional
@@ -740,21 +741,33 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	}
 	if method == assistantwire.DeviceAssistantHandoff {
 		if h != nil {
-			fresh := true
-			if listed {
-				fresh = c.Rev > 0 && c.Rev == h.Revision && !s.dirty(searchKey{machine, p.SessionID})
+			fresh := !listed || c.Rev > 0 && c.Rev == h.Revision
+			if listed || p.SummaryOnly {
+				fresh = fresh && !s.dirty(searchKey{machine, p.SessionID})
 			}
-			if fresh {
+			if fresh && p.SummaryOnly && h.SummaryKnown && h.TailSeq != nil {
+				out, err := json.Marshal(historyHandoffAnswer{Summary: h.Summary})
+				return out, true, err
+			}
+			if fresh && !p.SummaryOnly {
 				if out, ok := s.Handoff(ctx, st, h, false, p.SkipBackground); ok {
 					return out, true, nil
 				}
 			}
 			var native json.RawMessage
-			if sourceErr := s.Source(ctx, machine, method, json.RawMessage(raw), &native); sourceErr == nil {
+			sourceErr := s.Source(ctx, machine, method, json.RawMessage(raw), &native)
+			if sourceErr == nil {
 				return native, true, nil
 			}
 			if ctx.Err() != nil {
 				return nil, true, ctx.Err()
+			}
+			if p.SummaryOnly {
+				if !h.SummaryKnown {
+					return nil, true, sourceErr
+				}
+				out, err := json.Marshal(historyHandoffAnswer{Summary: h.Summary, Partial: true})
+				return out, true, err
 			}
 			if out, ok := s.Handoff(ctx, st, h, true, p.SkipBackground); ok {
 				if !fresh || s.MachineOffline(ctx, machine) {
@@ -1279,6 +1292,20 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		answer.MoreAfter = false
 	}
 	return FinalizePage(answer, p), coveragePartial, payloadIncomplete, true
+}
+
+func (c *Component) sourceSummary(ctx context.Context, machine, sid string) (string, error) {
+	read, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var handoff *historyHandoffAnswer
+	params := map[string]any{"session_id": sid, "summary_only": true}
+	if err := c.Source(read, machine, assistantwire.DeviceAssistantHandoff, params, &handoff); err != nil {
+		return "", err
+	}
+	if handoff == nil || handoff.Partial {
+		return "", errors.New("incomplete handoff summary")
+	}
+	return textfmt.ClipHandoffSummaryBytes(handoff.Summary, textfmt.HandoffSummaryMaxBytes), nil
 }
 
 type tailFencedSummaryStore interface {
@@ -2513,10 +2540,7 @@ func (s *Component) syncWithBudget(ctx context.Context, st PageStore, machine st
 			}
 			summaryFailed := false
 			if needSummary {
-				var handoff historyHandoffAnswer
-				cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				err := s.Source(cctx, machine, assistantwire.DeviceAssistantHandoff, map[string]any{"session_id": c.SessionID}, &handoff)
-				cancel()
+				summary, err := s.sourceSummary(ctx, machine, c.SessionID)
 				if err == nil {
 					// The summary is read separately; fence a rewrite between the page and summary reads.
 					cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -2528,7 +2552,7 @@ func (s *Component) syncWithBudget(ctx context.Context, st PageStore, machine st
 					if generation != fresh.History {
 						return outcome, db.ErrConversationHistoryChanged
 					}
-					if err := putHistorySummary(ctx, st, machine, c.SessionID, fresh.History, fresh.Revision, fresh.TailSeq, textfmt.ClipHandoffSummaryBytes(handoff.Summary, textfmt.HandoffSummaryMaxBytes)); err != nil {
+					if err := putHistorySummary(ctx, st, machine, c.SessionID, fresh.History, fresh.Revision, fresh.TailSeq, summary); err != nil {
 						return outcome, err
 					}
 				} else {
