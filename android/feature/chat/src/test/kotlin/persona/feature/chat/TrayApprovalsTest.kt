@@ -39,7 +39,7 @@ class TrayApprovalsTest {
 
     private fun row(id: String, state: String = "needs_you") =
         Session("box", id, title = "Title of $id", state = state, status = if (state == "idle") "idle" else "blocked", manager = "assistant")
-    private val rows = listOf(Session("hub", "main", assistant = true, manager = "assistant"), row("worker"), row("planner"), row("asker"), row("solo"), row("careful"), row("helper", "idle"))
+    private val rows = listOf(Session("hub", "main", assistant = true, manager = "assistant"), row("worker"), row("planner"), row("asker"), row("solo"), row("careful"), row("helper", "idle"), row("aide", "idle"))
     private val todos = listOf("worker", "planner", "asker").map { Todo("task-$it", "Task of $it", origin = "main", agents = listOf(TodoAgent("box", it)), createdAt = at, updatedAt = at) }
 
     private var minute = 0
@@ -102,6 +102,30 @@ class TrayApprovalsTest {
         val (needs, approvals) = tray(emptyMap(), opened = cards.mapTo(HashSet()) { it.id })
         assertTrue("it is there to read", needs.asking.filterIsInstance<NeedsYouEntry.Agent>().all { "Words of" in it.asks.first().toString() })
         assertEquals(listOf("own"), approvals)
+    }
+
+    /** A row offers the card it shows: one that has come in front since takes the row, and the offer of the one behind it is gone. */
+    @Test fun whatComesInFrontTakesTheRowsOffer() {
+        val offered = tray(everyone).second.toSet()
+        fun now(arrived: Interaction) = tray(everyone, pending = cards + arrived).second.toSet()
+        fun older(session: String, kind: String = "permission") = card("older", session, kind).copy(createdAt = "2026-11-10T07:00:00Z")
+        for ((session, first) in listOf("worker" to "task", "planner" to "plan", "solo" to "solo")) {
+            assertEquals("the row has another card to approve", offered - first + "older", now(older(session)))
+            assertEquals("the row has a question to answer", offered - first, now(older(session, "question")))
+            assertEquals("one behind it changes nothing", offered, now(card("newer", session)))
+            assertEquals("nor one its supervisor holds", offered, now(older(session).copy(delegating = true)))
+            assertEquals("nor the same session of another computer", offered, now(older(session).copy(machineId = "attic")))
+        }
+        // A conversation's own cards and those passed up to the owner have a row each.
+        assertEquals(offered + "older", now(older("main")))
+        assertEquals(offered + "older", now(older("helper").copy(foldedUnder = "trip", delegate = Delegate(reason = "Only the owner knows."))))
+    }
+
+    /** Each card by itself: what one tap approves is there to read, though another Agent's card behind it in the row is still closed. */
+    @Test fun aClosedCardBehindItDoesNotCloseTheOneThatIsOffered() {
+        val folded = card("folded", "aide").copy(foldedUnder = "solo")
+        assertEquals(listOf("own", "solo"), tray(heard("solo"), pending = cards + folded).second)
+        assertEquals("opening that one does not offer it", listOf("own"), tray(emptyMap(), opened = setOf("folded"), pending = cards + folded).second)
     }
 
     @Test fun oneThatIsHiddenByNowIsNeitherListedNorApproved() {

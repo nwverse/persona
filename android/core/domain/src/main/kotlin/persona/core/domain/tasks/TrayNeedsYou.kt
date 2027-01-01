@@ -290,7 +290,8 @@ fun trayNeedsYou(
 ): TrayNeedsYou {
     val needs = entries.needsYou
     val asking = needs.filter { (it as? NeedsYouEntry.Task)?.asks?.isNotEmpty() == true || (it as? NeedsYouEntry.Agent)?.asks?.isNotEmpty() == true }
-        .map { if (it is NeedsYouEntry.Agent && it.asks.any(passedUpFrom::withholds)) it.copy(asks = it.asks.map(Interaction::withoutWords)) else it }
+        // each card by itself: one the user has opened keeps its words next to one that is still closed
+        .map { if (it is NeedsYouEntry.Agent) it.copy(asks = it.asks.map { ask -> if (passedUpFrom.withholds(ask)) ask.withoutWords() else ask }) else it }
     val askingKeys = asking.mapTo(HashSet()) { it.key }
     // a passed-up card a task's or an Agent's row already asks is not listed again
     val inRows = asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as? NeedsYouEntry.Agent)?.asks.orEmpty() }.mapTo(HashSet()) { it.id }

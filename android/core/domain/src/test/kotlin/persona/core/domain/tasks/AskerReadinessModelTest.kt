@@ -74,7 +74,7 @@ class AskerReadinessModelTest {
     /** A read that is under way: [row] is the hub's as it was asked. */
     private class Call(val number: Int, val row: Session) { val answer = CompletableDeferred<Session?>() }
 
-    /** The main chat over one hub: "h" passed a card up, "s" is an Agent that asks by itself, "w" one that works for a task. */
+    /** The main chat over one hub: "h" passed a card up, "s" is an Agent that asks by itself, twice, "w" one that works for a task. */
     private inner class Phone(private val test: TestScope, private val group: String?, private val tamper: Tamper?, private val seen: MutableMap<String, Int>) {
         // What is true on the hub.
         private val hidden = HashSet<String>()
@@ -97,9 +97,10 @@ class AskerReadinessModelTest {
 
         private fun row(session: String) = Session("box", session, title = "SECRET", spaceName = "yard", hiddenByDirectory = session in hidden,
             state = if (session == "h") "idle" else "needs_you", status = if (session == "h") "idle" else "blocked")
-        private fun card(session: String) = Interaction("$session${group.orEmpty()}", GroupKeys.machine("box", group), session, sessionTitle = "SECRET",
-            kind = "permission", toolName = "Bash", summary = "SECRET", createdAt = at)
-        val cards = listOf(card("h").copy(foldedUnder = "trip", delegate = Delegate(reason = "SECRET")), card("s"), card("w"))
+        private fun card(session: String, later: Int = 0) = Interaction("$session$later${group.orEmpty()}", GroupKeys.machine("box", group), session, sessionTitle = "SECRET",
+            kind = "permission", toolName = "Bash", summary = "SECRET", createdAt = Instant.parse(at).plusSeconds(later * 60L).toString())
+        /** Those the user may open come first. */
+        val cards = listOf(card("h").copy(foldedUnder = "trip", delegate = Delegate(reason = "SECRET")), card("s"), card("s", later = 1), card("w"))
         private val main = SessionKey(GroupKeys.machine("hub", group), "main")
         private val todo = Todo("t", "Plant the beds", origin = "main", agents = listOf(TodoAgent("box", "w")), createdAt = at, updatedAt = at)
 
@@ -180,7 +181,7 @@ class AskerReadinessModelTest {
                 Op.Away -> away = !away
                 Op.Anew -> { epoch++; revision = 0; log.clear() }
                 Op.Reconnect -> { state.value = ConnectionState.Connecting; test.runCurrent(); state.value = ConnectionState.Online }
-                Op.Open -> opened += cards[pick % 2].id
+                Op.Open -> opened += cards[pick % 3].id
                 Op.Enter -> enter()
                 Op.Restart -> {
                     end()
@@ -240,8 +241,10 @@ class AskerReadinessModelTest {
             val tray = trayNeedsYou("main", assistantEntries("main", "main", listOf(todo), rows, requests, emptyList(), emptyList(), now), requests,
                 emptyList(), groupByOrigin = true, includeSessionlessOwnerCards = true, passedUpFrom = from)
             val there = (tray.own + tray.asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as NeedsYouEntry.Agent).asks }).associateBy { it.id }
-            if (tray.count != there.size) return "${there.size} are listed and ${tray.count} counted"
+            val rowsThere = there.values.distinctBy { it.sessionId }.size
+            if (tray.count != rowsThere) return "$rowsThere rows are listed and ${tray.count} counted"
             if (!cards.map { it.id }.containsAll(there.keys)) return "it lists ${there.keys}, which are not all of this hub"
+            if (expected("s") == Shown.Wordless && cards.count { it.sessionId == "s" && it.id in opened } == 1) note("one of two cards opened")
             for (card in cards) {
                 val session = card.sessionId
                 val task = session == "w"
@@ -317,7 +320,7 @@ class AskerReadinessModelTest {
             fail("seed $seed, $wrong\n$short: ${play(short)}")
         }
         for (what in listOf("h Out", "h Wordless", "h Words", "h opened by hand", "s Out", "s Wordless", "s Words", "s opened by hand", "an older answer after a newer one",
-            "an answer without a row", "a failed read", "a start that knows it was hidden", "a task's card one tap approves", "a task's card to be opened first"))
+            "an answer without a row", "a failed read", "a start that knows it was hidden", "one of two cards opened", "a task's card one tap approves", "a task's card to be opened first"))
             assertTrue("hardly ever: $what, of $seen", (seen[what] ?: 0) >= 10)
     }
 

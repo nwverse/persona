@@ -80,6 +80,8 @@ class AssistantTraysShotsTest {
         val patches = mutableListOf<Pair<String, Boolean?>>()
         var completionGate: CompletableDeferred<Unit>? = null
         var resolveGate: CompletableDeferred<Unit>? = null
+        /** What the hub has more by the time the next answer is taken: the page cannot have drawn it before the batch goes on. */
+        var arriving = emptyList<Interaction>()
         var completionFailure: Throwable? = null
         val sessionRows = MutableStateFlow(listOf(Session(main.machineId, main.sessionId, title = "Persona", assistant = true, status = "done", state = "idle"), running, blocked, unread, manual))
         val sessions = object : SessionsRepository {
@@ -93,7 +95,8 @@ class AssistantTraysShotsTest {
             override suspend fun resolve(id: String, resolution: Resolution) {
                 approvals += id to resolution
                 resolveGate?.await()
-                requests.value = requests.value.filterNot { it.id == id }
+                requests.value = arriving + requests.value.filterNot { it.id == id }
+                arriving = emptyList()
             }
         }
         val inbox = object : AssistantInboxTrays {
@@ -799,6 +802,48 @@ class AssistantTraysShotsTest {
         val _ = fixture.resolveGate!!.complete(Unit); settle()
         assertEquals("the other one is left alone", listOf("permission"), fixture.approvals.map { it.first })
         assertEquals(listOf(byItself), fixture.requests.value)
+    }
+
+    private fun asked(id: String, of: Session, minute: Int, kind: String = "permission") = Interaction(id, machineId = of.machineId, sessionId = of.sessionId, kind = kind,
+        toolName = "Bash".takeIf { kind == "permission" }, summary = "Words of $id", createdAt = Instant.parse("2026-11-01T09:00:00Z").plusSeconds(minute * 60L).toString())
+
+    /** The page with a card each of two tasks and of an Agent by itself, and Approve all tapped once: [arriving] comes in while the first one is sent. */
+    private fun approveAllWhile(arriving: List<Interaction>) = Fixture().apply {
+        sessionRows.value = sessionRows.value.map { if (it.key == manual.key) it.copy(state = "needs_you", status = "blocked") else it }
+        requests.value = listOf(asked("of-a-task", running, 10), asked("by-itself", manual, 20), asked("of-another-task", blocked, 30))
+        drafts.value = emptyList()
+        this.arriving = arriving
+        rule.mainClock.autoAdvance = false
+        rule.setContent { PersonaTheme(reduceMotion = true) {
+            ChatScreen(main, chats, sender, interactions, sessions, {},
+                chrome = ChatChromeBindings(tasks = tasks), renderStyle = ChatRenderStyle.Assistant, showTopBar = false)
+        } }
+        settle()
+        rule.onNodeWithTag("assistant-entry-needs").performClick(); settle()
+        rule.onNodeWithTag("assistant-approve-all").performClick(); settle()
+    }
+
+    /** An older card takes the row in the middle of a batch: neither the one that was tapped for goes any more, nor the new one unseen. */
+    @Test fun aBatchLeavesOutACardThatIsNoLongerTheFirstOfItsRow() {
+        val fixture = approveAllWhile(listOf(asked("older", manual, 5), asked("older-question", blocked, 6, "question")))
+        assertEquals(listOf("of-a-task"), fixture.approvals.map { it.first })
+        assertEquals(setOf("older", "older-question", "by-itself", "of-another-task"), fixture.requests.value.map { it.id }.toSet())
+        for (id in listOf("older", "older-question")) rule.onNodeWithTag("assistant-decision-$id").performScrollTo().assertIsDisplayed()
+        for (id in listOf("by-itself", "of-another-task")) rule.onNodeWithTag("assistant-decision-$id").assertDoesNotExist()
+        // The next tap is for what the rows show now; what waits behind has its turn after that, and nothing goes twice.
+        rule.onNodeWithTag("assistant-approve-all").performClick(); settle()
+        assertEquals(listOf("of-a-task", "older"), fixture.approvals.map { it.first })
+        rule.onNodeWithTag("assistant-approve-all").performClick(); settle()
+        assertEquals(listOf("of-a-task", "older", "by-itself"), fixture.approvals.map { it.first })
+        assertEquals(setOf("older-question", "of-another-task"), fixture.requests.value.map { it.id }.toSet())
+    }
+
+    /** Only what comes in front holds a card back: not one behind it, one its supervisor holds, or one of the same ids in another group or on another computer. */
+    @Test fun aBatchGoesOnPastCardsThatDoNotTakeARow() {
+        val fixture = approveAllWhile(listOf(asked("newer", manual, 40), asked("held", manual, 1).copy(delegating = true),
+            asked("other-group", manual, 2).copy(machineId = GroupKeys.machine(manual.machineId, "g0123abcd")), asked("other-computer", manual, 3).copy(machineId = blocked.machineId)))
+        assertEquals(listOf("of-a-task", "by-itself", "of-another-task"), fixture.approvals.map { it.first })
+        assertEquals(setOf("newer", "held", "other-group", "other-computer"), fixture.requests.value.map { it.id }.toSet())
     }
 
     @Test fun aManualAgentRowOpensItsChatAndInProgressKeepsTheTaskBoardAction() {

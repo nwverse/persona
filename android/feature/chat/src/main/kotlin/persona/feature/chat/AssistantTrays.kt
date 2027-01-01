@@ -193,6 +193,21 @@ internal fun trayApprovals(own: List<Interaction>, asking: List<NeedsYouEntry>, 
     }
 }
 
+/**
+ * [trayApprovals] of the rows that [requests] make by now. Approve all asks for them before each card it sends: what the page last drew
+ * can be older, and a card that came in since may be the one its row shows.
+ */
+internal fun AssistantTaskHost.trayApprovalsNow(requests: List<Interaction>, from: PassedUpFrom): List<Pair<Interaction, Resolution>> {
+    val main = tasks.mainConversation.value
+    val later = tasks.later.value
+    val entries = assistantEntries(conversation, main, tasks.todos.value, sessions, requests, tasks.plans.value.values,
+        tasks.feeds.value[conversation].orEmpty().filterNot { it.id in later }, System.currentTimeMillis(),
+        hierarchy = "sessions_hierarchy" in tasks.features?.value.orEmpty())
+    val needs = trayNeedsYou(conversation, entries, requests, emptyList(), groupByOrigin = false,
+        includeSessionlessOwnerCards = main == conversation, passedUpFrom = from)
+    return trayApprovals(needs.own, needs.asking, sessions.associateBy { it.key }, from)
+}
+
 internal data class TrayProgress(val id: String, val title: String, val todo: Todo? = null,
     val plan: TaskPlan? = null, val done: Boolean = false, val blocked: Boolean = false, val cancelled: Boolean = false,
     val text: String? = null, val completed: Int? = null, val total: Int? = null, val at: String? = null, val pr: String? = null,

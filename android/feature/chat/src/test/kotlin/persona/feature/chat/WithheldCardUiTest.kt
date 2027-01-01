@@ -198,6 +198,37 @@ class WithheldCardUiTest {
         rule.onAllNodesWithText("Another conversation").assertCountEquals(0)
     }
 
+    /** Two cards of such an Agent: the one that was opened is there to read, the other is still closed, and neither is approved in one tap. */
+    @Test fun openingOneCardOfAnAgentOpensThatOneAlone() {
+        val solo = Session("box", "solo", title = "Quiet garden", state = "needs_you", status = "blocked", manager = "assistant")
+        val both = listOf("first" to "rm -r seeds", "second" to "rm -r tools").mapIndexed { index, (id, words) ->
+            Interaction(id, "box", "solo", sessionTitle = "Quiet garden", kind = "permission", toolName = "Bash", summary = words, createdAt = "2026-11-10T08:0$index:00Z") }
+        val main = SessionKey("hub", "main")
+        var pending by mutableStateOf(both)
+        var opened by mutableStateOf(setOf("first"))
+        val state = AssistantTrayState().apply { expanded = AssistantTray.NeedsYou }
+        val host = AssistantTaskHost(host().tasks, "main", listOf(solo), { "Computer" }, {}, {}, {}, sheet = mutableStateOf(null))
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background)) {
+                    val from = passedUpFrom(emptySet(), listOf(solo), main, AgentPreferences(), emptyMap(), opened = opened, rowsDecide = false)
+                    AssistantTrays(host, state, trayRequests(main, pending, listOf(solo), emptySet(), "assistant", "assistant", passedUpFrom = from), emptyList(), { 600.dp },
+                        busy = false, enabled = true, onApprove = { error("never by itself") }, onReview = {}, onSend = {}, passedUpFrom = from)
+                }
+            }
+        }
+        fun words(text: String, count: Int) = rule.onAllNodesWithText(text, substring = true).assertCountEquals(count)
+        rule.waitForIdle()
+        words("rm -r seeds", 1); words("Quiet garden", 1); words("rm -r tools", 0); words("Another conversation", 0); words("Approve", 0)
+        shoot("agent-opened")
+        rule.runOnIdle { pending = both.drop(1) }
+        rule.waitForIdle()
+        words("Another conversation", 1); words("rm -r tools", 0); words("Quiet garden", 0); words("Approve", 0)
+        rule.runOnIdle { pending = both; opened = setOf("second") }
+        rule.waitForIdle()
+        words("Another conversation", 1); words("rm -r", 0); words("Quiet garden", 0); words("Approve", 0)
+    }
+
     /** A task's card keeps the task's name and its words. Its row and Approve all offer one tap together: once the hub has given its Agent's row. */
     @Test fun aTasksCardIsApprovedInOneTapOnTheHubsWordAlone() {
         val at = Instant.now().minusSeconds(600)
