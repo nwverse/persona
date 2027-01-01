@@ -343,7 +343,7 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 		preUpgrade.AlwaysHonored = &oldHonored
 		_ = st.InsertInteraction(ctx, preUpgrade)
 
-		s.restoreInteractions(ctx)
+		s.RestoreInteractions(ctx)
 		pending := ft.waitPending(1)
 		if pending[0].AlwaysHonored == nil || *pending[0].AlwaysHonored {
 			t.Fatalf("restored pre-upgrade inbox Bash card honored=%v, want false", pending[0].AlwaysHonored)
@@ -550,7 +550,7 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 		AlwaysKeys: []string{"tool:Edit(//tmp/work/**)"},
 	}
 	// Source card under ConfirmOutbound must not record any grant in the store.
-	s.keepAlways(legacyWaiting, proto.Resolution{Allow: &yes, Always: true})
+	s.KeepAlways(legacyWaiting, proto.Resolution{Allow: &yes, Always: true})
 	if _, ok := s.alwaysAllowed(ctx, nonSpaceSibling); ok {
 		t.Fatal("keepAlways persisted a grant from a ConfirmOutbound source card")
 	}
@@ -562,7 +562,7 @@ func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	t.Cleanup(func() { s.FinishInteraction(legacyWaiting.ID) })
 
 	// Trigger keepAlways from a non-space sibling card with the same session & key.
-	s.keepAlways(nonSpaceSibling, proto.Resolution{Allow: &yes, Always: true})
+	s.KeepAlways(nonSpaceSibling, proto.Resolution{Allow: &yes, Always: true})
 	select {
 	case <-waiting.Resolved():
 		t.Fatal("keepAlways woke a waiting ConfirmOutbound legacy card")

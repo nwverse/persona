@@ -132,21 +132,21 @@ func (s *Service) routeParkWatchCard(ix proto.Interaction) bool {
 	shown, routed := s.fleet.cards.RouteReview(ix, cardbook.NewReview("", home, to).For(askHoldFor, 2*superviseTick), now)
 	switch routed {
 	case cardbook.RouteNoTime:
-		s.show(shown)
+		s.ShowCard(shown)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": cardParkWatchApproval, "to": to})
 		return true
 	case cardbook.RouteAttached:
 	default:
 		return true // a stale announcement never becomes owner work
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	msg := routedCardRelay(ix, cardParkWatchApproval, now, prompts.RoutedCard{Language: string(s.lang(ctx))})
 	if _, err := s.queueRelayDurable(to, msg); err != nil {
 		// The reviewer cannot be told: the card is the owner's in the app, never silently lost.
 		if back, ok := s.fleet.cards.UnrouteUnsent(ix.ID, now); ok {
 			shown = back
 		}
-		s.show(shown)
+		s.ShowCard(shown)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
 		return true
 	}

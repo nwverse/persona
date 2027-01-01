@@ -7,17 +7,20 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 )
 
-// pluginBuiltins is the node-root half of the plugin program owner: the in-process built-in programs and the
-// process-level macOS privacy attribution. The only per-connection operation it holds is the LCU caller, which
-// is nil until a hub connection exists, exactly as before.
+// pluginBuiltins is the node-root half of the plugin program owner: built-in programs and macOS privacy attribution.
 type pluginBuiltins struct {
-	lcu lcuCaller
+	lcu     lcuCaller
+	cookies func(context.Context, string, string, json.RawMessage) (json.RawMessage, bool, error)
 }
 
 func (b pluginBuiltins) Call(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if b.cookies != nil {
+		if out, ok, err := b.cookies(ctx, id, method, params); ok {
+			return out, err
+		}
+	}
 	return callBuiltin(ctx, id, method, params, b.lcu)
 }
-
 func (pluginBuiltins) Privacy() (string, string) {
 	privacy := nodePrivacyValues()
 	return privacy.via, privacy.program
@@ -30,13 +33,11 @@ func init() {
 			if n.peer != nil {
 				lcu = n.lcuComputerCall
 			}
-			// n.streams is a typed-nil *streams.Mux before a connection carries streams; convert it to a true
-			// nil interface so the host's "no streams" check stays exact.
 			var streams program.Streams
 			if n.streams != nil {
 				streams = n.streams
 			}
-			host := program.Acquire(n.dir, n.logger.Printf, n.peer, pluginBuiltins{lcu: lcu})
+			host := program.Acquire(n.dir, n.logger.Printf, n.peer, pluginBuiltins{lcu: lcu, cookies: n.preview.RemoteCookiesJSONForCall})
 			return host.Handle(ctx, method, raw, streams)
 		})
 	})

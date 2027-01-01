@@ -1,3 +1,5 @@
+import persona.buildlogic.registerDebugUnitTestShotsShards
+
 plugins {
     id("persona.android.library")
     // Its tests expect CoreText in Simplified Chinese (CoreTextFallback).
@@ -46,3 +48,8 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.17")
     testImplementation("androidx.test.ext:junit:1.3.0")
 }
+
+// Complementary, build-cacheable debug unit-test shards for CI (#52100):
+//   - testDebugUnitTestShots: include("**/*Shots*.class") (~29 classes / ~119 tests)
+//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~132 classes / ~905 tests)
+registerDebugUnitTestShotsShards()

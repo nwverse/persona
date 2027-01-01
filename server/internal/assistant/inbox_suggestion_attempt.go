@@ -73,7 +73,7 @@ func (s *Service) confirmSuggestionReply(ctx context.Context, id string, answer 
 		out, err = c.SendAs(ctx, transport)
 	}
 	if chat, since, look := c.Chat(); look && err == nil {
-		facts, peers := s.approvalDurable().QueryConfirmSendFacts(ctx, chat, since)
+		facts, peers := s.Durable().QueryConfirmSendFacts(ctx, chat, since)
 		out, err = c.SentSince(ctx, record.NewSendFacts(facts, peers, s.inbox.TargetKey))
 	}
 	if err != nil {

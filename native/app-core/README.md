@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `sidebar_chats` / `session_search` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `sidebar_chats` / `session_search` / `inbox` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -120,6 +120,7 @@ emulator results never fill the physical-device column.
 | `entries` | [52 Assistant snapshots and 10 tray-only cases](../../spec/fixtures/entries/README.md), plus ownership and time boundaries | Full 52 + 10, debug/test only | Full 52 + 10, independent C11 client | | Full 52 + 10 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873) | No device run |
 | `sidebar_chats` | [39 shared sidebar snapshots](../../spec/fixtures/sidebar-chats/README.md), malformed inputs and 4,704 bounded states | Full 39, debug/test only | Full 39, independent C11 client | | Full 39 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52106) | No device run |
 | `session_search` | [32 shared queries and 2 Web regressions](../../spec/fixtures/session-search/README.md), malformed inputs, activity, title and ordering properties | All 34, debug/test only | All 34, independent C11 client | | All 34 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#51974) | No device run |
+| `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52084) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -259,6 +260,41 @@ Android `release-android` excludes both C and JNI search exports. The Android re
 also disable default features, so the new `session-search` feature and its parser stay out of that variant.
 Host and debug builds enable the feature by default. Use a background thread for these synchronous calls.
 
+## Inbox list and section bar (#52084)
+
+`persona_core::inbox::project_json` takes one `{operation, input}` document. For `inbox_list` add
+`section_titles` alongside `input`, with a heading for each of `action`, `working`, `fyi`, `noise` and `done`.
+The caller scopes the snapshot to one inventory and supplies pending interactions with their search titles.
+The core reads neither a clock nor a localization catalog. It does not change the hub's decisions, the global
+unread badge, or any production Inbox reader.
+
+The [native manifest](tests/inbox_manifest.json) pins the operation and ordered names per file, not globally:
+`old_hub_without_status` occurs in both `status.json` and `bar.json`. Its five test headings come from the
+[Android list strings](../../android/core/designsystem/src/main/res/values-zh/strings_core.xml), not the expected
+objects. Rust, the C11 client, `InboxBindingFixtureTest` and `harmony/tests/core-host/inbox.test.mjs` compare
+all 65 complete [fixture results](../../spec/fixtures/inbox/README.md), including every intermediate search step.
+
+- `inbox_item_state` (2) keeps triage separate from completion. `hub_inbox_order` (3) orders by decreasing
+  update instant. The five `inbox_list` files (26) instead preserve cached order, reordering only the positions
+  with equal, present update instants within each section. Done sorts newest first and waiting cards oldest
+  first. Equal instants use ascending ID (`ties.json`'s `expected`, not `ios_expected`), including numeric offsets.
+- Done takes precedence over a known open status, then the tier. Working never folds. Source compares the
+  account, Group includes bots, and item search covers only title, sender, preview and summary. Both item
+  and interaction search use single-character case comparisons as in Kotlin, without trimming the query.
+  A session mute overrides an explicit allowance, which overrides a space mute. The unfiltered `action_count`
+  excludes cards; the filtered section and bar counts include them.
+- `inbox_bar` (23) keeps the selected option even when empty. Unfiltered day counts can make Done available
+  without a loaded row. All stacks loaded sections and can show Done below a caught-up state.
+  `inbox_bar_landing` (7) uses the item's section. `inbox_bar_search` (4) saves the pre-search choice until
+  clearing the text, even after a manual pick. Entering starts a new visit. The bounded tests also cover
+  section and mute precedence, the empty-state decision table, and two-step search traces.
+
+Run these synchronous projections off the UI thread. Failure returns an empty owned buffer from
+`persona_core_project_inbox`, an empty string from `NativeBridge.projectInbox`, or an error from `coreProjectInbox`.
+Android `release-android` excludes both the C and JNI symbols. The optional HarmonyOS hook returns an empty
+string on rejection, never a fabricated empty list. Host replay uses real Rust in place of the device NAPI module.
+Localized follow-up text, showcase and handoff memory are separate contracts.
+
 ## Single-group sync driver
 
 Mobile adapters can drive one group per runtime without changing the chat `Action` or `Effect` enums. Use
@@ -353,9 +389,9 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
 `persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 52 Assistant
-snapshots and 10 grouped trays, `persona_core_project_sidebar_chats` for the 39 sidebar snapshots,
-`persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
-`persona_core_project_answer` and
+snapshots and 10 grouped trays, `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
+`persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
+snapshots, `persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete
 `{done, tail}` objects, `persona_core_project_stream_repair` (#9241) for 22 fence + 19 marker/boundary + 39
@@ -380,7 +416,7 @@ inputs and the executable stay under the ignored `native/app-core/target/` direc
 
 Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, sidebar chats, session search,
-state and static-turn fixtures through the real JNI
+Inbox, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -655,7 +691,7 @@ The separate `plain_open_fence` host projection (#9563) replays #9515's five exp
 source-derived controls through complete `{text}` objects and wrong-expectation checks, including malformed input and
 non-drawn preservation.
 The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
-`coreProjectEntries`, `coreProjectSidebarChats`, `coreProjectSessionSearch`, `coreProjectAnswer`,
+`coreProjectEntries`, `coreProjectSidebarChats`, `coreProjectSessionSearch`, `coreProjectInbox`, `coreProjectAnswer`,
 `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
@@ -681,7 +717,7 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The entries, sidebar chats and session search hooks have no production consumers.
+The entries, sidebar chats, session search and Inbox hooks have no production consumers.
 
 ## Release hot paths on a Linux host
 

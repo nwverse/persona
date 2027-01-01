@@ -17,7 +17,7 @@ session-search = ["persona-core-domain/session-search"]
 test-support = ["persona-core-runtime/test-support"]
 # Device counters for Debug and the opt-in optimized instrumentation APK, without host test hooks.
 android-attribution = ["persona-core-runtime/android-attribution"]
-# Android Release excludes debug/test JNI projections and the entries, session search and sync replay exports.
+# Android Release excludes debug/test JNI projections and the entries, session search, Inbox and sync replay exports.
 release-android = []
 
 [dependencies]

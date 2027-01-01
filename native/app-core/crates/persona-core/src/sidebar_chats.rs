@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_view_wire::{AgentPhase, AgentReason, AgentView};
 use crate::ids_wire::{MachineID, SessionID};
-use crate::record::Record;
-use crate::state::{AgentState, utc_timestamp};
+use crate::projection_input::{Record, Time};
+use crate::state::AgentState;
 
 // A never-saved setting can be missing in a cached snapshot and null in a live one.
 // Unlike a lossy decoder, this still rejects values of the wrong type.
@@ -74,25 +74,11 @@ struct SavedGroup {
     color: String,
 }
 
-#[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-struct Millis(i128);
-
-impl TryFrom<String> for Millis {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        utc_timestamp(&value)
-            .map(|ns| Self(ns.div_euclid(1_000_000)))
-            .ok_or("invalid sidebar update time")
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct Chat {
     machine_id: MachineID,
     session_id: SessionID,
-    updated_at: Option<Millis>,
+    updated_at: Option<Time>,
     origin: Option<String>,
     assistant: Option<bool>,
     space: Option<String>,
@@ -115,13 +101,13 @@ struct Chat {
     start_error_code: Option<String>,
     turn_error: Option<String>,
     turn_error_kind: Option<String>,
-    turn_error_resets_at: Option<Millis>,
+    turn_error_resets_at: Option<Time>,
     work: Option<Record<Work>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Work {
-    resets_at: Option<Millis>,
+    resets_at: Option<Time>,
 }
 
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]
@@ -333,7 +319,8 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     rows.sort_by_cached_key(|row| {
         (
             rank.get(row.session_id.as_str()).copied().unwrap_or(usize::MAX),
-            Reverse(&row.updated_at),
+            // Unlike session search, the shared sidebar breaks ties at millisecond precision.
+            Reverse(row.updated_at.map(|time| time.0.div_euclid(1_000_000))),
             &row.session_id,
         )
     });
