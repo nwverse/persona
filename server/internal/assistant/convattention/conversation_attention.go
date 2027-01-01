@@ -329,9 +329,16 @@ func (c *Component) Apply(row *proto.Session, mainSession, mainMachine string) {
 	entry, ok := c.conversationAttentionCached(row.MachineID, row.SessionID, row.Rev)
 	unseen := entry.HasVisible && (entry.VisibleAt.IsZero() || !fleetstate.SeenFinishedTurn(entry.VisibleAt, row.SeenAt))
 	if row.UnseenResult {
-		// A nonblocking card can outlive a silent supervision or folded background
-		// round. Wait for the existing revision scan before adding a second mark to its row.
-		row.UnseenResult = ok && !entry.Failed && unseen
+		// A nonblocking card can outlive a silent supervision or folded background round.
+		// Main waits for the revision scan before adding a second mark; tracked non-main
+		// rows fail open on cache miss or failed scan so a real unseen result is never lost.
+		if isMain {
+			row.UnseenResult = ok && !entry.Failed && unseen
+			return
+		}
+		if ok && !entry.Failed && entry.Silent {
+			row.UnseenResult = unseen
+		}
 		return
 	}
 	if !isMain && row.PendingInteractions != 0 {
@@ -352,9 +359,13 @@ func (c *Component) Apply(row *proto.Session, mainSession, mainMachine string) {
 
 // TrackBackgroundSource registers an assistant conversation for on-demand tail scans
 // when a manager-initiated background or supervision turn is sent to it. Ordinary
-// owner-only assistant chats are never tracked and incur zero transcript reads.
+// owner-only assistant chats and owner-protected sends are never tracked and incur
+// zero transcript reads.
 func (c *Component) TrackBackgroundSource(ctx context.Context, machine, session, roundKind string, source *proto.MessageSource) {
 	if machine == "" || session == "" {
+		return
+	}
+	if source != nil && (source.OwnerQuoted || source.OwnerSubscribed) {
 		return
 	}
 	if roundKind == "" && !trackableBackgroundSource(source) {

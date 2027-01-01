@@ -349,8 +349,14 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 			if res != nil && !res.IsError && supervisionFinishVisibility(*res) == "user" {
 				return true
 			}
+			if res == nil || !silentSupervisionFinish(name, *res) {
+				return true
+			}
 		case "interaction_answer":
 			if res != nil && !res.IsError && supervisionFinishVisibility(*res) == "user" {
+				return true
+			}
+			if interactionAnswerRequestsSilentFinish(it, input) && (res == nil || !silentSupervisionFinish(name, *res)) {
 				return true
 			}
 		case "task_review":
@@ -635,7 +641,7 @@ func supervisionFinishVisibility(result proto.Item) string {
 }
 
 func silentSupervisionFinish(toolName string, result proto.Item) bool {
-	if result.IsError || !isSupervisionFinishTool(toolName) {
+	if result.IsError || isIncompleteToolItem(result) || !isSupervisionFinishTool(toolName) {
 		return false
 	}
 	visibility, noop, downgraded, ok := supervisionFinishReceipt(result)

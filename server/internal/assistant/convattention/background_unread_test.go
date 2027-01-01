@@ -94,7 +94,10 @@ func TestAssistantSilentSupervisionAndFoldedBackgroundUnread(t *testing.T) {
 					t.Fatalf("earlier unseen visible reply was hidden: state=%s", unreadEarlier.State)
 				}
 
-				// Pending card + UnseenResult on tracked non-main chat: suppress stale UnseenResult when earlier visible was seen.
+				// Pending card + UnseenResult on tracked non-main chat:
+				// - verified silent scan suppresses stale UnseenResult when earlier visible was seen;
+				// - earlier unseen visible reply keeps UnseenResult true;
+				// - cache miss or failed scan preserves UnseenResult (fail open).
 				withCard := proto.Session{
 					MachineID: "server", SessionID: "leader-1", Assistant: true,
 					Status: proto.StatusDone, State: proto.StateNeedsYou, Rev: 12,
@@ -109,6 +112,21 @@ func TestAssistantSilentSupervisionAndFoldedBackgroundUnread(t *testing.T) {
 				c.Apply(&withCard, "conv-main", "server")
 				if !withCard.UnseenResult || withCard.State != proto.StateNeedsYou {
 					t.Fatalf("pending card hiding earlier unseen reply: unseen=%v state=%s", withCard.UnseenResult, withCard.State)
+				}
+
+				missCard := proto.Session{
+					MachineID: "server", SessionID: "leader-1", Assistant: true,
+					Status: proto.StatusDone, State: proto.StateNeedsYou, Rev: 99,
+					PendingInteractions: 1, SeenAt: visibleAt.Add(time.Second), UnseenResult: true,
+				}
+				c.Apply(&missCard, "conv-main", "server")
+				if !missCard.UnseenResult || missCard.State != proto.StateNeedsYou {
+					t.Fatalf("cache miss cleared UnseenResult on non-main chat: unseen=%v state=%s", missCard.UnseenResult, missCard.State)
+				}
+				c.putConversationAttention(ctx, "server", "leader-1", conversationAttentionEntry{Rev: 99, Failed: true})
+				c.Apply(&missCard, "conv-main", "server")
+				if !missCard.UnseenResult || missCard.State != proto.StateNeedsYou {
+					t.Fatalf("failed scan cleared UnseenResult on non-main chat: unseen=%v state=%s", missCard.UnseenResult, missCard.State)
 				}
 
 				// Later visibility=user / user reply / failure at next revision restores unread.
@@ -195,10 +213,11 @@ func TestAssistantSilentSupervisionAndFoldedBackgroundUnread(t *testing.T) {
 
 	t.Run("ordinary owner-only assistant chats are never tracked and incur zero RPCs", func(t *testing.T) {
 		c, h := newAttentionOn(t, &platformtest.MemStore{})
-		// Owner prompt (nil source) and owner-quoted relay must NOT register tracking.
+		// Owner prompt (nil source) and owner-protected sends must NOT register tracking even when roundKind is non-empty.
 		c.TrackBackgroundSource(ctx, "server", "ordinary-chat", "", nil)
-		c.TrackBackgroundSource(ctx, "server", "ordinary-chat", "", &proto.MessageSource{Kind: proto.SourceConversation, OwnerQuoted: true})
-		c.TrackBackgroundSource(ctx, "server", "ordinary-chat", "", &proto.MessageSource{Kind: proto.SourceNotice, OwnerSubscribed: true})
+		c.TrackBackgroundSource(ctx, "server", "ordinary-chat", proto.SourceConversation, &proto.MessageSource{Kind: proto.SourceConversation, OwnerQuoted: true})
+		c.TrackBackgroundSource(ctx, "server", "ordinary-chat", proto.SourceSupervision, &proto.MessageSource{Kind: proto.SourceSupervision, OwnerQuoted: true})
+		c.TrackBackgroundSource(ctx, "server", "ordinary-chat", proto.SourceNotice, &proto.MessageSource{Kind: proto.SourceNotice, OwnerSubscribed: true})
 
 		row := proto.Session{
 			MachineID: "server", SessionID: "ordinary-chat", Assistant: true,

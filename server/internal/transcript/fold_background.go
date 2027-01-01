@@ -557,14 +557,14 @@ func completedFoldedBackgroundRound(round []proto.Item) bool {
 		return false
 	}
 	// An explicit supervision_finish call without a verified silent disposition (e.g. refused, errored, or malformed
-	// receipt) must fail open rather than being treated as a folded background round. interaction_answer may be called
-	// without finish_silent=true as a normal internal answer, so only an explicit non-silent finish receipt or error
-	// on interaction_answer fails open (errors are already blocked above via HasUnrecoveredToolError / roundBoundaryFacts).
+	// receipt) must fail open rather than being treated as a folded background round. An interaction_answer call that
+	// asks for finish_silent=true (or whose input is incomplete/unparseable) also requires a verified silent receipt;
+	// ordinary non-silent interaction_answer calls fail open on any error or non-silent finish receipt.
 	for _, it := range round {
 		if it.Kind != proto.KindToolUse || it.ToolUseID == "" {
 			continue
 		}
-		name, _ := supervisionToolCall(it)
+		name, input := supervisionToolCall(it)
 		bare := supervisionToolName(name)
 		if !isSupervisionFinishTool(bare) {
 			continue
@@ -577,12 +577,35 @@ func completedFoldedBackgroundRound(round []proto.Item) bool {
 			return false
 		}
 		if bare == "interaction_answer" {
+			if interactionAnswerRequestsSilentFinish(it, input) && !silentSupervisionFinish(name, *res) {
+				return false
+			}
 			if vis, noop, downgraded, ok := supervisionFinishReceipt(*res); ok && (vis != "silent" || noop || downgraded) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// interactionAnswerRequestsSilentFinish reports whether an interaction_answer call requested an atomic silent finish,
+// failing closed (returning true, thus requiring a verified silent receipt) when the call input is incomplete, clipped,
+// or non-JSON.
+func interactionAnswerRequestsSilentFinish(use proto.Item, input json.RawMessage) bool {
+	if isIncompleteToolItem(use) || bytes.Contains(use.ToolInput, clippedJSONField) || bytes.Contains(input, clippedJSONField) {
+		return true
+	}
+	trimmed := bytes.TrimSpace(input)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var args struct {
+		FinishSilent bool `json:"finish_silent"`
+	}
+	if json.Unmarshal(trimmed, &args) != nil {
+		return true
+	}
+	return args.FinishSilent
 }
 
 // lastRoundFailure returns the index of the round's last refusal, interruption or failed reply, or -1. The runtime's own

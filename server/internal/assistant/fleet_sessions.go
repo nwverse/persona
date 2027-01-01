@@ -217,8 +217,9 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	o := fleetinventory.Observe(machine, list, connected, unsure, before, reconnected)
 	s.fleet.cards.RecheckIdle(o, &s.fleet.list)
 	cfg := s.settings(context.Background())
-	mainSession, mainMachine := cfg.Main, cfg.mainRouteMachine()
+	mainSession, mainMachine, startedMatch := cfg.Main, cfg.mainRouteMachine(), s.startedAssistantMatcher(context.Background(), fm)
 	for _, sess := range list {
+		sess.Assistant = sess.Assistant || hasMachine && (fleetIsAssistant(fm, sess) || startedMatch.Matches(&sess))
 		s.conversationAttention().Refresh(sess, mainSession, mainMachine)
 	}
 	if len(list) > 0 && (before.Len() == 0 || reconnected) {

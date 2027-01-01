@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
@@ -186,6 +187,42 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 					closeItem(3),
 				},
 			},
+			{
+				name: "interaction_answer finish_silent with malformed receipt",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Supervise", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+					toolUse(2, "ans", "mcp__persona__interaction_answer", `{"id":"ix1","answer":"yes","finish_silent":true}`),
+					toolRes(3, "ans", `not-json`, false),
+					closeItem(4),
+				},
+			},
+			{
+				name: "interaction_answer finish_silent with empty receipt",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Supervise", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+					toolUse(2, "ans", "mcp__persona__interaction_answer", `{"id":"ix1","answer":"yes","finish_silent":true}`),
+					toolRes(3, "ans", ``, false),
+					closeItem(4),
+				},
+			},
+			{
+				name: "interaction_answer finish_silent with clipped receipt",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Supervise", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+					toolUse(2, "ans", "mcp__persona__interaction_answer", `{"id":"ix1","answer":"yes","finish_silent":true}`),
+					{Seq: 3, TS: t0.Add(3 * time.Second), Role: "user", Kind: proto.KindToolResult, ToolUseID: "ans", Text: `{"visibility":"silent"}`, FullSize: 999},
+					closeItem(4),
+				},
+			},
+			{
+				name: "interaction_answer with clipped input and non-silent receipt",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Supervise", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+					{Seq: 2, TS: t0.Add(2 * time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "ans", ToolName: "mcp__persona__interaction_answer", ToolInput: json.RawMessage(`{"zz_persona_clipped":true}`)},
+					toolRes(3, "ans", `{"answered":true}`, false),
+					closeItem(4),
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -194,6 +231,144 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 					t.Fatalf("%s: vis = %+v, want Silent=false", tc.name, vis)
 				}
 			})
+		}
+	})
+}
+
+// TestSupervisionRoundVisibilitiesBackgroundGateRapid checks the fail-open and
+// FoldWork-equivalence invariants of the background round visibility gate.
+// Recorded failing example covered above: an interaction_answer(finish_silent:true)
+// paired with an empty or malformed tool result previously bypassed supervisionFinishReceipt
+// and classified as Silent=true.
+func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
+	t0 := time.Date(2026, 11, 22, 9, 0, 0, 0, time.UTC)
+	rapid.Check(t, func(rt *rapid.T) {
+		openingKind := rapid.SampledFrom([]string{
+			"owner_plain",
+			"owner_quoted_conv",
+			"owner_subscribed_notice",
+			proto.SourceSupervision,
+			proto.SourceConversation,
+			proto.SourcePatrol,
+			proto.SourceScheduledTask,
+			proto.SourceNotice,
+		}).Draw(rt, "openingKind")
+
+		var opening proto.Item
+		ownerProtected := false
+		switch openingKind {
+		case "owner_plain":
+			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Do this for me"}
+			ownerProtected = true
+		case "owner_quoted_conv":
+			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Owner quoted", Source: &proto.MessageSource{Kind: proto.SourceConversation, OwnerQuoted: true}}
+			ownerProtected = true
+		case "owner_subscribed_notice":
+			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Owner subscribed", Source: &proto.MessageSource{Kind: proto.SourceNotice, OwnerSubscribed: true}}
+			ownerProtected = true
+		case proto.SourcePatrol:
+			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Patrol tick", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "patrol"}}
+		default:
+			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Background input", Source: &proto.MessageSource{Kind: openingKind}}
+		}
+
+		items := []proto.Item{opening}
+		seq := 2
+		add := func(it proto.Item) {
+			it.Seq = seq
+			it.TS = t0.Add(time.Duration(seq) * time.Second)
+			items = append(items, it)
+			seq++
+		}
+
+		// Add 0..4 clean internal tool pairs (enough to trigger FoldWork when >= 2 pairs).
+		cleanPairs := rapid.IntRange(0, 4).Draw(rt, "cleanPairs")
+		for i := range cleanPairs {
+			id := "clean" + string(rune('a'+i))
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: id, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/tmp/x"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: id, Text: "ok"})
+		}
+
+		hazard := rapid.SampledFrom([]string{
+			"none",
+			"formal_reply",
+			"visibility_user",
+			"notify_user_p0",
+			"ask_user",
+			"ask_escalate_owner",
+			"review_non_background",
+			"tool_error",
+			"interrupted",
+			"unverified_interaction_answer_silent",
+			"downgraded_supervision_finish",
+			"settled_internal_review",
+			"verified_silent_finish",
+		}).Draw(rt, "hazard")
+
+		mustFailOpen := ownerProtected
+		switch hazard {
+		case "formal_reply":
+			add(proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Summary for the owner."})
+			mustFailOpen = true
+		case "visibility_user":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__supervision_finish", ToolInput: json.RawMessage(`{"visibility":"user","summary":"Need owner"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"visibility":"user","summary":"Need owner"}`})
+			mustFailOpen = true
+		case "notify_user_p0":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__notify_user", ToolInput: json.RawMessage(`{"push_level":"P0","text":"Urgent"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"sent":true}`})
+			mustFailOpen = true
+		case "ask_user":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__ask_user", ToolInput: json.RawMessage(`{"question":"Confirm?"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"id":"q1"}`})
+			mustFailOpen = true
+		case "ask_escalate_owner":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__ask_escalate", ToolInput: json.RawMessage(`{"question":"Escalate"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"background":false}`})
+			mustFailOpen = true
+		case "review_non_background":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(`{"verdict":"accepted"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"background":false,"message":"accepted"}`})
+			mustFailOpen = true
+		case "tool_error":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"false"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: "exit 1", IsError: true})
+			mustFailOpen = true
+		case "interrupted":
+			add(proto.Item{Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice})
+			mustFailOpen = true
+		case "unverified_interaction_answer_silent":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__interaction_answer", ToolInput: json.RawMessage(`{"id":"ix1","answer":"ok","finish_silent":true}`)})
+			badReceipt := rapid.SampledFrom([]string{"", "not-json", `{"answered":true}`}).Draw(rt, "badReceipt")
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: badReceipt})
+			mustFailOpen = true
+		case "downgraded_supervision_finish":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__supervision_finish", ToolInput: json.RawMessage(`{"visibility":"silent","summary":"Done"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"visibility":"silent","downgraded":true}`})
+			mustFailOpen = true
+		case "settled_internal_review":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(`{"verdict":"accepted"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"background":true,"message":"accepted"}`})
+		case "verified_silent_finish":
+			add(proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "h1", ToolName: "mcp__persona__supervision_finish", ToolInput: json.RawMessage(`{"visibility":"silent","summary":"Done"}`)})
+			add(proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "h1", Text: `{"visibility":"silent","summary":"Done"}`})
+		}
+
+		add(proto.Item{Kind: "turn_duration"})
+
+		rawVis := SupervisionRoundVisibilities(items)
+		foldedVis := SupervisionRoundVisibilities(FoldWork(items))
+		if len(rawVis) != 1 || len(foldedVis) != 1 {
+			rt.Fatalf("expected 1 round: raw=%+v folded=%+v", rawVis, foldedVis)
+		}
+		if mustFailOpen {
+			if rawVis[0].Silent || foldedVis[0].Silent {
+				rt.Fatalf("hazard=%s opening=%s must fail open: raw=%+v folded=%+v", hazard, openingKind, rawVis[0], foldedVis[0])
+			}
+			return
+		}
+		if !rawVis[0].Silent || !foldedVis[0].Silent {
+			rt.Fatalf("clean background round hazard=%s opening=%s must classify silent: raw=%+v folded=%+v", hazard, openingKind, rawVis[0], foldedVis[0])
 		}
 	})
 }
