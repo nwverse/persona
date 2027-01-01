@@ -101,6 +101,8 @@ type recorder struct {
 	step      int
 	text      screenText
 	opaque    bool
+	gap       bool   // some step ended with such a reading
+	missed    bool   // the last full reading skipped components that were gone before it got to them
 	recent    string // the text read last, for a picture kept after a failure
 
 	x, y     float64
@@ -308,7 +310,7 @@ func (r *recorder) onRequest(e event) {
 func blocked(url string) error {
 	if u, err := neturl.Parse(url); err == nil && isLoopback(u.Hostname()) {
 		return fail(exitStep, "local_not_allowed", "网页要打开这台电脑上的地址，脚本里没有写明：%s", showURL(url)).
-			hint("脚本里有外部网站时，本机地址也要写明。确实要录它，就把 %s 加进 allow", u.Host)
+			hint("脚本里有外部网站时，本机地址也要写明。确实要录它，就把 %s 加进 allow", address(u.Host))
 	}
 	return fail(exitStep, "site_not_allowed", "网页要跳到脚本里没写明的网站：%s", showURL(url)).
 		hint("确实要录它，就把域名加进脚本的 allow")
@@ -323,7 +325,7 @@ func clip(s string, n int) string {
 
 func netFailure(text, url string) error {
 	name := strings.TrimPrefix(text, "net::")
-	where := ""
+	where := address("")
 	if url != "" {
 		where = "：" + showURL(url)
 	}
@@ -554,13 +556,18 @@ type domNode struct {
 }
 
 // adoptClosed hands closed shadow roots to the page script, which cannot find them by itself: their text is as visible
-// as any other.
+// as any other. A page may replace its components at any time; one that is gone by now is skipped and noted.
 func (r *recorder) adoptClosed(ctx context.Context, worlds map[string]int) error {
 	var doc struct {
 		Root domNode `json:"root"`
 	}
 	if err := r.b.call(ctx, r.page, "DOM.getDocument", map[string]any{"depth": -1, "pierce": true}, &doc); err != nil {
 		return err
+	}
+	missed := false
+	gone := func(err error) bool { // the browser answered, and its answer is that there is no such node
+		var p *protocolError
+		return errors.As(err, &p)
 	}
 	var walk func(n *domNode, frame string) error
 	walk = func(n *domNode, frame string) error {
@@ -570,11 +577,17 @@ func (r *recorder) adoptClosed(ctx context.Context, worlds map[string]int) error
 					ID string `json:"objectId"`
 				} `json:"object"`
 			}
-			if err := r.b.call(ctx, r.page, "DOM.resolveNode", map[string]any{"backendNodeId": n.Backend, "executionContextId": worlds[frame]}, &o); err != nil {
+			if err := r.b.call(ctx, r.page, "DOM.resolveNode", map[string]any{"backendNodeId": n.Backend, "executionContextId": worlds[frame]}, &o); gone(err) {
+				missed = true
+				return nil
+			} else if err != nil {
 				return err
 			}
 			if err := r.b.call(ctx, r.page, "Runtime.callFunctionOn", map[string]any{"objectId": o.Object.ID,
-				"functionDeclaration": "function () { __dr.adopt(this); }"}, nil); err != nil {
+				"functionDeclaration": "function () { __dr.adopt(this); }"}, nil); gone(err) {
+				missed = true
+				return nil
+			} else if err != nil {
 				return err
 			}
 		}
@@ -592,11 +605,17 @@ func (r *recorder) adoptClosed(ctx context.Context, worlds map[string]int) error
 		}
 		return nil
 	}
-	return walk(&doc.Root, r.mainFrame)
+	if err := walk(&doc.Root, r.mainFrame); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.missed = missed
+	r.mu.Unlock()
+	return nil
 }
 
 // lastPicture is what a failed recording shows, with what the scan says about it. scanned is false when the page no
-// longer answers, so that silence is not taken for a clean picture.
+// longer answers or not all of it could be read, so that silence is not taken for a clean picture.
 func (r *recorder) lastPicture() (jpeg []byte, findings []Finding, scanned bool) {
 	r.mu.Lock()
 	jpeg, step := r.latest, r.step
@@ -614,9 +633,10 @@ func (r *recorder) lastPicture() (jpeg []byte, findings []Finding, scanned bool)
 	if err == nil {
 		r.mu.Lock()
 		text.add(r.recent, step)
+		scanned = !r.missed
 		r.mu.Unlock()
 	}
-	return jpeg, text.findings(), err == nil
+	return jpeg, text.findings(), scanned
 }
 
 func (r *recorder) isLoading() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.loading }
@@ -721,9 +741,18 @@ func (r *recorder) screenshot() []byte {
 // readScreen makes sure every step was scanned at least once: a video nobody could scan is not handed over.
 func (r *recorder) readScreen() error {
 	var err error
-	for range 10 {
+	for try := range 10 {
 		if err = r.sample(r.ctx, true); err == nil {
-			return nil
+			r.mu.Lock()
+			missed := r.missed
+			// A few tries usually find the page at rest. If not, the report says that the scan has a gap.
+			if missed && try >= 2 {
+				r.gap = true
+			}
+			r.mu.Unlock()
+			if !missed || try >= 2 {
+				return nil
+			}
 		}
 		if err := r.pause(.2); err != nil {
 			return err
@@ -882,7 +911,7 @@ func (r *recorder) notFound(sel string, f found, st *Step) error {
 	case f.Disabled:
 		return fail(exitStep, "disabled", "%s元素 %s 还是灰的，点不了", wait, sel)
 	case f.By != "":
-		return fail(exitStep, "covered", "%s元素 %s 被 %s 挡住了，点不到", wait, sel, f.By)
+		return fail(exitStep, "covered", "%s元素 %s 被 %s 挡住了，点不到", wait, sel, quote(f.By, 60))
 	}
 	return fail(exitStep, "unstable", "%s元素 %s 一直在动", wait, sel)
 }

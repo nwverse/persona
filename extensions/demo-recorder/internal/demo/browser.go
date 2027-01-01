@@ -3,6 +3,7 @@ package demo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -109,7 +110,7 @@ func isSnap(p string) bool {
 func pickBrowser(flag string) (browserPath, error) {
 	if flag != "" {
 		if st, err := os.Stat(flag); err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
-			return browserPath{}, fail(exitEnv, "browser_missing", "--browser 指定的程序不存在或不能运行：%s", flag)
+			return browserPath{}, fail(exitEnv, "browser_missing", "--browser 指定的程序不存在或不能运行：%s", filePath(flag))
 		}
 		return browserPath{flag, "指定的"}, nil
 	}
@@ -219,7 +220,7 @@ func launch(ctx context.Context, o launchOptions, onEvent func(event)) (*browser
 		toW.Close()
 		fromR.Close()
 		b.cmd = nil
-		return nil, fail(exitEnv, "browser_failed", "浏览器启动不了：%s：%v", bp.Path, err)
+		return nil, fail(exitEnv, "browser_failed", "浏览器启动不了：%s：%v", filePath(bp.Path), err)
 	}
 	go func() { b.cmd.Wait(); close(b.exited) }()
 	b.conn = newConn(fromR, toW, onEvent)
@@ -273,20 +274,20 @@ const sandboxDoc = "https://chromium.googlesource.com/chromium/src/+/main/docs/s
 
 func launchFailure(bp browserPath, stderr string) error {
 	if m := libRE.FindStringSubmatch(stderr); m != nil {
-		return fail(exitEnv, "browser_libraries", "浏览器 %s 缺系统库 %s，启动不了", bp.Path, m[1]).
+		return fail(exitEnv, "browser_libraries", "浏览器 %s 缺系统库 %s，启动不了", filePath(bp.Path), m[1]).
 			hint("Debian 13 / Ubuntu 24.04 起：sudo apt-get install -y %s（更老的系统把 libasound2t64 换成 libasound2）", debianPackages)
 	}
 	if strings.Contains(stderr, "sandbox") || strings.Contains(stderr, "user namespace") {
 		const trusted = "只录自己信任的网页时，可以加 --no-sandbox 再试"
 		if raw, _ := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); strings.TrimSpace(string(raw)) == "1" && os.Getuid() != 0 {
 			return fail(exitEnv, "browser_sandbox", "这台电脑不让浏览器启用安全沙箱：Ubuntu 23.10 起，系统默认不让没有登记过的程序使用沙箱要的功能").
-				hint("%s。要保留沙箱，请管理员照 Chromium 的说明为 %s 加一条 AppArmor 规则（我们没有实测过）：%s", trusted, bp.Path, sandboxDoc)
+				hint("%s。要保留沙箱，请管理员照 Chromium 的说明为 %s 加一条 AppArmor 规则（我们没有实测过）：%s", trusted, filePath(bp.Path), sandboxDoc)
 		}
 		return fail(exitEnv, "browser_sandbox", "这台电脑不让浏览器启用安全沙箱（常见于 root 用户和容器）").
 			hint("先换成普通用户。%s", trusted)
 	}
 	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	return fail(exitEnv, "browser_failed", "浏览器启动不了：%s\n%s", bp.Path, strings.Join(lines[max(0, len(lines)-3):], "\n"))
+	return fail(exitEnv, "browser_failed", "浏览器启动不了：%s\n%s", filePath(bp.Path), strings.Join(lines[max(0, len(lines)-3):], "\n"))
 }
 
 // close ends the browser and everything it started, then removes the profile and the frames.
@@ -303,12 +304,18 @@ func (b *browser) close() {
 			// The group is ours alone (Setpgid): helpers that outlived the browser go too.
 			syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL)
 			<-b.exited
+			// The first process is gone, but one of the others may still be writing its profile.
+			for i := 0; i < 60 && syscall.Kill(-b.cmd.Process.Pid, 0) == nil; i++ {
+				time.Sleep(50 * time.Millisecond)
+			}
 		}
 		for range 20 {
-			if b.work.remove() == nil {
+			err := b.work.remove()
+			time.Sleep(50 * time.Millisecond)
+			// Looked at again after a moment: a last write can bring the directory back.
+			if _, gone := os.Lstat(b.dir); err == nil && errors.Is(gone, os.ErrNotExist) {
 				return
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
 	})
 }
@@ -317,7 +324,7 @@ func (b *browser) close() {
 func (b *browser) closeError() error {
 	b.close()
 	if _, err := os.Stat(b.dir); err == nil {
-		return fmt.Errorf("临时目录没删干净：%s", b.dir)
+		return fail(exitEnv, "cleanup", "临时目录没删干净：%s", filePath(b.dir))
 	}
 	return nil
 }

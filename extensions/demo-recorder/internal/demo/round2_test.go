@@ -32,7 +32,7 @@ func TestAddressesLeaveSecretsOut(t *testing.T) {
 		"/index.html?key=abcd1234":                         "/index.html",
 		"http://h/" + strings.Repeat("a/", 60) + fakeToken: "http://h/" + strings.Repeat("a/", 45) + "a…",
 	} {
-		if got := showURL(raw); got != want {
+		if got := string(showURL(raw)); got != want {
 			t.Errorf("%s: %s, want %s", raw, got, want)
 		}
 	}

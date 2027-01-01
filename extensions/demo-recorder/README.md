@@ -42,7 +42,7 @@ Ubuntu 23.10 and later keep programs without an AppArmor profile from using what
 
 ## Privacy
 
-- Documents load only from the addresses in `open` and `allow`. A script that names no outside site may also use every loopback address; one that does must name local addresses too, so that an outside page cannot show a local service. Anything else stops the recording before the request is sent. Images, scripts and other resources of an allowed page are not restricted.
+- Documents load only from the addresses in `open` and `allow`. A script that names no outside site may also use every loopback address; one that does must name local addresses too, so that an outside page cannot embed a local page. Anything else stops the recording before the request is sent. Only pages and embedded pages are checked. Images, style sheets and data that scripts read are not, so an outside page may still show local content that way.
 - The text on screen is checked for email addresses, tokens, phone numbers, ID numbers and internal addresses. Matches are listed masked, and addresses in reports and messages leave out the query. Text inside images, background images, canvases and videos is not read: look at the contact sheet.
 - Nothing is uploaded. The profile and the frames are deleted at the end, also after a failure or Ctrl-C. What a killed run leaves is deleted at the next start.
 

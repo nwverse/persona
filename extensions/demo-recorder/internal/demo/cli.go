@@ -180,7 +180,7 @@ func pictureText(p picture) string {
 	}
 	switch {
 	case !p.scanned:
-		text += "网页已经没有回应，这张画面没法扫描，发出去之前请自己看一遍。\n"
+		text += "这张画面没能扫描完整，发出去之前请自己看一遍。\n"
 	case text == "":
 		text = "这张画面能读到的文字里没有扫到敏感内容，图片里的字要自己看。\n"
 	}
@@ -280,10 +280,10 @@ func (c *cli) record(ctx context.Context, path string, o recordOptions) int {
 			continue
 		}
 		if st.IsDir() {
-			return c.fail(fail(exitScript, "exists", "这个名字是一个文件夹：%s", out+e).hint("换个名字"), "")
+			return c.fail(fail(exitScript, "exists", "这个名字是一个文件夹：%s", filePath(out+e)).hint("换个名字"), "")
 		}
 		if !o.force && e != ".failed.jpg" {
-			return c.fail(fail(exitScript, "exists", "文件已经在了：%s", out+e).hint("换个名字，或者加 --force 覆盖"), "")
+			return c.fail(fail(exitScript, "exists", "文件已经在了：%s", filePath(out+e)).hint("换个名字，或者加 --force 覆盖"), "")
 		}
 		if err := os.Remove(out + e); err != nil {
 			return c.fail(fail(exitEnv, "disk", "删不掉旧文件：%v", err), "")
@@ -333,7 +333,7 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	if s.Serve != "" {
 		base, stop, err := serveDir(s.Serve)
 		if err != nil {
-			return nil, nil, fail(exitEnv, "serve_failed", "文件夹 %s 开不起来：%v", s.Serve, err)
+			return nil, nil, fail(exitEnv, "serve_failed", "文件夹 %s 开不起来：%v", filePath(s.Serve), err)
 		}
 		defer stop()
 		r.base = base
@@ -348,7 +348,7 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	}
 	defer func() {
 		if e := r.b.closeError(); e != nil && err == nil {
-			err = fail(exitEnv, "cleanup", "%v", e)
+			err = e
 		}
 	}()
 	if err := r.prepare(); err != nil {
@@ -363,7 +363,7 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 		ext = ".webm"
 	}
 	if _, err := os.Lstat(out + ext); err == nil {
-		return nil, nil, fail(exitScript, "exists", "这个浏览器只能录成 %s，而这个文件已经在了：%s", ext, out+ext).hint("用 -o 换个名字")
+		return nil, nil, fail(exitScript, "exists", "这个浏览器只能录成 %s，而这个文件已经在了：%s", ext, filePath(out+ext)).hint("用 -o 换个名字")
 	}
 	if err := r.preparePage(); err != nil {
 		return nil, nil, err
@@ -401,6 +401,9 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 	if r.opaque {
 		rep.Notes = append(rep.Notes, "画面里有图片、背景图、画布或视频，里面的字扫不到，请看拼图")
 	}
+	if r.gap {
+		rep.Notes = append(rep.Notes, "网页里有组件在不停重建，里面的字可能没有扫全，请看拼图")
+	}
 	if n := lengthNote(rep.Seconds); n != "" {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("视频长 %.0f 秒%s", rep.Seconds, n))
 	}
@@ -416,7 +419,7 @@ func (c *cli) recordTo(ctx context.Context, s *Script, out string, o recordOptio
 		if err := writeFile(f.path, f.data); err != nil {
 			os.Remove(rep.Sheet)
 			os.Remove(rep.Video)
-			return nil, last, fail(exitEnv, "disk", "存不了 %s：%v", f.path, err)
+			return nil, last, fail(exitEnv, "disk", "存不了 %s：%v", filePath(f.path), err)
 		}
 	}
 	return rep, last, nil
@@ -507,7 +510,7 @@ func (c *cli) setup(ctx context.Context, font, yes bool) int {
 
 func (c *cli) sample(dir string) int {
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
-		return c.fail(fail(exitScript, "exists", "文件夹 %s 里已经有东西了", dir).hint("换一个空文件夹"), "")
+		return c.fail(fail(exitScript, "exists", "文件夹 %s 里已经有东西了", filePath(dir)).hint("换一个空文件夹"), "")
 	}
 	err := fs.WalkDir(sampleFS, "sample", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {

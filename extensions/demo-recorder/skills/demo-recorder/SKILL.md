@@ -59,7 +59,7 @@ description: 把网页操作录成一两分钟、带字幕的演示视频（mp4�
 | `"click": "#save"` | 点击，不在窗口里会先滚过去。手机宽时是用手指点 |
 | `"type": "文字", "into": "#name"` | 点进输入框，一个字一个字输入。加 `"clear": true` 先清空 |
 | `"press": "Ctrl+K"` | 按键。可用 `Ctrl`、`Shift`、`Alt`、`Cmd`、`Mod`（Mac 上是 Cmd，其他是 Ctrl） |
-| `"scroll": "#list"` 或 `"scroll": 600` | 滚动到元素，或滚动多少像素（负数向上）。手机宽时是用手指滑 |
+| `"scroll": "#list"` 或 `"scroll": 600` | 滚动到元素，或滚动多少像素（负数向上）。手机宽时，只有写像素数才是用手指滑、画面上有圆点；滚动到元素时是网页自己滑过去。**元素已经在画面里时不会滚动，也不提醒**，字幕别说「往下滚」 |
 | `"wait": "#done"` | 等元素出现；不在画面里，或者被固定的顶栏、底栏盖住，会滚到看得见。结果要等时，用它，不要用 `pause` 猜时间 |
 | `"pause": 3` | 停几秒 |
 
@@ -87,6 +87,10 @@ description: 把网页操作录成一两分钟、带字幕的演示视频（mp4�
 
 - 跳到别的网站：确实要录，才把域名加进 `allow`。登录页、支付页不要录。
 - 提示沙箱问题：Ubuntu 23.10 起，系统默认不让没登记过的程序使用浏览器沙箱要的功能，所以新版 Ubuntu 上几乎都会遇到。只录自己写的网页时，告诉用户原因，同意后加 `--no-sandbox`。要录别的网站，就请管理员照 [Chromium 官方说明](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)为这个浏览器加一条 AppArmor 规则（我们没有实测过）。
+
+## 临时画面
+
+录制中的画面和浏览器资料放在系统的临时目录（Linux 一般是 `/tmp`），最多约 600 MB，录完就删。有些 Linux（比如 Arch、Fedora）的 `/tmp` 占的是内存；内存紧张时换到磁盘上：`TMPDIR=<磁盘上已有的文件夹> demo-recorder record …`，文件夹路径要短。
 
 ## 做不到的
 

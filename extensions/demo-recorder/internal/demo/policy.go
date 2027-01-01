@@ -20,7 +20,7 @@ var hostRE = regexp.MustCompile(`^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5}
 func checkAllowEntry(a string) error {
 	low := strings.ToLower(a)
 	if !hostRE.MatchString(low) || (strings.HasPrefix(low, "*.") && !strings.Contains(low[2:], ".")) {
-		return fail(exitScript, "script_invalid", "allow 里的 %q 不对：只写域名，比如 example.com、example.com:8080 或 *.example.com", a)
+		return fail(exitScript, "script_invalid", "allow 里的 「%s」不对：只写域名，比如 example.com、example.com:8080 或 *.example.com", showURL(a))
 	}
 	return nil
 }

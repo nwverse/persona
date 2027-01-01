@@ -70,10 +70,10 @@ var freeBytes = func(dir string) (int64, error) {
 func needSpace(dir string, need int64, what string) error {
 	free, err := freeBytes(dir)
 	if err != nil {
-		return fail(exitEnv, "disk", "看不了 %s 的剩余空间：%v", dir, err)
+		return fail(exitEnv, "disk", "看不了 %s 的剩余空间：%v", filePath(dir), err)
 	}
 	if free < need {
-		return fail(exitEnv, "disk", "磁盘空间不够：%s要 %d MB，%s 只剩 %d MB", what, need/1e6, dir, free/1e6).hint("先清出一些空间再来")
+		return fail(exitEnv, "disk", "磁盘空间不够：%s要 %d MB，%s 只剩 %d MB", what, need/1e6, filePath(dir), free/1e6).hint("先清出一些空间再来")
 	}
 	return nil
 }

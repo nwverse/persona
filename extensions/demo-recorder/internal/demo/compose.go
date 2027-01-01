@@ -65,7 +65,7 @@ func (r *recorder) setupEncoder(only string) (codecInfo, error) {
 		return codecInfo{}, err
 	}
 	if c == nil {
-		return codecInfo{}, fail(exitEnv, "no_encoder", "这个浏览器不会编码视频：%s（%s）", r.b.path.Path, r.b.version).
+		return codecInfo{}, fail(exitEnv, "no_encoder", "这个浏览器不会编码视频：%s（%s）", filePath(r.b.path.Path), r.b.version).
 			hint("运行 demo-recorder setup --yes 下载一个能用的")
 	}
 	for i, st := range r.s.Steps {

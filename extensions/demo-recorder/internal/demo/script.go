@@ -70,7 +70,7 @@ var sizeRE = regexp.MustCompile(`^(\d{3,4})x(\d{3,4})$`)
 func LoadScript(path string) (*Script, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fail(exitScript, "script_unreadable", "读不了脚本 %s：%v", path, err)
+		return nil, fail(exitScript, "script_unreadable", "读不了脚本 %s：%v", filePath(path), err)
 	}
 	s, err := ParseScript(raw)
 	if err != nil {
@@ -81,7 +81,7 @@ func LoadScript(path string) (*Script, error) {
 			s.Serve = filepath.Join(filepath.Dir(path), s.Serve)
 		}
 		if st, err := os.Stat(s.Serve); err != nil || !st.IsDir() {
-			return nil, fail(exitScript, "serve_missing", "serve 写的文件夹不存在：%s", s.Serve)
+			return nil, fail(exitScript, "serve_missing", "serve 写的文件夹不存在：%s", filePath(s.Serve))
 		}
 	}
 	return s, nil
@@ -119,7 +119,7 @@ func jsonFailure(raw []byte, dec *json.Decoder, err error) error {
 	line := 1 + bytes.Count(raw[:off], []byte("\n"))
 	msg := err.Error()
 	if name, ok := strings.CutPrefix(msg, "json: unknown field "); ok {
-		return fail(exitScript, "script_invalid", "脚本里有不认识的字段 %s（第 %d 行附近）", name, line)
+		return fail(exitScript, "script_invalid", "脚本里有不认识的字段 %s（第 %d 行附近）", quote(name, 60), line)
 	}
 	return fail(exitScript, "script_invalid", "脚本不是合格的 JSON（第 %d 行附近）：%s", line, msg)
 }
@@ -242,7 +242,7 @@ func (st *Step) normalize(s *Script, i int) error {
 	case "open":
 		if strings.HasPrefix(st.Target, "/") && !strings.HasPrefix(st.Target, "//") {
 			if s.Serve == "" {
-				return bad("open 写了 %s，但没有写 serve（要录的文件夹）", st.Target)
+				return bad("open 写了 %s，但没有写 serve（要录的文件夹）", showURL(st.Target))
 			}
 		} else if err := checkOpenURL(st.Target); err != nil {
 			return err
@@ -358,12 +358,12 @@ func stepNote(i int, text string) string { return fmt.Sprintf("第 %d 步：%s",
 
 // Describe names a step in messages and in the report. Nothing that looks private is spelled out.
 func (st *Step) Describe() string {
-	target := redact(st.Target)
+	target := scrub(st.Target)
 	switch st.Kind {
 	case "open":
-		target = showURL(st.Target)
+		target = string(showURL(st.Target))
 	case "type":
-		return "在 " + redact(st.Into) + " 输入文字"
+		return "在 " + scrub(st.Into) + " 输入文字"
 	case "scroll":
 		if st.Target == "" {
 			return fmt.Sprintf("滚动 %.0f 像素", st.ScrollBy)
