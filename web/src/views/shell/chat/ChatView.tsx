@@ -1860,7 +1860,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // its send ended.
   useEffect(() => {
     const waiting = new Set([...pending, ...outbox].map((e) => e.id));
-    const answered = taskFeed.flatMap((it) => frontLaneAnswer(it)?.client_msg_id ?? []).filter((id) => waiting.has(id));
+    const answered = taskFeed.flatMap((it) => { const a = frontLaneAnswer(it); return a && !a.part ? a.client_msg_id : []; }).filter((id) => waiting.has(id));
     if (!answered.length) return;
     for (const id of answered) dropAnswered(mid, sid, id);
     setPending((ps) => ps.filter((p) => !answered.includes(p.id)));

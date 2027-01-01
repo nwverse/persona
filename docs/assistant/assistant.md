@@ -3030,6 +3030,7 @@ switch, both off by default:
 | `answer` | Reading what is there can answer it, and nothing has to be done |
 | `route` | It clearly belongs to one current lead |
 | `steer` | It corrects, narrows or stops what the main conversation is doing |
+| `split` | It holds two unrelated requests, each with one of the outcomes above or `main` |
 | `main` | Everything else, and every doubt: an error, an answer after 2 seconds, an outcome or a lead that does not exist |
 
 - **Who decides.** The built-in module `front-lane` (`server/internal/modules/all/front_lane.go`) through
@@ -3050,7 +3051,7 @@ switch, both off by default:
   that opens with a lead's name goes to that lead.
 - **What is counted.** Only the owner's own messages (not a shared link, another person's words or an automatic message),
   and a retry once. One `front_lane` or `front_lane_shadow` work event each, kept 30 days: what the conversation was
-  doing, the outcome, what decided and the milliseconds. No text, no lead and no message id.
+  doing, the outcome (`split` for two requests), what decided and the milliseconds. No text, no lead and no message id.
 
 ### One message, one responder
 
@@ -3081,6 +3082,24 @@ it for the main conversation. Two things cannot then act on one message, and non
 - **What the main conversation knows.** The owner's next message to it carries what was answered since the last one
   (`assistant/front_lane_told.md`), so it neither answers again nor contradicts it. This starts no turn. A retry carries
   the same again, and a message that did not go in leaves it to the next one.
+
+### Two requests in one message
+
+"Move the download button up, and book the dentist for Friday" belongs in two places. The router may then name the first
+words of the second request and who takes each. The manager cuts the message at those words, so the two requests are always
+the whole message in the owner's own words. Words that are not there exactly once, or that open the message, leave it whole
+for the main conversation, and so does a lead that is not offered.
+
+- **Two claims, written in one transaction.** Part 0 is the main conversation's own request where it has one. A retry or a
+  restarted manager finds both, and a try that decided otherwise adds nothing.
+- **Each goes its own way** as described here: an answer, a hand-over with that request as the quote, or the main
+  conversation. What is left for the main conversation goes to it under the message's own `client_msg_id`, with those words
+  only, and the context in front says what was taken (`front_lane_told.md`).
+- **It stays whole** when neither request can be taken beside the conversation, when both have the same taker, and when the
+  answer to one does not come and the other one is the conversation's.
+- **Receipts** carry `part`. Part 1 without a part 0 means that the message itself goes on. **Send to Persona instead** names
+  the part in `front_lane_back_part`.
+- More than two requests go to the main conversation. A message sent right after one that was split is decided about by itself.
 
 ### A correction
 

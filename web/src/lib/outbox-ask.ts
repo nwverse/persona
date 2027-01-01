@@ -15,9 +15,9 @@ export function sendToSession(mid: string, sid: string, out: { text: string; ima
 }
 
 /** sendToSession, also naming the entry it made: for a place that offers its own retry of it (the overview's Continue). */
-export function queueToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string; frontLaneBack?: string } = {}): { id: string; sent: Promise<boolean> } {
+export function queueToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string; frontLaneBack?: string; frontLaneBackPart?: number } = {}): { id: string; sent: Promise<boolean> } {
   const key = outboxKey(mid, sid);
-  const e: OutboxEntry = { id: uuid(), text: out.text, images: out.images ?? [], at: Date.now(), state: "sending", launcher: opts.launcher, model: opts.model, frontLaneBack: opts.frontLaneBack };
+  const e: OutboxEntry = { id: uuid(), text: out.text, images: out.images ?? [], at: Date.now(), state: "sending", launcher: opts.launcher, model: opts.model, frontLaneBack: opts.frontLaneBack, frontLaneBackPart: opts.frontLaneBackPart };
   const flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0 });
   noteWritten(e.id, e.at);
   write(key, [...list(key), e]);

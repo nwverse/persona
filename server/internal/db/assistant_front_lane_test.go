@@ -19,12 +19,12 @@ func TestFrontLaneClaims(t *testing.T) {
 	claim := func(id, who, said, answer string, at time.Time) FrontLaneClaim {
 		t.Helper()
 		c, err := d.ClaimFrontLane(ctx, FrontLaneClaim{Conversation: "main", ClientMsgID: id, Claim: who, Said: said, Answer: answer, At: at})
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || len(c) != 1 {
+			t.Fatal(c, err)
 		}
-		return c
+		return c[0]
 	}
-	if _, ok, err := d.FrontLaneClaim(ctx, "main", "m1"); ok || err != nil {
+	if _, ok, err := oneFrontLaneClaim(t, d, "main", "m1"); ok || err != nil {
 		t.Fatalf("a message nobody took has a claim (%v)", err)
 	}
 	claim("m1", FrontLaneFront, "q1", "a1", at)
@@ -68,10 +68,10 @@ func TestFrontLaneClaims(t *testing.T) {
 		t.Errorf("told after a send that failed: %v", got)
 	}
 	claim("m6", FrontLaneMain, "", "", at.Add(frontLaneKeep+time.Second))
-	if _, ok, _ := d.FrontLaneClaim(ctx, "main", "m1"); ok {
+	if _, ok, _ := oneFrontLaneClaim(t, d, "main", "m1"); ok {
 		t.Error("an old claim was kept")
 	}
-	if _, ok, _ := d.FrontLaneClaim(ctx, "main", "m3"); !ok {
+	if _, ok, _ := oneFrontLaneClaim(t, d, "main", "m3"); !ok {
 		t.Error("a claim within its time was dropped")
 	}
 	if _, err := d.ClaimFrontLane(ctx, FrontLaneClaim{Conversation: "main", ClientMsgID: "m7", Claim: FrontLaneFront, At: at}); err == nil {
@@ -100,7 +100,7 @@ func TestFrontLaneLeadClaims(t *testing.T) {
 	if _, err := d.ClaimFrontLane(ctx, FrontLaneClaim{Conversation: "main", ClientMsgID: "m3", Claim: FrontLaneLead, Said: "x", At: at}); err == nil {
 		t.Error("a message was handed to no lead")
 	}
-	if c, ok, err := d.FrontLaneClaim(ctx, "main", "m1"); err != nil || !ok || c.Lead != "lead-1" || c.Said != "Move the button" {
+	if c, ok, err := oneFrontLaneClaim(t, d, "main", "m1"); err != nil || !ok || c.Lead != "lead-1" || c.Said != "Move the button" {
 		t.Errorf("the claim = %+v, %v, %v", c, ok, err)
 	}
 	if rows, err := d.FrontLaneTaken(ctx, "main", at, 5); err != nil || len(rows) != 2 {
@@ -118,11 +118,77 @@ func TestFrontLaneLeadClaims(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got, err := d.ReturnFrontLane(ctx, "main", step.id, step.by); err != nil || got != step.want {
+		if got, err := d.ReturnFrontLane(ctx, "main", step.id, 0, step.by); err != nil || got != step.want {
 			t.Errorf("giving %s back as %s = %v, %v, want %v", step.id, step.by, got, err, step.want)
 		}
 	}
-	if c, _, _ := d.FrontLaneClaim(ctx, "main", "m1"); c.Claim != FrontLaneMain || c.Lead != "" || c.Said != "" || c.ToldBy != "m6" {
+	if c, _, _ := oneFrontLaneClaim(t, d, "main", "m1"); c.Claim != FrontLaneMain || c.Lead != "" || c.Said != "" || c.ToldBy != "m6" {
 		t.Errorf("the claim given back = %+v", c)
 	}
+}
+
+// The requests in one message are claimed together, and each goes its own way after that.
+func TestFrontLaneSplitClaims(t *testing.T) {
+	ctx := t.Context()
+	d, err := Open(ctx, migratedDatabase(t, ManagerSet), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	at := time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
+	split := func(id string, second FrontLaneClaim) []FrontLaneClaim {
+		first := FrontLaneClaim{Claim: FrontLaneMain, Said: "book the dentist"}
+		second.Part = 1
+		for _, c := range []*FrontLaneClaim{&first, &second} {
+			c.Conversation, c.ClientMsgID, c.At = "main", id, at
+		}
+		return []FrontLaneClaim{first, second}
+	}
+	lead := FrontLaneClaim{Claim: FrontLaneLead, Said: "Move the button", Lead: "lead-1"}
+	parts := split("m1", lead)
+	if got, err := d.ClaimFrontLane(ctx, parts...); err != nil || !slices.Equal(got, parts) {
+		t.Fatalf("claimed %+v, %v", got, err)
+	}
+	// A try that decided otherwise finds both, and adds nothing.
+	whole := FrontLaneClaim{Conversation: "main", ClientMsgID: "m1", Claim: FrontLaneMain, At: at.Add(time.Second)}
+	for _, again := range [][]FrontLaneClaim{{whole}, split("m1", FrontLaneClaim{Claim: FrontLaneLead, Said: "x", Lead: "lead-2"})} {
+		if got, err := d.ClaimFrontLane(ctx, again...); err != nil || len(got) != 2 || got[0].Said != "book the dentist" || got[1].Lead != "lead-1" {
+			t.Errorf("a second try finds %+v, %v", got, err)
+		}
+	}
+	whole.ClientMsgID = "m2"
+	if _, err := d.ClaimFrontLane(ctx, whole); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.ClaimFrontLane(ctx, split("m2", lead)...); err != nil || len(got) != 1 {
+		t.Errorf("a message that was whole is now %+v, %v", got, err)
+	}
+	// Both or none: the second one cannot be written.
+	if _, err := d.ClaimFrontLane(ctx, split("m3", FrontLaneClaim{Claim: FrontLaneFront, Said: "no answer"})...); err == nil {
+		t.Error("half a message was claimed")
+	}
+	if got, err := d.FrontLaneClaims(ctx, "main", "m3"); err != nil || len(got) != 0 {
+		t.Errorf("half a message has %+v, %v", got, err)
+	}
+	if rows, err := d.TellFrontLane(ctx, "main", "m1"); err != nil || len(rows) != 1 || rows[0].Part != 1 {
+		t.Errorf("the conversation is told of %+v, %v", rows, err)
+	}
+	if ok, err := d.ReturnFrontLane(ctx, "main", "m1", 0, "m4"); ok || err != nil {
+		t.Errorf("the conversation's own request was given to it again (%v)", err)
+	}
+	if ok, err := d.ReturnFrontLane(ctx, "main", "m1", 1, "m4"); !ok || err != nil {
+		t.Errorf("the lead's request was not given back (%v)", err)
+	}
+	if got, _ := d.FrontLaneClaims(ctx, "main", "m1"); got[0].Said != "book the dentist" || got[0].ToldBy != "" || got[1].Claim != FrontLaneMain || got[1].ToldBy != "m4" {
+		t.Errorf("the claims are now %+v", got)
+	}
+}
+
+func oneFrontLaneClaim(t *testing.T, d *DB, conversation, id string) (FrontLaneClaim, bool, error) {
+	t.Helper()
+	parts, err := d.FrontLaneClaims(t.Context(), conversation, id)
+	if err != nil || len(parts) == 0 {
+		return FrontLaneClaim{}, false, err
+	}
+	return parts[0], true, nil
 }

@@ -17,6 +17,9 @@ export interface FrontLaneLead {
 
 export interface FrontLaneAnswer {
   client_msg_id: string;
+  /** Set when the message held two requests and something else has the first: `said` is then one of them, and the message
+   *  itself goes on with the rest. */
+  part?: number;
   said: string;
   answer: string;
   lead?: FrontLaneLead;
@@ -34,7 +37,7 @@ export function frontLaneAnswer(item: FeedItem): FrontLaneAnswer | undefined {
   const it = item.kind === "notice" ? (item.body?.front_lane as Partial<FrontLaneAnswer> | undefined) : undefined;
   if (!it || typeof it.client_msg_id !== "string" || typeof it.said !== "string") return undefined;
   const lead = leadOf(it.lead), answer = typeof it.answer === "string" ? it.answer : "";
-  return answer || lead ? { client_msg_id: it.client_msg_id, said: it.said, answer, lead } : undefined;
+  return answer || lead ? { client_msg_id: it.client_msg_id, part: it.part || undefined, said: it.said, answer, lead } : undefined;
 }
 
 /** Drops a sent message that the feed has, whether or not the page heard how its send ended. */
@@ -47,6 +50,6 @@ export function dropAnswered(mid: string, sid: string, id: string) {
 /** Sends the message to the main chat after all, unless its lead has it by now. It is an ordinary message of its own from
  *  here, so a failure keeps its words, with Retry. */
 export function takeBack(mid: string, sid: string, a: FrontLaneAnswer): Promise<boolean> {
-  if (list(outboxKey(mid, sid)).some((e) => e.frontLaneBack === a.client_msg_id)) return Promise.resolve(false);
-  return queueToSession(mid, sid, { text: a.said }, { frontLaneBack: a.client_msg_id }).sent;
+  if (list(outboxKey(mid, sid)).some((e) => e.frontLaneBack === a.client_msg_id && e.frontLaneBackPart === a.part)) return Promise.resolve(false);
+  return queueToSession(mid, sid, { text: a.said }, { frontLaneBack: a.client_msg_id, frontLaneBackPart: a.part }).sent;
 }

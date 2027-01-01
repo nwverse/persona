@@ -60,6 +60,7 @@ const (
 	OwnerMessageLeadTo = "route"  // handed to Lead
 	OwnerMessageSteer  = "steer"  // into the running turn
 	OwnerMessageMain   = "main"   // the main conversation's queue: everything else, and any doubt
+	OwnerMessageSplit  = "split"  // two requests, each with an outcome of its own (only OwnerMessageRoute.Counted says so)
 )
 
 // OwnerMessageRoute is the decision. Lead is set for OwnerMessageLeadTo alone. By says what decided, for the metrics:
@@ -68,4 +69,22 @@ type OwnerMessageRoute struct {
 	Outcome string
 	Lead    wireids.ConversationID
 	By      string
+	// Then is a second request in the same message that has nothing to do with the first. Outcome and Lead are then the
+	// first one's.
+	Then OwnerMessageThen
+}
+
+// OwnerMessageThen is who takes what the message says from byte At on. At 0 is no second request.
+type OwnerMessageThen struct {
+	At      int
+	Outcome string
+	Lead    wireids.ConversationID
+}
+
+// Counted is the outcome as the metrics have it.
+func (r OwnerMessageRoute) Counted() string {
+	if r.Then.At > 0 {
+		return OwnerMessageSplit
+	}
+	return r.Outcome
 }

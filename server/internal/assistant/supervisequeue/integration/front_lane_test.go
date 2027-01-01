@@ -30,7 +30,6 @@ type laneStore struct {
 	eventsMu sync.Mutex
 	events   []db.WorkEvent
 	claims   []db.FrontLaneClaim
-	toldBy   map[string]string
 	feed     []db.FeedRow
 }
 
@@ -50,64 +49,67 @@ func (s *laneStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) 
 	return nil, nil
 }
 
-func (s *laneStore) FrontLaneClaim(_ context.Context, conversation, id string) (db.FrontLaneClaim, bool, error) {
+func (s *laneStore) FrontLaneClaims(_ context.Context, conversation, id string) ([]db.FrontLaneClaim, error) {
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
-	i := slices.IndexFunc(s.claims, func(c db.FrontLaneClaim) bool { return c.Conversation == conversation && c.ClientMsgID == id })
-	if i < 0 {
-		return db.FrontLaneClaim{}, false, nil
-	}
-	return s.claims[i], true, nil
+	return slices.DeleteFunc(slices.Clone(s.claims), func(c db.FrontLaneClaim) bool { return c.Conversation != conversation || c.ClientMsgID != id }), nil
 }
 
 var _ frontlane.Store = (*laneStore)(nil)
 
-func (s *laneStore) ClaimFrontLane(ctx context.Context, c db.FrontLaneClaim) (db.FrontLaneClaim, error) {
-	if old, ok, _ := s.FrontLaneClaim(ctx, c.Conversation, c.ClientMsgID); ok {
-		return old, nil
+func (s *laneStore) ClaimFrontLane(ctx context.Context, parts ...db.FrontLaneClaim) ([]db.FrontLaneClaim, error) {
+	if stands, _ := s.FrontLaneClaims(ctx, parts[0].Conversation, parts[0].ClientMsgID); len(stands) > 0 {
+		return stands, nil
 	}
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
-	s.claims = append(s.claims, c)
-	return c, nil
+	s.claims = append(s.claims, parts...)
+	return parts, nil
 }
 
-func (s *laneStore) ReturnFrontLane(_ context.Context, conversation, id, _ string) (bool, error) {
+func (s *laneStore) ReturnFrontLane(_ context.Context, conversation, id string, part int, by string) (bool, error) {
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
 	i := slices.IndexFunc(s.claims, func(c db.FrontLaneClaim) bool {
-		return c.Conversation == conversation && c.ClientMsgID == id && c.Claim == db.FrontLaneLead
+		return c.Conversation == conversation && c.ClientMsgID == id && c.Part == part && c.Claim == db.FrontLaneLead
 	})
 	if i >= 0 {
-		s.claims[i].Claim, s.claims[i].Lead, s.claims[i].Said = db.FrontLaneMain, "", ""
+		c := &s.claims[i]
+		c.Claim, c.Lead, c.Said, c.ToldBy = db.FrontLaneMain, "", "", by
 	}
 	return i >= 0, nil
+}
+
+func beside(c db.FrontLaneClaim) bool {
+	return c.Claim == db.FrontLaneFront || c.Claim == db.FrontLaneLead
 }
 
 func (s *laneStore) FrontLaneTaken(_ context.Context, _ string, _ time.Time, _ int) (out []db.FrontLaneClaim, _ error) {
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
-	return slices.DeleteFunc(slices.Clone(s.claims), func(c db.FrontLaneClaim) bool { return c.Claim == db.FrontLaneMain }), nil
+	return slices.DeleteFunc(slices.Clone(s.claims), func(c db.FrontLaneClaim) bool { return !beside(c) }), nil
 }
 
-func (s *laneStore) TellFrontLane(ctx context.Context, _, by string) ([]db.FrontLaneClaim, error) {
-	rows, _ := s.FrontLaneTaken(ctx, "", time.Time{}, 0)
+func (s *laneStore) TellFrontLane(_ context.Context, _, by string) (out []db.FrontLaneClaim, _ error) {
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
-	if s.toldBy == nil {
-		s.toldBy = map[string]string{}
+	for i := range s.claims {
+		if c := &s.claims[i]; beside(*c) && (c.ToldBy == "" || c.ToldBy == by) {
+			c.ToldBy = by
+			out = append(out, *c)
+		}
 	}
-	rows = slices.DeleteFunc(rows, func(c db.FrontLaneClaim) bool { return s.toldBy[c.ClientMsgID] != "" && s.toldBy[c.ClientMsgID] != by })
-	for _, c := range rows {
-		s.toldBy[c.ClientMsgID] = by
-	}
-	return rows, nil
+	return out, nil
 }
 
 func (s *laneStore) FrontLaneNotTold(_ context.Context, _, by string) error {
 	s.eventsMu.Lock()
 	defer s.eventsMu.Unlock()
-	maps.DeleteFunc(s.toldBy, func(_, t string) bool { return t == by })
+	for i := range s.claims {
+		if s.claims[i].ToldBy == by {
+			s.claims[i].ToldBy = ""
+		}
+	}
 	return nil
 }
 
@@ -211,7 +213,11 @@ func (m laneModule) RouteOwnerMessage(_ context.Context, msg modapi.OwnerMessage
 	if strings.HasPrefix(msg.Text, "Only") {
 		return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageSteer, By: "model"}
 	}
-	return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-conv", By: "model"}
+	route := modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-conv", By: "model"}
+	if at := strings.Index(msg.Text, "Also"); at > 0 {
+		route.Then = modapi.OwnerMessageThen{At: at, Outcome: modapi.OwnerMessageMain}
+	}
+	return route
 }
 func (laneModule) AnswerOwnerMessage(ctx context.Context, msg modapi.OwnerMessage) string {
 	return "Two left. " + msg.Read(ctx, modapi.OwnerMessageNow, "")[:3] + msg.Read(ctx, "anything else", "")
@@ -514,6 +520,25 @@ func TestFrontLaneHandsToLead(t *testing.T) {
 		return found[0]
 	}
 
+	run("of two requests the lead has its own, and the conversation the other", nil, func(t *testing.T, w *world) {
+		w.start(proto.StatusWorking, proto.StatusIdle)
+		for i := range 3 {
+			out := send(t, w, "message-0001", words+". Also book the dentist", "")
+			text, _ := out["text"].(string)
+			if out[assistantwire.FrontLaneTakenParam] != nil || !strings.HasSuffix(text, "\nAlso book the dentist") || strings.Count(text, words) != 1 || !strings.Contains(text, "Handed to: Website") {
+				t.Errorf("try %d: the conversation gets %v", i, out)
+			}
+			if i == 1 {
+				w.start(proto.StatusIdle, proto.StatusIdle)
+			}
+		}
+		if got(w, "lead-conv", words) != 1 || got(w, "lead-conv", "dentist") != 0 {
+			t.Errorf("sent: %+v", w.hub.snapshotSends())
+		}
+		if r := receipt(t, w); r.ID != "lead-conv" || r.State != assistantwire.FrontLaneHanded {
+			t.Errorf("the receipt says %+v", r)
+		}
+	})
 	run("an idle lead has it at once, and its result comes back", nil, func(t *testing.T, w *world) {
 		w.start(proto.StatusWorking, proto.StatusIdle)
 		for range 2 {

@@ -27,15 +27,16 @@ type desk struct {
 	saved   map[string]json.RawMessage
 	book    *relayfold.HandoverBook
 	waiting []relay.Message
-	got     []string // what the lead was given, by once_id
-	full    bool     // the queue cannot be saved
+	to      map[string]string // the lead of each hand-over
+	got     []string          // what the lead was given, by once_id
+	full    bool              // the queue cannot be saved
 	kept    []quoteverify.Request
 	busy    string
 	looked  int
 }
 
 func newDesk() *desk {
-	d := &desk{saved: map[string]json.RawMessage{}}
+	d := &desk{saved: map[string]json.RawMessage{}, to: map[string]string{}}
 	d.restart()
 	return d
 }
@@ -72,7 +73,7 @@ func (d *desk) EnqueueOnce(to string, msg relay.Message) (saved, added bool) {
 	if slices.ContainsFunc(d.waiting, func(m relay.Message) bool { return relay.MessageID(to, m) == relay.MessageID(to, msg) }) {
 		return true, false
 	}
-	d.waiting = append(d.waiting, msg)
+	d.waiting, d.to[msg.Handover] = append(d.waiting, msg), to
 	return true, true
 }
 
@@ -97,7 +98,7 @@ func (d *desk) goIn(told bool) {
 	d.mu.Unlock()
 	for _, m := range waiting {
 		if told {
-			d.book.WentIn("lead-1", m.From, m.Handover, "", m.At)
+			d.book.WentIn(d.to[m.Handover], m.From, m.Handover, "", m.At)
 		}
 	}
 }
@@ -195,10 +196,10 @@ func TestHandToLeadOnce(t *testing.T) {
 		retry bool
 	}{
 		"between the claim and the hand-over": {func(t *testing.T, st *memStore, d *desk, w *world) {
-			if _, err := st.ClaimFrontLane(t.Context(), w.lane.decide(t.Context(), message("m1", text), text, "", 0)); err == nil {
+			if _, err := st.ClaimFrontLane(t.Context(), w.lane.decide(t.Context(), message("m1", text), text, "", 0)...); err == nil {
 				t.Fatal("a claim without a message was written")
 			}
-			c := w.lane.decide(t.Context(), message("m1", text), text, "", 0)
+			c := w.lane.decide(t.Context(), message("m1", text), text, "", 0)[0]
 			c.Conversation, c.ClientMsgID, c.At = "main", "m1", testTime
 			if _, err := st.ClaimFrontLane(t.Context(), c); err != nil {
 				t.Fatal(err)
@@ -288,7 +289,7 @@ func TestBackFromLead(t *testing.T) {
 			if _, left := p.Params[assistantwire.FrontLaneBackParam]; left {
 				t.Error("the request goes on with the message")
 			}
-			c, _, _ := st.FrontLaneClaim(t.Context(), "main", "m1")
+			c := st.one("m1")
 			lead := w.lane.leads.receipt(t.Context(), db.FrontLaneClaim{Conversation: "main", ClientMsgID: "m1", Lead: "lead-1"})
 			if len(d.waiting) != tc.waiting || lead.State != tc.state || (c.Claim == db.FrontLaneMain) != (!tc.taken && !tc.failed) {
 				t.Errorf("%d wait for the lead, the receipt says %q and the claim %q", len(d.waiting), lead.State, c.Claim)
@@ -328,7 +329,7 @@ func TestBackAfterARestart(t *testing.T) {
 			}
 			d.waiting = nil // it left the lead's queue, and then the manager stopped
 			if returned {
-				if ok, err := st.ReturnFrontLane(t.Context(), "main", "m1", "m2"); !ok || err != nil {
+				if ok, err := st.ReturnFrontLane(t.Context(), "main", "m1", 0, "m2"); !ok || err != nil {
 					t.Fatal(ok, err)
 				}
 			}
@@ -402,7 +403,7 @@ func TestGroup(t *testing.T) {
 			w.lane.message = func(_ context.Context, text string) modapi.OwnerMessage { return modapi.OwnerMessage{Text: text} }
 		}},
 		"a claim that is gone": {first: &module{outcome: modapi.OwnerMessageAnswer, answer: "a"}, claim: db.FrontLaneMain, asked: 1, change: func(st *memStore, _ *world) {
-			delete(st.rows, "main/m1")
+			st.rows = nil
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -418,7 +419,7 @@ func TestGroup(t *testing.T) {
 			for i, id := range []string{"m2", "m3"} {
 				p := next(id, fmt.Sprintf("m%d", i+1), cmp.Or(tc.second, "on the first page"))
 				taken, err := w.lane.Take(t.Context(), p)
-				c, _, _ := st.FrontLaneClaim(t.Context(), "main", id)
+				c := st.one(id)
 				if err != nil || c.Claim != tc.claim || taken != (tc.claim == db.FrontLaneFront || tc.claim == db.FrontLaneLead) {
 					t.Errorf("%s: claim %q, taken %v, %v; want %q", id, c.Claim, taken, err, tc.claim)
 				}
@@ -462,5 +463,117 @@ func TestEarlierForTheDecision(t *testing.T) {
 	want := []modapi.OwnerMessageAnswered{{Said: "How many?", Answer: "Two."}, {Said: "Move it", Lead: "lead-1"}}
 	if got := m.routed[0].Earlier; !slices.Equal(got, want) {
 		t.Errorf("earlier = %+v, want %+v", got, want)
+	}
+}
+
+// Two requests in one message have a taker each, with its own words. Whatever a retry finds, neither is done twice or lost.
+func TestSplit(t *testing.T) {
+	const first, second = "Move the button up,", "and how many are left?"
+	const text = first + " " + second
+	to := func(outcome string) modapi.OwnerMessageThen {
+		then := modapi.OwnerMessageThen{At: len(first) + 1, Outcome: outcome}
+		if outcome == modapi.OwnerMessageLeadTo {
+			then.Lead = "lead-2"
+		}
+		return then
+	}
+	type want struct {
+		taken, steers          bool
+		said                   string // what goes to the conversation
+		leads, answers, claims int
+	}
+	for name, tc := range map[string]struct {
+		m    module
+		want want
+	}{
+		"a lead's and the conversation's":   {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageMain)}, want{said: second, leads: 1, claims: 2}},
+		"the conversation's and a lead's":   {module{outcome: modapi.OwnerMessageMain, then: to(modapi.OwnerMessageLeadTo)}, want{said: first, leads: 1, claims: 2}},
+		"two leads'":                        {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageLeadTo)}, want{taken: true, leads: 2, claims: 2}},
+		"a lead's and a question":           {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageAnswer), answer: "Two."}, want{taken: true, leads: 1, answers: 1, claims: 2}},
+		"a question that has no answer":     {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageAnswer)}, want{said: second, leads: 1, claims: 2}},
+		"a correction and a lead's":         {module{outcome: modapi.OwnerMessageSteer, then: to(modapi.OwnerMessageLeadTo)}, want{said: first, steers: true, leads: 1, claims: 2}},
+		"nothing that can be taken":         {module{outcome: modapi.OwnerMessageAnswer, then: to(modapi.OwnerMessageMain)}, want{said: text, claims: 1}},
+		"a correction and work":             {module{outcome: modapi.OwnerMessageSteer, then: to(modapi.OwnerMessageMain)}, want{said: text, claims: 1}},
+		"two of the same lead's":            {module{outcome: modapi.OwnerMessageLeadTo, then: modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-1"}}, want{taken: true, leads: 1, claims: 1}},
+		"a second lead that is not offered": {module{outcome: modapi.OwnerMessageLeadTo, then: modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-x"}}, want{said: text, claims: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, d, shown := newStore(), newDesk(), map[string]assistantwire.FrontLaneAnswer{}
+			st.strict = true
+			manager := func() (*world, *module) {
+				w, _ := toLead(st, d, shown)
+				m := &module{outcome: tc.m.outcome, then: tc.m.then, answer: tc.m.answer}
+				w.lane.router = m
+				w.lane.message = func(_ context.Context, text string) modapi.OwnerMessage {
+					return modapi.OwnerMessage{Text: text, Leads: []modapi.OwnerMessageLead{{ID: "lead-1", Title: "Website"}, {ID: "lead-2", Title: "Travel"}}}
+				}
+				return w, m
+			}
+			check := func(w *world, when string) {
+				t.Helper()
+				p := message("m1", text)
+				taken, err := w.lane.Take(t.Context(), p)
+				steers, _ := p.Params[interjects].(bool)
+				got := want{taken: taken, steers: steers, leads: len(d.waiting) + len(d.got), answers: 0, claims: len(st.of("main", "m1"))}
+				if !taken {
+					got.said, _ = p.Params["text"].(string)
+				}
+				for _, a := range shown {
+					if a.Answer != "" {
+						got.answers++
+					}
+					if a.Said == text && tc.want.claims > 1 {
+						t.Errorf("%s: a receipt for one request has both", when)
+					}
+				}
+				if err != nil || got != tc.want {
+					t.Errorf("%s: %+v, %v; want %+v", when, got, err, tc.want)
+				}
+			}
+			w, _ := manager()
+			if tc.want.leads > 0 {
+				d.full = true // the claims are written, and the hand-over fails
+				if _, err := w.lane.Take(t.Context(), message("m1", text)); err == nil {
+					t.Fatal("a request that no lead has was reported as taken")
+				}
+				d.full = false
+			}
+			check(w, "first")
+			d.goIn(true)
+			check(w, "again")
+			d.restart()
+			w, m := manager()
+			w.works = false
+			check(w, "after a restart")
+			if m.asked != 0 {
+				t.Error("decided again")
+			}
+		})
+	}
+}
+
+// Send to Persona instead gives back one request, and leaves the other where it is.
+func TestBackOfASplit(t *testing.T) {
+	const text = "Move the button up, and book the dentist"
+	st, d, shown := newStore(), newDesk(), map[string]assistantwire.FrontLaneAnswer{}
+	w, m := toLead(st, d, shown)
+	m.then = modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageMain}
+	if taken, err := w.lane.Take(t.Context(), message("m1", text)); taken || err != nil || len(d.waiting) != 1 || len(shown) != 1 {
+		t.Fatalf("taken %v, %v, %d wait, shown %v", taken, err, len(d.waiting), shown)
+	}
+	var receipt assistantwire.FrontLaneAnswer
+	for _, receipt = range shown {
+	}
+	if receipt.ClientMsgID != "m1" || receipt.Part != 1 || receipt.Said != "Move the button up," {
+		t.Errorf("the receipt is %+v", receipt)
+	}
+	p := back("m1", "m2", receipt.Said)
+	p.Params[assistantwire.FrontLaneBackPartParam] = float64(receipt.Part)
+	if taken, err := w.lane.Take(t.Context(), p); taken || err != nil || len(d.waiting) != 0 || p.Params["text"] != receipt.Said {
+		t.Errorf("taken %v, %v, %d wait, sent as %v", taken, err, len(d.waiting), p.Params)
+	}
+	again := message("m1", text)
+	if taken, err := w.lane.Take(t.Context(), again); taken || err != nil || len(d.waiting) != 0 || again.Params["text"] != "and book the dentist" {
+		t.Errorf("a retry of the first: taken %v, %v, %d wait, sent as %v", taken, err, len(d.waiting), again.Params)
 	}
 }

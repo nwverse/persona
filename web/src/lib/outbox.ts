@@ -43,6 +43,8 @@ export interface OutboxEntry {
   /** It has the words of the message with this id, which went to a direction's lead: the main chat takes it instead
    *  (#52083, lib/front-lane.ts). A retry asks the same. */
   frontLaneBack?: string;
+  /** Which of two requests in that message (FrontLaneAnswer.part). */
+  frontLaneBackPart?: number;
   /** The main Inbox handoff's server-added context refers to this item. */
   inboxItemId?: string;
   text: string;
@@ -635,7 +637,7 @@ function recoverEdgeAuthToDraft(key: string, entry: EdgeAuthPayload): boolean {
 
 /** A message this conversation's own composer sent that did not go (ChatView): from now on a failed bubble here, with
  *  why, "Retry" and "Delete", where it was sent; the box stays empty (#1122). */
-export function keepFailed(mid: string, sid: string, sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind" | "frontLaneBack">, err: unknown) {
+export function keepFailed(mid: string, sid: string, sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind" | "frontLaneBack" | "frontLaneBackPart">, err: unknown) {
   const key = outboxKey(mid, sid);
   if (isEdgeAuthError(err) && recoverEdgeAuthToDraft(key, sent)) {
     write(key, list(key).filter((e) => e.id !== sent.id));
@@ -763,7 +765,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
       error: e.error, code: e.code, autoRetryBlocked: e.autoRetryBlocked, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
-      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId, frontLaneBack: e.frontLaneBack,
+      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId, frontLaneBack: e.frontLaneBack, frontLaneBackPart: e.frontLaneBackPart,
       ...queuedFields,
     }));
     if (!hasImages && !e.lostImages) keptImages.delete(storageKey);
@@ -1100,6 +1102,7 @@ export async function deliver(mid: string, sid: string, e: OutboxEntry, clearDra
           edit_group_id: e.editGroupId || undefined,
           reuse_images_from_item_id: e.reuseImagesFromItemId || undefined,
           front_lane_back: e.frontLaneBack,
+          front_lane_back_part: e.frontLaneBackPart,
         },
       });
     });
