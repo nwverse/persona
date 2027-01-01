@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import module from "node:module";
+import { tmpdir } from "node:os";
 import {
   WeightedShardSequencer,
   crossPassShardBiases,
@@ -7,6 +8,7 @@ import {
   selectWeightedShard,
   testCompileCacheEnv,
   testFileWeight,
+  testTemporaryFolderEnv,
   testWorkerLimit,
   testWorkers,
 } from "./test-scheduling";
@@ -106,6 +108,13 @@ it("keeps the test workers' compile cache under node_modules/.cache unless the c
   expect(testCompileCacheEnv({ NODE_COMPILE_CACHE: "/elsewhere" })).toEqual({ NODE_COMPILE_CACHE: "/elsewhere" });
   expect(testCompileCacheEnv({ CI: "true" })).toEqual({});
   expect(testCompileCacheEnv({ CI: "true", NODE_COMPILE_CACHE: "/elsewhere" })).toEqual({ NODE_COMPILE_CACHE: "/elsewhere" });
+});
+
+it("keeps the tests' temporary files in memory in CI only, where that folder exists and nobody chose another", () => {
+  expect(testTemporaryFolderEnv({}, tmpdir())).toEqual({});
+  expect(testTemporaryFolderEnv({ CI: "true" }, tmpdir())).toEqual({ TMPDIR: tmpdir() });
+  expect(testTemporaryFolderEnv({ CI: "true", TMPDIR: "/elsewhere" }, tmpdir())).toEqual({});
+  expect(testTemporaryFolderEnv({ CI: "true" }, "/no/such/folder")).toEqual({});
 });
 
 it("runs this test file's worker with the compile cache on, outside CI", () => {

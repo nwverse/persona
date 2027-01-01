@@ -21,7 +21,7 @@ import { thirdPartyLicenses } from "./third-party-licenses";
 import { compatBootstrap } from "./compat-bootstrap";
 import { testFilesReadOnce } from "./test-first-reads";
 import { testModulesInMemory } from "./test-pool";
-import { testCompileCacheEnv, testWorkerLimit } from "./test-scheduling";
+import { testCompileCacheEnv, testTemporaryFolderEnv, testWorkerLimit } from "./test-scheduling";
 import { CORE_ONLY, coreOnly } from "./core-only";
 import { configDefaults } from "vitest/config";
 import { browserExtensionAsset } from "./scripts/browser-extension-zip";
@@ -544,7 +544,7 @@ export default defineConfig({
   test: {
     globalSetup: ["scripts/installed-deps.mjs"],
     setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts", "src/views/inbox/draft-cache.test-setup.ts"],
-    env: testCompileCacheEnv(),
+    env: { ...testCompileCacheEnv(), ...testTemporaryFolderEnv() },
     execArgv: ["--no-experimental-webstorage"],
     // Cold `beforeAll(() => loadPages())` hooks transform ~150 lazy modules on fresh workers; under parallel CI load
     // that occasionally crosses Vitest's 10s default hookTimeout, and cold dynamic imports inside test bodies can
