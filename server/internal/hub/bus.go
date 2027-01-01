@@ -775,6 +775,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	}
 	old, prevPresence, closeReason := h.swapActiveBusConnLocked(c, p, epoch)
 	h.bus.mu.Unlock()
+	h.initialHello.Changed() // capabilities are visible; never wait on the bus reader
 	c.once.Do(func() { close(c.helloed) })
 	if staleProb != nil {
 		staleProb.close(bus.CloseReplaced, "superseded probation")

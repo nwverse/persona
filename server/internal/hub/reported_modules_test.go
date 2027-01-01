@@ -18,21 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// The flags of modules approved installed extensions supply (#16254, Report.Modules): the hub takes them from the
-// default manager's report only, while that manager is connected and its hello carries the modules marker.
-
 // helloManager makes a connection of manager id current, its hello announcing features.
 func helloManager(t *testing.T, h *Hub, id string, features ...string) *busConn {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"id": id, "features": features})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var p busPresence
-	if err := json.Unmarshal(raw, &p); err != nil {
-		t.Fatal(err)
-	}
-	c := &busConn{ident: db.BusIdentity{ID: id, Role: bus.RoleManager}, presence: p, peer: rpc.New("h", io.Discard)}
+	c := &busConn{ident: db.BusIdentity{ID: id, Role: bus.RoleManager}, presence: busPresence{ID: id, Features: features}, peer: rpc.New("h", io.Discard)}
 	h.bus.mu.Lock()
 	if h.bus.current == nil {
 		h.bus.current = map[string]*busConn{}
@@ -67,6 +56,16 @@ func volcReport(on bool) extwire.Report {
 func wantFeatures(t *testing.T, step string, got []string, has, hasNot []string) {
 	t.Helper()
 	moduleholdtest.WantFeatures(t, step, got, has, hasNot)
+}
+
+func TestRealtimeHelloAwaitsManager(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = newMemManagerStore()
+	h.initialHello.Configure(true, h.defaultOwnerOrErr, h.managerStore(), h.liveManagerHello)
+	srv := httptest.NewServer(h.routes())
+	t.Cleanup(func() { srv.Close(); waitHubWorkers(t, h) })
+	moduleholdtest.CheckStartupHello(t, moduleholdtest.HubHarness{BaseURL: srv.URL, Client: srv.Client(), Token: h.cfg.Token,
+		BusTokens: map[string]string{assistantwire.AssistantID: busToken(t, h, assistantwire.AssistantID, "Primary")}})
 }
 
 func TestManagerOfflineModuleHelloHold(t *testing.T) {
