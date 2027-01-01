@@ -20,7 +20,10 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -149,12 +152,7 @@ func (c *Component) postViewAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conversation, key := r.PathValue("id"), r.PathValue("key")
-	if strings.HasPrefix(key, healthhost.CardPrefix) {
-		c.host.HealthCardAction(w, r, st, conversation, key, in)
-		return
-	}
-	if serve, ours := c.host.OwnerWordsProgress().Apply(conversation, key, in); ours {
-		serve(w, r) // the progress card's form (ownerwords/progress)
+	if c.host.HandleModuleCardAction(w, r, st, conversation, key, in) {
 		return
 	}
 	old, err := st.AssistantViewAction(r.Context(), conversation, key)
@@ -592,7 +590,7 @@ func (c *Component) DeliverViewAction(parent context.Context, conversation, key 
 		}
 		if err != nil {
 			status, reason = "failed", err.Error()
-			if retryable, waitReason := c.host.ViewActionRetryable(c.host.Lang(ctx), err); retryable && !expired {
+			if retryable, waitReason := undeliveredbg.ViewActionRetryable(c.host.Lang(ctx), err, assistantwire.ErrNoDevice, supervisequeue.ErrorCode, convswitch.SwitchingReason, assistantwire.CodeMachineOffline, time.Now().UTC()); retryable && !expired {
 				status, reason = "pending", waitReason
 			}
 		}
@@ -618,12 +616,9 @@ func (c *Component) DeliverViewAction(parent context.Context, conversation, key 
 // typed is (what it runs on, UserSpoke, and a round they did not start preempted: owner_preempt.go).
 func (c *Component) ViewActionParams(ctx context.Context, a db.AssistantViewActionRow) (map[string]any, error) {
 	params := map[string]any{"session_id": a.Conversation, "client_msg_id": a.MessageID, "text": a.Text, "resume_only": true}
-	if err := c.host.SendModel(ctx, a.MachineID, a.Conversation, params, c.host.Lang(ctx)); err != nil {
+	if err := c.host.PrepareOwnerSend(ctx, a.MachineID, a.Conversation, params, c.host.Lang(ctx), true); err != nil {
 		return nil, err
 	}
-	c.host.UserSpoke(ctx, assistantwire.SessionRef{MachineID: a.MachineID, SessionID: a.Conversation})
-	c.host.OwnerInterjects(a.Conversation, params)
-	c.host.DetachPendingApprovalsOnOwnerMessage(a.MachineID, a.Conversation)
 	return params, nil
 }
 

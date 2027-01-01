@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -23,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
-	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
@@ -133,24 +131,6 @@ type settingChangePreview struct {
 func (s *Service) mainChat(ctx context.Context) (machine, session string) {
 	cfg := s.settings(ctx)
 	return cfg.mainRouteMachine(), cfg.Main
-}
-
-// zoneName is the user's time zone by the settings' name ("" while it is not known).
-func (s *Service) zoneName(ctx context.Context) string { return s.settings(ctx).Zone.Name() }
-
-// dashboardsSetting: the owner turned Dashboards on (Settings › Assistant, `dashboards`; off until then).
-func (s *Service) dashboardsSetting(ctx context.Context) bool {
-	return s.settings(ctx).Pages.Dashboards()
-}
-
-func (s *Service) timelineHighlightsEnabled(ctx context.Context) bool {
-	v, _ := s.settingsLastGood(ctx)
-	return v.Features.On(featurechannel.FeatureTimelineHighlights())
-}
-
-// timelineImportancePurposeModel is the model the timeline's importance judge runs on (its purpose's).
-func (s *Service) timelineImportancePurposeModel() *ai.Client {
-	return s.models().PurposeModel(models.PurposeTimelineImportance)
 }
 
 func settingProposalDigest(key, action, before, after string) string {
