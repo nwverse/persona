@@ -24,6 +24,8 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc/osproctest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -65,7 +67,7 @@ func namedHerdr(t *testing.T, own *fakeHerdr) (*herdrHost, namedFakes) {
 // namedHost is a herdr host on the server at sock whose `herdr session list` says infos.
 func namedHost(sock string, infos []herdr.SessionInfo) *herdrHost {
 	c := &herdr.Client{Socket: sock}
-	return newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	return newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		return infos, nil
 	}})
 }
@@ -174,7 +176,7 @@ func TestHerdrHostWithoutNamedSessionsIsUnchanged(t *testing.T) {
 	if err != nil || len(l.Agents) != 1 || l.Agents[0].PaneID != "w4:p1" || l.Spaces[0].Label != "app" {
 		t.Fatalf("snapshot %+v, %v", l, err)
 	}
-	if _, err := h.Read(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "@build:w4:p1"}, host.ReadOpts{Source: "visible"}); !errors.Is(err, errNoSuchSession) {
+	if _, err := h.Read(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "@build:w4:p1"}, host.ReadOpts{Source: "visible"}); !errors.Is(err, classic.ErrNoSuchSession) {
 		t.Errorf("a pane of a session this host does not drive: %v", err)
 	}
 	if tr := f.trace("pane.read"); len(tr) != 0 {
@@ -298,7 +300,7 @@ func TestHerdrHostRoutesEachCallToItsSession(t *testing.T) {
 		t.Error("closing a build pane with the own server's tab: want an error")
 	}
 	for _, id := range []string{"@old:w4:p1", "@persona-1a2b3c4d:w4:p1", "@nope:w4:p1"} {
-		if err := h.SendKeys(ctx, host.PaneRef{Kind: host.Herdr, ID: id}, "esc"); !errors.Is(err, errNoSuchSession) {
+		if err := h.SendKeys(ctx, host.PaneRef{Kind: host.Herdr, ID: id}, "esc"); !errors.Is(err, classic.ErrNoSuchSession) {
 			t.Errorf("keys to %s: %v, want errNoSuchSession", id, err)
 		}
 	}
@@ -667,7 +669,7 @@ func TestHookPanesOfNamedSessions(t *testing.T) {
 	}
 	n.hosts = herdrHosts(&herdr.Client{Socket: "/tmp/x/h.sock", Session: "work"})
 	// A pane of the default server never resolves on such a node: it does not drive that server.
-	if err := n.sendKeys(context.Background(), "@default:w1:p1", "esc"); !errors.Is(err, errNoSuchSession) {
+	if err := n.paneIO().SendKeys(context.Background(), "@default:w1:p1", "esc"); !errors.Is(err, classic.ErrNoSuchSession) {
 		t.Errorf("keys to the default server from a node on another session: %v", err)
 	}
 }
@@ -716,7 +718,7 @@ func TestNamedSessionsFollowHerdr(t *testing.T) {
 	var mu sync.Mutex
 	infos := []herdr.SessionInfo{{Name: "default", Default: true, Running: true, Socket: own.sock}}
 	c := &herdr.Client{Socket: own.sock}
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(infos), nil
@@ -755,7 +757,7 @@ func TestLookupWaitsForTheListOut(t *testing.T) {
 	entered := make(chan struct{})
 	blocked, release := context.WithCancel(context.Background())
 	defer release()
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		close(entered)
 		<-blocked.Done()
 		return []herdr.SessionInfo{{Name: "build", Running: true, Socket: bld.sock}}, nil
@@ -799,7 +801,7 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 	var mu sync.Mutex
 	infos := []herdr.SessionInfo{{Name: "default", Default: true, Running: true, Socket: own.sock}}
 	c := &herdr.Client{Socket: own.sock}
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(context.Context) ([]herdr.SessionInfo, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(infos), nil
@@ -826,26 +828,26 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 // A runtime in a named session's pane (pi's extension) names it qualified; its row joins the herdr pane's, and a
 // pane in the node's own session is taken without the session.
 func TestRuntimePanesOfNamedSessions(t *testing.T) {
-	reg := &runtimeRegistry{conns: map[int]*runtimeConn{1: {
-		sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}, {SessionID: "s2", Status: proto.StatusIdle}},
-		panes:    map[string]string{"s1": "@build:w4:p1", "s2": "@work:w4:p1"},
-	}}}
+	reg := newRuntimeDir()
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "pi"})
+	rows := []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}, {SessionID: "s2", Status: proto.StatusIdle}}
+	reg.TakeSessionList(h, runtimeowner.NewListPush(rows).WithNotes(runtimeowner.NewRowNotes().WithPanes(map[string]string{"s1": "@build:w4:p1", "s2": "@work:w4:p1"})), nil)
 	own := func(p string) string { return strings.TrimPrefix(p, "@work:") }
 	for pane, want := range map[string]string{"@build:w4:p1": "s1", "w4:p1": "s2", "@review:w4:p1": ""} {
-		if got := reg.sessionInPane(pane, own); got != want {
+		if got := reg.SessionInPane(pane, own); got != want {
 			t.Errorf("sessionInPane(%q) = %q, want %q", pane, got, want)
 		}
 	}
 	// An extension that does not name the session sends HERDR_PANE_ID bare: on a node of its own session (where a bare
 	// pane from a client is the default server's) it still joins the pane of the same id.
-	reg.conns[1].panes = map[string]string{"s1": "w4:p1"}
+	reg.TakeSessionList(h, runtimeowner.NewListPush(rows).WithNotes(runtimeowner.NewRowNotes().WithPanes(map[string]string{"s1": "w4:p1"})), nil)
 	ownSession := func(p string) string {
 		if rest, ok := strings.CutPrefix(p, "@work:"); ok {
 			return rest
 		}
 		return "@default:" + p
 	}
-	if got := reg.sessionInPane("w4:p1", ownSession); got != "s1" {
+	if got := reg.SessionInPane("w4:p1", ownSession); got != "s1" {
 		t.Errorf("a bare hint on a node of its own session: %q, want s1", got)
 	}
 }
@@ -952,7 +954,7 @@ func TestReplayedNotifyNamesTheSessionOfAnOwnSessionPane(t *testing.T) {
 func TestWatchEndsWithTheOwnStreamWhileTheListIsSlow(t *testing.T) {
 	dead := filepath.Join(t.TempDir(), "none.sock") // nothing listens: the own stream ends at once
 	c := &herdr.Client{Socket: dead}
-	h := newTestHerdrHostNamed(c, &herdrSessions{Own: c, List: func(ctx context.Context) ([]herdr.SessionInfo, error) {
+	h := newTestHerdrHostNamed(c, &classic.Sessions{Own: c, List: func(ctx context.Context) ([]herdr.SessionInfo, error) {
 		select {
 		case <-time.After(3 * time.Second):
 		case <-ctx.Done():

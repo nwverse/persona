@@ -63,7 +63,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []ledger.Ref, linked
 	}
 	visible := make([]ledger.Ref, 0, len(items))
 	for _, r := range items {
-		allowed, err := s.inboxRefModelAllowed(ctx, r)
+		allowed, err := s.inboxAccess().RefAllowed(ctx, r)
 		if err != nil || !allowed {
 			continue
 		}
@@ -283,7 +283,7 @@ func (s *Service) inboxItemSendable(ctx context.Context, t Todo, in *prompts.Sup
 // was taken from it while it was here is told.
 func (s *Service) inboxSignalAllowed(ctx context.Context, id string) (bool, error) {
 	if !s.inbox.sources.Recorded(id) {
-		return s.inboxVisibilityModelAllowed(ctx, nil)
+		return s.inboxAccess().ItemAllowed(ctx, nil)
 	}
-	return s.inboxItemModelAllowed(ctx, id)
+	return s.inboxAccess().IDAllowed(ctx, id)
 }

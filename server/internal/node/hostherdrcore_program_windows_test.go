@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	winio "github.com/tailscale/go-winio"
 )
@@ -65,12 +66,12 @@ func TestHerdrCoreNativeProgramTransport(t *testing.T) {
 	if err := n.settleShell(ctx, c.Pane.String()); err != nil {
 		t.Fatal(err)
 	}
-	typed, err := n.typeStart(ctx, h, c, "", sidA, "this must never reach a shell", windowsPowerShellPane)
+	typed, err := n.starter(ctx, h).Type(ctx, c, "", sidA, "this must never reach a shell", true, windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}
-	typed.done()
-	if err := typed.again(ctx); err == nil {
+	typed.Done()
+	if err := typed.Again(ctx); err == nil {
 		t.Fatal("replayed native start")
 	}
 	if calls := hc.trace("terminal.send", "terminal.read", "terminal.keys"); len(calls) != 0 {
@@ -117,13 +118,13 @@ func TestHerdrCoreNativeManagedAndCodexHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := herdrCoreProgramIn(ctx).Argv(); len(got) != 5 || got[3] != "-File" {
+		if got := termherdr.CoreProgramFromContext(ctx).Argv(); len(got) != 5 || got[3] != "-File" {
 			t.Fatal(got)
 		}
 	}
 
 	ctx, err := n.prepareHerdrCoreProgram(context.Background(), &herdrHost{}, "arbitrary shell syntax; untouched", "")
-	if err != nil || herdrCoreProgramIn(ctx) != nil {
+	if err != nil || termherdr.CoreProgramFromContext(ctx) != nil {
 		t.Fatalf("other host changed: %v", err)
 	}
 }
@@ -137,7 +138,7 @@ func TestHerdrCoreNativePowerShellFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := herdrCoreProgramIn(ctx).Argv()
+	argv := termherdr.CoreProgramFromContext(ctx).Argv()
 	if argv[0] != ps || len(argv) != 5 || argv[3] != "-File" {
 		t.Fatal(argv)
 	}

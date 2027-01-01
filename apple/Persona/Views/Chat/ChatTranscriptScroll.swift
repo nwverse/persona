@@ -1611,7 +1611,15 @@ extension ChatView {
     /// How the chat draws (#1666): the new conversation layout in Persona's conversations on iPhone and iPad.
     var layout: ChatLayout {
         var layout = ChatLayoutSettings.shared.layout(assistant: style == .assistant)
-        layout.reading = layout.on && !backgroundActivity && shell?.phoneChats == true
+        #if os(iOS)
+        layout.reading = ChatLayout.usesReading(
+            on: layout.on,
+            backgroundActivity: backgroundActivity,
+            shellChat: shellChat,
+            usesPhoneChats: model.usesPhoneChats,
+            shellPhoneChats: shell?.phoneChats == true
+        )
+        #endif
         return layout
     }
 

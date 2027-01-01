@@ -83,7 +83,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	var catalog string
 	if id != "" {
-		catalog = n.launchCatalog(context.Background(), id, cwd, "", false, false)
+		catalog = n.catalog().Launch(context.Background(), id, cwd, "", false, false)
 	}
 	procOrigin := execution.Origin
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
@@ -124,7 +124,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		cmd.Env = identity.Environment(cmd.Env, "CODEX_HOME="+source.Home())
 	}
 	cmd.Dir = root
-	gateEnv, releaseGates, nameGates := n.assistantLarkEnvNamed(cwd, id) // its addresses at the gate proxy go with the process
+	gateEnv, releaseGates, nameGates := n.commandLaunch().Pending(cwd, id) // its addresses at the gate proxy go with the process
 	categories := categoriesFromEnv(gateEnv)
 	started := false
 	defer func() { // from its start on the process lets go of them (CleanUp)
@@ -143,7 +143,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	defer runner.Abort()
 	var proc atomic.Pointer[nodeassistant.Process]
 	runner.OnRetire(codexRunnerRetire(n.dir, &proc))
-	gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.gates().Addr())
+	gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
 	cmd.Env = identity.Environment(cmd.Env, modelswitch.ModelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	if agent == "codex" {
@@ -205,7 +205,7 @@ func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
 	s.timing.Mark("codex_handshake", err == nil)
 	if err == nil && s.id == "" { // a new thread received its session ID as it opened
 		link := p.Codex().StartedWith()
-		p.CatalogTold(s.n.launchCatalog(ctx, firstNonEmpty(string(link.VisitorID), p.ID()), p.StartedWith().Cwd, "", false, false))
+		p.CatalogTold(s.n.catalog().Launch(ctx, firstNonEmpty(string(link.VisitorID), p.ID()), p.StartedWith().Cwd, "", false, false))
 	}
 	return err
 }

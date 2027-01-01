@@ -119,7 +119,7 @@ fn context_prefix(text: &str) -> Option<(&'static str, &str)> {
     None
 }
 
-fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     let mut depth: isize = 1;
     let mut best_depth: isize = isize::MAX;
     let mut best_close: Option<(usize, usize)> = None;
@@ -174,62 +174,52 @@ fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     best_close
 }
 
-pub(crate) fn protects_user(text: &str) -> bool {
-    let mut rest = text.trim_start();
-    while let Some((_, after_open)) = context_prefix(rest) {
-        let Some((attributes, after_attributes)) = after_open.split_once('>') else {
-            break;
-        };
-        if attributes.contains('<') || attributes.ends_with('/') {
-            break;
-        }
-        let Some((close_start, close_end)) = find_balanced_context_end(after_attributes) else {
-            break;
-        };
-        let body = &after_attributes[..close_start];
-        let after_body = &after_attributes[close_end..];
-        if attributes.contains("kind=\"message-source\"") {
-            let Ok(metadata) = serde_json::from_str::<Value>(body) else {
-                return true;
-            };
-            // Foundation's JSONDecoder rejects non-finite Doubles when serde_json accepts an overflowing number.
-            fn has_non_finite_number(value: &Value) -> bool {
-                match value {
-                    Value::Number(number) => number.as_f64().is_none_or(|number| !number.is_finite()),
-                    Value::Array(values) => values.iter().any(has_non_finite_number),
-                    Value::Object(values) => values.values().any(has_non_finite_number),
-                    _ => false,
-                }
-            }
-            if has_non_finite_number(&metadata) {
-                return true;
-            }
-            return metadata.get("author").and_then(Value::as_str) == Some("user")
-                || !metadata
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !kind.trim().is_empty());
-        }
-        rest = after_body.trim_start();
+/// One complete leading block, without searching through prose or exposing nested blocks.
+pub(crate) fn leading_context(text: &str) -> Option<(&str, &str, &str)> {
+    let (_, after_open) = context_prefix(text.trim_start())?;
+    let (attrs, contents) = after_open.split_once('>')?;
+    if attrs.contains('<') || attrs.ends_with('/') {
+        return None;
     }
-    false
+    let (start, end) = find_balanced_context_end(contents)?;
+    Some((attrs, &contents[..start], &contents[end..]))
 }
 
-pub(crate) fn leading_context_stripped(text: &str) -> &str {
-    let mut rest = text.trim();
-    while let Some((_, after_open)) = context_prefix(rest) {
-        let Some((attributes, after_attributes)) = after_open.split_once('>') else {
-            break;
+pub(crate) fn protects_user(mut text: &str) -> bool {
+    let body = loop {
+        let Some((attrs, body, rest)) = leading_context(text) else {
+            return false;
         };
-        if attributes.contains('<') || attributes.ends_with('/') {
-            break;
+        if attrs.contains("kind=\"message-source\"") {
+            break body;
         }
-        let Some((_, close_end)) = find_balanced_context_end(after_attributes) else {
-            break;
-        };
-        rest = after_attributes[close_end..].trim();
+        text = rest;
+    };
+    let Ok(metadata) = serde_json::from_str::<Value>(body) else {
+        return true;
+    };
+    // Foundation's JSONDecoder rejects non-finite Doubles when serde_json accepts an overflowing number.
+    fn has_non_finite_number(value: &Value) -> bool {
+        match value {
+            Value::Number(number) => number.as_f64().is_none_or(|number| !number.is_finite()),
+            Value::Array(values) => values.iter().any(has_non_finite_number),
+            Value::Object(values) => values.values().any(has_non_finite_number),
+            _ => false,
+        }
     }
-    rest
+    has_non_finite_number(&metadata)
+        || metadata.get("author").and_then(Value::as_str) == Some("user")
+        || !metadata
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| !kind.trim().is_empty())
+}
+
+pub(crate) fn leading_context_stripped(mut text: &str) -> &str {
+    while let Some((_, _, rest)) = leading_context(text) {
+        text = rest;
+    }
+    text.trim()
 }
 
 /// The supervision subset of `Injected.of`: no generic substring matching and no inference from an app/peer input.

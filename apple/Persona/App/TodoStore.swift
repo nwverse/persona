@@ -30,7 +30,15 @@ final class TodoStore {
         didSet {
             todosRevision &+= 1
             guard !applyingPreparedDiskCache, !applyingPreparedLanding else { return }
-            adoptDerived(index: Self.index(todos), quiet: QuietTasks(todos), taskFollowers: Self.taskFollowers(todos))
+            // A local edit rebuilds the ledger but is silent about history fetched only for a chat.
+            // Keep those rows available until the next authoritative ledger replaces the index.
+            var index: [String: TodoItem] = [:]
+            if hasConversationExtras {
+                index = byID
+                for row in oldValue { index[row.id] = nil }
+            }
+            for row in todos { index[row.id] = row }
+            adoptDerived(index: index, quiet: QuietTasks(todos), taskFollowers: Self.taskFollowers(todos))
         }
     }
 
@@ -51,7 +59,14 @@ final class TodoStore {
     /// conversation supervises (a direction's leader or the main conversation), as "machine/session". Move To… is not
     /// offered for them or the sub-agent sessions under them; the hub's 409 `direction_supervised_task` covers a lag.
     var taskFollowers: Set<String> = []
-    var byID: [String: TodoItem] = [:]
+    @ObservationIgnored var hasConversationExtras = false
+    /// A hub list landing that dropped a chat-only row asks the visible chat to refresh its own page.
+    var conversationRefresh = 0
+    /// Detail reads can change the index without changing the ledger or its derived views.
+    @ObservationIgnored private(set) var indexRevision: UInt64 = 0
+    var byID: [String: TodoItem] = [:] {
+        didSet { indexRevision &+= 1 }
+    }
     /// The quiet tasks and their agents (#1731), which stay off the island, notifications and badges.
     var quiet = QuietTasks()
     var loading = false
@@ -558,6 +573,7 @@ final class TodoStore {
         activeReadRevision = nil
         loading = false
         changingSpaces = false
+        hasConversationExtras = false
         todos = []
         error = nil
         isSupported = true

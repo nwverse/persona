@@ -5,6 +5,8 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/localext"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 )
 
 // putMCPCallerCwd attests only the launch directory of a process this node owns.
@@ -16,11 +18,11 @@ func (n *Node) putMCPCallerCwd(c net.Conn, params map[string]any, session string
 }
 
 func (n *Node) mcpCallerCwd(c net.Conn, session string) string {
-	pid, err := peerPID(c)
+	pid, err := localrpc.PeerPID(c)
 	if err != nil {
 		return ""
 	}
-	return n.mcpCallerCwdIn(lineage(pid, parentPID), session)
+	return n.mcpCallerCwdIn(toolgate.Lineage(pid, parentPID), session)
 }
 
 func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
@@ -36,10 +38,10 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 			roots.PutIfAbsent(pid, sid, cwd)
 		}
 	})
-	for _, w := range n.runtimes.allAssistantWorkers() {
-		lineageOK := slices.Contains(pids, w.pid) && runtimeWorkerLineageValid(w, parentPID)
-		bound := !w.closed && !w.revoked && lineageOK && n.runtimeWorkerBoundToSession(w.host, w.session)
-		roots.AddRuntimeWorker(w.pid, w.session, lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.session) })
+	for _, w := range n.runtimes.AllAssistantWorkers() {
+		lineageOK := slices.Contains(pids, w.PID()) && w.Identity().Valid(parentPID)
+		bound := !w.Closed() && !w.Revoked() && lineageOK && n.assistantCallers().RuntimeWorkerBoundToSession(w.Host(), w.Session())
+		roots.AddRuntimeWorker(w.PID(), w.Session(), lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.Session()) })
 	}
 	return roots.Resolve(pids, session, func(key string) string {
 		return n.canonicalAssistantSession(n.resolveAssistantKey(key))

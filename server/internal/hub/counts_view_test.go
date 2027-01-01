@@ -287,7 +287,7 @@ func frameTypes(frames []map[string]json.RawMessage) []string {
 func TestAnAppGetsTheKeptViewsAsItConnects(t *testing.T) {
 	h, srv := countsHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("box", m)
 	tellCounts(t, countsManager(t, h, srv, "m-work", true), json.RawMessage(workView))
 	homeView := strings.Replace(workView, "b7e1c2a9", "4f0d9e21", 1)
 	tellCounts(t, countsManager(t, h, srv, "m-home", true), json.RawMessage(homeView))

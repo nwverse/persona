@@ -303,7 +303,7 @@ Diagnostics use the `scriptcli-decision` catalog and the same language selection
 ```
 personad ask / notify / decision
   └─ node.sock  {"kind":"ask"|"notify"|"decision.raise"|"decision.get"|"decision.withdraw","input":{…},"pane":"…","attempt":"…"}   one request / one reply per connection, one JSON line each
-       └─ node (node/scriptcli.go)
+       └─ node (node/hooks/scriptcli.go)
             ├─ ask      → manager request interaction.create (assistant/fleet_events.go, same path as hook) → blocks until answered / expired
             ├─ notify   → passed on by the manager to the hub's notify (deliverNotify in hub/notify_api.go, shared with POST /api/v1/notify)
             └─ decision → short decision.raise / decision.get / decision.withdraw request to the assistant manager; polling history is durable

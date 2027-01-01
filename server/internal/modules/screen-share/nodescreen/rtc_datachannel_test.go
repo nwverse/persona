@@ -38,7 +38,7 @@ func newRTCTestBridge(keys ...rtcPeerKey) *rtcTestBridge {
 	return b
 }
 
-func (b *rtcTestBridge) DeliverPreviewInput(session, tab string, ev nodeproto.PreviewInputEvent) error {
+func (b *rtcTestBridge) DeliverPreviewInput(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, ev nodeproto.PreviewInputEvent) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.deliverErr != nil {
@@ -51,7 +51,7 @@ func (b *rtcTestBridge) DeliverPreviewInput(session, tab string, ev nodeproto.Pr
 	return nil
 }
 
-func (b *rtcTestBridge) BindPreviewRTCPeer(session, tab string, close func()) (func(), error) {
+func (b *rtcTestBridge) BindPreviewRTCPeer(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, close func()) (func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.bindErr != nil {
@@ -76,13 +76,13 @@ func (b *rtcTestBridge) BindPreviewRTCPeer(session, tab string, close func()) (f
 	}, nil
 }
 
-func (b *rtcTestBridge) HasPreviewTab(session, tab string) bool {
+func (b *rtcTestBridge) HasPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.tabs[rtcPeerKey{session: session, tab: tab}]
 }
 
-func (b *rtcTestBridge) closeTab(session, tab string) {
+func (b *rtcTestBridge) closeTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) {
 	key := rtcPeerKey{session: session, tab: tab}
 	b.mu.Lock()
 	delete(b.tabs, key)
@@ -334,7 +334,7 @@ func newBenchRTCBridge() *benchRTCBridge {
 	return &benchRTCBridge{q: make([]nodeproto.PreviewInputEvent, 0, 1024), wake: make(chan struct{}, 1)}
 }
 
-func (b *benchRTCBridge) DeliverPreviewInput(_ string, _ string, ev nodeproto.PreviewInputEvent) error {
+func (b *benchRTCBridge) DeliverPreviewInput(_ nodeproto.PreviewSessionID, _ nodeproto.PreviewTabID, ev nodeproto.PreviewInputEvent) error {
 	if ev.Kind == "mouse" {
 		ev.Seq = uint32(b.count.Add(1))
 	}
@@ -351,11 +351,13 @@ func (b *benchRTCBridge) DeliverPreviewInput(_ string, _ string, ev nodeproto.Pr
 	return nil
 }
 
-func (b *benchRTCBridge) BindPreviewRTCPeer(string, string, func()) (func(), error) {
+func (b *benchRTCBridge) BindPreviewRTCPeer(nodeproto.PreviewSessionID, nodeproto.PreviewTabID, func()) (func(), error) {
 	return func() {}, nil
 }
 
-func (b *benchRTCBridge) HasPreviewTab(string, string) bool { return true }
+func (b *benchRTCBridge) HasPreviewTab(nodeproto.PreviewSessionID, nodeproto.PreviewTabID) bool {
+	return true
+}
 
 // benchCDPPreviewIn is the subset of previewTab's previewIn decoded on the existing CDP web input path.
 type benchCDPPreviewIn struct {

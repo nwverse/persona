@@ -64,7 +64,7 @@ func (b *Launch) NotDispatched(err error) error {
 // KeepRefused records session id as a fresh start's although the start is refused, as it may still run: the use stays taken
 // until the session has stopped, and the refusal goes to the caller as it is.
 func (b *Launch) KeepRefused(id string) error {
-	if !b.Fresh() {
+	if b == nil || !b.Fresh() { // nil: the start is no task workspace's
 		return nil
 	}
 	b.refused = true
@@ -161,7 +161,7 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 		if b.refused || b.taskDispatch && j.Launch != nil && j.Launch.SessionID != "" {
 			return nil, err // Desktop creation can succeed before its prompt is accepted.
 		}
-		if j.Launch != nil && (e.n.host.StartFailed(err) || rpcCode(err) == "backend_workspace_start_refused") {
+		if j.Launch != nil && (taskworkspace.StartFailedForSure(err) || rpcCode(err) == "backend_workspace_start_refused") {
 			j.Launch = nil
 			if saveErr := e.save(); saveErr != nil {
 				return nil, saveErr
@@ -264,7 +264,7 @@ func (e *Executor) ObservedLaunch(ctx context.Context) *proto.Session {
 			return nil
 		}
 		var match *proto.Session
-		for _, row := range e.n.host.Sessions(ctx) {
+		for _, row := range e.n.host.Sessions(ctx, true) {
 			if row.Assistant || row.Starting || row.Archived || row.StartError != "" || row.Cwd != e.journal.Plan.RootPath {
 				continue
 			}
@@ -291,7 +291,7 @@ func (e *Executor) ObservedLaunch(ctx context.Context) *proto.Session {
 		}
 		return nil
 	}
-	for _, row := range e.n.host.Sessions(ctx) {
+	for _, row := range e.n.host.Sessions(ctx, true) {
 		if row.SessionID != id || row.Starting || row.Archived || row.StartError != "" {
 			continue
 		}
@@ -342,7 +342,7 @@ func (e *Executor) launchStopped(ctx context.Context, releasing bool) bool {
 	if id == "" {
 		return false
 	}
-	return e.n.host.LaunchStopped(ctx, e.journal.Plan.RootPath, id, confirmedStarted, releasing && l.TaskDispatch)
+	return e.n.LaunchStopped(ctx, e.journal.Plan.RootPath, id, confirmedStarted, releasing && l.TaskDispatch)
 }
 
 func rpcCode(err error) string {

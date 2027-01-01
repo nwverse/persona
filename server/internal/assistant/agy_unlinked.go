@@ -38,7 +38,7 @@ func (s *Service) agyReaderSpace(ctx context.Context, machine, recipient string)
 	if _, denied := s.guestRefuses(ctx, machine, recipient, "agent_read", false); denied {
 		return "", false
 	}
-	if _, denied := s.inboxModelRefusal(ctx, machine, recipient, row.Origin, "agent_read"); denied {
+	if _, denied := s.inboxAccess().ModelRefusal(ctx, machine, recipient, row.Origin, "agent_read"); denied {
 		return "", false
 	}
 	if _, refused := s.meetingRefuses(ctx, machine, recipient, "agent_read", true); refused || s.guardRefusal(ctx, machine, recipient, "agent_read") != nil {

@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -216,7 +216,7 @@ func TestOfflineCodexAssistantColdArchivedLegacyHome(t *testing.T) {
 			if err != nil || string(actual) != homeA {
 				t.Fatalf("opened %q (%v), want legacy home %q", actual, err, homeA)
 			}
-			if path := n.transcriptPath(testThread); path != archive {
+			if path := n.TranscriptPath(testThread); path != archive {
 				t.Fatalf("returned rollout %q, want %q", path, archive)
 			}
 		})
@@ -231,7 +231,7 @@ func TestOfflineCodexAssistantKnownOpaqueRolloutRemoved(t *testing.T) {
 	cwd := identity.HealthDir(n.home)
 	path := writeOfflineAssistantHeader(t, profile, testThread, cwd, nil)
 	id := n.codexPool.Register(home, testThread, path)
-	if id == "" || id == testThread || n.transcriptPath(id) != path {
+	if id == "" || id == testThread || n.TranscriptPath(id) != path {
 		t.Fatalf("failed to install readable opaque conversation %q", id)
 	}
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
@@ -316,7 +316,7 @@ func TestOfflineCodexAssistantLiveProcessChecksManager(t *testing.T) {
 				t.Fatal("fixture did not establish a live process in the original manager's directory")
 			}
 			waitFor(t, "the original turn to finish", func() bool {
-				_, state := nodeassistant.W122SegmentTurn(n.segmentOps().Turns(n.state, runtimeSessionID), testThread)
+				_, state := nodeassistant.W122SegmentTurn(n.segmentOps().Turns(n.state, runtimeowner.SessionID), testThread)
 				observed := nowOf(p).TasksObserved
 				return state.Status() == proto.StatusIdle && observed
 			})
@@ -331,7 +331,7 @@ func TestOfflineCodexAssistantLiveProcessChecksManager(t *testing.T) {
 				t.Fatalf("compact returned %v", err)
 			}
 			n.codexNotified(p.Codex(), "turn/started", json.RawMessage(`{"turn":{"id":"confirmed-turn"}}`))
-			if conn, state := nodeassistant.W122SegmentTurn(n.segmentOps().Turns(n.state, runtimeSessionID), testThread); conn != p.Codex() || state.Status() != proto.StatusWorking || state.Reason().Refused() {
+			if conn, state := nodeassistant.W122SegmentTurn(n.segmentOps().Turns(n.state, runtimeowner.SessionID), testThread); conn != p.Codex() || state.Status() != proto.StatusWorking || state.Reason().Refused() {
 				t.Fatalf("segment interrupt precondition = %+v", state)
 			}
 			if _, err := requestCtx(t, ctx, n, "assistant.segment.interrupt", map[string]any{

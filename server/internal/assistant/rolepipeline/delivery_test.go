@@ -32,6 +32,9 @@ func (h *deliveryFixture) Save(_ context.Context, p *assistantwire.RolePipeline,
 	return h.save(p, r, now)
 }
 func (h *deliveryFixture) Call(_ context.Context, _, method string, params, out any) error {
+	if err, ok := cleanCheckout(h.load, method, out); ok {
+		return err
+	}
 	return h.call(method, params, out)
 }
 func (h *deliveryFixture) CheckRecovered(context.Context, assistantwire.RolePipelineStageSession) error {
@@ -62,7 +65,7 @@ func TestStageStartReconcilesWithoutResending(t *testing.T) {
 	if _, err := ClaimDelivery(ctx, h, p, target, "prior", now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second dispatch: %v", err)
 	}
-	if _, err := Decide(claimed, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "doc"}, now); !errors.Is(err, ErrConflict) {
+	if _, err := decideClean(claimed, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "doc"}, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("pending report: %v", err)
 	}
 	// Use the stored JSON after all in-flight caller state has gone away.
@@ -299,7 +302,7 @@ func TestStageSwapRequiresConfirmedAssignment(t *testing.T) {
 func TestStageWithdrawalSettlesBlockedTask(t *testing.T) {
 	ctx, now := t.Context(), time.Now()
 	p := testPipeline(t, 2)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "missing input"}, now); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "missing input"}, now); err != nil {
 		t.Fatal(err)
 	}
 	if changed, dispatch := SyncTaskReview(p, "accepted", "", now); !changed || dispatch || p.State != assistantwire.RolePipelineCancelled || p.ClosedReason != assistantwire.RolePipelineClosedTaskAccepted || FinalPassed(p) || p.Attempts[0].Accepted {

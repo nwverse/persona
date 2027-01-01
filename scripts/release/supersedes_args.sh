@@ -49,6 +49,7 @@ $(printf '%s' "$PERSONA_RELEASE_SUPERSEDES" | tr ',;' '\n\n')
 EOF
   fi
 
+  local seen=$'\n'
   while IFS= read -r spec; do
     spec="$(printf '%s' "$spec" | tr -d '[:space:]')"
     [ -n "$spec" ] || continue
@@ -56,6 +57,15 @@ EOF
       echo "invalid supersedes entry (expected version=full-commit): $spec" >&2
       return 2
     fi
+    local norm_ver="${spec%%=*}"
+    local norm_sha="${spec#*=}"
+    norm_ver="${norm_ver#v}"
+    norm_sha="$(printf '%s' "$norm_sha" | tr 'A-F' 'a-f')"
+    local norm_key="${norm_ver}=${norm_sha}"
+    case "$seen" in
+      *$'\n'"${norm_key}"$'\n'*) continue ;;
+    esac
+    seen="${seen}${norm_key}"$'\n'
     RELEASE_SUPERSEDES_ARGS+=("--supersedes" "$spec")
   done <<EOF
 $specs

@@ -17,13 +17,16 @@ import (
 // tree or act calls by stable code. blockActRemaining counts act calls that hang until the client closes the
 // connection (the node's step deadline), modeling an unresponsive helper.
 type batchFakeHelper struct {
-	mu                sync.Mutex
-	seen              []proto.PersonaControlRequest
-	tree              *proto.PersonaControlTree
-	treeCode          string
-	actCodes          []string
-	actCalls          int
-	blockActRemaining int
+	mu                   sync.Mutex
+	seen                 []proto.PersonaControlRequest
+	tree                 *proto.PersonaControlTree
+	treeCode             string
+	screen               *proto.PersonaControlScreen
+	screenSeq            []*proto.PersonaControlScreen
+	actCodes             []string
+	actCalls             int
+	blockActRemaining    int
+	blockScreenRemaining int
 }
 
 func (h *batchFakeHelper) serve(conn net.Conn) {
@@ -44,6 +47,31 @@ func (h *batchFakeHelper) serve(conn net.Conn) {
 				result.LeaseEpoch = req.MinEpoch
 			} else {
 				result.LeaseEpoch = 1
+			}
+		case "screen":
+			if h.blockScreenRemaining > 0 {
+				h.blockScreenRemaining--
+				h.mu.Unlock()
+				closed := make(chan struct{})
+				go func() {
+					buf := make([]byte, 1)
+					_, _ = conn.Read(buf)
+					close(closed)
+				}()
+				select {
+				case <-closed:
+				case <-time.After(30 * time.Second):
+				}
+				return
+			}
+			switch {
+			case len(h.screenSeq) > 0:
+				result.Screen = h.screenSeq[0]
+				h.screenSeq = h.screenSeq[1:]
+			case h.screen != nil:
+				result.Screen = h.screen
+			default:
+				result.Screen = &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
 			}
 		case "tree":
 			if h.treeCode != "" {
@@ -368,6 +396,7 @@ func TestControlBatchHaltsOnProtectedApp(t *testing.T) {
 	// A pid-only target with no resolver is fail-closed, and a resolved protected pid is refused.
 	svc2 := newControlService()
 	svc2.protectedTarget = func(app string, _, _ int) bool { return app == "System Settings" }
+	svc2.resolveAppByPID = nil
 	res2, err := svc2.Control(context.Background(), proto.PersonaControlRequest{
 		Op: "batch", PID: 4242, Batch: &batch,
 	})
@@ -520,7 +549,7 @@ func TestControlBatchFindFillByIDConsumesSecretOnce(t *testing.T) {
 		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
 		Steps: []proto.ControlBatchStep{
 			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
 		},
 	}
 	req := proto.PersonaControlRequest{
@@ -593,8 +622,8 @@ func TestControlBatchDuplicateFillReuseFailsClosed(t *testing.T) {
 		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
 		Steps: []proto.ControlBatchStep{
 			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
 		},
 	}
 	sec := &proto.ComputerSecretFill{
@@ -635,7 +664,7 @@ func TestControlBatchMissingOrMismatchedSecretTicketFailsClosed(t *testing.T) {
 		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
 		Steps: []proto.ControlBatchStep{
 			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
-			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw", FillMode: proto.ControlFillModeSecret}},
 		},
 	}
 	req := proto.PersonaControlRequest{
@@ -751,4 +780,715 @@ func TestPersonaNativeBackendSelectionAndStatus(t *testing.T) {
 		t.Fatalf("Call auto tree = %+v err=%v", res, err)
 	}
 	controlSvc.dropSession()
+}
+
+func TestResolveAppByPIDFromValidMissingAndInvalid(t *testing.T) {
+	calls := 0
+	lookup := func(pid int) (string, string, bool) {
+		calls++
+		switch pid {
+		case 4242:
+			return "  TextEdit  ", "  com.apple.TextEdit  ", true
+		case 4343:
+			return "", "com.example.BundleOnly", true
+		default:
+			return "", "", false
+		}
+	}
+	if app, bundle := resolveAppByPIDFrom(4242, lookup); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("valid pid = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByPIDFrom(4343, lookup); app != "com.example.BundleOnly" || bundle != "com.example.BundleOnly" {
+		t.Fatalf("bundle-only pid = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByPIDFrom(9999, lookup); app != "" || bundle != "" {
+		t.Fatalf("missing pid = %q %q, want fail-closed empty", app, bundle)
+	}
+	before := calls
+	for _, pid := range []int{0, -1, -4242} {
+		if app, bundle := resolveAppByPIDFrom(pid, lookup); app != "" || bundle != "" {
+			t.Fatalf("non-positive pid %d = %q %q, want empty", pid, app, bundle)
+		}
+	}
+	if calls != before { // non-positive pids must not reach lookup
+		t.Fatalf("non-positive pid reached lookup: calls %d -> %d", before, calls)
+	}
+	if app, bundle := resolveAppByPIDFrom(4242, nil); app != "" || bundle != "" {
+		t.Fatalf("nil lookup = %q %q, want fail-closed empty", app, bundle)
+	}
+}
+
+func TestDefaultResolveAppByPIDWiringAndFailClosedTree(t *testing.T) {
+	old := lookupRunningAppByPID
+	t.Cleanup(func() { lookupRunningAppByPID = old })
+	lookupRunningAppByPID = func(pid int) (string, string, bool) {
+		switch pid {
+		case 4242:
+			return "TextEdit", "com.apple.TextEdit", true
+		case 4343:
+			return "Settings", "com.apple.systempreferences", true
+		default:
+			return "", "", false
+		}
+	}
+	svc := newControlService()
+	if svc.resolveAppByPID == nil {
+		t.Fatal("newControlService did not wire the default pid resolver")
+	}
+	if app, bundle := svc.resolveAppByPID(4242); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("wired resolver = %q %q", app, bundle)
+	}
+
+	// Dead pid fails closed before dialing the helper.
+	SetControlDialer(nil)
+	dead, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: 9999})
+	if err != nil || dead.OK || dead.Code != controlCodeProtected {
+		t.Fatalf("dead pid tree = %+v err=%v", dead, err)
+	}
+	// Non-positive pid is rejected without resolution.
+	invalid, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: -7})
+	if err != nil || invalid.OK || invalid.Code != controlCodeProtected {
+		t.Fatalf("invalid pid tree = %+v err=%v", invalid, err)
+	}
+	// Resolved bundle identity protects an app whose display name alone is not canonical.
+	svc.protectedTarget = func(app string, _, _ int) bool { return app == "com.apple.systempreferences" }
+	protected, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: 4343})
+	if err != nil || protected.OK || protected.Code != controlCodeProtected {
+		t.Fatalf("protected resolved bundle tree = %+v err=%v", protected, err)
+	}
+}
+
+func TestResolveAppByPIDValidTreeReachesHelper(t *testing.T) {
+	oldLookup, oldDial := lookupRunningAppByPID, currentControlDialer()
+	t.Cleanup(func() {
+		lookupRunningAppByPID = oldLookup
+		SetControlDialer(oldDial)
+	})
+	lookupRunningAppByPID = func(pid int) (string, string, bool) {
+		if pid == 4242 {
+			return "TextEdit", "com.apple.TextEdit", true
+		}
+		return "", "", false
+	}
+	h := &batchFakeHelper{tree: batchTestTree()}
+	SetControlDialer(controlDialerFunc(func(context.Context) (net.Conn, error) {
+		server, client := net.Pipe()
+		go h.serve(server)
+		return client, nil
+	}))
+	svc := newControlService()
+	svc.protectedTarget = func(string, int, int) bool { return false }
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", PID: 4242})
+	if err != nil || !res.OK || res.Tree == nil {
+		t.Fatalf("valid pid tree = %+v err=%v", res, err)
+	}
+}
+
+func TestResolveAppByWindowIDFromValidMissingAndInvalid(t *testing.T) {
+	calls := 0
+	lookup := func(windowID int) (string, string, bool) {
+		calls++
+		switch windowID {
+		case 7070:
+			return "  TextEdit  ", "  com.apple.TextEdit  ", true
+		case 7071:
+			return "", "com.example.BundleOnly", true
+		default:
+			return "", "", false
+		}
+	}
+	if app, bundle := resolveAppByWindowIDFrom(7070, lookup); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("valid window = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByWindowIDFrom(7071, lookup); app != "com.example.BundleOnly" || bundle != "com.example.BundleOnly" {
+		t.Fatalf("bundle-only window = %q %q", app, bundle)
+	}
+	if app, bundle := resolveAppByWindowIDFrom(9999, lookup); app != "" || bundle != "" {
+		t.Fatalf("missing window = %q %q, want fail-closed empty", app, bundle)
+	}
+	before := calls
+	for _, windowID := range []int{0, -1, -7070} {
+		if app, bundle := resolveAppByWindowIDFrom(windowID, lookup); app != "" || bundle != "" {
+			t.Fatalf("non-positive window %d = %q %q, want empty", windowID, app, bundle)
+		}
+	}
+	if calls != before {
+		t.Fatalf("non-positive window reached lookup: calls %d -> %d", before, calls)
+	}
+	if app, bundle := resolveAppByWindowIDFrom(7070, nil); app != "" || bundle != "" {
+		t.Fatalf("nil lookup = %q %q, want fail-closed empty", app, bundle)
+	}
+}
+
+func TestWindowOnlyTargetProtectedAndFailClosed(t *testing.T) {
+	oldDial := currentControlDialer()
+	SetControlDialer(nil)
+	t.Cleanup(func() { SetControlDialer(oldDial) })
+
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, Ref: "e:1"},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+		},
+	}
+	requests := func() []proto.PersonaControlRequest {
+		return []proto.PersonaControlRequest{
+			{Op: "open_lease", Session: "s", WindowID: 4242, ApprovalRevision: 1},
+			{Op: "tree", Session: "s", WindowID: 4242},
+			{Op: "act", Session: "s", WindowID: 4242, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+			{Op: "batch", Session: "s", WindowID: 4242, Batch: &batch},
+		}
+	}
+
+	oldLookup := lookupRunningAppByWindowID
+	t.Cleanup(func() { lookupRunningAppByWindowID = oldLookup })
+	lookupRunningAppByWindowID = func(windowID int) (string, string, bool) {
+		if windowID == 4242 {
+			return "TextEdit", "com.apple.TextEdit", true
+		}
+		return "", "", false
+	}
+	wired := newControlService()
+	if wired.resolveAppByWindowID == nil {
+		t.Fatal("newControlService did not wire the default window resolver")
+	}
+	if app, bundle := wired.resolveAppByWindowID(4242); app != "TextEdit" || bundle != "com.apple.TextEdit" {
+		t.Fatalf("wired window resolver = %q %q", app, bundle)
+	}
+	if dead, err := wired.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", WindowID: 9999}); err != nil ||
+		dead.OK || dead.Code != controlCodeProtected || !strings.Contains(dead.Reason, "target window could not be resolved") {
+		t.Fatalf("dead window-only tree = %+v err=%v", dead, err)
+	}
+
+	// An unresolved window-only target is fail-closed for every path, matching pid-only behavior.
+	svc := newControlService()
+	svc.resolveAppByWindowID = nil
+	for _, req := range requests() {
+		res, err := svc.Control(context.Background(), req)
+		if err != nil || res.OK || res.Code != controlCodeProtected || !strings.Contains(res.Reason, "target window could not be resolved") {
+			t.Fatalf("unresolved window-only %s = %+v err=%v", req.Op, res, err)
+		}
+	}
+
+	// A resolved protected window-only target is refused even when only the bundle id matches.
+	svc.resolveAppByWindowID = func(windowID int) (string, string) {
+		if windowID == 4242 {
+			return "System Settings", "com.apple.systempreferences"
+		}
+		return "", ""
+	}
+	svc.protectedTarget = func(app string, _, _ int) bool { return app == "com.apple.systempreferences" }
+	for _, req := range requests() {
+		res, err := svc.Control(context.Background(), req)
+		if err != nil || res.OK || res.Code != controlCodeProtected {
+			t.Fatalf("protected window-only %s = %+v err=%v", req.Op, res, err)
+		}
+		if req.Op != "open_lease" && !strings.Contains(res.Reason, "protected app") {
+			t.Fatalf("protected window-only %s reason = %q", req.Op, res.Reason)
+		}
+	}
+}
+
+func TestResolveAppByWindowIDValidTreeReachesHelper(t *testing.T) {
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	svc.resolveAppByWindowID = func(windowID int) (string, string) {
+		if windowID == 4242 {
+			return "TextEdit", "com.apple.TextEdit"
+		}
+		return "", ""
+	}
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "tree", Session: "s", WindowID: 4242})
+	if err != nil || !res.OK || res.Tree == nil {
+		t.Fatalf("valid window-only tree = %+v err=%v", res, err)
+	}
+}
+
+func TestMixedAppAndIDTargetsCannotBypassProtectedChecks(t *testing.T) {
+	oldDial := currentControlDialer()
+	SetControlDialer(nil)
+	t.Cleanup(func() { SetControlDialer(oldDial) })
+
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindAssert, Assertion: "exists", Ref: "e:1"},
+		},
+	}
+	makeReq := func(op, app string, pid, window int) proto.PersonaControlRequest {
+		req := proto.PersonaControlRequest{Op: op, Session: "s", App: app, PID: pid, WindowID: window}
+		switch op {
+		case "open_lease":
+			req.ApprovalRevision = 1
+		case "act":
+			req.Action = &proto.PersonaControlAction{Op: "click", Ref: "e:1"}
+		case "batch":
+			b := batch
+			req.Batch = &b
+		}
+		return req
+	}
+	ops := []string{"open_lease", "tree", "act", "batch"}
+	notes := func(int) (string, string) { return "Notes", "com.apple.Notes" }
+	mail := func(int) (string, string) { return "Mail", "com.apple.mail" }
+	protected := func(int) (string, string) { return "System Settings", "com.apple.systempreferences" }
+	unresolved := func(int) (string, string) { return "", "" }
+
+	cases := []struct {
+		name           string
+		app            string
+		pid, window    int
+		pidResolver    func(int) (string, string)
+		windowResolver func(int) (string, string)
+	}{
+		{"benign app + protected window_id", "Notes", 0, 4242, nil, protected},
+		{"benign app + protected pid", "Notes", 101, 0, protected, nil},
+		{"benign app + mismatched pid identity", "Notes", 101, 0, mail, nil},
+		{"benign app + mismatched window identity", "Notes", 0, 4242, nil, mail},
+		{"benign app + mismatched pid/window pair", "Notes", 101, 4242, notes, mail},
+		{"benign app + unresolved pid", "Notes", 101, 0, unresolved, nil},
+		{"benign app + unresolved window_id", "Notes", 0, 4242, nil, unresolved},
+		{"protected app + matching resolved window_id", "System Settings", 0, 4242, nil, protected},
+		{"protected app + matching resolved pid", "System Settings", 101, 0, protected, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newControlService()
+			svc.resolveAppByPID = tc.pidResolver
+			svc.resolveAppByWindowID = tc.windowResolver
+			for _, op := range ops {
+				res, err := svc.Control(context.Background(), makeReq(op, tc.app, tc.pid, tc.window))
+				if err != nil || res.OK || res.Code != controlCodeProtected {
+					t.Fatalf("%s %s = %+v err=%v", tc.name, op, res, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMatchingAppAndValidIDsAreAllowed(t *testing.T) {
+	resolver := func(id int) (string, string) {
+		if id == 42 || id == 4242 {
+			return "TextEdit", "com.apple.TextEdit"
+		}
+		return "", ""
+	}
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{{Kind: proto.ControlBatchKindAssert, Assertion: "exists", Ref: "e:1"}},
+	}
+
+	t.Run("open_lease", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "open_lease", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242, ApprovalRevision: 1,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("open_lease with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("tree", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "tree", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242,
+		})
+		if err != nil || !res.OK || res.Tree == nil {
+			t.Fatalf("tree with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("act", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		openBatchLease(t, svc, "TextEdit", 1)
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "act", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242, TreeRevision: 7,
+			Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"},
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("act with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("batch", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree()}
+		svc := newBatchTestService(t, h)
+		svc.resolveAppByPID, svc.resolveAppByWindowID = resolver, resolver
+		openBatchLease(t, svc, "TextEdit", 1)
+		b := batch
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+			Op: "batch", Session: "s", App: "TextEdit", PID: 42, WindowID: 4242,
+			ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, Batch: &b,
+		})
+		if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK {
+			t.Fatalf("batch with matching app and ids = %+v err=%v", res, err)
+		}
+	})
+}
+
+func TestControlBatchFillModesAndEmptySetValue(t *testing.T) {
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, ID: "name", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$name", FillMode: proto.ControlFillModeSetValue}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "e:2", Text: "typed", FillMode: proto.ControlFillModeTypeText}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "e:2", Text: "replaced", FillMode: proto.ControlFillModeSetValue}},
+		},
+	}
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+	})
+	if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Executed != 4 {
+		t.Fatalf("batch = %+v err=%v", res, err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var fills []proto.PersonaControlAction
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "fill" {
+			fills = append(fills, *seen.Action)
+		}
+	}
+	if len(fills) != 3 {
+		t.Fatalf("fill actions = %+v", fills)
+	}
+	if fills[0].Ref != "e:2" || fills[0].FillMode != proto.ControlFillModeSetValue || fills[0].Text != "" {
+		t.Fatalf("empty set_value action = %+v", fills[0])
+	}
+	if fills[1].Ref != "e:2" || fills[1].FillMode != proto.ControlFillModeTypeText || fills[1].Text != "typed" {
+		t.Fatalf("type_text action = %+v", fills[1])
+	}
+	if fills[2].Ref != "e:2" || fills[2].FillMode != proto.ControlFillModeSetValue || fills[2].Text != "replaced" {
+		t.Fatalf("set_value action = %+v", fills[2])
+	}
+}
+
+func TestControlBatchProtectedScreenBlocksFrontmostAndMidBatch(t *testing.T) {
+	settings := &proto.PersonaControlScreen{
+		Apps: []proto.PersonaControlScreenApp{
+			{Name: "TextEdit", Bundle: "com.apple.TextEdit", PID: 42, Running: true},
+			{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 7, Running: true, Active: true},
+		},
+		Windows: []proto.PersonaControlScreenWindow{},
+	}
+	benign := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:2"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+		},
+	}
+	t.Run("frontmost protected app initially", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree(), screen: settings}
+		svc := newBatchTestService(t, h)
+		openBatchLease(t, svc, "TextEdit", 1)
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "batch", Session: "s", App: "TextEdit", Batch: &batch})
+		if err != nil || res.OK || res.Code != controlCodeProtected || res.Batch == nil || !res.Batch.Halted {
+			t.Fatalf("batch = %+v err=%v", res, err)
+		}
+		if res.Batch.Steps[0].Code != controlCodeProtected || res.Batch.Steps[1].Status != proto.ControlBatchStatusSkipped {
+			t.Fatalf("receipts = %+v", res.Batch.Steps)
+		}
+		h.mu.Lock()
+		acts := h.actCalls
+		h.mu.Unlock()
+		if acts != 0 {
+			t.Fatalf("frontmost protected screen still ran %d act(s)", acts)
+		}
+	})
+	t.Run("protected UI appears mid-batch", func(t *testing.T) {
+		h := &batchFakeHelper{tree: batchTestTree(), screenSeq: []*proto.PersonaControlScreen{benign, settings}}
+		svc := newBatchTestService(t, h)
+		openBatchLease(t, svc, "TextEdit", 1)
+		res, err := svc.Control(context.Background(), proto.PersonaControlRequest{Op: "batch", Session: "s", App: "TextEdit", Batch: &batch})
+		if err != nil || res.OK || res.Code != controlCodeProtected || res.Batch == nil || !res.Batch.Halted {
+			t.Fatalf("batch = %+v err=%v", res, err)
+		}
+		if res.Batch.Steps[0].Status != proto.ControlBatchStatusOK || res.Batch.Steps[1].Code != controlCodeProtected ||
+			res.Batch.Steps[2].Status != proto.ControlBatchStatusSkipped {
+			t.Fatalf("receipts = %+v", res.Batch.Steps)
+		}
+		h.mu.Lock()
+		acts := h.actCalls
+		h.mu.Unlock()
+		if acts != 1 {
+			t.Fatalf("mid-batch protected screen ran %d acts, want 1", acts)
+		}
+	})
+}
+
+func TestControlBatchLegacyTicketedFillCompatibility(t *testing.T) {
+	oldTaker := fillTaker
+	ticket := "batch-fill-ticket-legacy"
+	used := 0
+	fillTaker = func(got string) [][]byte {
+		if got != ticket || used > 0 {
+			return nil
+		}
+		used++
+		return [][]byte{[]byte("s3cret")}
+	}
+	t.Cleanup(func() { fillTaker = oldTaker })
+
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
+			// N-1 hub/client shape: omitted fill_mode and empty text select the ticketed secret value.
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "$pw"}},
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "fill", Ref: "e:1", Text: "plain", FillMode: proto.ControlFillModeTypeText}},
+		},
+	}
+	res, err := svc.ControlWithSecrets(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+	}, &proto.ComputerSecretFill{
+		Ticket: ticket, App: "com.apple.TextEdit",
+		Items: []proto.BrowserSecretItem{{Ref: "$pw", Kind: proto.SecretKindConcealed}},
+	})
+	if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Executed != 3 {
+		t.Fatalf("legacy ticketed fill batch = %+v err=%v", res, err)
+	}
+	h.mu.Lock()
+	var fills []proto.PersonaControlAction
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "fill" {
+			fills = append(fills, *seen.Action)
+		}
+	}
+	h.mu.Unlock()
+	if len(fills) != 2 {
+		t.Fatalf("fill actions = %+v", fills)
+	}
+	if fills[0].Ref != "e:2" || fills[0].Text != "s3cret" || fills[0].FillMode != proto.ControlFillModeTypeText {
+		t.Fatalf("legacy ticketed fill action = %+v", fills[0])
+	}
+	if fills[1].Ref != "e:1" || fills[1].Text != "plain" || fills[1].FillMode != proto.ControlFillModeTypeText {
+		t.Fatalf("explicit type_text action = %+v", fills[1])
+	}
+	if used != 1 {
+		t.Fatalf("ticket uses = %d, want 1", used)
+	}
+}
+
+func TestControlBatchExplicitNonSecretFillsIsolatedFromTicket(t *testing.T) {
+	oldTaker := fillTaker
+	ticket := "batch-fill-ticket-isolation"
+	used := 0
+	fillTaker = func(got string) [][]byte {
+		if got != ticket {
+			return nil
+		}
+		used++
+		return [][]byte{[]byte("s3cret")}
+	}
+	t.Cleanup(func() { fillTaker = oldTaker })
+
+	cases := []struct {
+		name   string
+		action proto.PersonaControlAction
+	}{
+		{"explicit type_text empty", proto.PersonaControlAction{Op: "fill", Ref: "e:2", FillMode: proto.ControlFillModeTypeText}},
+		{"explicit set_value empty", proto.PersonaControlAction{Op: "fill", Ref: "e:2", FillMode: proto.ControlFillModeSetValue}},
+		{"explicit type_text with text", proto.PersonaControlAction{Op: "fill", Ref: "e:2", Text: "plain", FillMode: proto.ControlFillModeTypeText}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			used = 0
+			h := &batchFakeHelper{tree: batchTestTree()}
+			svc := newBatchTestService(t, h)
+			openBatchLease(t, svc, "TextEdit", 1)
+			action := tc.action
+			batch := proto.ControlBatch{
+				ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+				Steps: []proto.ControlBatchStep{{Kind: proto.ControlBatchKindAct, Action: &action}},
+			}
+			res, err := svc.ControlWithSecrets(context.Background(), proto.PersonaControlRequest{
+				Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+				ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+			}, &proto.ComputerSecretFill{
+				Ticket: ticket, App: "com.apple.TextEdit",
+				Items: []proto.BrowserSecretItem{{Ref: "e:2", Kind: proto.SecretKindConcealed}},
+			})
+			if err != nil {
+				t.Fatalf("transport error: %v", err)
+			}
+			if res.OK || res.Code != "secret_unavailable" || res.Batch == nil || !res.Batch.Halted || res.Batch.Executed != 0 {
+				t.Fatalf("explicit non-secret fill with ticket = %+v batch=%+v", res, res.Batch)
+			}
+			h.mu.Lock()
+			acts := h.actCalls
+			h.mu.Unlock()
+			if acts != 0 || used != 0 {
+				t.Fatalf("explicit non-secret fill reached act/ticket: acts=%d ticketUses=%d", acts, used)
+			}
+		})
+	}
+
+	// A legacy ticketed fill alongside an explicit empty set_value resolves only the legacy action.
+	used = 0
+	h := &batchFakeHelper{tree: batchTestTree()}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	legacy := proto.PersonaControlAction{Op: "fill", Ref: "$pw"}
+	setEmpty := proto.PersonaControlAction{Op: "fill", Ref: "e:1", FillMode: proto.ControlFillModeSetValue}
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindFind, ID: "pw", Query: "Name", Role: "AXTextField", TimeoutMS: 1000},
+			{Kind: proto.ControlBatchKindAct, Action: &legacy},
+			{Kind: proto.ControlBatchKindAct, Action: &setEmpty},
+		},
+	}
+	res, err := svc.ControlWithSecrets(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7,
+	}, &proto.ComputerSecretFill{
+		Ticket: ticket, App: "com.apple.TextEdit",
+		Items: []proto.BrowserSecretItem{{Ref: "$pw", Kind: proto.SecretKindConcealed}},
+	})
+	if err != nil || !res.OK || res.Batch == nil || !res.Batch.OK || res.Batch.Executed != 3 {
+		t.Fatalf("mixed legacy/set_value batch = %+v err=%v", res, err)
+	}
+	h.mu.Lock()
+	var fills []proto.PersonaControlAction
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "fill" {
+			fills = append(fills, *seen.Action)
+		}
+	}
+	h.mu.Unlock()
+	if len(fills) != 2 {
+		t.Fatalf("mixed fill actions = %+v", fills)
+	}
+	if fills[0].Ref != "e:2" || fills[0].Text != "s3cret" {
+		t.Fatalf("legacy fill in mixed batch = %+v", fills[0])
+	}
+	if fills[1].Ref != "e:1" || fills[1].Text != "" || fills[1].FillMode != proto.ControlFillModeSetValue {
+		t.Fatalf("empty set_value in mixed batch = %+v", fills[1])
+	}
+	if used != 1 {
+		t.Fatalf("ticket uses = %d, want 1", used)
+	}
+}
+
+func TestControlBatchProtectedScreenBoundedByTimeout(t *testing.T) {
+	cases := []struct {
+		name           string
+		totalTimeoutMS int
+		stepTimeoutMS  int
+	}{
+		{"batch budget bounds screen read", 300, 0},
+		{"step timeout bounds screen read", 5000, 250},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &batchFakeHelper{tree: batchTestTree(), blockScreenRemaining: 1}
+			svc := newBatchTestService(t, h)
+			openBatchLease(t, svc, "TextEdit", 1)
+			batch := proto.ControlBatch{
+				ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: tc.totalTimeoutMS,
+				Steps: []proto.ControlBatchStep{
+					{Kind: proto.ControlBatchKindAct, TimeoutMS: tc.stepTimeoutMS,
+						Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+				},
+			}
+			start := time.Now()
+			res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+				Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+			})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("transport error: %v", err)
+			}
+			if res == nil || res.OK || res.Batch == nil || !res.Batch.Halted {
+				t.Fatalf("stalled screen batch = %+v", res)
+			}
+			if res.Code != controlCodeProtected || len(res.Batch.Steps) != 1 ||
+				res.Batch.Steps[0].Status != proto.ControlBatchStatusFailed ||
+				res.Batch.Steps[0].Code != controlCodeProtected ||
+				!strings.Contains(res.Batch.Steps[0].Reason, "protected screen could not be verified") {
+				t.Fatalf("stalled screen receipt = %+v", res.Batch.Steps)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("stalled screen read was not bounded by the batch/step timeout: elapsed %s", elapsed)
+			}
+			h.mu.Lock()
+			acts := h.actCalls
+			sawScreen := false
+			for _, seen := range h.seen {
+				if seen.Op == "screen" {
+					sawScreen = true
+				}
+			}
+			h.mu.Unlock()
+			if acts != 0 || !sawScreen {
+				t.Fatalf("stalled screen read acts=%d sawScreen=%v", acts, sawScreen)
+			}
+		})
+	}
+}
+
+func TestControlBatchRecoverBlockedWhenScreenTurnsProtected(t *testing.T) {
+	settings := &proto.PersonaControlScreen{
+		Apps: []proto.PersonaControlScreenApp{
+			{Name: "TextEdit", Bundle: "com.apple.TextEdit", PID: 42, Running: true},
+			{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 7, Running: true, Active: true},
+		},
+		Windows: []proto.PersonaControlScreenWindow{},
+	}
+	benign := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{}, Windows: []proto.PersonaControlScreenWindow{}}
+	h := &batchFakeHelper{tree: batchTestTree(), actCodes: []string{"element_unavailable"},
+		screenSeq: []*proto.PersonaControlScreen{benign, settings}}
+	svc := newBatchTestService(t, h)
+	openBatchLease(t, svc, "TextEdit", 1)
+	batch := proto.ControlBatch{
+		ApprovalRevision: 1, LeaseEpoch: 1, TreeRevision: 7, TotalTimeoutMS: 5000,
+		Steps: []proto.ControlBatchStep{
+			{Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "click", Ref: "e:1"}},
+			{Kind: proto.ControlBatchKindRecover, TimeoutMS: 500, Fallback: &proto.ControlBatchStep{
+				Kind: proto.ControlBatchKindAct, Action: &proto.PersonaControlAction{Op: "press", Key: "escape"},
+			}},
+		},
+	}
+	res, err := svc.Control(context.Background(), proto.PersonaControlRequest{
+		Op: "batch", Session: "s", App: "TextEdit", Batch: &batch,
+	})
+	if err != nil || res.OK || res.Code != controlCodeProtected || res.Batch == nil || !res.Batch.Halted {
+		t.Fatalf("recover with protected screen = %+v err=%v", res, err)
+	}
+	if len(res.Batch.Steps) != 2 ||
+		res.Batch.Steps[0].Status != proto.ControlBatchStatusFailed || res.Batch.Steps[0].Code != "element_unavailable" ||
+		res.Batch.Steps[1].Status != proto.ControlBatchStatusFailed || res.Batch.Steps[1].Code != controlCodeProtected {
+		t.Fatalf("recover receipts = %+v", res.Batch.Steps)
+	}
+	h.mu.Lock()
+	acts := h.actCalls
+	sawRecoverAct := false
+	for _, seen := range h.seen {
+		if seen.Op == "act" && seen.Action != nil && seen.Action.Op == "press" {
+			sawRecoverAct = true
+		}
+	}
+	h.mu.Unlock()
+	if acts != 1 || sawRecoverAct {
+		t.Fatalf("recover fallback executed under protected screen: acts=%d sawRecover=%v", acts, sawRecoverAct)
+	}
 }

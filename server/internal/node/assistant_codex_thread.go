@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -149,7 +150,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		if c.Process().Origin() != originInbox && n.assistantOrigin(id) != originInbox {
 			var cfg proto.AssistantLark
 			if nodeassistant.OneMemory(cwd) {
-				cfg = n.assistantLark(ctx)
+				cfg = n.commandLink().Config(ctx)
 			}
 			memoryPrompt = sessionassistant.CodexMemoryPrompt(link.MemDir, cfg)
 		}
@@ -210,7 +211,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		return nodekit.ErrVisitorMismatch
 	}
 	timing.Mark("codex_thread_opened", true)
-	threadPath := stripWinExtendedPath(res.Thread().Path)
+	threadPath := localpath.StripWinExtendedPath(res.Thread().Path)
 	sessionID := res.Thread().ID
 	if native && !resume && n.codexPool != nil {
 		sessionID = n.codexPool.RegisterAssistant(home, res.Thread().ID, threadPath)
@@ -316,7 +317,7 @@ func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) { e.n.clearAssi
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
 	n := ownerOf(p, e.n)
-	paths, err := n.saveImages(images)
+	paths, err := n.SaveImages(images)
 	if err != nil {
 		return "", nil, err
 	}

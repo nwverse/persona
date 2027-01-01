@@ -80,7 +80,7 @@ test('Wave 100: observable façades retain their trace, public API and export fi
   ]);
   assert.deepEqual(declarations(feed, [
     'AssistantFeedModel.get timeline(): ConversationCausality {'
-  ]), [
+  ], ['  @Trace timelineEntries: Record<string, Object>[] = [];']), [
     [77, '33a3352fa725f2f033306238c231c3683ac39f6aa4e97b3e8726d900398ca762'],
     [114, 'b322d6c74735b3b12265f2a94b42b59a1fc8a670a5e08dae2504d079213ed558'],
     [13, 'a5d7a8a35124685a8fbedbc8481b8deb79f654c8da65fc5adfbd31281f4998ea']

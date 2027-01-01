@@ -5,11 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/screen"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +12,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 func toolResult(id, toolUse, text string) string {
@@ -57,12 +59,12 @@ func TestOutsideAskPluginPermissionsOwnQuestionUntilInactive(t *testing.T) {
 			status, out := pluginPost(t, pluginSocket(t, n), "poll", map[string]any{
 				"session_id": sidA, "plugin_version": "0.3.0", "capabilities": []string{"permissions"}, "wait_ms": 50,
 			})
-			if status != 200 || out["permissions"] != true || !n.ccPluginPermissionsCapable(sidA, os.Getpid()) {
+			if status != 200 || out["permissions"] != true || !n.ccPlugins.PermissionsCapable(sidA, os.Getpid(), time.Now()) {
 				t.Fatalf("plugin permission authorization: %d %v", status, out)
 			}
 			assertFallback(false) // native ix_ owns the ask even before its permission request arrives
 			n.ccPlugins.Mu.Lock()
-			n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-ccPluginStale - time.Second)
+			n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-peer.PluginStale - time.Second)
 			n.ccPlugins.Mu.Unlock()
 			assertFallback(true)
 		})

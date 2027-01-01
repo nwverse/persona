@@ -229,7 +229,7 @@ func (e *Executor) reclaimOccupant(ctx context.Context, root string) string {
 	if e.n.agentRunsIn(root) {
 		return "worktree_in_use"
 	}
-	if e.n.host.WorkspaceTerminalIn(root) {
+	if e.n.WorkspaceTerminalIn(root) {
 		return "worktree_terminal_open"
 	}
 	if busy, err := e.n.host.ProcessBusy(ctx, root); err != nil {

@@ -23,7 +23,7 @@ var assistantSettle atomic.Int64 // ns; 0 means time.Second (tests only: shortSe
 func settleFor() time.Duration { return cmp.Or(time.Duration(assistantSettle.Load()), time.Second) }
 
 func (n *Node) RoundTranscript(id string) (nodeassistant.RoundAnchor, error) {
-	tr, err := nodeassistant.ParseRoundAnchor(n.transcriptPath(id))
+	tr, err := nodeassistant.ParseRoundAnchor(n.TranscriptPath(id))
 	if err != nil {
 		n.logf("assistant %s: read its transcript for the round: %v", id, err)
 	}

@@ -200,6 +200,8 @@ class HttpTasksApi internal constructor(
      * step task was observed modern, an omission of both is an authoritative withdrawal rather than an older hub.
      */
     private val coreAskFieldsObserved = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Manager key whose response last attested each [coreAskFieldsObserved] id; unmanaged responses use "". */
+    private val coreAskFieldsObservedOwners = java.util.concurrent.ConcurrentHashMap<String, String>()
     /**
      * Managers that have proven the #39005 field set on a direct read: a non-empty `part_of` on a Core detail
      * response, or a non-empty `part_of` or Core list `seen_at` on a Core list response. An older hub's federation
@@ -1233,7 +1235,7 @@ class HttpTasksApi internal constructor(
         val currentFeatures = features?.value
         val previousFeatures = partOfObservedFeatures
         if (previousFeatures != null && (currentFeatures == null || !currentFeatures.containsAll(previousFeatures))) {
-            coreManagerPartOfObserved.clear()
+            clearManagerPartOfObservation()
         }
         partOfObservedFeatures = currentFeatures
         val roster = AssistantManagerChoice.roster() ?: return
@@ -1246,38 +1248,92 @@ class HttpTasksApi internal constructor(
         for ((id, fingerprint) in fingerprints) {
             val previous = partOfObservedRoster[id]
             if (previous != null && previous != fingerprint) {
-                coreManagerPartOfObserved.remove(id)
+                forgetManagerPartOf(id)
             }
             partOfObservedRoster[id] = fingerprint
         }
         val removed = partOfObservedRoster.keys.filter { it !in fingerprints }
         for (id in removed) {
-            coreManagerPartOfObserved.remove(id)
+            forgetManagerPartOf(id)
             partOfObservedRoster.remove(id)
         }
         // A manager the current roster does not list at all is no longer a proven #39005 producer either.
         for (id in coreManagerPartOfObserved.toList()) {
-            if (id.isNotEmpty() && id !in fingerprints) coreManagerPartOfObserved.remove(id)
+            if (id.isNotEmpty() && id !in fingerprints) forgetManagerPartOf(id)
+        }
+        for (owner in coreAskFieldsObservedOwners.values.toSet()) {
+            if (owner.isNotEmpty() && owner !in fingerprints) forgetManagerPartOf(owner)
         }
     }
 
     private fun rosterFingerprint(entry: HubManager): String =
         entry.moduleFeatures?.sorted()?.joinToString("\u0001")?.let { "f:$it" } ?: "absent"
 
+    /** Forgets one step's cached modern ask fields once its ask-field observation is revoked. */
+    private fun clearStepAskFieldsObservation(id: String) {
+        val prior = coreStepAuthorities[id] ?: return
+        if (!prior.modernObserved && prior.needsKind == null && prior.askPending == null) return
+        coreStepAuthorities[id] = prior.copy(
+            needsKind = null,
+            needsSince = null,
+            askPending = null,
+            modernObserved = false,
+        )
+    }
+
+    @Synchronized
+    private fun rememberCoreAskFieldsObserved(id: String, manager: String?) {
+        coreAskFieldsObserved.add(id)
+        coreAskFieldsObservedOwners[id] = managerKey(manager)
+    }
+
+    @Synchronized
+    private fun forgetCoreAskFieldsObserved(id: String) {
+        coreAskFieldsObserved.remove(id)
+        coreAskFieldsObservedOwners.remove(id)
+        clearStepAskFieldsObservation(id)
+    }
+
+    private fun forgetCoreAskFieldsOwnedBy(key: String) {
+        val ids = coreAskFieldsObservedOwners.filterValues { it == key }.keys.toList()
+        for (id in ids) {
+            coreAskFieldsObserved.remove(id)
+            coreAskFieldsObservedOwners.remove(id)
+            clearStepAskFieldsObservation(id)
+        }
+    }
+
+    @Synchronized
+    private fun clearCoreAskFieldsObservation() {
+        val ids = coreAskFieldsObserved.toList()
+        coreAskFieldsObserved.clear()
+        coreAskFieldsObservedOwners.clear()
+        for (id in ids) clearStepAskFieldsObservation(id)
+    }
+
     @Synchronized
     private fun forgetManagerPartOf(manager: String?) {
-        coreManagerPartOfObserved.remove(managerKey(manager))
+        val key = managerKey(manager)
+        coreManagerPartOfObserved.remove(key)
+        forgetCoreAskFieldsOwnedBy(key)
     }
 
     @Synchronized
     private fun invalidateManagerPartOf(manager: String?) {
         val key = managerKey(manager)
-        if (key.isEmpty()) coreManagerPartOfObserved.clear() else coreManagerPartOfObserved.remove(key)
+        if (key.isEmpty()) {
+            coreManagerPartOfObserved.clear()
+            clearCoreAskFieldsObservation()
+        } else {
+            coreManagerPartOfObserved.remove(key)
+            forgetCoreAskFieldsOwnedBy(key)
+        }
     }
 
     @Synchronized
     private fun clearManagerPartOfObservation() {
         coreManagerPartOfObserved.clear()
+        clearCoreAskFieldsObservation()
     }
 
 
@@ -1320,11 +1376,23 @@ class HttpTasksApi internal constructor(
     }
 
     /**
+     * Positive pre-#38669 detail signal: an explicit `ask` object that omits both additive `ask_pending` and `needs`
+     * on a response whose `part_of` is absent or blank. Older managers omit both fields while asks remain open, so the
+     * omission is unknown rather than an authoritative withdrawal.
+     */
+    private fun isPre38669AskDetail(raw: JsonObject): Boolean {
+        val partOf = (raw["part_of"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        if (partOf.isNotEmpty()) return false
+        return raw["ask"] is JsonObject && !raw.containsKey("ask_pending") && !raw.containsKey("needs")
+    }
+
+    /**
      * Records a Core detail response for #39005. A non-empty `part_of` proves the manager emits the field set and is
      * processed first. Only when `part_of` is absent or blank is an explicit `ask` object that omits both additive
-     * `ask_pending` and `needs` positive evidence of a pre-#38669 manager and revokes earlier detail authority; a
-     * Needs-you detail without those fields can be a modern no-ask interruption (`summary.go:257`), so omission alone
-     * never revokes authority. Detail `seen_at` predates #39005 and never proves it.
+     * `ask_pending` and `needs` positive evidence of a pre-#38669 manager and revokes earlier detail authority and the
+     * manager's ask-field observations; a Needs-you detail without those fields can be a modern no-ask interruption
+     * (`summary.go:257`), so omission alone never revokes authority. Detail `seen_at` predates #39005 and never proves
+     * it.
      */
     private fun observeCoreDetailPartOf(raw: JsonObject, manager: String?) {
         val key = managerKey(manager)
@@ -1333,8 +1401,10 @@ class HttpTasksApi internal constructor(
             synchronized(this) { coreManagerPartOfObserved.add(key) }
             return
         }
-        if (raw["ask"] is JsonObject && !raw.containsKey("ask_pending") && !raw.containsKey("needs")) {
+        if (isPre38669AskDetail(raw)) {
             forgetManagerPartOf(key)
+            val rawId = (raw["id"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+            if (rawId != null) forgetCoreAskFieldsObserved(rawId)
         }
     }
 
@@ -1359,16 +1429,22 @@ class HttpTasksApi internal constructor(
             null
         } ?: return null
         val manager = detailOwner(owner, raw, row)
+        val pre38669 = isPre38669AskDetail(raw)
         observeCoreDetailPartOf(raw, manager)
+        if (pre38669) forgetCoreAskFieldsObserved(row.id)
         val priorVersion = coreStepAuthorityVersions[row.id] ?: -1L
         if (version < priorVersion) return coreStepAuthorities[row.id]
         val prior = coreStepAuthorities[row.id]
+        // A pre-#38669 response's omitted ask fields are unknown, not a modern observation: never carry the prior
+        // modern flag or a cached merged row's carried needs/ask_pending into this response's authority.
+        val modernObserved = !pre38669 && (row.id in coreAskFieldsObserved || prior?.modernObserved == true)
+        val previousRow = if (pre38669) row.copy(needs = null, askPending = null) else row
         // A non-empty `part_of` is always authoritative. An omitted `part_of` is authoritative only for a manager
         // that proved #39005 on its direct detail/list route, so an older hub/manager detail keeps the known parent.
         val authority = summary.stepAskAuthority(
-            previous = row,
+            previous = previousRow,
             askedAt = row.ask?.askedAt,
-            modernObserved = row.id in coreAskFieldsObserved || prior?.modernObserved == true,
+            modernObserved = modernObserved,
             partOfAuthoritative = detailPartOfAuthoritative(manager),
             prior = prior,
         )
@@ -1406,9 +1482,11 @@ class HttpTasksApi internal constructor(
             val startVersion = synchronized(todoCacheLock) { todoCacheVersions[id] ?: 0L }
             val response = callForManager(manager, path("tasks", id))
             val raw = response["task"] as? JsonObject ?: return null
-            if (raw.containsKey("needs") || raw.containsKey("ask_pending")) coreAskFieldsObserved.add(id)
             val stepOwner = detailOwner(manager, raw, previous)
+            if (raw.containsKey("needs") || raw.containsKey("ask_pending")) rememberCoreAskFieldsObserved(id, stepOwner)
+            val pre38669 = isPre38669AskDetail(raw)
             observeCoreDetailPartOf(raw, stepOwner)
+            if (pre38669) stepStates.remove(id)
             val merged = mergeCoreTaskDetail(
                 previous,
                 raw,
@@ -1462,9 +1540,13 @@ class HttpTasksApi internal constructor(
             val startVersion = synchronized(todoCacheLock) { todoCacheVersions[id] ?: 0L }
             val response = callForManager(manager, path("tasks", id))
             val raw = response["task"] as? JsonObject ?: return null
-            if (raw.containsKey("needs") || raw.containsKey("ask_pending")) coreAskFieldsObserved.add(id)
             val detailOwnerValue = detailOwner(manager, raw, previous)
+            if (raw.containsKey("needs") || raw.containsKey("ask_pending")) {
+                rememberCoreAskFieldsObserved(id, detailOwnerValue)
+            }
+            val pre38669 = isPre38669AskDetail(raw)
             observeCoreDetailPartOf(raw, detailOwnerValue)
+            if (pre38669) stepStates.remove(id)
             val merged = mergeCoreTaskDetail(
                 previous,
                 raw,
@@ -1556,11 +1638,11 @@ class HttpTasksApi internal constructor(
             if (row.partOf.isNullOrBlank() && prior == null && !referenced && known?.partOf?.isNotBlank() != true) {
                 continue
             }
-            if (row.needs != null || row.askPending != null) coreAskFieldsObserved.add(row.id)
+            val owner = row.manager ?: known?.manager
+            if (row.needs != null || row.askPending != null) rememberCoreAskFieldsObserved(row.id, owner)
             val fresh = !entry.reused
             val priorVersion = coreStepAuthorityVersions[row.id] ?: -1L
             val movedSinceSnapshot = curVersion != (prevVersions[row.id] ?: 0L)
-            val owner = row.manager ?: known?.manager
             val ownerKey = managerKey(owner)
             val askFieldsAuthoritative = row.needs != null || ownerKey in pageNeedsEvidence[entry.pageIndex] ||
                 ownerKey in evidenceManagers
@@ -2014,8 +2096,11 @@ class HttpTasksApi internal constructor(
                     val envelope = streamDomainItem(owner, listOf("tasks", id))
                     val raw = envelope.task
                     if (raw != null) {
-                        if (raw.containsKey("needs") || raw.containsKey("ask_pending")) coreAskFieldsObserved.add(id)
                         val detailManager = detailOwner(owner, raw, knownTodos[id])
+                        if (raw.containsKey("needs") || raw.containsKey("ask_pending")) {
+                            rememberCoreAskFieldsObserved(id, detailManager)
+                        }
+                        val pre38669 = isPre38669AskDetail(raw)
                         observeCoreDetailPartOf(raw, detailManager)
                         // Prefer the freshest step state: the authority cache updated by list and detail reads, then
                         // the latest merged rows; never a possibly older cached list snapshot. A cached step row from
@@ -2032,6 +2117,7 @@ class HttpTasksApi internal constructor(
                                 partOfAuthoritative = { false },
                             )
                         }.toMutableMap()
+                        if (pre38669) stepStates.remove(id)
                         val cachedParent = synchronized(todoCacheLock) {
                             knownTodos[id] ?: cachedTodoList?.snapshot?.todos?.firstOrNull { it.id == id }
                         }
@@ -3043,10 +3129,27 @@ class HttpTasksApi internal constructor(
         return persona.core.contracts.api.FeedTail(first, oldest = first.items.firstOrNull()?.at.takeUnless { first.olderCursor.isNullOrEmpty() })
     }
 
+    /** Whether [owner] advertises negotiated feed timeline display metadata (`assistant_timeline_v1`). */
+    private fun supportsFeedTimelineMeta(owner: String): Boolean {
+        val choice = AssistantManagerChoice.current.value
+        val roster = AssistantManagerChoice.roster(choice.hubId)
+        return persona.core.contracts.api.targetHistorySupportsTimeline(
+            helloFeatures = features?.value.orEmpty(),
+            targetManagerId = owner,
+            defaultManagerId = choice.defaultId,
+            roster = roster,
+        )
+    }
+
     @OptIn(ExperimentalSerializationApi::class)
     private suspend fun readFeedTail(conversation: String, owner: String, selector: Pair<String, String>): FeedResponse {
+        val query = buildMap {
+            put(ManagerQuery, owner)
+            put(selector.first, selector.second)
+            if (supportsFeedTimelineMeta(owner)) put("timeline_meta", "1")
+        }
         val (response, _) = streamGet(
-            path("assistant", "conversations", conversation, "feed", query = mapOf(ManagerQuery to owner, selector)),
+            path("assistant", "conversations", conversation, "feed", query = query),
             FeedResponse.streamingSerializer(),
         ) { FeedResponse() }
         (response.items + response.pendingItems).forEach { feedOwners.putIfAbsent(it.id, owner) }
@@ -3072,6 +3175,7 @@ class HttpTasksApi internal constructor(
                 if (paginated) put("paginate", "1")
                 since?.let { put("since", it) }
             }
+            if (supportsFeedTimelineMeta(owner)) put("timeline_meta", "1")
         }
         // This app clips the feed to its loaded history itself (AssistantLines.lines, earliest), so a read without since
         // gets all of it; a client that does not declare it gets the last day plus open cards (#23048).

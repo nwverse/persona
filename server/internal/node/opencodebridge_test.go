@@ -262,7 +262,7 @@ func TestOpencodeSlowHelloLeavesChildAndHealthySocketInPlace(t *testing.T) {
 	instance := rh.builtinOpencodeInstance()
 	rt := dialRuntimeAt(t, rh.path, map[string]any{"runtime": opencodeRuntimeID, "instance": instance})
 	defer rt.conn.Close()
-	if active, ok := rh.reg.activeInstance(opencodeRuntimeID); !ok || active != instance {
+	if active, ok := rh.reg.ActiveInstance(opencodeRuntimeID); !ok || active != instance {
 		t.Fatalf("the late hello did not register %q (active %q)", instance, active)
 	}
 	after, err := os.Lstat(rh.path)
@@ -397,9 +397,7 @@ func TestOpencodeBridgeConnectedCompanionKeepsMinuteCap(t *testing.T) {
 		}
 		_ = client.Close()
 		waitFor(t, "companion connection gone", func() bool {
-			host.reg.mu.Lock()
-			defer host.reg.mu.Unlock()
-			return len(host.reg.conns) == 0
+			return host.reg.ConnCount() == 0
 		})
 		if err := os.WriteFile(filepath.Join(dir, instance), nil, 0o600); err != nil {
 			t.Fatal(err)

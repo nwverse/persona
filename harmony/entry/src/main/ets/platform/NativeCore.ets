@@ -32,6 +32,55 @@ import { bindRecentsCoreHooks } from '../models/AssistantRecentChats';
 import { bindAgentSetupCoreHooks } from '../models/AgentLaunchChoices';
 import { AgentViewCore } from '../models/AgentViews';
 import { bindAgentNeedsYouCore } from '../models/AgentAttention';
+import { bindSessionSearchCore, clearSessionSearchCore } from '../core/AssistantSearch';
+import { bindInboxCore, clearInboxCore } from '../core/InboxSectionProjection';
+import { bindSidebarChatsCore, clearSidebarChatsCore } from '../core/SidebarChatProjection';
+import { bindFoldChangesCore, clearFoldChangesCore } from '../core/FoldChangesProjection';
+import type { ProjectionWorker } from '../core/BackgroundProjection';
+
+// Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
+@Concurrent
+function projectSessionSearch(input: string): string {
+  try {
+    return native.coreProjectSessionSearch(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectInbox(input: string): string {
+  try {
+    return native.coreProjectInbox(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectSidebarChats(input: string): string {
+  try {
+    return native.coreProjectSidebarChats(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectFoldChanges(input: string): string {
+  try {
+    return native.coreProjectFoldChanges(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+function projectionWorker(hook: ((input: string) => string) | undefined): ProjectionWorker | undefined {
+  if (!hook) return undefined;
+  return async (input: string): Promise<string> => {
+    return await taskpool.execute(new taskpool.Task(hook, input)) as string;
+  };
+}
 
 let targetsAttached: boolean = false;
 
@@ -65,17 +114,45 @@ function ensureProjectionTargetsAttached(): void {
       projectTaskIndex: hooks.coreProjectTaskIndex
     });
     bindAgentNeedsYouCore(hooks.coreProjectNeedsYou);
+    bindSessionSearchCore(projectionWorker(hooks.coreProjectSessionSearch));
+    bindInboxCore(projectionWorker(hooks.coreProjectInbox));
+    bindSidebarChatsCore(projectionWorker(hooks.coreProjectSidebarChats));
+    bindFoldChangesCore(projectionWorker(hooks.coreProjectFoldChanges));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
   });
   registerCoreProjectionCacheClearer((): void => {
     clearInteractionDecisionCaches();
+    clearSessionSearchCore();
+    clearInboxCore();
+    clearSidebarChatsCore();
+    clearFoldChangesCore();
   });
+}
+
+// Probe each optional export separately. An older module can throw on lookup as well as on call.
+function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+  try {
+    if (!available()) return undefined;
+  } catch (_) {
+    return undefined;
+  }
+  return (input: string): string => {
+    try {
+      return project(input);
+    } catch (_) {
+      return '';
+    }
+  };
 }
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
+  hooks.coreProjectModelNames = displayReplay(() => typeof native.coreProjectModelNames === 'function',
+    (input: string): string => native.coreProjectModelNames(input));
+  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
+    (input: string): string => native.coreProjectFileKinds(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -137,31 +214,78 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
       };
     }
     if (typeof native.coreProjectSidebarChats === 'function') {
-      hooks.coreProjectSidebarChats = (input: string): string => {
-        try {
-          return native.coreProjectSidebarChats(input);
-        } catch (_) {
-          // A rejected snapshot must not look like five empty sections.
-          return '';
-        }
-      };
+      hooks.coreProjectSidebarChats = projectSidebarChats;
     }
     if (typeof native.coreProjectSessionSearch === 'function') {
-      hooks.coreProjectSessionSearch = (input: string): string => {
+      hooks.coreProjectSessionSearch = projectSessionSearch;
+    }
+    if (typeof native.coreProjectChatSearch === 'function') {
+      hooks.coreProjectChatSearch = (input: string): string => {
         try {
-          return native.coreProjectSessionSearch(input);
+          return native.coreProjectChatSearch(input);
         } catch (_) {
-          // A missing module or rejected snapshot is not a successful search with no hits.
+          // No projection available. A successful item with no searchable fields still returns JSON.
           return '';
         }
       };
     }
     if (typeof native.coreProjectInbox === 'function') {
-      hooks.coreProjectInbox = (input: string): string => {
+      hooks.coreProjectInbox = projectInbox;
+    }
+    if (typeof native.coreProjectFoldChanges === 'function') {
+      hooks.coreProjectFoldChanges = projectFoldChanges;
+    }
+    // Replay only. Keep optional probes after the hooks used on production paths.
+    if (typeof native.coreProjectFoldSources === 'function') {
+      hooks.coreProjectFoldSources = (input: string): string => {
         try {
-          return native.coreProjectInbox(input);
+          return native.coreProjectFoldSources(input);
         } catch (_) {
-          // Keep the current list on rejection. An empty Inbox is a valid JSON object.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectCardActions === 'function') {
+      hooks.coreProjectCardActions = (input: string): string => {
+        try {
+          return native.coreProjectCardActions(input);
+        } catch (_) {
+          // Do not turn a failed replay into a successful result with no card.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectDeepLinks === 'function') {
+      hooks.coreProjectDeepLinks = (input: string): string => {
+        try {
+          return native.coreProjectDeepLinks(input);
+        } catch (_) {
+          // Unavailable is distinct from a JSON refusal. This replay never navigates.
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSideFold === 'function') {
+      hooks.coreProjectSideFold = (input: string): string => {
+        try {
+          return native.coreProjectSideFold(input);
+        } catch (_) {
+          // Signal the pure-TS fallback. A successful empty inventory is still JSON.
+          return '';
+        }
+      };
+    }
+  } catch (_) {
+    return hooks;
+  }
+  // Probe independently: an older native module may throw on access to an absent symbol.
+  try {
+    if (typeof native.coreProjectBackgroundFold === 'function') {
+      hooks.coreProjectBackgroundFold = (input: string): string => {
+        try {
+          return native.coreProjectBackgroundFold(input);
+        } catch (_) {
+          // No verdict: leave folding to the pure-TS reader, never hide a round on error.
           return '';
         }
       };
@@ -175,7 +299,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
 /**
  * Registers all already-exported `libpersona_core_ohos.so` projection symbols once into `CoreProjections`
  * and propagates them to `StreamMarkdown`, `InteractionDecision`, `AssistantRecentChats`,
- * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention` and `AgentViewCore`.
+ * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention`, `AssistantSearch`, Inbox and `AgentViewCore`.
  */
 export function registerNativeCoreProjections(): string[] {
   ensureProjectionTargetsAttached();
@@ -206,8 +330,17 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
+  if (hooks.coreProjectFoldChanges) names.push('coreProjectFoldChanges');
+  if (hooks.coreProjectFoldSources) names.push('coreProjectFoldSources');
+  if (hooks.coreProjectBackgroundFold) names.push('coreProjectBackgroundFold');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
+  if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
+  if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
+  if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
+  if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
+  if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

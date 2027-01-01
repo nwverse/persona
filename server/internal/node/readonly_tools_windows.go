@@ -5,17 +5,24 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"golang.org/x/sys/windows"
 )
 
 // A seam for testing unknown restricted tokens without modifying OS accounts.
@@ -99,7 +106,7 @@ func (n *Node) restrictReadonlySocket(ctx context.Context, c net.Conn) bool {
 }
 
 func readonlySocketRestricted(c net.Conn) (bool, error) {
-	pid, err := ccPluginPeerPID(c)
+	pid, err := peer.SocketPeerPID(c)
 	if err != nil {
 		return false, err
 	}
@@ -113,7 +120,7 @@ func readonlySocketRestricted(c net.Conn) (bool, error) {
 }
 
 func (n *Node) submitPlatformWorkerReport(ctx context.Context, c net.Conn, req sockRequest) (proto.ToolResult, bool) {
-	pid, err := ccPluginPeerPID(c)
+	pid, err := peer.SocketPeerPID(c)
 	if err != nil {
 		return reportRefused(), true
 	}
@@ -149,13 +156,13 @@ func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, th
 			if root.pid != ancestor || root.start == "" || procStartMarkOf(root.pid) != root.start {
 				continue
 			}
-			id := n.paneCaller(root.pane)
+			id := n.PaneCaller(root.pane)
 			if id == "" || n.isAssistantSession(id) ||
-				(req.CodexThreadID != "" && !n.codexSessionMatchesThread(id, req.CodexThreadID)) ||
+				(req.CodexThreadID != "" && !n.agentCallers().CodexSessionMatchesThread(id, req.CodexThreadID)) ||
 				(req.Pane != "" && req.Pane != root.pane) {
 				return "", "", ""
 			}
-			if req.CodexThreadID != "" && n.taskCodexCaller(req.CodexThreadID) == id {
+			if req.CodexThreadID != "" && n.agentCallers().TaskCodexCaller(req.CodexThreadID) == id {
 				return id, "", req.CodexThreadID
 			}
 			return id, root.pane, ""
@@ -165,5 +172,44 @@ func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, th
 }
 
 func (n *Node) serveReadonlyTool(ctx context.Context, c net.Conn) {
-	nodeclient.ServeReadonlyToolConn(ctx, c, n.ownPane, ccPluginPeerPID, n.readonlyAgentBinding, n.acceptWorkerReport, n.cliCall)
+	nodeclient.ServeReadonlyToolConn(ctx, c, n.ownPane, peer.SocketPeerPID, n.readonlyAgentBinding, n.acceptWorkerReport, n.toolCLI().Call)
+}
+
+// peerRestrictedSIDs reads the peer's primary token, never request metadata or
+// process environment. A failed query cannot grant the general node protocol.
+func peerRestrictedSIDs(pid int) ([]string, error) {
+	p, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(p)
+	var token windows.Token
+	if err := windows.OpenProcessToken(p, windows.TOKEN_QUERY, &token); err != nil {
+		return nil, err
+	}
+	defer token.Close()
+	var size uint32
+	err = windows.GetTokenInformation(token, windows.TokenRestrictedSids, nil, 0, &size)
+	if err != windows.ERROR_INSUFFICIENT_BUFFER || size == 0 || size > 64<<10 {
+		return nil, fmt.Errorf("restricted token size: %v", err)
+	}
+	buf := make([]byte, size)
+	if err := windows.GetTokenInformation(token, windows.TokenRestrictedSids, &buf[0], size, &size); err != nil {
+		return nil, err
+	}
+	groups := (*windows.Tokengroups)(unsafe.Pointer(&buf[0]))
+	var sids []string
+	for _, group := range groups.AllGroups() {
+		sids = append(sids, group.Sid.String())
+	}
+	runtime.KeepAlive(buf)
+	return sids, nil
+}
+
+func readonlyProcessLineage(pid int) []int {
+	parent := hooks.ParentLookup(procStartMarkOf, localrpc.ErrNoPeer)
+	if parent == nil {
+		return nil
+	}
+	return toolgate.Lineage(pid, parent)
 }

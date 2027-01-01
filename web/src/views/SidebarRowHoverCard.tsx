@@ -77,7 +77,7 @@ function CardContent({ title, titleDetail, preview, chips, progress, details }: 
   </>;
 }
 
-const PROGRESS_STATES = ["needs_you", "working", "starting", "review"] as const;
+const PROGRESS_STATES = ["needs_you", "working", "starting", "queued", "review"] as const;
 type ProgressState = (typeof PROGRESS_STATES)[number];
 
 function progressState(states: string[]): ProgressState | undefined {
@@ -96,6 +96,7 @@ function ProgressStateMark({ state }: { state: ProgressState }) {
   if (state === "needs_you") return <StatusMark state="needs_you" size="sm" label={false} />;
   if (state === "working") return <StatusMark state="working" size="sm" label={false} />;
   if (state === "starting") return <StatusMark state="working" starting size="sm" label={false} />;
+  if (state === "queued") return <StatusMark state="working" waiting size="sm" label={false} />;
   return null;
 }
 
@@ -160,7 +161,9 @@ function ConversationProgress({ id, initialSubtask }: { id: string; initialSubta
       ? t("sidebar.leader_needs_you", { count: subtask.needsYou })
       : subtask.phase === "starting"
         ? `${startingLabel()}${subtask.activeCount > 0 ? ` · ${subtask.activeCount}` : ""}`
-        : `${stateName("working")}${subtask.activeCount > 0 ? ` · ${subtask.activeCount}` : ""}`
+        : subtask.phase === "queued"
+          ? `${stateName("queued")}${subtask.activeCount > 0 ? ` · ${subtask.activeCount}` : ""}`
+          : `${stateName("working")}${subtask.activeCount > 0 ? ` · ${subtask.activeCount}` : ""}`
     : "";
   const treeSummary = [
     tasks.length ? t("sidebar-row-hover.task_count", { count: tasks.length }) : "",
@@ -197,7 +200,7 @@ function ConversationProgress({ id, initialSubtask }: { id: string; initialSubta
     });
   }
 
-  const activeItems = (["needs_you", "working", "starting"] as const).flatMap((state) =>
+  const activeItems = (["needs_you", "working", "starting", "queued"] as const).flatMap((state) =>
     items.filter((item) => item.state === state).map((item) => ({ ...item, state })),
   );
   const reviewItems = items.filter((item) => item.state === "review").map((item) => ({ ...item, state: "review" as const }));

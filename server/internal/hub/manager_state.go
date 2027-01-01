@@ -88,7 +88,7 @@ func (h *Hub) forgetManagerState(id string) {
 	for _, ix := range gone {
 		h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix))
 	}
-	h.forgetMachineEntries(id) // what it reported of its machines (machine_entries.go)
+	h.reg().ForgetMachineEntries(id) // what it reported of its machines (machine_entries.go)
 }
 
 // conversation is the manager whose own conversation sid is, and how its snapshot lists it; "" for none. A session
@@ -116,7 +116,7 @@ func (h *Hub) conversation(sid string) (string, assistantwire.SessionView) {
 // mayClaim: manager id may count a session on machine mid as its own conversation: the machine is its own. Nothing a
 // manager reports about itself makes another's machine or session its.
 func (h *Hub) mayClaim(id, mid string) bool {
-	return mid != "" && h.machineOwner(mid) == id
+	return mid != "" && h.reg().MachineOwner(mid) == id
 }
 
 // mainOf: session on machine is some manager's main conversation, as it reported (the assistant's as the hub kept
@@ -230,7 +230,7 @@ func (h *Hub) extReport() extwire.Report {
 		// Keep every item: one prefix can declare several method+path routes.
 		out.APIs = append(out.APIs, r.APIs...)
 		for mid, x := range r.Machines {
-			if h.machineOwner(mid) == id { // a machine's extras are its manager's only (ownership.go)
+			if h.reg().MachineOwner(mid) == id { // a machine's extras are its manager's only (ownership.go)
 				out.Machines[mid] = x
 			}
 		}

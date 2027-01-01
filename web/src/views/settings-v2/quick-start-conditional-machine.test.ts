@@ -37,12 +37,12 @@ const PREVIEWS: Record<OnboardPresetId, OnboardPresetPreview> = {
     preset: {
       id: "read_only",
       settings: [
-        { key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.autopull_idle_directions", value: { kind: "boolean" } },
       ],
     },
     changes: [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
       { key: "assistant.autopull_idle_directions", after: { kind: "boolean" } },
     ],
   },
@@ -50,8 +50,8 @@ const PREVIEWS: Record<OnboardPresetId, OnboardPresetPreview> = {
 
 const PRESET_IDS: OnboardPresetId[] = ["daily", "development", "multi_machine", "read_only"];
 const DIFF_POOL: OnboardPresetDiff[] = [
-  { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
-  { key: "assistant.readonly_mode", after: { kind: "text", text: "sandbox" } },
+  { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
+  { key: "assistant.task_workspace_preference", after: { kind: "text", text: "prefer-existing" } },
   { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-existing" }, after: { kind: "text", text: "prefer-new" } },
   { key: "assistant.task_workspace_preference", after: { kind: "text", text: "prefer-new" } },
   { key: "assistant.auto_supervision_mode", before: { kind: "text", text: "all" }, after: { kind: "text", text: "off" } },
@@ -61,7 +61,7 @@ const DIFF_POOL: OnboardPresetDiff[] = [
 
 const UNDO_REQUEST: OnboardPresetConditionalRequest = {
   changes: [
-    { key: "assistant.readonly_mode", before: { kind: "text", text: "sandbox" }, after: { kind: "text", text: "prompt" } },
+    { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-existing" }, after: { kind: "text", text: "prefer-new" } },
     { key: "assistant.autopull_idle_directions", before: { kind: "boolean" }, after: { kind: "unset" } },
   ],
 };
@@ -70,7 +70,7 @@ const APPLIED_RESPONSE: OnboardPresetConditionalResponse = { applied: true, undo
 const UNCHANGED_RESPONSE: OnboardPresetConditionalResponse = { applied: false, undo: { changes: [] } };
 
 const CONFLICTS: OnboardPresetConflict[] = [
-  { key: "assistant.readonly_mode", expected: { kind: "text", text: "prompt" }, actual: { kind: "text", text: "sandbox" } },
+  { key: "assistant.task_workspace_preference", expected: { kind: "text", text: "prefer-new" }, actual: { kind: "text", text: "prefer-existing" } },
   { key: "assistant.autopull_idle_directions", expected: { kind: "unset" }, actual: { kind: "boolean", boolean: true } },
 ];
 
@@ -107,7 +107,7 @@ describe("buildConditionalApplyRequest", () => {
   it("encodes before unset, text and boolean exactly like the server wire contract", () => {
     expect(buildConditionalApplyRequest(PREVIEWS.read_only)).toEqual({
       changes: [
-        { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.autopull_idle_directions", before: { kind: "unset" }, after: { kind: "boolean" } },
       ],
     });
@@ -126,11 +126,11 @@ describe("buildConditionalApplyRequest", () => {
     expect(buildConditionalApplyRequest({ preset: PREVIEWS.daily.preset, changes: [] })).toBeNull();
     expect(buildConditionalApplyRequest({
       preset: PREVIEWS.daily.preset,
-      changes: [{ key: "assistant.readonly_mode", after: { kind: "unset" } as unknown as OnboardPresetDiff["after"] }],
+      changes: [{ key: "assistant.task_workspace_preference", after: { kind: "unset" } as unknown as OnboardPresetDiff["after"] }],
     })).toBeNull();
     expect(buildConditionalApplyRequest({
       preset: PREVIEWS.daily.preset,
-      changes: [{ key: "assistant.readonly_mode", after: { kind: "text", text: "" } }],
+      changes: [{ key: "assistant.task_workspace_preference", after: { kind: "text", text: "" } }],
     })).toBeNull();
   });
 });
@@ -190,7 +190,7 @@ describe("ConditionalMachine production policy", () => {
       presetId: "read_only",
       request: {
         changes: [
-          { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+          { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
           { key: "assistant.autopull_idle_directions", before: { kind: "unset" }, after: { kind: "boolean" } },
         ],
       },
@@ -755,16 +755,14 @@ function randomConflicts(rand: () => number): OnboardPresetConflict[] {
   const out: OnboardPresetConflict[] = [];
   for (let i = 0; i < count; i++) {
     const key = pick(rand, [
-      "assistant.readonly_mode", "assistant.task_workspace_preference",
+      "assistant.task_workspace_preference",
       "assistant.auto_supervision_mode", "assistant.autopull_idle_directions",
     ] as const);
     const values = key === "assistant.autopull_idle_directions"
       ? [{ kind: "boolean", boolean: true }, { kind: "boolean" }, { kind: "unset" }]
-      : key === "assistant.readonly_mode"
-        ? [{ kind: "text", text: "prompt" }, { kind: "text", text: "sandbox" }, { kind: "unset" }]
-        : key === "assistant.task_workspace_preference"
-          ? [{ kind: "text", text: "prefer-existing" }, { kind: "text", text: "prefer-new" }, { kind: "unset" }]
-          : [{ kind: "text", text: "all" }, { kind: "text", text: "outcomes" }, { kind: "text", text: "off" }, { kind: "unset" }];
+      : key === "assistant.task_workspace_preference"
+        ? [{ kind: "text", text: "prefer-existing" }, { kind: "text", text: "prefer-new" }, { kind: "unset" }]
+        : [{ kind: "text", text: "all" }, { kind: "text", text: "outcomes" }, { kind: "text", text: "off" }, { kind: "unset" }];
     out.push({
       key,
       expected: pick(rand, values) as OnboardPresetConflict["expected"],
@@ -780,9 +778,9 @@ function randomResponse(rand: () => number): OnboardPresetConditionalResponse {
       applied: true,
       undo: {
         changes: [{
-          key: "assistant.readonly_mode",
-          before: { kind: "text", text: "sandbox" },
-          after: rand() < 0.5 ? { kind: "unset" } : { kind: "text", text: "prompt" },
+          key: "assistant.task_workspace_preference",
+          before: { kind: "text", text: "prefer-existing" },
+          after: rand() < 0.5 ? { kind: "unset" } : { kind: "text", text: "prefer-new" },
         }],
       },
     };

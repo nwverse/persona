@@ -90,6 +90,7 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
 	c.search.missingRev = nil
+	c.search.refusalsDirty = false
 	c.search.prefix = map[searchKey]string{}
 	c.search.clearVerifyLocked()
 	c.search.init()
@@ -226,8 +227,8 @@ func (c *Component) reloadActiveCursors(ctx context.Context, st searchStore) err
 		prefixes[k] = r.PrefixHash
 	}
 	c.search.cursors, c.search.prefix = cursors, prefixes
-	// Refused chats kept their live cursors instead of the staged ones.
-	if len(c.search.refusal) > 0 {
+	// Refused and missing chats kept their live cursors instead of the staged ones.
+	if len(c.search.refusal) > 0 || len(c.search.missingRev) > 0 {
 		c.search.refusalsDirty = true
 	}
 	for k := range c.search.readRev {

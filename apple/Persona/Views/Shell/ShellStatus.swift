@@ -143,34 +143,233 @@ struct ShellWindowHooks: UIViewRepresentable {
 /// on a top bar the bar moved down (the dictation refusal's note lay on an Agent conversation's title).
 @MainActor protocol TakesCallBarRoom: AnyObject {}
 
+#if os(iOS)
+/// Status-bar ownership, style resolution, visibility gating, and modal-dismiss recovery for `ToastWindow` and
+/// `CallWindow`.
+///
+/// Key invariants:
+/// 1. `ToastWindow` stays hidden (`isHidden == true`) whenever neither a toast nor a link pill is active so it does
+///    not hijack UIKit status-bar ownership from the main shell window while idle.
+/// 2. While `ToastWindow` (or `CallWindow` in bar mode) is visible, `.default` status-bar style is resolved explicitly
+///    against the active decider's / shell window's live `traitCollection.userInterfaceStyle` (`.light` -> `.darkContent`,
+///    `.dark` -> `.lightContent`), preventing stale secondary-window traits from drawing white status-bar ink on a
+///    light background.
+/// 3. Modal traversal ignores controllers that are dismissing or detached from their window (`viewIfLoaded?.window == nil`)
+///    so a closing full-screen viewer cannot leave `prefersStatusBarHidden` stuck at `true`.
+@MainActor enum ToastWindowStatusBar {
+    /// Staggered post-dismiss recovery schedule covering immediate detach, fast dismiss, and zoom-transition settle.
+    nonisolated static let dismissRecoveryDelays: [TimeInterval] = [0.0, 0.08, 0.25, 0.55]
+
+    nonisolated static func shouldShowWindow(hasToast: Bool, hasLinkPill: Bool) -> Bool {
+        hasToast || hasLinkPill
+    }
+
+    /// Resolves `.default` to explicit `.darkContent` / `.lightContent` using the shell/decider's interface style so a
+    /// secondary overlay window never renders white-on-white status-bar ink after appearance or fold/unfold transitions.
+    nonisolated static func resolvedStyle(
+        preferred: UIStatusBarStyle,
+        interfaceStyle: UIUserInterfaceStyle
+    ) -> UIStatusBarStyle {
+        guard preferred == .default else { return preferred }
+        switch interfaceStyle {
+        case .dark: return .lightContent
+        case .light: return .darkContent
+        case .unspecified: return .default
+        @unknown default: return .default
+        }
+    }
+
+    /// The active controller deciding status-bar appearance inside `shell`, skipping modals that are dismissing or
+    /// detached from any live window.
+    static func activeDecider(in shell: UIWindow?) -> UIViewController? {
+        var decider = shell?.rootViewController
+        var next = decider?.presentedViewController
+        while let p = next, !p.isBeingDismissed {
+            if let loadedView = p.viewIfLoaded, loadedView.window == nil { break }
+            if p.modalPresentationStyle == .fullScreen || p.modalPresentationCapturesStatusBarAppearance {
+                decider = p
+            }
+            next = p.presentedViewController
+        }
+        return decider
+    }
+
+    static func shouldHideStatusBar(in shell: UIWindow?) -> Bool {
+        var vc = activeDecider(in: shell)
+        while let child = vc?.childForStatusBarHidden, !child.isBeingDismissed {
+            if let loadedView = child.viewIfLoaded, loadedView.window == nil { break }
+            vc = child
+        }
+        return vc?.prefersStatusBarHidden ?? false
+    }
+
+    /// Resolves the live interface style for status-bar ink, checking explicit `overrideUserInterfaceStyle` on the
+    /// active decider and shell window before falling back to `traitCollection.userInterfaceStyle` (which UIKit updates
+    /// asynchronously on the next layout pass after an override change).
+    static func effectiveInterfaceStyle(
+        decider: UIViewController?,
+        shell: UIWindow?
+    ) -> UIUserInterfaceStyle {
+        if let style = decider?.overrideUserInterfaceStyle, style != .unspecified { return style }
+        if let style = shell?.overrideUserInterfaceStyle, style != .unspecified { return style }
+        if let style = decider?.traitCollection.userInterfaceStyle, style != .unspecified { return style }
+        return shell?.traitCollection.userInterfaceStyle ?? .unspecified
+    }
+
+    static func resolvedStatusBarStyle(in shell: UIWindow?) -> UIStatusBarStyle {
+        var vc = activeDecider(in: shell)
+        while let child = vc?.childForStatusBarStyle, !child.isBeingDismissed {
+            if let loadedView = child.viewIfLoaded, loadedView.window == nil { break }
+            vc = child
+        }
+        let preferred = vc?.preferredStatusBarStyle ?? .default
+        let effectiveStyle = effectiveInterfaceStyle(decider: vc, shell: shell)
+        return resolvedStyle(preferred: preferred, interfaceStyle: effectiveStyle)
+    }
+}
+#endif
+
 /// The shell's toasts (`AppModel.toast`) over everything in its scene, the drawer, the pages and a sheet over them, in a
 /// window of their own above the shell's: it takes no touches, so what is under a toast takes the tap (a toast over the
 /// top bar's switch took the tap meant for it, 2026-11-02), and it moves nothing (opening the status row for a toast
 /// pushed the pages and the drawer down and back, #1053). Under the link's pill while that shows; the keyboard is at
 /// the bottom, out of its way. Regular-width tabs have one too, without the pill (`ToastWindowHook`).
+///
+/// The window stays hidden (`isHidden == true`) when neither a toast nor a link pill is shown so UIKit leaves status-bar
+/// appearance control with the main shell window while idle, and keeps `overrideUserInterfaceStyle` synchronized with the
+/// shell window across appearance, scene-activation, and Duo fold/unfold transitions.
 @MainActor final class ToastWindow {
     private(set) weak var over: UIWindow?
-    private var window: UIWindow?
+    private let model: AppModel
+    private weak var notices: ShellNotices?
+    private let hideDelay: Duration
+    private var window: PassThrough?
+    private var traitRegistration: UITraitChangeRegistration?
+    private var observers: [NSObjectProtocol] = []
+    private var hideTask: Task<Void, Never>?
+    private var closed = false
+
+    /// Whether the underlying overlay window is currently hidden (used by unit tests).
+    var isWindowHidden: Bool { window?.isHidden ?? true }
+    /// Exposed internally for unit tests verifying style and status-bar synchronization.
+    var overlayWindow: UIWindow? { window }
 
     /// `notices`: the hub's link to float above the toast (the shell's); nil for none.
-    init(over shell: UIWindow, notices: ShellNotices?) {
-        over = shell
+    init(over shell: UIWindow, notices: ShellNotices?, model: AppModel = .shared,
+         hideDelay: Duration = .seconds(Theme.Motion.concealTime + 0.15)) {
+        self.over = shell
+        self.notices = notices
+        self.model = model
+        self.hideDelay = hideDelay
         guard let scene = shell.windowScene else { return }
         let w = PassThrough(windowScene: scene)
         let hit = w.touchable
         w.windowLevel = .normal + 1
         w.backgroundColor = .clear
-        // Settings › Appearance › Light & Dark reaches every window of the scene as it changes (`ColorSchemeChoice`); this one starts as the shell's.
         w.overrideUserInterfaceStyle = shell.overrideUserInterfaceStyle
-        let host = ToastWindowHost(rootView: ToastWindowRoot(model: AppModel.shared, notices: notices, over: { [weak shell] in shell }) { hit.rect = $0 })
+        let host = ToastWindowHost(rootView: ToastWindowRoot(model: model, notices: notices, over: { [weak shell] in shell }) { hit.rect = $0 })
         host.view.backgroundColor = .clear
         host.shell = shell
         w.rootViewController = host
-        w.isHidden = false
+        w.isHidden = true
         window = w
+        traitRegistration = shell.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindow, _) in
+            self?.syncAppearance()
+        }
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { @Sendable [weak self] _ in
+            MainActor.assumeIsolated { self?.syncAppearance() }
+        })
+        observers.append(center.addObserver(forName: UIScene.didActivateNotification, object: scene, queue: .main) { @Sendable [weak self] _ in
+            MainActor.assumeIsolated { self?.syncAppearance() }
+        })
+        observeContent()
+    }
+
+    private var hasActiveContent: Bool {
+        #if os(iOS)
+        ToastWindowStatusBar.shouldShowWindow(hasToast: model.toast != nil, hasLinkPill: notices?.pill != nil)
+        #else
+        model.toast != nil || notices?.pill != nil
+        #endif
+    }
+
+    /// Observes `model.toast` and `notices?.pill` directly through Swift Observation so visibility toggles reliably
+    /// even while `window.isHidden == true` (when SwiftUI pauses view updates inside the hidden overlay window) and
+    /// without subscribing `ShellView` or `RootView` to toast updates (P5).
+    private func observeContent() {
+        guard !closed else { return }
+        let active = withObservationTracking {
+            self.hasActiveContent
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.observeContent()
+            }
+        }
+        updateVisibility(active: active)
+    }
+
+    private func updateVisibility(active: Bool) {
+        guard !closed, let w = window else { return }
+        if active {
+            hideTask?.cancel()
+            hideTask = nil
+            syncAppearance()
+            if w.isHidden { w.isHidden = false }
+            #if os(iOS)
+            w.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+            #endif
+        } else {
+            guard !w.isHidden else { return }
+            hideTask?.cancel()
+            if hideDelay <= .zero || UIAccessibility.isReduceMotionEnabled {
+                hideNow()
+            } else {
+                hideTask = ToastWindowHideDelay.schedule(after: hideDelay) { [weak self] in
+                    guard let self, !self.closed, !self.hasActiveContent else { return }
+                    self.hideNow()
+                }
+            }
+        }
+    }
+
+    private func hideNow() {
+        guard let w = window else { return }
+        w.touchable.rect = .null
+        w.isHidden = true
+        #if os(iOS)
+        if let shell = over {
+            ToastWindowHook.refreshStatusBar(for: shell)
+        }
+        #endif
+    }
+
+    /// Synchronizes `overrideUserInterfaceStyle` from the shell window and requests a status-bar appearance update.
+    func syncAppearance() {
+        guard !closed, let shell = over, let w = window else { return }
+        if w.overrideUserInterfaceStyle != shell.overrideUserInterfaceStyle {
+            w.overrideUserInterfaceStyle = shell.overrideUserInterfaceStyle
+        }
+        #if os(iOS)
+        if !w.isHidden {
+            w.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+        }
+        shell.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+        #endif
     }
 
     func close() {
+        closed = true
+        hideTask?.cancel()
+        hideTask = nil
+        if let reg = traitRegistration, let shell = over {
+            shell.unregisterForTraitChanges(reg)
+        }
+        traitRegistration = nil
+        let center = NotificationCenter.default
+        for observer in observers { center.removeObserver(observer) }
+        observers = []
+        window?.touchable.rect = .null
         window?.isHidden = true
         window = nil
     }
@@ -192,36 +391,34 @@ struct ShellWindowHooks: UIViewRepresentable {
     }
 }
 
-/// The toast window's controller. Its window is above the shell's, so it decides the status bar: it decides as UIKit
-/// would in the shell's window alone, from the root, the presented controllers that are full screen or capture the
-/// status bar (a sheet, a popover or a cover that does not capture leaves it to the page under it), and their
-/// `childForStatusBarHidden` / `Style`. A plain hosting controller kept the status bar shown whatever the page asked:
-/// the image viewer with its bars hidden, the system's full-screen video player (#18225).
+/// Defers hiding `ToastWindow` past the conceal fade-out animation so removing a toast never snaps abruptly.
+private enum ToastWindowHideDelay {
+    @MainActor static func schedule(
+        after delay: Duration,
+        action: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never> {
+        Task { @MainActor in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            action()
+        }
+    }
+}
+
+/// The toast window's controller. Its window is above the shell's when visible, so it decides the status bar: it decides
+/// as UIKit would in the shell's window alone, from the root, the active presented controllers that are full screen or
+/// capture the status bar (skipping dismissing or detached modals), and their `childForStatusBarHidden` / `Style`,
+/// resolving `.default` against the shell/decider's live interface style so light mode never draws white status-bar text.
 private final class ToastWindowHost: UIHostingController<ToastWindowRoot> {
     weak var shell: UIWindow?
 
     #if os(iOS)
-    /// The controller deciding the status bar in the shell's window.
-    private var decider: UIViewController? {
-        var decider = shell?.rootViewController
-        var next = decider?.presentedViewController
-        while let p = next, !p.isBeingDismissed {
-            if p.modalPresentationStyle == .fullScreen || p.modalPresentationCapturesStatusBarAppearance { decider = p }
-            next = p.presentedViewController
-        }
-        return decider
-    }
-
     override var prefersStatusBarHidden: Bool {
-        var vc = decider
-        while let child = vc?.childForStatusBarHidden { vc = child }
-        return vc?.prefersStatusBarHidden ?? false
+        ToastWindowStatusBar.shouldHideStatusBar(in: shell)
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        var vc = decider
-        while let child = vc?.childForStatusBarStyle { vc = child }
-        return vc?.preferredStatusBarStyle ?? .default
+        ToastWindowStatusBar.resolvedStatusBarStyle(in: shell)
     }
     #endif
 }
@@ -232,11 +429,59 @@ private final class ToastWindowHost: UIHostingController<ToastWindowRoot> {
 struct ToastWindowHook: UIViewRepresentable {
     #if os(iOS)
     static func refreshStatusBar(for shell: UIWindow) {
+        if let decider = ToastWindowStatusBar.activeDecider(in: shell), decider !== shell.rootViewController {
+            decider.setNeedsStatusBarAppearanceUpdate()
+        }
+        shell.rootViewController?.setNeedsStatusBarAppearanceUpdate()
         for window in shell.windowScene?.windows ?? [] {
             if let host = window.rootViewController as? ToastWindowHost, host.shell === shell {
-                host.setNeedsStatusBarAppearanceUpdate()
+                if window.overrideUserInterfaceStyle != shell.overrideUserInterfaceStyle {
+                    window.overrideUserInterfaceStyle = shell.overrideUserInterfaceStyle
+                }
+                if !window.isHidden {
+                    host.setNeedsStatusBarAppearanceUpdate()
+                }
             }
         }
+    }
+
+    /// Refreshes status-bar appearance on all visible normal-level windows in active scenes.
+    static func refreshStatusBarInActiveScenes() {
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows where !window.isHidden && window.windowLevel == .normal {
+                refreshStatusBar(for: window)
+            }
+        }
+    }
+
+    /// Runs staggered status-bar refreshes across modal dismissal animations (e.g. closing `ImageViewer` with hidden
+    /// chrome) so UIKit reliably restores visibility even if dismissal finishes after `didMoveToWindow()` fires.
+    static func scheduleStatusBarRecovery(
+        for shell: UIWindow,
+        delays: [TimeInterval] = ToastWindowStatusBar.dismissRecoveryDelays,
+        onAttempt: (() -> Void)? = nil
+    ) {
+        func step(_ index: Int) {
+            guard delays.indices.contains(index) else { return }
+            let delay = max(0, delays[index])
+            let run: @MainActor () -> Void = { [weak shell] in
+                guard let shell else { return }
+                refreshStatusBar(for: shell)
+                onAttempt?()
+                // Stop early only once UIKit has completely detached the presented modal and status bar is visible.
+                let settled = shell.rootViewController?.presentedViewController == nil
+                    && !ToastWindowStatusBar.shouldHideStatusBar(in: shell)
+                if !settled {
+                    step(index + 1)
+                }
+            }
+            if delay == 0 {
+                DispatchQueue.main.async { MainActor.assumeIsolated { run() } }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { run() } }
+            }
+        }
+        step(0)
     }
     #endif
 

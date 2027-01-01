@@ -404,7 +404,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	// Check un-drained LiveDelta tombstones BEFORE creating or incrementing an entry so
 	// concurrent mark_wrong events arriving while Daily/Weekly runs never get resurrected.
-	if c.wrongLineageBlocks(e, id, checkLiveDelta) {
+	if c.wrongLineageBlocks(e, id, checkLiveDelta, e) {
 		return ""
 	}
 	now := opts.stampOverride
@@ -419,7 +419,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if isHistory && isProtectedHistoryTarget(old) {
 				return ""
 			}
-			if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
+			if c.wrongLineageBlocks(old, old.ID, checkLiveDelta, e) {
 				return ""
 			}
 			old = c.mutateEntry(old.ID)
@@ -439,7 +439,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
-			if c.wrongLineageBlocks(coldOld, id, checkLiveDelta) {
+			if c.wrongLineageBlocks(coldOld, id, checkLiveDelta, e) {
 				return ""
 			}
 			store.InternEntry(coldOld)
@@ -452,13 +452,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			return ""
 		}
 		if old.Deleted || !old.Live() {
-			if isExpiredRetired(old) && !c.wrongLineageBlocks(old, id, checkLiveDelta) {
+			if isExpiredRetired(old) && !c.wrongLineageBlocks(old, id, checkLiveDelta, e) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
 			return ""
 		}
-		if c.wrongLineageBlocks(old, id, checkLiveDelta) {
+		if c.wrongLineageBlocks(old, id, checkLiveDelta, e) {
 			return ""
 		}
 		old = c.mutateEntry(id)
@@ -476,7 +476,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		if isHistory && isProtectedHistoryTarget(old) {
 			return ""
 		}
-		if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
+		if c.wrongLineageBlocks(old, old.ID, checkLiveDelta, e) {
 			return ""
 		}
 		// The same observation from the next part of a long unit (daily/16 parts overlap): one more sighting of it.
@@ -2189,6 +2189,47 @@ func (c *Curator) Unmerge(id, run string) error {
 		Recount:    true,
 	})
 	return nil
+}
+
+func (c *Curator) supersede(oldID, newerID, day, run string) error {
+	old, newer := c.St.S.Entries[oldID], c.St.S.Entries[newerID]
+	if old == nil || newer == nil {
+		return fmt.Errorf("no entry %s/%s", oldID, newerID)
+	}
+	var own, all [2]string
+	for i, e := range [2]*entry.Entry{old, newer} {
+		for _, mid := range append([]string{e.ID}, e.Members...) {
+			if m := entryOrCold(c.St.S, mid); m != nil && (mid == e.ID || !m.Deleted) {
+				evs, err := c.St.S.EntryEvidenceStrict(m)
+				if err != nil {
+					c.logf("supersede %s/%s skipped: incomplete evidence for %s: %v", oldID, newerID, mid, err)
+					return fmt.Errorf("%w: %s: %w", errMissingQuoteDate, mid, err)
+				}
+				for _, ev := range append(slices.Clip(evs), entry.Evidence{Day: m.Last}, entry.Evidence{Day: m.First}) {
+					if claimRereadValidDay(ev.Day) {
+						all[i] = max(all[i], ev.Day)
+						if entry.IsOwnerQuote(ev, c.St.S.QuoteHint(ev.Ref), entry.ProfileDefault) {
+							own[i] = max(own[i], ev.Day)
+						}
+					}
+				}
+			}
+		}
+	}
+	if all[0] == "" || all[1] == "" {
+		c.logf("supersede %s/%s skipped: missing quote date", oldID, newerID)
+		return fmt.Errorf("%w: %s vs %s", errMissingQuoteDate, oldID, newerID)
+	}
+	if old.Live() && ((own[1] != "" && own[0] > own[1]) || (own[1] == "" && all[0] > all[1])) {
+		old, newer, all[0], day = newer, old, all[1], firstNonEmpty(own[0], all[0])
+	}
+	day = max(firstNonEmpty(day, own[1], all[1]), all[0])
+	if !old.Pinned && old.User == nil && newer.ValidFrom == "" && claimRereadValidDay(newer.First) && newer.First < day {
+		n := c.mutateEntry(newer.ID)
+		n.ValidFrom = n.First
+		c.commitPatch(entry.EvObserve, n, "", "valid_from", run, &entry.EventPatch{ValidFrom: entry.StrPtr(n.First), KeepUpdated: true})
+	}
+	return c.Invalidate(old.ID, newer.ID, day, run)
 }
 
 // Invalidate marks an entry no longer true from day on (newer evidence says otherwise, 5.4, 5.5): ValidTo is set and

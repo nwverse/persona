@@ -54,24 +54,11 @@ import {
 } from '../core/OutboundSenders';
 import type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState } from '../core/FeedTailProtocol';
 import {
-  advanceTailReadState,
-  buildConversationFeedPath,
-  buildNextFeedSyncPath,
-  ConversationCausality,
-  ConversationFeedWindow,
-  FeedPageOrder,
-  conversationFeedWindow,
-  forgetConversationFeed,
-  latestFeedInstant,
-  mergeFeedRows,
-  createInitialTailReadState,
-  DEFAULT_FEED_TAIL_LIMIT,
-  hydrateFeedItemsWithPlans,
-  MAIN_FEED_TAIL_LIMIT,
-  parsePagedFeedSnapshot,
-  resolveFeedItemPlan,
-  shouldPrunePendingPlans,
-  supportsFeedTail
+  advanceTailReadState, buildConversationFeedPath, buildNextFeedSyncPath, ConversationCausality, ConversationFeedWindow,
+  FeedPageOrder, conversationFeedWindow, forgetConversationFeed, latestFeedInstant, mergeFeedRows, mergeFeedTimelineEntries,
+  pruneFeedTimelineEntries, createInitialTailReadState, DEFAULT_FEED_TAIL_LIMIT, hydrateFeedItemsWithPlans,
+  MAIN_FEED_TAIL_LIMIT, parsePagedFeedSnapshot, resolveFeedItemPlan, shouldPrunePendingPlans, supportsFeedTail,
+  supportsFeedTimelineMetaForManager
 } from '../core/FeedTailProtocol';
 
 export type { FeedPathOptions, PagedFeedSnapshot, TailPageLane, TailReadState };
@@ -276,6 +263,7 @@ export class AssistantFeedModel {
   @Trace conversationId: string = '';
   @Trace owner: string = '';
   @Trace items: Record<string, Object>[] = [];
+  @Trace timelineEntries: Record<string, Object>[] = [];
   @Trace plans: Record<string, Object> = {};
   @Trace freshPlanIds: string[] = [];
   @Trace loadingPlanIds: string[] = [];
@@ -434,7 +422,7 @@ export class AssistantFeedModel {
     this.loading = false; this.loadingMore = false; this.error = ''; this.todoError = ''; this.todosReady = false; this.itemLookupStatus = '';
     this.planController.reset(); this.lastPlanPage = 0;
     this.tailState = createInitialTailReadState(false); this.tailPendingPlanIds = []; this.tailHasPendingPlanIds = false;
-    this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
+    this.items = []; this.timelineEntries = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
     this.planPermissionPreviews = {}; this.planPermissionLoading = {}; this.planPermissionErrors = {}; this.planPermissionChanged = {}; this.planPermissionOverrides = {}; this.planOwnerConfirmed = {};
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.surfaceStore.clear(); this.surfaceRevision++; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
     this.serverTraySnapshot = undefined; this.serverTrayRevision++;
@@ -693,6 +681,8 @@ export class AssistantFeedModel {
       }
       this.pageOrder.pushed(Wire.text(item, 'id'), this.pageRead);
       this.mergeItems([item]);
+      const pushedMeta = Wire.rows(frame, 'timeline_entries');
+      if (pushedMeta.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, pushedMeta, this.items);
       const view = Wire.object(Wire.object(item, 'body'), 'view'), id = Wire.text(view, 'id');
       if (id && Wire.text(item, 'ref') === id) this.mergeViews(Wire.payload([id], [view]));
       const itemKind = Wire.text(item, 'kind').toLowerCase();
@@ -724,7 +714,12 @@ export class AssistantFeedModel {
   }
 
   private feedPath(cursor: string = '', since: string = '', options?: FeedPathOptions): string {
-    return conversationFeedPath(this.conversationId, this.owner, cursor, since, options);
+    const c = this.client;
+    const withMeta: FeedPathOptions | undefined = c && supportsFeedTimelineMetaForManager(this.owner || c.profile.manager || '', c.managers, c.rosterDefaultId, c.features)
+      ? { tail: options?.tail, olderCursor: options?.olderCursor, pendingCursor: options?.pendingCursor,
+        beforeClear: options?.beforeClear, plansRef: options?.plansRef, timelineMeta: true }
+      : options;
+    return conversationFeedPath(this.conversationId, this.owner, cursor, since, withMeta);
   }
 
   private briefOwner(section: string, id: string): BriefRowOwner | undefined {
@@ -832,6 +827,7 @@ export class AssistantFeedModel {
 
   private mergeItems(incoming: Record<string, Object>[]): void {
     this.items = mergeFeedRows(this.items, incoming, this.timeline);
+    if (this.timelineEntries.length) this.timelineEntries = pruneFeedTimelineEntries(this.timelineEntries, this.items);
     // Receipts can arrive after the directory; enrich recovery rows when they do.
     void this.todoController.ensureRecoveryDetails();
   }
@@ -900,6 +896,7 @@ export class AssistantFeedModel {
         useMergedPendingIds ? this.tailPendingPlanIds : undefined
       );
     }
+    if (snapshot.timelineEntries.length) this.timelineEntries = mergeFeedTimelineEntries(this.timelineEntries, snapshot.timelineEntries, this.items);
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
     if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));

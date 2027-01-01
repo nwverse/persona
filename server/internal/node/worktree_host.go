@@ -6,7 +6,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,7 +24,7 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 	if kind = spaceHostKind(kind); kind == "" {
 		kind = n.defaultKind()
 	}
-	if _, runtime := engineRuntimes[kind]; runtime && n.hosts.Get(kind) == nil {
+	if runtime := runtimeowner.IsEngine(kind); runtime && n.hosts.Get(kind) == nil {
 		return nil, "", repo, localws.WorktreeUnsupported(kind) // Paseo, Cindy: a runtime, not a terminal host with workspaces
 	}
 	h, err := n.hostOfKind(kind)
@@ -82,7 +84,7 @@ func spaceHoldingDirectory(ctx context.Context, h host.Host, dir string) (localw
 			return out, true, nil
 		}
 	}
-	return localws.HostHoldingSpace(ctx, h, dir, directorySpaces, unsupported)
+	return localws.HostHoldingSpace(ctx, h, dir, directorySpaces, termhost.Unsupported)
 }
 
 // worktreePrepare is what the dialog starts from: the repository, the branch the workspace is on, and the directory

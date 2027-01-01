@@ -520,9 +520,12 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server" })
 	f.mu.Lock()
 	f.hello.Agents.Dispatch.Enabled, f.known["background"] = &on, true
-	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
+	callerRow := proto.Session{SessionID: "caller-0001", MachineID: "mac", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}
+	f.sessions["mac"] = []proto.Session{callerRow}
 	f.mu.Unlock()
 	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: conversationhistory.OriginTask})
+	fd.add("mac", "mac")
+	fd.setSessions("mac", []proto.Session{callerRow})
 	lastSend := func(id string) (last map[string]any) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -556,7 +559,9 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 		}
 	}
 	mcp("server", "conv1", "agent_start", `{"machine":"box","cwd":"/code/app","prompt":"Inspect the build"}`, true)
-	mcp("mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`, false)
+	if res := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`); res.IsError {
+		t.Fatalf("dispatch_start: %s", resultText(res))
+	}
 	fd.add("box", "box") // after the starts: from here box's list is its node's
 	fd.setSessions("box", []proto.Session{{SessionID: "agent-0001", Status: proto.StatusIdle, Cwd: "/code/app"}})
 	mcp("server", "conv1", "agent_send", `{"machine":"box","session_id":"agent-0001","text":"Please also add a test."}`, true)

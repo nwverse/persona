@@ -84,7 +84,7 @@ type presetConflict struct {
 }
 
 const conditionalTwoChanges = `{"changes":[` +
-	`{"key":"assistant.readonly_mode","before":{"kind":"unset"},"after":{"kind":"text","text":"prompt"}},` +
+	`{"key":"assistant.task_workspace_preference","before":{"kind":"unset"},"after":{"kind":"text","text":"prefer-new"}},` +
 	`{"key":"assistant.autopull_idle_directions","before":{"kind":"boolean"},"after":{"kind":"boolean","boolean":true}}]}`
 
 func TestConditionalPresetProbeNeedsSwitchAndRevisions(t *testing.T) {
@@ -121,16 +121,16 @@ func TestConditionalPresetProbeNeedsSwitchAndRevisions(t *testing.T) {
 func TestConditionalPresetUndoRestoresUnsetAndFalse(t *testing.T) {
 	base, store, refreshed := conditionalPresetFixture(t)
 	putPresetSetting(t, store, assistantwire.OnboardPresetsFeatureKey, true)
-	putPresetSetting(t, store, settings.ProfileKey, json.RawMessage(`{"readonly_mode":null,"autopull_idle_directions":false,"marker":{"n":[1,true,null]}}`))
+	putPresetSetting(t, store, settings.ProfileKey, json.RawMessage(`{"task_workspace_preference":null,"autopull_idle_directions":false,"marker":{"n":[1,true,null]}}`))
 	before := store.Puts()
 	apply := decodePresetReply[presetResponse](t, callConditionalPreset(t, base, http.MethodPost, conditionalTwoChanges), http.StatusOK)
-	const wantUndo = `{"changes":[{"key":"assistant.readonly_mode","before":{"kind":"text","text":"prompt"},"after":{"kind":"unset"}},{"key":"assistant.autopull_idle_directions","before":{"kind":"boolean","boolean":true},"after":{"kind":"boolean"}}]}`
+	const wantUndo = `{"changes":[{"key":"assistant.task_workspace_preference","before":{"kind":"text","text":"prefer-new"},"after":{"kind":"unset"}},{"key":"assistant.autopull_idle_directions","before":{"kind":"boolean","boolean":true},"after":{"kind":"boolean"}}]}`
 	if !apply.Applied || string(apply.Undo) != wantUndo || store.Puts() != before+1 || refreshed.Load() != 1 {
 		t.Fatalf("apply = %+v, undo = %s, writes = %d, refreshes = %d", apply, apply.Undo, store.Puts()-before, refreshed.Load())
 	}
 	undo := decodePresetReply[presetResponse](t, callConditionalPreset(t, base, http.MethodPost, string(apply.Undo)), http.StatusOK)
 	profile := presetProfile(t, store)
-	if !undo.Applied || profile["readonly_mode"] != nil || string(profile["autopull_idle_directions"]) != "false" || string(profile["marker"]) != `{"n":[1,true,null]}` || store.Puts() != before+2 || refreshed.Load() != 2 {
+	if !undo.Applied || profile["task_workspace_preference"] != nil || string(profile["autopull_idle_directions"]) != "false" || string(profile["marker"]) != `{"n":[1,true,null]}` || store.Puts() != before+2 || refreshed.Load() != 2 {
 		t.Fatalf("undo applied=%v profile=%v writes=%d refreshes=%d", undo.Applied, profile, store.Puts()-before, refreshed.Load())
 	}
 	conflict := decodePresetReply[presetConflict](t, callConditionalPreset(t, base, http.MethodPost, string(apply.Undo)), http.StatusConflict)
@@ -144,10 +144,10 @@ func TestConditionalPresetUndoRejectsOneDriftWithoutPartialRestore(t *testing.T)
 	putPresetSetting(t, store, assistantwire.OnboardPresetsFeatureKey, true)
 	putPresetSetting(t, store, settings.ProfileKey, json.RawMessage(`{"autopull_idle_directions":false}`))
 	apply := decodePresetReply[presetResponse](t, callConditionalPreset(t, base, http.MethodPost, conditionalTwoChanges), http.StatusOK)
-	putPresetSetting(t, store, settings.ProfileKey, json.RawMessage(`{"readonly_mode":"sandbox","autopull_idle_directions":true}`))
+	putPresetSetting(t, store, settings.ProfileKey, json.RawMessage(`{"task_workspace_preference":"prefer-existing","autopull_idle_directions":true}`))
 	before := store.Puts()
 	conflict := decodePresetReply[presetConflict](t, callConditionalPreset(t, base, http.MethodPost, string(apply.Undo)), http.StatusConflict)
-	want := []assistantwire.OnboardPresetConflict{{Key: assistantwire.OnboardPresetKeyReadOnlyMode, Expected: assistantwire.OnboardPresetText("prompt"), Actual: assistantwire.OnboardPresetText("sandbox")}}
+	want := []assistantwire.OnboardPresetConflict{{Key: assistantwire.OnboardPresetKeyWorkspacePreference, Expected: assistantwire.OnboardPresetText("prefer-new"), Actual: assistantwire.OnboardPresetText("prefer-existing")}}
 	if !reflect.DeepEqual(conflict.Conflicts, want) || store.Puts() != before || refreshed.Load() != 1 || string(presetProfile(t, store)["autopull_idle_directions"]) != "true" {
 		t.Fatalf("stale undo made a partial write: %+v", conflict)
 	}
@@ -156,7 +156,6 @@ func TestConditionalPresetUndoRejectsOneDriftWithoutPartialRestore(t *testing.T)
 func TestConditionalPresetRejectsDriftInEachField(t *testing.T) {
 	unset, text, boolean := assistantwire.OnboardPresetUnset(), assistantwire.OnboardPresetText, assistantwire.OnboardPresetBoolean
 	changes := []assistantwire.OnboardPresetChange{
-		{Key: assistantwire.OnboardPresetKeyReadOnlyMode, Before: unset, After: text("prompt")},
 		{Key: assistantwire.OnboardPresetKeyWorkspacePreference, Before: unset, After: text("prefer-new")},
 		{Key: assistantwire.OnboardPresetKeySupervisionMode, Before: unset, After: text("outcomes")},
 		{Key: assistantwire.OnboardPresetKeyAutopullIdle, Before: unset, After: boolean(true)},
@@ -167,8 +166,8 @@ func TestConditionalPresetRejectsDriftInEachField(t *testing.T) {
 	}
 	base, store, refreshed := conditionalPresetFixture(t)
 	putPresetSetting(t, store, assistantwire.OnboardPresetsFeatureKey, true)
-	drift := []any{"sandbox", "prefer-existing", "off", false}
-	actual := []assistantwire.OnboardPresetValue{text("sandbox"), text("prefer-existing"), text("off"), boolean(false)}
+	drift := []any{"prefer-existing", "off", false}
+	actual := []assistantwire.OnboardPresetValue{text("prefer-existing"), text("off"), boolean(false)}
 	for i, change := range changes {
 		field := strings.TrimPrefix(string(change.Key), "assistant.")
 		putPresetSetting(t, store, settings.ProfileKey, map[string]any{field: drift[i]})
@@ -187,7 +186,6 @@ func TestConditionalPresetRoundTripsEveryAllowedValuePair(t *testing.T) {
 		key    assistantwire.OnboardPresetKey
 		values []assistantwire.OnboardPresetValue
 	}{
-		{assistantwire.OnboardPresetKeyReadOnlyMode, []assistantwire.OnboardPresetValue{unset, text("sandbox"), text("prompt")}},
 		{assistantwire.OnboardPresetKeyWorkspacePreference, []assistantwire.OnboardPresetValue{unset, text("prefer-existing"), text("prefer-new")}},
 		{assistantwire.OnboardPresetKeySupervisionMode, []assistantwire.OnboardPresetValue{unset, text("all"), text("outcomes"), text("off")}},
 		{assistantwire.OnboardPresetKeyAutopullIdle, []assistantwire.OnboardPresetValue{unset, boolean(false), boolean(true)}},
@@ -260,7 +258,7 @@ func TestConditionalPresetRechecksMovedRevisions(t *testing.T) {
 		checks    int32
 	}{
 		{"unrelated edit", settings.ProfileKey, json.RawMessage(`{"autopull_idle_directions":false,"marker":42}`), 200, 1, 2},
-		{"requested field drift", settings.ProfileKey, json.RawMessage(`{"autopull_idle_directions":false,"readonly_mode":"sandbox"}`), 409, 0, 2},
+		{"requested field drift", settings.ProfileKey, json.RawMessage(`{"autopull_idle_directions":false,"task_workspace_preference":"prefer-existing"}`), 409, 0, 2},
 		{"switch disabled", assistantwire.OnboardPresetsFeatureKey, false, 503, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,7 +278,7 @@ func TestConditionalPresetRechecksMovedRevisions(t *testing.T) {
 			if response.Code != tc.status || store.Puts() != before+1+tc.writes || refreshed.Load() != int32(tc.writes) || wrapped.checks.Load() != tc.checks {
 				t.Fatalf("response=%d %s; profile=%v; writes=%d; checks=%d", response.Code, response.Body, profile, store.Puts()-before, wrapped.checks.Load())
 			}
-			if tc.writes == 1 && (string(profile["marker"]) != "42" || string(profile["readonly_mode"]) != `"prompt"` || string(profile["autopull_idle_directions"]) != "true") {
+			if tc.writes == 1 && (string(profile["marker"]) != "42" || string(profile["task_workspace_preference"]) != `"prefer-new"` || string(profile["autopull_idle_directions"]) != "true") {
 				t.Fatalf("write did not preserve the concurrent field: %v", profile)
 			}
 		})

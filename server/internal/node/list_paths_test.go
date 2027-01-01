@@ -17,6 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -209,10 +211,9 @@ func TestListPassAssistantChecks(t *testing.T) {
 		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent})
 	}
 	n.settings.Note(recentID, proto.ModePlan, "", time.Now())
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
-	n.runtimes.setSessions(h, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
+	n.runtimes.SetSessions(h, []proto.Session{
 		{SessionID: oldID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now.Add(-2 * offlineWindow)},
 		{SessionID: recentID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now, PermissionMode: proto.ModeBypass},
 	})
@@ -273,9 +274,8 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 	if err := os.Symlink(before, n.dir); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	now := time.Now()
 	var runtimes, stopped []proto.Session
 	paths := []string{n.dir, filepath.Dir(legacy), legacy, filepath.Join(n.dir, "guest-meeting"), filepath.Join(before, "guest-meeting")}
@@ -289,7 +289,7 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 		runtimes = append(runtimes, proto.Session{SessionID: "agy-" + id, Agent: agyAgent, Status: proto.StatusDone, UpdatedAt: now})
 		stopped = append(stopped, proto.Session{SessionID: id, Agent: "claude", Status: proto.StatusOffline})
 	}
-	n.runtimes.setSessions(h, runtimes)
+	n.runtimes.SetSessions(h, runtimes)
 	calls := map[string]int{}
 	newPass := func() *listRound {
 		pass := newListRound()
@@ -344,13 +344,11 @@ func TestListPassAssistantChecksForkableRuntime(t *testing.T) {
 	path := writeTranscript(t, home, cwd, sidA, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
 	n.localTranscripts.Paths().SetNow(sidA, path)
 	recordtest.Put(n.state, id, recordtest.Row{Cwd: room})
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, proto.EnginePaseo
-	h.setTranscripts(map[string]string{id: sidA})
-	n.runtimes.setSessions(h, []proto.Session{
-		{SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now},
-	})
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(
+		[]proto.Session{{SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now}},
+	).WithExtras(&runtimewire.RowExtras{Transcripts: map[string]string{id: sidA}}), nil)
 
 	if row := byID(n.sessionListIn(t.Context(), false, nil))[id]; row.SessionID != id || row.CanFork {
 		t.Fatalf("nil pass should list the room runtime without fork: %+v", row)
@@ -379,9 +377,8 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 	}
 	ordinary := mkdir(t, filepath.Join(home, "project"))
 
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, proto.EnginePaseo
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
 	now := time.Now()
 	transcripts := map[string]string{}
 	var sessions []proto.Session
@@ -400,8 +397,7 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 			SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: tc.cwd, Status: proto.StatusDone, UpdatedAt: now,
 		})
 	}
-	h.setTranscripts(transcripts)
-	n.runtimes.setSessions(h, sessions)
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(sessions).WithExtras(&runtimewire.RowExtras{Transcripts: transcripts}), nil)
 
 	plain := byID(n.sessionListIn(t.Context(), false, nil))
 	pass := newListRound()

@@ -1347,6 +1347,19 @@ func (r LauncherHealth) Unusable() bool {
 	return r.UnusableForDispatch()
 }
 
+// BlocksExplicitStart reports whether a failing record is a current account, quota or setup problem that an
+// explicitly named launcher must not be retried past. Start-specific records (an old start failure, timeout or
+// terminal-shell state) are stale evidence for an explicit attempt: the real start is tried once and its result
+// updates the record.
+func (r LauncherHealth) BlocksExplicitStart() bool {
+	switch r.Kind {
+	case ErrKindAuth, ErrKindNotLoggedIn, ErrKindUsageLimit, ErrKindUpstream, ErrKindOnboarding, ErrKindCLIOutdated, ErrKindModelRoute:
+		return true
+	default:
+		return false
+	}
+}
+
 // familyResetAhead: r's usage limit has a family whose own reset is known and still ahead (and not past
 // healthLimitMax from the record's evidence). Another family whose reset is unknown makes the limit's reset unknown
 // (familiesReset), and that family's evidence goes stale, but it takes nothing from this one: nothing a failure adds

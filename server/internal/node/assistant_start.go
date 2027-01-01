@@ -27,6 +27,8 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -37,7 +39,7 @@ import (
 
 // assistantHasResumeTranscript also checks the selected Claude profile when discovery misses it.
 func (n *Node) assistantHasResumeTranscript(id, configDir string, checkClaudeProfile bool) bool {
-	if n.transcriptPath(id) != "" {
+	if n.TranscriptPath(id) != "" {
 		return true
 	}
 	if !checkClaudeProfile || !n.claudeResumeFallback(id, configDir, true) {
@@ -74,7 +76,7 @@ func assistantStartupRefusal(err error) error {
 	if errors.Is(err, errAssistantOriginUnknown) {
 		data = map[string]any{"reason": assistantwire.ReasonOriginUnavailable}
 	}
-	return host.Mark(refusal(assistantwire.CodeAssistantStartFailed, err.Error(), data), err)
+	return host.Mark(sessionexec.Refusal(assistantwire.CodeAssistantStartFailed, err.Error(), data), err)
 }
 
 // spawnAssistant starts the conversation's process for its launcher's agent: claude -p (startClaude) or codex
@@ -152,11 +154,11 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, toolSet string, inbox boo
 	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
-			inboxRead, inboxDeny = n.inboxReadRules(), n.inboxSecretDenyRules() // inbox_policy.go
+			inboxRead, inboxDeny = inboxpolicy.BuildReadRules(n.home, n.dir), inboxpolicy.ReadRulesFromEntries(n.inboxSecretDenyEntries(false)) // secgate/inboxpolicy
 		} else if direct {
 			builtins = directBuiltinTools
 		}
-		extensions = n.assistantLark(context.Background()).MCPServers // assistant_mcp.go
+		extensions = n.commandLink().Config(context.Background()).MCPServers // assistant_mcp.go
 	} else {
 		builtins = nodeassistant.W123RoundBuiltinTools
 	}
@@ -250,7 +252,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		return nil, nodekit.ErrVisitorWarm
 	}
 	if router && (spare || round.anchor != "") {
-		return nil, refusal(assistantwire.CodeRouterRuntimeUnsupported, "router session cannot use a warm spare or supervision round", nil)
+		return nil, sessionexec.Refusal(assistantwire.CodeRouterRuntimeUnsupported, "router session cannot use a warm spare or supervision round", nil)
 	}
 	if visitor && proto.IsExternalLauncher(launcher) {
 		n.logf("%s", nodekit.VisitorUnisolatedLog(id, launcher))
@@ -269,7 +271,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
-	catalog := n.launchCatalog(startCtx, id, cwd, round.toolSet, isGuest, !isGuest && !visitor && !execution.TurnResumeToolsDisabled)
+	catalog := n.catalog().Launch(startCtx, id, cwd, round.toolSet, isGuest, !isGuest && !visitor && !execution.TurnResumeToolsDisabled)
 	guest := isGuest // a guest, a meeting's room too (assistant/guest)
 	isolated := guest || visitor
 	var writePolicy proto.AssistantWriteBoundary
@@ -311,7 +313,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
 	}
-	compaction.direct = nodekit.DirectRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !isolated && !router && round.toolSet == "" && n.preparedPrompt(cwd).direct
+	compaction.direct = nodekit.DirectRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !isolated && !router && round.toolSet == "" && n.preparations.Direct(cwd)
 	if hooks == "" && n.launcherConfig(startCtx).LauncherOwnSettings(startCtx, launcher) != "" {
 		compaction.ownSettings = ""
 	}
@@ -463,7 +465,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	var gateEnv []string
 	releaseGates := func() {}
 	if !isolated {
-		gateEnv, releaseGates = n.assistantLarkEnv(cwd, id) // its addresses at the gate proxy go with the process
+		gateEnv, releaseGates = n.commandLaunch().Process(cwd, id) // its addresses at the gate proxy go with the process
 	}
 	categories, categoriesFile := categoriesFromEnv(gateEnv), ""
 	if !isolated && !proto.IsExternalLauncher(launcher) {
@@ -482,7 +484,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		}
 	}()
 	if runner != nil {
-		gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.gates().Addr())
+		gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	}
 	env = identity.Environment(env, gateEnv...)
 	if guest {
@@ -500,7 +502,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if err != nil {
 		return nil, fmt.Errorf("prepare assistant MCP config: %w", err)
 	}
-	itself := resume && n.profiles().ClaudeItself(id, launcher, n.transcriptPath(id))
+	itself := resume && n.profiles().ClaudeItself(id, launcher, n.TranscriptPath(id))
 	if itself {
 		n.logger.Printf("assistant %s: started on the Agent SDK: resumes with claude itself in its recorded profile, not the claude launcher", short(id))
 	}

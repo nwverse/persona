@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -337,7 +336,7 @@ func (n Flow) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]by
 	case restingShell:
 		rest, err := h.PaneShellAtRest(ctx, ref)
 		if err != nil {
-			if errors.Is(err, termherdr.ErrTerminalFinished) || herdr.IsPaneNotFound(err) {
+			if errors.Is(err, host.ErrTerminalFinished) || herdr.IsPaneNotFound(err) {
 				return screen, restBusy
 			}
 			return screen, restUnknown
@@ -348,7 +347,7 @@ func (n Flow) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]by
 	case host.ForegroundNamer:
 		names, err := h.PaneForeground(ctx, ref)
 		if err != nil {
-			if errors.Is(err, termherdr.ErrTerminalFinished) || herdr.IsPaneNotFound(err) {
+			if errors.Is(err, host.ErrTerminalFinished) || herdr.IsPaneNotFound(err) {
 				return screen, restBusy
 			}
 			return screen, restUnknown
@@ -442,7 +441,7 @@ func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen
 		}
 	}
 	if err := org.Close(ctx, n.hosts.Ref(p.PaneID), p.WorkspaceID, p.TabID); err != nil {
-		if herdr.IsPaneNotFound(err) || errors.Is(err, termherdr.ErrTerminalFinished) {
+		if herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrTerminalFinished) {
 			n.mu.Lock()
 			delete(n.book.finishedSince, p.PaneID)
 			delete(n.book.herdrTabMarks, p.PaneID)

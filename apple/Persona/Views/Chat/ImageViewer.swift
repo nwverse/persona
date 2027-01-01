@@ -12,7 +12,11 @@ struct ChatImagePresentation: ViewModifier {
     var attach: (UIImage) -> Void
 
     func body(content: Content) -> some View {
-        content.fullScreenCover(item: $viewing) { viewing in
+        content.fullScreenCover(item: $viewing, onDismiss: {
+            #if os(iOS)
+            ToastWindowHook.refreshStatusBarInActiveScenes()
+            #endif
+        }) { viewing in
             Group {
                 if let items = viewing.viewed {
                     ImageViewer(items: items, index: viewing.index, attach: attach)
@@ -182,6 +186,11 @@ struct ImageViewer: View {
         .interactiveDismissDisabled()
         .statusBarHidden(!showsChrome)
         .persistentSystemOverlays(showsChrome ? .automatic : .hidden)
+        #if os(iOS)
+        .onDisappear {
+            ToastWindowHook.refreshStatusBarInActiveScenes()
+        }
+        #endif
         #if DEBUG
         // Screenshots: `-showViewerChromeHidden YES` opens with the bars hidden, `-showViewerInfo YES` with Info open.
         .task {

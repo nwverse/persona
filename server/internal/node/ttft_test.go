@@ -173,7 +173,7 @@ func TestRuntimeSendArmsBeforeRPCAndDisarmsOnRefusal(t *testing.T) {
 		{"session_id": queuedID, "status": "working"},
 	}})
 	waitFor(t, "runtime sessions listed", func() bool {
-		return n.runtimes.ownerOf(fastID) != nil && n.runtimes.ownerOf(refusedID) != nil && n.runtimes.ownerOf(queuedID) != nil
+		return n.runtimes.OwnerOf(fastID) != nil && n.runtimes.OwnerOf(refusedID) != nil && n.runtimes.OwnerOf(queuedID) != nil
 	})
 
 	rt.answer = func(method string, params json.RawMessage) (any, error) {
@@ -200,7 +200,7 @@ func TestRuntimeSendArmsBeforeRPCAndDisarmsOnRefusal(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": fastID, "text": "go"}); err != nil {
 		t.Fatalf("fast runtime send: %v", err)
 	}
-	if h := n.runtimes.ownerOf(fastID); h != nil {
+	if h := n.runtimes.OwnerOf(fastID); h != nil {
 		n.noteRuntimeWorking(h, fastID, nil)
 	}
 	fastItems := []proto.Item{{ID: "r1#0", Seq: 1, TS: time.Now(), Role: "assistant", Kind: proto.KindText, Text: "Early token"}}

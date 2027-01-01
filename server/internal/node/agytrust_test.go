@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,8 +70,8 @@ func TestAgyStartTrustsTheFolderBeforeTheFirstMessage(t *testing.T) {
 	if got := x.f.trace("pane.send_keys"); len(got) != 1 {
 		t.Errorf("sent keys %d times, want once (the dialog answered once): %v", len(got), got)
 	}
-	if p, ok := x.n.lostFirst.get(id); ok {
-		t.Errorf("listed as lost: %q", p.why)
+	if p, ok := x.n.lostFirst.Get(id); ok {
+		t.Errorf("listed as lost: %q", p.Reason())
 	}
 }
 
@@ -335,8 +337,8 @@ func TestAgyStartWaitsForUnknownStatusToSettle(t *testing.T) {
 			if len(calls) != 2 || !strings.Contains(calls[0], `"escape"`) || !strings.Contains(calls[1], "agent.prompt") {
 				t.Fatalf("want Esc for late notice then first message, got:\n%s", strings.Join(calls, "\n"))
 			}
-			if p, ok := x.n.lostFirst.get(id); ok {
-				t.Errorf("listed as lost: %q", p.why)
+			if p, ok := x.n.lostFirst.Get(id); ok {
+				t.Errorf("listed as lost: %q", p.Reason())
 			}
 		})
 	}
@@ -362,7 +364,7 @@ func TestAgyStartUnknownStatusWaitIsBounded(t *testing.T) {
 	}
 }
 
-// A message typed into an agy or Cursor pane keeps its row working until herdr shows the turn, for workSentGrace.
+// A message typed into an agy or Cursor pane keeps its row working until herdr shows the turn, for termflow.WorkSentGrace.
 func TestWorkAgentStatusAfterASend(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	now := time.Now()
@@ -370,7 +372,7 @@ func TestWorkAgentStatusAfterASend(t *testing.T) {
 	if got := n.liveStatusIn("agy-w1-p1", idle, now, nil); got != proto.StatusIdle {
 		t.Fatalf("before a send: %q", got)
 	}
-	n.workSent.mark("w1:p1", now)
+	n.workSent.Mark("w1:p1", now)
 	if got := n.liveStatusIn("agy-w1-p1", idle, now.Add(time.Second), nil); got != proto.StatusWorking {
 		t.Errorf("right after a send: %q, want working", got)
 	}
@@ -379,12 +381,12 @@ func TestWorkAgentStatusAfterASend(t *testing.T) {
 	if got := n.liveStatusIn("agy-w1-p1", blocked, now.Add(time.Second), nil); got != proto.StatusBlocked {
 		t.Errorf("blocked right after a send: %q, want blocked", got)
 	}
-	if got := n.liveStatusIn("agy-w1-p1", idle, now.Add(workSentGrace+time.Second), nil); got != proto.StatusIdle {
+	if got := n.liveStatusIn("agy-w1-p1", idle, now.Add(termflow.WorkSentGrace+time.Second), nil); got != proto.StatusIdle {
 		t.Errorf("after the grace: %q, want idle", got)
 	}
 	other := host.Agent{Agent: "claude", PaneID: "w1:p2", AgentStatus: proto.StatusIdle}
-	n.workSent.mark("w1:p2", now)
-	if got := n.workAgentStatus(other, now); got != proto.StatusWorking {
+	n.workSent.Mark("w1:p2", now)
+	if got := n.workSent.Status(other, now); got != proto.StatusWorking {
 		t.Errorf("workAgentStatus itself: %q", got)
 	}
 }
@@ -412,14 +414,14 @@ func TestAgyEligibilityStopsFirstMessage(t *testing.T) {
 	const refusal = "⚠ Eligibility Check\n  ⎿  Eligibility check failed: private detail\n" + agyStatusLineScreen
 	x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
 	x.f.setScreen(pane, refusal)
-	if err := x.n.agyTrustFolder(t.Context(), pane, nil, &panebind.WelcomeWatch{}); rpcCode(err) != notDelivered || strings.Contains(err.Error(), "private detail") {
+	if err := x.n.agyTrustFolder(t.Context(), pane, nil, &panebind.WelcomeWatch{}); runtimeextras.RPCCode(err) != termflow.NotDelivered || strings.Contains(err.Error(), "private detail") {
 		t.Fatalf("want a safe refusal, got %v", err)
 	}
-	if err := x.n.workAgentFirst(i18n.With(t.Context(), i18n.En), pane, "example", agyAgent, agyFirstMessage); err != nil || x.submissions.Load() != 0 {
+	if err := x.n.workOpening(agyAgent).Send(i18n.With(t.Context(), i18n.En), pane, "example", agyAgent, agyFirstMessage); err != nil || x.submissions.Load() != 0 {
 		t.Fatalf("typed into a refused pane or lost its session: %v", err)
 	}
-	if p, ok := x.n.lostFirst.get("example"); !ok || p.why != i18n.T(i18n.Default, "rpc-errors.agy_eligibility") {
-		t.Fatalf("missing refusal for a registered pane: %q", p.why)
+	if p, ok := x.n.lostFirst.Get("example"); !ok || p.Reason() != i18n.T(i18n.Default, "rpc-errors.agy_eligibility") {
+		t.Fatalf("missing refusal for a registered pane: %q", p.Reason())
 	}
 	x.f.setScreen(pane, agyIdleScreen)
 	x.f.after(func(c herdrCall) {
@@ -428,7 +430,7 @@ func TestAgyEligibilityStopsFirstMessage(t *testing.T) {
 		}
 	})
 	id := x.start(t, agyAgent)
-	if p, ok := x.n.lostFirst.get(id); x.submissions.Load() != 1 || !ok || p.why != i18n.T(i18n.Default, "hub-transcript_text.agy_first_eligibility") {
-		t.Fatalf("submissions = %d, lost = %t, reason = %q", x.submissions.Load(), ok, p.why)
+	if p, ok := x.n.lostFirst.Get(id); x.submissions.Load() != 1 || !ok || p.Reason() != i18n.T(i18n.Default, "hub-transcript_text.agy_first_eligibility") {
+		t.Fatalf("submissions = %d, lost = %t, reason = %q", x.submissions.Load(), ok, p.Reason())
 	}
 }

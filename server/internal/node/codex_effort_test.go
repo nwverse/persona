@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -88,7 +89,9 @@ func settingsFixture(t *testing.T, n *Node, f *codexdriver.Server, c *codexdaemo
 		Request: func(t *testing.T, method string, params map[string]any) (map[string]any, error) {
 			return request(t, n, method, params)
 		},
-		Send:    func(ctx context.Context, id, text string) error { return n.send(ctx, id, text, nil, sendOpts{}) },
+		Send: func(ctx context.Context, id, text string) error {
+			return n.sender().Send(ctx, id, text, nil, inputwire.SendOptions{})
+		},
 		Pending: func(id string) string { return pendingOf(n, id) },
 		PendingOn: func(id, thread string) string {
 			_, effort := n.settings.CodexLedger(&n.mu).CodexFor(id, c.Generation(), thread, nil).Values()

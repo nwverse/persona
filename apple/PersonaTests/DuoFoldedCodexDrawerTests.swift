@@ -171,4 +171,47 @@ struct DuoFoldedCodexDrawerTests {
         #expect(drawer.progress == 0)
         #expect(DuoFoldedCodexDrawerLayout.railMode(progress: drawer.progress) == .closed)
     }
+
+    @MainActor @Test("Folded Codex drawer yields row swipe dismiss in both rail orientations and keeps swipe-to-close")
+    func codexOverlayRowSwipeDismissAndDrawerClose() {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 466, height: 800))
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 382, height: 800))
+        let list = UICollectionView(frame: CGRect(x: 0, y: 80, width: 382, height: 680),
+                                    collectionViewLayout: UICollectionViewFlowLayout())
+        let row = UICollectionViewCell(frame: CGRect(x: 0, y: 20, width: 382, height: 56))
+        row.contentView.addSubview(SwipeRowMark.Marker())
+        list.addSubview(row)
+        sidebar.addSubview(list)
+        root.addSubview(sidebar)
+
+        for leading in [false, true] {
+            let drawer = AssistantDrawer()
+            drawer.codexOverlay = true
+            drawer.codexOverlayOnLeading = leading
+            drawer.reduceMotion = true
+            drawer.sidebarView = sidebar
+            drawer.open()
+
+            let pan = DrawerPan.Coordinator(drawer: drawer)
+            // Conversation row owns both reveal (dx < 0) and dismiss (dx > 0).
+            #expect(pan.openRefusal(from: CGPoint(x: 160, y: 120), dx: -24, dy: 2, in: root) == "a row's swipe")
+            #expect(pan.openRefusal(from: CGPoint(x: 160, y: 120), dx: 24, dy: 2, in: root) == "a row's swipe")
+            // Empty list space with no open swipe action still allows leftward drag to close the drawer.
+            #expect(pan.openRefusal(from: CGPoint(x: 160, y: 400), dx: -24, dy: 2, in: root) == nil)
+        }
+    }
+
+    @Test("Open Codex rail close button relies on native surface without stacking softShadow")
+    func codexRailCloseButtonOmitsStackedSoftShadow() throws {
+        let appleRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOf: appleRoot.appending(path: "Persona/Views/Shell/DuoFoldedCodexDrawer.swift"),
+            encoding: .utf8
+        )
+        #expect(source.contains(".surface(interactive: true, in: .circle)"))
+        #expect(source.contains(".overlay(Circle().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))"))
+        #expect(!source.contains("StyleSpec.current.softShadow"))
+    }
 }

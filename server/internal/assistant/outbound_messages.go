@@ -90,7 +90,7 @@ func (h outboundComposeHost) ActiveTodoContext(ctx context.Context, machine, ses
 	return outboundcomposeadapt.NewTodoContext(t.ID, t.Title, t.Notes, t.Project, h.s.todoRestrictedForOutbound(ctx, machine, t)), true
 }
 func (s *Service) todoRestrictedForOutbound(ctx context.Context, machine string, t Todo) bool {
-	if s.ownerStyleTodoBlocked(ctx, t) || s.todoPolicyBlocked(ctx, machine, t) || s.todoPolicy(ctx, t).Strictness() > 0 || (t.Origin != "" && s.selfPolicy(ctx, t.Origin).Strictness() > 0) {
+	if s.inboxAccess().TodoBlocked(ctx, t) || s.todoPolicyBlocked(ctx, machine, t) || s.todoPolicy(ctx, t).Strictness() > 0 || (t.Origin != "" && s.selfPolicy(ctx, t.Origin).Strictness() > 0) {
 		return true
 	}
 	for _, sp := range t.Spaces {
@@ -143,7 +143,7 @@ func (s *Service) recordNodeDocWrite(ctx context.Context, machine string, params
 }
 
 func (s *Service) snapshotInboxShadow(it *record.InboxItem, owner string, from *SessionRef, version int, draft, ask string) outboundcomposeadapt.InboxShadowSnapshot {
-	if it == nil || strings.TrimSpace(draft) == "" || it.Kind == KindBot || it.Source == inboxPostSource || it.VisibilityExcluded || source.OwnWriting(it, owner, nil) {
+	if it == nil || strings.TrimSpace(draft) == "" || it.Kind == KindBot || it.Source == source.PostSource || it.VisibilityExcluded || source.OwnWriting(it, owner, nil) {
 		return outboundcomposeadapt.InboxShadowSnapshot{}
 	}
 	var machine, session, todoID, feedID, connThread, mailThread, mailFrom, fromMachine, fromSession string
@@ -692,7 +692,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		chatTitle = s.lookupOutboundChatTitle(ctx, in.Channel, in.Target)
 	}
 	if in.ReplyTo != "" && replyPreview == "" && !suppressReplyPreview {
-		replyPreview = s.lookupInboxReplyPreview(in.Channel, in.Target, in.ReplyTo, visCfg)
+		replyPreview = s.inboxAccess().ReplyPreview(in.Channel, in.Target, in.ReplyTo, visCfg)
 	}
 	// A failed standing probe must not become autonomous delivery through another option.
 	callerNowAllowed := msgCaller().Allowed()

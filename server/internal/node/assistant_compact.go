@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -39,7 +42,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken 
 	if !n.processes.TakeWarmOverflowHeal(id, p) {
 		return nil, false
 	}
-	p.KeepLaunch(&n.policy)
+	p.KeepLaunch(n.commands.Policy())
 	n.seat().Forget(p, false) // n->k (#33387)
 	return p, true
 }
@@ -133,8 +136,8 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if err := nodeassistant.CheckCompactRestart(onlyRunning, warmOverflowHealed); err != nil {
 			return err
 		}
-		if n.transcriptPath(id) == "" {
-			return refusal("gone", "\u8fd9\u4e2a\u5bf9\u8bdd\u7684\u8bb0\u5f55\u5df2\u7ecf\u4e0d\u5728\u4e86", nil)
+		if n.TranscriptPath(id) == "" {
+			return sessionexec.Refusal("gone", "\u8fd9\u4e2a\u5bf9\u8bdd\u7684\u8bb0\u5f55\u5df2\u7ecf\u4e0d\u5728\u4e86", nil)
 		}
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return err
@@ -283,7 +286,7 @@ func (c plainCLI) compactDir(_, cwd string, _ record.View, isGuest, isRoom bool)
 	return cwd, nil
 }
 func (plainCLI) mendForCompact(string) (emptied, nothingLeft bool) { return false, false }
-func (c plainCLI) goesOn(id string) bool                           { return c.n.transcriptPath(id) != "" }
+func (c plainCLI) goesOn(id string) bool                           { return c.n.TranscriptPath(id) != "" }
 
 func (claudeCLI) isolatesVisitors() bool { return true }
 func (c claudeCLI) compactWindow(launcher string, _, now int) int {
@@ -306,7 +309,7 @@ func (c codexCLI) compactDir(id, _ string, st record.View, _, _ bool) (string, e
 func (codexCLI) goesOn(string) bool { return true } // its app-server finds the thread, or refuses
 
 func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answered bool) bool {
-	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.policy.HasLaunch(id))
+	main, forget := nodeassistant.CompactStartsAsMain(stored, current.IsMain, current.OriginKnown, answered, n.commands.Policy().HasLaunch(id))
 	if forget {
 		n.writes().Forget(id, n.policyRecords())
 	}
@@ -324,7 +327,7 @@ func (n *Node) handoffReference(id string) (string, string) {
 	var path string
 	if conv := n.agyHandoffConversation(id); conv != "" {
 		native = conv
-		if localAgyCompactionRuntime(n.runtimes.ownerOf(id)) {
+		if localAgyCompactionRuntime(n.runtimes.OwnerOf(id)) {
 			if file := n.agyTranscriptFilePath(conv); n.scopedTranscriptAllows(file) {
 				path = file
 			}
@@ -334,24 +337,24 @@ func (n *Node) handoffReference(id string) (string, string) {
 			native = source.Thread()
 		} else if alias := n.runtimes.TranscriptOf(id); alias != "" {
 			native = alias
-		} else if runtimeSessionID(id) {
+		} else if runtimeowner.SessionID(id) {
 			if thread := n.RuntimeThread(id); thread != "" {
 				native, id = thread, thread
 			}
 		}
-		if nodeclient.ValidSessionID(native) || runtimeSessionID(id) {
-			path = n.transcriptPath(id)
+		if nodeclient.ValidSessionID(native) || runtimeowner.SessionID(id) {
+			path = n.TranscriptPath(id)
 		}
 	}
 	return nodeassistant.HandoffReference(native, path)
 }
 
-func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground bool) (assistant.Handoff, error) {
+func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground, summaryOnly bool) (assistant.Handoff, error) {
 	if !n.runtimeAssistant(id) {
 		if !nodeclient.ValidSessionID(id) {
 			return assistant.Handoff{}, errors.New("invalid session id")
 		}
-		return nodeassistant.FileHandoff(n, id, n.transcriptPath(id), skipBackground)
+		return nodeassistant.FileHandoff(n, id, n.TranscriptPath(id), skipBackground, summaryOnly)
 	}
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
@@ -360,29 +363,25 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 		return assistant.Handoff{}, err
 	}
 	if host == nil {
-		return assistant.Handoff{}, refusal("gone", "The runtime conversation history is unavailable.", nil)
+		return assistant.Handoff{}, sessionexec.Refusal("gone", "The runtime conversation history is unavailable.", nil)
 	}
-	var page struct {
-		Items []proto.Item `json:"items"`
-	}
-	args := struct {
-		SessionID string `json:"session_id"`
-		Limit     int    `json:"limit"`
-	}{id, nodeassistant.HandoffPageLimit}
-	if err := host.peer.Call(ctx, "session.items", args, &page); err != nil {
+	items, err := nodeassistant.ReadHandoffItems(ctx, host.Peer(), id, summaryOnly)
+	if err != nil {
 		return assistant.Handoff{}, err
 	}
 	var history nodeassistant.CompactHistory
 	if conv, ok := strings.CutPrefix(id, agyAgent+"-"); ok && localAgyCompactionRuntime(host) && nodeclient.ValidSessionID(conv) {
 		dir := n.agyRootFor(conv)
-		if root, err := agyBrain(dir, conv); err == nil {
+		root, err := agyBrain(dir, conv)
+		if err == nil {
 			defer root.Close()
-			if h, _, err := n.agyRead(root, filepath.Join(dir, conv), conv, nil); err == nil {
-				history = h
-			}
+			history, _, err = n.agyRead(root, filepath.Join(dir, conv), conv, nil)
+		}
+		if summaryOnly && err != nil && !errors.Is(err, os.ErrNotExist) {
+			return assistant.Handoff{}, errors.New("could not read the local compaction summary")
 		}
 	}
-	return nodeassistant.RuntimeHandoff(page.Items, history, skipBackground), nil
+	return nodeassistant.RuntimeHandoff(items, history, skipBackground, summaryOnly), nil
 }
 
 // CompactInstructions prefers an explicit manager answer, including an empty override.

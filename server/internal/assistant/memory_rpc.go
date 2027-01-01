@@ -11,9 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -95,9 +97,11 @@ func (s *Service) memoryDreams() *memorydream.Component {
 		ConversationRowSpace: func(ctx context.Context, row proto.Session) (string, bool) {
 			return s.logicalHistory().ConversationRowSpace(ctx, row)
 		},
-		HasBotInboxItem: s.ownerStyleHasBotInboxItem,
-		HistorySession:  s.memoryDreamHistorySession,
-		HoldDeletes:     s.conversationGuard.HoldRead,
+		HasBotInboxItem: func(ctx context.Context, target ownerstyle.Target, chats []*kb.Chat, ids map[string]bool) bool {
+			return s.inboxAccess().HasBotItem(ctx, target, chats, ids)
+		},
+		HistorySession: s.memoryDreamHistorySession,
+		HoldDeletes:    s.conversationGuard.HoldRead,
 		InboxConfig: func(ctx context.Context, cache bool) (assistantwire.InboxConfig, error) {
 			if cache {
 				return s.inboxConfigFresh(ctx)
@@ -188,7 +192,7 @@ func (s *Service) memoryDreamOriginRecord(ctx context.Context, session string, v
 	}
 	inboxExcluded := false
 	if kind == conversationhistory.OriginInbox && ref != "" {
-		inboxExcluded = s.ownerStyleInboxItemIDExcluded(ctx, ref, vis)
+		inboxExcluded = s.inboxAccess().ItemIDExcluded(ctx, ref, vis)
 	}
 	if inboxExcluded {
 		return false, kind, ref, false, false, true
@@ -241,7 +245,7 @@ func (s *Service) memoryDreamOriginPolicy(ctx context.Context, session string) (
 				return false, sp.Space, false, nil
 			}
 		}
-		if s.ownerStyleTodoBlocked(ctx, t) {
+		if s.inboxAccess().TodoBlocked(ctx, t) {
 			return false, "", true, nil
 		}
 	}

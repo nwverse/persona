@@ -41,8 +41,8 @@ func (s *previewRTCStubSignaler) Signal(ctx context.Context, sig nodeproto.Previ
 	return s.result, s.err
 }
 
-func (s *previewRTCStubSignaler) ClosePreviewRTC(session, tab string) {
-	s.closed = append(s.closed, session+"/"+tab)
+func (s *previewRTCStubSignaler) ClosePreviewRTC(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) {
+	s.closed = append(s.closed, string(session)+"/"+string(tab))
 }
 
 func (s *previewRTCStubSignaler) EndPreviewRTC() { s.endCalls++ }
@@ -88,6 +88,50 @@ func TestPreviewRTCSeamForwardsAndFailsClosed(t *testing.T) {
 	}
 }
 
+type previewRTCGateMedia struct {
+	events []string
+}
+
+func (m *previewRTCGateMedia) Dial(context.Context, json.RawMessage) (any, error)  { return nil, nil }
+func (m *previewRTCGateMedia) Phone(context.Context, json.RawMessage) (any, error) { return nil, nil }
+func (m *previewRTCGateMedia) Observe(_ string, c net.Conn) net.Conn               { return c }
+func (m *previewRTCGateMedia) SignedIn(string) bool                                { return false }
+func (m *previewRTCGateMedia) AskPermission(string, func())                        {}
+func (m *previewRTCGateMedia) SetPreviewRTCActive(active bool) {
+	if active {
+		m.events = append(m.events, "active:true")
+		return
+	}
+	m.events = append(m.events, "active:false")
+}
+func (m *previewRTCGateMedia) EndAll() { m.events = append(m.events, "endall") }
+
+func TestPreviewRTCAdmissionGateFencesEndAllAndReactivates(t *testing.T) {
+	media := &previewRTCGateMedia{}
+	endLinks := func() { media.events = append(media.events, "links:end") }
+	ApplyModuleSwitch(true, endLinks, media)
+	if !slices.Equal(media.events, []string{"active:true"}) {
+		t.Fatalf("enable events = %v", media.events)
+	}
+	ApplyModuleSwitch(false, endLinks, media)
+	want := []string{"active:true", "active:false", "links:end", "endall"}
+	if !slices.Equal(media.events, want) {
+		t.Fatalf("switch-off events = %v, want %v", media.events, want)
+	}
+	// Nil media, nil links and non-gate media stay safe no-ops.
+	ApplyModuleSwitch(false, nil, nil)
+	ApplyModuleSwitch(true, nil, nil)
+	plain := &previewRTCStubMedia{}
+	ApplyModuleSwitch(false, nil, plain)
+	if plain.ended != 1 {
+		t.Fatalf("non-gate EndAll calls = %d, want 1", plain.ended)
+	}
+	ApplyModuleSwitch(true, nil, plain)
+	if plain.ended != 1 {
+		t.Fatalf("non-gate enable changed EndAll calls to %d", plain.ended)
+	}
+}
+
 func TestPreviewRTCConnectTimeoutIsFourSeconds(t *testing.T) {
 	if PreviewRTCConnectTimeout != 4*time.Second {
 		t.Fatalf("PreviewRTCConnectTimeout = %s, want 4s", PreviewRTCConnectTimeout)
@@ -127,10 +171,10 @@ func TestRollingUpgradeFixtureMatchesNodeCapabilityRule(t *testing.T) {
 			if tc.NodeCalls > 0 && !nodeCanSignal {
 				t.Fatalf("fixture expects a node call but the node capability set cannot serve signaling: %v", tc.NodeCapabilities)
 			}
-			if tc.Routed && (!tc.HubSupportsRTC || !nodeCanSignal || tc.Negotiated != nodeproto.PreviewRTCTransportWebRTC) {
+			if tc.Routed && (!tc.HubSupportsRTC || !nodeCanSignal || nodeproto.PreviewRTCTransport(tc.Negotiated) != nodeproto.PreviewRTCTransportWebRTC) {
 				t.Fatalf("routed case inconsistent: %+v", tc)
 			}
-			if !tc.HubSupportsRTC && (tc.Routed || tc.Fallback != nodeproto.PreviewRTCFallbackHubLegacy || tc.Negotiated != nodeproto.PreviewRTCTransportCDP) {
+			if !tc.HubSupportsRTC && (tc.Routed || nodeproto.PreviewRTCFallbackReason(tc.Fallback) != nodeproto.PreviewRTCFallbackHubLegacy || nodeproto.PreviewRTCTransport(tc.Negotiated) != nodeproto.PreviewRTCTransportCDP) {
 				t.Fatalf("old hub case inconsistent: %+v", tc)
 			}
 		})

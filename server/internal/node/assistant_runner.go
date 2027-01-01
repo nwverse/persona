@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,7 +35,7 @@ import (
 func runnerPathsFit(dataDir, conv string) error {
 	err := noderunner.CheckSocketPaths(dataDir, conv)
 	if errors.Is(err, noderunner.ErrSocketPathTooLong) {
-		return refusal("data_dir_too_long", i18n.Err("rpc-errors.data_dir_too_long", i18n.Args{"folder": dataDir}).Error(), map[string]any{"folder": dataDir})
+		return sessionexec.Refusal("data_dir_too_long", i18n.Err("rpc-errors.data_dir_too_long", i18n.Args{"folder": dataDir}).Error(), map[string]any{"folder": dataDir})
 	}
 	return err
 }
@@ -142,7 +143,7 @@ func recordOf(p *nodeassistant.Process, cursor uint64) runnerRecord {
 		Partial: r.Partial, InitSeen: r.InitSeen, Lifecycle: r.Lifecycle, TUI: s.TUI, InputJournal: s.InputJournal, InputLaunch: s.InputLaunch,
 		CacheBase: runner.Endpoints().CacheBase, Gate: runner.Endpoints().GateBase != ""}
 	if o := ownerOf(p, nil); o != nil {
-		if gp := o.gateOwner().Existing(); gp != nil && rec.Gate {
+		if gp := o.commands.Proxies().Existing(); gp != nil && rec.Gate {
 			rec.Leases = gp.LeasesOf(string(s.ID))
 		}
 	}
@@ -372,7 +373,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 		}
 		runner.OnCleanup(closeGate)
 		if len(rec.Leases) > 0 {
-			if releaseGates, err = n.gates().RestoreLeases(id, rec.Leases); err != nil {
+			if releaseGates, err = n.commandLink().Proxy().RestoreLeases(id, rec.Leases); err != nil {
 				runner.Release()
 				return nil, fmt.Errorf("gate addresses: %w", err)
 			}

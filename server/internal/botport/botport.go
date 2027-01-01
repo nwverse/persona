@@ -12,6 +12,8 @@ package botport
 
 import (
 	"context"
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -244,10 +246,9 @@ type Provider struct {
 	NewSyncService func(host SyncHost) SyncService
 	// SyncSuccessor names the verified extension that may take the sync capability and its connector.
 	SyncSuccessor capabilitywire.SuccessorDecl
-	// BotSuccessor names the verified extension that may take the bot capability and its reserved channel.
-	BotSuccessor capabilitywire.SuccessorDecl
 	// InboxSuccessor names the verified extension that may collect the Inbox, and the hub connector its own one feeds.
-	InboxSuccessor capabilitywire.SuccessorDecl
+	InboxSuccessor  capabilitywire.SuccessorDecl
+	PrepareTransfer func(context.Context, MeetingService, func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error)
 	// WakeConnectorID authorizes one installed extension and its own channel to hand off a paired-bot mention.
 	WakeConnectorID string
 	// NewMeetingService constructs the manager's meeting session service (nil falls back to NopMeetingService).
@@ -289,19 +290,29 @@ func SyncSuccessorDeclaration() (capabilitywire.SuccessorDecl, bool) {
 	return provided.SyncSuccessor, true
 }
 
-// SuccessorDeclarations reports every capability with a verified successor declaration. The extmgr rule and the
-// removal gate treat them generically; the module supplies the capability and contribution ids.
+// The reservation outlives the optional client. It names who can apply,
+// while provenance and the saved tenure decide who can serve the channel.
+//
+//go:embed channel.json
+var channelReservation []byte
+
+var reservation capabilitywire.SuccessorDecl
+
+func init() {
+	if err := json.Unmarshal(channelReservation, &reservation); err != nil {
+		panic(err)
+	}
+}
+
 func SuccessorDeclarations() []capabilitywire.SuccessorDecl {
-	if provided == nil {
-		return nil
-	}
 	var out []capabilitywire.SuccessorDecl
-	for _, decl := range []capabilitywire.SuccessorDecl{provided.SyncSuccessor, provided.InboxSuccessor, provided.BotSuccessor} {
-		if decl.ExtensionID != "" {
-			out = append(out, decl)
-		}
+	if sync, ok := SyncSuccessorDeclaration(); ok {
+		out = append(out, sync)
 	}
-	return out
+	if provided != nil && provided.InboxSuccessor.ExtensionID != "" {
+		out = append(out, provided.InboxSuccessor)
+	}
+	return append(out, reservation)
 }
 
 // ErrUnavailable: this build has no bot client (the lark module is left out).
@@ -418,4 +429,17 @@ func ChannelHold(id string, generation int64) *capabilitywire.Hold {
 		}
 	}
 	return nil
+}
+
+// ChatLock holds the native cache while the channel book is locked.
+// ConvertChat produces the settings written by the capability transaction.
+type ChatLock func(context.Context, func() error) error
+type ConvertChat func(map[string]json.RawMessage, capabilitywire.Owner, func() (int64, error)) (map[string]any, error)
+
+// PrepareTransfer requires the installed module's conversion and preflight.
+func PrepareTransfer(ctx context.Context, meetings MeetingService, probe func(context.Context) (string, error)) (string, ChatLock, ConvertChat, error) {
+	if provided == nil || provided.PrepareTransfer == nil {
+		return "", nil, nil, ErrUnavailable
+	}
+	return provided.PrepareTransfer(ctx, meetings, probe)
 }

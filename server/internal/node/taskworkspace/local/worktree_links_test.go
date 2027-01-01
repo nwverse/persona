@@ -187,8 +187,8 @@ type linkedPrepareHost struct {
 	linkedHomeHost
 }
 
-func (linkedPrepareHost) Refresh(context.Context) error { return nil }
-func (linkedPrepareHost) CheckoutOwner(string) string   { return "" }
+func (linkedPrepareHost) Refresh(context.Context) error          { return nil }
+func (linkedPrepareHost) WorkspaceAgent(string) (string, string) { return "", "" }
 
 // A leftover of the to-do's branch that git made before (links under the resolved home) and that the node refuses as
 // dirty: the refusal names it for a workspace {existing}, so its links are made portable before the refusal, or an

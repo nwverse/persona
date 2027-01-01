@@ -5,11 +5,8 @@ import (
 	"errors"
 	"os"
 
-	"github.com/nwverse/persona/server/internal/nodeclient"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
@@ -118,18 +115,22 @@ func (n *Node) codexSessionArchived(id string, pass *codexRound) bool {
 // An archive can still be loaded. Check the actual app-server lists, including
 // threads filtered from the display, and fence reconnects across the probe.
 func (n *Node) codexThreadUnheld(ctx context.Context, id string, src codexdaemon.Source) bool {
-	return nodekit.UnloadedOnAll(ctx, src.Thread(), func() (map[string]*codexdaemon.Remote, bool) {
-		if n.runtimes.holdsNativeThread(id, src.Thread()) {
-			return nil, false
+	return n.codexStopUnheld(ctx, id, src, false)
+}
+
+func (n *Node) codexStopUnheld(ctx context.Context, id string, src codexdaemon.Source, opaqueUnregistered bool) bool {
+	lockHeld := func(s codexdaemon.Source) bool { return n.codexWriterLockHeldIn(s, nil) }
+	if !opaqueUnregistered {
+		return n.codexPool.ThreadUnheld(ctx, id, src, func() bool { return n.runtimes.HoldsNativeThread(id, src.Thread()) },
+			lockHeld, func() bool { writers, err := n.takeoverWriters(src); return err == nil && len(writers) == 0 })
+	}
+	var writersOverride func(codexdaemon.Source) (bool, bool)
+	if n.takeovers.writers != nil {
+		writersOverride = func(s codexdaemon.Source) (bool, bool) {
+			w, err := n.takeovers.writers(s)
+			return err == nil && len(w) == 0, true
 		}
-		return n.codexPool.ArchivePeers(id, src)
-	}, func(c *codexdaemon.Remote) func(context.Context, string, any, any) error {
-		return c.ArchiveReader(src.Thread())
-	}, nodeclient.ValidSessionID, func() bool {
-		if n.codexWriterLockHeldIn(src, nil) {
-			return false
-		}
-		writers, err := n.takeoverWriters(src)
-		return err == nil && len(writers) == 0
-	}) && !n.codexWriterLockHeldIn(src, nil) && ctx.Err() == nil
+	}
+	return n.codexPool.OpaqueUnheld(ctx, id, n.runtimes.RetainedCodexHomes(),
+		func(legacy string, homes []string) bool { return n.runtimes.HoldsCodexThread(id, "", legacy, homes) }, lockHeld, writersOverride)
 }

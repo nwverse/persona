@@ -43,6 +43,13 @@ import { collectMissingReplyCatalogIds, computeMessageExchangeUsages, fetchCatal
 import { Tokens } from '../design/Tokens';
 import { activityHeading } from '../core/WorkPresentation';
 import { formatCount } from '../core/LocalePluralize';
+import {
+  coalesceInlineBackgroundLines,
+  isServerBackgroundFold,
+  type InlineBackgroundCoalescedItem,
+  type InlineBackgroundGroupView,
+  type InlineBackgroundLineInput
+} from '../core/BackgroundActivity';
 import { tr } from '../design/Strings';
 import type { ClientViewLease } from './ClientModel';
 import { Motion } from '../design/Motion';
@@ -200,6 +207,7 @@ export class ConversationMessages {
   shownPlanReport: string = '';
   private workView: ClientViewLease | undefined;
   @Trace openProcesses: string[] = [];
+  @Trace openBackgroundGroups: string[] = [];
   @Trace closedSoloGroups: string[] = [];
   // Archive disclosure is local to the selected version. The three main arrays
   // above are persisted by the reading-position and work-preference stores.
@@ -211,6 +219,7 @@ export class ConversationMessages {
   readonly documents: ConversationMarkdownCache = new ConversationMarkdownCache();
   private workBatches: WeakMap<ToolTurnProjection, WorkInspectionStep[][]> = new WeakMap();
   private readonly workHeaders: WeakMap<ChatMessage, ChatMessage> = new WeakMap();
+  private readonly backgroundGroupHeaders: Map<string, ChatMessage> = new Map();
   readonly hiddenProcessAnchors: Map<string, string> = new Map();
 
   get model(): ClientModel { return this.host.model(); }
@@ -415,7 +424,16 @@ export class ConversationMessages {
       const item = rawUsageItems[i];
       if (item.id && !revisionById.has(item.id)) revisionById.set(item.id, item);
     }
-    const styled = this.insertModelChangeDividers(this.virtualWorkLines(this.processLines(baseVisible, plan, revisionById)));
+    const hiddenBgAnchors = new Map<string, string>();
+    const coalesced = !view.viewing_history && this.host.isAssistantConversationRow() && typeof this.coalesceBackgroundLines === 'function'
+      ? this.coalesceBackgroundLines(baseVisible, hiddenBgAnchors)
+      : baseVisible;
+    const styled = this.insertModelChangeDividers(this.virtualWorkLines(this.processLines(coalesced, plan, revisionById)));
+    if (this.hiddenProcessAnchors) {
+      hiddenBgAnchors.forEach((headerAnchor: string, memberAnchor: string): void => {
+        this.hiddenProcessAnchors.set(memberAnchor, headerAnchor);
+      });
+    }
     this.cardReplyPlan = placeCardReplies(styled.map((line: ConversationLine): CardReplyTimelineEntry => {
       const m = line.message, user = m?.role === 'user';
       return { lineId: line.id, role: m ? m.role : (line.card ? 'card' : ''), messageId: m?.id,
@@ -702,11 +720,132 @@ export class ConversationMessages {
     }
     return result;
   }
+  private serverBackgroundFoldsOf(line: ConversationLine): TranscriptItem[] | undefined {
+    const steps = line.message?.work?.inspectionSteps;
+    if (!steps || steps.length === 0) return undefined;
+    const folds: TranscriptItem[] = [];
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (step.kind !== 'fold' || !isServerBackgroundFold(step.item)) return undefined;
+      folds.push(step.item);
+    }
+    return folds;
+  }
+
+  private coalesceBackgroundLines(
+    lines: ConversationLine[],
+    hiddenAnchors?: Map<string, string>
+  ): ConversationLine[] {
+    const selected = this.model.selected;
+    if (!selected || selected.kind !== 'conversation') return lines;
+    const mainRow = this.model.mainActivityRow?.();
+    const isMain = !!mainRow && this.model.target(mainRow) === this.model.target(selected);
+    const isDirection = !isMain && this.model.isDirectionActivityRow?.(selected) === true;
+    if (!isMain && !isDirection) return lines;
+    const manager = selected.manager || Wire.text(selected.data(), 'manager') || '';
+    if (isMain && this.model.mainBackgroundToNotificationsFor?.(manager) === true) return lines;
+    const timelinePolicy = this.model.timelineReadPolicyFor?.(selected);
+    const foldsBackground = timelinePolicy
+      ? timelinePolicy.policy.valid && timelinePolicy.foldClasses.length > 0
+      : this.model.backgroundFoldEnabled();
+    if (!foldsBackground) return lines;
+    const active = this.model.activePendingSignalsFor?.(selected);
+    const inputs: InlineBackgroundLineInput<ConversationLine>[] = lines.map((line: ConversationLine): InlineBackgroundLineInput<ConversationLine> => ({
+      line,
+      id: line.id,
+      serverFolds: this.serverBackgroundFoldsOf(line),
+      feedItem: line.card
+    }));
+    const coalesced: InlineBackgroundCoalescedItem<ConversationLine>[] = coalesceInlineBackgroundLines(inputs, {
+      enabled: true,
+      openIds: new Set<string>(this.openBackgroundGroups),
+      revealId: this.reading.highlightedLine || this.reading.seekingHit || '',
+      policy: timelinePolicy?.policy,
+      feedTimelineEntries: this.feed.timelineEntries,
+      active
+    });
+    const out: ConversationLine[] = [];
+    const ownerTarget = this.model.target();
+    const seenGroupIds = new Set<string>();
+    for (let i = 0; i < coalesced.length; i++) {
+      const entry = coalesced[i];
+      if (entry.kind === 'line') {
+        out.push(entry.line);
+      } else {
+        seenGroupIds.add(entry.group.id);
+        const label = this.backgroundGroupLabel(entry.group);
+        const cached = this.backgroundGroupHeaders.get(entry.group.id);
+        let reply: ChatMessage;
+        if (cached && cached.ownerTarget === ownerTarget && cached.liveSummary === label &&
+          cached.backgroundGroup?.open === entry.group.open && cached.backgroundGroup?.count === entry.group.count) {
+          reply = cached;
+        } else {
+          reply = new ChatMessage(entry.group.id, 'work');
+          reply.itemId = entry.group.id;
+          reply.ownerTarget = ownerTarget;
+          reply.backgroundGroup = entry.group;
+          reply.liveSummary = label;
+          this.backgroundGroupHeaders.set(entry.group.id, reply);
+        }
+        const header = new ConversationLine(entry.group.id);
+        header.processReply = reply;
+        out.push(header);
+        if (entry.group.open) {
+          for (let j = 0; j < entry.members.length; j++) out.push(entry.members[j]);
+        } else if (hiddenAnchors) {
+          for (let j = 0; j < entry.members.length; j++) {
+            hiddenAnchors.set(entry.members[j].readingId, header.readingId);
+          }
+        }
+      }
+    }
+    this.backgroundGroupHeaders.forEach((_: ChatMessage, id: string): void => {
+      if (!seenGroupIds.has(id)) this.backgroundGroupHeaders.delete(id);
+    });
+    return out;
+  }
+
+  clearBackgroundGroupHeaders(): void {
+    this.backgroundGroupHeaders.clear();
+  }
+
+  backgroundGroupOpen(groupId: string): boolean {
+    return this.openBackgroundGroups.includes(groupId);
+  }
+
+  toggleBackgroundGroup(group: InlineBackgroundGroupView): void {
+    if (!this.active) return;
+    const opening = !this.openBackgroundGroups.includes(group.id);
+    this.reading.holdWorkReading((): void => {
+      if (opening) this.reading.atEnd = false;
+      this.openBackgroundGroups = opening
+        ? this.openBackgroundGroups.concat([group.id])
+        : this.openBackgroundGroups.filter((id: string): boolean => id !== group.id);
+      this.syncTimeline();
+    });
+  }
+
+  backgroundGroupLabel(group: InlineBackgroundGroupView): string {
+    const head = formatCount(tr, 'bg_unified_summary_one', 'bg_unified_summary', group.count);
+    if (!group.categories.length) return head;
+    const breakdown = group.categories
+      .map((cat): string => tr(cat.labelKey) + ' ' + String(cat.count))
+      .join(' · ');
+    return head + ' · ' + breakdown;
+  }
+
   processOpen(itemId: string): boolean {
+    if (!this.viewingHistory && this.openBackgroundGroups.includes(itemId)) return true;
+    const bgHeader = !this.viewingHistory ? this.backgroundGroupHeaders.get(itemId) : undefined;
+    if (bgHeader?.backgroundGroup?.open) return true;
     return (this.viewingHistory ? this.historyProcesses : this.openProcesses).includes(itemId);
   }
   toggleProcess(reply: ChatMessage): void {
     if (!this.active || reply.ownerTarget !== this.model.target()) return;
+    if (reply.backgroundGroup) {
+      this.toggleBackgroundGroup(reply.backgroundGroup);
+      return;
+    }
     const historical = this.viewingHistory, disclosure = this.historyDisclosure;
     if (historical && (!reply.historical || (!this.lastBranchMessages.includes(reply) &&
       !this.lines.some((line: ConversationLine): boolean => line.processReply === reply)))) return;

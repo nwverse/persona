@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,7 +33,7 @@ func fileSelectionUnavailable(ctx context.Context) error {
 
 // These content refusals occur before delivery and require a new selection or a different execution context.
 func fileSelectionRefusal(ctx context.Context, messageKey string) error {
-	return refusal("file_unavailable", i18n.T(i18n.From(ctx), messageKey), map[string]any{"retryable": false})
+	return sessionexec.Refusal("file_unavailable", i18n.T(i18n.From(ctx), messageKey), map[string]any{"retryable": false})
 }
 
 // selectedFiles uses the same path guard as the file viewer, on the executing node, on every turn.
@@ -57,7 +59,7 @@ func (n *Node) selectedFiles(ctx context.Context, text, cwd, launcher, runtime s
 	n.mu.Lock()
 	machine := n.machineID
 	n.mu.Unlock()
-	base, _, err := n.statSafe(cwd)
+	base, _, err := n.pathGuard().StatSafe(cwd)
 	if err != nil {
 		return nil, fileSelectionUnavailable(ctx)
 	}
@@ -70,7 +72,7 @@ func (n *Node) selectedFiles(ctx context.Context, text, cwd, launcher, runtime s
 		if path == "" || strings.TrimSpace(ref.Path) != ref.Path {
 			return nil, fileSelectionUnavailable(ctx)
 		}
-		real, st, e := n.statSafe(path)
+		real, st, e := n.pathGuard().StatSafe(path)
 		if e != nil || !st.Mode().IsRegular() {
 			return nil, fileSelectionUnavailable(ctx)
 		}
@@ -95,29 +97,29 @@ func fileRuntimeUnsupported(ctx context.Context) error {
 // built-in Antigravity companion sharing this node's filesystem implements it. The connection's hello selected the
 // agent once; the public flow asks the capability instead of comparing its name.
 type localPromptFiles interface {
-	localPromptFiles(n *Node, h *runtimeConn) bool
+	localPromptFiles(n *Node, h *runtimeowner.Conn) bool
 }
 
 // promptFilesSupported reports whether h's selected agent accepts task file references.
-func (n *Node) promptFilesSupported(h *runtimeConn) bool {
+func (n *Node) promptFilesSupported(h *runtimeowner.Conn) bool {
 	if h == nil {
 		return false
 	}
-	capability, ok := h.runs().(localPromptFiles)
+	capability, ok := agentBehind(h).(localPromptFiles)
 	return ok && capability.localPromptFiles(n, h)
 }
 
 // promptFileRuntimeFor resolves the runtime behind a runtime-routed send or validation check and reports
 // whether it is a verified local built-in Antigravity runtime eligible for task file references.
-func (n *Node) promptFileRuntimeFor(id, launcher string, onRuntime *runtimeConn, runs bool) (*runtimeConn, bool) {
+func (n *Node) promptFileRuntimeFor(id, launcher string, onRuntime *runtimeowner.Conn, runs bool) (*runtimeowner.Conn, bool) {
 	if id != "" {
-		if !runs || n.isRemoteRuntimeSession(id) {
+		if !runs || n.RemoteSession(id) {
 			return nil, false
 		}
 		if launcher != "" && onRuntime == nil {
 			return nil, false
 		}
-		owner, _, _ := n.runtimes.belongs(id)
+		owner, _, _ := n.runtimes.Belongs(id)
 		if owner == nil || (onRuntime != nil && owner != onRuntime) {
 			return nil, false
 		}
@@ -133,7 +135,7 @@ func (n *Node) promptFileRuntimeFor(id, launcher string, onRuntime *runtimeConn,
 }
 
 func (n *Node) isManagedAgyLauncher(launcher string) bool {
-	if n == nil || launcher == "" || shellLauncherNames()[launcher] {
+	if n == nil || launcher == "" || runtimeowner.ShellLauncherNames()[launcher] {
 		return false
 	}
 	m, ok := n.managed.Launcher(launcher)
@@ -145,7 +147,7 @@ func (n *Node) sessionKnownCwd(id string, st record.View) string {
 		return st.Cwd()
 	}
 	if id != "" && n.runtimes != nil {
-		if row, _, ok := n.runtimes.rowOf(id); ok && row.Cwd != "" {
+		if row, _, ok := n.runtimes.RowOf(id); ok && row.Cwd != "" {
 			return row.Cwd
 		}
 	}
@@ -172,8 +174,8 @@ func (n *Node) checkSessionFileCwd(ctx context.Context, id, cwd, text string, st
 	if filepath.Clean(cwd) == filepath.Clean(known) {
 		return nil
 	}
-	realCwd, _, err1 := n.statSafe(cwd)
-	realKnown, _, err2 := n.statSafe(known)
+	realCwd, _, err1 := n.pathGuard().StatSafe(cwd)
+	realKnown, _, err2 := n.pathGuard().StatSafe(known)
 	if err1 != nil || err2 != nil || realCwd != realKnown {
 		return fileSelectionUnavailable(ctx)
 	}
@@ -201,7 +203,7 @@ func (n *Node) validatePromptContent(ctx context.Context, id, cwd, launcher, tex
 			return fileRuntimeUnsupported(ctx)
 		}
 		if fileLauncher == "" {
-			fileLauncher = cmp.Or(rl, rt.id())
+			fileLauncher = cmp.Or(rl, rt.ID())
 		}
 		if fileCwd == "" {
 			fileCwd = n.sessionKnownCwd(id, st)

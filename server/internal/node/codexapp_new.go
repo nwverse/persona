@@ -9,6 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -55,7 +58,7 @@ func codexAppCLIOnDisk() string {
 
 // isCodexAppLauncher: name is the Codex App's launcher, not a login shell's of that name.
 func isCodexAppLauncher(name string) bool {
-	return name == codexdesktop.Launcher && !shellLauncherNames()[name]
+	return name == codexdesktop.Launcher && !runtimeowner.ShellLauncherNames()[name]
 }
 
 // startInCodexApp starts a new chat in the Codex App for a start with its launcher; handled false for any other start
@@ -70,12 +73,12 @@ func (n *Node) startInCodexApp(ctx context.Context, p runtimeStartParams, nameHi
 
 func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHint string) (*proto.Session, error) {
 	if n.sessionScope != nil {
-		return nil, refusal("desktop_scope_unavailable", "Desktop sessions are unavailable in a scoped node.", nil)
+		return nil, sessionexec.Refusal("desktop_scope_unavailable", "Desktop sessions are unavailable in a scoped node.", nil)
 	}
 	home := n.codexHome()
 	projectID, err := codexdesktop.ParseProjectID(home, p.DesktopProjectID,
 		func(h string) string { return canonicalCodexHome(h, "") },
-		func(h, id string) string { return codexDesktopProjectID(h, id) },
+		desktopws.ProjectID,
 		func(h string) (codexdesktop.ProjectSnapshot, error) {
 			return codexDesktopProjectSnapshot(h)
 		})

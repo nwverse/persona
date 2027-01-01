@@ -12,9 +12,11 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -136,12 +138,14 @@ func (p terminalEditPort) RefreshHost(ctx context.Context, h host.Host) error {
 func (p terminalEditPort) ModelQueuePane(id, pane, agent string) bool {
 	return p.n.modelQueuePane(id, pane, agent)
 }
-func (p terminalEditPort) AgentsListRefusal(id string) error { return p.n.agentsListRefusal(id) }
+func (p terminalEditPort) AgentsListRefusal(id string) error { return p.n.AgentsListRefusal(id) }
 func (p terminalEditPort) AwaitingInput(id string) bool      { return p.n.terminalAwaitingInput(id) }
-func (p terminalEditPort) DialogRefusal(text string) error   { return dialogRefusal(text) }
+func (p terminalEditPort) DialogRefusal(text string) error   { return termflow.DialogRefusal(text) }
 func (p terminalEditPort) PaneGone(err error) bool           { return paneGone(err) }
-func (p terminalEditPort) Finished(err error) bool           { return errors.Is(err, errTerminalFinished) }
-func (p terminalEditPort) UnreadBox() error                  { return unreadBoxRefusal() }
+func (p terminalEditPort) Finished(err error) bool {
+	return errors.Is(err, host.ErrTerminalFinished)
+}
+func (p terminalEditPort) UnreadBox() error { return termflow.UnreadBoxRefusal() }
 func (p terminalEditPort) TryWrite(id string) (func(), bool) {
 	return p.n.execution().Writes().TryTake(id)
 }
@@ -150,9 +154,9 @@ func (p terminalEditPort) NeedsRestart(id, mode string) bool   { return p.n.need
 func (p terminalEditPort) NotifySoon()                         { p.n.notifySessionsSoon() }
 func (p terminalEditPort) HookProcess(id string) (int, string) { return p.n.hooks.Process(id) }
 func (p terminalEditPort) ValidateRoute(ctx context.Context, id, want string) error {
-	if route, ok := sessionRouteFrom(ctx); ok {
-		if pane, err := p.n.paneForRoute(id, route); err != nil || pane != want {
-			return routeUnavailable(route)
+	if route, ok := sessionexec.RouteFrom(ctx); ok {
+		if pane, err := p.n.PaneForRoute(id, route); err != nil || pane != want {
+			return sessionexec.RouteUnavailable(route)
 		}
 	}
 	return nil
@@ -209,10 +213,10 @@ func (p terminalEditPort) IsGuest(id string) bool {
 }
 func (p terminalEditPort) IsDispatchReadonly(id string) bool { return p.n.isReadonlyProtected(nil, id) }
 func (p terminalEditPort) Refuse(code, message string, data json.RawMessage) error {
-	return refusal(code, message, rawMap(data))
+	return sessionexec.Refusal(code, message, rawMap(data))
 }
 func (p terminalEditPort) RefuseI18n(ctx context.Context, code, key string, data json.RawMessage) error {
-	return refusal(code, i18n.T(i18n.From(ctx), key), rawMap(data))
+	return sessionexec.Refusal(code, i18n.T(i18n.From(ctx), key), rawMap(data))
 }
 func (p terminalEditPort) NoPaneForModes(id string) error     { return p.n.noPaneForModes(id) }
 func (p terminalEditPort) NoteModes(id, mode, effort string)  { p.n.noteModes(id, mode, effort) }

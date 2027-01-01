@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use crate::markdown_syntax::closing_backtick_run;
 use comrak::nodes::{AstNode, ListDelimType, ListType, NodeValue, TableAlignment};
 use comrak::{Arena, Options, parse_document};
 use serde::{Deserialize, Serialize};
@@ -1472,25 +1473,6 @@ fn unskipped_run(target: char, c: &[char], start: usize, skip: &[bool]) -> usize
         j += 1;
     }
     j - start
-}
-
-fn closing_backtick_run(count: usize, c: &[char], from: usize) -> Option<usize> {
-    let mut j = from;
-    while j < c.len() {
-        if c[j] != '`' {
-            j += 1;
-            continue;
-        }
-        let mut n = 0;
-        while j + n < c.len() && c[j + n] == '`' {
-            n += 1;
-        }
-        if n == count {
-            return Some(j);
-        }
-        j += n;
-    }
-    None
 }
 
 fn html_or_autolink_end(c: &[char], start: usize) -> Option<usize> {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -48,7 +49,7 @@ func TestCodexDaemonPaneJoinsAndSendsThroughTheProtocol(t *testing.T) {
 		t.Errorf("joined twice")
 	}
 	// A message is a turn on the app-server: nothing goes near the terminal (this node has no host to type into).
-	if err := n.send(context.Background(), remoteRaw, "hello from the phone", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), remoteRaw, "hello from the phone", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if starts := f.Sent("turn/start"); len(starts) != 1 || inputText(starts[0]) != "hello from the phone" {
