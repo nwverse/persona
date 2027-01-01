@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `recents`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `recents`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -141,6 +141,7 @@ emulator results never fill the physical-device column.
 | `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares kept views; HarmonyOS reuses validated token labels (#52479, #52602) | No device run |
 | `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares names, subjects, commands and arguments; HarmonyOS reuses validated names and labels (#52404, #52602) | No device run |
 | `reply_language` / `look_colors` | [22 replies](../../spec/fixtures/reply-language/README.md), [five PNGs](../../spec/fixtures/look-colors/README.md), malformed inputs and bounded matrices | All 27 and 66 Kotlin offers, debug/test only | All 27, independent C11 client | | All 27 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52572) | No device run |
+| `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -833,6 +834,51 @@ required by `server/go.mod` (Unicode 17.0), Node.js 24 and the locked Web depend
 cargo test --locked -p persona-core --test reply_language_look_colors differential_against_go_and_web -- --ignored --nocapture
 ```
 
+## Sidebar and usage replays (#52648)
+
+For maintainers comparing native readers offline. Pass a single input object, never the fixture's answer or
+metadata. Run these synchronous projections off the UI thread. No production page calls them.
+
+- `navigation`: `{catalog,record}` returns `shown` (flattened in section order), `more`, `visible_keys`
+  (page order before grouping) and `sections` with ordered page keys. Supply the host's available catalog after
+  eligibility checks and module-specific migrations. A missing or empty `sidebar_enabled` hides **all** entries.
+  Omission wins even for Settings. Placement reserves explicit extension slots before filling up to three grouped
+  extensions automatically, before masking. A new page travels with its next ordered neighbor. `{pages}` instead
+  normalizes [legacy aliases](../../spec/fixtures/navigation/sidebar-page-aliases.json) without consulting the catalog.
+  Shared assignments win over aliases; a repeated JSON key is not an alias. Null lists and assignments behave
+  as empty ones. Unavailable keys, group metadata and unrecognized fields survive. A saved empty group ID means
+  the built-in section. It cannot declare an extension group (`UIGroup` in the extension manifest schema), so
+  in a malformed catalog it cannot claim one of the three automatic slots.
+- `usage_windows`: `{now,accounts}` takes the [manager's response](../../spec/fixtures/usage-windows/visibility.json)
+  and an explicit RFC 3339 instant. `rows` retains each input ID in sequence, its `stale` decision and the indices
+  of visible windows. `visible` lists IDs with at least one such window. No account labels or quota values are
+  copied. `{now,account}` returns just the stale boolean: the flag or a valid `stale_at` at or before `now`.
+  Only `hide_stale_windows` retires a meter on that basis. Independently, samples older than three days and
+  windows that have reset are excluded. As in Web, a missing or empty reset stays open; a nonempty reset must
+  parse and be in the future. Missing or invalid sample and stale timestamps impose no deadline.
+- `agent_names`: `{kind}` returns a name; `{kinds}` returns a parallel array, including repeats. All readers use
+  the [ten product spellings](../../spec/fixtures/agent-names/names.json). The default `session` trims and folds
+  known aliases, treats a blank ID as the original default agent, and keeps a trimmed unknown ID in its original
+  case. For a single session `display_name` overrides the product and `label` is an unknown-ID fallback. Use
+  `reader: "apple_usage"` or `"android_usage"` for historical shares: an empty ID is JSON `null` and an unknown
+  ID is verbatim. Apple folds icon aliases; Android matches program IDs without trimming and keeps the reported
+  spelling for pi and opencode. Additional local marks and live driver discovery remain outside this catalog.
+
+The [manifest](tests/sidebar_usage_manifest.json) pins fixture identities, ordered section metadata and individual
+meter decisions. C11, host JNI and the ArkTS host replay all four files. A malformed request returns an empty
+C buffer or a non-null empty JNI string, and raises a NAPI error. None of these C or JNI exports ship in Android
+Release. The optional HarmonyOS hooks use the caller's pure TypeScript fallback when absent or unsuccessful.
+
+The [differential](tests/sidebar_usage_differential.mjs) runs the same input matrices against Web's `readPrefs`,
+`arrangeSections`, `displayUsageAccounts` and `agentName`. A Go test overlay checks the actual masks before and
+after `Record.Apply`, the manager's published policy, per-account staleness and the names with built-in driver
+descriptors. Go does not lay out sections or supply the entire client name catalog. Run from `native/app-core`
+with Go, Python 3, Node.js 24 and the locked Web dependencies:
+
+```sh
+cargo test --locked -p persona-core --test sidebar_usage_projection differential_against_go_and_web -- --ignored --nocapture
+```
+
 ## Android comparisons and HarmonyOS consumers (#52150)
 
 Android Debug builds opt in with `-Ppersona.projections=shadow`. The Kotlin results stay authoritative. All
@@ -1105,6 +1151,8 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 `persona_core_project_counts_views` for 14 transitions and `persona_core_project_token_count` for 26 labels,
 `persona_core_project_tool_names` for all 81 tool display results,
 `persona_core_project_reply_language` for 22 replies and `persona_core_project_look_colors` for five decoded PNGs,
+`persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
+for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_sources` for the 13 and 11 work
 summaries (including swapped-manifest controls), `persona_core_project_side_fold` for all 15 inventories and pages,
@@ -1137,7 +1185,8 @@ Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
 file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
-state and static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
+sidebar visibility and aliases, usage windows, agent names, state and static-turn fixtures through the real JNI
+binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
 entry is debug/test-only and excluded from the Release Android export. The
@@ -1415,7 +1464,8 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectBackgroundFold`, `coreProjectSessionSearch`, `coreProjectChatSearch`,
 `coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectLinkRouting`,
 `coreProjectPermissionTitle`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectToolNames`,
-`coreProjectReplyLanguage`, `coreProjectLookColors`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectReplyLanguage`, `coreProjectLookColors`, `coreProjectNavigation`, `coreProjectUsageWindows`,
+`coreProjectAgentNames`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
 generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label and `coreProjectLookColors`
