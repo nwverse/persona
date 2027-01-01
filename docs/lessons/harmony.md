@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## A file icon cannot choose a preview (#52757)
+
+The shared `sheet` kind includes both CSV and spreadsheets. MIME can even select a notebook for a CSV name.
+Check the entire kind/color pair against the local preview choice before reuse. Key the slot by name, MIME
+and text flag even though only the name goes to the worker. Leave text, binary and edit permissions local.
+
 ## Check the cold fold before reusing native line counts (#52366)
 
 For two changed lines separated by an unchanged line, the local edit estimate can count three replacements

@@ -17,6 +17,8 @@ class ProjectionReleaseIsolationTest {
             "persona.core.data.ShadowModelNamesAdapter", "persona.core.data.ShadowModelNamesAdapter\$Sample",
             "persona.core.data.ShadowCountsViewAdapter", "persona.core.data.ShadowToolNamesAdapter",
             "persona.core.data.ShadowLinkPermissionAdapter", "persona.core.data.ObservedLink", "persona.core.data.ObservedTitle",
+            "persona.core.data.ShadowNavigationAdapter", "persona.core.data.ObservedSidebar",
+            "persona.core.data.ShadowUsageWindowsAdapter", "persona.core.data.ShadowReplyLanguageAdapter",
             "persona.core.data.ShadowTaskSnapshotKt", "persona.core.data.ShadowProjectionWorker",
             "persona.core.data.ProjectionKind", "persona.core.data.ProjectionRule",
             "persona.core.data.ProjectionDiagnostic", "persona.core.rustcore.RustCoreSort", "persona.core.rustcore.RustCoreProjections")) {

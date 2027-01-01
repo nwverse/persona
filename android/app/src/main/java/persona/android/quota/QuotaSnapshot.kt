@@ -57,8 +57,10 @@ internal data class QuotaRow(
 private fun String.caption() = trim().replace(Regex("\\s+"), " ").take(40)
 private fun seconds(iso: String?) = parseTime(iso)?.epochSecond
 
-internal fun subscriptions(accounts: List<UsageAccount>, now: Instant): List<QuotaRow> =
-    liveAccounts(accounts, now).flatMap { account ->
+internal fun subscriptions(accounts: List<UsageAccount>, now: Instant): List<QuotaRow> {
+    val live = liveAccounts(accounts, now)
+    if (persona.core.data.ProjectionAdapters.enabled) persona.core.data.ProjectionAdapters.usageWindows(accounts, now, live)
+    return live.flatMap { account ->
         val name = account.provider.caption().replaceFirstChar { it.titlecase() }
         orderedWindows(account).map { w ->
             val period = when (windowMinutes(w)) {
@@ -73,6 +75,7 @@ internal fun subscriptions(accounts: List<UsageAccount>, now: Instant): List<Quo
                 hideStaleWindows = account.hideStaleWindows)
         }
     }
+}
 
 // Persist no account names, machine identifiers, keys, raw answers or failure messages.
 internal fun fingerprint(value: String): String =

@@ -15,4 +15,7 @@ object RustCoreProjections {
     fun toolNames(input: String): String = NativeBridge.projectToolNames(input)
     fun linkRouting(input: String): String = NativeBridge.projectLinkRouting(input)
     fun permissionTitle(input: String): String = NativeBridge.projectPermissionTitle(input)
+    fun navigation(input: String): String = NativeBridge.projectNavigation(input)
+    fun usageWindows(input: String): String = NativeBridge.projectUsageWindows(input)
+    fun replyLanguage(input: String): String = NativeBridge.projectReplyLanguage(input)
 }

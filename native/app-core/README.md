@@ -1138,6 +1138,24 @@ Rust changes, count definitions, permission rules, network requests or navigatio
 exercise real host JNI, invalid shapes, differences, bounds and a blocked worker. The chat module tests its
 own mappings. No new dependency from data to navigation or features is needed.
 
+### Sidebar, usage windows and reply language (#52757)
+
+- `SidebarNavigationRepository` compares restored keys and the pre-write canonical key, including aliases.
+  The Settings Debug adapter supplies the effective enabled and omitted masks and the actual hidden rows.
+  Only keys cross the adapter boundary. Android expands its Health alias before replay; `visible_keys` is
+  catalog order before grouping, not the concatenation of the main list and More.
+- `QuotaSync` feeds `subscriptions`, which compares the `liveAccounts` result before building quota rows.
+  Only ordinal account IDs, flags and timestamps enter the replay. Check surviving windows by their original
+  positions, not by label, and compare staleness even on filtered rows. Duplicate account IDs are ambiguous.
+  Invalid resets, pre-2000 dates and subsecond sample ages can disagree with Android; Kotlin still decides.
+- `ReplyTranslationHost` observes the actual language decision on assistant text before the active-footer
+  override. Compare all three offers and the detected family with the node's hint. A missing hint can mean
+  an older node. Report that difference separately; never infer the production hint or fetch full text.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/SidebarUsageLanguageProjectionTest.kt)
+exercise the same bounded FIFO with real JNI, failure injection and a blocked worker. Diagnostics contain
+only closed codes and counts. No callback is constructed in shared source sets for these observations.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -1191,6 +1209,16 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   [Consumer tests](../../harmony/tests/core-host/title-token-tool-consumers.test.mjs) count skipped local work
   and preserve all 11 extra permission matches and 17 naming differences (nested relays, Unicode word breaks
   and a canonically repeated server). No HarmonyOS page or `ClientModel.ets` changes.
+- `arrangeHarmonyNavigationPages` projects just the canonical page order after local eligibility and Health
+  migration. Explicit hides and legacy spaces are resolved on each read. `selectTightestQuotaSummary` reuses
+  only stale flags and active window indices for the exact instant and timing fields. A hit still ranks the
+  current accounts and computes current labels, percentages and reset text. Neither cache retains row objects.
+- `detectRichFileKind` can reuse one of eight validated preview choices. The key includes the original filename,
+  MIME and text flag; only the filename goes to the worker. A complete, non-sensitive remote preview can prime
+  the same reader. The shared icon kind is not a MIME type or permission: a spreadsheet does not become a CSV
+  viewer and SVG does not become a bitmap. Text and binary fallback, edit eligibility and all permissions stay
+  local. [Host tests](../../harmony/tests/core-host/navigation-usage-file-consumers.test.mjs) verify hits,
+  disagreement, invalidation, malformed replies and late completion for all three readers.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
