@@ -110,12 +110,6 @@ internal object UpstreamLintPartialResultsDecoupler {
      */
     fun decoupleReport(task: AndroidLintTask) {
         if (task.lintMode.orNull != LintMode.REPORTING) return
-        // AndroidLintTask (lintReport*) is @DisableCachingByDefault and only merges pre-computed partial-result
-        // XMLs into HTML/SARIF/XML/TXT reports. Running report merging in-process avoids spawning concurrent
-        // 4 GiB out-of-process worker JVMs per module (which can stall multi-module lanes like lint-platform
-        // by ~49s even when every lintAnalyzeDebug* task hits FROM-CACHE) without touching any cacheable
-        // AndroidLintAnalysisTask key or lint rule coverage (#52459).
-        setLockedProperty(task.lintTool.runInProcess, true)
         if (task.projectInputs.lintOptions.checkDependencies.orNull == true) return
         // Leave dynamic-feature aggregation untouched if a dynamic feature is ever introduced.
         if (!task.dynamicFeatureLintModels.isEmpty) return
@@ -132,12 +126,6 @@ internal object UpstreamLintPartialResultsDecoupler {
     internal fun clearLockedProperty(property: Property<*>) {
         withChangesTemporarilyAllowed(property, "state") {
             property.unset()
-        }
-    }
-
-    internal fun <T : Any> setLockedProperty(property: Property<T>, value: T) {
-        withChangesTemporarilyAllowed(property, "state") {
-            property.set(value)
         }
     }
 

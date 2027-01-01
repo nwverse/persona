@@ -869,24 +869,24 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow sparse checkout has no history or sibling files')
 
     def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
-        # Path selection uses a shallow depth-2 non-promisor sparse checkout + targeted base fetch
-        # (omitting --filter=tree:0 avoids Git 2.56 promisor local-link repacking against the runner's
-        # local alternates mirror); guards uses a shallow depth-20 checkout + targeted base/range fetch;
+        # Path selection uses a filter-free shallow depth-2 non-cone sparse checkout step (avoiding
+        # actions/checkout@v4's implicit --filter=blob:none on sparse-checkout, which triggers Git 2.56
+        # promisor local-link repacking against the runner's local alternates mirror) + targeted base fetch;
+        # guards uses a shallow depth-20 checkout + targeted base/range fetch;
         # scripts shards use a shallow depth-20 checkout + targeted origin/main merge-base fetch
         # (never pulling all remote branches or tags).
         root = Path(__file__).resolve().parents[2]
         ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
         scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
 
-        changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
-        self.assertNotIn('filter', changes_checkout['with'])
-        self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
-        self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
-        self.assertEqual(
-            changes_checkout['with']['sparse-checkout'].splitlines(),
-            ['/scripts/ci/', '/scripts/mock/mock_domains.py'],
-        )
+        changes_checkout = next(step for step in ci['changes']['steps'] if step.get('id') == 'checkout')
+        self.assertIn('--depth=2', changes_checkout['run'])
+        self.assertIn('[ ! -s .git/objects/info/alternates ]', changes_checkout['run'])
+        self.assertIn('filter_args=(--filter=blob:none)', changes_checkout['run'])
+        self.assertIn('core.sparseCheckout true', changes_checkout['run'])
+        self.assertIn('/scripts/ci/', changes_checkout['run'])
+        self.assertIn('/scripts/mock/mock_domains.py', changes_checkout['run'])
+        self.assertNotIn('git config --local http.', changes_checkout['run'])
         base_step = next(step for step in ci['changes']['steps'] if step.get('id') == 'base')
         self.assertIn('--fetch-base', base_step['run'])
 
