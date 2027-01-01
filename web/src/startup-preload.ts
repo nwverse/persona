@@ -973,10 +973,11 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // unchanged.
 // 2027-01-01 the Back/Forward arrows and their history menu are removed (#52532); the platform history shortcuts
 // and mouse side buttons still walk the bounded NavStack. The arrow-only first-screen icons move back to the later
-// set and their trilingual copy leaves the catalog. Clean Linux Node v22 build measures en 487,045 B,
-// ja 488,288 B, zh-Hans 487,282 B. Ceiling moves to measured ja plus the standard 10 B room:
-// 490,631 -> 488,298 (-2,333). Accounting only; the counting rule is unchanged.
-export const FIRST_SCREEN_BUDGET = 488_298;
+// set and their trilingual copy leaves the catalog. Clean Linux Node v22 build measures en 487,072 B,
+// ja 488,315 B, zh-Hans 487,309 B (the icon-label tool-group wrap restores a few bytes over the first removal
+// measure). Ceiling moves to measured ja plus the standard 10 B room: 490,631 -> 488,325.
+// Accounting only; the counting rule is unchanged.
+export const FIRST_SCREEN_BUDGET = 488_325;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

@@ -852,7 +852,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
         <div className={cx("flex items-center gap-0.5", headerLabeled && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
           <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
           {!hideCollapse && (
-            <div className="flex items-center gap-0.5">
+            <div className={cx("flex items-center gap-0.5", headerLabeled && "flex-wrap")}>
               {headerPlacement.barOrder.map((id) => {
             if (id === NAV_SEARCH_CHATS) {
               const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
