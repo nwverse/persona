@@ -61,7 +61,9 @@ type guardrailRunHost struct {
 	checked bool
 }
 
-func (*guardrailRunHost) NodeLayer() bool { return false }
+func (h *guardrailRunHost) NodeCall(ctx context.Context, machine, method string, params, out any) error {
+	return h.Call(ctx, machine, method, params, out)
+}
 func (h *guardrailRunHost) Call(ctx context.Context, machine, method string, params, out any) error {
 	if method == proto.MethodRoutineCheck {
 		h.checked = true
