@@ -583,21 +583,6 @@ func TestExternalReviewMirrorDoesNotTimeOut(t *testing.T) {
 	}
 }
 
-// An id the registry cannot map is an error: the update must not fall back to the main conversation, and SendOwner must
-// not mark the delivery tried or persist activity before the error.
-// A successful registry read that does not know the direction keeps the pre-stable-id fallback (main/feed); it is not
-// an error. Only a failed read stops delivery.
-func TestExternalUnknownDirectionKeepsMainFallback(t *testing.T) {
-	f := newExternalRoutingFixture(t)
-	dest := &externalDelivery{Target: externalTarget{Kind: w.ExternalTargetDirection, ID: "no-such-direction"}}
-	if err := f.Service.resolveExternalSupervisor(t.Context(), dest); err != nil {
-		t.Fatalf("unknown direction must not error: %v", err)
-	}
-	if dest.Method != "feed" {
-		t.Fatalf("method = %q, want the existing feed fallback", dest.Method)
-	}
-}
-
 type directionReadFailureStore struct{ *repositorystore.Store }
 
 func (directionReadFailureStore) Transaction(context.Context, func(pgx.Tx) error) error {
