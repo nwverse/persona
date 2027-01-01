@@ -3,6 +3,7 @@ import Testing
 @testable import Persona
 import PersonaExtensionWire
 import PersonaWire
+import SwiftUI
 
 /// Overview's cards on the phone (docs/protocol/protocol.md "Navigation"): nothing until the user has phones follow the
 /// arrangement made on the web, then the manager's order without the hidden ones.
@@ -81,6 +82,14 @@ import PersonaWire
         hub.on("GET", Self.path, json: Self.catalog(phone: false, items: items))
         await shown.reload()
         #expect(shown.layout == nil && shown.cards.isEmpty && shown.cardPages.isEmpty)
+    }
+
+    @Test func aCardsPageIsPushedOnOverviewSoItHasBack() {
+        let route = ExtensionNavRoute(owner: "ats", ui: "queue", title: "ATS", scope: .init(hub: "hub-a", group: "hub-a", manager: nil))
+        var path = NavigationPath()
+        OverviewNavigation.perform(.extensionPage(route), path: Binding(get: { path }, set: { path = $0 }))
+        #expect(path == NavigationPath([OverviewCardRoute(page: route)]))
+        #expect(path != NavigationPath([ShellRoute.extensionPage(route)]), "a place of the sidebar's has its button, not Back")
     }
 
     @Test func aHubWithoutSlotsIsNotAsked() async {

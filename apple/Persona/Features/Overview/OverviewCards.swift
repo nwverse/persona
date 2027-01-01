@@ -74,6 +74,12 @@ import SwiftUI
     }
 }
 
+/// The page a card opens, pushed on Overview. Not `ShellRoute.extensionPage`: that is a place of the sidebar's, whose
+/// leading button is the sidebar's, so Overview would have no Back (`ShellPlaceRoot`).
+nonisolated struct OverviewCardRoute: Hashable, Sendable {
+    let page: ExtensionNavRoute
+}
+
 /// The tiles, two a row, each row as tall as its taller tile's content (no fixed minimum, so a short tile never leaves the
 /// row blank below both). A last tile on its own takes the whole row.
 struct OverviewTilesGrid: View {

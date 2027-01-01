@@ -734,6 +734,7 @@ struct ShellDestinations: ViewModifier {
                     routed(place(route).modifier(FirstPage(on: !agentRoutes)).modifier(ShellPlaceRoot()))
                 }
                 .navigationDestination(for: AssistantProfileRoute.self) { routed($0.destination) }
+                .navigationDestination(for: OverviewCardRoute.self) { routed(ExtensionNavPage(route: $0.page)) }
                 .modifier(InboxDestinations(accounts: accounts.accounts, inboxChat: routeChat, openFeishu: { path.append($0) }))
                 .modifier(AgentRouteDestinations(
                     path: $path,

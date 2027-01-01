@@ -42,7 +42,7 @@ enum OverviewNavigation {
             path.wrappedValue.append(ShellRoute.routines)
             #endif
         case .extensionPage(let route):
-            path.wrappedValue.append(ShellRoute.extensionPage(route))
+            path.wrappedValue.append(OverviewCardRoute(page: route))
         case .assistantChat(let key):
             model.openAssistantConversation(model.inHub(key))
         case .agent(let key):
