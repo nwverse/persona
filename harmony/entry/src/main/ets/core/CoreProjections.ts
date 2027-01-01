@@ -29,6 +29,8 @@ export interface CoreProjectionHooks {
   coreProjectInbox?: (input: string) => string;
   /** Replay only. An empty string signals unavailability, never a rejected URL. */
   coreProjectDeepLinks?: (input: string) => string;
+  /** Optional off-thread replay only. SideSessions continues to use the manager's placements. */
+  coreProjectSideFold?: (input: string) => string;
   /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
   coreProjectCardActions?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
@@ -66,6 +68,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
   if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
   if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
+  if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
   if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
@@ -114,6 +117,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
   if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
+  if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
@@ -139,6 +143,22 @@ export function resetCoreProjections(): void {
 
 export function getCoreProjections(): Readonly<CoreProjectionHooks> {
   return activeHooks;
+}
+
+// Replay only. A caller's decoder can reject an unsupported result by returning undefined.
+// Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
+export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  const project = activeHooks.coreProjectSideFold;
+  if (project) {
+    try {
+      const result = project(input);
+      const decoded = result ? decode(result) : undefined;
+      if (decoded !== undefined) return decoded;
+    } catch (_) {
+      return pureTS();
+    }
+  }
+  return pureTS();
 }
 
 /** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */

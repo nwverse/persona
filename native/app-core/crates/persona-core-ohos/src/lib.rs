@@ -169,6 +169,11 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_side_fold(input: String) -> Result<String> {
+        persona_core::side_fold::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_card_actions(input: String) -> Result<String> {
         persona_core::card_actions::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

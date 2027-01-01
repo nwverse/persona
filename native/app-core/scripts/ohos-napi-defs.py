@@ -60,6 +60,7 @@ SIGNATURES = {
     "coreProjectChatSearch": [("input", "string")],
     "coreProjectInbox": [("input", "string")],
     "coreProjectDeepLinks": [("input", "string")],
+    "coreProjectSideFold": [("input", "string")],
     "coreProjectCardActions": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],

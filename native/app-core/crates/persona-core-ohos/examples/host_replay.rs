@@ -4,9 +4,9 @@
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
-//! fold changes and sources, background folds, session and chat search, deep links, Inbox, Needs You, answer/display,
-//! stream chunks, task indexes and turns. Only a device build links the NAPI library and exercises its argument
-//! conversion and thread-safe functions.
+//! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
+//! Needs You, answer/display, stream chunks, task indexes and turns. Only a device build links the NAPI library and
+//! exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -466,6 +466,7 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         }
         "inbox" => persona_core::inbox::project_json(&input.to_string()).map_err(str::to_owned),
         "deep_links" => persona_core::deep_links::project_json(&input.to_string()).map_err(str::to_owned),
+        "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
         "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())

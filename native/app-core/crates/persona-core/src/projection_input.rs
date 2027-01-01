@@ -153,6 +153,23 @@ pub(super) fn title_marker(head: &str, tag: &str) -> bool {
     canonical_marker::<Title>(head, tag).is_some()
 }
 
+use crate::ids_wire::{MachineID, SessionID};
+
+/// A snapshot key. Session IDs are opaque and can contain slashes; only the machine separates the pair.
+#[derive(Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) struct SessionKey {
+    pub machine_id: MachineID,
+    pub session_id: SessionID,
+}
+
+impl SessionKey {
+    pub(super) fn valid(&self) -> bool {
+        !self.machine_id.as_str().trim().is_empty()
+            && !self.machine_id.as_str().contains('/')
+            && !self.session_id.as_str().trim().is_empty()
+    }
+}
+
 /// Match Go's encoding/json escaping for exact wire metadata and session identity comparisons.
 pub(crate) fn escape_json(json: String) -> String {
     if !json.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {

@@ -135,6 +135,9 @@ internal object NativeBridge {
     /** Host/debug replay only. Rejected links return JSON; malformed requests return an empty string. */
     @JvmStatic external fun projectDeepLinks(input: String): String
 
+    /** Off-thread side-session replay. Empty on rejection; no Android Release export. */
+    @JvmStatic external fun projectSideFold(input: String): String
+
     /** Host/debug card replay only. An absent card returns {}, malformed input an empty string. */
     @JvmStatic external fun projectCardActions(input: String): String
 

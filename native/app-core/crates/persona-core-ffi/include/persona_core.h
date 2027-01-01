@@ -105,6 +105,9 @@ PersonaCoreBytes persona_core_project_inbox(const uint8_t *input, size_t length)
 // One deep_links::Input: build {page}, links {base,page} or parse {url,hubs,desktop?} with an operation tag.
 // Rejected URLs return {page:null,reason,...}, not an empty buffer. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_deep_links(const uint8_t *input, size_t length);
+// Replays {sessions, interactions, paged?} off the UI thread. Returns {fold, rows, cards}; a page has
+// no new fold entries. Not exported by Android Release libraries.
+PersonaCoreBytes persona_core_project_side_fold(const uint8_t *input, size_t length);
 // Projects a card_actions::Input off the UI thread. No card returns {}, not an empty buffer.
 // Does not execute any action. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_card_actions(const uint8_t *input, size_t length);

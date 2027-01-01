@@ -2,22 +2,6 @@
 
 use serde::Deserialize;
 
-use crate::ids_wire::{MachineID, SessionID};
-
-#[derive(Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) struct SessionKey {
-    pub machine_id: MachineID,
-    pub session_id: SessionID,
-}
-
-impl SessionKey {
-    pub(crate) fn valid(&self) -> bool {
-        !self.machine_id.as_str().trim().is_empty()
-            && !self.machine_id.as_str().contains('/')
-            && !self.session_id.as_str().trim().is_empty()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewState {

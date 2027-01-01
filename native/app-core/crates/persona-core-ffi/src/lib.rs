@@ -559,6 +559,24 @@ pub unsafe extern "C" fn persona_core_project_deep_links(input: *const u8, lengt
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+/// Replays side-session placements, root states and card routes. Never shipped in Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_side_fold(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(snapshot) = json_input(input, length) else {
+            return PersonaCoreBytes::empty();
+        };
+        persona_core_domain::side_fold::project(&snapshot)
+            .as_ref()
+            .map_or_else(|_| PersonaCoreBytes::empty(), json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Replays one pending card. A valid record with no card still returns an owned JSON object.
 ///
 /// # Safety
