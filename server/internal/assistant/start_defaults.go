@@ -141,7 +141,7 @@ func (s *Service) conversationAgyRestriction(ctx context.Context, session string
 	if o, known := s.origins().Of(ctx, session); !known || o.Is(conversationhistory.OriginInbox) {
 		return conversationhistory.OriginInbox, false
 	}
-	if hasInboxAgent, err := s.inboxHasAgentSession(ctx, session); err != nil || hasInboxAgent {
+	if hasInboxAgent, err := s.inboxAccess().HasAgentSession(ctx, session); err != nil || hasInboxAgent {
 		if err != nil {
 			s.logf("agy_mode restriction: inbox store unavailable for %q; failing closed: %v", session, err)
 		}

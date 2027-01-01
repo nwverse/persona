@@ -5,33 +5,21 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-const inboxReplyApprovalAfter = ledger.ReplyOverdue
+// replyApprovalNotify sends the hub's push for one overdue Inbox draft.
+type replyApprovalNotify struct{ s *Service }
 
-// Drafts already have one home in Inbox Needs you. Make an old one urgent there,
-// with a source-linked explanation, and notify the owner; never create a second
-// decision, change the draft text, or send it to the other person.
+func (n replyApprovalNotify) NotifyOverdue(ctx context.Context, itemID string, version int, _, body, conversation string) error {
+	_, err := n.s.hub.NotifyRequest(ctx, NotifyRequest{Notification: Notification{
+		ID: fmt.Sprintf("inbox-reply-%s-%d", itemID, version), Kind: NotifyPush,
+		Title: n.s.outboundText(ctx, "approval_title", nil), Body: body,
+		SessionID: conversation, GateClass: assistantwire.PushGateDecision}})
+	return err
+}
+
+// checkInboxReplyApprovals is the supervision tick: old drafts become urgent and their owner is notified once.
 func (s *Service) checkInboxReplyApprovals(ctx context.Context, now time.Time) {
-	b := &s.inbox
-	if !b.Loaded() {
-		return
-	}
-	for _, r := range b.OverdueReplies(ctx, now) {
-		if !r.Current() {
-			continue
-		}
-		// The stable notification id lets the hub deduplicate a repeated receipt.
-		_, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: Notification{
-			ID: fmt.Sprintf("inbox-reply-%s-%d", r.ItemID(), r.Version()), Kind: NotifyPush,
-			Title: s.outboundText(ctx, "approval_title", nil), Body: r.Text() + "\n" + r.URL(),
-			SessionID: r.Conversation(), GateClass: assistantwire.PushGateDecision}})
-		if err != nil {
-			s.logf("overdue Inbox reply notification: %v", err)
-			continue
-		}
-		r.Told(ctx)
-	}
+	s.inboxSenders().CheckApprovals(ctx, now, replyApprovalNotify{s})
 }

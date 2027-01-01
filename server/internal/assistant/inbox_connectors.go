@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	inboxsource "github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -138,7 +139,7 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		switch {
 		case label != "":
 			option.Name = i18n.InboxSourceLabelName(lang, label)
-		case source == inboxPostSource:
+		case source == inboxsource.PostSource:
 			option.Name = i18n.T(lang, "assistant-inbox_post.label")
 		}
 		seen[key] = option
@@ -147,13 +148,13 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 	for _, option := range cfg.SourceOptions {
 		seen[db.InboxSourceLabel{Source: option.Source}] = option
 	}
-	for _, source := range []string{inboxPostSource, "lark", "mail"} {
+	for _, source := range []string{inboxsource.PostSource, "lark", "mail"} {
 		add(source, "")
 	}
 	for _, source := range cfg.Extensions {
 		add(source, "")
 	}
-	add(inboxPostSource, i18n.InboxScheduledSourceLabel)
+	add(inboxsource.PostSource, i18n.InboxScheduledSourceLabel)
 	for _, pair := range s.inbox.SourceLabels() {
 		add(pair[0], "")
 		add(pair[0], pair[1])
@@ -179,7 +180,7 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		return nil, err
 	}
 	for _, task := range sc.Tasks {
-		add(inboxPostSource, task.InboxSource)
+		add(inboxsource.PostSource, task.InboxSource)
 	}
 	sc.Mu.Unlock()
 	return slices.SortedFunc(maps.Values(seen), assistantwire.CompareInboxSourceOptions), nil

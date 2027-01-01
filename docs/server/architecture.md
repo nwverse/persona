@@ -2003,10 +2003,9 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   state, so the `Service` gains no field: the root makes it at each use through `s.inboxVisibility()`, whose `Host`
   over `platform.Base` the root answers in `inbox_visibility.go`. The `Host` asks the extension manager about a tool in
   its own words (the source it reads, whether its provider declares the boundary's preflight), so no root type is in
-  its signatures. The Inbox's side of the boundary stays in `inbox_visibility.go`, because it reads and writes the
-  Inbox's book under its lock and names the Inbox's item, book and write, which wait for the Inbox plan's steps S8 and
-  S9: an item's exclusion with its merged members, the quarantine, the check before a model reads an item, the reply
-  preview and the owner style's inbox checks. The root's integration tests of the boundary run it through a whole
+  its signatures. The Inbox's side of the boundary now lives in `inbox/assist/access`: an item's exclusion with its merged members, the
+  quarantine, the check before a model reads an item, the reply preview and the owner style's inbox checks. The root
+  `inbox_visibility.go` is the narrow Host adapter and the construction of the tool-call component. The root's integration tests of the boundary run it through a whole
   `Service` and stay in the root; the component's own tests run on a `platformtest.FakeBase`.
 - **The memory dreaming** is `assistant/memorydream` (#7891): the loop that settles the runs a restart or a lost reply
   left open and runs the two passes (the preferences pass, which turns the owner's new words in the idle main

@@ -113,7 +113,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 func (s *Service) settleOne(ctx context.Context, r ledger.Ref) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
-	allowed, visibilityErr := s.inboxRefModelAllowed(ctx, r)
+	allowed, visibilityErr := s.inboxAccess().RefAllowed(ctx, r)
 	if visibilityErr != nil || !allowed {
 		return nil, false
 	}
@@ -147,7 +147,7 @@ func (s *Service) settleOne(ctx context.Context, r ledger.Ref) (*ledger.Write, b
 	if !snap.Concerns(s.inbox.pace.ModelRead(snap.Connector(), snap.Thread()), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
 		return nil, false // nothing after it concerns the owner (a group's own talk): it keeps its grade, no model asked
 	}
-	allowed, visibilityErr = s.inboxRefModelAllowed(ctx, r)
+	allowed, visibilityErr = s.inboxAccess().RefAllowed(ctx, r)
 	if visibilityErr != nil || !allowed {
 		return nil, false
 	}
