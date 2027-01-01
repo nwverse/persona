@@ -483,19 +483,19 @@ func TestSplit(t *testing.T) {
 		leads, answers, claims int
 	}
 	for name, tc := range map[string]struct {
-		m    module
+		m    *module
 		want want
 	}{
-		"a lead's and the conversation's":   {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageMain)}, want{said: second, leads: 1, claims: 2}},
-		"the conversation's and a lead's":   {module{outcome: modapi.OwnerMessageMain, then: to(modapi.OwnerMessageLeadTo)}, want{said: first, leads: 1, claims: 2}},
-		"two leads'":                        {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageLeadTo)}, want{taken: true, leads: 2, claims: 2}},
-		"a lead's and a question":           {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageAnswer), answer: "Two."}, want{taken: true, leads: 1, answers: 1, claims: 2}},
-		"a question that has no answer":     {module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageAnswer)}, want{said: second, leads: 1, claims: 2}},
-		"a correction and a lead's":         {module{outcome: modapi.OwnerMessageSteer, then: to(modapi.OwnerMessageLeadTo)}, want{said: first, steers: true, leads: 1, claims: 2}},
-		"nothing that can be taken":         {module{outcome: modapi.OwnerMessageAnswer, then: to(modapi.OwnerMessageMain)}, want{said: text, claims: 1}},
-		"a correction and work":             {module{outcome: modapi.OwnerMessageSteer, then: to(modapi.OwnerMessageMain)}, want{said: text, claims: 1}},
-		"two of the same lead's":            {module{outcome: modapi.OwnerMessageLeadTo, then: modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-1"}}, want{taken: true, leads: 1, claims: 1}},
-		"a second lead that is not offered": {module{outcome: modapi.OwnerMessageLeadTo, then: modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-x"}}, want{said: text, claims: 1}},
+		"a lead's and the conversation's":   {&module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageMain)}, want{said: second, leads: 1, claims: 2}},
+		"the conversation's and a lead's":   {&module{outcome: modapi.OwnerMessageMain, then: to(modapi.OwnerMessageLeadTo)}, want{said: first, leads: 1, claims: 2}},
+		"two leads'":                        {&module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageLeadTo)}, want{taken: true, leads: 2, claims: 2}},
+		"a lead's and a question":           {&module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageAnswer), answer: "Two."}, want{taken: true, leads: 1, answers: 1, claims: 2}},
+		"a question that has no answer":     {&module{outcome: modapi.OwnerMessageLeadTo, then: to(modapi.OwnerMessageAnswer)}, want{said: second, leads: 1, claims: 2}},
+		"a correction and a lead's":         {&module{outcome: modapi.OwnerMessageSteer, then: to(modapi.OwnerMessageLeadTo)}, want{said: first, steers: true, leads: 1, claims: 2}},
+		"nothing that can be taken":         {&module{outcome: modapi.OwnerMessageAnswer, then: to(modapi.OwnerMessageMain)}, want{said: text, claims: 1}},
+		"a correction and work":             {&module{outcome: modapi.OwnerMessageSteer, then: to(modapi.OwnerMessageMain)}, want{said: text, claims: 1}},
+		"two of the same lead's":            {&module{outcome: modapi.OwnerMessageLeadTo, then: modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-1"}}, want{taken: true, leads: 1, claims: 1}},
+		"a second lead that is not offered": {&module{outcome: modapi.OwnerMessageLeadTo, then: modapi.OwnerMessageThen{At: 20, Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-x"}}, want{said: text, claims: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			st, d, shown := newStore(), newDesk(), map[string]assistantwire.FrontLaneAnswer{}
