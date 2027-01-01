@@ -439,8 +439,10 @@ func remoteClearCookies(ctx context.Context, conn *cdpConn, sites []string, clea
 	return removed, clearedOrigins, nil
 }
 
-// remoteClearOriginStorage revokes origin storage (cookies, localStorage, IndexedDB, service workers and cache
-// storage) for every discovered origin. With clearAll it also asks Chromium to clear "*" where the build supports it.
+// remoteClearOriginStorage revokes origin storage (localStorage, IndexedDB, service workers and cache storage) for
+// every discovered origin. Cookie deletion is owned by the dedicated scope-limited cookie cleanup flow
+// (Network.deleteCookies, or Storage.clearCookies for all=true), not by this origin call. With clearAll it also asks
+// Chromium to clear "*" where the build supports it.
 // It returns the exact origins whose clearDataForOrigin call succeeded, so the caller can prune only those from the
 // persisted import metadata; a failed origin is never reported as cleared.
 func remoteClearOriginStorage(ctx context.Context, conn *cdpConn, origins []string, clearAll bool, logf func(string, ...any)) ([]string, error) {

@@ -420,6 +420,58 @@ func TestRemoteCookiesClearIncludeStoragePipe(t *testing.T) {
 	}
 }
 
+func TestRemoteCookiesClearSubdomainOriginTypesSkipCookies(t *testing.T) {
+	cookies := []browsercookieswire.CDPFullCookie{
+		{Name: "apex", Domain: "example.com", Path: "/", Session: true},
+		{Name: "sub", Domain: "app.example.com", Path: "/", Session: true},
+	}
+	var deletedDomains []string
+	handler := func(req fakeCDPRequest) fakeCDPResult {
+		switch req.Method {
+		case "Storage.getCookies":
+			return fakeCDPResult{Result: map[string]any{"cookies": cookies}}
+		case "Storage.clearDataForOrigin":
+			types, _ := req.Params["storageTypes"].(string)
+			if strings.Contains(types, "cookies") {
+				t.Errorf("origin storage clear must not clear cookies (parent-domain scope risk): %q", types)
+			}
+			return fakeCDPResult{Result: map[string]any{}}
+		case "Target.createTarget":
+			return fakeCDPResult{Result: map[string]any{"targetId": "tab-1"}}
+		case "Target.attachToTarget":
+			return fakeCDPResult{Result: map[string]any{"sessionId": "tab-session"}}
+		case "Network.deleteCookies":
+			if domain, _ := req.Params["domain"].(string); domain != "" {
+				deletedDomains = append(deletedDomains, domain)
+			}
+			return fakeCDPResult{Result: map[string]any{}}
+		case "Target.closeTarget":
+			return fakeCDPResult{Result: map[string]any{}}
+		}
+		return fakeCDPResult{Result: map[string]any{}}
+	}
+	fake := newFakeCDP(t, handler)
+	h := hostsWithFakeCDP(t, fake)
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"app.example.com"}, IncludeStorage: true}
+	out, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.clear", rawJSON(t, params), t.Logf)
+	if err != nil || !handled {
+		t.Fatalf("subdomain clear handled=%v err=%v", handled, err)
+	}
+	got := out.(*proto.BrowserCookies)
+	if got.Removed != 1 {
+		t.Fatalf("Removed = %d, want 1 (only the subdomain cookie)", got.Removed)
+	}
+	slices.Sort(deletedDomains)
+	if want := []string{"app.example.com"}; !slices.Equal(deletedDomains, want) {
+		t.Fatalf("Network.deleteCookies domains = %q, want %q (apex cookie preserved)", deletedDomains, want)
+	}
+	if !slices.ContainsFunc(fake.recorded(), func(c fakeCDPCall) bool {
+		return c.Method == "Storage.clearDataForOrigin"
+	}) {
+		t.Fatal("expected origin storage clear calls")
+	}
+}
+
 func TestRemoteCookiesClearAllIncludeStoragePipe(t *testing.T) {
 	cookies := []browsercookieswire.CDPFullCookie{
 		{Name: "sid", Domain: ".www.example.com", Path: "/", Session: true, Secure: true},
