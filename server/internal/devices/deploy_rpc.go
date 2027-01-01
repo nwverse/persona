@@ -1373,6 +1373,7 @@ func (m *Machine) confirmSessionHostDeployment(
 	defer cancel()
 	confirmDeadline := time.Now().Add(timeout)
 	var offlineSince time.Time
+	var reconnectedAt time.Time
 	offlineWaitLogged := false
 	var lastConfirmErr error
 	for {
@@ -1392,8 +1393,9 @@ func (m *Machine) confirmSessionHostDeployment(
 			if offlineSince.IsZero() {
 				offlineSince = time.Now()
 			}
-		} else {
-			offlineSince = time.Time{}
+			reconnectedAt = time.Time{}
+		} else if !offlineSince.IsZero() && reconnectedAt.IsZero() {
+			reconnectedAt = time.Now()
 		}
 		// Reattachment, verification, or an in-place failure/rollback (before process replacement)
 		// may update node.info after commit. Refresh node.info on every poll while handover is not
@@ -1456,12 +1458,17 @@ func (m *Machine) confirmSessionHostDeployment(
 				continue
 			}
 			if !disconnected {
-				m.mu.Lock()
-				finalInfo, finalOnline := m.info, m.online
-				m.mu.Unlock()
-				return sessionHostTimeoutError(finalInfo, finalOnline, record, lastConfirmErr)
-			}
-			if time.Since(offlineSince) >= reconnectTimeout {
+				// A replacement that reconnects after the online deadline may still be finishing handover
+				// (missing/empty report is transient). Continue refreshing within the same bounded reconnect window.
+				lateReconnect := !offlineSince.IsZero() && !reconnectedAt.IsZero()
+				reconnectWindowOpen := offlineSince.IsZero() || time.Now().Before(offlineSince.Add(reconnectTimeout))
+				if !lateReconnect || !reconnectWindowOpen {
+					m.mu.Lock()
+					finalInfo, finalOnline := m.info, m.online
+					m.mu.Unlock()
+					return sessionHostTimeoutError(finalInfo, finalOnline, record, lastConfirmErr)
+				}
+			} else if time.Since(offlineSince) >= reconnectTimeout {
 				m.mu.Lock()
 				finalInfo, finalOnline := m.info, m.online
 				m.mu.Unlock()

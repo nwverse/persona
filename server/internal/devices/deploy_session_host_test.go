@@ -1257,7 +1257,7 @@ func TestSessionHostDeployWaitsForOfflineReplacementToReconnect(t *testing.T) {
 	}
 
 	d2 := sampleHandoverDigest(2, "c1")
-	connectSessionHostReplacement(t, m, n, ctx, &sessionhost.Report{
+	validHandover := &sessionhost.Report{
 		Update:       "update-one",
 		Generation:   2,
 		Before:       1,
@@ -1266,7 +1266,14 @@ func TestSessionHostDeployWaitsForOfflineReplacementToReconnect(t *testing.T) {
 		DigestBefore: d2,
 		DigestAfter:  d2,
 		Outcome:      sessionhost.OutcomeCommitted,
-	})
+	}
+	// The replacement reconnects before reattachment has published its handover report; node.info refreshes it.
+	n.hotInfo = func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.info.Handover = validHandover
+	}
+	connectSessionHostReplacement(t, m, n, ctx, nil)
 
 	select {
 	case err := <-done:

@@ -909,7 +909,7 @@ func (l *link) forward(ctx context.Context, id, target string) error {
 		return nodeMissing(runtime.GOOS, target)
 	}
 	defer node.Close()
-	dctx, dcancel := context.WithTimeout(ctx, streamDialTimeout) // the handshake only: the stream lives as long as the link
+	dctx, dcancel := context.WithTimeout(ctx, dialTimeout) // TCP has its own short dial budget; TLS/WS keep this one
 	defer dcancel()
 	ws, resp, err := diagnosticDial(dctx, wsURL(cmp.Or(l.baseURL, l.ep.URL), StreamPath+"?id="+id), &websocket.DialOptions{
 		HTTPClient: l.streams, HTTPHeader: bearer(l.token), CompressionMode: StreamCompression}, "stream", l.ep.Kind, 1)

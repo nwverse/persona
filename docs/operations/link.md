@@ -206,8 +206,9 @@ Both sides ignore a message type they don't know.
 - Link gives an automatically supplied public address up to 200 ms before trying the next address in the same group.
   An authenticated WebSocket upgrade and pong verify each racing connection. After the first verified result, Link compares
   attempts already under way in that group for up to another 200 ms and keeps the quickest. LAN and manual entries retain
-  their ranked positions and the existing 300 ms stagger and first-success behavior. Each candidate has an 8-second
-  timeout, and unused connections are closed.
+  their ranked positions and the existing 300 ms stagger and first-success behavior. TCP connection setup times out after
+  2 seconds and is retried with a fresh source port; the TLS and WebSocket handshake keeps the 8-second budget, and
+  unused connections are closed.
 - Reconnects start with the last verified preference within each eligible automatic group for the current network. Link
   uses smoothed round-trip times to rank known routes and still verifies every connection. This history stays in memory,
   scoped to the pairing, active interfaces and their usable addresses. An IPv6 privacy address change within the same

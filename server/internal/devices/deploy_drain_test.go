@@ -32,16 +32,19 @@ func TestNextConfirmErrorPrefersTheNodeRefusalOverADeadlineCutoff(t *testing.T) 
 
 func withShortDrainTimers(t *testing.T, confirmTimeout, poll, disconnectGrace, maxWait time.Duration) {
 	t.Helper()
-	prevConfirm, prevPoll, prevGrace, prevMax := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateDrainDisconnectGrace, nodeUpdateDrainMaxWait
+	prevConfirm, prevPoll, prevGrace, prevMax, prevReconnect :=
+		nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll, nodeUpdateDrainDisconnectGrace, nodeUpdateDrainMaxWait, nodeUpdateReconnectTimeout
 	nodeUpdateConfirmTimeout = confirmTimeout
 	nodeUpdateConfirmPoll = poll
 	nodeUpdateDrainDisconnectGrace = disconnectGrace
 	nodeUpdateDrainMaxWait = maxWait
+	nodeUpdateReconnectTimeout = confirmTimeout
 	t.Cleanup(func() {
 		nodeUpdateConfirmTimeout = prevConfirm
 		nodeUpdateConfirmPoll = prevPoll
 		nodeUpdateDrainDisconnectGrace = prevGrace
 		nodeUpdateDrainMaxWait = prevMax
+		nodeUpdateReconnectTimeout = prevReconnect
 	})
 }
 

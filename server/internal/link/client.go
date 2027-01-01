@@ -50,13 +50,13 @@ func nodeMissing(goos, target string) error {
 
 // These are settings, not measurements.
 const (
-	stagger           = 300 * time.Millisecond // ordinary candidate head start (docs/operations/link.md "Route selection")
-	dialTimeout       = 8 * time.Second        // one control candidate: TCP, TLS and the WebSocket handshake
-	streamDialTimeout = 5 * time.Second        // a fresh node stream; shorter than the control candidate budget after new-connection loss
-	checkPing         = 3 * time.Second        // a ping after the network changed
-	refusedWait       = 5 * time.Minute        // after the hub refused the credential, unless link.json changes
-	replaceWait       = 30 * time.Second       // after another persona-link of this machine took over
-	pairCheck         = 2 * time.Second        // how often a connected link looks whether link.json was paired again
+	stagger        = 300 * time.Millisecond // ordinary candidate head start (docs/operations/link.md "Route selection")
+	dialTimeout    = 8 * time.Second        // one control candidate: TLS and the WebSocket handshake
+	tcpDialTimeout = 2 * time.Second        // TCP connect only; a failed new connection is retried with a fresh source port
+	checkPing      = 3 * time.Second        // a ping after the network changed
+	refusedWait    = 5 * time.Minute        // after the hub refused the credential, unless link.json changes
+	replaceWait    = 30 * time.Second       // after another persona-link of this machine took over
+	pairCheck      = 2 * time.Second        // how often a connected link looks whether link.json was paired again
 )
 
 // A concurrent pairing invalidates writes from this link.
@@ -196,6 +196,31 @@ func managerRetryWait(end error) time.Duration {
 		return he.retry
 	}
 	return managerOfflineRetry + rand.N(managerOfflineJitter+1)
+}
+
+// plannedOutageStillRelevant keeps the short cadence for manager-offline, fresh-connection and relay errors.
+// Unrelated permanent errors leave the planned-outage episode so the ordinary backoff applies again.
+func plannedOutageStillRelevant(end error) bool {
+	if managerOffline(end) {
+		return true
+	}
+	var he *httpError
+	if errors.As(end, &he) {
+		return he.status >= http.StatusInternalServerError
+	}
+	switch websocket.CloseStatus(end) {
+	case websocket.StatusGoingAway, websocket.StatusTryAgainLater:
+		return true
+	default:
+		if websocket.CloseStatus(end) != -1 {
+			return false
+		}
+	}
+	if errors.Is(end, context.DeadlineExceeded) || errors.Is(end, io.EOF) || errors.Is(end, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(end, &ne)
 }
 
 func (b *backoff) next() time.Duration {
@@ -397,18 +422,24 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 			plannedOutage = true
 			plannedOutageSince = time.Now()
 			b, wait = backoff{}, plannedRedial()
-		case errors.Is(end, errCredentialRefused):
+		case errors.Is(end, errCredentialRefused), websocket.CloseStatus(end) == CloseRefused:
+			plannedOutage, plannedOutageSince = false, time.Time{}
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_refused", nil)
+		case errors.Is(end, errPin):
+			plannedOutage, plannedOutageSince = false, time.Time{}
 		case !canProbe:
 			wait = rateWait
 		case websocket.CloseStatus(end) == CloseReplaced:
+			plannedOutage, plannedOutageSince = false, time.Time{}
 			wait = replaceWait
 			end = NewTextError("link-errors.replaced", nil)
 		case websocket.CloseStatus(end) == CloseRevoked:
+			plannedOutage, plannedOutageSince = false, time.Time{}
 			state, wait = "refused", refusedWait
 			end = NewTextError("link-errors.credential_revoked", nil)
-		case (managerOffline(end) || plannedOutage) && !plannedOutageExpired:
+		case (managerOffline(end) || plannedOutage) && !plannedOutageExpired &&
+			(!plannedOutage || plannedOutageStillRelevant(end)):
 			// The hub explicitly says its manager is away, or a planned stop has not reconnected yet. Keep trying on a
 			// short bounded cadence while the manager and its fleet reconnect; after the outage budget, use backoff.
 			plannedOutage = true
@@ -416,6 +447,8 @@ func runActive(ctx context.Context, o Options, rep *reporter, b backoff) {
 				plannedOutageSince = time.Now()
 			}
 			b, wait = backoff{}, managerRetryWait(end)
+		case plannedOutage && !managerOffline(end) && !plannedOutageStillRelevant(end):
+			plannedOutage, plannedOutageSince = false, time.Time{}
 		case wait > probeOver:
 			reach = hubProbe(c)
 		}

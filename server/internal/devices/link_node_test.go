@@ -169,18 +169,27 @@ func TestLinkStreamOpenFailureRetriesWithinHandshake(t *testing.T) {
 	runMachine(t, m)
 	serve := n.overLink(t, d, "lap")
 	var opens atomic.Int32
+	var firstFailureAt, successAt atomic.Int64
 	open := func(c *testLinkClient, id string) {
-		if opens.Add(1) == 1 {
+		attempt := opens.Add(1)
+		if attempt <= 2 {
+			if attempt == 1 {
+				firstFailureAt.Store(time.Now().UnixNano())
+			}
 			c.send(t, link.Message{Type: "open_failed", ID: id, Error: "dial tcp: i/o timeout"})
 			return
 		}
+		successAt.Store(time.Now().UnixNano())
 		serve(c, id)
 	}
 	_, _ = dialTestLinkOpening(t, d, link.Message{Type: "hello", Machine: "lap", Version: "test"}, open)
-	eventually(t, 3*time.Second, "a second stream open", func() bool { return opens.Load() >= 2 })
+	eventually(t, 3*time.Second, "a third stream open", func() bool { return opens.Load() >= 3 })
 	eventually(t, 5*time.Second, "the node comes online over the retried stream", func() bool {
 		return m.snapshot().Online
 	})
+	if elapsed := time.Duration(successAt.Load() - firstFailureAt.Load()); elapsed > 2*time.Second {
+		t.Fatalf("two transient stream failures delayed success by %s, want a fast sequential retry", elapsed)
+	}
 }
 
 // What a link is told of the node goes out newest last, however the goroutines sending it run: a node that went

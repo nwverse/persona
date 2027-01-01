@@ -297,7 +297,8 @@ The shared client approach (done on web and Android; for iOS / Mac see the issue
   finds the hub answering `assistant_offline` while waiting for that manager retries on a short bounded schedule until the manager is back; after 15 minutes
   of one uninterrupted outage it returns to the ordinary exponential backoff, so a long hub outage does not keep every laptop retrying every second. A node-stream handshake is also a fresh connection: if it times out while new
   connections are being lost, the manager retries that handshake inside its existing connect budget instead of marking the path unavailable and waiting out
-  path backoff; Persona Link bounds the stream handshake more tightly than the control WebSocket.
+  path backoff; TCP connection setup is bounded to 2 seconds and replaced with a fresh source port, while the later
+  TLS/WebSocket handshake keeps its original timeout.
 - A resident reload passes the attach listener and run lock through exec, so the same socket stays listening and reconnects queue in its backlog.
   Idle-process shutdown happens before that handover, not during its transport gap. Relays also retain the previous bounded refusal/missing-socket retry for older
   resident nodes; without a socket file (no resident node installed) they serve the connection themselves, as before.
