@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/sdk/go/wire"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
-	"github.com/nwverse/persona/server/internal/assistant/infotag"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
@@ -17,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository/catalogtools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
@@ -27,12 +27,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 	"iter"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -377,31 +379,42 @@ func (s *Service) viewsComp() *views.Component {
 		ConversationAvailable: s.conversationAvailable,
 		ConversationEvent:     s.conversationEvent,
 		ConversationSpace:     s.conversationSpace,
-		DashboardsSetting:     s.dashboardsSetting,
 		DenyMainRead:          s.denyMainRead,
-		DetachPendingApprovalsOnOwnerMessage: func(machine, session string) {
-			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, session)
+		ExitRedacts:           s.exitRedacts,
+		GuestOf:               s.guestOf,
+		HandleModuleCardAction: func(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in wire.ViewActionInput) bool {
+			if strings.HasPrefix(key, healthhost.CardPrefix) {
+				s.healthTell().CardAction(w, r, st, conversation, key, in)
+				return true
+			}
+			if serve, ours := s.moduleRuntime.Current().Kernel().OwnerWordsProgress().Apply(conversation, key, in); ours {
+				serve(w, r)
+				return true
+			}
+			return false
 		},
-		ExitRedacts:      s.exitRedacts,
-		GuestOf:          s.guestOf,
-		HealthCardAction: s.healthTell().CardAction,
-		InfoTagFailure:   infotag.Failure,
-		IsBackground:     s.isBackground,
+		IsBackgroundSupervisor: func(ctx context.Context, session string) bool {
+			return s.isBackground(ctx, s.supervisionHoldKey(ctx, session))
+		},
 		TimelineHistory: func(ctx context.Context) views.TimelineHistoryStore {
 			return s.historyDB(ctx)
 		},
-		LastTurnAPIError: func(ctx context.Context, machine, sid string) string {
-			return s.schedule().LastTurnAPIError(ctx, machine, sid)
+		MainChat:                s.mainChat,
+		OpenTaskPlansForSession: s.openTaskPlansForSession,
+		OutwardReader:           s.outwardReader,
+		PrepareOwnerSend: func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
+			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
+				return err
+			}
+			s.UserSpoke(ctx, assistantwire.SessionRef{MachineID: machine, SessionID: conversation})
+			if preempt {
+				s.ownerInterjects(conversation, params)
+			}
+			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, conversation)
+			return nil
 		},
-		MainChat:                      s.mainChat,
-		ModelPaused:                   modelPaused,
-		OpenTaskPlansForSession:       s.openTaskPlansForSession,
-		OutwardReader:                 s.outwardReader,
-		OwnerInterjects:               s.ownerInterjects,
-		OwnerWordsProgress:            s.ownerWordsProgress,
 		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
 		PendingInteractionsForSession: s.pendingInteractionsForSession,
-		PushPageAlert:                 s.pushPageAlert,
 		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
 			st, ok := s.store().(logicalhistory.LogicalConversationStore)
 			if !ok {
@@ -419,29 +432,24 @@ func (s *Service) viewsComp() *views.Component {
 			return page.Items, page.HasMore != nil && *page.HasMore, nil
 		},
 		RedactedNotice: s.redactedNotice,
-		RunTaskNow: func(ctx context.Context, id string, now time.Time) (proto.Session, error) {
-			return s.schedule().RunTaskNow(ctx, id, now)
-		},
-		SameMachine:   s.sameMachine,
-		SendModel:     s.sendModel,
-		SendOnce:      s.sendOnce,
-		ShowInSidebar: s.showInSidebar,
+		SameMachine:    s.sameMachine,
+		Schedule:       func() views.ScheduleRefresh { return s.schedule() },
+		SendOnce:       s.sendOnce,
+		ShowInSidebar:  s.showInSidebar,
 		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
 			start, known, _ := s.startingToolCatalog(ctx, machine, session)
 			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == conversationhistory.OriginTask && known, known
 		},
-		SupervisionHoldKey:        s.supervisionHoldKey,
-		TimelineHighlightsEnabled: s.timelineHighlightsEnabled,
-		PurposeModelFingerprint: func(ctx context.Context, purpose string) (string, error) {
-			return s.models().ModelFingerprint(ctx, purpose)
+		TimelineModels: func() views.TimelineModels { return s.models() },
+		ViewSettings: func(ctx context.Context) views.SettingsView {
+			var v Settings
+			if cfg, ok := ctx.Value(&s.prefs.profile).(*Settings); ok {
+				v = *cfg
+			} else {
+				v, _ = s.settingsLastGood(ctx)
+			}
+			return views.NewSettingsView(v.Pages.Dashboards(), v.Features.On(featurechannel.FeatureTimelineHighlights()), v.Zone.Name())
 		},
-		TimelineImportancePurposeModel: s.timelineImportancePurposeModel,
-		UserSpoke:                      s.UserSpoke,
-		ViewActionRetryable:            viewActionRetryable,
-		WaitTurnEndTracked: func(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool) {
-			return s.schedule().WaitTurnEndTracked(ctx, machine, sid, onReady, rebuilt, baselines...)
-		},
-		ZoneName: s.zoneName,
 	}))
 	return s.viewsComponent.Load()
 }
@@ -530,7 +538,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		return c
 	}
 	s.agentNames.CompareAndSwap(nil, assembly.NewAgentNaming(s, s, s, assembly.AgentNamingPorts{
-		ArchivedRow: s.archivedRow,
+		ArchivedRow: s.archives().Lookup,
 		Ask:         s.Ask,
 		FindAgent:   s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {

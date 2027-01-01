@@ -821,6 +821,12 @@ than Web, and the client title tables cover different routes. Compare every shar
 result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
 lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
 
+## Stream a large projection batch into Node (#52648)
+
+A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
+`readFileSync(0)` reader failed with `EAGAIN` between writes. Read the complete batch with
+`await json(process.stdin)` from `node:stream/consumers`, then compare the result count as well as every row.
+
 ## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
 
 Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.

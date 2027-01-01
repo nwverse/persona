@@ -1,0 +1,24 @@
+{
+  "navigation": [
+    "fresh_account_all_builtin_hidden",
+    "upgraded_account_with_legacy_pages_arrangement_hides_all_builtin",
+    "explicit_opt_in_builtin_and_settings_respects_order_and_groups",
+    "reset_clears_sidebar_enabled_and_restores_all_builtin_hidden",
+    "explicit_opt_in_extension_pages_respects_groups_and_omission"
+  ],
+  "sections": [
+    [{"id":"","pages":[]},{"id":"notes","title":"Notes","pages":[]}],
+    [{"id":"","pages":[]}],
+    [{"id":"","pages":["kb"]},{"id":"notes","title":"Notes","pages":[]}],
+    [{"id":"","pages":[]}],
+    [{"id":"","pages":[]},{"id":"notes","title":"Notes","pages":["p:notes/index"]},{"id":"reviews","title":"Reviews","pages":[]}]
+  ],
+  "aliases": ["web", "harmonyAliases"],
+  "usage_windows": [
+    {"id":"current","stale":false,"windows":[0]},
+    {"id":"expired","stale":true,"windows":[]},
+    {"id":"flagged","stale":true,"windows":[]},
+    {"id":"other","stale":true,"windows":[0]}
+  ],
+  "agent_names": ["claude", "codex", "traex", "traecli", "trae", "opencode", "pi", "omp", "gemini", "cursor"]
+}

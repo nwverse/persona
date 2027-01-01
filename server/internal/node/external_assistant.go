@@ -16,7 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -90,8 +92,8 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 		return nodeassistant.ExternalRefusal(ctx, "adapter_runtime_unsupported")
 	}
 	// Reuse the existing sandbox switch, but fail closed when its value or file
-	// cannot be read. An adapter must not inherit wrapAgent's best-effort fallback.
-	if value, set := identity.LookupEnv(agentSandboxEnv); set {
+	// cannot be read. An adapter must not inherit secgate.WrapAgent's best-effort fallback.
+	if value, set := identity.LookupEnv(doctor.SandboxEnv); set {
 		switch strings.ToLower(strings.TrimSpace(value)) {
 		case "0", "off", "false", "no", "1", "on", "true", "yes":
 		default:
@@ -100,7 +102,7 @@ func (n *Node) checkExternalAssistant(ctx context.Context, id, launcher string, 
 	} else if _, err := os.Stat(filepath.Join(n.dir, sandbox.AgentOnFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_sandbox_unsupported")
 	}
-	if on, _ := agentSandboxOn(n.dir); on {
+	if on, _ := doctor.SandboxOn(n.dir); on {
 		return nodeassistant.ExternalRefusal(ctx, "adapter_sandbox_unsupported")
 	}
 	return nil
@@ -181,7 +183,7 @@ func (n *Node) externalSettingsModeCheck(cwd string, args, env []string) error {
 			}
 		}
 	}
-	files = append(files, settingsArgs(args)...)
+	files = append(files, secgate.SettingsArgs(args)...)
 	for _, path := range files {
 		path = proto.ExpandHome(path, n.home)
 		if !filepath.IsAbs(path) {

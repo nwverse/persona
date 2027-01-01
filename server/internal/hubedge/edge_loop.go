@@ -28,8 +28,11 @@ const (
 	defaultReleaseWait  = 20 * time.Second  // the old slot stops (the hub's own stop budget is 8 s)
 	defaultActivateWait = 120 * time.Second // the new slot migrates its database and listens
 	defaultConfirmWait  = 3 * time.Minute   // an update's new slot confirms it (updateConfirmIn: 2 minutes)
-	maxWaiting          = 4096              // connections held at once (the socket unit's backlog)
-	maxFailedStarts     = 5                 // the active slot dying this many times in a row ends the edge (the service manager takes over)
+	// handoffLinger is what the relays left get to finish once the slot has exited for the edge's replacement: what it
+	// wrote last reaches the client, and one that never closes its end does not hold up the others (halfCloseLinger).
+	handoffLinger   = 100 * time.Millisecond
+	maxWaiting      = 4096 // connections held at once (the socket unit's backlog)
+	maxFailedStarts = 5    // the active slot dying this many times in a row ends the edge (the service manager takes over)
 )
 
 type switchReq struct {
@@ -147,6 +150,9 @@ func (e *edge) run(ctx context.Context) (err error) {
 		cancel()
 		drain := time.AfterFunc(o.ReleaseWait, cancelRelays)
 		err = errors.Join(err, e.stop())
+		if len(e.handoff) > 0 {
+			drain.Reset(handoffLinger) // new connections wait for the next program until the last relay ends
+		}
 		e.workers.Wait()
 		drain.Stop()
 		cancelRelays()

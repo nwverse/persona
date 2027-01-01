@@ -83,7 +83,7 @@ func categoriesStricter(have, want agentexec.CategoriesState) bool {
 }
 
 // noteLiveCategories: the SessionStart hook of the process that owns file made its Bash commands read them from it.
-func noteLiveCategories(file string) {
+func (*Node) Categories(file string) {
 	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
 		if file != "" && p.StartedWith().CategoriesFile == file {
 			p.ReadsCategoriesLive()

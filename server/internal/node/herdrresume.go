@@ -120,7 +120,7 @@ func (n *Node) herdrCodexLauncher(spec agentLaunch, q func(string) string) strin
 	name, prefix := spec.Launcher, ""
 	if !spec.Visitor {
 		argv, _ := n.codexArgv(name)
-		if n.readonlyReportsReasonOn(runtime.GOOS, name, argv, spec.Mode, spec.DispatchReadonly) == "" {
+		if n.reportLaunch().UnavailableReason(runtime.GOOS, name, argv, spec.Mode, spec.DispatchReadonly) == "" {
 			prefix = readonlyreport.HerdrRestoreFlag + " "
 		}
 	}
@@ -291,8 +291,8 @@ func (n *Node) reportResumeLater(pane string, spec agentLaunch, movedFrom ...str
 	})
 }
 
-// resumeOnSessionStart follows a Persona-started agent to its new session.
-func (n *Node) resumeOnSessionStart(pane, id string) {
+// ResumeOnSessionStart follows a Persona-started agent to its new session.
+func (n *Node) ResumeOnSessionStart(pane, id string) {
 	if pane == "" || !validID(id) {
 		return
 	}
@@ -322,9 +322,9 @@ func (n *Node) reportCursorResumeMove(m launchMove, spec agentLaunch) {
 	}
 }
 
-// followClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
+// FollowClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
 // now; pick is the owner's own choice of it.
-func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
+func (n *Node) FollowClaudeResumeMode(id, mode string, pick bool) {
 	if mode == "" || !validID(id) || validModes(mode, "") != nil {
 		return
 	}

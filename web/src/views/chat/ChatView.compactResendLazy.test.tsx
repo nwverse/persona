@@ -94,7 +94,7 @@ vi.mock("../../lib/wait-for-compaction", async (importOriginal) => {
   return await importOriginal<typeof import("../../lib/wait-for-compaction")>();
 });
 
-const { ChatView } = await import("../shell/chat/ChatView");
+const { ChatView, preloadCompactResend } = await import("../shell/chat/ChatView");
 const { t } = await import("../../i18n");
 const { loadPages } = await import("../../lib/lazy-page");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -109,7 +109,7 @@ const flush = async () => {
 };
 
 beforeAll(async () => {
-  await loadPages();
+  await Promise.all([loadPages(), preloadCompactResend()]);
 });
 
 beforeEach(() => {

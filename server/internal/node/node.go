@@ -130,9 +130,9 @@ import (
 )
 
 type Node struct {
-	logical         *sessionexec.Binding[context.Context]
-	readonlyReports readonlyreport.Holder
-	answerOnly      steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
+	logical      *sessionexec.Binding[context.Context]
+	reportGrants readonlyreport.Holder
+	answerOnly   steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
 
 	pollExists               nodekit.PollExistsCache
 	pollDirNames             nodekit.PollDirNamesCache
@@ -179,8 +179,6 @@ type Node struct {
 
 	// Tool authorization and the shared hook approval objects have one lifetime per node.
 	toolGate toolgate.State
-	// closeoutBriefs: what the manager said to tell each starting session of the closeout's form (closeout_start.go).
-	closeoutBriefs closeoutBriefs
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
 	desktopSeen desktop.SeenStore
 
@@ -341,26 +339,23 @@ type Node struct {
 	dialogs             paneDialogs              // pane -> the dialog its last screen read showed (dialogstatus.go)
 	pluginKeeper        claude.PluginAskKeeper
 	pluginConfigDir     func(int) (string, bool)
-	pluginAsks          ccplugin.PaneAsks      // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
-	allowed             allowWatches           // session -> its pane, followed after an allow (allowwatch.go)
-	firstWait           sync.WaitGroup         // first messages being checked (sessionexec/terminal/first.go)
-	engLists            sync.WaitGroup         // new engines' session lists being built in the background (useEngine)
-	resumeWait          sync.WaitGroup         // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
-	lostFirst           termflow.LostPrompts   // session id -> why its first message did not go in (sessionexec/terminal/first.go)
-	workSent            termflow.Sent          // Cursor / agy pane -> when a message last went in (sessionexec/terminal/sent.go)
-	agyQueues           agy.QueueBook          // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
-	events              *termherdr.Events      // herdr's event stream (termhost/herdr/events_run.go)
-	claudeDirs          *machineops.ClaudeDirs // Claude config directories, blocked Agent folders and process scan (machineops)
-	cfiles              claudeFiles            // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
-	agySnapshots        *lru[string, *agyPaneSnapshot]
-	agySnapshotBytes    int64
-	agyReadLocks        [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
-	ttft                turnTTFTTracker
-	toolViews           toolViewTracker
-	// foldGrants is the node-local "session × original tool name" grant table
-	// for folded meta-tool cards (#23568); persisted to fold-grants.json when dir is set.
-	foldGrants       nodekit.FoldGrantTable
-	hooks            *hooks.Turns       // per-session turn counters from Persona's hooks (hookturn.go)
+	pluginAsks          ccplugin.PaneAsks // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
+	flow                hooks.State
+	hooks.Dialogs
+	firstWait        sync.WaitGroup         // first messages being checked (sessionexec/terminal/first.go)
+	engLists         sync.WaitGroup         // new engines' session lists being built in the background (useEngine)
+	resumeWait       sync.WaitGroup         // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
+	lostFirst        termflow.LostPrompts   // session id -> why its first message did not go in (sessionexec/terminal/first.go)
+	workSent         termflow.Sent          // Cursor / agy pane -> when a message last went in (sessionexec/terminal/sent.go)
+	agyQueues        agy.QueueBook          // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
+	events           *termherdr.Events      // herdr's event stream (termhost/herdr/events_run.go)
+	claudeDirs       *machineops.ClaudeDirs // Claude config directories, blocked Agent folders and process scan (machineops)
+	cfiles           claudeFiles            // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
+	agySnapshots     *lru[string, *agyPaneSnapshot]
+	agySnapshotBytes int64
+	agyReadLocks     [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
+	ttft             turnTTFTTracker
+	toolViews        toolViewTracker
 	liveBook         livereply.Book     // the replies Claude is showing, from its MessageDisplay hook (transcriptindex/livereply)
 	backgroundWatch  subagentlife.Watch // background command waiting and gone-shell judgement (subagentlife)
 	codexPool        *codexdaemon.Registry
@@ -461,15 +456,9 @@ type Node struct {
 	// unread: what the connection this one replaced wrote that its manager may not have read, for a next manager
 	// that asks for it (unread_carry.go); nil without one.
 	unread *unreadCarry
-	// hookOut sends a resident node's hook events without holding the hooks (hook_outbox.go).
-	hookOut hooks.Observer
 	// replayed is closed once what standby took while no manager was connected went to this one (spool_replay.go): new
 	// hooks wait for it, so the manager hears them after the older ones. nil (tests' Nodes): nothing waits.
 	replayed chan struct{}
-	// ahead: the sessions and panes of live hooks that went before the replay (spool_replay.go).
-	ahead hooks.ReplayAhead
-	// spool is the resident node's (Attach), nil elsewhere: a node that serves by itself neither keeps nor replays.
-	spool *hooks.Spool
 	// stateReady is closed once the session state came from the manager (loadState, or a later try, reloadState);
 	// stateMissed once the first try failed.
 	stateReady  chan struct{}
@@ -518,15 +507,8 @@ type Node struct {
 	// agentFilters: the extensions' filters of sessions kept out of the list (node.configure, agentfilters.go)
 	namedSessions scan.Sessions
 
-	restores    restoreMarks     // "back to the configured model" asked, until newer model evidence (model_restore.go)
-	hookFlights hookFlights      // hook calls in progress by session: their process waits on them (model_restore.go)
-	activeAsks  hooks.ActiveAsks // blocking interaction.create RPCs in progress by session and question call (hooks.go)
-	// activeAsksShared is the process-long table bound from Resident for a
-	// resident Node. When set, production ask/status paths use it so a reconnect
-	// generation observes the same pending questions; nil keeps the per-Node
-	// activeAsks value for standalone and test Nodes.
-	activeAsksShared *hooks.ActiveAsks
-	outsideListGen   atomic.Uint64 // bumped when outside approval state or the hosts change so a list built before is dropped
+	restores       restoreMarks  // "back to the configured model" asked, until newer model evidence (model_restore.go)
+	outsideListGen atomic.Uint64 // bumped when outside approval state or the hosts change so a list built before is dropped
 
 	// dialogWait: first messages waiting for the dialog that kept them out to be answered (sessionexec/terminal/first.go).
 	dialogWait sync.WaitGroup
@@ -555,16 +537,6 @@ type assistantState struct {
 	resumeSignIn        resumeSignInCache                    // launcher sign-in per profile for resume
 	ctxOpenTodoIndex    map[string]string                    // last raw Todo index across compaction (baseline only)
 	ctxTools            map[string][]string                  // tools the assistant process last started with
-}
-
-// activeAskTable returns the process-long ask table for a resident Node, or the
-// Node-private table for standalone/test Nodes. It is nil-safe: a zero Node
-// still gets a usable value table.
-func (n *Node) activeAskTable() *hooks.ActiveAsks {
-	if n != nil && n.activeAsksShared != nil {
-		return n.activeAsksShared
-	}
-	return &n.activeAsks
 }
 
 // nodeRPC adapts domains that still live on Node. Each connection binds its
@@ -675,7 +647,7 @@ func New(version string, args ...any) (*Node, error) {
 		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
 		claudeTiming:        claude.DefaultPaneTiming(),
 		codexPaste:          codexstart.DefaultPasteTiming(),
-		hooks:               newHookTurns(),
+		flow:                hooks.NewState(hooks.NewTurns(canBypassHook)),
 		codexPool:           codexdaemon.NewRegistry(),
 		runtimes:            runtimeowner.NewWith(nil, nil, runtimeowner.NewTiming().WithPresenceNow(func() time.Time { return agyPresenceNow() })),
 	}
@@ -743,7 +715,7 @@ func New(version string, args ...any) (*Node, error) {
 	n.loadBlockedAgentDirs()   // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
 	n.blockedSessions().Load() // before the first host scan or hook (herdrsessions.go)
 	if n.dir != "" {
-		if err := n.foldGrants.BindFile(filepath.Join(n.dir, foldGrantsFile)); err != nil {
+		if err := n.flow.Folds().BindFile(filepath.Join(n.dir, hooks.FoldGrantsFile)); err != nil {
 			n.logger.Printf("fold grants: %v", err)
 		}
 	}
@@ -823,7 +795,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
 	n.serveCtx = hooks.WithNodeLife(ctx, ctx)
-	defer func() { n.readonlyReports.Get().RevokeAllOwned() }() // standalone ends grants; resident shares them through carry
+	defer func() { n.reportGrants.Get().RevokeAllOwned() }() // standalone ends grants; resident shares them through carry
 	if n.processes.Resident() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
@@ -980,7 +952,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.stopReviews()
 	defer n.books().Switches().Leave(switchConnection{n}) // the records of a switch still running go to the next connection's Node
 	// First once the connection ended: the hook events it never sent are in the spool before the next one replays it.
-	defer n.hookOut.Wait(5 * time.Second)
+	defer n.flow.Outbox().Wait(5 * time.Second)
 	defer n.terms.RevokeOutput()
 	err := n.peer.Serve(ctx, r)
 	cancel() // accepted local calls stay with this session as it ends
@@ -1015,21 +987,18 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 	}()
 	go n.retryWorkerReports(ctx)
 	go n.tuiOwner().RetryReports(ctx)
-	if n.spool != nil {
+	if n.flow.Spool() != nil {
 		n.replayed = make(chan struct{})
 		go func() {
-			n.replaySpool(ctx, n.spool)
+			n.replay().Run(ctx, n.flow.Spool(), n.replayed, n.stateReady, n.stateMissed)
 			select {
 			case <-n.stateReady: // what the manager did not take, or the last connection kept late
-				n.replay().RetryNotifications(ctx, n.spool)
+				n.replay().RetryNotifications(ctx, n.flow.Spool())
 			case <-ctx.Done():
 			}
 		}()
 	}
 }
-
-// foldGrantsFile keeps node-local per-session "Always" grants for non-sensitive folded MCP tools.
-const foldGrantsFile = "fold-grants.json"
 
 // stateLoadTimeout bounds one try of state.load.
 const stateLoadTimeout = 20 * time.Second
@@ -2868,7 +2837,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		fold := func(page []proto.Item) []proto.Item {
 			page = annotate(page, false, p.BeforeSeq == 0)
 			activeIDs := func() []string {
-				return resident.BackgroundPendingToolUseIDs(n.approvalLedger(), n.activeAskTable(), p.SessionID)
+				return resident.BackgroundPendingToolUseIDs(n.approvalLedger(), n.flow.Asks(), p.SessionID)
 			}
 			return transcript.FoldNodePage(f, page, params, p.FoldWork, p.BeforeSeq, activeIDs)
 		}
@@ -3458,14 +3427,14 @@ func claudeProbe(ctx context.Context) (version string, missing bool) {
 	}, claude.ProbeResult)
 }
 
-func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
+func (n *Node) SessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
 	if n == nil || n.state == nil {
 		return nil
 	}
 	return n.state.BoundaryConstraints(n.canonicalAssistantSession(id))
 }
 func (n *Node) hasSessionBoundaryConstraints(id string) bool {
-	return n.sessionBoundaryConstraints(id).Active()
+	return n.SessionBoundaryConstraints(id).Active()
 }
 func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
 	if n != nil && n.state != nil && bc.Active() {
@@ -3518,7 +3487,7 @@ func (n *Node) stopLossTarget(sid, launcher, model string) stoploss.Target {
 	return stoploss.NewTarget().WithSession(sid).WithWorkflow(wf).WithDirection(dir).WithLauncher(cmp.Or(launcher, stL)).WithModel(cmp.Or(model, stM))
 }
 func (n *Node) stopLossProtected(id string) bool {
-	return n.activeAskTable().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) || n.approvalLedger().HasActive(id)
+	return n.flow.Asks().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) || n.approvalLedger().HasActive(id)
 }
 func (n *Node) interruptStopLossMatches() []string {
 	active, pinned := nodeassistant.StopLossGroups(n.processes.ProvisionalIdentities())
@@ -3943,13 +3912,13 @@ const originInbox = "inbox"
 // assistantOrigin is the manager-recorded origin for a model call. Session state covers Claude from before process
 // start and every resumed conversation; the process record covers Codex while its proc-* key is becoming a thread id.
 func (n *Node) assistantOrigin(id string) string {
-	origin, _ := n.assistantOriginCwd(id)
+	origin, _ := n.AssistantOriginCwd(id)
 	return origin
 }
 
-// assistantOriginCwd also returns the trusted directory the assistant process started in. A hook's current cwd may
+// AssistantOriginCwd also returns the trusted directory the assistant process started in. A hook's current cwd may
 // have changed since then and must not inherit directory-local assumptions made for the original assistant directory.
-func (n *Node) assistantOriginCwd(id string) (string, string) {
+func (n *Node) AssistantOriginCwd(id string) (string, string) {
 	if n.state != nil {
 		if st, ok := n.state.Get(id); ok && st.Origin() != "" {
 			return st.Origin(), st.Cwd()

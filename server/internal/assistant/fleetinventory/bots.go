@@ -222,15 +222,20 @@ func Withheld(devices any, machine string, row *proto.Session) bool {
 	return blocked
 }
 
+// ArchiveReader supplies the last published visibility facts without a storage read.
+type ArchiveReader interface {
+	Row(string, string) (proto.Session, bool, bool)
+}
+
 // TaskVisibility applies the same archive policy to task sessions and the titles
 // saved separately on task and direction links.
 type TaskVisibility struct {
 	devices any
-	archive *archiveread.Publication
+	archive ArchiveReader
 	load    func(context.Context, string, string) (proto.Session, bool, error)
 }
 
-func NewTaskVisibility(devices any, archive *archiveread.Publication, load func(context.Context, string, string) (proto.Session, bool, error)) TaskVisibility {
+func NewTaskVisibility(devices any, archive ArchiveReader, load func(context.Context, string, string) (proto.Session, bool, error)) TaskVisibility {
 	return TaskVisibility{devices, archive, load}
 }
 
@@ -358,29 +363,15 @@ func WithoutBlockedBots(machine string, list []proto.Session, devices any) []pro
 }
 
 // ArchivedBots are the rows BlockedBots has to look at among those that machine's archive alone has, which are made only when they are told
-// (archiveread.Part.Keys): a bot's chats, and those from Orca that nobody knows the owner of. None while no folder is blocked there. A record from before records said
+// (archiveread.Part): a bot's chats, and those from Orca that nobody knows the owner of. None while no folder is blocked there. A record from before records said
 // whose chat it is does not: devices ask machine about those that they do not know (devices.LearnBotChats). One that an earlier version wrote
 // again may not say either that it is from Orca. It is taken for that only when the computer has said it of this session (devices.ListedByOrca).
 func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []proto.Session) {
 	if d, ok := devices.(interface {
 		LearnBotChats(machine string, of any, kept func() (sessions []string, unnamed map[string]string, rest map[string]time.Time))
 	}); ok {
-		d.LearnBotChats(machine, part.Of, func() (sessions []string, unnamed map[string]string, rest map[string]time.Time) {
-			defer part.Read()()
-			unnamed, rest = map[string]string{}, map[string]time.Time{}
-			for _, rec := range part.Records {
-				switch kept := &rec.Session; {
-				case kept.MachineID != machine:
-				case rec.OfOrca():
-					sessions = append(sessions, kept.SessionID)
-				case rec.NamesNoApp():
-					unnamed[kept.SessionID] = kept.Cwd // "" too: nobody knows then that no rule blocks it (devices.UnknownOwners)
-					if kept.Cwd != "" && !rec.OfBot() {
-						rest[kept.SessionID] = rec.ChangedAt
-					}
-				}
-			}
-			return sessions, unnamed, rest
+		d.LearnBotChats(machine, part.Version(), func() ([]string, map[string]string, map[string]time.Time) {
+			return part.BotChats(machine)
 		})
 	}
 	d, ok := devices.(interface{ BlocksAgentFolder(id, folder string) bool })
@@ -395,15 +386,7 @@ func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []pr
 			fromOrca = listed
 		}
 	}
-	defer part.Read()()
-	for _, key := range part.Keys {
-		rec := part.Records[key]
-		session := rec.Session.SessionID
-		if rec.OfBot() || (rec.OfOrca() || rec.NamesNoApp() && fromOrca(session)) && unknown(session, rec.Session.Cwd) {
-			rows = append(rows, archiveread.Row(rec))
-		}
-	}
-	return rows
+	return part.BotRows(fromOrca, unknown)
 }
 
 // ChatName is what a card calls the bot's chat it is in: the chat's own title, "" where the title policy gives the card none,

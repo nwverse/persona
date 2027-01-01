@@ -47,7 +47,7 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 	}
 	pane := created.Pane.String()
 	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
-	n.bindPaneSeen(pane, sidA, time.Now)
+	n.BindPaneSeen(pane, sidA, time.Now)
 	st, _ := recordtest.Get(n.state, sidA)
 	if st.OrcaTerminal == nil || mark.pane != pane {
 		t.Fatalf("new Orca tab has no ownership record: %+v", st.OrcaTerminal)
@@ -114,7 +114,7 @@ func TestOrcaCloseAfterExitVerifiesIdleOriginal(t *testing.T) {
 			case "moved":
 				f.o.Move(f.owner.Handle, "tab_elsewhere", "leaf_elsewhere")
 			case "rebound during check":
-				before = func() error { f.n.bindPaneSeen(f.owner.Pane, sidB, time.Now); return nil }
+				before = func() error { f.n.BindPaneSeen(f.owner.Pane, sidB, time.Now); return nil }
 			case "process changed":
 				before = func() error {
 					f.h.inspectCloseShell = func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool) {
@@ -501,7 +501,7 @@ func TestOrcaNameTabClaimsDelayedTerminalOwner(t *testing.T) {
 	}
 	pane := created.Pane.String()
 	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(t.Context(), h, pane, ""), "codex", cwd, "", "", false)
-	n.bindPaneSeen(pane, sidA, time.Now)
+	n.BindPaneSeen(pane, sidA, time.Now)
 	if st, _ := recordtest.Get(n.state, sidA); st.OrcaTerminal != nil {
 		t.Fatalf("expected no receipt before NameTab, got %+v", st.OrcaTerminal)
 	}

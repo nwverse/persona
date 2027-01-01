@@ -257,7 +257,7 @@ func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {
 				}
 			}
 			restarted := New(Options{Hub: ft.f, Store: func() Store { return ft.st }, Devices: ft.d, Logf: t.Logf})
-			rows, _, err := restarted.archivedSessions(ctx, "mac", nil, 0)
+			rows, _, err := restarted.archives().Sessions(ctx, "mac", nil, 0)
 			if err != nil || len(rows) != 1 || rows[0].ReadOnlyReason != want {
 				t.Fatalf("archived stop reason did not survive restart: %+v %v", rows, err)
 			}

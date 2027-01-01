@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -128,7 +129,7 @@ func TestApprovalResultJournalStopsRetryingDeletedConversation(t *testing.T) {
 	entry := approvaldurable.JournalEntry{ID: "ix_journal_deleted", MachineID: "mac", SessionID: "deleted",
 		Result: "Approval ix_journal_deleted is denied and is no longer pending.", UpdatedAt: time.Now().UTC()}
 	row := deletedConversation{Machine: "mac", ID: "deleted", At: time.Now().UTC()}
-	if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "deleted"): row}); err != nil {
+	if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("mac", "deleted"): row}); err != nil {
 		t.Fatal(err)
 	}
 	putApprovalJournal(t, ft, entry)
@@ -176,7 +177,7 @@ func TestApprovalResultJournalRetainsUncertainOutcomeForDeletedConversation(t *t
 		entry := approvaldurable.JournalEntry{ID: "ix_journal_deleted_uncertain", MachineID: "mac", SessionID: "deleted", Status: "failed",
 			Result: "Approval ix_journal_deleted_uncertain left with an uncertain execution outcome and is no longer pending.", UpdatedAt: time.Now().UTC()}
 		row := deletedConversation{Machine: "mac", ID: "deleted", At: time.Now().UTC()}
-		if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "deleted"): row}); err != nil {
+		if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("mac", "deleted"): row}); err != nil {
 			t.Fatal(err)
 		}
 		putApprovalJournal(t, ft, entry)
@@ -233,7 +234,7 @@ func TestDeletedUncertainResultRetriesFailedGrantRevocation(t *testing.T) {
 		entry := approvaldurable.JournalEntry{ID: "ix_deleted_revocation_retry", MachineID: "mac", SessionID: "deleted", Status: "failed",
 			Result: "Approval ix_deleted_revocation_retry left with an uncertain execution outcome and is no longer pending.", UpdatedAt: time.Now().UTC()}
 		row := deletedConversation{Machine: "mac", ID: "deleted", At: time.Now().UTC()}
-		if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "deleted"): row}); err != nil {
+		if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("mac", "deleted"): row}); err != nil {
 			t.Fatal(err)
 		}
 		if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.st, detachedTestCard(entry.ID), proto.Resolution{}); err != nil {

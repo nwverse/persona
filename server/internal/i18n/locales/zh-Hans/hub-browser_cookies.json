@@ -6,5 +6,6 @@
   "err_no_cookies": "没有要导入的 cookie",
   "err_which_sites": "清除哪些网站？",
   "err_outdated": "这台电脑上的 Persona 太旧，还不会导入 cookie：重新部署它",
-  "err_remote_unsupported": "这台电脑上的 Persona 太旧，还不会管理远端浏览器的 cookie：重新部署它"
+  "err_remote_unsupported": "这台电脑上的 Persona 太旧，还不会管理远端浏览器的 cookie：重新部署它",
+  "err_remote_storage_unsupported": "这台电脑上的 Persona 太旧，还不会管理远端浏览器的浏览器存储：重新部署它"
 }
