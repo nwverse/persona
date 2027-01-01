@@ -310,10 +310,9 @@ func (h *modelsHostST) TaskTierCandidates(ctx context.Context, tier, machine str
 
 // A tier pick with one candidate reads that candidate's cached headroom (#31225), which asks the three below.
 
-// GatewayPool is the root's gatewayPool (gateway_quota_wait.go) with no admission group or managed channel saved, as in
-// every test here: no launcher draws on a gateway's quota pool.
-func (h *modelsHostST) GatewayPool(context.Context, string) (models.GatewayQuotaPool, bool) {
-	return models.GatewayQuotaPool{}, false
+// AdmissionLauncherGroups is the root's admissionLauncherGroups with no admission setting saved: no groups, gate on.
+func (h *modelsHostST) AdmissionLauncherGroups(context.Context) ([]models.LauncherGroup, bool) {
+	return nil, true
 }
 
 // HistoryTimeout is the root's historyTimeout (fleet_ix.go), which its TestMain does not shorten.

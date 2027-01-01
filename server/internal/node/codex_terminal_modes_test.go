@@ -7,13 +7,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 
@@ -34,9 +35,11 @@ import (
 // effort (its rollout's turn_context), with cxModelsCache in its home and an empty box on the screen.
 func cxTerminalNode(t *testing.T, status, version, model, effort string) (*Node, *fakeHerdr, string) {
 	t.Helper()
-	oldWait, oldLook, oldRetry := codexSettingsWait, codexSettingsLook, codexStartingRetry
-	codexSettingsWait, codexSettingsLook, codexStartingRetry = 300*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { codexSettingsWait, codexSettingsLook, codexStartingRetry = oldWait, oldLook, oldRetry })
+	oldWait, oldLook, oldRetry := codexterminal.SettingsWait, codexterminal.SettingsLook, codexterminal.StartingRetry
+	codexterminal.SettingsWait, codexterminal.SettingsLook, codexterminal.StartingRetry = 300*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() {
+		codexterminal.SettingsWait, codexterminal.SettingsLook, codexterminal.StartingRetry = oldWait, oldLook, oldRetry
+	})
 	n, f, path := codexNode(t, status)
 	meta := strings.Replace(cxMeta, `"cli_version":"0.163.0"`, `"cli_version":"`+version+`"`, 1)
 	turn := `{"timestamp":"2026-11-01T13:40:01.000Z","type":"turn_context","payload":{"model":"` + model + `","effort":"` + effort + `"}}`
@@ -190,7 +193,7 @@ func TestCodexTerminalLaunchSettings(t *testing.T) {
 	if err := os.WriteFile(path, []byte(cxToday(strings.Replace(cxMeta, "0.163.0", "0.172.0", 1))+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	home := codexHomeOf(path)
+	home := codexmodel.HomeOf(path)
 	recordtest.Put(n.state, cxID, recordtest.Row{Launcher: "codex", Cwd: t.TempDir()})
 	for file, content := range map[string]string{
 		"config.toml":       "model = 'gpt-a'\nmodel_reasoning_effort = 'high'\nservice_tier = 'fast'\n",
@@ -235,12 +238,12 @@ func TestCodexTerminalLaunchOverride(t *testing.T) {
 	n, _, path := cxTerminalNode(t, proto.StatusIdle, "0.172.0", "", "")
 	withCodexLaunchers(t, map[string][]string{"demo": {"codex", "-m", "gpt-b", "-c", "model_reasoning_effort=max"}})
 	recordtest.Put(n.state, cxID, recordtest.Row{Launcher: "demo", Cwd: t.TempDir(), CodexStartTier: "default"})
-	terminal := codexTerminal{home: codexHomeOf(path)}
-	if got := n.codexTerminalSettingsOf(cxID, terminal, quickMeta{}); got != (codexTerminalSettings{model: "gpt-b", effort: "max", tier: "default"}) {
+	terminal := codexterminal.Terminal{Home: codexmodel.HomeOf(path)}
+	if got := n.terminalModes().TerminalSettingsOf(cxID, terminal, codexterminal.ModeFacts{}); got != (codexterminal.TerminalSettings{Model: "gpt-b", Effort: "max", Tier: "default"}) {
 		t.Fatalf("launcher settings: %+v", got)
 	}
 	recordtest.Put(n.state, cxID, recordtest.Row{Launcher: "demo", Cwd: t.TempDir(), Model: "gpt-a", ModelEffort: "low", CodexStartTier: "priority"})
-	if got := n.codexTerminalSettingsOf(cxID, terminal, quickMeta{}); got != (codexTerminalSettings{model: "gpt-a", effort: "low", tier: "priority"}) {
+	if got := n.terminalModes().TerminalSettingsOf(cxID, terminal, codexterminal.ModeFacts{}); got != (codexterminal.TerminalSettings{Model: "gpt-a", Effort: "low", Tier: "priority"}) {
 		t.Fatalf("explicit launch settings: %+v", got)
 	}
 }
@@ -468,7 +471,7 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 			t.Fatalf("registered as %q", id)
 		}
 		fixtureLoaded(t, n, home, "daemon", cxID, map[string]any{"parentThreadId": "01a19756-0000-7000-8000-0000000000aa"})
-		if _, _, ok := n.codexOnTerminal(cxID); ok {
+		if _, _, ok := n.terminalModes().OnTerminal(cxID); ok {
 			t.Fatal("a subagent counted as on the terminal route")
 		}
 		if err := cxModes(t, n, map[string]any{"effort": "high"}); err == nil {
@@ -480,45 +483,18 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 	})
 }
 
-// Codex's refusals as 0.169 to 0.171 print them, each only when it is new on the screen (one more copy than before
-// counts), at the start of its line and about what was typed.
-// Only Codex's record written after the typing counts, and only with the values typed; a level alone matches whatever
-// model, a model alone whatever level.
-func TestCodexSettingsRecorded(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	earlier := cxSettingsLine("gpt-b", "max") + "\n"
-	if err := os.WriteFile(path, []byte(earlier+cxSettingsLine("gpt-a", "")+"\n"+cxSettingsLine("gpt-a", "low")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	from := int64(len(earlier))
-	for _, c := range []struct {
-		model, effort string
-		want          bool
-	}{
-		{"gpt-a", "low", true}, {"", "low", true}, {"gpt-a", "", true},
-		{"gpt-b", "max", false}, {"", "max", false}, {"gpt-a", "high", false},
-	} {
-		if got := codexSettingsRecorded(path, from, codexTerminalSettings{model: c.model, effort: c.effort}); got != c.want {
-			t.Errorf("%q %q: %v", c.model, c.effort, got)
-		}
-	}
-	if codexSettingsRecorded(filepath.Join(t.TempDir(), "none.jsonl"), 0, codexTerminalSettings{effort: "low"}) {
-		t.Error("a missing rollout recorded a change")
-	}
-}
-
 // resetCodexVersionTestHooks resets the process-lookup and binary-version test seams and cache between tests.
 func resetCodexVersionTestHooks(t *testing.T) {
 	t.Helper()
-	oldExec, oldArgv, oldRun := codexProcessExecPath, codexProcessArgv, codexRunVersion
-	oldTimeout, oldRetry := codexBinaryVersionTimeout, codexBinaryVersionRetry
+	oldExec, oldArgv, oldRun := codexterminal.ProcessExecPath, processArgv, codexterminal.RunVersion
+	oldTimeout, oldRetry := codexterminal.BinaryVersionTimeout, codexterminal.BinaryVersionRetry
 	clearCache := func() {
 		codexdiscovery.ResetBinaryVersionCache()
 	}
 	clearCache()
 	t.Cleanup(func() {
-		codexProcessExecPath, codexProcessArgv, codexRunVersion = oldExec, oldArgv, oldRun
-		codexBinaryVersionTimeout, codexBinaryVersionRetry = oldTimeout, oldRetry
+		codexterminal.ProcessExecPath, processArgv, codexterminal.RunVersion = oldExec, oldArgv, oldRun
+		codexterminal.BinaryVersionTimeout, codexterminal.BinaryVersionRetry = oldTimeout, oldRetry
 		clearCache()
 	})
 }
@@ -560,13 +536,13 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "stub")
 		const pid = 41001
 		setPaneForegroundPIDs(f, pid)
-		codexProcessExecPath = func(p int) string {
+		codexterminal.ProcessExecPath = func(p int) string {
 			if p == pid {
 				return bin
 			}
 			return ""
 		}
-		codexRunVersion = func(_ context.Context, exe string) ([]byte, error) {
+		codexterminal.RunVersion = func(_ context.Context, exe string) ([]byte, error) {
 			if exe != bin {
 				t.Errorf("unexpected exe %q", exe)
 			}
@@ -596,13 +572,13 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "stub")
 		const pid = 41002
 		setPaneForegroundPIDs(f, pid)
-		codexProcessExecPath = func(p int) string {
+		codexterminal.ProcessExecPath = func(p int) string {
 			if p == pid {
 				return bin
 			}
 			return ""
 		}
-		codexRunVersion = func(context.Context, string) ([]byte, error) {
+		codexterminal.RunVersion = func(context.Context, string) ([]byte, error) {
 			return []byte("codex-cli 0.171.0-alpha.13.2\n"), nil
 		}
 		s := paneRow(t, n, cxID)
@@ -617,13 +593,13 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "stub")
 		const pid = 41003
 		setPaneForegroundPIDs(f, pid)
-		codexProcessExecPath = func(p int) string {
+		codexterminal.ProcessExecPath = func(p int) string {
 			if p == pid {
 				return bin
 			}
 			return ""
 		}
-		codexRunVersion = func(context.Context, string) ([]byte, error) {
+		codexterminal.RunVersion = func(context.Context, string) ([]byte, error) {
 			return []byte("codex-cli 0.168.2\n"), nil
 		}
 		s := paneRow(t, n, cxID)
@@ -659,13 +635,13 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 				bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "stub")
 				const pid = 41004
 				setPaneForegroundPIDs(f, pid)
-				codexProcessExecPath = func(p int) string {
+				codexterminal.ProcessExecPath = func(p int) string {
 					if p == pid {
 						return bin
 					}
 					return ""
 				}
-				codexRunVersion = func(context.Context, string) ([]byte, error) {
+				codexterminal.RunVersion = func(context.Context, string) ([]byte, error) {
 					return []byte(tc.runOut), tc.runErr
 				}
 				s := paneRow(t, n, cxID)
@@ -685,9 +661,9 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		resetCodexVersionTestHooks(t)
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
 		setPaneForegroundPIDs(f, 41005)
-		codexProcessExecPath = func(int) string { return "" } // another user or remote pane
+		codexterminal.ProcessExecPath = func(int) string { return "" } // another user or remote pane
 		called := false
-		codexRunVersion = func(context.Context, string) ([]byte, error) {
+		codexterminal.RunVersion = func(context.Context, string) ([]byte, error) {
 			called = true
 			return nil, nil
 		}
@@ -708,13 +684,13 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		a := n.panes.View().Agent(cxID)
 		a.ForegroundPID = pid
 		seedLiveAgent(n, cxID, a)
-		codexProcessExecPath = func(p int) string {
+		codexterminal.ProcessExecPath = func(p int) string {
 			if p == pid {
 				return bin
 			}
 			return ""
 		}
-		codexRunVersion = func(context.Context, string) ([]byte, error) {
+		codexterminal.RunVersion = func(context.Context, string) ([]byte, error) {
 			return []byte("codex-cli 0.170.0\n"), nil
 		}
 		s := paneRow(t, n, cxID)
@@ -736,7 +712,7 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		helperBin := writeFakeCodexBin(t, filepath.Join(dir, "codex-mcp-server"), "stub")
 		codexBin := writeFakeCodexBin(t, filepath.Join(dir, "codex"), "stub")
 		setPaneForegroundPIDs(f, 41010, 41011, 41012)
-		codexProcessExecPath = func(p int) string {
+		codexterminal.ProcessExecPath = func(p int) string {
 			switch p {
 			case 41010:
 				return zshBin
@@ -748,7 +724,7 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 			return ""
 		}
 		var ran []string
-		codexRunVersion = func(_ context.Context, exe string) ([]byte, error) {
+		codexterminal.RunVersion = func(_ context.Context, exe string) ([]byte, error) {
 			ran = append(ran, exe)
 			return []byte("codex-cli 0.169.1\n"), nil
 		}
@@ -768,19 +744,19 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		nodeBin := writeFakeCodexBin(t, filepath.Join(dir, "node"), "stub")
 		script := writeFakeCodexBin(t, filepath.Join(dir, "codex.js"), "#!/usr/bin/env node\n")
 		setPaneForegroundPIDs(f, 41020)
-		codexProcessExecPath = func(p int) string {
+		codexterminal.ProcessExecPath = func(p int) string {
 			if p == 41020 {
 				return nodeBin
 			}
 			return ""
 		}
-		codexProcessArgv = func(p int) ([]string, error) {
+		processArgv = func(p int) ([]string, error) {
 			if p == 41020 {
 				return []string{nodeBin, "--no-warnings", script, "resume"}, nil
 			}
 			return nil, errors.New("unknown pid")
 		}
-		codexRunVersion = func(_ context.Context, exe string) ([]byte, error) {
+		codexterminal.RunVersion = func(_ context.Context, exe string) ([]byte, error) {
 			if exe != script {
 				t.Fatalf("ran --version on %q, want %q", exe, script)
 			}
@@ -796,182 +772,8 @@ func TestCodexTerminalRunningVersion(t *testing.T) {
 		resetCodexVersionTestHooks(t)
 		n, _, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
 		n.hosts = nil
-		if _, why, ok := n.codexOnTerminal(cxID); !ok || why != nil {
+		if _, why, ok := n.terminalModes().OnTerminal(cxID); !ok || why != nil {
 			t.Fatalf("codexOnTerminal with nil hosts: why=%v ok=%v", why, ok)
-		}
-	})
-}
-
-// codexBinaryVersion caches `<exe> --version` by (path, mtime, size, inode), invalidates on mtime change or atomic
-// replacement, keeps separate paths independent, throttles failed probes without poisoning cancelled callers, and
-// executes a real binary end-to-end on Unix.
-func TestCodexVersionCache(t *testing.T) {
-	t.Run("caches by path and invalidates on mtime change with identical file size", func(t *testing.T) {
-		resetCodexVersionTestHooks(t)
-		bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "12345678")
-		var runs atomic.Int32
-		ver := "codex-cli 0.168.0\n"
-		codexRunVersion = func(context.Context, string) ([]byte, error) {
-			runs.Add(1)
-			return []byte(ver), nil
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.168.0" {
-			t.Fatalf("first read = %q, want 0.168.0", got)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.168.0" {
-			t.Fatalf("cached read = %q, want 0.168.0", got)
-		}
-		if runs.Load() != 1 {
-			t.Fatalf("ran --version %d times on unchanged file, want 1", runs.Load())
-		}
-		// Bump mtime while keeping size and inode identical.
-		ver = "codex-cli 0.169.0\n"
-		next := time.Now().Add(5 * time.Second)
-		if err := os.Chtimes(bin, next, next); err != nil {
-			t.Fatal(err)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.169.0" {
-			t.Fatalf("after mtime change = %q, want 0.169.0", got)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.169.0" {
-			t.Fatalf("re-cached read = %q, want 0.169.0", got)
-		}
-		if runs.Load() != 2 {
-			t.Fatalf("ran --version %d times after mtime change, want 2", runs.Load())
-		}
-	})
-
-	t.Run("invalidates on atomic replacement and caches distinct paths independently", func(t *testing.T) {
-		resetCodexVersionTestHooks(t)
-		dir := t.TempDir()
-		binA := writeFakeCodexBin(t, filepath.Join(dir, "a", "codex"), "same-len")
-		binB := writeFakeCodexBin(t, filepath.Join(dir, "b", "codex"), "same-len")
-		stamp := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-		if err := os.Chtimes(binA, stamp, stamp); err != nil {
-			t.Fatal(err)
-		}
-		versions := map[string]string{binA: "codex-cli 0.168.1\n", binB: "codex-cli 0.170.0\n"}
-		var runs atomic.Int32
-		codexRunVersion = func(_ context.Context, exe string) ([]byte, error) {
-			runs.Add(1)
-			return []byte(versions[exe]), nil
-		}
-		if got := codexBinaryVersion(context.Background(), binA); got != "0.168.1" {
-			t.Fatalf("binA = %q", got)
-		}
-		if got := codexBinaryVersion(context.Background(), binB); got != "0.170.0" {
-			t.Fatalf("binB = %q", got)
-		}
-		if got := codexBinaryVersion(context.Background(), binA); got != "0.168.1" {
-			t.Fatalf("binA second read = %q", got)
-		}
-		if got := codexBinaryVersion(context.Background(), binB); got != "0.170.0" {
-			t.Fatalf("binB second read = %q", got)
-		}
-		if runs.Load() != 2 {
-			t.Fatalf("two distinct binaries thrashed cache: %d runs, want 2", runs.Load())
-		}
-		// Atomically replace binA with a new file carrying the exact same size and mtime.
-		tmp := writeFakeCodexBin(t, filepath.Join(dir, "a", "codex.new"), "same-len")
-		if err := os.Chtimes(tmp, stamp, stamp); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(tmp, binA); err != nil {
-			t.Fatal(err)
-		}
-		versions[binA] = "codex-cli 0.171.0\n"
-		if got := codexBinaryVersion(context.Background(), binA); got != "0.171.0" {
-			t.Fatalf("after atomic replace = %q, want 0.171.0", got)
-		}
-		if runs.Load() != 3 {
-			t.Fatalf("runs = %d, want 3", runs.Load())
-		}
-	})
-
-	t.Run("failed run backs off until mtime change or retry window, cancelled ctx not cached", func(t *testing.T) {
-		resetCodexVersionTestHooks(t)
-		codexBinaryVersionRetry = time.Minute
-		bin := writeFakeCodexBin(t, filepath.Join(t.TempDir(), "codex"), "stub")
-		var runs atomic.Int32
-		fail := true
-		codexRunVersion = func(ctx context.Context, _ string) ([]byte, error) {
-			runs.Add(1)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if fail {
-				return nil, errors.New("exit status 1")
-			}
-			return []byte("codex-cli 0.169.5\n"), nil
-		}
-		cancelled, cancel := context.WithCancel(context.Background())
-		cancel()
-		if got := codexBinaryVersion(cancelled, bin); got != "" {
-			t.Fatalf("cancelled ctx returned %q", got)
-		}
-		if runs.Load() != 0 {
-			t.Fatalf("pre-cancelled ctx ran --version %d times", runs.Load())
-		}
-		// First real failure caches backoff so repeated list refreshes do not respawn failing binary.
-		if got := codexBinaryVersion(context.Background(), bin); got != "" {
-			t.Fatalf("failing binary returned %q", got)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "" {
-			t.Fatalf("backed-off binary returned %q", got)
-		}
-		if runs.Load() != 1 {
-			t.Fatalf("failing binary ran %d times during backoff, want 1", runs.Load())
-		}
-		// Updating the binary's mtime immediately bypasses backoff and reads the fixed binary.
-		fail = false
-		next := time.Now().Add(10 * time.Second)
-		if err := os.Chtimes(bin, next, next); err != nil {
-			t.Fatal(err)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.169.5" {
-			t.Fatalf("fixed binary after mtime bump = %q, want 0.169.5", got)
-		}
-		if runs.Load() != 2 {
-			t.Fatalf("runs = %d, want 2", runs.Load())
-		}
-	})
-
-	t.Run("real executable script end-to-end with mtime invalidation and timeout fallback", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("uses POSIX shell script as fake codex binary")
-		}
-		resetCodexVersionTestHooks(t)
-		dir := t.TempDir()
-		logPath := filepath.Join(dir, "runs")
-		bin := filepath.Join(dir, "codex")
-		writeFakeCodexBin(t, bin, "#!/bin/sh\necho x >> "+logPath+"\necho 'codex-cli 0.168.9'\n")
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.168.9" {
-			t.Fatalf("real script first read = %q, want 0.168.9", got)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.168.9" {
-			t.Fatalf("real script cached read = %q, want 0.168.9", got)
-		}
-		b, err := os.ReadFile(logPath)
-		if err != nil || strings.Count(string(b), "x") != 1 {
-			t.Fatalf("real script ran %d times, want 1", strings.Count(string(b), "x"))
-		}
-		writeFakeCodexBin(t, bin, "#!/bin/sh\necho x >> "+logPath+"\necho 'codex-cli 0.169.1'\n")
-		next := time.Now().Add(5 * time.Second)
-		if err := os.Chtimes(bin, next, next); err != nil {
-			t.Fatal(err)
-		}
-		if got := codexBinaryVersion(context.Background(), bin); got != "0.169.1" {
-			t.Fatalf("real script upgraded read = %q, want 0.169.1", got)
-		}
-		b, err = os.ReadFile(logPath)
-		if err != nil || strings.Count(string(b), "x") != 2 {
-			t.Fatalf("real script ran %d times after upgrade, want 2", strings.Count(string(b), "x"))
-		}
-		// Hanging binary times out cleanly and returns "" (triggering rollout fallback).
-		codexBinaryVersionTimeout = 100 * time.Millisecond
-		hang := writeFakeCodexBin(t, filepath.Join(dir, "codex-hang"), "#!/bin/sh\nsleep 5\n")
-		if got := codexBinaryVersion(context.Background(), hang); got != "" {
-			t.Fatalf("hanging binary returned %q, want empty", got)
 		}
 	})
 }

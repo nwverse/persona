@@ -65,10 +65,10 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 		classify := card && codexask.LiveApprovalPane(a)
 		var checkpoint uint64
 		if classify {
-			checkpoint = n.cx.childApprovalCheckpoint()
+			checkpoint = n.questionBook.ChildApprovalCheckpoint()
 		}
 		text, err := n.dialogRead(card)(ctx, a.PaneID)
-		owned := err == nil && classify && n.codexOwnsApprovalScreen(id, a, n.codexApprovalCardView(ctx, a.PaneID, text), checkpoint)
+		owned := err == nil && classify && n.codexQuestions().OwnsApprovalScreen(id, a, n.codexQuestions().ApprovalCardView(ctx, a.PaneID, text), checkpoint)
 		return text, a.AgentStatus, owned, err
 	}
 	text, err := n.readPane(ctx, a.PaneID, source, lines)

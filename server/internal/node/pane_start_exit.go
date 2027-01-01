@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
@@ -147,7 +149,7 @@ func startupErrorLine(text string, prefixes ...string) string {
 }
 
 func (n *Node) codexStartupFailure(ctx context.Context, pane, text string, exit []*paneStartExit) error {
-	if i := strings.LastIndex(text, codexStartError); i >= 0 {
+	if i := strings.LastIndex(text, codexstart.StartErrorPrefix); i >= 0 {
 		reason, _, _ := strings.Cut(text[i:], "\n")
 		return errors.New(strings.TrimSpace(reason))
 	}

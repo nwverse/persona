@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 
@@ -63,7 +66,7 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 	file := got()
 	args := strings.Join(file.Argv, " ")
 	if file.Prompt != "Continue the assigned task" || !strings.Contains(args, "resume "+startThread) ||
-		!strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") {
+		!strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") {
 		t.Fatalf("resume lost identity, prompt or launch constraints: %+v", file)
 	}
 }
@@ -102,7 +105,7 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			f.reset()
 			got := resumeFile(f, cwd)
 			f.after(func(c herdrCall) {
-				if c.Method == "tab.create" && codexArchived(home, n.codexPath(startThread)) {
+				if c.Method == "tab.create" && codexArchived(home, n.identityReader().Path(startThread)) {
 					t.Error("opened Codex while still archived: its confirmation would block the prompt")
 				}
 			})
@@ -139,7 +142,7 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			file := got()
 			args := strings.Join(file.Argv, " ")
 			if file.Prompt != "Continue the assigned task" || !strings.Contains(args, "resume "+startThread) ||
-				!strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") ||
+				!strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || !strings.Contains(args, "--model gpt-7") ||
 				strings.Contains(args, "--dangerously-bypass") {
 				t.Fatalf("resume lost its prompt, identity or original constraints: %+v", file)
 			}
@@ -222,7 +225,7 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 
 	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return []codexdiscovery.Process{{PID: os.Getpid()}}, true })
 
-	held, err := os.Open(n.codexPath(startThread))
+	held, err := os.Open(n.identityReader().Path(startThread))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +234,7 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 	_, err = request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "resume_automatic": true, "prompt": "Continue",
 	})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("resumed a thread held open: %v", err)
 	}
 	if len(command.runs) != 0 || !archiveIn(t, n.codexHome(), startThread) {
@@ -249,7 +252,7 @@ func TestArchivedCodexResumableWithStaleCachedPath(t *testing.T) {
 	listSessions(t, n) // caches the pre-archive sessions/... path in n.codexPool
 	home := canonicalCodexHome(n.codexHome(), n.home)
 	moveCodexRollout(t, home, startThread, true)
-	if !n.codexResumableIn(t.Context(), startThread, nil) {
+	if !n.handoff().Resumable(t.Context(), startThread, n.inspectList(nil)) {
 		t.Fatal("codexResumable returned false after rollout moved to archived_sessions")
 	}
 	command := stubCodexArchiveCommand(t)
@@ -287,7 +290,7 @@ func TestCodexResumePaneFailureReturnsCodexResumeRefusal(t *testing.T) {
 	_, err := request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "launcher": "cx",
 	})
-	if code, _ := refusalOf(t, err); code != codexResumeRefused {
+	if code, _ := refusalOf(t, err); code != codexhandoff.ResumeRefused {
 		t.Fatalf("want codex_resume refusal, got %v", err)
 	}
 	if time.Since(began) > 5*time.Second {

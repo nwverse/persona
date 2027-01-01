@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestSQLHandleZeroAndNilFailClosed(t *testing.T) {
@@ -319,5 +320,127 @@ func TestFencedWriteTxPreservesUnleasedObserveAndEnforceSemantics(t *testing.T) 
 	}
 	if ran || d1.WriterFenceStats().EnforcedStaleTotal != 1 {
 		t.Fatalf("enforce mode ran=%v enforced=%d, want false / 1", ran, d1.WriterFenceStats().EnforcedStaleTotal)
+	}
+}
+
+type stubSavepointTx struct {
+	pgx.Tx
+	subBegins   int
+	subCommits  int
+	subRollback int
+}
+
+func (t *stubSavepointTx) Begin(context.Context) (pgx.Tx, error) {
+	t.subBegins++
+	return &stubSubTx{parent: t}, nil
+}
+
+type stubSubTx struct {
+	pgx.Tx
+	parent *stubSavepointTx
+	closed bool
+}
+
+func (s *stubSubTx) Commit(context.Context) error {
+	if s.closed {
+		return pgx.ErrTxClosed
+	}
+	s.closed = true
+	s.parent.subCommits++
+	return nil
+}
+
+func (s *stubSubTx) Rollback(context.Context) error {
+	if s.closed {
+		return pgx.ErrTxClosed
+	}
+	s.closed = true
+	s.parent.subRollback++
+	return nil
+}
+
+type stubWriteBatchesExecutor struct {
+	Executor
+	txCalls int
+	txErr   error
+	tx      *stubSavepointTx
+}
+
+func (s *stubWriteBatchesExecutor) Transaction(_ context.Context, fn func(pgx.Tx) error) error {
+	s.txCalls++
+	if s.txErr != nil {
+		return s.txErr
+	}
+	return fn(s.tx)
+}
+
+func TestWriteBatchesFailClosedAndNonHandleExecutor(t *testing.T) {
+	ctx := context.Background()
+
+	// n == 0 succeeds without touching the executor.
+	if rejected, err := WriteBatches(ctx, nil, 0, func(pgx.Tx, int, int) error {
+		t.Fatal("callback invoked when n == 0")
+		return nil
+	}); err != nil || rejected != nil {
+		t.Fatalf("WriteBatches(n=0) = (%v, %v), want (nil, nil)", rejected, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			rejected, err := WriteBatches(ctx, tc.exec, 2, func(pgx.Tx, int, int) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, ErrNilExecutor) || rejected != nil {
+				t.Fatalf("WriteBatches() = (%v, %v), want (nil, ErrNilExecutor)", rejected, err)
+			}
+			if called {
+				t.Fatal("callback invoked on nil/detached executor")
+			}
+		})
+	}
+
+	// Non-handle Executor: happy path runs one transaction across [0, n).
+	spTx := &stubSavepointTx{}
+	stub := &stubWriteBatchesExecutor{tx: spTx}
+	var ranges [][2]int
+	rejected, err := WriteBatches(ctx, stub, 3, func(_ pgx.Tx, start, end int) error {
+		ranges = append(ranges, [2]int{start, end})
+		return nil
+	})
+	if err != nil || rejected != nil || stub.txCalls != 1 || len(ranges) != 1 || ranges[0] != [2]int{0, 3} {
+		t.Fatalf("happy path: rejected=%v err=%v txCalls=%d ranges=%v", rejected, err, stub.txCalls, ranges)
+	}
+
+	// Non-handle Executor: a PG 22xxx rejection retries per item under savepoints.
+	spTx = &stubSavepointTx{}
+	stub = &stubWriteBatchesExecutor{tx: spTx}
+	rowReject := &pgconn.PgError{Code: "22008", Message: "timestamp out of range"}
+	rejected, err = WriteBatches(ctx, stub, 3, func(_ pgx.Tx, start, end int) error {
+		if start == 0 && end == 3 {
+			return rowReject
+		}
+		if start == 1 {
+			return rowReject
+		}
+		return nil
+	})
+	if err != nil || len(rejected) != 3 || rejected[0] != nil || !errors.Is(rejected[1], rowReject) || rejected[2] != nil {
+		t.Fatalf("savepoint retry: rejected=%v err=%v", rejected, err)
+	}
+	if stub.txCalls != 2 || spTx.subBegins != 3 || spTx.subCommits != 2 || spTx.subRollback != 1 {
+		t.Fatalf("savepoint counts: txCalls=%d begins=%d commits=%d rollbacks=%d",
+			stub.txCalls, spTx.subBegins, spTx.subCommits, spTx.subRollback)
 	}
 }

@@ -49,14 +49,14 @@ func (n *Node) traexPathIn(id string, pass *rolloutRound) string {
 			return p
 		}
 	}
-	return rolloutPathIn(n.traexHome(), id, pass)
+	return codexhistory.RolloutPathIn(n.traexHome(), id, pass.reads())
 }
 
 func (n *Node) traexTitle(id string) string {
 	if t, ok := n.traexThread(id); ok && t.Title != "" {
 		return t.Title
 	}
-	return threadTitle(n.traexHome(), id)
+	return codexhistory.ThreadTitle(n.traexHome(), id)
 }
 
 var traexCache = struct {
@@ -84,10 +84,10 @@ func (n *Node) traexOwnerDeps() traex.OwnerDeps {
 		Home:        home,
 		Alive:       alive,
 		ProcessArgv: func(pid int) ([]string, error) { return processArgv(pid) },
-		RolloutPath: rolloutPath,
+		RolloutPath: codexhistory.RolloutPath,
 		MetaOf: func(h, p string) traex.Meta {
-			m := metaOf(h, p)
-			return traex.Meta{Root: m.root, Cwd: m.cwd, Sub: m.sub}
+			m := codexhistory.MetaOf(h, p)
+			return traex.Meta{Root: m.Root, Cwd: m.Cwd, Sub: m.Sub}
 		},
 		Paginated: codexhistory.HistoryDBPath(home, codexNumberedDBGlob) != "",
 	}
@@ -161,7 +161,7 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 		},
 		func(name string) bool { return shellProgram(name) || windowsPowerShellProgram(name) },
 		func(home, id string) string {
-			return metaOf(home, rolloutPath(home, id)).cwd
+			return codexhistory.MetaOf(home, codexhistory.RolloutPath(home, id)).Cwd
 		},
 		n.traexStatus,
 	)

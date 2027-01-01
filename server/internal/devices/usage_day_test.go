@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -97,14 +97,14 @@ func TestUsageDayFromMemory(t *testing.T) {
 // usageDayStore keeps the history: it answers UsageDirSpans with spans and records what it was asked.
 type usageDayStore struct {
 	*usageMemStore
-	spans  []db.UsageDirSpan
+	spans  []usagestore.UsageDirSpan
 	bounds []time.Time
 	detail bool
 	dirs   []string
 }
 
-func (s *usageDayStore) UsageDirs(context.Context) ([]db.UsageDirRow, error) { return nil, nil }
-func (s *usageDayStore) UsageDirSpans(_ context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, error) {
+func (s *usageDayStore) UsageDirs(context.Context) ([]usagestore.UsageDirRow, error) { return nil, nil }
+func (s *usageDayStore) UsageDirSpans(_ context.Context, bounds []time.Time, detail bool, dirs []string) ([]usagestore.UsageDirSpan, error) {
 	s.bounds, s.detail, s.dirs = bounds, detail, dirs
 	return s.spans, nil
 }
@@ -119,7 +119,7 @@ func TestUsageDayFromStore(t *testing.T) {
 	st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
 	d := newTestDevices(t)
 	d.opts.Store, d.opts.Location = st, func() *time.Location { return ny }
-	st.spans = []db.UsageDirSpan{
+	st.spans = []usagestore.UsageDirSpan{
 		{Span: 0, Machine: "a", Dir: "~/x", Model: "opus", Output: 7, Requests: 1},
 		{Span: 0, Machine: "b", Dir: "~/y", Model: "opus", CacheRead: 3},
 		{Span: 0, Machine: "b", Dir: "~/y", Model: "", Input: 2},
@@ -204,7 +204,7 @@ func TestUsageDayMidnightDST(t *testing.T) {
 			}
 
 			st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
-			st.spans = []db.UsageDirSpan{{Span: 0, Machine: "a", Dir: "~/p", Model: "opus", Output: 42, Requests: 1}}
+			st.spans = []usagestore.UsageDirSpan{{Span: 0, Machine: "a", Dir: "~/p", Model: "opus", Output: 42, Requests: 1}}
 			d := newTestDevices(t)
 			d.opts.Store, d.opts.Location = st, func() *time.Location { return santiago }
 
@@ -302,7 +302,7 @@ func TestUsageDayMidnightDST(t *testing.T) {
 				t.Fatalf("usageDayCalendar(%q) = (%s, %v), want (2011-12-30, true)", in, cal.Format(time.DateOnly), ok)
 			}
 			st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
-			st.spans = []db.UsageDirSpan{{Span: 0, Machine: "a", Dir: "~/p", Model: "opus", Output: 99, Requests: 1}}
+			st.spans = []usagestore.UsageDirSpan{{Span: 0, Machine: "a", Dir: "~/p", Model: "opus", Output: 99, Requests: 1}}
 			d := newTestDevices(t)
 			d.opts.Store, d.opts.Location = st, func() *time.Location { return apia }
 			out, err := d.usageDayFor(context.Background(), cal, apia)
