@@ -771,3 +771,62 @@ func TestRepairFollowUpProbeAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeAdmissionFailsClosedAndPreservesSource(t *testing.T) {
+	// Unreadable active references fail closed even when a partial map names the account.
+	target := healthTarget{channel: proto.NativeChannel("claude"), channelKind: proto.ChannelNative, launcher: "claude", runtime: "claude"}
+	if nativeAccountAdmittedWith("l4", "claude", target, proto.Launcher{Name: "claude"},
+		map[string][]string{"claude": {"model_config:assistant"}}, false, discoveredOptInStore{}, false) {
+		t.Fatal("unreadable active references admitted a native account")
+	}
+	if nativeAccountAdmittedWith("l4", "claude", target, proto.Launcher{Name: "claude"},
+		map[string][]string{"claude": {"model_config:assistant"}}, true, discoveredOptInStore{}, false) != true {
+		t.Fatal("readable active reference did not admit native account")
+	}
+
+	// healthReferences must use the configured default launcher, never a manufactured claude fallback.
+	c, h := newRoleLaunchComponent(t)
+	h.settings = NewSettingsView("box", "main", "box", "codex", "", nil, true)
+	refs, _ := c.healthReferences(t.Context())
+	if !slices.Contains(refs["codex"], "assistant.default") || len(refs["claude"]) != 0 {
+		t.Fatalf("healthReferences default = codex:%v claude:%v, want configured codex only", refs["codex"], refs["claude"])
+	}
+
+	// Unreadable settings store fails closed for native admission.
+	base := newHealthCleanupHost(t)
+	unread := &unreadHost{healthCleanupHost: base, unread: "model_config.", prefixes: true}
+	uc := New(unread)
+	if uc.nativeAccountProbeAdmitted(t.Context(), "box", "claude", target, proto.Launcher{Name: "claude"}) {
+		t.Fatal("unreadable store admitted native account")
+	}
+
+	// Source-qualified runtime opt-in matches on on-demand, stored-record and repair paths
+	// even when the caller passes a source-less launcher.
+	s, _ := launcherHealthHub(t)
+	ctx := t.Context()
+	s.models.ZshrcMu.Lock()
+	s.models.Zshrc = map[string][]proto.Launcher{"l4": {{Name: "agy", Source: "runtime-agy", Agent: "agy"}}}
+	s.models.ZshrcMu.Unlock()
+	if err := s.PutSetting(ctx, discoveredOptInKey, discoveredOptInStore{
+		Version: discoveredOptInVersion, Initialized: true,
+		Enabled: []discoveredOptInEntry{{
+			Key:     discoveredEntryKey(proto.DiscoveredSourceRuntimeSocket, "runtime-agy", "agy"),
+			Machine: "l4", Source: "runtime-agy", Launcher: "agy", Enabled: true,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agyTarget := s.ResolveHealthTarget(ctx, "l4", "agy")
+	if !s.nativeAccountProbeAdmitted(ctx, "l4", "agy", agyTarget, proto.Launcher{Name: "agy"}) {
+		t.Fatal("source-qualified opt-in was not honored on on-demand admission")
+	}
+	if !s.repairFollowUpProbeAllowed(ctx, "l4", "agy", HealthConfig{on: true}) {
+		t.Fatal("source-qualified opt-in was not honored on repair follow-up admission")
+	}
+	rec := LauncherHealth{Machine: "l4", Launcher: "agy", Channel: "native:agy", ChannelKind: proto.ChannelNative, Agent: "agy"}
+	refs, refsKnown := s.healthReferences(ctx)
+	optIn, optInKnown := s.discoveredOptInKnown(ctx)
+	if !s.nativeAccountRecordAdmitted(ctx, "l4", rec, refs, refsKnown, optIn, optInKnown) {
+		t.Fatal("source-qualified opt-in was not honored on stored-record admission")
+	}
+}

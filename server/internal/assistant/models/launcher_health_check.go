@@ -596,7 +596,7 @@ func (c *Component) HealthRound(ctx context.Context, wait bool) time.Duration {
 					continue
 				}
 				native := nativeSubscriptionRecord(*r)
-				admitted := nativeAccountRecordAdmitted(ctx, d.ID, *r, refs, refsKnown, optIn, optInKnown)
+				admitted := c.nativeAccountRecordAdmitted(ctx, d.ID, *r, refs, refsKnown, optIn, optInKnown)
 				if r.automaticRecoveryDue(round, cfg.Interval, false, native, admitted, authOnly) {
 					check = true
 					break
@@ -1886,7 +1886,7 @@ func nativeAccountAdmittedWith(machine, name string, target healthTarget, l prot
 	if rt, ok := proto.NativeChannelRuntime(target.channel); ok && rt != "" {
 		names = append(names, rt)
 	}
-	if nativeAccountReferenced(refs, names...) {
+	if refsKnown && nativeAccountReferenced(refs, names...) {
 		return true
 	}
 	if optInKnown {
@@ -1900,11 +1900,53 @@ func nativeAccountAdmittedWith(machine, name string, target healthTarget, l prot
 	return false
 }
 
+// launcherForAdmission fills the launcher's discovered source and agent from
+// the cached machine inventory so source-qualified opt-ins match on every
+// admission path, not only background rounds.
+func (c *Component) launcherForAdmission(ctx context.Context, machine, name string, l proto.Launcher) proto.Launcher {
+	if l.Name == "" {
+		l.Name = name
+	}
+	if strings.TrimSpace(l.Source) != "" {
+		return l
+	}
+	machines := make([]string, 0, 2)
+	if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
+		machines = append(machines, canon)
+	}
+	machines = append(machines, machine)
+	for _, m := range machines {
+		var res MachineLauncherListing
+		if c.models.LauncherLists.Peek(m, "", c.DeviceConnectedAt(m), &res) {
+			for _, env := range res.Launchers {
+				item := proto.Launcher(env)
+				if item.Name == name {
+					if item.Agent == "" {
+						item.Agent = l.Agent
+					}
+					return item
+				}
+			}
+		}
+	}
+	if seen, _ := c.ZshrcLaunchersLastSeen(ctx); len(seen) > 0 {
+		for _, m := range machines {
+			if item, ok := launcherInSnapshot(seen, m, name); ok {
+				if item.Agent == "" {
+					item.Agent = l.Agent
+				}
+				return item
+			}
+		}
+	}
+	return l
+}
+
 // healthReferences augments the active configuration references with the
 // assistant's default launcher, which the assistant itself runs with no pick.
 func (c *Component) healthReferences(ctx context.Context) (map[string][]string, bool) {
 	refs, known := c.discoveredReferencesKnown(ctx)
-	if d := strings.TrimSpace(c.StartLauncher(ctx, "")); d != "" {
+	if d := strings.TrimSpace(c.assistantDefaultLauncher(ctx)); d != "" {
 		if !slices.Contains(refs[d], "assistant.default") {
 			refs[d] = append(refs[d], "assistant.default")
 			sort.Strings(refs[d])
@@ -1937,13 +1979,14 @@ func (c *Component) nativeAccountProbeAdmitted(ctx context.Context, machine, nam
 	if !nativeSubscriptionTarget(name, target) {
 		return true
 	}
+	l = c.launcherForAdmission(ctx, machine, name, l)
 	refs, refsKnown := c.healthReferences(ctx)
 	optIn, optInKnown := c.discoveredOptInKnown(ctx)
 	return nativeAccountAdmittedWith(machine, name, target, l, refs, refsKnown, optIn, optInKnown)
 }
 
 // nativeAccountRecordAdmitted is nativeAccountProbeAdmitted for a stored record.
-func nativeAccountRecordAdmitted(ctx context.Context, machine string, r LauncherHealth, refs map[string][]string, refsKnown bool, optIn discoveredOptInStore, optInKnown bool) bool {
+func (c *Component) nativeAccountRecordAdmitted(ctx context.Context, machine string, r LauncherHealth, refs map[string][]string, refsKnown bool, optIn discoveredOptInStore, optInKnown bool) bool {
 	if !nativeSubscriptionRecord(r) {
 		return true
 	}
@@ -1953,7 +1996,7 @@ func nativeAccountRecordAdmitted(ctx context.Context, machine string, r Launcher
 			name = rt
 		}
 	}
-	l := proto.Launcher{Name: name, Agent: r.Agent}
+	l := c.launcherForAdmission(ctx, machine, name, proto.Launcher{Name: name, Agent: r.Agent})
 	target := healthTarget{channel: r.Channel, channelKind: r.ChannelKind, launcher: name, runtime: r.Agent}
 	return nativeAccountAdmittedWith(machine, name, target, l, refs, refsKnown, optIn, optInKnown)
 }

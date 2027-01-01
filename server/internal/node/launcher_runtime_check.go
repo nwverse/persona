@@ -46,6 +46,9 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return proto.LauncherCheck{Error: planErr.Error()}
 	}
 	agent := string(plan.Adapter.Family)
+	if o.authOnly {
+		return n.launcherConfig().RunAuthOnly(ctx, name, agent, n.claudeAuthStatus, n.codexLoginStatus)
+	}
 	id, profile := strings.CutPrefix(name, agyProfilePrefix)
 	if profile {
 		if _, err := n.agyChannelFor(ctx, name); err != nil {
@@ -54,9 +57,6 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		if _, signedIn, err := readAgyProfileSignIn(n.home, id); err != nil || !signedIn {
 			return proto.LauncherCheck{Agent: agyAgent, NotLoggedIn: true, Error: "not logged in"}
 		}
-	}
-	if o.authOnly {
-		return n.launcherConfig().RunAuthOnly(ctx, name, agent, n.claudeAuthStatus, n.codexLoginStatus)
 	}
 	if launchers.ModelRunPurpose(ctx) {
 		invoker, _ := n.modelInvoker(agent)
