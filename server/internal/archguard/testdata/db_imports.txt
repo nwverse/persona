@@ -1,0 +1,36 @@
+# Repository-internal packages imported by non-test Go files of server/internal/db.
+# This list only loses lines: new domain stores belong in their own bounded-context package over
+# db.Executor / db.NewExecutor(d) instead of pulling more business or *wire packages into internal/db.
+# Lower with: python3 scripts/ci/lower_baselines.py --only db-imports
+# See server/internal/archguard/db_root_test.go and docs/server/architecture.md "Database store boundary".
+github.com/nwverse/persona/sdk/go/wire
+internal/assistantwire
+internal/bgjobwire
+internal/capabilitywire
+internal/captureswire
+internal/connectorwire
+internal/conversationlog/logread
+internal/conversationlog/logwire
+internal/db/settingmap
+internal/db/todohistory
+internal/db/workspace
+internal/devicewire
+internal/extension
+internal/extwire
+internal/kbwire
+internal/larkmeetingwire
+internal/larksyncwire
+internal/lazyre
+internal/mailwire
+internal/meetingwire
+internal/modapi
+internal/nodegraphwire
+internal/proto
+internal/repositorywire
+internal/rpc
+internal/telemetry
+internal/textfmt
+internal/transcript
+internal/usagemeter
+internal/wireids
+internal/workspaceboard

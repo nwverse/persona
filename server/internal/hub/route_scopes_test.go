@@ -23,9 +23,9 @@ import (
 // extwire.Routes (internal/extmgr: an extension's token is judged by their patterns there, extensions.authorize).
 func routePatterns(t *testing.T) []string {
 	seen := map[string]bool{}
-	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes, #16357); sourcesubs (#44694), textlookup and peoplelookup (#51808) are mounted from extmgr child packages.
+	// larksync's routes are mounted on extmgr's API mux (extmgr/bots.go larkSyncRoutes, #16357); sourcesubs (#44694), textlookup and peoplelookup (#51808), and recovery storage routes (#52383) are mounted from extmgr child packages.
 	// mountedRouteSourceDirs covers the hub root and every hub child whose registrars the root mounts directly.
-	dirs := slices.Concat(mountedRouteSourceDirs, []string{filepath.Join("..", "extmgr"), filepath.Join("..", "extmgr", "peoplelookup"), filepath.Join("..", "extmgr", "sourcesubs"), filepath.Join("..", "extmgr", "textlookup"), filepath.Join("..", "modules", "lark", "larksync")})
+	dirs := slices.Concat(mountedRouteSourceDirs, []string{filepath.Join("..", "extmgr"), filepath.Join("..", "extmgr", "peoplelookup"), filepath.Join("..", "extmgr", "sourcesubs"), filepath.Join("..", "extmgr", "textlookup"), filepath.Join("..", "extmgr", "recovery"), filepath.Join("..", "modules", "lark", "larksync")})
 	for _, dir := range dirs {
 		for _, f := range parseGoSources(t, dir) {
 			ast.Inspect(f, func(n ast.Node) bool {

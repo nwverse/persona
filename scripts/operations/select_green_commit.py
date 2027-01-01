@@ -112,6 +112,8 @@ REQUIRED_JOBS = (
     "android / Android lint-core-module",
     "android / Android lint-feature-chat",
     "android / Android lint-feature-settings",
+    "android / Android lint-feature-agents",
+    "android / Android lint-feature-assistant",
     "android / Android lint-feature-other",
     "android / Android lint-app",
     "android / Android lint-platform",

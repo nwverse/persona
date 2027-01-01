@@ -9,6 +9,8 @@ LANES = (
     "lint-core-module",
     "lint-feature-chat",
     "lint-feature-settings",
+    "lint-feature-agents",
+    "lint-feature-assistant",
     "lint-feature-other",
     "lint-app",
     "lint-platform",

@@ -49,7 +49,7 @@ func (c Compactions) Start(ctx context.Context, p *Process, startedAt time.Time,
 	p.CompactionAsked(i18n.From(ctx), startedAt)
 	c.records.StartCompaction(id, p.StartedWith().Cwd, startedAt)
 	c.updates.NotifySessions()
-	if err := p.Compact(ctx, func() string { return W122CompactCommand(c.source.CompactInstructions(id)) }); err != nil {
+	if err := p.Compact(ctx, func() string { return CompactCommand(c.source.CompactInstructions(id)) }); err != nil {
 		p.CompactionNotSent()
 		c.EndCompaction(id, "\u6ca1\u80fd\u5f00\u59cb\u538b\u7f29\uff1a"+err.Error())
 		return err

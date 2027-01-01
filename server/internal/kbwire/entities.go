@@ -133,6 +133,7 @@ type Update struct {
 	RemovePeople   []string `json:"remove_people,omitempty"`
 	RemoveChats    []string `json:"remove_chats,omitempty"`
 	RemoveAliases  []string `json:"remove_aliases,omitempty"`
+	RemoveDirs     []string `json:"remove_dirs,omitempty"` // projects: entries of dirs, however written
 	RemoveProjects []string `json:"remove_projects,omitempty"`
 	Name           string   `json:"name,omitempty"`
 	Kind           string   `json:"project_kind,omitempty"` // projects: short | long

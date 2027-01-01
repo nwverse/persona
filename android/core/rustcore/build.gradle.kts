@@ -145,6 +145,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("cardActionsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/link_routing_permission_title_manifest.json"))
             .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
+            .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/injected_star_prompt_manifest.json"))
             .withPropertyName("injectedStarPromptManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
