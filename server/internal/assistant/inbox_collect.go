@@ -9,8 +9,6 @@ import (
 	"slices"
 	"time"
 
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -215,18 +213,18 @@ func isOpenActionCIItem(t connector.InboxThing) bool {
 	return t.Kind == "ci_failed" && t.Tier == connector.TierAction && t.Done == "" && !t.Read
 }
 
-func taskReceivesPRCI(t todobook.Todo, prURL string, forward, direct bool) bool {
-	if !taskOpen(t) || t.StartError != "" || t.Phase == assistantwire.TaskPhaseReviewing {
+func taskReceivesPRCI(m todoForwardMatch, prURL string, forward, direct bool) bool {
+	if !taskOpen(m.todo) || m.todo.StartError != "" || m.todo.Phase == assistantwire.TaskPhaseReviewing {
 		return false
 	}
-	if needsUserWakeEligible(t) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitUser) {
+	if needsUserWakeEligible(m.todo) || (m.todo.WaitState != nil && m.todo.WaitState.WaitingOn == assistantwire.WaitUser) {
 		return false
 	}
-	parked := t.WaitingKind == string(assistantwire.WaitExternal) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitExternal)
-	if t.WaitingKind != "" && !parked {
+	parked := m.todo.WaitingKind == string(assistantwire.WaitExternal) || (m.todo.WaitState != nil && m.todo.WaitState.WaitingOn == assistantwire.WaitExternal)
+	if m.todo.WaitingKind != "" && !parked {
 		return false
 	}
-	return t.CIGoesToAgent(prURL, forward, parked, direct)
+	return m.todo.CIGoesToAgent(prURL, forward, parked, direct)
 }
 
 // demoteOwnedPRCIItems moves PR ci_failed items to FYI when an active task
@@ -264,7 +262,7 @@ func (s *Service) demoteOwnedPRCIItems(ctx context.Context, srcID string, things
 		prURL := prs[0]
 		matches := idx.forwardMatches(links.Subject(&probe))
 		if slices.ContainsFunc(matches, func(m todoForwardMatch) bool {
-			return taskReceivesPRCI(m.todo, prURL, forward, direct)
+			return taskReceivesPRCI(m, prURL, forward, direct)
 		}) {
 			t.Tier = connector.TierFYI
 			t.Why = "该 PR 正由自主任务处理，CI 失败由任务跟进"

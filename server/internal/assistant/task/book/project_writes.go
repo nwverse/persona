@@ -52,37 +52,37 @@ func (b *Book) SweepHistory(ctx context.Context, now time.Time, deps HistorySwee
 		return 0, nil
 	}
 	archived := 0
-	sweepErr := b.window.VisitColdBatch(ctx, now, func(t *Todo) *time.Time { return t.DoneAt }, func(batch records.ColdBatch[Todo]) bool {
-		if ctx.Err() != nil || batch.Generation() != b.gen.Load() {
-			return false
-		}
+	sweepErr := b.window.VisitColdBatch(ctx, now, func(t *Todo) *time.Time { return t.DoneAt }, func(batch records.ColdBatch) {
 		if !b.writing.TryLock() {
-			return false
+			return
 		}
 		defer b.writing.Unlock()
 		if !b.reviewWriting.TryLock() {
-			return false
+			return
 		}
 		defer b.reviewWriting.Unlock()
 		ids := batch.IDs()
 		prune, ok := deps.briefs.PruneHistory(ids)
 		if !ok {
-			return false
+			return
 		}
 		defer prune.Unlock()
 		retire, ok := deps.stages.RetireCurrent(ids)
 		if !ok {
-			return false
+			return
 		}
 		defer retire.Unlock()
 		if !b.mu.TryLock() {
-			return false
+			return
 		}
 		defer b.mu.Unlock()
+		if ctx.Err() != nil || batch.Generation() != b.gen.Load() { // any write since the scan, now that none can follow
+			return
+		}
 		for _, c := range batch.Candidates() {
 			t := b.rows[c.ID()]
 			if t == nil || !historyCandidateMatches(t, c) {
-				return false
+				return
 			}
 		}
 		for _, c := range batch.Candidates() {
@@ -96,7 +96,7 @@ func (b *Book) SweepHistory(ctx context.Context, now time.Time, deps HistorySwee
 		}
 		retire.Forget()
 		prune.ForgetRetired()
-		return true
+		batch.Dropped()
 	})
 	if archived > 0 && b.cfg.logf != nil {
 		b.cfg.logf("task history: archived %d leader tasks", archived)

@@ -3,6 +3,8 @@ package book
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -368,5 +370,76 @@ func TestPromotionBusyLeavesAllCold(t *testing.T) {
 	afterBrief, _, ok := briefsBook.Snapshot(nil, "brief-existing")
 	if !ok || afterBrief.Goal != "original goal" {
 		t.Fatalf("brief changed after successful promotion: %+v ok=%v", afterBrief, ok)
+	}
+}
+
+// headerStore lists the archived rows outside the memory under a version that stays the same when one leaves it.
+type headerStore struct {
+	historyWindowStore
+	archived []string
+}
+
+func (*headerStore) ColdHeaderVersion(context.Context, []string) (string, error) { return "v1", nil }
+func (s *headerStore) TodoHistoryPage(_ context.Context, after string, resident []string, _ int) ([]string, error) {
+	return slices.DeleteFunc(slices.Clone(s.archived), func(id string) bool { return id <= after || slices.Contains(resident, id) }), nil
+}
+
+// A batch may hold old rows the store keeps resident: a blocker, a wait, a live Agent. They keep their stage and brief,
+// and the rows that left are in the next list although the headers were read before.
+func TestSweepForgetsOnlyTheRowsItDrops(t *testing.T) {
+	ctx, at := context.Background(), time.Now().UTC().Add(-2*records.ResidentAge)
+	rows := map[string]*Todo{"drop": historyColdRow("drop", at), "keep": historyColdRow("keep", at)}
+	store := &headerStore{archived: []string{"before", "drop", "keep"}}
+	store.visit = func(_ context.Context, _ time.Time, ids []string, emit func(string, int64, time.Time, time.Time, bool)) error {
+		if !slices.Equal(ids, []string{"drop", "keep"}) {
+			t.Errorf("scanned %v", ids)
+		}
+		emit("drop", 1, at, at, false)
+		return nil
+	}
+	b := New(NewConfig())
+	bindHistoryBook(b, store, rows)
+	b.window.Bind(store, &b.mu, &b.gen, rows, func(_ context.Context, ids []string, _ bool) (map[string]*Todo, error) {
+		out := map[string]*Todo{}
+		for _, id := range ids {
+			out[id] = historyColdRow(id, at)
+		}
+		return out, nil
+	}, nil)
+	briefsBook, stageBook := briefs.New(), stages.New(&historyStageHost{store: &historyStageStore{}})
+	installHistoryBriefs(t, briefsBook, []string{"drop"}, "dropped")
+	installHistoryBriefs(t, briefsBook, []string{"keep"}, "kept")
+	for _, id := range []string{"drop", "keep"} {
+		if !stageBook.Advance(ctx, id, stages.NewStep("develop", "", ""), func() bool { return true }, func(stages.TodoStage) {}) {
+			t.Fatalf("seed stage %s failed", id)
+		}
+	}
+	listed := func() []string {
+		t.Helper()
+		found, err := b.window.Missing(records.WithHeaderOnly(ctx), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Sorted(maps.Keys(found))
+	}
+	if got := listed(); !slices.Equal(got, []string{"before"}) {
+		t.Fatalf("archived rows before the sweep: %v", got)
+	}
+
+	if _, err := b.SweepHistory(ctx, at.Add(2*records.ResidentAge), NewHistorySweepDeps(WithHistorySweepDepsBriefs(briefsBook), WithHistorySweepDepsStages(stageBook))); err != nil {
+		t.Fatal(err)
+	}
+	if b.rows["drop"] != nil || b.rows["keep"] == nil {
+		t.Fatalf("resident rows after the sweep: %v", slices.Sorted(maps.Keys(b.rows)))
+	}
+	stage := func(id string) string { st, _ := stageBook.Of(ctx, id); return st.Stage }
+	if !briefsBook.IsLinked("keep") || stage("keep") != "develop" {
+		t.Errorf("a row that stayed lost its brief (linked=%v) or its stage (%q)", briefsBook.IsLinked("keep"), stage("keep"))
+	}
+	if briefsBook.IsLinked("drop") || stage("drop") != "" {
+		t.Errorf("a row that left kept its brief (linked=%v) or its stage (%q)", briefsBook.IsLinked("drop"), stage("drop"))
+	}
+	if got := listed(); !slices.Equal(got, []string{"before", "drop"}) {
+		t.Errorf("archived rows after the sweep: %v", got)
 	}
 }

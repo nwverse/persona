@@ -363,28 +363,38 @@ func (c ColdCandidate) Version() (revision int64, updated, supervised time.Time)
 // Leader reports whether this candidate leads a closed task group.
 func (c ColdCandidate) Leader() bool { return c.leader }
 
-// ColdBatch is one scanned window batch handed to its owner after the history fence was taken.
-type ColdBatch[T any] struct {
-	ids        []string
+// ColdBatch is one scanned window batch handed to its owner after the history fence was taken. It names only the rows
+// the store found cold. Others of the same age stay resident, with everything kept beside them.
+type ColdBatch struct {
 	gen        uint64
 	candidates []ColdCandidate
-	hot        map[string]*T
+	epoch      *atomic.Uint64
 }
 
 // Generation returns the residency generation observed before the scan.
-func (b ColdBatch[T]) Generation() uint64 { return b.gen }
+func (b ColdBatch) Generation() uint64 { return b.gen }
 
-// IDs returns the eligible resident IDs in scan order.
-func (b ColdBatch[T]) IDs() []string { return b.ids }
+// IDs returns the candidates' IDs in order.
+func (b ColdBatch) IDs() []string {
+	ids := make([]string, len(b.candidates))
+	for i, c := range b.candidates {
+		ids[i] = c.id
+	}
+	return ids
+}
 
 // Candidates returns the durable cold rows in ID order.
-func (b ColdBatch[T]) Candidates() []ColdCandidate { return b.candidates }
+func (b ColdBatch) Candidates() []ColdCandidate { return b.candidates }
+
+// Dropped tells the window that the candidates left the memory, so no header read from before serves without them. The
+// owner calls it with the row lock still held.
+func (b ColdBatch) Dropped() { b.epoch.Add(1) }
 
 // VisitColdBatch scans one batch, visits cold rows and takes the history fence, then runs apply. The owner acquires
 // the remaining locks with TryLock in the fixed order and rechecks the whole batch before dropping anything. The
 // window sweep lock and fence are released when apply returns; apply must not block on a lock.
 func (w *Window[T]) VisitColdBatch(ctx context.Context, now time.Time, done func(*T) *time.Time,
-	apply func(batch ColdBatch[T]) bool) error {
+	apply func(batch ColdBatch)) error {
 	s := w.state.Load()
 	if s == nil || !w.sweep.TryLock() {
 		return nil
@@ -420,7 +430,7 @@ func (w *Window[T]) VisitColdBatch(ctx context.Context, now time.Time, done func
 		return nil
 	}
 	defer w.fence.Unlock()
-	batch := ColdBatch[T]{ids: ids, gen: gen, hot: s.hot}
+	batch := ColdBatch{gen: gen, epoch: &w.coldEpoch}
 	for id, v := range candidates {
 		batch.candidates = append(batch.candidates, ColdCandidate{
 			id: id, revision: v.revision, updated: v.updated, supervised: v.supervised, leader: v.leader,
