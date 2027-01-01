@@ -118,7 +118,7 @@ func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error
 		if c.Claim == db.FrontLaneSteer && time.Since(c.At) < steersFor {
 			p.Params[interjects] = true
 		}
-		return false, nil
+		return c.ToldBy != "", nil // the conversation got its words as the message that took it back
 	}
 	return true, l.settle(ctx, c, claimed)
 }
