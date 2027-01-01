@@ -1134,6 +1134,68 @@ func TestDirectHTTPOwnerCancelRecoveryPostgresAtomicMultiParentAndRestart(t *tes
 			t.Fatalf("parent missing cardless cancel audit: %+v", inv)
 		}
 	})
+
+	// Another device's Keep reaches the hub after this device read the decisions. Neither the intent nor the
+	// cancellation may override it, whichever side of the intent it lands on.
+	t.Run("concurrent_keep_survives_cardless_cancel_postgres", func(t *testing.T) {
+		for _, keepFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("keep_before_intent_%t", keepFirst), func(t *testing.T) {
+				database, store := openTerminalTestDB(t)
+				now := time.Now().UTC().Truncate(time.Second)
+				seedInvestigationParentAndFollowUps(t, database, store, "todo_p_keep", "f1", []string{"todo_keep"}, false, now)
+				s := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
+				before, err := database.GetTodo(t.Context(), "todo_keep")
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Sampled before the intent, as a request waiting for the to-do lock samples it.
+				keep := db.TodoDecisionRow{ID: "dec_keep", TodoID: "todo_keep", Question: "Keep this follow-up?", Choice: "Keep",
+					Source: db.DecisionManual, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+				writeKeep := func() {
+					t.Helper()
+					if ok, err := database.InsertTodoDecision(t.Context(), keep); err != nil || !ok {
+						t.Fatalf("keep: ok=%v err=%v", ok, err)
+					}
+				}
+				if keepFirst {
+					writeKeep()
+				}
+				issueRec := httptest.NewRecorder()
+				s.ServeHTTP(issueRec, ownerHTTPReq(http.MethodPost, "/api/v1/tasks/todo_keep/decisions",
+					fmt.Sprintf(`{"owner_cancel_intent":true,"expected_version":%d,"expected_owner_decision_id":""}`, before.StateRevision), true))
+				if keepFirst {
+					if issueRec.Code != http.StatusConflict || !strings.Contains(issueRec.Body.String(), `"state_conflict"`) {
+						t.Fatalf("issue over a newer Keep = %d %s, want 409 state_conflict", issueRec.Code, issueRec.Body.String())
+					}
+				} else {
+					var issued struct {
+						Decision db.TodoDecisionRow `json:"decision"`
+					}
+					if err := json.Unmarshal(issueRec.Body.Bytes(), &issued); err != nil || issueRec.Code != http.StatusOK {
+						t.Fatalf("issue = %d %s err=%v, want 200", issueRec.Code, issueRec.Body.String(), err)
+					}
+					writeKeep()
+					cancelRec := httptest.NewRecorder()
+					s.ServeHTTP(cancelRec, ownerHTTPReq(http.MethodPost, "/api/v1/tasks/todo_keep/cancel",
+						fmt.Sprintf(`{"owner_cancel_decision_id":%q,"expected_version":%d}`, issued.Decision.ID, before.StateRevision), true))
+					if cancelRec.Code != http.StatusConflict {
+						t.Fatalf("cancel over a newer Keep = %d %s, want 409", cancelRec.Code, cancelRec.Body.String())
+					}
+				}
+				after, err := database.GetTodo(t.Context(), "todo_keep")
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := database.ListTodoDecisions(t.Context(), "todo_keep", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.DoneAt != nil || taskapp.LatestOwnerDecisionID(rows) != keep.ID {
+					t.Fatalf("Keep was overridden: done_at=%v decisions=%+v", after.DoneAt, rows)
+				}
+			})
+		}
+	})
 }
 
 const testCardlessMachine = "origin-primary"

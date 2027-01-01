@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -904,4 +905,107 @@ func TestServeTodoDecisionCreateOwnerCancelIntent(t *testing.T) {
 			t.Fatalf("post-replace late retry: status=%d body=%s, want 409", lateRec.Code, lateRec.Body.String())
 		}
 	})
+
+	t.Run("expected_owner_decision_fenced_inside_lock", func(t *testing.T) {
+		keep := db.TodoDecisionRow{ID: "dec_keep", TodoID: "t1", Question: "Keep?", Choice: "Keep", Source: db.DecisionManual, CreatedAt: base.Add(5 * time.Second)}
+		seen := db.TodoDecisionRow{ID: "dec_seen", TodoID: "t1", Question: "Stop?", Choice: "Stop", Source: db.DecisionCard, CreatedAt: base.Add(2 * time.Second)}
+		card := db.TodoDecisionRow{ID: "dec_new_card", TodoID: "t1", Question: "Continue?", Choice: "Continue", Source: db.DecisionCard, AskID: "round_2", CreatedAt: base.Add(5 * time.Second)}
+		thread := db.TodoDecisionRow{ID: "dec_thread", TodoID: "t1", Question: "Keep?", Choice: "Keep", Source: db.DecisionThread, CreatedAt: base.Add(5 * time.Second)}
+		agent := db.TodoDecisionRow{ID: "dec_agent", TodoID: "t1", Question: "Retry?", Choice: "Yes", Source: db.DecisionAgent, CreatedAt: base.Add(5 * time.Second)}
+		superseding := keep
+		superseding.SupersedesID = seen.ID
+		for _, tc := range []struct {
+			name     string
+			before   []db.TodoDecisionRow
+			expected string
+			racing   db.TodoDecisionRow
+			want     int
+		}{
+			{name: "keep_after_empty_read", racing: keep, want: http.StatusConflict},
+			{name: "new_card_after_empty_read", racing: card, want: http.StatusConflict},
+			{name: "thread_after_empty_read", racing: thread, want: http.StatusConflict},
+			{name: "keep_after_seen_card", before: []db.TodoDecisionRow{seen}, expected: seen.ID, racing: keep, want: http.StatusConflict},
+			{name: "keep_superseding_seen_card", before: []db.TodoDecisionRow{seen}, expected: seen.ID, racing: superseding, want: http.StatusConflict},
+			{name: "agent_note_is_not_an_owner_decision", before: []db.TodoDecisionRow{seen}, expected: seen.ID, racing: agent, want: http.StatusOK},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				st := &memIntentStore{
+					cur:       db.TodoRow{ID: "t1", StateRevision: 4, CreatedAt: base, UpdatedAt: base.Add(time.Second)},
+					decisions: slices.Clone(tc.before),
+					sources:   []db.TodoSupervisionRow{{TodoID: "p1", InvestigationFindings: invRaw}},
+				}
+				// The racing decision commits after the client's read and before the intent takes the to-do lock.
+				// It does not advance state_revision, so expected_version alone cannot see it.
+				st.onLockBefore = func() {
+					for i := range st.decisions {
+						if st.decisions[i].ID == tc.racing.SupersedesID {
+							st.decisions[i].SupersededBy = tc.racing.ID
+						}
+					}
+					st.decisions = append(st.decisions, tc.racing)
+				}
+				h, notifies := newHandler(st)
+				rec := postIntent(h, fmt.Sprintf(`{"owner_cancel_intent":true,"expected_version":4,"expected_owner_decision_id":%q}`, tc.expected))
+				if rec.Code != tc.want {
+					t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), tc.want)
+				}
+				if tc.want == http.StatusOK {
+					if !strings.Contains(rec.Body.String(), fmt.Sprintf(`"expected_owner_decision_id":%q`, tc.expected)) {
+						t.Fatalf("response does not confirm the fence: %s", rec.Body.String())
+					}
+					return
+				}
+				if !strings.Contains(rec.Body.String(), `"state_conflict"`) {
+					t.Fatalf("body=%s, want state_conflict", rec.Body.String())
+				}
+				if last := st.decisions[len(st.decisions)-1]; len(st.decisions) != len(tc.before)+1 || last.ID != tc.racing.ID || notifies.Load() != 0 {
+					t.Fatalf("rejected intent changed the record: decisions=%+v notifies=%d", st.decisions, notifies.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("expected_owner_decision_replay_and_validation", func(t *testing.T) {
+		st := &memIntentStore{
+			cur:     db.TodoRow{ID: "t1", StateRevision: 4, CreatedAt: base, UpdatedAt: base.Add(time.Second)},
+			sources: []db.TodoSupervisionRow{{TodoID: "p1", InvestigationFindings: invRaw}},
+		}
+		h, _ := newHandler(st)
+		for _, body := range []string{
+			`{"question":"Q","choice":"C","expected_owner_decision_id":""}`,
+			`{"question":"Q","choice":"C","expected_owner_decision_id":"dec_seen"}`,
+		} {
+			if rec := postIntent(h, body); rec.Code != http.StatusBadRequest {
+				t.Fatalf("body=%s: status=%d, want 400", body, rec.Code)
+			}
+		}
+		const keyed = `{"owner_cancel_intent":true,"expected_version":4,"expected_owner_decision_id":"","idempotency_key":"fenced-key"}`
+		for i := range 2 {
+			if rec := postIntent(h, keyed); rec.Code != http.StatusOK || len(st.decisions) != 1 {
+				t.Fatalf("keyed attempt %d: status=%d body=%s decisions=%d", i, rec.Code, rec.Body.String(), len(st.decisions))
+			}
+		}
+		// Another client's intent is a newer owner decision than the empty record this caller read.
+		if rec := postIntent(h, `{"owner_cancel_intent":true,"expected_version":4,"expected_owner_decision_id":"","idempotency_key":"other-key"}`); rec.Code != http.StatusConflict {
+			t.Fatalf("other client's stale read: status=%d body=%s, want 409", rec.Code, rec.Body.String())
+		}
+		// The key's replay never outranks a decision the owner made after the intent.
+		st.decisions = append(st.decisions, db.TodoDecisionRow{ID: "dec_keep", TodoID: "t1", Question: "Keep?", Choice: "Keep", Source: db.DecisionManual, CreatedAt: base.Add(time.Minute)})
+		if rec := postIntent(h, keyed); rec.Code != http.StatusConflict || len(st.decisions) != 2 {
+			t.Fatalf("keyed replay after Keep: status=%d body=%s decisions=%d, want 409 and 2", rec.Code, rec.Body.String(), len(st.decisions))
+		}
+		// Callers that predate the field keep their behaviour, and get no confirmation of a check that did not run.
+		if rec := postIntent(h, `{"owner_cancel_intent":true,"expected_version":4}`); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "expected_owner_decision_id") {
+			t.Fatalf("unfenced caller: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func postIntent(h http.HandlerFunc, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/decisions", strings.NewReader(body))
+	setOwnerDeviceHeaders(req)
+	req.SetPathValue("id", "t1")
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
 }

@@ -304,6 +304,27 @@ func activeTodoDecisions(curID string, decisions []db.TodoDecisionRow) ([]db.Tod
 	return active, superseded
 }
 
+// CheckExpectedOwnerDecision fails closed unless expectedID ("" for none) is still the latest active
+// owner decision on follow-up curID. Owner decisions do not advance state_revision, so a caller that
+// confirmed a cancellation against what it read names that decision here, and the check runs under the
+// lock every decision writer takes. An idempotency_key's own intent also passes while it is the latest,
+// so PlanOwnerCancelIntent can answer an exact retry.
+func CheckExpectedOwnerDecision(curID string, decisions []db.TodoDecisionRow, expectedID, idempotencyKey string) error {
+	active, _ := activeTodoDecisions(curID, decisions)
+	latestID := LatestOwnerDecisionID(active)
+	if latestID == strings.TrimSpace(expectedID) {
+		return nil
+	}
+	if key := strings.TrimSpace(idempotencyKey); key != "" {
+		for _, d := range active {
+			if _, keyHash, ok := parseOwnerCancelIntentRecord(d); ok && d.ID == latestID && keyHash == ownerCancelIntentKeyHash(key) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: the latest owner decision changed since it was read", ErrOwnerCancelIntent)
+}
+
 // PlanOwnerCancelIntent validates target follow-up state, source finding bindings, existing
 // abandonment snapshots, idempotency_key reuse, and explicit supersedes_id replacement for a
 // full-device owner_cancel_intent request.

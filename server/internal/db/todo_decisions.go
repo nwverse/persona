@@ -309,6 +309,9 @@ func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bo
 	if err != nil {
 		return false, err
 	}
+	if r.CreatedAt, err = afterCancelIntentTx(ctx, tx, r); err != nil {
+		return false, err
+	}
 	if r.SupersedesID != "" {
 		if err := checkSupersede(ctx, tx, r.TodoID, r.SupersedesID, r.ID, r.CreatedAt); err != nil {
 			return false, err
@@ -320,6 +323,25 @@ func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bo
 	}
 	_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, r.TodoID, r.CreatedAt)
 	return err == nil, err
+}
+
+// afterCancelIntentTx returns when r is recorded. Writers read their clock before they wait for the to-do lock, so an
+// owner decision can commit after a cancel intent yet carry an earlier time. Cancellation accepts an intent only while
+// it is the owner's latest decision, so such a decision moves just past the intent. The caller holds the to-do lock.
+func afterCancelIntentTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (time.Time, error) {
+	if r.Source != DecisionManual && r.Source != DecisionCard && r.Source != DecisionThread {
+		return r.CreatedAt, nil
+	}
+	var intentAt *time.Time
+	if err := tx.QueryRow(ctx, `SELECT max(created_at) FROM todo_decisions
+		WHERE todo_id = $1 AND source = $2 AND starts_with(source_message, $3)`,
+		r.TodoID, DecisionManual, OwnerCancelIntentPrefix).Scan(&intentAt); err != nil {
+		return time.Time{}, err
+	}
+	if intentAt == nil || r.CreatedAt.Truncate(time.Microsecond).After(*intentAt) {
+		return r.CreatedAt, nil
+	}
+	return intentAt.UTC().Add(time.Microsecond), nil
 }
 
 // All writers lock the to-do first. Take the card lock in a separate statement so

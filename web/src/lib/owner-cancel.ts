@@ -10,6 +10,7 @@ import type { TodoDecision } from "./todos";
 
 type FollowUp = { id: string; title: string; manager?: string; state_revision?: number };
 type DecisionRecord = TodoDecision & { ask_id?: string };
+type MintedIntent = { decision?: { id?: string }; expected_owner_decision_id?: string };
 type OwnerDecisionSnapshot = {
   latestOwnerId?: string;
   latestActiveOwnerId?: string;
@@ -92,6 +93,8 @@ function isLegacyNoIntentSupport(err: unknown): boolean {
   return err instanceof ApiError && err.status === 400 && (err.body.error ?? err.message) === LEGACY_MISSING_MANUAL_TEXT;
 }
 
+// Stops before writing anything when the owner's decision changed while the dialog was open. This read is only an early
+// exit: mintOwnerCancelIntent names the same decision, and the server compares it under the lock every writer takes.
 async function verifyOwnerDecisionUnchanged(
   path: string,
   headers: Record<string, string> | undefined,
@@ -113,19 +116,21 @@ async function mintOwnerCancelIntent(
   headers: Record<string, string> | undefined,
   expectedVersion: number | undefined,
   owner: string,
+  expectedOwnerDecisionId: string,
   supersedesId?: string,
 ): Promise<string | undefined> {
   const request = (supersede?: string) =>
-    api<{ decision?: { id?: string } }>(`${path}/decisions`, {
+    api<MintedIntent>(`${path}/decisions`, {
       method: "POST",
       headers,
       json: {
         owner_cancel_intent: true,
         expected_version: expectedVersion,
+        expected_owner_decision_id: expectedOwnerDecisionId,
         ...(supersede ? { supersedes_id: supersede } : {}),
       },
     });
-  let res: { decision?: { id?: string } };
+  let res: MintedIntent;
   try {
     res = await request();
   } catch (err) {
@@ -138,7 +143,10 @@ async function mintOwnerCancelIntent(
   }
   if (owner !== credentialOwner()) return undefined;
   const decisionId = res?.decision?.id?.trim();
-  if (!decisionId) throw new Error(t("assistant-taskpanel.close_guard_investigation_handoff"));
+  // A hub that predates expected_owner_decision_id ignores it and does not echo it: never cancel on an unchecked intent.
+  if (!decisionId || res.expected_owner_decision_id !== expectedOwnerDecisionId) {
+    throw new Error(t("assistant-taskpanel.close_guard_investigation_handoff"));
+  }
   return decisionId;
 }
 
@@ -217,7 +225,7 @@ export async function cancelFollowUp(task: FollowUp, method: "POST" | "PATCH" | 
       if (!await verifyOwnerDecisionUnchanged(path, headers, task.id, owner, freshSnapshot, err)) return false;
       let mintedId: string | undefined;
       try {
-        mintedId = await mintOwnerCancelIntent(path, headers, expectedVersion, owner);
+        mintedId = await mintOwnerCancelIntent(path, headers, expectedVersion, owner, freshSnapshot.latestActiveOwnerId ?? "");
       } catch (mintErr) {
         if (isLegacyNoIntentSupport(mintErr)) throw err;
         throw mintErr;
@@ -231,7 +239,7 @@ export async function cancelFollowUp(task: FollowUp, method: "POST" | "PATCH" | 
     if (!await verifyOwnerDecisionUnchanged(path, headers, task.id, owner, initialSnapshot)) return false;
     let mintedId: string | undefined;
     try {
-      mintedId = await mintOwnerCancelIntent(path, headers, expectedVersion, owner, activeIntentId);
+      mintedId = await mintOwnerCancelIntent(path, headers, expectedVersion, owner, initialSnapshot.latestActiveOwnerId ?? "", activeIntentId);
     } catch (err) {
       if (isLegacyNoIntentSupport(err)) throw new Error(t("assistant-taskpanel.close_guard_investigation_handoff"));
       throw err;

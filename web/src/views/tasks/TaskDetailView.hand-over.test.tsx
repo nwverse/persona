@@ -109,7 +109,7 @@ describe("Hand to Agent on the task page", () => {
       if (url.pathname === "/api/v1/tasks/todo_d4/decisions" && method === "GET") return Response.json({ decisions: [] });
       if (url.pathname === "/api/v1/tasks/todo_d4/decisions" && method === "POST") {
         writes.push({ method, path: url.pathname, body: JSON.parse(String(init?.body ?? "{}")) });
-        return Response.json({ decision: { id: "dec_minted" }, inserted: true });
+        return Response.json({ decision: { id: "dec_minted" }, inserted: true, expected_owner_decision_id: "" });
       }
       if (url.pathname === "/api/v1/tasks/todo_d4/cancel" && method === "POST") {
         writes.push({ method, path: url.pathname, body: JSON.parse(String(init?.body ?? "{}")) });
@@ -132,7 +132,7 @@ describe("Hand to Agent on the task page", () => {
     await flush();
 
     expect(writes).toEqual([
-      { method: "POST", path: "/api/v1/tasks/todo_d4/decisions", body: { owner_cancel_intent: true, expected_version: 7 } },
+      { method: "POST", path: "/api/v1/tasks/todo_d4/decisions", body: { owner_cancel_intent: true, expected_version: 7, expected_owner_decision_id: "" } },
       { method: "POST", path: "/api/v1/tasks/todo_d4/cancel", body: { owner_cancel_decision_id: "dec_minted", expected_version: 7 } },
     ]);
   });

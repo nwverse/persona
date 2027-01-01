@@ -37,6 +37,7 @@ var (
 	errOwnerCancelIntentIdempotencyKey   = errors.New("idempotency_key must be at most 200 characters without control characters")
 	errExpectedVersionNeedsCancelIntent  = errors.New("expected_version requires owner_cancel_intent")
 	errIdempotencyKeyNeedsCancelIntent   = errors.New("idempotency_key requires owner_cancel_intent")
+	errExpectedDecisionNeedsCancelIntent = errors.New("expected_owner_decision_id requires owner_cancel_intent")
 	errOwnerCancelIntentStoreUnsupported = errors.New("to-do store does not support atomic owner-cancel intent issuance")
 )
 
@@ -150,6 +151,8 @@ func ServeTodoDecisionCreate(
 			OwnerCancelIntent bool   `json:"owner_cancel_intent"`
 			ExpectedVersion   *int64 `json:"expected_version"`
 			IdempotencyKey    string `json:"idempotency_key"`
+			// ExpectedOwnerDecisionID is the latest active owner decision the caller read; "" means it read none.
+			ExpectedOwnerDecisionID *string `json:"expected_owner_decision_id"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -185,6 +188,11 @@ func ServeTodoDecisionCreate(
 			supersedesID := strings.TrimSpace(in.SupersedesID)
 			saved, inserted, err := intentStore.IssueOwnerCancelIntent(r.Context(), id, in.ExpectedVersion,
 				func(cur db.TodoRow, decisions []db.TodoDecisionRow, sources []db.TodoSupervisionRow) (db.TodoDecisionRow, bool, error) {
+					if in.ExpectedOwnerDecisionID != nil {
+						if err := taskapp.CheckExpectedOwnerDecision(cur.ID, decisions, *in.ExpectedOwnerDecisionID, idempotencyKey); err != nil {
+							return db.TodoDecisionRow{}, false, err
+						}
+					}
 					return taskapp.PlanOwnerCancelIntent(cur, decisions, sources, newID(), clipText(in.Question), clipText(in.Choice), clipText(in.Reason), supersedesID, idempotencyKey, now())
 				})
 			if err != nil {
@@ -194,7 +202,12 @@ func ServeTodoDecisionCreate(
 			if inserted && onIntentInserted != nil {
 				onIntentInserted(r.Context(), saved)
 			}
-			apierr.WriteJSON(w, map[string]any{"decision": saved, "inserted": inserted})
+			out := map[string]any{"decision": saved, "inserted": inserted}
+			if in.ExpectedOwnerDecisionID != nil {
+				// Servers that predate the field ignore it. The echo tells the caller that the check ran.
+				out["expected_owner_decision_id"] = *in.ExpectedOwnerDecisionID
+			}
+			apierr.WriteJSON(w, out)
 			return
 		}
 		if in.ExpectedVersion != nil {
@@ -207,6 +220,10 @@ func ServeTodoDecisionCreate(
 		}
 		if idempotencyKey != "" {
 			apierr.Write(w, http.StatusBadRequest, errIdempotencyKeyNeedsCancelIntent)
+			return
+		}
+		if in.ExpectedOwnerDecisionID != nil {
+			apierr.Write(w, http.StatusBadRequest, errExpectedDecisionNeedsCancelIntent)
 			return
 		}
 		if strings.TrimSpace(in.Source) == db.DecisionReported {

@@ -13,6 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
+// OwnerCancelIntentPrefix, followed by "<id>:scope:<sha256>" (and optional ":key:<sha256>"),
+// is the server-minted provenance marker written only when one of the owner's signed-in full
+// devices explicitly issues an owner_cancel_intent decision on a received investigation follow-up.
+const OwnerCancelIntentPrefix = "owner-cancel-intent:"
+
 func checkOwnerCancelTargetState(cur *TodoRow, edit todoStateEdit) error {
 	if cur.Kind == KindConcern {
 		if cur.DoneAt == nil {

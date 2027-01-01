@@ -27,6 +27,7 @@ const keepDecision = {
   superseded_by: "",
   created_at: "2026-12-30T00:05:00Z",
 };
+const newerCard = { ...card, id: "answer_2", ask_id: "round_2", source_message: "round_2" };
 const scopeHash = "a".repeat(64);
 const keyHash = "b".repeat(64);
 
@@ -51,7 +52,7 @@ it.each(["POST", "PATCH", "DELETE"] as const)("mints a cardless owner_cancel_int
   vi.mocked(api)
     .mockResolvedValueOnce({ decisions: [] })
     .mockResolvedValueOnce({ decisions: [] })
-    .mockResolvedValueOnce({ decision: { id: "dec_intent" }, inserted: true })
+    .mockResolvedValueOnce({ decision: { id: "dec_intent" }, inserted: true, expected_owner_decision_id: "" })
     .mockResolvedValueOnce({ ok: true });
   expect(await cancelFollowUp(task, method)).toBe(true);
   expect(askConfirm).toHaveBeenCalledWith(expect.objectContaining({
@@ -63,7 +64,7 @@ it.each(["POST", "PATCH", "DELETE"] as const)("mints a cardless owner_cancel_int
   expect(api).toHaveBeenNthCalledWith(3, "/tasks/follow-up/decisions", {
     method: "POST",
     headers,
-    json: { owner_cancel_intent: true, expected_version: 4 },
+    json: { owner_cancel_intent: true, expected_version: 4, expected_owner_decision_id: "" },
   });
   expect(api).toHaveBeenNthCalledWith(4, method === "POST" ? "/tasks/follow-up/cancel" : "/tasks/follow-up", {
     headers,
@@ -72,13 +73,20 @@ it.each(["POST", "PATCH", "DELETE"] as const)("mints a cardless owner_cancel_int
   });
 });
 
-it.each([{ source: "manual" }, { source: "thread" }, { superseded_by: "new" }, { ask_id: "" }, { todo_id: "other" }, { choice: "" }])(
-  "never falls back to an older card answer for %o and mints a fresh intent instead", async change => {
+it.each([
+  [{ source: "manual" }, "later"],
+  [{ source: "thread" }, "later"],
+  [{ superseded_by: "new" }, card.id],
+  [{ ask_id: "" }, "later"],
+  [{ todo_id: "other" }, card.id],
+  [{ choice: "" }, "later"],
+] as const)(
+  "never falls back to an older card answer for %o and mints a fresh intent against %s instead", async (change, expected) => {
     const decisions = [card, { ...card, id: "later", ...change }];
     vi.mocked(api)
       .mockResolvedValueOnce({ decisions })
       .mockResolvedValueOnce({ decisions })
-      .mockResolvedValueOnce({ decision: { id: "dec_fresh" }, inserted: true })
+      .mockResolvedValueOnce({ decision: { id: "dec_fresh" }, inserted: true, expected_owner_decision_id: expected })
       .mockResolvedValueOnce({ ok: true });
     expect(await cancelFollowUp(task, "POST")).toBe(true);
     expect(askConfirm).toHaveBeenCalledWith(expect.objectContaining({
@@ -88,7 +96,7 @@ it.each([{ source: "manual" }, { source: "thread" }, { superseded_by: "new" }, {
     expect(api).toHaveBeenNthCalledWith(3, "/tasks/follow-up/decisions", {
       method: "POST",
       headers,
-      json: { owner_cancel_intent: true, expected_version: 4 },
+      json: { owner_cancel_intent: true, expected_version: 4, expected_owner_decision_id: expected },
     });
     expect(api).toHaveBeenNthCalledWith(4, "/tasks/follow-up/cancel", {
       headers,
@@ -116,7 +124,7 @@ it("supersedes an existing active owner_cancel_intent when another client's inte
     .mockResolvedValueOnce({ decisions: [existingIntent] })
     .mockResolvedValueOnce({ decisions: [existingIntent] })
     .mockRejectedValueOnce(new ApiError(409, "active intent exists", { code: "state_conflict" }))
-    .mockResolvedValueOnce({ decision: { id: "dec_replaced" }, inserted: true })
+    .mockResolvedValueOnce({ decision: { id: "dec_replaced" }, inserted: true, expected_owner_decision_id: "dec_other_device" })
     .mockResolvedValueOnce({ ok: true });
 
   expect(await cancelFollowUp(task, "POST")).toBe(true);
@@ -128,12 +136,12 @@ it("supersedes an existing active owner_cancel_intent when another client's inte
   expect(api).toHaveBeenNthCalledWith(3, "/tasks/follow-up/decisions", {
     method: "POST",
     headers,
-    json: { owner_cancel_intent: true, expected_version: 4 },
+    json: { owner_cancel_intent: true, expected_version: 4, expected_owner_decision_id: "dec_other_device" },
   });
   expect(api).toHaveBeenNthCalledWith(4, "/tasks/follow-up/decisions", {
     method: "POST",
     headers,
-    json: { owner_cancel_intent: true, expected_version: 4, supersedes_id: "dec_other_device" },
+    json: { owner_cancel_intent: true, expected_version: 4, expected_owner_decision_id: "dec_other_device", supersedes_id: "dec_other_device" },
   });
   expect(api).toHaveBeenNthCalledWith(5, "/tasks/follow-up/cancel", {
     headers,
@@ -204,7 +212,7 @@ it("re-fetches and requires explicit cardless re-confirmation when an unchanged 
     .mockRejectedValueOnce(new ApiError(409, "stale card", { code: "state_conflict" }))
     .mockResolvedValueOnce({ decisions: [card] })
     .mockResolvedValueOnce({ decisions: [card] })
-    .mockResolvedValueOnce({ decision: { id: "dec_minted" }, inserted: true })
+    .mockResolvedValueOnce({ decision: { id: "dec_minted" }, inserted: true, expected_owner_decision_id: card.id })
     .mockResolvedValueOnce({ ok: true });
 
   expect(await cancelFollowUp(task, "PATCH")).toBe(true);
@@ -224,7 +232,7 @@ it("re-fetches and requires explicit cardless re-confirmation when an unchanged 
   expect(api).toHaveBeenNthCalledWith(5, "/tasks/follow-up/decisions", {
     method: "POST",
     headers,
-    json: { owner_cancel_intent: true, expected_version: 4 },
+    json: { owner_cancel_intent: true, expected_version: 4, expected_owner_decision_id: card.id },
   });
   expect(api).toHaveBeenNthCalledWith(6, "/tasks/follow-up", {
     headers,
@@ -248,7 +256,6 @@ it("fails closed without minting when another device writes Keep while the 409 r
 
 it("fails closed without minting when another device answers a valid new card while the 409 re-confirmation dialog is open", async () => {
   const conflictErr = new ApiError(409, "stale card", { code: "state_conflict" });
-  const newerCard = { ...card, id: "answer_2", ask_id: "round_2", source_message: "round_2" };
   vi.mocked(api)
     .mockResolvedValueOnce({ decisions: [card] })
     .mockRejectedValueOnce(conflictErr)
@@ -272,6 +279,57 @@ it("fails closed without minting when re-fetch fails after the 409 re-confirmati
   await expect(cancelFollowUp(task, "DELETE")).rejects.toBe(fetchErr);
   expect(askConfirm).toHaveBeenCalledTimes(2);
   expect(api).toHaveBeenCalledTimes(4);
+});
+
+// Acts as the server's decision record. `racing` commits after the last read and before POST /decisions takes the
+// to-do lock, where no client read can see it. Like the server, it compares expected_owner_decision_id only when sent.
+function raceServer(initial: { id: string }[], racing: { id: string }, rejectCard: boolean) {
+  const decisions = [...initial];
+  const cancelled: unknown[] = [];
+  vi.mocked(api).mockImplementation(async (path: string, init?: { method?: string; json?: unknown }) => {
+    const body = (init?.json ?? {}) as Record<string, unknown>;
+    if (path.endsWith("/decisions?all=1")) return { decisions: [...decisions] };
+    if (path.endsWith("/decisions")) {
+      if (!decisions.includes(racing)) decisions.push(racing);
+      const expected = body.expected_owner_decision_id;
+      if (expected !== undefined && expected !== (decisions.at(-1)?.id ?? "")) {
+        throw new ApiError(409, "the latest owner decision changed", { code: "state_conflict" });
+      }
+      decisions.push({ id: "dec_intent" });
+      return { decision: { id: "dec_intent" }, inserted: true, expected_owner_decision_id: expected };
+    }
+    if (rejectCard && body.owner_cancel_decision_id === card.id) throw new ApiError(409, "stale card", { code: "state_conflict" });
+    cancelled.push(body.owner_cancel_decision_id);
+    return { ok: true };
+  });
+  return { decisions, cancelled };
+}
+
+it.each(
+  (["POST", "PATCH", "DELETE"] as const).flatMap(method => [[method, "Keep", keepDecision], [method, "new card", newerCard]] as const),
+)("never overrides a decision that lands between the last read and the intent: cardless %s, %s", async (method, _name, racing) => {
+  const server = raceServer([], racing, false);
+  await expect(cancelFollowUp(task, method)).rejects.toMatchObject({ status: 409, code: "state_conflict" });
+  expect(server.cancelled).toEqual([]);
+  expect(server.decisions).toEqual([racing]);
+});
+
+it.each([["Keep", keepDecision], ["new card", newerCard]] as const)(
+  "never overrides a decision that lands between the last read and the intent: stale-card re-confirmation, %s", async (_name, racing) => {
+    const server = raceServer([card], racing, true);
+    await expect(cancelFollowUp(task, "POST")).rejects.toMatchObject({ status: 409, code: "state_conflict" });
+    expect(askConfirm).toHaveBeenCalledTimes(2);
+    expect(server.cancelled).toEqual([]);
+    expect(server.decisions).toEqual([card, racing]);
+  });
+
+it("never cancels on an intent from a hub that ignored expected_owner_decision_id", async () => {
+  vi.mocked(api)
+    .mockResolvedValueOnce({ decisions: [] })
+    .mockResolvedValueOnce({ decisions: [] })
+    .mockResolvedValueOnce({ decision: { id: "dec_unchecked" }, inserted: true });
+  await expect(cancelFollowUp(task, "DELETE")).rejects.toThrow(t("assistant-taskpanel.close_guard_investigation_handoff"));
+  expect(api).toHaveBeenCalledTimes(3);
 });
 
 it("stops without minting if the owner dismisses the stale-card re-confirmation prompt", async () => {

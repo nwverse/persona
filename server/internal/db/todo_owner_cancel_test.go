@@ -160,6 +160,84 @@ func seedRecoverCancelPGFixture(t *testing.T, d *DB, ctx context.Context, parent
 	}
 }
 
+// A Keep that read its clock before waiting for the intent's to-do lock commits after the intent, so it must also
+// sort after it: cancellation accepts an intent only while it is the owner's latest decision.
+func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
+	for _, source := range []string{DecisionManual, DecisionCard, DecisionThread} {
+		t.Run(source, func(t *testing.T) {
+			d := open(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			base := time.Now().UTC().Truncate(time.Microsecond)
+			parentID, childID := "todo_order_parent_"+source, "todo_order_child_"+source
+			seedRecoverCancelPGFixture(t, d, ctx, parentID, childID, TodoRow{
+				ID: childID, Title: "Decision order", PartOf: parentID, CreatedAt: base, UpdatedAt: base,
+			}, base)
+
+			keep := TodoDecisionRow{ID: "dec_keep", TodoID: childID, Question: "Keep?", Choice: "Keep", Source: source, CreatedAt: base.Add(time.Second)}
+			keepDone := make(chan error, 1)
+			intent, inserted, err := d.IssueOwnerCancelIntent(ctx, childID, nil, func(cur TodoRow, decisions []TodoDecisionRow, _ []TodoSupervisionRow) (TodoDecisionRow, bool, error) {
+				if len(decisions) != 0 {
+					return TodoDecisionRow{}, false, ErrTodoStateConflict
+				}
+				go func() {
+					ok, err := d.InsertTodoDecision(ctx, keep)
+					if err == nil && !ok {
+						err = errors.New("keep was not inserted")
+					}
+					keepDone <- err
+				}()
+				return TodoDecisionRow{
+					ID: "dec_intent", TodoID: childID, Question: "owner_cancel_intent", Choice: "cancel_follow_up",
+					Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64),
+					CreatedAt: base.Add(2 * time.Second),
+				}, true, nil
+			})
+			if err != nil || !inserted {
+				t.Fatalf("issue intent: inserted=%v err=%v", inserted, err)
+			}
+			if err := <-keepDone; err != nil {
+				t.Fatal(err)
+			}
+			rows, err := d.ListTodoDecisions(ctx, childID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 2 || rows[0].ID != intent.ID || rows[1].ID != keep.ID || !rows[1].CreatedAt.After(rows[0].CreatedAt) {
+				t.Fatalf("the later commit does not sort last: %+v", rows)
+			}
+			after, err := d.GetTodo(ctx, childID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.UpdatedAt.Before(rows[1].CreatedAt) {
+				t.Fatalf("updated_at=%v went back before the last decision %v", after.UpdatedAt, rows[1].CreatedAt)
+			}
+		})
+	}
+
+	t.Run("agent_note_keeps_its_time", func(t *testing.T) {
+		d, ctx := open(t), t.Context()
+		base := time.Now().UTC().Truncate(time.Microsecond)
+		if err := d.CreateTodo(ctx, TodoRow{ID: "todo_order_agent", Title: "Agent note", CreatedAt: base, UpdatedAt: base}); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range []TodoDecisionRow{
+			{ID: "dec_intent", Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64), CreatedAt: base.Add(2 * time.Second)},
+			{ID: "dec_agent", Source: DecisionAgent, CreatedAt: base.Add(time.Second)},
+		} {
+			r.TodoID, r.Question, r.Choice = "todo_order_agent", "Q "+r.ID, "C"
+			if ok, err := d.InsertTodoDecision(ctx, r); err != nil || !ok {
+				t.Fatalf("seed %s: ok=%v err=%v", r.ID, ok, err)
+			}
+		}
+		rows, err := d.ListTodoDecisions(ctx, "todo_order_agent", true)
+		if err != nil || len(rows) != 2 || rows[0].ID != "dec_agent" || !rows[0].CreatedAt.Equal(base.Add(time.Second)) {
+			t.Fatalf("agent note moved: rows=%+v err=%v", rows, err)
+		}
+	})
+}
+
 func TestRecoverTodoCancellationClockRollbackCompletedStatesAndLockOrder(t *testing.T) {
 	t.Run("clock_rollback_advances_done_at_and_updated_at_past_locked_decisions", func(t *testing.T) {
 		d, ctx := open(t), t.Context()
