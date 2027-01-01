@@ -756,6 +756,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 	callCtx, cancel := context.WithTimeout(ctx, b.ReadTimeout)
 	defer cancel()
 	out.hp, out.epoch = ps.lookup(src.Extension), epoch
+	out.generation = ps.tracker.procGeneration(out.hp)
 	if !memoryRuntimeEpoch(out.hp, epoch) {
 		r.Err = ErrSourceChanged
 		return out
