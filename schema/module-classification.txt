@@ -213,7 +213,7 @@ go server/internal/assistant/conversation/direction/directiontest core
 go server/internal/assistant/conversation/mainchat core
 go server/internal/assistant/conversation/origins core
 go server/internal/assistant/conversation/relay core
-go server/internal/assistant/conversation/frontlane front-lane
+go server/internal/assistant/conversation/frontlane core
 go server/internal/assistant/conversation/titles core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
@@ -948,6 +948,7 @@ go server/internal/hub/taskcaps/moduleholdtest core
 go server/internal/hub/taskcaps/phonefallback core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
+go server/internal/hub/uiplacements/surfacerelay core
 go server/internal/hub/uiplacements/usagetest core
 go server/internal/hub/updateprogram core
 go server/internal/hub/updateprogram/upgradetest core

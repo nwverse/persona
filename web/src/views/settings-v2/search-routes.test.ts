@@ -89,7 +89,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
   ["labs", { category: "labs" }, [
     "labs", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
-    "main-tray-exclude-directions-lab", "front-lane-shadow-lab",
+    "main-tray-exclude-directions-lab", "front-lane-shadow-lab", "front-lane-lab",
     "meeting-auto-join-lab",
     "online-meetings-lab",
     "task-detail-tabs-lab",
