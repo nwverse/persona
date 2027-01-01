@@ -1656,3 +1656,109 @@ func TestStoreSPIRound6FailClosedTopicSummarySkipBrokenSnapshotDirectIngestAndUn
 		t.Fatalf("expected UndoTopicBatch(NewGroup) to emit ContextBackend.DeleteEntity after locks release")
 	}
 }
+
+func TestStoreSPIRound7TimelineAckAndRezoneCoverageContextPuts(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{}
+
+	st, err := NewStoreWithOptions(t.TempDir(), nil, WithBlobCodec(codec, nil), WithContextBackend(backend))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st}
+	utc := time.UTC
+	if _, err := st.Rezone(utc); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, utc)
+
+	if err := st.PutProject(&Project{
+		Slug:    "ack-rezone-proj",
+		Name:    "Ack Rezone Project",
+		Kind:    "short",
+		Status:  "active",
+		Created: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Lock summary via user update so ack_timeline_through is allowed.
+	if _, err := eng.ApplyUser(KindProject, "ack-rezone-proj", UserUpdate{
+		Update: Update{Summary: "Locked human summary"},
+	}); err != nil {
+		t.Fatalf("ApplyUser(summary): %v", err)
+	}
+	if err := st.AppendLog("ack-rezone-proj", now.Add(time.Hour), "Chat A", "new milestone reached"); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := eng.Get(KindProject, "ack-rezone-proj", 0)
+	if err != nil || detail.Freshness == nil {
+		t.Fatalf("Get(ack-rezone-proj) = (%+v, %v)", detail, err)
+	}
+	projCur, ok := st.Project("ack-rezone-proj")
+	if !ok {
+		t.Fatal("Project(ack-rezone-proj) missing")
+	}
+	timeline := st.projectTimeline(projCur, false)
+	if timeline.end <= 0 {
+		t.Fatalf("unexpected timeline end %d", timeline.end)
+	}
+
+	// 1. Standalone ack_timeline_through emits ContextBackend.PutEntity strictly after applyMu and archive locks release.
+	var ackPutSeen atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindProject && string(env.ID) == "ack-rezone-proj" {
+			st.applyMu.Lock()
+			st.metaMu.Lock()
+			st.mu.Lock()
+			st.mu.Unlock()
+			st.metaMu.Unlock()
+			st.applyMu.Unlock()
+			if bytes.Contains(env.MetaJSON, []byte(`"field_coverage"`)) && strings.Contains(env.Summary, "Locked human summary") {
+				ackPutSeen.Store(true)
+			}
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+
+	ackThrough := timeline.end
+	if _, err := eng.ApplyUser(KindProject, "ack-rezone-proj", UserUpdate{
+		AckTimelineThrough: &ackThrough,
+		AckTimelineHash:    detail.Freshness.TimelineHash,
+	}); err != nil {
+		t.Fatalf("ApplyUser(ack_timeline_through): %v", err)
+	}
+	if !ackPutSeen.Load() {
+		t.Fatalf("expected ack_timeline_through to emit ContextBackend.PutEntity after releasing applyMu/metaMu")
+	}
+
+	// 2. Store.Rezone into a different timezone rewrites coverage offsets/hashes and emits ContextBackend.PutEntity
+	//    strictly after archive locks release.
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rezonePutSeen atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindProject && string(env.ID) == "ack-rezone-proj" {
+			st.metaMu.Lock()
+			st.mu.Lock()
+			st.mu.Unlock()
+			st.metaMu.Unlock()
+			if bytes.Contains(env.MetaJSON, []byte(`"timeline_before_rezone"`)) {
+				rezonePutSeen.Store(true)
+			}
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+
+	if moved, err := st.Rezone(shanghai); err != nil || moved == 0 {
+		t.Fatalf("Rezone(Asia/Shanghai) = (%d, %v), want moved > 0", moved, err)
+	}
+	if !rezonePutSeen.Load() {
+		t.Fatalf("expected Store.Rezone coverage update to emit ContextBackend.PutEntity after archive locks release")
+	}
+}

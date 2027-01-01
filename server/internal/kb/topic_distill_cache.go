@@ -367,6 +367,8 @@ func (c distillLogCount) matchesMeta(savedStamp distillFileStamp, meta projectDi
 func (s *Store) distillLogLines(slug string, meta projectDistillMeta) int {
 	key := distillSourceKey{KindProject, slug}
 	c := &s.distillLogCounts
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	c.mu.Lock()
 	defer c.mu.Unlock()

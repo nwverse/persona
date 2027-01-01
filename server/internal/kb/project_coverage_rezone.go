@@ -33,7 +33,12 @@ func (s *Store) rezoneProjectCoverage(slug string, old, rewritten []byte, starts
 		changed = true
 	}
 	if changed {
-		return s.writeProjectReplayMetadata(&project)
+		if err := s.writeProjectReplayMetadata(&project); err != nil {
+			return err
+		}
+		// Always called while archive locks are held; callers wrap lockArchive in enterContextDefer/leaveContextDefer
+		// so the callback dispatches strictly after all Store locks release.
+		s.notifyContextPut(KindProject, slug, nil, "", false)
 	}
 	return nil
 }

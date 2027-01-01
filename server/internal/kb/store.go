@@ -919,6 +919,8 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 	if s.readOnly {
 		return ErrReadOnly
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.metaMu.Lock()
 	target, exists, resolveErr := s.resolveLiveProjectSlug(slug)
 	if resolveErr != nil {
@@ -1008,9 +1010,11 @@ func (s *Store) scanLog(slug string, f func(line []byte) bool) {
 	if !validProjectSlug(slug) {
 		return
 	}
+	s.enterContextDefer()
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
+	s.leaveContextDefer()
 	stopped := false
 	visit := func(line []byte) bool {
 		if !f(line) {

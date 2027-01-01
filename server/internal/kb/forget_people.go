@@ -134,6 +134,9 @@ func (e *Engine) purgePersonSources(pid, source string, chats []string, linked b
 		if err := removeForgottenFile(s.path(KindPerson, pid, "summary.md")); err != nil {
 			return err
 		}
+		if !changed {
+			s.notifyContextPut(KindPerson, pid, nil, "", true)
+		}
 	} else if err := s.putSummary(KindPerson, pid, e.renderPersonSummary(p, profiles), true); err != nil {
 		return err
 	}

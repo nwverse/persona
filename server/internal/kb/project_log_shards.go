@@ -146,9 +146,11 @@ func (s *Store) projectActiveLog(slug string) []string {
 	if !validProjectSlug(slug) {
 		return nil
 	}
+	s.enterContextDefer()
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
+	s.leaveContextDefer()
 	file, info, err := openRegularFileStrict(s.path(KindProject, slug, "log.md"))
 	if err != nil {
 		return nil

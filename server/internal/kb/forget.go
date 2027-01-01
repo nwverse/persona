@@ -529,6 +529,8 @@ func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
 	if !validProjectSlug(slug) {
 		return fmt.Errorf("invalid project slug %q", slug)
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	defer func() {
 		s.unlockArchive()
