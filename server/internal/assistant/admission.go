@@ -69,6 +69,7 @@ type admissionLimits = admissionline.TaskLimits
 type admissionBook struct {
 	mu                 sync.Mutex
 	cached             *AdmissionSettings
+	directionCaps      map[string]int // the lines of cached by direction, as stored (admissionForLeads)
 	at                 time.Time
 	gen                uint64
 	machineClaims      map[string]int
@@ -125,9 +126,9 @@ func (s *Service) readAdmissionSettings(ctx context.Context) (AdmissionSettings,
 	st := s.store()
 	b.mu.Lock()
 	if b.cached != nil && (st == nil || time.Since(b.at) < admissionSettingsFresh) {
-		v := *b.cached
+		v, caps := *b.cached, b.directionCaps
 		b.mu.Unlock()
-		return v, nil
+		return s.admissionForLeads(ctx, v, caps)
 	}
 	gen := b.gen
 	b.mu.Unlock()
@@ -138,23 +139,32 @@ func (s *Service) readAdmissionSettings(ctx context.Context) (AdmissionSettings,
 			return AdmissionSettings{}, err
 		}
 	}
-	// The stored map is keyed by stable ids; the in-memory cache and the public cap lookup use the lead conversations.
-	// Read the identities once for all entries. A failure returns an error so the last-good fallback is used.
-	if len(v.DirectionCapByDirection) > 0 {
-		ids, err := s.directionIdentities(ctx, slices.Collect(maps.Keys(v.DirectionCapByDirection)))
-		if err != nil {
-			return AdmissionSettings{}, err
-		}
-		v.DirectionCapByDirection = admissionline.DisplayDirectionCapKeys(maps.Clone(v.DirectionCapByDirection), ids.Shown)
+	caps := v.DirectionCapByDirection
+	v, err := s.admissionForLeads(ctx, v, caps)
+	if err != nil {
+		return AdmissionSettings{}, err
 	}
 	b.mu.Lock()
 	if b.gen == gen {
 		cp := v
-		b.cached, b.at = &cp, time.Now()
+		b.cached, b.directionCaps, b.at = &cp, caps, time.Now()
 	} else if b.cached != nil {
 		v = *b.cached
 	}
 	b.mu.Unlock()
+	return v, nil
+}
+
+// admissionForLeads is v with caps, the stored lines by direction, under who leads each now: starts and the owner's
+// screen know a direction by its lead. It is asked at every read, so a line follows a handoff at once.
+func (s *Service) admissionForLeads(ctx context.Context, v AdmissionSettings, caps map[string]int) (AdmissionSettings, error) {
+	if len(caps) > 0 {
+		ids, err := s.supervisors(ctx).Identities(ctx, nil)
+		if err != nil {
+			return AdmissionSettings{}, err
+		}
+		v.DirectionCapByDirection = admissionline.ShownDirectionCaps(caps, ids.Shown)
+	}
 	return v, nil
 }
 
@@ -200,11 +210,11 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 	return osName, nodeTimezone, isHub
 }
 
-// directionCap resolves one start's direction line. The setting is keyed by the direction's stable id, so the
-// supervising conversation taskDirection reports is mapped through the seats first. The same map also accepts the
-// direction's displayed name for a hand-written setting. A task's knowledge-base project stays as the fallback the
-// original gate shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive value imposes
-// a limit. The in-flight count keeps matching the supervising conversation (directionCountLocked).
+// directionCap resolves one start's direction line. The count is taken per supervising conversation, so the first and
+// exact match is DirectionCapByDirection under that conversation, as readAdmissionSettings gives it; the same map also
+// accepts the direction's displayed name for a hand-written setting. A task's knowledge-base project stays as the
+// fallback the original gate shipped with, then the global DirectionCap. Nil and zero mean unlimited; only a positive
+// value imposes a limit.
 func (s *Service) directionCap(ctx context.Context, direction, project string, cfg AdmissionSettings) int {
 	name, _ := s.directionDisplayName(ctx, direction)
 	return admissionline.DirectionCap(cfg, direction, name, project)
@@ -939,6 +949,10 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 		return nil, err
 	}
 	in.Revision = was.Revision // compare the lines, not the document revision
+	in, stored, err := s.admissionByDirection(ctx, in)
+	if err != nil {
+		return nil, err
+	}
 	before, _ := json.Marshal(was)
 	after, _ := json.Marshal(in)
 	if bytes.Equal(before, after) {
@@ -952,7 +966,7 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 		return admissionline.NamedChangeCard(l, was, in, cfg.MachineID, machines, directions, projects)
 	}
 	applyFn := func(ctx context.Context) (string, error) {
-		saved, err := s.compareAdmissionSetting(ctx, was.Revision, in)
+		saved, err := s.compareAdmissionSetting(ctx, was.Revision, in, stored)
 		if err != nil {
 			return "", err
 		}
@@ -966,7 +980,7 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 			before: settings.RedactJSONForPreview(before),
 			after:  settings.RedactJSONForPreview(after),
 		},
-		proposalDigest: settingProposalDigest(admissionSettingsKey, "set", string(before), string(after)),
+		proposalDigest: settingProposalDigest(admissionSettingsKey, "set", string(before), string(reversibleSettingJSON(stored))),
 		cardText:       cardText,
 		cardDiff: func(l i18n.Lang) *settings.CardDiff {
 			title, note, _ := strings.Cut(cardText(l), "\n")
@@ -977,25 +991,34 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 	}, nil
 }
 
-// compareAdmissionSetting writes in with the revision expected+1 and refreshes the cache when the write won, so
-// concurrent stale reads cannot overwrite the approved lines and the next start sees them at once.
-func (s *Service) compareAdmissionSetting(ctx context.Context, expected int64, in AdmissionSettings) (bool, error) {
+// admissionByDirection is in with its direction lines under the leads of today, and as it is stored: under the ids the
+// directions keep.
+func (s *Service) admissionByDirection(ctx context.Context, in AdmissionSettings) (shown, stored AdmissionSettings, err error) {
+	shown, stored = in, in
+	if len(in.DirectionCapByDirection) > 0 {
+		ids, err := s.supervisors(ctx).Identities(ctx, nil)
+		if err != nil {
+			return shown, stored, err
+		}
+		if stored.DirectionCapByDirection, err = admissionline.StoredDirectionCaps(in.DirectionCapByDirection, ids.Fixed); err != nil {
+			return shown, stored, fmt.Errorf("%w: %v", admissionapi.ErrValidation, err)
+		}
+		shown.DirectionCapByDirection = admissionline.ShownDirectionCaps(stored.DirectionCapByDirection, ids.Shown)
+	}
+	return shown, stored, nil
+}
+
+// compareAdmissionSetting writes stored with the revision expected+1 and refreshes the cache with in, the same lines as
+// readAdmissionSettings gives them, when the write won, so concurrent stale reads cannot overwrite the approved lines
+// and the next start sees them at once.
+func (s *Service) compareAdmissionSetting(ctx context.Context, expected int64, in, stored AdmissionSettings) (bool, error) {
 	cas, ok := s.store().(interface {
 		CompareSetting(context.Context, string, int64, any) (bool, error)
 	})
 	if !ok {
 		return false, errors.New("the store cannot compare settings")
 	}
-	in.Revision = expected + 1
-	ids, err := s.directionIdentities(ctx, slices.Collect(maps.Keys(in.DirectionCapByDirection)))
-	if err != nil {
-		return false, err
-	}
-	stored := in
-	stored.DirectionCapByDirection, err = admissionline.RewriteDirectionCapKeys(maps.Clone(in.DirectionCapByDirection), ids.Fixed)
-	if err != nil {
-		return false, err
-	}
+	in.Revision, stored.Revision = expected+1, expected+1
 	saved, err := cas.CompareSetting(ctx, admissionSettingsKey, expected, stored)
 	if err != nil {
 		return false, err
@@ -1006,7 +1029,7 @@ func (s *Service) compareAdmissionSetting(ctx context.Context, expected int64, i
 	cp := in
 	s.admission.mu.Lock()
 	s.admission.gen++
-	s.admission.cached, s.admission.at = &cp, time.Now()
+	s.admission.cached, s.admission.directionCaps, s.admission.at = &cp, stored.DirectionCapByDirection, time.Now()
 	s.admission.mu.Unlock()
 	s.admission.wake.Signal()
 	s.wakePendingPlacement()
@@ -1035,7 +1058,11 @@ func (h admissionAPIHost) SaveAdmission(ctx context.Context, expected int64, raw
 	if err := admissionline.ValidateSettings(in); err != nil {
 		return assistantwire.AdmissionView{}, fmt.Errorf("%w: %v", admissionapi.ErrValidation, err)
 	}
-	saved, err := h.s.compareAdmissionSetting(ctx, expected, in)
+	in, stored, err := h.s.admissionByDirection(ctx, in)
+	if err != nil {
+		return assistantwire.AdmissionView{}, err
+	}
+	saved, err := h.s.compareAdmissionSetting(ctx, expected, in, stored)
 	if err != nil {
 		return assistantwire.AdmissionView{}, err
 	}

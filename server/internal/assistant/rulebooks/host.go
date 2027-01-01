@@ -54,10 +54,6 @@ type Host interface {
 	// DirectionProject is the project of the direction conversation id leads (conversation/direction), and whether
 	// that direction is open (it has not ended); "", false when there is none (2 uses).
 	DirectionProject(ctx context.Context, id string) (project string, open bool)
-	// DirectionKey maps a lead conversation or fixed id to the stable direction id leader roles store.
-	DirectionKey(ctx context.Context, id string) (string, error)
-	// DirectionLead maps a stored fixed direction id to its current lead conversation ("" when none).
-	DirectionLead(ctx context.Context, key string) (string, bool)
 	// EntriesReadAccess is the ledger API's ReadAccess: whether the extension's live grant reads the ledger (1 uses).
 	EntriesReadAccess(id string) (bool, bool)
 	// EntriesChanged tells the extensions that subscribed that a ledger entry changed (the hub's EntriesEvent); nil
@@ -82,9 +78,15 @@ type Change struct {
 	summary  string
 	cardText func(l i18n.Lang) string
 	apply    func(ctx context.Context) (string, error)
+	digest   string
 }
 
 // Parts are the change's summary, the card's text and what approving it applies; each is empty when it has none.
 func (c *Change) Parts() (summary string, cardText func(l i18n.Lang) string, apply func(ctx context.Context) (string, error)) {
 	return c.summary, c.cardText, c.apply
 }
+
+// Digest tells this change from any other (settings.ProposalDigest), by what it stores: the card's text names rulebooks
+// only, and the conversation that leads a direction when the card is shown may lead another when it is approved. Empty
+// for a change that only its card's text tells.
+func (c *Change) Digest() string { return c.digest }

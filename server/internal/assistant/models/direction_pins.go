@@ -13,6 +13,7 @@ import (
 	jsonv2 "encoding/json/v2"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +30,7 @@ import (
 //   - Switch all models lists the lead as skipped (pinned_direction) and leaves it alone.
 // Deleting the pin returns the direction to the defaults.
 
-// DirectionPinsKey is the settings key of the direction pins, a map from the lead's session id.
+// DirectionPinsKey is the settings key of the direction pins, a map from the id a direction keeps.
 const DirectionPinsKey = "assistant.direction_model_pins"
 
 // DirectionPinBodyMax bounds PUT /api/v1/model-config/direction-pins/{direction}.
@@ -39,20 +40,12 @@ func (c *Component) isDirectionLead(ctx context.Context, sid string) bool {
 	return c.directions != nil && sid != "" && c.directions.IsDirectionLead(ctx, sid)
 }
 
-// pinKey maps the conversation or fixed id a call names to the stable key the pin is stored under.
-func (c *Component) pinKey(ctx context.Context, dir string) (string, error) {
+// directionIdentities tell the directions the pins are stored under from the leads they are set and shown by.
+func (c *Component) directionIdentities(ctx context.Context) (supervisionstore.Identities, error) {
 	if c.directions == nil {
-		return dir, nil
+		return supervisionstore.Identities{}, nil
 	}
-	return c.directions.DirectionKey(ctx, dir)
-}
-
-// pinLead answers the current conversation to show for a stored key; false when it has no lead.
-func (c *Component) pinLead(ctx context.Context, key string) (string, bool) {
-	if c.directions == nil {
-		return key, true
-	}
-	return c.directions.DirectionLead(ctx, key)
+	return c.directions.DirectionIdentities(ctx)
 }
 
 func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, int64, error) {
@@ -80,12 +73,12 @@ func (c *Component) DirectionModelPin(ctx context.Context, dir string) (assistan
 		c.host.Logf("direction pins: %v", err)
 		return assistantwire.ModelDirectionPin{}, false
 	}
-	key, err := c.pinKey(ctx, dir)
+	ids, err := c.directionIdentities(ctx)
 	if err != nil {
-		c.host.Logf("direction pin identity: %v", err)
+		c.host.Logf("direction pins: %v", err)
 		return assistantwire.ModelDirectionPin{}, false
 	}
-	pin, ok := pins[key]
+	pin, ok := pins[ids.Led(dir)]
 	if !ok || pin.Provider == "" || !c.isDirectionLead(ctx, dir) {
 		return assistantwire.ModelDirectionPin{}, false
 	}
@@ -117,12 +110,13 @@ func (c *Component) updateDirectionPin(ctx context.Context, dir string, pin *ass
 	if !ok {
 		return false, i18n.Err("assistant-models.err_no_database")
 	}
+	ids, err := c.directionIdentities(ctx)
+	if err != nil {
+		return false, err
+	}
+	key := ids.Led(dir)
 	for range 2 {
 		pins, revision, err := c.readDirectionPins(ctx)
-		if err != nil {
-			return false, err
-		}
-		key, err := c.pinKey(ctx, dir)
 		if err != nil {
 			return false, err
 		}
@@ -238,15 +232,14 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 	if err != nil {
 		return assistantwire.ModelDirectionPins{}, err
 	}
+	ids, err := c.directionIdentities(ctx)
+	if err != nil {
+		return assistantwire.ModelDirectionPins{}, err
+	}
 	out := assistantwire.ModelDirectionPins{Pins: []assistantwire.ModelDirectionPin{}}
 	for _, key := range slices.Sorted(maps.Keys(pins)) {
-		if pin := pins[key]; pin.Provider != "" {
-			lead, ok := c.pinLead(ctx, key)
-			if !ok || lead == "" {
-				// A stale pin whose direction no longer has a lead must not fail the whole page; skip and keep the row.
-				c.host.Logf("direction pin %s has no current lead; skipped in list", key)
-				continue
-			}
+		pin := pins[key]
+		if lead, ok := ids.Shown(key); ok && pin.Provider != "" {
 			pin.DirectionID = wireids.SessionID(lead)
 			out.Pins = append(out.Pins, pin)
 		}
@@ -255,13 +248,8 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 		out.Leads = []assistantwire.ModelDirectionLead{}
 		for _, id := range c.directions.DirectionLeads(ctx) {
 			title, _, _ := c.switchAllConversation(ctx, "", id)
-			key, err := c.pinKey(ctx, id)
-			if err != nil {
-				c.host.Logf("direction pin lead key %s: %v", id, err)
-				continue
-			}
 			out.Leads = append(out.Leads, assistantwire.ModelDirectionLead{DirectionID: wireids.SessionID(id), Title: cmp.Or(title, id),
-				Pinned: pins[key].Provider != ""})
+				Pinned: pins[ids.Led(id)].Provider != ""})
 		}
 	}
 	return out, nil
@@ -289,7 +277,7 @@ func (c *Component) checkDirectionPin(ctx context.Context, in assistantwire.Mode
 func (c *Component) serveDirectionPins(w http.ResponseWriter, r *http.Request) {
 	out, err := c.directionPinList(r.Context())
 	if err != nil {
-		apierr.Write(w, http.StatusInternalServerError, err)
+		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	apierr.WriteJSON(w, out)
@@ -354,11 +342,15 @@ func (s *switchAllPlan) planPins(ctx context.Context) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	ids, err := c.directionIdentities(ctx)
+	if err != nil {
+		return nil, err
+	}
 	pinned := map[string]bool{}
 	for _, key := range slices.Sorted(maps.Keys(pins)) {
 		pin := pins[key]
-		lead, ok := c.pinLead(ctx, key)
-		if !ok || lead == "" || pin.Provider == "" || !c.isDirectionLead(ctx, lead) {
+		lead, ok := ids.Shown(key)
+		if !ok || pin.Provider == "" || !c.isDirectionLead(ctx, lead) {
 			continue
 		}
 		pinned[lead] = true

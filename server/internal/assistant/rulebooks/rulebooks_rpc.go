@@ -65,7 +65,11 @@ func (c *Component) Request(ctx context.Context, method string, params json.RawM
 				return nil, true, rulebookDenied(method, extwire.ScopeAssistantEntriesRead)
 			}
 		}
-		return assistantwire.RulebooksListResult{Rulebooks: c.LoadRulebooks(ctx), Factbooks: c.loadFactbooks(ctx)}, true, nil
+		books, err := c.shownRulebooks(ctx)
+		if err != nil {
+			return nil, true, err
+		}
+		return assistantwire.RulebooksListResult{Rulebooks: books, Factbooks: c.loadFactbooks(ctx)}, true, nil
 	case assistantwire.MethodAssistantEntriesWrite:
 		// The entry bytes are decoded apart from the envelope: the outer
 		// decoder's DisallowUnknownFields cannot cross AssistantEntry's custom
@@ -146,7 +150,10 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 		return false
 	}
 	main := c.host.MainConversation(ctx)
-	leader := c.host.IsLeader(ctx, session)
+	leader, led := c.host.IsLeader(ctx, session), ""
+	if leader {
+		led = c.ledBy(ctx, session, cfg)
+	}
 	for _, role := range cfg.Writers.Roles {
 		switch {
 		case role == "main":
@@ -159,8 +166,7 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 			}
 		case strings.HasPrefix(role, "leader:") && leader:
 			want := strings.TrimPrefix(role, "leader:")
-			// Stored leader roles key on the direction's stable id; resolve this conversation once.
-			if key, err := c.host.DirectionKey(ctx, session); err == nil && key != "" && want == key {
+			if want == led {
 				return true
 			}
 			if p, _ := c.host.DirectionProject(ctx, session); p != "" && p == want {

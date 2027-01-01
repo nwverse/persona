@@ -42,8 +42,6 @@ type Host interface {
 	CardTodoScope(ctx context.Context, todo, machine, session string) (id, project, supervisor, direction string)
 	// IsLeader says whether conversation is a direction's leader.
 	IsLeader(ctx context.Context, conversation string) bool
-	// DirectionKey maps a lead conversation or fixed id to the stable direction id tags store.
-	DirectionKey(ctx context.Context, id string) (string, error)
 	// LeaderBoundProject is the knowledge base project a leader conversation's direction is bound to, its slug and its
 	// name; "" each when it has none.
 	LeaderBoundProject(ctx context.Context, session string) (slug, name string)

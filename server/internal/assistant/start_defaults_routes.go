@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -22,12 +21,12 @@ func (s *Service) startDefaultsRoutes() {
 	s.startDefaultsPreviewRoutes() // start_defaults_preview.go
 	s.handle("GET /api/v1/assistant/start-defaults", func(w http.ResponseWriter, r *http.Request) {
 		policy := s.settings(r.Context()).StartDefaults.InForce(time.Now().UTC())
-		var ids supervisionstore.Identities
-		if keys := policy.DirectionKeys(); len(keys) > 0 {
-			ids, _ = s.directionIdentities(r.Context(), keys)
+		ids, err := s.startDefaultSeats(r.Context(), policy)
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
 		}
-		policy = policy.DisplayDirectionKeys(ids.Shown)
-		apierr.WriteJSON(w, map[string]any{"start_defaults": policy})
+		apierr.WriteJSON(w, map[string]any{"start_defaults": policy.Shown(ids.Shown)})
 	})
 
 	s.handle("PUT /api/v1/assistant/start-defaults", func(w http.ResponseWriter, r *http.Request) {
@@ -75,17 +74,13 @@ func (s *Service) startDefaultsRoutes() {
 			}
 			saved = saved.WrittenBy(author)
 		}
-		var ids supervisionstore.Identities
-		if keys := saved.DirectionKeys(); len(keys) > 0 {
-			ids, err = s.directionIdentities(r.Context(), keys)
-			if err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, errors.New("direction identities unavailable"))
-				return
-			}
+		ids, err := s.startDefaultSeats(r.Context(), saved)
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
 		}
-		saved, shown := startdefaults.ConvertDirectionKeys(saved, ids.Fixed, ids.Shown)
 		_, err = s.updateSettings(r.Context(), func(v *Settings) error {
-			v.StartDefaults.Save(saved)
+			v.StartDefaults.Save(saved.Stored(ids.Fixed))
 			return nil
 		})
 		if err != nil {
@@ -93,6 +88,6 @@ func (s *Service) startDefaultsRoutes() {
 			return
 		}
 		s.settingsChanged(r.Context())
-		apierr.WriteJSON(w, map[string]any{"start_defaults": shown})
+		apierr.WriteJSON(w, map[string]any{"start_defaults": saved.Stored(ids.Fixed).Shown(ids.Shown)})
 	})
 }

@@ -173,12 +173,12 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		return assembled{}
 	}
 	now := time.Now().UTC()
-	// Decision tags carry the direction's stable id; match the direction this session currently leads. A failed
-	// identity read disables only the direction match (other session/todo matchers still apply), never the raw id.
-	sessionDirection, dirErr := s.directionFixed(ctx, session)
-	if dirErr != nil {
-		s.logf("leader memory direction identities unavailable: %v", dirErr)
-		sessionDirection = ""
+	// A card's tag names the direction by the id it keeps. Unread, no entry is matched by its direction.
+	led := ""
+	if ids, err := s.supervisors(ctx).Identities(ctx, nil); err != nil {
+		s.logf("decisions of direction lead %s: %v", session, err)
+	} else {
+		led = ids.Led(session)
 	}
 	todosLoaded := false
 	lookupTodo := func(id string) (Todo, bool) {
@@ -215,7 +215,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		dirID := entryDirectionID(e)
 		matchesSession := e.Source.Session == session || slices.Contains(e.RelayedVia, session)
 		matchesProject := projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)
-		matchesDir := dirID != "" && dirID == sessionDirection
+		matchesDir := dirID != "" && dirID == led
 		matchesTodo := hasTodo && ((todo.Supervision != nil && todo.Supervision.Supervisor == session) ||
 			todo.Origin == session ||
 			(todo.DirectionID != "" && todo.DirectionID == session) ||

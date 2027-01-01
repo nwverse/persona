@@ -3,11 +3,14 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -278,4 +281,72 @@ func TestDroppingALeadsPickKeepsAnotherPin(t *testing.T) {
 	if pin, ok := r.c.DirectionModelPin(t.Context(), "lead-1"); !ok || pin.Model != "claude-pinned" {
 		t.Fatalf("another model's pin = %+v, %v", pin, ok)
 	}
+}
+
+// seatedLeads counts the reads of r's seats.
+type seatedLeads struct {
+	pinLeadHost
+	store any
+	reads int
+}
+
+func (h *seatedLeads) DirectionIdentities(ctx context.Context) (supervisionstore.Identities, error) {
+	h.reads++
+	return supervisionstore.ReadIdentities(ctx, h.store)
+}
+
+// A direction's pin is its lead's, and no longer that of the lead that left: in the snapshot, the list, a start and a
+// switch of all models, each of which reads the seats once.
+func TestDirectionPinFollowsTheLead(t *testing.T) {
+	r := newPinRig(t)
+	if err := r.db.Transaction(t.Context(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(t.Context(), `INSERT INTO assistant_supervisors(conversation_id,scope,ended_at) VALUES('x','direction',now());
+			INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('y','direction');
+			INSERT INTO assistant_direction_successions(seat_id,from_seat_id,direction_id) SELECT max(seat_id),min(seat_id),'x' FROM assistant_supervisors;
+			INSERT INTO assistant_supervisors(conversation_id,scope) VALUES('x','direction')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := &seatedLeads{pinLeadHost: pinLeadHost{leads: map[string]bool{"x": true, "y": true}, order: []string{"x", "y"}}, store: r.db}
+	r.c.directions = h
+	r.put(DirectionPinsKey, map[string]assistantwire.ModelDirectionPin{"x": {Provider: "launcher.claude", Model: "claude-lead"}})
+	once := func(what string) {
+		t.Helper()
+		if h.reads != 1 {
+			t.Errorf("%s read the seats %d times", what, h.reads)
+		}
+		h.reads = 0
+	}
+	picks := map[string]ModelPick{"x": {MachineID: "server", Launcher: "claude"}, "y": {MachineID: "server", Launcher: "claude"}}
+	if got := r.c.PinnedPicks(t.Context(), "", []string{"x", "y"}, picks); got["x"] || !got["y"] {
+		t.Errorf("pinned in the snapshot: %v, want y's only", got)
+	}
+	once("the snapshot")
+	if _, ok := r.c.DirectionModelPin(t.Context(), "y"); !ok {
+		t.Error("y starts without its direction's pin")
+	}
+	once("a start")
+	if pin, ok := r.c.DirectionModelPin(t.Context(), "x"); ok {
+		t.Errorf("x starts with the pin of the direction it left: %+v", pin)
+	}
+	h.reads = 0
+	list, err := r.c.directionPinList(t.Context())
+	if err != nil || len(list.Pins) != 1 || list.Pins[0].DirectionID != "y" {
+		t.Errorf("listed %+v (%v), want y's pin", list.Pins, err)
+	}
+	once("the list")
+	h.store = brokenSeats{}
+	if _, err := r.c.directionPinList(t.Context()); err == nil {
+		t.Error("the list leaves the pins out when the seats cannot be read")
+	}
+	if got := r.c.PinnedPicks(t.Context(), "", []string{"y"}, picks); got["y"] {
+		t.Error("a pin is shown without knowing whose")
+	}
+}
+
+type brokenSeats struct{}
+
+func (brokenSeats) Transaction(context.Context, func(pgx.Tx) error) error {
+	return errors.New("unread")
 }

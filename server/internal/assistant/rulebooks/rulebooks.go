@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/factbooks"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -255,7 +256,10 @@ func Render(cfg assistantwire.RulebookConfig, entries []proto.AssistantEntry, no
 
 // GetRulebooks is assistant.rulebooks as saved, a JSON list.
 func (c *Component) GetRulebooks(ctx context.Context) (string, error) {
-	books := c.displayBookKeys(ctx, c.LoadRulebooks(ctx))
+	books, err := c.shownRulebooks(ctx)
+	if err != nil {
+		return "", err
+	}
 	raw, err := json.Marshal(books)
 	return "now: " + string(raw) + "\n", err
 }
@@ -272,10 +276,11 @@ func (s *Component) SetRulebooks(ctx context.Context, raw json.RawMessage) (*Cha
 	if err != nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_rulebooks", i18n.Args{"err": err.Error()})
 	}
-	value, err = s.rewriteBookKeys(ctx, value)
+	ids, err := s.identities(ctx, value...)
 	if err != nil {
-		return nil, i18n.Err("assistant-settings_tool.bad_rulebooks", i18n.Args{"err": err.Error()})
+		return nil, err
 	}
+	value = withRoles(value, func(x string) (string, bool) { return ids.Fixed(x), true })
 	before := s.LoadRulebooks(ctx)
 	if reflect.DeepEqual(before, value) || len(before) == 0 && len(value) == 0 {
 		return &Change{summary: i18n.T(s.host.Lang(ctx), "assistant-settings_tool.rulebooks_unchanged")}, nil
@@ -293,7 +298,7 @@ func (s *Component) SetRulebooks(ctx context.Context, raw json.RawMessage) (*Cha
 		}
 		return strings.Join(names, ", ")
 	}
-	return &Change{cardText: func(l i18n.Lang) string {
+	return &Change{digest: settings.ProposalDigest("assistant.rulebooks", "set", string(settings.SettingJSON(before)), string(settings.SettingJSON(value))), cardText: func(l i18n.Lang) string {
 		return i18n.T(l, "assistant-settings_tool.change_rulebooks", i18n.Args{"before": slugs(l, before), "after": slugs(l, value)})
 	}, apply: func(ctx context.Context) (string, error) {
 		if err := s.host.SaveRulebooks(ctx, value); err != nil {

@@ -135,7 +135,7 @@ func (s *Service) autopullCanonMachine(machine string) string {
 func (s *Service) autopullNow() time.Time { return s.autopull.Now() }
 
 func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID, todoID string) {
-	key, err := s.directionFixed(ctx, dirID)
+	key, err := s.supervisors(ctx).Fixed(ctx, dirID)
 	if err != nil {
 		s.logf("autopull replenish created: direction identities unavailable: %v", err)
 		return
@@ -144,25 +144,22 @@ func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID,
 }
 
 func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo, now time.Time) {
-	known := []string{t.DirectionID, t.Origin}
-	rawSupervisor := ""
-	var supervisionUpdatedAt time.Time
-	hasSupervision := t.Supervision != nil
-	if hasSupervision {
-		rawSupervisor = t.Supervision.Supervisor
-		supervisionUpdatedAt = t.Supervision.UpdatedAt
-		known = append(known, rawSupervisor)
-	}
-	ids, err := s.directionIdentities(ctx, known)
+	ids, err := s.supervisors(ctx).Identities(ctx, nil)
 	if err != nil {
 		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
 		return
 	}
-	ev := autopull.NewReplenishDeletedTodoEvent(
-		t.ID, t.Notes, t.DirectionID, rawSupervisor, t.Origin, hasSupervision,
+	var supervisor string
+	var supUpdated time.Time
+	if t.Supervision != nil {
+		supervisor = t.Supervision.Supervisor
+		supUpdated = t.Supervision.UpdatedAt
+	}
+	ev := autopull.NewDeletedTodoEvent(
+		t.ID, t.Notes, ids.Fixed(t.DirectionID), ids.Fixed(supervisor), ids.Fixed(t.Origin),
 		t.DoneAt != nil && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "",
 		t.Cancelled() || t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || (t.Supervision != nil && t.Supervision.State == todobook.ReviewCancelled),
-		t.CancelledAt, t.DoneAt, supervisionUpdatedAt, t.UpdatedAt, t.CreatedAt, ids.Fixed,
+		t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,
 	)
 	s.autopull.RecordReplenishTodoDeleted(ctx, s.store(), s.logf, ev, now)
 }
@@ -376,13 +373,8 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 	if !loaded {
 		return 0
 	}
-	// Resolve every bucket once. A failed identity read skips the whole tick: pruning or waking against raw
-	// conversation ids could delete another direction's cooldown or wake the wrong lead.
-	knownLeads := make([]string, 0, len(dirs))
-	for _, d := range dirs {
-		knownLeads = append(knownLeads, d.id)
-	}
-	identities, err := s.supervisors(ctx).Identities(ctx, knownLeads)
+	// Unread, the whole tick is skipped: pruning or waking by conversation could take another direction's cooldown.
+	identities, err := s.supervisors(ctx).Identities(ctx, nil)
 	if err != nil {
 		s.logf("autopull tick skipped: direction identities unavailable: %v", err)
 		return 0

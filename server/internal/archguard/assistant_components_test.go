@@ -117,7 +117,7 @@ var componentHooks = []struct {
 	// and read; its Agent-introduced Unread tests: the quiet mode's cache they read and set (#7891)
 	{"internal/assistant/agentprefs/hooks.go", 8},
 	// the root's card decision tests: a card's scope, tags and expiry, and how long a decision is kept (#7891)
-	{"internal/assistant/entrysources/hooks.go", 2},
+	{"internal/assistant/entrysources/hooks.go", 1},
 	// the root's list, count, board, later and direction tree tests: the views' clock; the database fixtures' cleanup:
 	// the wait for its timers (#43445)
 	{"internal/assistant/task/revision/hooks.go", 2},

@@ -365,11 +365,7 @@ func (h secondOpinionHost) LoadPlan(ctx context.Context, id assistantwire.PlanID
 	if err != nil || p == nil || scope != nil && (p.State != planOpen || !scope.Owns(p.Conversation)) {
 		return assistantwire.SecondOpinionPlanInput{}, false, nil
 	}
-	in, err := h.s.secondOpinionPlanInput(ctx, p)
-	if err != nil {
-		return assistantwire.SecondOpinionPlanInput{}, false, err
-	}
-	return in, true, nil
+	return h.s.secondOpinionPlanInput(p), true, nil
 }
 func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID, scope *secondopinionadapt.ReviewScope) (assistantwire.SecondOpinionDecisionInput, bool, error) {
 	if err := h.s.ensureTodosLoaded(ctx); err != nil && scope != nil {
@@ -382,11 +378,7 @@ func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID, 
 	})) {
 		return assistantwire.SecondOpinionDecisionInput{}, false, nil
 	}
-	in, err := h.s.secondOpinionDecisionInput(ctx, t)
-	if err != nil {
-		return assistantwire.SecondOpinionDecisionInput{}, false, err
-	}
-	return in, true, nil
+	return h.s.secondOpinionDecisionInput(ctx, t), true, nil
 }
 func (h secondOpinionHost) SessionWorktree(ctx context.Context, machine wireids.MachineID, session wireids.SessionID) (assistantwire.SecondOpinionSessionWorktree, bool) {
 	canon := h.s.canonical(string(machine))
@@ -415,81 +407,64 @@ func (h secondOpinionHost) ReadTrackedFiles(ctx context.Context, machine wireids
 	err := h.s.call(ctx, string(machine), proto.MethodWorktreeReadTracked, params, &out)
 	return out, err
 }
-func (s *Service) secondOpinionPlanInput(ctx context.Context, p *TaskPlan) (assistantwire.SecondOpinionPlanInput, error) {
+func (s *Service) secondOpinionPlanInput(p *TaskPlan) assistantwire.SecondOpinionPlanInput {
 	in := assistantwire.SecondOpinionPlanInput{PlanID: assistantwire.PlanID(p.ID), Tasks: make([]assistantwire.SecondOpinionPlanTaskInput, len(p.Tasks))}
-	var directionRaw string
-	for _, t := range p.Tasks {
-		if in.DirectionID == "" {
-			raw := cmp.Or(t.DirectionID, t.Supervisor)
-			if raw != "" {
-				key, err := s.directionFixed(ctx, raw)
-				if err != nil {
-					return in, err
-				}
-				// The name/notes lookup below must use the same task id the bucket key was derived from.
-				directionRaw, in.DirectionID = raw, assistantwire.SecondOpinionDirectionID(key)
-			}
-		}
-	}
-	tasks := make([]secondopinionadapt.PlanTaskData, len(p.Tasks))
 	for i, t := range p.Tasks {
-		userGoal := ""
-		if t.Brief != nil && t.Brief.Request != nil {
-			userGoal = t.Brief.Request.Text
+		if in.DirectionID == "" {
+			in.DirectionID = assistantwire.SecondOpinionDirectionID(cmp.Or(t.DirectionID, t.Supervisor))
 		}
-		tasks[i] = secondopinionadapt.PlanTaskData{
+		if in.UserGoal == "" && t.Brief != nil && t.Brief.Request != nil {
+			in.UserGoal = t.Brief.Request.Text
+		}
+		item := assistantwire.SecondOpinionPlanTaskInput{
 			Title: t.Title, Prompt: t.Prompt, Context: t.Context, Machine: t.Machine, Cwd: t.Cwd, Repo: t.Repo,
 			Launcher: t.Launcher, Model: t.Model, Effort: t.Effort, Permission: t.Permission, Readonly: t.Readonly,
-			Goal: t.Goal, DoneWhen: t.DoneWhen, Supervisor: t.Supervisor, UserGoal: userGoal,
+			Goal: t.Goal, DoneWhen: strings.Join(t.DoneWhen, "; "), Supervisor: t.Supervisor,
 		}
 		if t.WriteScope != nil {
-			tasks[i].WritePrefixes, tasks[i].ChangedFiles = t.WriteScope.WritePrefixes, t.WriteScope.ChangedFiles
+			item.WritePrefixes, item.ChangedFiles = t.WriteScope.WritePrefixes, t.WriteScope.ChangedFiles
 		}
 		if t.Workspace != nil {
-			tasks[i].WorkspaceHint = cmp.Or(t.Workspace.Branch, t.Workspace.Mode)
+			item.WorkspaceHint = cmp.Or(t.Workspace.Branch, t.Workspace.Mode)
 		}
+		in.Tasks[i] = item
 	}
-	var directionName, directionGoal string
-	if d := s.directions().Of(directionRaw); d != nil {
-		directionName, directionGoal = d.Name, d.Notes
+	if d := s.directions().Of(string(in.DirectionID)); d != nil {
+		in.DirectionName, in.DirectionGoal = d.Name, d.Notes
 	}
-	return secondopinionadapt.PlanInput(p.ID, tasks, string(in.DirectionID), directionName, directionGoal), nil
+	return in
 }
-
-func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) (assistantwire.SecondOpinionDecisionInput, error) {
-	directionID, directionName, directionGoal := "", "", ""
+func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assistantwire.SecondOpinionDecisionInput {
+	in := assistantwire.SecondOpinionDecisionInput{TodoID: wireids.TodoID(t.ID), Title: t.Title, Notes: t.Notes}
 	if dirID, d, ok := s.directionForTodo(ctx, t); ok {
-		key, err := s.directionFixed(ctx, dirID)
-		if err != nil {
-			return assistantwire.SecondOpinionDecisionInput{TodoID: wireids.TodoID(t.ID), Title: t.Title, Notes: t.Notes}, err
-		}
-		directionID = key
+		in.DirectionID = assistantwire.SecondOpinionDirectionID(dirID)
 		if d != nil {
-			directionName, directionGoal = d.Name, d.Notes
+			in.DirectionName, in.DirectionGoal = d.Name, d.Notes
 		}
 	}
-	var ask assistantwire.TodoDecisionAsk
 	if a, ok := s.todoAsksInZone(ctx, s.location(ctx), map[string]bool{t.ID: true})[t.ID]; ok {
-		ask = a.TodoDecisionAsk
+		in.AskedAt, in.Question, in.Headline, in.Detail = a.AskedAt, a.Question, a.Headline, a.Detail
+		in.Verdict, in.Summary, in.Recommend, in.WhyOwner = a.Verdict, a.Summary, a.Recommend, a.WhyOwner
+		in.CostOfWaiting, in.Risk, in.Stands, in.Background, in.FollowUpPreview = a.CostOfWaiting, a.Risk, a.Stands, a.Background, a.FollowUpPreview
+		for _, o := range a.Options {
+			in.Options = append(in.Options, assistantwire.SecondOpinionDecisionOptionInput{Label: o.Label, LeadsTo: o.LeadsTo})
+		}
 	}
-	return secondopinionadapt.DecisionInput(t, ask, directionID, directionName, directionGoal), nil
+	if t.Supervision != nil {
+		for _, r := range t.Supervision.Reviews {
+			in.Reviews = append(in.Reviews, assistantwire.SecondOpinionDecisionReviewInput{Verdict: r.Verdict, Note: r.Note, Reason: r.Reason, At: r.At})
+		}
+	}
+	return in
 }
 func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPlan, action assistantwire.SecondOpinionAction) {
 	if port := s.sessionReviews.scoped; port != nil && p != nil {
-		in, err := s.secondOpinionPlanInput(ctx, p)
-		if err != nil {
-			s.logf("second opinion plan outcome: direction identities unavailable: %v", err)
-			return
-		}
-		port.RecordPlanOutcome(ctx, assistantwire.PlanID(p.ID), action, secondopinionadapt.PlanContentHash(in))
+		port.RecordPlanOutcome(ctx, assistantwire.PlanID(p.ID), action, secondopinionadapt.PlanContentHash(s.secondOpinionPlanInput(p)))
 	}
 }
 func (s *Service) secondOpinionDecisionSnapshot(ctx context.Context, todoID string) (string, string) {
 	if t, found := s.todoNow(todoID); found {
-		in, err := s.secondOpinionDecisionInput(ctx, t)
-		if err != nil {
-			return "", ""
-		}
+		in := s.secondOpinionDecisionInput(ctx, t)
 		return secondopinionadapt.DecisionContentHash(in), in.Recommend
 	}
 	return "", ""

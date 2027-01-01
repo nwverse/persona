@@ -4,61 +4,72 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// rewriteLeaderRoles maps stored leader:<id> roles to stable ids. Project/name roles do not resolve to a direction and
-// are preserved. A mapping error aborts the save.
-func (c *Component) rewriteLeaderRoles(ctx context.Context, roles []string) ([]string, error) {
-	out := make([]string, len(roles))
-	for i, role := range roles {
-		if id, ok := strings.CutPrefix(role, "leader:"); ok && id != "" {
-			key, err := c.host.DirectionKey(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			if key != "" {
-				out[i] = "leader:" + key
-				continue
+// A rulebook's leader:<x> role is kept by the id of the direction (#52733) and written and shown by the conversation
+// that leads it; an x that is no direction, a project, is kept as it is. Only roles that name an x need the directions.
+const leaderRolePrefix = "leader:"
+
+func (c *Component) identities(ctx context.Context, books ...assistantwire.RulebookConfig) (supervisionstore.Identities, error) {
+	for _, b := range books {
+		for _, roles := range [][]string{b.Audience.Roles, b.Writers.Roles} {
+			for _, role := range roles {
+				if strings.HasPrefix(role, leaderRolePrefix) {
+					return supervisionstore.ReadIdentities(ctx, c.host.Store())
+				}
 			}
 		}
-		out[i] = role
 	}
-	return out, nil
+	return supervisionstore.Identities{}, nil
 }
 
-// displayLeaderRoles renders fixed ids as current lead conversations; unresolved roles are kept.
-func (c *Component) displayLeaderRoles(ctx context.Context, roles []string) []string {
-	out := make([]string, len(roles))
-	for i, role := range roles {
-		if id, ok := strings.CutPrefix(role, "leader:"); ok && id != "" {
-			if lead, ok := c.host.DirectionLead(ctx, id); ok && lead != "" {
-				out[i] = "leader:" + lead
-				continue
-			}
+// withRoles are books with the x of each role as as gives it. A role as refuses is left out: the roles left, or none,
+// are then all that reads or writes the rulebook.
+func withRoles(books []assistantwire.RulebookConfig, as func(string) (string, bool)) []assistantwire.RulebookConfig {
+	convert := func(roles []string) []string {
+		if roles == nil {
+			return nil
 		}
-		out[i] = role
+		out := make([]string, 0, len(roles))
+		for _, role := range roles {
+			if x, named := strings.CutPrefix(role, leaderRolePrefix); named {
+				x, ok := as(x)
+				if !ok {
+					continue
+				}
+				role = leaderRolePrefix + x
+			}
+			out = append(out, role)
+		}
+		return out
+	}
+	out := make([]assistantwire.RulebookConfig, len(books))
+	for i, b := range books {
+		b.Audience.Roles, b.Writers.Roles = convert(b.Audience.Roles), convert(b.Writers.Roles)
+		out[i] = b
 	}
 	return out
 }
 
-func (c *Component) rewriteBookKeys(ctx context.Context, books []assistantwire.RulebookConfig) ([]assistantwire.RulebookConfig, error) {
-	for i := range books {
-		var err error
-		if books[i].Audience.Roles, err = c.rewriteLeaderRoles(ctx, books[i].Audience.Roles); err != nil {
-			return nil, err
-		}
-		if books[i].Writers.Roles, err = c.rewriteLeaderRoles(ctx, books[i].Writers.Roles); err != nil {
-			return nil, err
-		}
+// shownRulebooks are the rulebooks the owner set up as anyone outside reads them.
+func (c *Component) shownRulebooks(ctx context.Context) ([]assistantwire.RulebookConfig, error) {
+	books := c.LoadRulebooks(ctx)
+	ids, err := c.identities(ctx, books...)
+	if err != nil {
+		return nil, err
 	}
-	return books, nil
+	return withRoles(books, ids.Shown), nil
 }
 
-func (c *Component) displayBookKeys(ctx context.Context, books []assistantwire.RulebookConfig) []assistantwire.RulebookConfig {
-	for i := range books {
-		books[i].Audience.Roles = c.displayLeaderRoles(ctx, books[i].Audience.Roles)
-		books[i].Writers.Roles = c.displayLeaderRoles(ctx, books[i].Writers.Roles)
+// ledBy is the key of the direction conversation leads, for the roles of books. Unread it is empty, which no role
+// names: the leader role still counts.
+func (c *Component) ledBy(ctx context.Context, conversation string, books ...assistantwire.RulebookConfig) string {
+	ids, err := c.identities(ctx, books...)
+	if err != nil {
+		c.host.Logf("rulebooks: the direction of %s: %v", conversation, err)
+		return ""
 	}
-	return books
+	return ids.Led(conversation)
 }

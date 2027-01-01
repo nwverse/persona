@@ -1,64 +1,62 @@
 package startdefaults
 
-// DirectionKeys returns the distinct direction keys named by the policy, in first-seen order.
-func (p Policy) DirectionKeys() []string {
-	var keys []string
-	for i := range p.v.Rules {
-		for _, key := range p.v.Rules[i].When.Directions {
-			if key != "" {
-				keys = append(keys, key)
-			}
+// NamesDirections: some rule is for given directions. A policy without one reads the same however they are told apart.
+func (p Policy) NamesDirections() bool {
+	for _, r := range p.v.Rules {
+		if len(r.When.Directions) > 0 {
+			return true
 		}
 	}
-	return DistinctStrings(keys)
+	return false
 }
 
-// ConvertDirectionKeys maps a saved policy's direction keys to stable ids and then renders that saved policy through
-// lead. The root reads one Identities snapshot and passes its Fixed and Shown methods.
-func ConvertDirectionKeys(p Policy, fixed func(string) string, lead func(string) (string, bool)) (Policy, Policy) {
-	saved := p.RewriteDirectionKeys(fixed)
-	return saved, saved.DisplayDirectionKeys(lead)
+// Stored is p as it is kept: each direction under the key fixed gives what the caller wrote (supervisionstore.Identities).
+func (p Policy) Stored(fixed func(string) string) Policy {
+	return p.withDirections(func(id string) (string, bool) { return fixed(id), true })
 }
 
-// RewriteDirectionKeys maps every rule's direction match values to stable ids via resolve. Non-direction values
-// (projects are matched separately; ordinary conversation ids are not directions) are returned unchanged by the
-// caller's KeyOrRaw resolver.
-func (p Policy) RewriteDirectionKeys(fixed func(string) string) Policy {
-	cp := p.v
-	cp.Rules = append([]rule(nil), p.v.Rules...)
-	for i := range cp.Rules {
-		if len(cp.Rules[i].When.Directions) == 0 {
+// Shown is a stored p as it is read, shown and applied: each direction by the conversation that leads it now. One shown
+// refuses is left out, and a rule that named only such directions with it: without them it would fit every direction.
+func (p Policy) Shown(shown func(string) (string, bool)) Policy { return p.withDirections(shown) }
+
+func (p Policy) withDirections(as func(string) (string, bool)) Policy {
+	rules := make([]rule, 0, len(p.v.Rules))
+	for _, r := range p.v.Rules {
+		var directions []string
+		for _, id := range r.When.Directions {
+			if id, ok := as(id); ok {
+				directions = append(directions, id)
+			}
+		}
+		if len(directions) == 0 && len(r.When.Directions) > 0 {
 			continue
 		}
-		dirs := make([]string, len(cp.Rules[i].When.Directions))
-		for j, key := range cp.Rules[i].When.Directions {
-			final := fixed(key)
-			if final == "" {
-				final = key
-			}
-			dirs[j] = final
-		}
-		cp.Rules[i].When.Directions = DistinctStrings(dirs)
+		r.When.Directions = DistinctStrings(directions)
+		rules = append(rules, r)
 	}
-	return Policy{v: cp}
+	if len(rules) == 0 {
+		return NoPolicy()
+	}
+	p.v.Rules = rules
+	return p
 }
 
-// DisplayDirectionKeys renders stored stable ids as current lead conversations via lead; unresolved ids are kept.
-func (p Policy) DisplayDirectionKeys(lead func(string) (string, bool)) Policy {
-	cp := p.v
-	cp.Rules = append([]rule(nil), p.v.Rules...)
-	for i := range cp.Rules {
-		if len(cp.Rules[i].When.Directions) == 0 {
-			continue
-		}
-		dirs := make([]string, len(cp.Rules[i].When.Directions))
-		for j, key := range cp.Rules[i].When.Directions {
-			if conversation, ok := lead(key); ok && conversation != "" {
-				key = conversation
-			}
-			dirs[j] = key
-		}
-		cp.Rules[i].When.Directions = DistinctStrings(dirs)
+// NamesDirections, Stored and Shown are the saved policy's (Policy).
+func (s Settings) NamesDirections() bool {
+	return s.v.StartDefaults != nil && s.v.StartDefaults.NamesDirections()
+}
+
+func (s Settings) Stored(fixed func(string) string) Settings {
+	if s.NamesDirections() {
+		p := s.v.StartDefaults.Stored(fixed)
+		s.v.StartDefaults = &p
 	}
-	return Policy{v: cp}
+	return s
+}
+
+func (s Settings) Shown(shown func(string) (string, bool)) Settings {
+	if s.NamesDirections() {
+		s.Save(s.v.StartDefaults.Shown(shown))
+	}
+	return s
 }

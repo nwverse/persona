@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,8 +48,25 @@ func (s *Service) startDefaults(ctx context.Context, facts models.StartFacts) (m
 	if s.startDefaultsFor != nil {
 		return s.startDefaultsFor(ctx, facts)
 	}
-	start, fits := models.FitStartDefaults(s.settings(ctx).StartDefaults.InForce(time.Now().UTC()), facts)
+	policy := s.settings(ctx).StartDefaults.InForce(time.Now().UTC())
+	ids, err := s.startDefaultSeats(ctx, policy)
+	if err != nil {
+		return models.StartDefaults{}, false, err
+	}
+	facts.Direction, _ = ids.Current(facts.Direction)
+	start, fits := models.FitStartDefaults(policy.Shown(ids.Shown), facts)
 	return models.StartDefaultsOf(start), fits, nil
+}
+
+// startDefaultSeats tell the directions that policies name: stored by the ids they keep, read by who leads them now.
+// They are read once for a request, and only when a policy names a direction.
+func (s *Service) startDefaultSeats(ctx context.Context, policies ...interface{ NamesDirections() bool }) (supervisionstore.Identities, error) {
+	for _, policy := range policies {
+		if policy.NamesDirections() {
+			return s.supervisors(ctx).Identities(ctx, nil)
+		}
+	}
+	return supervisionstore.Identities{}, nil
 }
 
 // taskSupervisorClass is the class (dispatch policy's) of the conversation that follows a task up: the one its
@@ -217,7 +235,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		return "", ""
 	}
 	todos := make(map[string]Todo, 3)
-	dirID, project = startdefaults.ResolveDirectionAndProject(
+	return startdefaults.ResolveDirectionAndProject(
 		t.Project,
 		[]string{t.TodoID, t.ReuseTodo, t.Parent},
 		func(id string) (string, string, string, bool) {
@@ -254,18 +272,6 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 		},
 		func() string { return s.taskDirectionOf(ctx, t) },
 	)
-	// Match rules on the direction's stable id; an ordinary/main conversation stays its own id (KeyOrRaw), while an
-	// identity read failure disables direction matching for this start rather than guessing.
-	if dirID != "" {
-		key, err := s.directionFixed(ctx, dirID)
-		if err != nil {
-			s.logf("start defaults direction identities unavailable: %v", err)
-			dirID = ""
-		} else {
-			dirID = key
-		}
-	}
-	return
 }
 
 // taskStartFacts collects the task's immutable work facts for start-defaults matching and safety guardrails.

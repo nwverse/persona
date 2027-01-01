@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -221,8 +222,13 @@ func (p *Client) reviewBudgetLocked(ctx context.Context, direction assistantwire
 	if !found {
 		budget.policy = defaultPolicy()
 	}
+	// A direction's reviews of the day are counted under the id it keeps, whoever leads it (#52733).
+	ids, err := supervisionstore.ReadIdentities(ctx, p.host.ReviewSettings())
+	if err != nil {
+		return budget, reviewUnavailable
+	}
 	now, loc := p.now(), p.loc(ctx)
-	budget.key, budget.reset = quotaBucket(direction, now, loc)
+	budget.key, budget.reset = quotaBucket(ids.Fixed(string(direction)), now, loc)
 	found, err = p.setting(ctx, quotaSettingKey, &budget.quotas)
 	if err != nil || found && (budget.quotas == nil || budget.quotas[budget.key] < 0) {
 		return budget, reviewUnavailable

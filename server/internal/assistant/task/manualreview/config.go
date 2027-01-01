@@ -10,8 +10,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/directionid"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 )
 
 const Key = "assistant.review_slot_gate"
@@ -71,132 +70,141 @@ func Document(ctx context.Context, store Store) (string, error) {
 	return `"off"`, nil
 }
 
-// DirectionResolver turns an entry id (a leading conversation or the direction's fixed id) into the direction it names.
-// A failed mapping read fails the dispatch; the zero id means no direction and is not an error.
-type DirectionResolver func(context.Context, string) (directionid.ID, error)
+// Seats tell which direction a conversation leads (supervisionstore.Directory).
+type Seats interface {
+	Identities(ctx context.Context, known []string) (supervisionstore.Identities, error)
+}
 
-// DirectionKey is the fixed id a direction is stored under.
-func DirectionKey(d directionid.ID) string { return directionidadapt.Store(d).ID }
+// policy is the configuration one request answers by, and the identities its directions are kept under, read with it.
+type policy struct {
+	config
+	ids supervisionstore.Identities
+}
 
-var (
-	errDirectionUnknown    = errors.New("review slot gate names a direction that cannot be resolved")
-	errDirectionCollision  = errors.New("review slot gate maps two direction keys to the same direction")
-	errDirectionUnresolved = errors.New("review slot gate needs the direction identities to resolve its keys")
-)
-
-// Resolve reads at dispatch time. A task label cannot lower the caller's policy. The table is keyed by the direction a
-// caller leads: with no per-direction entry the identities are not read, so a mapping failure cannot block a dispatch
-// whose global mode alone decides.
-func Resolve(ctx context.Context, store Store, caller string, resolve DirectionResolver) (config, error) {
-	caller = strings.TrimSpace(caller)
+// read reads the stored configuration. The identities are read only when it names a direction, so that failing to read
+// them never stands in the way of a configuration that does not need them; with one, it is an error.
+func read(ctx context.Context, store Store, seats Seats) (policy, error) {
 	doc, err := Document(ctx, store)
 	if err != nil {
-		return config{}, err
+		return policy{}, err
 	}
 	c, err := Parse([]byte(doc))
 	if err != nil {
-		return config{}, err
+		return policy{}, err
 	}
+	p := policy{config: c}
 	if len(c.Directions) > 0 {
-		if resolve == nil {
-			return config{}, errDirectionUnresolved
-		}
-		d, err := resolve(ctx, caller)
-		if err != nil {
-			return config{}, err
-		}
-		if key := DirectionKey(d); key != "" {
-			if m, ok := c.Directions[key]; ok {
-				c.Mode = m
-			}
-		}
+		p.ids, err = seats.Identities(ctx, nil)
 	}
-	return c, nil
+	return p, err
 }
 
-func (c config) For(direction directionid.ID) string {
-	m := c.Directions[DirectionKey(direction)]
-	if m == Enforce || m == Shadow && c.Mode == Off {
+// Resolve reads at dispatch time. A task label cannot lower the caller's policy: what replaces the mode is the entry of
+// the direction the calling conversation itself leads.
+func Resolve(ctx context.Context, store Store, caller string, seats Seats) (policy, error) {
+	p, err := read(ctx, store, seats)
+	if err != nil {
+		return policy{}, err
+	}
+	if m, ok := p.Directions[p.ids.Led(strings.TrimSpace(caller))]; ok {
+		p.Mode = m
+	}
+	return p, nil
+}
+
+// For is the mode for a task of direction, which its entry can only make stricter.
+func (p policy) For(direction string) string {
+	m := p.Directions[p.ids.Fixed(strings.TrimSpace(direction))]
+	if m == Enforce || m == Shadow && p.Mode == Off {
 		return m
 	}
-	return c.Mode
+	return p.Mode
 }
 
-// DirectionLead answers the conversation currently leading a fixed direction key.
-type DirectionLead func(context.Context, string) (string, bool)
-
-// RewriteKeys turns the direction keys of a saved document into the fixed ids the directions keep. A key that does
-// not resolve to a direction (a stale row or a name) is preserved verbatim so an unresolved entry is never dropped.
-// Two keys that end on the same key are refused, as duplicate keys were. When no key changes the document bytes are
-// returned unchanged.
-func RewriteKeys(ctx context.Context, raw json.RawMessage, resolve DirectionResolver) (json.RawMessage, error) {
-	c, err := Parse(raw)
+// Shown is the configuration as its owner reads it: each direction by the conversation that leads it now.
+func Shown(ctx context.Context, store Store, seats Seats) (string, error) {
+	doc, err := Document(ctx, store)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if len(c.Directions) == 0 {
-		return raw, nil
+	c, err := Parse([]byte(doc))
+	if err != nil || len(c.Directions) == 0 {
+		return doc, nil // one that does not parse names nobody: shown as stored, for the owner to replace
 	}
-	if resolve == nil {
-		return nil, errDirectionUnresolved
-	}
-	mapped := make(map[string]string, len(c.Directions))
-	changed := false
-	for key, mode := range c.Directions {
-		d, err := resolve(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		final := DirectionKey(d)
-		if final == "" {
-			final = key // unresolved/stale/name key: preserve it
-		}
-		if _, dup := mapped[final]; dup {
-			return nil, errDirectionCollision
-		}
-		mapped[final] = mode
-		if final != key {
-			changed = true
-		}
-	}
-	if !changed {
-		return raw, nil
-	}
-	out, err := json.Marshal(config{Mode: c.Mode, Directions: mapped})
+	ids, err := seats.Identities(ctx, nil)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return out, nil
+	return shown(doc, c, ids), nil
 }
 
-// DisplayDocument renders stored fixed keys as the lead conversations the owner sees and edits. A key with no current
-// lead is kept as stored so the row remains visible and survives the next save; keys that are not fixed ids (names) are
-// untouched. When nothing changes the original bytes are returned.
-func DisplayDocument(ctx context.Context, raw json.RawMessage, lead DirectionLead) (json.RawMessage, error) {
-	c, err := Parse(raw)
-	if err != nil || len(c.Directions) == 0 || lead == nil {
-		return raw, err
-	}
-	shown := make(map[string]string, len(c.Directions))
-	changed := false
+// shown leaves out the directions no conversation leads any more; doc comes back as it is when it reads the same.
+func shown(doc string, c config, ids supervisionstore.Identities) string {
+	out, same := map[string]string{}, true
 	for key, mode := range c.Directions {
-		visual := key
-		if conversation, ok := lead(ctx, key); ok && conversation != "" {
-			visual = conversation
+		conversation, ok := ids.Shown(key)
+		if ok {
+			out[conversation] = mode
 		}
-		shown[visual] = mode
-		if visual != key {
-			changed = true
-		}
+		same = same && ok && conversation == key
 	}
-	if !changed {
-		return raw, nil
+	if same {
+		return doc
 	}
-	out, err := json.Marshal(config{Mode: c.Mode, Directions: shown})
+	raw, _ := json.Marshal(config{Mode: c.Mode, Directions: out}) // strings only
+	return string(raw)
+}
+
+// Change is a checked configuration on its way to the store.
+type Change struct{ before, after, stored string }
+
+// Prepare checks raw, as the owner wrote it, against the stored configuration. What is stored is settled here, by the
+// identities the preview was read with, so a direction that changes hands before the owner approves keeps its entry.
+func Prepare(ctx context.Context, store Store, seats Seats, raw json.RawMessage) (Change, error) {
+	c, err := Parse(raw)
 	if err != nil {
-		return nil, err
+		return Change{}, err
 	}
-	return out, nil
+	before, err := Document(ctx, store)
+	if err != nil {
+		return Change{}, err
+	}
+	was, err := Parse([]byte(before))
+	if err != nil {
+		was = config{}
+	}
+	change := Change{before: before, after: string(raw), stored: string(raw)}
+	if len(c.Directions)+len(was.Directions) == 0 {
+		return change, nil
+	}
+	ids, err := seats.Identities(ctx, nil)
+	if err != nil {
+		return Change{}, err
+	}
+	stored, same := map[string]string{}, true
+	for id, mode := range c.Directions {
+		key := ids.Fixed(id)
+		if _, twice := stored[key]; twice {
+			return Change{}, errors.New("review_slot_gate names one direction twice")
+		}
+		stored[key], same = mode, same && key == id
+	}
+	if c.Directions = stored; !same {
+		out, _ := json.Marshal(c) // strings only
+		change.stored = string(out)
+	}
+	change.before, change.after = shown(before, was, ids), shown(change.stored, c, ids)
+	return change, nil
+}
+
+// Preview is what the owner approves: the configuration before and after, by who leads each direction now.
+func (c Change) Preview() (before, after string) { return c.before, c.after }
+
+// Stored is what Save writes.
+func (c Change) Stored() string { return c.stored }
+
+func (c Change) Save(ctx context.Context, store Store) (string, error) {
+	return Save(ctx, store, json.RawMessage(c.stored))
 }
 
 func Save(ctx context.Context, st Store, raw json.RawMessage) (string, error) {

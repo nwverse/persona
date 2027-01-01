@@ -12,14 +12,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
-	"github.com/nwverse/persona/server/internal/directionid"
 )
 
-// identityResolve maps the conversation spelled like a direction id to that direction, the no-takeover case.
-func identityResolve(_ context.Context, id string) (directionid.ID, error) {
-	return directionid.ParseID(id), nil
+// sameSeats are directions that never changed hands; failed, seats that cannot be read.
+type sameSeats struct{ failed error }
+
+func (s sameSeats) Identities(context.Context, []string) (supervisionstore.Identities, error) {
+	return supervisionstore.Identities{}, s.failed
 }
 
 const link = "https://github.com/example/project/pull/42"
@@ -98,7 +100,7 @@ func TestReviewGateLiveModes(t *testing.T) {
 	ctx := t.Context()
 	st := &platformtest.MemStore{}
 	var logs []string
-	g := Gate{store: st, lookup: testLookup(time.Now()), resolve: identityResolve, logf: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }}
+	g := Gate{store: st, lookup: testLookup(time.Now()), seats: sameSeats{}, logf: func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }}
 	tasks := []Task{{input: input{Kind: "review"}}}
 	check := func(caller string, expected string) {
 		t.Helper()
@@ -182,7 +184,7 @@ func TestParentDirectionEnablesSlotFromMain(t *testing.T) {
 	parent := book.Todo{ID: "todo_ab", DirectionID: "team", Supervision: &book.Supervision{Supervisor: "team"}, Agents: []book.TodoAgent{{SessionID: "author"}}}
 	l := testLookup(time.Now())
 	l.Find = func(context.Context, string) (book.Todo, bool, error) { return parent, true, nil }
-	g := Gate{store: st, lookup: l, resolve: identityResolve, parent: func(context.Context, string, string) (book.Todo, error) { return parent, nil }}
+	g := Gate{store: st, lookup: l, seats: sameSeats{}, parent: func(context.Context, string, string) (book.Todo, error) { return parent, nil }}
 	var called bool
 	task := NewTask("review", "", "todo_ab", "").WithLaunch(false, false, false, func(a book.TodoAgent) { called = a.SessionID == "author" })
 	if _, err := g.Enforce(ctx, "main", []Task{task}, false); err != nil || !called {
@@ -203,7 +205,7 @@ func TestParentDirectionEnablesSlotFromMain(t *testing.T) {
 
 func TestReviewDirectionKeysNormalized(t *testing.T) {
 	c, err := Parse([]byte(`{"mode":"off","directions":{" team ":"enforce"}}`))
-	if err != nil || c.For(directionid.ParseID("team")) != Enforce || c.Directions["team"] != Enforce {
+	if err != nil || (policy{config: c}).For("team") != Enforce || c.Directions["team"] != Enforce {
 		t.Fatalf("trimmed key: %v %v", c, err)
 	}
 	for _, raw := range []string{`{"mode":"off","directions":{" ":"enforce"}}`, `{"mode":"off","directions":{"team":"off"," team ":"shadow"}}`} {

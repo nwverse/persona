@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -515,11 +516,8 @@ func (s *Service) models() *models.Component {
 		},
 		DirectionLeads:  func(ctx context.Context) []string { return directionLeads(s, ctx) },
 		IsDirectionLead: s.isLeader, DirectionPinPick: s.leadPinPick,
-		DirectionKey: func(ctx context.Context, id string) (string, error) {
-			return s.directionFixed(ctx, id)
-		},
-		DirectionLead: func(ctx context.Context, key string) (string, bool) {
-			return s.directionShown(ctx, key)
+		DirectionIdentities: func(ctx context.Context) (supervisionstore.Identities, error) {
+			return s.supervisors(ctx).Identities(ctx, nil)
 		},
 		FollowAcrossAgents:       s.followHandoffOn,
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },
