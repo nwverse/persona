@@ -831,6 +831,7 @@ go server/internal/extmgr/channelcall core
 go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/contribevents core
 go server/internal/extmgr/contribsync core
+go server/internal/extmgr/cookiesync core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/extpath core
 go server/internal/extmgr/guestdm core

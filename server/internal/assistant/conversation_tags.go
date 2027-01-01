@@ -75,7 +75,7 @@ func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, prof
 			return s.directionMachineNow(ctx, id)
 		}
 		return s.directionMachine(ctx, s.effective(ctx, profile.Value()), id)
-	}, validSessionID, s.conversationAvailable, s.physicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
+	}, validSessionID, s.conversationAvailable, s.PhysicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
 		_, deleted := lookupRuntimeListID(rows, alias, id)
 		return deleted
 	}, s.conversationDeletedError)

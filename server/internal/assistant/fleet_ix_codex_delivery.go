@@ -59,7 +59,7 @@ func (c codexCard) Finish(res proto.Resolution, who, failure string) {
 
 func (s *Service) showCodexAnswer(card *cardbook.Card) {
 	if ix, ok := s.fleet.cards.Display(card); ok {
-		s.show(ix)
+		s.ShowCard(ix)
 	}
 }
 
@@ -77,7 +77,7 @@ func (s *Service) finishCodexAnswer(card *cardbook.Card, r proto.Resolution, by,
 	if !ok {
 		return
 	}
-	if err := s.recordEndOccurrenceStrictBy(ix, status, by, kept); err != nil {
+	if err := s.RecordEndOccurrenceStrictBy(ix, status, by, kept); err != nil {
 		s.logf("record Codex answer delivery: %v", err)
 	}
 	s.notifyCodexSettled(card, ix, status, by, kept)
@@ -97,7 +97,7 @@ func (s *Service) settleNativeQuestion(card *cardbook.Card, out codexq.Outcome) 
 
 func (s *Service) notifyCodexSettled(p *cardbook.Card, ix proto.Interaction, status, by string, res *proto.Resolution) {
 	if res != nil {
-		s.channelsEnded(ix, res)
+		s.ChannelsEnded(ix, res)
 	}
 	s.finished(p)
 	// Only the winning settlement owns the receipt. A native inventory update
@@ -126,7 +126,7 @@ func (n nativeCardStore) SaveSkip(ctx context.Context, ix proto.Interaction, r p
 }
 
 func (n nativeCardStore) SaveEnd(ix proto.Interaction, out codexq.Outcome) error {
-	err := n.s.recordEndOccurrenceStrictBy(ix, out.Status(), out.By(), out.Resolution())
+	err := n.s.RecordEndOccurrenceStrictBy(ix, out.Status(), out.By(), out.Resolution())
 	if err != nil {
 		n.s.logf("persist native question receipt: %v", err)
 	}

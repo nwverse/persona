@@ -6,6 +6,7 @@
 // viewed_images (ordinary post-overlay plus source-derived folded expected objects), and recents (all 11 conversation
 // plus 10 setup complete expected objects, #9654). The sync-driver replay independently encodes bincode requests
 // and complete expected replies from the JSON inputs and expectations; no Rust test helper supplies either side.
+// Inbox compares all 65 results in ten files, including the deterministic tie extension and every search step.
 // Needs You compares all 18 canonical Agents snapshots and the bot Home Chat subset from the counts sample,
 // without applying the client-specific known differences.
 // The stream_repair replay (22 fence + 19 marker/boundary + 39 table/boundary complete objects) mirrors the Apple
@@ -1981,6 +1982,86 @@ done:
     jfree(doc);
 }
 
+/* ---------- Inbox: keep the caller's five headings separate from the original case inputs ---------- */
+
+static void check_inbox(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *file; size_t count; } suites[] = {
+        {"item_state.json", 2}, {"hub_order.json", 3}, {"sections.json", 6}, {"filters.json", 9},
+        {"agents.json", 6}, {"ties.json", 2}, {"status.json", 3}, {"bar.json", 23},
+        {"bar_landing.json", 7}, {"bar_search.json", 4},
+    };
+    const char *domain = "inbox";
+    JValue *manifest = load_json(manifest_path);
+    const JValue *files = jget(manifest, "files"), *titles = jget(manifest, "section_titles");
+    if (jcount(files) != sizeof(suites) / sizeof(suites[0]) || jcount(titles) != 5) {
+        fail(domain, "manifest", "missing or unexpected suite set or headings");
+        jfree(manifest);
+        return;
+    }
+    size_t total = 0;
+    for (size_t f = 0; f < sizeof(suites) / sizeof(suites[0]); ++f) {
+        char path[4096];
+        const char *file = suites[f].file;
+        snprintf(path, sizeof(path), "%s/inbox/%s", fixtures, file);
+        JValue *doc = load_json(path);
+        const JValue *suite = jget(files, file), *names = jget(suite, "cases");
+        const JValue *cases = jget(doc, "cases"), *op = jget(doc, "operation");
+        long version = 0;
+        if (!jint(jget(doc, "schema_version"), &version) || version != 1 || !jstr(op) ||
+            !jstr(jget(suite, "operation")) || !jequal(op, jget(suite, "operation")) ||
+            !names || names->kind != J_ARRAY || jcount(names) != suites[f].count ||
+            !cases || cases->kind != J_ARRAY || jcount(cases) != suites[f].count) {
+            fail(domain, file, "schema, operation or count differs");
+            jfree(doc);
+            continue;
+        }
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[f].count; ++i) {
+            const JValue *c = jat(cases, i), *expected = jget(c, "expected");
+            const char *name = jstr(jget(c, "name"));
+            if (!name || !*name || !jequal(jget(c, "name"), jat(names, i))) {
+                fail(domain, file, "case name or order differs");
+                continue;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate case within file");
+            }
+            JValue *request = jnew(J_OBJECT);
+            if (!jset(request, "operation", jclone(op)) || !jset(request, "input", jclone(jget(c, "input"))) ||
+                (!strcmp(jstr(op), "inbox_list") && !jset(request, "section_titles", jclone(titles)))) {
+                fail(domain, name, "could not build request");
+                jfree(request);
+                continue;
+            }
+            JValue *actual = project_case(persona_core_project_inbox, request);
+            jfree(request);
+            if (!actual || !expected || expected->kind != J_OBJECT || !jcount(expected) || !jequal(actual, expected)) {
+                fail(domain, name, "complete expected object differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(expected);
+                if (!jset(wrong, expected->u.object.members[0].key, jnumber(-1)) || jequal(actual, wrong)) {
+                    fail(domain, name, "wrong field not detected");
+                }
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        printf("c-abi: inbox/%s %zu/%zu complete results\n", file, matched, suites[f].count);
+        total += matched;
+        jfree(doc);
+    }
+    jfree(manifest);
+    if (total != 65) fail(domain, "manifest", "expected 65 complete results");
+    expect_empty(persona_core_project_inbox, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_inbox, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_inbox, domain, "missing_fields", "{}");
+    expect_empty(persona_core_project_inbox, domain, "positional_array", "[\"hub_inbox_order\",{\"items\":[]}]");
+    expect_empty(persona_core_project_inbox, domain, "invalid_time",
+        "{\"operation\":\"hub_inbox_order\",\"input\":{\"items\":[{\"id\":\"i\",\"account\":\"a\",\"kind\":\"dm\","
+        "\"title\":\"\",\"preview\":\"\",\"updated_at\":\"bad\"}]}}");
+}
+
 /* ---------- recents: the same original JSON documents as the ArkTS host replay ---------- */
 
 static void check_recents(const char *fixtures) {
@@ -2400,8 +2481,8 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest>\n");
+    if (argc != 5) {
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> <inbox manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2411,6 +2492,8 @@ int main(int argc, char **argv) {
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
         "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json", "session-search/web-compat.json",
+        "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
+        "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2429,6 +2512,7 @@ int main(int argc, char **argv) {
     check_entries(argv[1], argv[2]);
     check_session_search(argv[1], argv[3]);
     check_search_web_compat(argv[1]);
+    check_inbox(argv[1], argv[4]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2447,6 +2531,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, session-search 32+2 Web, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, session-search 32+2 Web, inbox 65, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

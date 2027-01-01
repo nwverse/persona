@@ -5,6 +5,7 @@
 
 mod apple_text;
 mod compat;
+mod projection_input;
 
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
@@ -16,6 +17,7 @@ pub mod continuity;
 pub mod entries;
 #[rustfmt::skip]
 pub mod ids_wire;
+pub mod inbox;
 pub mod item;
 #[cfg(feature = "markdown")]
 pub mod markdown;

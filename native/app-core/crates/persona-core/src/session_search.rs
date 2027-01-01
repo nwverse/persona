@@ -7,7 +7,6 @@
 mod document;
 mod markdown;
 mod model;
-mod record;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::state::{AgentState, utc_timestamp};
+use crate::projection_input::{Record, Time};
+use crate::state::AgentState;
 use document::Session;
-use record::Record;
 
 /// Pass the complete context with a single query, never the fixture's case list or expectations.
 /// Hub records may have additional fields; the projection envelope is closed.
@@ -62,18 +61,6 @@ struct Interaction {
     session_id: SessionID,
     folded_under: Option<SessionID>,
     folded_under_machine_id: Option<MachineID>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-struct Time(i128);
-
-impl TryFrom<String> for Time {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        utc_timestamp(&value).map(Self).ok_or("invalid RFC 3339 timestamp")
-    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]

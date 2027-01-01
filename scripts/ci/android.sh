@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 usage() {
   printf '%s\n' \
-    'Usage: scripts/ci/android.sh [--lane full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings|test-feature-assistant|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug|test-app-release|test-platform-spacepro|core-alone-test|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release] [--profile]' \
+    'Usage: scripts/ci/android.sh [--lane full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings-shots|test-feature-settings-core|test-feature-assistant-shots|test-feature-assistant-core|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug-shots|test-app-debug-core|test-app-release|test-platform-spacepro|core-alone-test-shots|core-alone-test-core|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release] [--profile]' \
     '       scripts/ci/android.sh --help' \
     'Requires Bash, Python 3, timeout (or gtimeout), JAVA_HOME pointing to JDK 21,' \
     'and ANDROID_HOME (or ANDROID_SDK_ROOT) pointing to an installed Android SDK.' \
@@ -17,15 +17,16 @@ usage() {
     'Install the Android Rust targets: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android' \
     'Accept SDK licenses using sdkmanager --licenses if required by your SDK tools.' \
     'Toolchain versions are read from android/gradle/libs.versions.toml.' \
-    'No arguments runs the original complete verification. Twenty-five CI lanes partition every check cleanly:' \
+    'No arguments runs the original complete verification. Twenty-nine CI lanes partition every check cleanly:' \
     'seven disjoint lint lanes (lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro);' \
     'build-apk (debug APK and :app:moduleGuard) and build-guards (parallel checker tests and guards, build-logic :convention:test);' \
-    'twelve disjoint unit-test lanes (test-feature-chat-shots, test-feature-chat-core, test-feature-settings,' \
-    'test-feature-assistant, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules,' \
-    'test-app-debug, test-app-release, test-platform-spacepro);' \
-    'split empty-module-list lanes (core-alone-test and core-alone-lint); and split disposable real-hub client lanes' \
+    'fifteen disjoint unit-test lanes (test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots,' \
+    'test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents,' \
+    'test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core,' \
+    'test-app-release, test-platform-spacepro);' \
+    'split empty-module-list lanes (core-alone-test-shots, core-alone-test-core, and core-alone-lint); and split disposable real-hub client lanes' \
     '(hub-edition-core-only and hub-edition-full).' \
-    'Together the twenty-five lanes run every included module test once (release unit tests included) and every Android module lint once.' \
+    'Together the twenty-nine lanes run every included module test once (release unit tests included) and every Android module lint once.' \
     'compile-release compiles only the Kotlin the release APK compiles (:app:compileReleaseKotlin and the' \
     'modules it depends on), as the PR-time check does (#27133): no NDK, Rust, lint, tests or signing.' \
     '--profile writes Gradle timing reports to android/build/reports/profile/.' \
@@ -35,6 +36,8 @@ usage() {
     'ANDROID_CI_TEST_FORKS: optional intra-module Test maxParallelForks override (default 1).' \
     'ANDROID_CI_TEST_FORK_EVERY: optional Robolectric Test forkEvery override for tasks with forkEvery > 1 (default from module).' \
     'ANDROID_CI_TEST_MAX_HEAP: optional Test maxHeapSize override such as 2048m or 2g (default from module).' \
+    'ANDROID_CI_TEST_JVM_CPUS: optional -XX:ActiveProcessorCount bound per forked Test JVM (default JVM).' \
+    'ANDROID_CI_LINT_IN_PROCESS: optional android.experimental.runLintInProcess override true|false (default AGP).' \
     'ANDROID_CI_LINT_HEAP_SIZE: optional android.experimental.lint.heapSize override such as 4g (default AGP).' \
     'ANDROID_CI_GRADLE_JVMARGS: optional override for -Dorg.gradle.jvmargs (default from android/gradle.properties).' \
     'ANDROID_CI_KOTLIN_JVMARGS: optional override for -Pkotlin.daemon.jvmargs (default from android/gradle.properties).' \
@@ -47,7 +50,8 @@ usage() {
 LANE=full
 PROFILE=()
 # Dedicated lanes for empty-module-list app checks, disposable real-hub checks, APK assembly, and Python/build-logic guards.
-CORE_ALONE_TEST_LANE=core-alone-test
+CORE_ALONE_TEST_SHOTS_LANE=core-alone-test-shots
+CORE_ALONE_TEST_CORE_LANE=core-alone-test-core
 CORE_ALONE_LINT_LANE=core-alone-lint
 HUB_CORE_ONLY_LANE=hub-edition-core-only
 HUB_FULL_LANE=hub-edition-full
@@ -66,7 +70,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case $LANE in
-  full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings|test-feature-assistant|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug|test-app-release|test-platform-spacepro|core-alone-test|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release) ;;
+  full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings-shots|test-feature-settings-core|test-feature-assistant-shots|test-feature-assistant-core|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug-shots|test-app-debug-core|test-app-release|test-platform-spacepro|core-alone-test-shots|core-alone-test-core|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -106,6 +110,15 @@ fi
 if [[ -n ${ANDROID_CI_TEST_MAX_HEAP:-} ]]; then
   [[ ${ANDROID_CI_TEST_MAX_HEAP} =~ ^[1-9][0-9]*[mMgG]$ ]] || fail 'ANDROID_CI_TEST_MAX_HEAP must look like 2048m or 2g'
   GRADLE_JVM_OVERRIDES+=("-Ppersona.testMaxHeapSize=${ANDROID_CI_TEST_MAX_HEAP}")
+fi
+if [[ -n ${ANDROID_CI_TEST_JVM_CPUS:-} ]]; then
+  [[ ${ANDROID_CI_TEST_JVM_CPUS} =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_TEST_JVM_CPUS must be a positive integer'
+  GRADLE_JVM_OVERRIDES+=("-Ppersona.testJvmCpus=${ANDROID_CI_TEST_JVM_CPUS}")
+fi
+if [[ -n ${ANDROID_CI_LINT_IN_PROCESS:-} ]]; then
+  [[ ${ANDROID_CI_LINT_IN_PROCESS} == true || ${ANDROID_CI_LINT_IN_PROCESS} == false ]] ||
+    fail 'ANDROID_CI_LINT_IN_PROCESS must be true or false'
+  GRADLE_JVM_OVERRIDES+=("-Pandroid.experimental.runLintInProcess=${ANDROID_CI_LINT_IN_PROCESS}")
 fi
 if [[ -n ${ANDROID_CI_LINT_HEAP_SIZE:-} ]]; then
   [[ ${ANDROID_CI_LINT_HEAP_SIZE} =~ ^[1-9][0-9]*[mMgG]$ ]] || fail 'ANDROID_CI_LINT_HEAP_SIZE must look like 4096m or 4g'
@@ -310,8 +323,10 @@ fi
 CORE_ALONE_TASKS=()
 if [[ $LANE == full ]]; then
   CORE_ALONE_TASKS=(:app:testDebugUnitTest :app:lintDebug)
-elif [[ $LANE == "$CORE_ALONE_TEST_LANE" ]]; then
-  CORE_ALONE_TASKS=(:app:testDebugUnitTest)
+elif [[ $LANE == "$CORE_ALONE_TEST_SHOTS_LANE" ]]; then
+  CORE_ALONE_TASKS=(:app:testDebugUnitTestShots)
+elif [[ $LANE == "$CORE_ALONE_TEST_CORE_LANE" ]]; then
+  CORE_ALONE_TASKS=(:app:testDebugUnitTestCore)
 elif [[ $LANE == "$CORE_ALONE_LINT_LANE" ]]; then
   CORE_ALONE_TASKS=(:app:lintDebug)
 fi

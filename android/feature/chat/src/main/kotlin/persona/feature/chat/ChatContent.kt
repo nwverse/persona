@@ -161,23 +161,26 @@ private fun ChatMarkdownBody(
         if (plain != null) DrawChatMarkdownFallback(plain, id, bodyStyle.copy(color = color), viewKeys)
         return
     }
+    val effectiveStreaming = streaming ?: LocalReplyStreaming.current
     // Readers, selections and shared pictures need the entire message in one layout.
-    Column(Modifier.fillMaxWidth()) {
-        render.blocks.forEachIndexed { index, block ->
-            key(block.offset) {
-                if (index > 0 && (block.fence != null || render.blocks[index - 1].fence != null)) {
-                    Spacer(Modifier.height(Tokens.Space.s))
+    CompositionLocalProvider(LocalReplyStreaming provides effectiveStreaming) {
+        Column(Modifier.fillMaxWidth()) {
+            render.blocks.forEachIndexed { index, block ->
+                key(block.offset) {
+                    if (index > 0 && (block.fence != null || render.blocks[index - 1].fence != null)) {
+                        Spacer(Modifier.height(Tokens.Space.s))
+                    }
+                    DrawChatMarkdownBlock(
+                        block,
+                        id,
+                        bodyStyle,
+                        color,
+                        viewKeys,
+                        isFirst = index == 0,
+                        afterHeading = index > 0 && render.blocks[index - 1].headingLevel > 0,
+                        beforeHeading = index + 1 < render.blocks.size && render.blocks[index + 1].headingLevel > 0,
+                    )
                 }
-                DrawChatMarkdownBlock(
-                    block,
-                    id,
-                    bodyStyle,
-                    color,
-                    viewKeys,
-                    isFirst = index == 0,
-                    afterHeading = index > 0 && render.blocks[index - 1].headingLevel > 0,
-                    beforeHeading = index + 1 < render.blocks.size && render.blocks[index + 1].headingLevel > 0,
-                )
             }
         }
     }
