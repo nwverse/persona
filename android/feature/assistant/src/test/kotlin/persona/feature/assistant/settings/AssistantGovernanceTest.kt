@@ -668,8 +668,7 @@ class AssistantGovernanceTest {
         }
         rule.waitForIdle()
 
-        rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("governance-readonly-mode"))
-        rule.onNodeWithTag("governance-readonly-mode").assertIsDisplayed()
+        rule.onNodeWithTag("governance-readonly-mode").assertDoesNotExist()
         rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("governance-workspace-pref"))
         rule.onNodeWithTag("governance-workspace-pref").assertIsDisplayed()
         rule.onNodeWithTag("governance-delivery-gate").assertDoesNotExist()
