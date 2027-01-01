@@ -553,7 +553,7 @@ export default defineConfig({
     // runner over the worker's RPC; if the worker is already closing, Vitest fails the whole run with
     // EnvironmentTeardownError even though every test passed. Writing straight to the worker's stdio has no RPC to race.
     disableConsoleIntercept: true,
-    exclude: [...configDefaults.exclude, "e2e/ui/**", ...(CORE_ONLY ? ["src/modules/**"] : [])],
+    exclude: [...configDefaults.exclude, "e2e/ui/**", "e2e/remote/**", ...(CORE_ONLY ? ["src/modules/**"] : [])],
   },
   build: {
     target: "es2022",
