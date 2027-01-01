@@ -159,7 +159,7 @@ Core code that only calls a port in `larkhost` is not listed. It works the same 
 | B-L07 | Interaction receipts | assistant/lark_batch_decisions.go | Group pending decisions on one card and settle each answer once. |
 | B-L10 | Thread bindings | assistant/bot_guest.go, assistant/bot_handoff.go, assistant/feishu_route.go, assistant/agentdelivery/deliverytest/feishu.go | Run guest and handoff turns, and map a chat or topic to its conversation. The last file is a test rig for replies. |
 | B-L11 | Workbench projections | assistant/feishu_overview.go, assistant/lark_board.go | Read the open work the cards show and tell the module when it changes. |
-| B-L12c | Push delivery | assistant/feishu_transport.go, assistant/feishutier/*.go, assistant/lark_push.go | Decide which notices may leave, then send through the one transport. |
+| B-L12c | Push delivery | assistant/feishu_transport.go, assistant/feishutier/*.go, assistant/lark_push.go, assistant/channelpace/lark_mirror.go | Decide which notices may leave, then send through the one transport. The channelpace closure carries the shared quiet-turn, push-ledger and current-turn guards into native mirror retries. |
 | B-L01 | Inbox visibility | assistant/inboxread/lark_mention.go | Match one mention reported by both the old and the current connector. |
 | B-L01 | Inbox visibility | extensions/lark/inboxread/inboxread.go, extensions/lark/inboxread/collector.go, extensions/lark/inboxread/addressed.go, extensions/lark/inboxread/message.go, extensions/lark/inboxread/text.go, extensions/lark/inboxread/options.go, extensions/lark/internal/wire/inbox.go | The one collection of the Inbox, for the module and the extension: windows, seen IDs, topics, grouping, sender checks and self-echo suppression. Each caller brings its reader and store. |
 | B-L01 | Inbox visibility | extensions/lark/inboxread/visibility.go, extensions/lark/inboxread/release.go, extensions/lark/inboxread/oncall.go, extensions/lark/inboxread/replay.go | Apply exclusions before a body is read, deduplicate trusted release cards and extract oncall signals from trusted cards. Explicit replay leaves live progress intact. |
@@ -481,6 +481,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L07 | chat_state.go | chatBook.Card, chatBook.KeepCard, chatBook.Cards, chatBook.CardRef, chatBook.ProposalFor, chatBook.NoteEnded, chatBook.Bound | Keep interaction, proposal and end references. |
 | B-L11 | chat_state.go | chatBook.Board, chatBook.SetBoard, chatBook.Companions, chatBook.SetCompanions | Read or replace the standing board and companion list. |
 | B-L12a | chat_state.go | chatBook.Pairing | Track the active pairing. |
+| B-L10 | chat_state.go | Layer.TopicBindingForSession | Reverse-look up the exact persona machine/session bound to a group topic; the lookup authorizes that topic destination only and never falls back to a DM. |
 
 ### Assistant layer, supervision and output
 
