@@ -3310,3 +3310,19 @@ Every database caller in the hub and managers follows four structural rules enfo
 **A message never waits long for its live context (#38846).** A computer asks for `assistant.context` before every message and gives up after 8s. `Service.Context` runs on `:fg` and makes many reads, some of which wait on a lock or a connection whatever the request's deadline says, so the whole answer has one budget: `logicalhistory.Component.AnswerNode` runs it, the caller's checks included, on its own goroutine through `server/internal/assistant/logicalhistory/contextbudget`. A message waits 2.5s when the conversation's last answer (at most 5 minutes old, same computer, same conversation, and only once the late read passed its authority checks) can stand in, 4s when none can. It then goes with that text at the current time, or with no context: never with part of one, which the node would read as sections that are gone. The late read goes on for up to 10s and serves the next message; until it ends, further messages do not wait. The log names each step's time for a context that was late or took over 1.5s. Keep new reads on this path short all the same: connector snapshots stop after 3s, in a read a message waits at most 1.5s for while it has a snapshot; scene memory stops after 350ms; standing and project memory come from the cached batch; project context is read from local files; nothing opens extension storage.
 
 Deep health exposes each pool's maximum, total, acquired, idle and waiting connections. `db_lock_waiting` counts this process's backends currently waiting for a Postgres lock, with bounded per-backend rows; `db_lock_not_available_total` counts SQLSTATE `55P03` from both `lock_timeout` and `NOWAIT`. They are telemetry only: they add no alert, restart, or other private operational policy.
+
+### Database store boundary
+
+`server/internal/db` is linked by both `persona-hub` and `persona-manager`, and its `*db.DB` receiver is frozen against further domain growth (#34788, #52508). Two shrink-only guards in `server/internal/archguard/db_root_test.go` enforce this boundary:
+
+- `TestDBExportedMethodsOnlyShrink` holds exported `(*DB)` / `(DB)` methods in `server/internal/db` non-test Go files to `server/internal/archguard/testdata/db_root.txt` (`python3 scripts/ci/lower_baselines.py --only db-root`).
+- `TestDBInternalImportsOnlyShrink` holds repository-internal non-test imports of `server/internal/db` to `server/internal/archguard/testdata/db_imports.txt` (`python3 scripts/ci/lower_baselines.py --only db-imports`), which only loses lines.
+
+New bounded-context persistence does not add methods to `*db.DB` or import domain/`*wire` packages from `server/internal/db`. Instead, the owning domain package defines its own store over the narrow low-level SQL/transaction interfaces in `server/internal/db/executor.go`:
+
+- `db.Querier` (`Exec`, `Query`, `QueryRow`), implemented by both `db.SQLHandle` and `pgx.Tx` so SQL helpers work identically outside or inside a transaction;
+- `db.TxRunner` (`Transaction`, `TransactionContext`, `ReadSnapshot`);
+- `db.Executor` (`Querier` + `TxRunner` + `SendBatch`), satisfied by `db.NewExecutor(database)`.
+
+`db.NewExecutor(database)` routes every call through `DB`'s `guardedPool`, preserving role bulkheads (`db.Background`, `db.Control`, `db.WithRole`), `#18578` bounded acquires and re-entry detection (`TransactionContext`), and manager writer-lease fencing without expanding `*db.DB`'s exported method set. Domain stores follow the same `#18578` rules (never hold `pgx.Tx` or open `pgx.Rows` across I/O or callbacks) and declare only the narrowest interface they need (or accept `db.Executor` / `db.TxRunner` directly).
+

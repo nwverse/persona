@@ -231,8 +231,22 @@ func (d *Devices) dirMap(ctx context.Context) (usageDirMap, error) {
 // launcher): from Postgres, or from memory (the last 26 hours) without it. dirs nil keeps every directory.
 func (d *Devices) dirSpans(ctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]db.UsageDirSpan, bool, error) {
 	if st, ok := d.opts.Store.(usageProjectStore); ok {
-		spans, err := st.UsageDirSpans(ctx, bounds, detail, dirs)
-		return spans, true, err
+		qBounds, spanIndex := strictBounds(bounds)
+		if len(qBounds) < 2 {
+			return nil, true, nil
+		}
+		spans, err := st.UsageDirSpans(ctx, qBounds, detail, dirs)
+		if err != nil {
+			return nil, true, err
+		}
+		if spanIndex != nil {
+			for i := range spans {
+				if spans[i].Span >= 0 && spans[i].Span < len(spanIndex) {
+					spans[i].Span = spanIndex[spans[i].Span]
+				}
+			}
+		}
+		return spans, true, nil
 	}
 	return d.usage.dirSpans(bounds, detail, dirs), false, nil
 }
@@ -495,8 +509,9 @@ func (d *Devices) usageProjectDetail(ctx context.Context, key string, now time.T
 		return devicewire.UsageProjectDetail{}, err
 	}
 	out := devicewire.UsageProjectDetail{Zone: loc.String(), Stored: stored, Days: make([]devicewire.UsageProjectDay, usageProjectDays)}
+	dates := usageDayDates(now, loc, usageProjectDays)
 	for i := range out.Days {
-		out.Days[i].Date = days[i].Format(time.DateOnly)
+		out.Days[i].Date = dates[i]
 	}
 	mine := func(machine, dir string) (proto.UsageDir, bool, bool) {
 		k, res, ok := dirs.projectOf(machine, dir)

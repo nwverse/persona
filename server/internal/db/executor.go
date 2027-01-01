@@ -1,0 +1,120 @@
+package db
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// ErrNilExecutor reports a SQL or transaction call against a nil or detached SQLHandle/DB handle.
+var ErrNilExecutor = errors.New("db: database handle is nil")
+
+// Querier is the narrow single-statement SQL surface shared by a SQLHandle, a guarded pool, and pgx.Tx.
+// Domain-owned stores under server/internal/<domain> can write SQL helpers once against Querier and
+// call them both directly on a SQLHandle and inside a Transaction or ReadSnapshot callback.
+type Querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// TxRunner opens short, bounded transactions and repeatable-read snapshots on the underlying pool
+// while preserving #18578 pool guards, role bulkheads, and manager writer-lease fencing.
+//
+// Callers follow the #18578 boundary rules: never perform network/RPC/model I/O or same-pool queries
+// while a transaction or open pgx.Rows is held; inside TransactionContext, run statements through
+// the passed pgx.Tx (queries through the parent SQLHandle on that ctx are flagged as re-entrant).
+type TxRunner interface {
+	Transaction(ctx context.Context, fn func(pgx.Tx) error) error
+	TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error
+	ReadSnapshot(ctx context.Context, fn func(pgx.Tx) error) error
+}
+
+// Executor is the minimal domain-neutral PostgreSQL execution and transaction seam for stores that
+// live in their own bounded-context packages instead of adding methods to *DB.
+type Executor interface {
+	Querier
+	TxRunner
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+}
+
+// SQLHandle is the concrete Executor backed by a *DB's guardedPool. It is a thin value wrapper created
+// with NewExecutor(d) so domain stores can execute SQL and transactions without adding methods to *DB.
+type SQLHandle struct {
+	db *DB
+}
+
+var (
+	_ Querier  = SQLHandle{}
+	_ TxRunner = SQLHandle{}
+	_ Executor = SQLHandle{}
+	_ Querier  = (pgx.Tx)(nil)
+)
+
+// NewExecutor wraps d as a lightweight SQL/transaction Executor over d's guarded pool, role bulkheads,
+// and writer-lease fence. A nil d yields an error-returning SQLHandle (ErrNilExecutor) rather than panicking.
+func NewExecutor(d *DB) SQLHandle {
+	return SQLHandle{db: d}
+}
+
+// Exec runs one statement on the guarded pool selected by ctx's PoolRole.
+func (h SQLHandle) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if h.db == nil || h.db.pool == nil {
+		return pgconn.CommandTag{}, ErrNilExecutor
+	}
+	return h.db.pool.Exec(ctx, sql, args...)
+}
+
+// Query runs one read statement on the guarded pool selected by ctx's PoolRole.
+// Callers must close the returned rows before invoking callbacks or performing I/O (#18578 R1).
+func (h SQLHandle) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if h.db == nil || h.db.pool == nil {
+		return errRows{err: ErrNilExecutor}, ErrNilExecutor
+	}
+	return h.db.pool.Query(ctx, sql, args...)
+}
+
+// QueryRow runs one single-row read on the guarded pool selected by ctx's PoolRole.
+func (h SQLHandle) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if h.db == nil || h.db.pool == nil {
+		return errRow{err: ErrNilExecutor}
+	}
+	return h.db.pool.QueryRow(ctx, sql, args...)
+}
+
+// SendBatch sends a pgx.Batch on one connection borrowed from the guarded pool selected by ctx's PoolRole.
+// Callers must close the returned BatchResults to release the connection.
+func (h SQLHandle) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	if h.db == nil || h.db.pool == nil {
+		return errBatchResults{err: ErrNilExecutor}
+	}
+	return h.db.pool.SendBatch(ctx, b)
+}
+
+// Transaction runs fn in one transaction on the guarded pool, wrapping tx with the manager writer lease
+// when present.
+func (h SQLHandle) Transaction(ctx context.Context, fn func(pgx.Tx) error) error {
+	if h.db == nil || h.db.pool == nil {
+		return ErrNilExecutor
+	}
+	return h.db.Transaction(ctx, fn)
+}
+
+// TransactionContext runs fn in one transaction whose ctx carries the #18578 re-entry txScope: queries
+// through the pool on that ctx are detected (and refused in strict mode) while queries on tx succeed.
+func (h SQLHandle) TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	if h.db == nil || h.db.pool == nil {
+		return ErrNilExecutor
+	}
+	return h.db.TransactionContext(ctx, fn)
+}
+
+// ReadSnapshot runs related reads against one RepeatableRead read-only transaction snapshot.
+func (h SQLHandle) ReadSnapshot(ctx context.Context, fn func(pgx.Tx) error) error {
+	if h.db == nil || h.db.pool == nil {
+		return ErrNilExecutor
+	}
+	return ReadSnapshot(ctx, h.db, fn)
+}

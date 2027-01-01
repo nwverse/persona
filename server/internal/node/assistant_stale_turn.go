@@ -32,7 +32,7 @@ import (
 // claudeSessionFileTurn reads p's sessions/<pid>.json in the config directories Claude Code writes to (claudebg.go),
 // the one of this process only (sameProcess: a pid can be reused).
 func (n *Node) claudeSessionFileTurn(p *nodeassistant.Process) (string, time.Time, bool) {
-	return nodeassistant.ClaudeSessionFileTurn(w12ClaudeFileDeps{n: n, p: p})
+	return nodeassistant.ClaudeSessionFileTurn(claudeSessionFileDeps{n: n, p: p})
 }
 
 // reconcileStaleTurn ends p's turn when the node missed its end (see above): true when it did.
@@ -194,21 +194,19 @@ func (n *Node) endQuietCodexTurn(p *nodeassistant.Process, turn agentexec.QuietT
 	return true
 }
 
-// ---- W12-2 adapters merged from assistant_w12_2_stale_forward.go ----
-
-// w12ClaudeFileDeps gives the read of Claude's session file the node's config directories and file parser.
-type w12ClaudeFileDeps struct {
+// claudeSessionFileDeps gives the read of Claude's session file the node's config directories and file parser.
+type claudeSessionFileDeps struct {
 	n *Node
 	p *nodeassistant.Process
 }
 
-func (d w12ClaudeFileDeps) ProcessPID() int { return d.p.PID() }
+func (d claudeSessionFileDeps) ProcessPID() int { return d.p.PID() }
 
-func (d w12ClaudeFileDeps) ClaudeConfigDirs() []string {
+func (d claudeSessionFileDeps) ClaudeConfigDirs() []string {
 	return d.n.claudeDirsOwner().ConfigDirs()
 }
 
-func (d w12ClaudeFileDeps) ParseSessionFile(path string, info os.FileInfo) (status, procStart string, updatedAt int64, ok bool) {
+func (d claudeSessionFileDeps) ParseSessionFile(path string, info os.FileInfo) (status, procStart string, updatedAt int64, ok bool) {
 	c, parsed := d.n.cfiles.parse(path, info)
 	if !parsed {
 		return "", "", 0, false
@@ -216,8 +214,8 @@ func (d w12ClaudeFileDeps) ParseSessionFile(path string, info os.FileInfo) (stat
 	return c.Status, c.ProcStart, c.StatusUpdatedAt, true
 }
 
-func (d w12ClaudeFileDeps) SameClaudeProcess(pid int, procStart string) bool {
+func (d claudeSessionFileDeps) SameClaudeProcess(pid int, procStart string) bool {
 	return sameProcess(pid, claudeFileStart(procStart))
 }
 
-var _ nodeassistant.ClaudeSessionFileDeps = w12ClaudeFileDeps{}
+var _ nodeassistant.ClaudeSessionFileDeps = claudeSessionFileDeps{}
