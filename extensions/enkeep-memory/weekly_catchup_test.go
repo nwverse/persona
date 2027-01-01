@@ -261,7 +261,7 @@ func TestNormalMondayBeforeWeeklyAtDoesNotStart(t *testing.T) {
 }
 
 func TestWeeklyS11S12CheckpointResumesBeforeNextWeek(t *testing.T) {
-	now := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
 	a := newQueueRulingApp(t, &now)
 	a.c.Cfg.WeeklyAt = "05:30"
 	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W51"))
@@ -307,6 +307,9 @@ func TestTwoWeekCatchupRunsThroughTickOrder(t *testing.T) {
 	a.hubLoc = time.UTC
 	a.c.Now = func() time.Time { return now }
 	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt = "", "05:30"
+	a.c.Cfg.FastMinutes = 0
+	a.c.Cfg.BackfillDays = 0
+	a.c.Cfg.RerunRange = ""
 	a.c.St.S.Runs = append(a.c.St.S.Runs, weeklyRun("2026-W51"))
 	_ = a.ov.Update(func(s *overview.State) (bool, error) {
 		s.Weeks["2026-W51"] = &overview.Run{Changed: []string{pid}}
