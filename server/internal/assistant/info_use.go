@@ -70,8 +70,8 @@ func (s *Service) configuredTagBudget(ctx context.Context, budget time.Duration)
 // defaultInfoTagKBWriteTimeout is the separate built-in budget for tagging text a kb_update/kb_relations write
 // stores (scene 7). Saving a note is non-interactive: unlike a push or send, no outbound message waits on the tag,
 // so the floor is well above the 3s interactive default and above ai.MinNormalTimeoutBudget (10s), where a deadline
-// counts as a normal model failure rather than a best-effort timeout_fallback. Unknown writes remain private
-// until a background pass confirms their categories.
+// counts as a normal model failure rather than a best-effort timeout_fallback. The write inspector still fails
+// closed (known=false) when tagging does not finish.
 const defaultInfoTagKBWriteTimeout = 15 * time.Second
 
 // infoTagKBWriteTimeout is the KB-write tagging fallback budget. It is a var so tests can compress it.
@@ -81,7 +81,7 @@ var infoTagKBWriteTimeout = defaultInfoTagKBWriteTimeout
 // floor and an explicit assistant.info_tag_exit_timeout_seconds (carried in the hello) in range. The operator knob is
 // documented for interactive outbound latency, so a configured value can only raise the KB floor, never shrink it.
 // When a test compresses the shared infoTagExitTimeout hook below its 3s production default, the KB path follows it
-// too, keeping the pending write tests fast. A nil hub or an out-of-range hello value keeps the floor.
+// too, keeping the existing fail-closed write tests fast. A nil hub or an out-of-range hello value keeps the floor.
 func (s *Service) infoTagKBWriteBudget(ctx context.Context) time.Duration {
 	budget := infoTagKBWriteTimeout
 	if infoTagExitTimeout < defaultInfoTagExitTimeout {

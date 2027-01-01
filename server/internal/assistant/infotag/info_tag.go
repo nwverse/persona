@@ -463,7 +463,9 @@ func (c *Component) RetryKBWrite(ctx context.Context, text, space string, budget
 //   - synchronous tagging completion or unneeded call keeps known unchanged;
 //   - main-space CLI launcher skip falls back to the conversation's known CategoryState (allowing normal text when no
 //     sensitive category is attached, preserving known sensitive categories, and failing closed on store read errors);
-//   - real tagging failure returns known=false so only private pending storage is possible.
+//   - real tagging timeout or model failure returns known=false so EvaluateKBWrite fails closed.
+//
+// Only the private queue may retain such a write while publication is denied.
 func (c *Component) KBWriteTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool) (cats []string, known bool, tagErr error) {
 	cats, known, cliSkipped, tagErr := c.exitTag(ctx, text, sid, space, budget, enabled, c.tagKB)
 	if tagErr != nil {

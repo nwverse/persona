@@ -1,11 +1,13 @@
 package kbtools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -50,7 +52,7 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 		return "", refusal
 	}
 	// The queue also holds structural arguments that UpdateWriteText omits.
-	if len(outboundscan.CredentialKinds(string(args))) != 0 {
+	if pendingCredentials(args) {
 		return "", errors.New("plaintext credentials are never stored in the knowledge base")
 	}
 	p := pendingWrite{Category: "unknown", Tool: tool, Space: caller.Space, Args: args,
@@ -65,6 +67,24 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 		return "", errors.New("could not save the private pending knowledge write")
 	}
 	return "Saved privately (categories: unknown). Classification pending.", nil
+}
+
+// Inspect the exact stored payload and each decoded string, including structural
+// fields and duplicate keys that would disappear when unmarshaled into a struct.
+func pendingCredentials(args json.RawMessage) bool {
+	if outboundscan.HasCredential(string(args)) {
+		return true
+	}
+	d := json.NewDecoder(bytes.NewReader(args))
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err != io.EOF
+		}
+		if s, ok := token.(string); ok && outboundscan.HasCredential(s) {
+			return true
+		}
+	}
 }
 
 // Pin the destination before waiting for the model. Recheck after the call
@@ -200,7 +220,7 @@ func RetryPendingWrites(ctx context.Context, e *kb.Engine, tables sceneuse.Table
 			continue
 		}
 		text := UpdateWriteText(p.Args)
-		if text == "" || len(outboundscan.CredentialKinds(text)) > 0 || tables.PolicyOf(track(ctx, p.Space)).DeniesKBWrite() {
+		if text == "" || outboundscan.HasCredential(text) || pendingCredentials(p.Args) || tables.PolicyOf(track(ctx, p.Space)).DeniesKBWrite() {
 			hold(path)
 			continue
 		}

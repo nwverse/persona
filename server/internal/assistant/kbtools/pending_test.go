@@ -134,6 +134,7 @@ func TestPendingWriteHardDenials(t *testing.T) {
 		{failedInspection(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: "health", NoKBWrite: true}), context.DeadlineExceeded, deny), note},
 		{failedInspection(relationToolContext(), context.DeadlineExceeded, deny), note},
 		{failedInspection(relationToolContext(), nil), note},
+		{failedInspection(relationToolContext(), context.DeadlineExceeded), `{"kind":"projects","id":"sprout","log":"Synthetic note","op_id":"pass\u0077ord=synthetic_value"}`},
 		{failedInspection(kbrel.WithCaller(t.Context(), kbrel.Caller{}), context.DeadlineExceeded), note},
 		{failedInspection(relationToolContext(), context.DeadlineExceeded), `{"kind":"projects","id":"sprout","log":"api_key=` + "sk-" + `proj-synthetic0123456789abcdef"}`},
 	} {

@@ -57,7 +57,9 @@ func TestInboxKBUpdateAllowedWithSensitivityCheckNoCard(t *testing.T) {
 	if out, ok, err := h.Service.knowledge.Request(t.Context(), "kb.search", json.RawMessage(`{"query":"medical lab"}`)); !ok || err != nil || strings.Contains(fmt.Sprint(out), "alpha") {
 		t.Fatalf("ungranted extension kb.search leaked sensitive project: ok=%v err=%v out=%+v", ok, err, out)
 	}
-	// Both failure modes save privately. No project is visible before the background pass.
+	// Previous behavior before private staging:
+	// Tagging timeout/failure fails closed on kb_update with observable categories: unknown and nothing saved.
+	// Both failure modes now save privately. No project is visible before the background pass.
 	h.f.mu.Lock()
 	h.f.infoTagFails = true
 	h.f.mu.Unlock()
