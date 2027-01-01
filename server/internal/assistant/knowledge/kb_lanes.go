@@ -334,6 +334,9 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			c.host.Logf("kb: compress %s: %v", chat.ID, err)
 		}
 	}
+	if ctx.Err() == nil {
+		c.heavyDisk.ran(c.kbLogf(), kbHeavyScan+"_phase")
+	}
 	return ctx.Err() != nil
 }
 
@@ -370,6 +373,7 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 			scans.ran(now, c.diskRetryImmediately(ctx, kbHeavyProjects, refreshErr))
 			return
 		}
+		c.heavyDisk.ran(c.kbLogf(), kbHeavyProjects+"_phase")
 		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
 		c.guarded(ctx, func() {
 			busy := c.ProjectBusy(ctx, e)
