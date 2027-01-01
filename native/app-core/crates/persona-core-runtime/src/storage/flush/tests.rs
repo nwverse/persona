@@ -45,6 +45,45 @@ fn only_a_bounded_prefix_ending_in_a_flush_shares_one_commit() {
     assert_eq!(rx.try_iter().count(), 18); // 17 actions and Stop
 }
 
+#[test]
+fn a_parent_sync_failure_never_republishes_an_older_snapshot_on_retry() {
+    // Model an atomic rename visible to readers, followed by a failed parent sync. Force each
+    // possible number of failed attempts before recovery, with a restore behind the last flush.
+    for n in 2..=8 {
+        for failed in 1..n {
+            let mut actions: Vec<_> = (0..n).flat_map(|i| [save(i), Action::FlushStorage]).collect();
+            actions.push(Action::RestoreLaunch { scope: String::new() });
+            let rx = queue(&actions);
+            let mut ahead = VecDeque::new();
+            let mut launch = Throttle::default();
+            let mut published = Vec::new();
+            loop {
+                let Message::Action(bytes) = ahead.pop_front().unwrap_or_else(|| rx.recv().unwrap()) else {
+                    panic!("lost restore")
+                };
+                let mut write = |s: &LaunchSnapshot| {
+                    published.push(s.saved_at_unix);
+                    published.len() > failed
+                };
+                match wire::decode(&bytes).unwrap() {
+                    Action::SaveLaunch { snapshot, .. } => launch.save(None, snapshot),
+                    Action::FlushStorage => {
+                        if commit("", &mut launch, None, &rx, &mut ahead, &mut write).is_none()
+                            && launch.ready(None, true).is_some_and(write)
+                        {
+                            launch.saved();
+                        }
+                    }
+                    Action::RestoreLaunch { .. } => break,
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(published, vec![(n - 1) as i64; failed + 1]);
+            assert!(launch.pending().is_none());
+        }
+    }
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 struct Observations {
     reads: Vec<Option<LaunchSnapshot>>,
@@ -89,10 +128,7 @@ fn replay(actions: &[Action], batch: bool, mut failures: usize) -> Observations 
                 }
             }
             Action::FlushStorage => {
-                if batch
-                    && ahead.is_empty()
-                    && let Some(result) = commit("", &mut launch, now, &rx, &mut ahead, &mut write)
-                {
+                if batch && let Some(result) = commit("", &mut launch, now, &rx, &mut ahead, &mut write) {
                     match result {
                         Ok(extra) => processed += extra,
                         Err(()) => observed.rejected += 1,

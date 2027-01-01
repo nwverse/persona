@@ -20,7 +20,7 @@ impl Storage {
         receiver: &Receiver<Message>,
         ahead: &mut VecDeque<Message>,
     ) -> Option<Result<usize, ()>> {
-        if !self.dirty.is_empty() || self.scopes.len() != 1 || !ahead.is_empty() {
+        if self.scheduled || !self.dirty.is_empty() || self.scopes.len() != 1 {
             return None;
         }
         let (id, scope) = self.scopes.iter_mut().next()?;
@@ -36,7 +36,8 @@ impl Storage {
 
 /// A later save can satisfy an earlier flush only when that save has its own explicit flush.
 /// Keep the original bytes in FIFO order through the write. On failure reject just the current
-/// flush; all later actions still run individually, with their original retry and panic boundaries.
+/// flush. Re-evaluate the buffered suffix on the next flush: a directory sync can fail after
+/// rename, so a retry must not publish an older snapshot over the already visible latest one.
 fn commit(
     id: &str,
     launch: &mut Throttle,
@@ -53,10 +54,12 @@ fn commit(
     let mut budget = BYTES;
     let mut saved = None;
     let mut covered = None;
-    for _ in 1..ACTIONS {
-        let Ok(message) = receiver.try_recv() else { break };
-        ahead.push_back(message);
-        let Some(Message::Action(bytes)) = ahead.back() else {
+    for index in 0..ACTIONS - 1 {
+        if index == ahead.len() {
+            let Ok(message) = receiver.try_recv() else { break };
+            ahead.push_back(message);
+        }
+        let Message::Action(bytes) = &ahead[index] else {
             break;
         };
         let Some(left) = budget.checked_sub(bytes.len()) else {
@@ -72,7 +75,7 @@ fn commit(
             }
             Ok(Action::FlushStorage) => {
                 if let Some(snapshot) = saved.take() {
-                    covered = Some((ahead.len(), snapshot));
+                    covered = Some((index + 1, snapshot));
                 }
             }
             // Restores, ticks, pairing changes, chat actions and malformed input are all fences.
