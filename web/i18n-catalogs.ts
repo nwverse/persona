@@ -341,16 +341,18 @@ export function catalogModule(metaPath: string, kind: Kind, inline: boolean | "f
   ].join("\n");
 }
 
+/** Where the file form's JSON is kept. */
+export const catalogCacheDir = fileURLToPath(new URL("./node_modules/.cache/persona-i18n-catalogs/", import.meta.url));
+
 /**
  * The file form's JSON, written once under web/node_modules/.cache and named by its content: concurrent runs write
  * the same bytes, and an edit (Vitest's watch mode) gets a file of its own instead of changing one a worker may be
  * reading.
  */
 export function catalogJSONFile(json: string): string {
-  const dir = fileURLToPath(new URL("./node_modules/.cache/persona-i18n-catalogs/", import.meta.url));
-  const file = join(dir, `${createHash("sha256").update(json).digest("hex").slice(0, 24)}.json`);
+  const file = join(catalogCacheDir, `${createHash("sha256").update(json).digest("hex").slice(0, 24)}.json`);
   if (!existsSync(file)) {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(catalogCacheDir, { recursive: true });
     const partial = `${file}.${process.pid}.partial`;
     writeFileSync(partial, json);
     renameSync(partial, file);

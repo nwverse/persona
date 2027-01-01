@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
   uIPlacementID,
@@ -145,6 +145,11 @@ const fullTurnItems: Item[] = [
   },
   { id: "7#0", seq: 7, role: "assistant", kind: "text", text: "Updated config.ts successfully.", ts: "2026-12-12T00:00:06Z" },
 ];
+
+// The blocks whose order is checked are chunks of their own.
+beforeAll(() => Promise.all([
+  import("../../ui/Markdown"), import("../shell/chat/ReplyBar"), import("./TurnChanges"), import("./TurnSources"), import("./TurnStatusCapsuleBody"),
+]), 60_000);
 
 describe("core/message.process-blocks placements (#28869 Phase 8-2)", () => {
   let host: HTMLDivElement;

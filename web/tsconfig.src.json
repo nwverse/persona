@@ -25,9 +25,11 @@
     "i18n-catalogs.ts",
     "page-tokens.ts",
     "source-offsets.ts",
+    "test-pool.ts",
     "test-scheduling.ts",
     "third-party-licenses.ts",
-    "scripts/browser-extension-zip.ts"
+    "scripts/browser-extension-zip.ts",
+    "scripts/test-catalogs.ts"
   ],
   "exclude": ["**/*.test.ts", "**/*.test.tsx"]
 }

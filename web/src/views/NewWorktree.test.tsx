@@ -2,7 +2,7 @@
 import { webcrypto } from "node:crypto";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, afterEach, expect, it, vi } from "vitest";
 import { credentialOwner, setToken } from "../lib/api";
 import { getState } from "../lib/store";
 import { setRosterDefault } from "../lib/manager-choice";
@@ -48,6 +48,10 @@ async function input(label: string, value: string) {
 }
 async function mount() { await act(async () => root.render(<NewWorktree request={request} onClose={closes} />)); await flush(); }
 const creates = () => calls.filter((c) => c.url.endsWith("/worktree/create"));
+
+// The source list waits for the inventory chunk, and a launch for its delivery chunk. Without the list, choosing another
+// source in the select does nothing.
+beforeAll(() => Promise.all([import("../lib/workspace-inventory"), import("../lib/new-agent-delivery")]), 60_000);
 
 beforeEach(() => {
   vi.stubGlobal("crypto", webcrypto); localStorage.clear(); sessionStorage.clear();
