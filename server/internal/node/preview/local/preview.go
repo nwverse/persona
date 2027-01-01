@@ -499,7 +499,7 @@ func (t *previewTab) run(start string) {
 	defer t.stopStill()
 	defer t.close()
 	go t.readWeb()
-	t.send(map[string]any{"t": "ready", "browser": t.b.name, "w": t.vp.w, "h": t.vp.h})
+	t.send(map[string]any{"t": "ready", "browser": t.b.name, "w": t.vp.w, "h": t.vp.h, "session": t.streamID})
 	t.navigate(start)
 	for range t.wake {
 		for _, it := range t.take() {

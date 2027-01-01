@@ -1631,10 +1631,13 @@ with a structured `unavailable` RPC error. Inside `server/internal/modules/scree
 is imported only there. Each `(session, tab)` gets a per-peer actor and PeerConnection: version 1 envelope
 validation matches the hub and `spec/fixtures/preview-rtc/signaling.json`; `(epoch, generation)` is strictly
 monotonic per session so stale signals are rejected without changing transport state; connect is bounded by a 4 s
-timeout that moves one-way to `degraded_cdp` with `ice_timeout`; peers (16) and candidates (64 per peer) are
-bounded; explicit `degrade`, tab close and `Service.EndAll()` close the peer and release its tab binding; no lock
-is held across blocking Pion or network operations. A `preview.open` caller may include the additive optional
-`tab` field (default `tab-1`) so a tab's input binding matches its signaling tab.
+timeout that moves one-way to `degraded_cdp` with `ice_timeout`; peers (16), candidates (64 per peer) and
+per-session ordering tombstones (64 sessions, least recently touched session without an active peer evicted first)
+are bounded; signals for an inactive tab are rejected before any session ordering state is allocated; explicit
+`degrade`, tab close and `Service.EndAll()` close the peer and release its tab binding; no lock is held across
+blocking Pion or network operations. A `preview.open` caller may include the additive optional `tab` field
+(default `tab-1`) so a tab's input binding matches its signaling tab, and the preview `ready` JSON frame carries the
+node-side `session` binding id used by `preview.rtc.signal` so the web flow learns the hub-generated stream id.
 
 The DataChannel bridge accepts the `input` and `control` channels with text JSON frames matching the preview web
 input schema (15 event kinds: mouse, wheel, key, text, cmd, nav, reload, back, forward, select_choose, select_close,
@@ -1647,14 +1650,19 @@ second input path. `resize` maps to the tab's `size` event. Tab close invokes ev
 
 The Hub runtime is still the stateless validation and capability-routing relay from B2.1: it validates the
 envelope, routes `preview.rtc.signal` only to a node announcing `preview_webrtc_v1`, and forwards the node's
-structured result; it does not instantiate `RTCMachine` at runtime yet. The 4 s timeout and stale-signal rejection
+structured result; it does not instantiate `RTCMachine` at runtime yet. Routing applies the live default-manager
+screen-share module switch to the cached `node.info`: without the `modules` marker an older manager leaves the node's
+capability as announced, while a manager that publishes the marker and omits `module.screen-share` makes routing
+treat `preview_webrtc_v1` as withdrawn and answer the clean CDP `capability_absent` fallback. The same
+`module.screen-share` flag is registered with the Hub's live node-module sync, so a runtime module switch also
+pushes `node.configure` with the new `hub_features` to connected nodes. The 4 s timeout and stale-signal rejection
 take effect at runtime on the node in B2.2. `RTCMachine` in `previeworigin/rtc_fsm.go` remains the property-tested
 reference model.
 
 | Combination | Behaviour |
 | --- | --- |
 | New hub + old node | The node lacks `preview_webrtc_v1`, so `POST /api/v1/machines/{mid}/preview/rtc/signal` validates the envelope and answers `200` with `{"ok":true,"transport":"cdp","fallback":"capability_absent","routed":false}` without ever calling the node. The node stays on the Phase 1 CDP stream with no error, even when it has no `preview` capability at all. |
-| New hub + node without active screen-share | The node omits `preview_webrtc_v1` from `node.info`, receives no signaling RPC and stays on the Phase 1 CDP stream. A direct `preview.rtc.signal` call fails closed with a structured `unavailable` RPC error instead of a missing-method failure. |
+| New hub + node without active screen-share | The node omits `preview_webrtc_v1` from `node.info`, receives no signaling RPC and stays on the Phase 1 CDP stream. If the hub still holds a cached `node.info` that announced the capability from before the handoff `node.configure` disabled the module, the live module switch still answers the CDP `capability_absent` fallback without calling the node. A runtime disable pushes `node.configure` and withdraws routing; a runtime enable restores it without a reconnect. A direct `preview.rtc.signal` call to a disabled module fails closed with a structured `unavailable` RPC error instead of a missing-method failure. |
 | Old hub + new node | The old hub mounts no `preview.rtc.signal` route and never sends signaling; `POST .../preview/rtc/signal` answers `404` and no node method is called. A node announcing `preview_webrtc_v1` stays on the Phase 1 CDP stream through the unchanged `preview.open` path. |
 | New hub + new node | When the node dynamically announces `preview_webrtc_v1`, the hub validates the version 1 envelope (offer/answer/candidate/degrade, session/tab binding, positive monotonic `epoch`/`generation`), calls `preview.rtc.signal` and returns the node's result (`ok`, `accepted`, `state`, `transport`, `fallback`, `epoch`, `generation`, and for an offer `answer_sdp` and trickle `candidates`). Unknown additive JSON fields stay readable; a future version or invalid shape fails closed with `400` at the hub and `invalid_argument` at the node. Stale node signals answer `accepted:false` with the unchanged state and counters. |
 | Signaling authorization | Only the owner's own signed-in full devices may signal (`userDeviceWrite`, the same predicate as `/open-url` and URL previews): agent, extension, pairing, unscoped, read-only and other-device credentials, and a missing predicate, fail closed with `403` before the body is read and never reach the node. |

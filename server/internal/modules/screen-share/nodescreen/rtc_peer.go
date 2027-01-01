@@ -32,6 +32,7 @@ const (
 	rtcSignalMaxUfrag     = 256
 
 	rtcMaxPeers             = 16
+	rtcMaxSessions          = 64
 	rtcMaxRemoteCandidates  = 64
 	rtcMaxPendingCandidates = 64
 	rtcMaxLocalCandidates   = 64
@@ -321,6 +322,7 @@ type rtcPeerKey struct {
 type rtcSessionCounters struct {
 	epoch      uint64
 	generation uint64
+	seq        uint64
 }
 
 type rtcPeerSnapshot struct {
@@ -362,10 +364,11 @@ type rtcPeerEvent struct {
 type rtcManager struct {
 	svc *Service
 
-	mu       sync.Mutex
-	peers    map[rtcPeerKey]*rtcPeer
-	sessions map[string]rtcSessionCounters
-	teardown uint64
+	mu         sync.Mutex
+	peers      map[rtcPeerKey]*rtcPeer
+	sessions   map[string]rtcSessionCounters
+	sessionSeq uint64
+	teardown   uint64
 
 	apiMu   sync.Mutex
 	api     *webrtc.API
@@ -403,8 +406,9 @@ func (m *rtcManager) peerAPI() (*webrtc.API, error) {
 	return m.api, m.apiErr
 }
 
-// removePeer drops one closed peer from the active map. Per-session (epoch, generation) counters stay until
-// EndAll so a stale signal cannot be replayed after a tab or peer closes.
+// removePeer drops one closed peer from the active map. Per-session (epoch, generation) counters stay as bounded
+// tombstones so a stale signal cannot be replayed after a tab or peer closes; rtcMaxSessions bounds how many
+// sessions are retained and only sessions without an active peer can be evicted.
 func (m *rtcManager) removePeer(p *rtcPeer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -419,7 +423,47 @@ func (m *rtcManager) peerCount() int {
 	return len(m.peers)
 }
 
-// Signal validates, order-checks and dispatches one signaling envelope.
+func (m *rtcManager) sessionCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
+func (m *rtcManager) sessionHasPeerLocked(session string) bool {
+	for key := range m.peers {
+		if key.session == session {
+			return true
+		}
+	}
+	return false
+}
+
+// storeSessionLocked updates one session's ordering counters and refreshes its recency. A new session first
+// evicts the least recently touched tombstone without an active peer when the session bound is reached. The
+// caller holds m.mu.
+func (m *rtcManager) storeSessionLocked(sig nodeproto.PreviewRTCSignal) bool {
+	if _, ok := m.sessions[sig.Session]; !ok && len(m.sessions) >= rtcMaxSessions {
+		victim, oldest := "", uint64(0)
+		for session, counters := range m.sessions {
+			if m.sessionHasPeerLocked(session) {
+				continue
+			}
+			if victim == "" || counters.seq < oldest {
+				victim, oldest = session, counters.seq
+			}
+		}
+		if victim == "" {
+			return false
+		}
+		delete(m.sessions, victim)
+	}
+	m.sessionSeq++
+	m.sessions[sig.Session] = rtcSessionCounters{epoch: sig.Epoch, generation: sig.Generation, seq: m.sessionSeq}
+	return true
+}
+
+// Signal validates, order-checks and dispatches one signaling envelope. An inactive tab is rejected before any
+// session ordering state is allocated; only active preview sessions create or advance counters.
 func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error) {
 	if err := validateRTCSignal(sig); err != nil {
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
@@ -442,15 +486,18 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 		m.mu.Unlock()
 		return rtcSignalResult(false, snap, last.epoch, last.generation, "", nil), nil
 	}
-	if existing == nil && len(m.peers) >= rtcMaxPeers {
+	if existing != nil {
+		m.sessionSeq++
+		last.epoch, last.generation, last.seq = sig.Epoch, sig.Generation, m.sessionSeq
+		m.sessions[sig.Session] = last
+		m.mu.Unlock()
+		return existing.signal(ctx, sig)
+	}
+	if len(m.peers) >= rtcMaxPeers {
 		m.mu.Unlock()
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "resource_exhausted", Message: "too many preview WebRTC peers"}
 	}
-	m.sessions[sig.Session] = rtcSessionCounters{epoch: sig.Epoch, generation: sig.Generation}
 	m.mu.Unlock()
-	if existing != nil {
-		return existing.signal(ctx, sig)
-	}
 	if !bridge.HasPreviewTab(sig.Session, sig.Tab) {
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "not_found", Message: "preview tab is not active"}
 	}
@@ -467,7 +514,22 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 		p.Close()
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "unavailable", Message: "preview WebRTC teardown in progress"}
 	}
+	last = m.sessions[sig.Session]
+	if !rtcSignalPairFresher(sig.Epoch, sig.Generation, last.epoch, last.generation) {
+		snap := rtcPeerSnapshot{State: nodeproto.PreviewRTCStateIdle}
+		if cur := m.peers[key]; cur != nil {
+			snap = cur.snapshot()
+		}
+		m.mu.Unlock()
+		p.Close()
+		return rtcSignalResult(false, snap, last.epoch, last.generation, "", nil), nil
+	}
 	if cur := m.peers[key]; cur != nil {
+		if !m.storeSessionLocked(sig) {
+			m.mu.Unlock()
+			p.Close()
+			return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "resource_exhausted", Message: "too many preview WebRTC sessions"}
+		}
 		m.mu.Unlock()
 		p.Close()
 		return cur.signal(ctx, sig)
@@ -481,6 +543,11 @@ func (m *rtcManager) Signal(ctx context.Context, sig nodeproto.PreviewRTCSignal)
 		m.mu.Unlock()
 		p.Close()
 		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "not_found", Message: "preview tab is not active"}
+	}
+	if !m.storeSessionLocked(sig) {
+		m.mu.Unlock()
+		p.Close()
+		return nodeproto.PreviewRTCSignalResult{}, &rpc.Error{Code: "resource_exhausted", Message: "too many preview WebRTC sessions"}
 	}
 	m.peers[key] = p
 	m.mu.Unlock()
@@ -508,6 +575,7 @@ func (m *rtcManager) EndAll() {
 		peers = append(peers, p)
 	}
 	m.sessions = map[string]rtcSessionCounters{}
+	m.sessionSeq = 0
 	m.mu.Unlock()
 	for _, p := range peers {
 		p.Close()
