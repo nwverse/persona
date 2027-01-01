@@ -100,7 +100,8 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectInbox', 'persona_core_project_inbox',
                                'Java_persona_core_rustcore_NativeBridge_projectDeepLinks', 'persona_core_project_deep_links',
                                'Java_persona_core_rustcore_NativeBridge_projectSideFold', 'persona_core_project_side_fold',
-                               'Java_persona_core_rustcore_NativeBridge_projectCardActions', 'persona_core_project_card_actions'):
+                               'Java_persona_core_rustcore_NativeBridge_projectCardActions', 'persona_core_project_card_actions',
+                               'Java_persona_core_rustcore_NativeBridge_projectToolNames', 'persona_core_project_tool_names'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)

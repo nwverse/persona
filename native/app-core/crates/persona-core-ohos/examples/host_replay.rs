@@ -5,7 +5,7 @@
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! Needs You, answer/display, stream chunks, task indexes and turns. Only a device build links the NAPI library and
+//! tool names, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build links the NAPI library and
 //! exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
@@ -397,15 +397,34 @@ fn state_json(bytes: &[u8]) -> Result<String, String> {
 /// A pure JSON projection, mirroring the NAPI export's input and result contract. `display_answer` is the exception:
 /// its NAPI export takes a bare label, so this host envelope carries that label as its string input.
 fn projection_json(bytes: &[u8]) -> Result<String, String> {
-    let input: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "projection: input is not valid JSON".to_owned())?;
-    let object = input.as_object().ok_or("projection: input is not an object")?;
-    if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("input") {
-        return Err("projection: expected exactly kind and input".into());
+    // Decode the frame before the open payload: a Value round trip discards repeated
+    // fields and interprets a tool argument named `$serde_json::private::RawValue`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ProjectionFrame<'a> {
+        #[serde(borrow)]
+        kind: &'a serde_json::value::RawValue,
+        #[serde(borrow)]
+        input: &'a serde_json::value::RawValue,
     }
-    let kind = object["kind"].as_str().ok_or("projection: kind is not a string")?;
-    let input = &object["input"];
-    match kind {
+    let raw: &serde_json::value::RawValue =
+        serde_json::from_slice(bytes).map_err(|_| "projection: input is not valid JSON")?;
+    if !raw.get().starts_with('{') {
+        return Err("projection: input is not an object".into());
+    }
+    let frame: ProjectionFrame<'_> =
+        serde_json::from_slice(bytes).map_err(|_| "projection: expected exactly kind and input")?;
+    let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
+    match kind.as_str() {
+        "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
+        "background_fold" => {
+            return persona_core::background_fold::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        _ => {}
+    }
+    let input = &serde_json::from_str::<serde_json::Value>(frame.input.get())
+        .map_err(|_| "projection: input is not valid JSON")?;
+    match kind.as_str() {
         "needs_you" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "needs_you: invalid snapshot")?;
             let projection = persona_core::needs_you::project(&input).map_err(|e| format!("needs_you: {e}"))?;
@@ -434,19 +453,6 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "fold_sources" => {
             let run = serde_json::from_value(input.clone()).map_err(|_| "fold_sources: invalid run")?;
             serde_json::to_string(&persona_core::fold_sources::project(&run)).map_err(|e| e.to_string())
-        }
-        "background_fold" => {
-            // Keep duplicate dispatcher keys observable, just as on the NAPI entry point.
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Request<'a> {
-                #[serde(rename = "kind")]
-                _kind: &'a str,
-                #[serde(borrow)]
-                input: &'a serde_json::value::RawValue,
-            }
-            let request: Request = serde_json::from_slice(bytes).map_err(|_| "background_fold: invalid request")?;
-            persona_core::background_fold::project_json(request.input.get()).map_err(str::to_owned)
         }
         "session_search" => {
             let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;

@@ -423,6 +423,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-general-category",
+ "unicode-normalization",
  "unicode-segmentation",
 ]
 

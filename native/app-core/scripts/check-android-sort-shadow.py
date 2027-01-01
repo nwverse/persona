@@ -41,6 +41,8 @@ SHADOW_SYMBOLS = {
     "persona_core_project_side_fold": "side-session C replay",
     "Java_persona_core_rustcore_NativeBridge_projectCardActions": "pending card replay",
     "persona_core_project_card_actions": "pending card C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectToolNames": "tool names replay",
+    "persona_core_project_tool_names": "tool names C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",

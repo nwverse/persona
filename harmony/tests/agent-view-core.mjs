@@ -61,6 +61,10 @@ export function hostCardActions(input) {
   return project(12, 'card_actions', input);
 }
 
+export function hostToolNames(input) {
+  return project(12, 'tool_names', input);
+}
+
 function project(command, kind, input) {
   if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.

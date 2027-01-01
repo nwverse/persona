@@ -224,6 +224,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectToolNames === 'function') {
+      hooks.coreProjectToolNames = (input: string): string => {
+        try {
+          return native.coreProjectToolNames(input);
+        } catch (_) {
+          // Fall back to the client, not a valid JSON null, empty subject or empty list.
+          return '';
+        }
+      };
+    }
     if (typeof native.coreProjectDeepLinks === 'function') {
       hooks.coreProjectDeepLinks = (input: string): string => {
         try {
@@ -308,6 +318,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectDeepLinks) names.push('coreProjectDeepLinks');
   if (hooks.coreProjectSideFold) names.push('coreProjectSideFold');
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
+  if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

@@ -39,6 +39,7 @@ RECORDS = [
     "function coreProjectDeepLinks(input: string): string",
     "function coreProjectSideFold(input: string): string",
     "function coreProjectCardActions(input: string): string",
+    "function coreProjectToolNames(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",

@@ -47,6 +47,8 @@ pub mod stream_chunks;
 pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
+#[cfg(feature = "tool-names")]
+pub mod tool_names;
 pub mod transport;
 pub mod triage;
 pub mod turns;

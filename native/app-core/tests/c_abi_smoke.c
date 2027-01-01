@@ -2195,6 +2195,54 @@ static void check_card_actions(const char *fixtures, const char *manifest_path) 
     expect_empty(persona_core_project_card_actions, domain, "injected_result", "{\"shape\":\"reply_draft\",\"expected\":{}}");
 }
 
+static void check_tool_names(const char *fixtures, const char *manifest_path) {
+    const char *domain = "tool-names";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/tool-names/cases.json", fixtures);
+    JValue *doc = load_json(path), *names = load_json(manifest_path);
+    const JValue *cases = jget(doc, "cases");
+    long version = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !ordered_manifest_matches(cases, names, 81)) {
+        fail(domain, "manifest", "version, case name, order or count differs");
+        jfree(doc);
+        jfree(names);
+        return;
+    }
+    reject_swapped_names(domain, "manifest", cases, names);
+    size_t matched = 0;
+    for (size_t i = 0; i < 81; ++i) {
+        const JValue *c = jat(cases, i), *expected = jget(c, "expected");
+        const char *name = jstr(jat(names, i));
+        JValue *request = jnew(J_OBJECT);
+        static const char *const keys[] = {"check", "input", "tool", "skipping"};
+        for (size_t k = 0; k < sizeof(keys) / sizeof(*keys); ++k) {
+            const JValue *v = jget(c, keys[k]);
+            if (v && !jset(request, keys[k], jclone(v))) fail(domain, name, "cannot build request");
+        }
+        JValue *actual = project_case(persona_core_project_tool_names, request);
+        if (!actual || !expected || !jequal(actual, expected)) {
+            fail(domain, name, "complete projection differs");
+        } else {
+            ++matched;
+            JValue *wrong = expected->kind == J_ARRAY ? jclone(expected) : jstring("wrong");
+            if (wrong && wrong->kind == J_ARRAY) jpush(wrong, jnew(J_OBJECT));
+            if (!wrong || jequal(actual, wrong)) fail(domain, name, "wrong expectation not detected");
+            jfree(wrong);
+        }
+        jfree(actual);
+        jfree(request);
+    }
+    jfree(doc);
+    jfree(names);
+    expect_empty(persona_core_project_tool_names, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_tool_names, domain, "invalid_json", "{");
+    expect_empty(persona_core_project_tool_names, domain, "unknown", "{\"check\":\"future\",\"input\":{}}");
+    expect_empty(persona_core_project_tool_names, domain, "missing_tool", "{\"check\":\"command_line\",\"input\":{}}");
+    expect_empty(persona_core_project_tool_names, domain, "bad_skip", "{\"check\":\"arguments\",\"input\":{},\"skipping\":[4]}");
+    expect_empty(persona_core_project_tool_names, domain, "injected_result", "{\"check\":\"subject\",\"input\":{},\"expected\":null}");
+    printf("c-abi: %s %zu/81 complete results, swapped manifest rejected\n", domain, matched);
+}
+
 static void check_deep_links(const char *fixtures, const char *manifest_path) {
     static const struct { const char *op; size_t count; } suites[] = {{"build", 28}, {"links", 4}, {"parse", 78}};
     const char *domain = "deep-links";
@@ -3061,11 +3109,11 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 13) {
+    if (argc != 14) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
-                        "<background fold manifest>\n");
+                        "<background fold manifest> <tool names manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3082,7 +3130,7 @@ int main(int argc, char **argv) {
         "sidebar-chats/cases.json", "fold-changes/cases.json", "fold-sources/cases.json", "deep-links/cases.json", "deep-links/owner-paths.json",
         "side-fold/cases.json",
         "card-actions/cases.json", "card-actions/leader-and-review.json",
-        "background-fold/cases.json",
+        "background-fold/cases.json", "tool-names/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -3115,6 +3163,7 @@ int main(int argc, char **argv) {
     check_owner_paths(argv[1]);
     check_card_actions(argv[1], argv[11]);
     check_background_fold(argv[1], argv[12]);
+    check_tool_names(argv[1], argv[13]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -3133,6 +3182,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, tool-names 81, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

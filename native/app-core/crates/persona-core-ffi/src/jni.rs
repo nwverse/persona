@@ -526,6 +526,29 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
     .unwrap_or_default()
 }
 
+/// Off-thread tool display replay. The empty string signals failure, not JSON null or an empty subject.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = persona_core_domain::tool_names::project_json(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    // Never allocate another string with a pending JVM exception. Propagate it to the caller.
+    .or_else(|| match env.exception_check() {
+        Ok(false) => env.new_string("").ok(),
+        _ => None,
+    })
+    .unwrap_or_default()
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]
