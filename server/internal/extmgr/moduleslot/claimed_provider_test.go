@@ -221,10 +221,29 @@ func TestDeclaredProvider(t *testing.T) {
 }
 
 func TestInstalledProviderModule(t *testing.T) {
-	if m, ok := moduleslot.InstalledProviderModule("imessage", "github"); !ok || m.ID != "imessage" || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/imessage" {
+	if m, ok := moduleslot.InstalledProviderModule("imessage"); !ok || m.ID != "imessage" || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/imessage" {
 		t.Fatalf("InstalledProviderModule(imessage) = (%+v, %v)", m, ok)
 	}
-	m, ok := moduleslot.InstalledProviderModule("github", "github")
+
+	// Register a retired built-in provider contract like modules/all does, and restore afterward.
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin(json.RawMessage(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+		"plain":  extension.NewRetiredBuiltin(json.RawMessage(`{"id":"plain"}`)),
+	}, nil)
+
+	m, ok := moduleslot.InstalledProviderModule("github")
 	if !ok || m.ID != "github" || m.RequiresHTTP || len(m.Contributions) != 1 || m.Contributions[0] != "connectors/github" {
 		t.Fatalf("InstalledProviderModule(github) = (%+v, %v)", m, ok)
 	}
@@ -236,12 +255,9 @@ func TestInstalledProviderModule(t *testing.T) {
 	if !moduleslot.ProvidesModule(m, withConnector) || moduleslot.ProvidesModule(m, withoutConnector) {
 		t.Fatalf("ProvidesModule(github) did not gate on connectors/github")
 	}
-	for _, id := range []string{"", "unknown", "health"} {
-		if got, ok := moduleslot.InstalledProviderModule(id, "github"); ok || got.ID != "" {
+	for _, id := range []string{"", "unknown", "health", "plain"} {
+		if got, ok := moduleslot.InstalledProviderModule(id); ok || got.ID != "" {
 			t.Fatalf("InstalledProviderModule(%q) = (%+v, %v), want zero/false", id, got, ok)
 		}
-	}
-	if got, ok := moduleslot.InstalledProviderModule("github"); ok || got.ID != "" {
-		t.Fatalf("InstalledProviderModule(github without extra) = (%+v, %v), want zero/false", got, ok)
 	}
 }

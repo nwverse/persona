@@ -211,7 +211,7 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
  */
 export function isExtensionProviderMissing(item: {
   origin?: string;
-  availability?: { state?: string };
+  availability?: { state?: string; reason?: string };
   module_lifecycle?: unknown;
   effective?: {
     provider_missing?: boolean;
@@ -221,11 +221,31 @@ export function isExtensionProviderMissing(item: {
 }): boolean {
   const explicit = item.effective?.provider_missing;
   if (typeof explicit === "boolean") return explicit;
+  // Older Hubs that predate `provider_missing` always stamped uninstalled retired placeholders with
+  // `unavailable/runtime_error` alongside `missing_dependency`/`install`; requiring that exact availability
+  // avoids misclassifying a live `builtin_extension` whose child connector reports `missing_dependency`.
   return item.origin === "builtin_extension" &&
-    item.availability?.state !== "module_off" &&
+    item.availability?.state === "unavailable" &&
+    item.availability?.reason === "runtime_error" &&
     Boolean(item.module_lifecycle) &&
     item.effective?.reason_code === "missing_dependency" &&
     item.effective?.next_action === "install";
+}
+
+/**
+ * Recomputes category counts when the client filters legacy provider-missing placeholders out of an
+ * older Hub's catalog payload; passes through the Hub's category metadata unchanged when nothing was filtered.
+ */
+export function visibleCapabilityCategories<C extends { id: string; count: number }>(
+  categories: readonly C[],
+  rawCount: number,
+  visibleItems: readonly { categories: readonly string[] }[],
+): readonly C[] {
+  if (visibleItems.length === rawCount) return categories;
+  return categories.map((cat) => ({
+    ...cat,
+    count: visibleItems.filter((item) => item.categories.includes(cat.id)).length,
+  }));
 }
 
 /** Translates a pure `/api/v1/assistant/capabilities` item into the unified Settings catalog row. */

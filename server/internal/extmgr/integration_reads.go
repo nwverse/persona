@@ -198,7 +198,7 @@ func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Ex
 }
 
 func (h *Manager) installedModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
-	module, ok := moduleslot.InstalledProviderModule(p.Record.ID, githubwire.ID)
+	module, ok := moduleslot.InstalledProviderModule(p.Record.ID)
 	if !ok || !approvedModuleProvider(module, p.Record, func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }) {
 		return assistantwire.IntegrationModuleProvider{}
 	}

@@ -648,8 +648,12 @@ func TestCapabilityCatalogRetiredExtensionPlaceholdersAreHiddenFromList(t *testi
 			}
 			assertEffective(t, item, "unavailable", "missing_dependency", "install")
 			assertProviderMissing(t, item, true)
-			if _, ok := c.Root(Resource(builtinModuleKind, assistantwire.IntegrationResourceID(id))); ok {
-				t.Fatalf("%s spawned a duplicate builtin_module card", id)
+			// builtin_module:<id> resolves to the canonical extension:<id> placeholder without creating a duplicate card.
+			if aliasRoot, ok := c.Root(Resource(builtinModuleKind, assistantwire.IntegrationResourceID(id))); !ok || aliasRoot != root {
+				t.Fatalf("%s builtin_module alias resolved to (%+v, %v), want %+v", id, aliasRoot, ok, root)
+			}
+			if _, duplicate := c.items[Resource(builtinModuleKind, assistantwire.IntegrationResourceID(id))]; duplicate {
+				t.Fatalf("%s spawned a duplicate builtin_module item", id)
 			}
 		})
 	}
@@ -902,4 +906,64 @@ func TestCapabilityCatalogHealthClaimedExtensionHostTarget(t *testing.T) {
 			t.Fatalf("core-only claimed health lifecycle = %+v", item.ModuleLifecycle)
 		}
 	})
+}
+
+func TestCapabilityCatalogHiddenPlaceholdersKeepModuleAndLegacyConnectorResolution(t *testing.T) {
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin([]byte(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+	}, nil)
+
+	modules := []ModuleState{
+		NewModuleState(manifestFor(t, "health"), true, true, false, false),
+		NewModuleState(manifestFor(t, "recording"), true, false, false, false),
+		NewModuleState(manifestFor(t, "github"), true, true, false, false),
+	}
+	c := NewCapabilities("assistant", Input{}, modules, nil, i18n.En)
+	if c.Catalog().Total != 0 {
+		t.Fatalf("catalog items = %+v, want all uninstalled placeholders omitted", c.Catalog().Items)
+	}
+
+	// Hidden placeholders still resolve via builtin_module:<id> so rolling-upgrade and deep links do not 404.
+	for _, id := range []assistantwire.IntegrationResourceID{"health", "recording", "github"} {
+		root, ok := c.Root(Resource(builtinModuleKind, id))
+		if !ok || root != Resource(assistantwire.IntegrationKindExtension, id) {
+			t.Fatalf("Root(builtin_module:%s) = (%+v, %v), want extension:%s", id, root, ok, id)
+		}
+		detail := c.Detail(root, nil, nil)
+		assertProviderMissing(t, detail.Item, true)
+	}
+
+	// Uninstalled retired connector module keeps its historical connector/<id> route resolvable.
+	root, ok := c.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	if !ok || root != Resource(assistantwire.IntegrationKindExtension, "github") {
+		t.Fatalf("Root(connector:github) = (%+v, %v), want extension:github", root, ok)
+	}
+
+	// A live third-party owner of connector/github must not be hijacked by the retired alias.
+	liveInput := Input{
+		extensions: Read([]assistantwire.IntegrationExtensionRead{{
+			ID: "custom-gh", Name: "Custom GH", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability:  integrationAvailable(),
+			Contributions: map[string][]string{"connectors": {"github"}},
+		}}, nil),
+		connectors: Read([]assistantwire.IntegrationConnectorRead{{
+			ID: "github", OwnerExtension: "custom-gh", Availability: integrationAvailable(),
+		}}, nil),
+	}
+	cLive := NewCapabilities("assistant", liveInput, []ModuleState{NewModuleState(manifestFor(t, "github"), true, true, false, false)}, nil, i18n.En)
+	liveRoot, ok := cLive.Root(Resource(assistantwire.IntegrationKindConnector, "github"))
+	if !ok || liveRoot != Resource(assistantwire.IntegrationKindExtension, "custom-gh") {
+		t.Fatalf("live connector/github hijacked: got (%+v, %v), want extension:custom-gh", liveRoot, ok)
+	}
 }

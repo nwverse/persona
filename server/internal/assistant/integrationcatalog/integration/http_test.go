@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -750,6 +751,21 @@ func catalogGET(t *testing.T, service *assistant.Service, path string) []byte {
 }
 
 func TestCapabilityCatalogRetiredExtensionPlaceholdersOverHTTP(t *testing.T) {
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin([]byte(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+	}, nil)
+
 	service := newRetiredCatalogService(t, providerReads{})
 	var catalog assistantwire.CapabilityCatalog
 	if err := json.Unmarshal(catalogGET(t, service, ""), &catalog); err != nil {
@@ -759,24 +775,35 @@ func TestCapabilityCatalogRetiredExtensionPlaceholdersOverHTTP(t *testing.T) {
 		t.Fatalf("catalog items = %+v, want uninstalled placeholders omitted from the list", catalog.Items)
 	}
 
-	// Direct detail routes still resolve for bookmarks, with neutral availability and the install action.
-	for _, id := range []string{"github", "imessage", "volc"} {
+	// Direct extension, builtin_module, and retired connector routes still resolve for bookmarks and rolling upgrades.
+	for _, tc := range []struct {
+		id   string
+		path string
+	}{
+		{"github", "/extension/github"},
+		{"github", "/builtin_module/github"},
+		{"github", "/connector/github"},
+		{"imessage", "/extension/imessage"},
+		{"imessage", "/builtin_module/imessage"},
+		{"volc", "/extension/volc"},
+		{"volc", "/builtin_module/volc"},
+	} {
 		detail := assistantwire.CapabilityDetail{}
-		if err := json.Unmarshal(catalogGET(t, service, "/extension/"+id), &detail); err != nil {
+		if err := json.Unmarshal(catalogGET(t, service, tc.path), &detail); err != nil {
 			t.Fatal(err)
 		}
 		item := detail.Item
-		if item.Ref.ID != assistantwire.CapabilityResourceID(id) || item.ModuleLifecycle == nil {
-			t.Fatalf("%s detail = %+v", id, item)
+		if item.Ref.ID != assistantwire.CapabilityResourceID(tc.id) || item.ModuleLifecycle == nil {
+			t.Fatalf("%s detail = %+v", tc.path, item)
 		}
 		if item.Availability.State != assistantwire.CapabilityStateNeedsSetup || item.Availability.Reason != "" {
-			t.Fatalf("%s availability = %+v, want neutral needs_setup", id, item.Availability)
+			t.Fatalf("%s availability = %+v, want neutral needs_setup", tc.path, item.Availability)
 		}
 		if item.Effective == nil || item.Effective.ProviderMissing != assistantwire.CapabilityProviderMissingTrue ||
 			item.Effective.ReasonCode != assistantwire.CapabilityReasonCodeMissingDependency ||
 			item.Effective.NextAction != assistantwire.CapabilityNextActionInstall ||
 			item.Effective.State != assistantwire.CapabilityEffectiveStatusUnavailable {
-			t.Fatalf("%s effective = %+v, want missing_dependency/install/provider_missing", id, item.Effective)
+			t.Fatalf("%s effective = %+v, want missing_dependency/install/provider_missing", tc.path, item.Effective)
 		}
 	}
 }

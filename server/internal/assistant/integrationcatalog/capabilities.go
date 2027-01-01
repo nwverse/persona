@@ -33,6 +33,9 @@ type Capabilities struct {
 	items map[Key]assistantwire.CapabilityCatalogItem
 	// programOf leads from a built-in program's entry to the card of the module it is part of (groupPrograms).
 	programOf map[Key]Key
+	// aliases maps resolution-only legacy/module-host addresses (e.g. builtin_module:<id> for hidden placeholders
+	// and retired connector addresses) to their canonical root key in items without adding duplicate catalog rows.
+	aliases map[Key]Key
 	// rejectedModules names modules whose built-in load failed beyond their switch; those placeholders stay listed.
 	rejectedModules map[assistantwire.CapabilityModuleID]bool
 	lang            i18n.Lang
@@ -55,7 +58,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 	})
 	book := newBook(manager, input, true)
 	c := &Capabilities{book: book, items: make(map[Key]assistantwire.CapabilityCatalogItem), programOf: make(map[Key]Key),
-		rejectedModules: rejectedModules, lang: lang}
+		aliases: make(map[Key]Key), rejectedModules: rejectedModules, lang: lang}
 	for key, node := range book.nodes {
 		if book.canonical(key) == key {
 			c.items[key] = capabilityItem(node)
@@ -92,6 +95,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 				c.groupPrograms(key, programs[id])
 			}
 			c.attachModule(key, m, provider.Provider, true)
+			c.recordResolutionAliases(key, m)
 		}
 		delete(providers, id)
 	}
@@ -266,11 +270,41 @@ func (c *Capabilities) hiddenRetiredPlaceholder(item assistantwire.CapabilityCat
 	return !c.rejectedModules[item.ModuleLifecycle.ModuleID]
 }
 
-// Root resolves a detail request to exactly the same resource that appears in the catalog.
+// recordResolutionAliases registers resolution-only aliases so direct detail and rolling-upgrade routes keep
+// resolving even when a retired placeholder is omitted from Catalog() or its live connector is absent.
+func (c *Capabilities) recordResolutionAliases(key Key, m ModuleState) {
+	item := c.items[key]
+	if c.hiddenRetiredPlaceholder(item) {
+		builtinKey := Resource(builtinModuleKind, assistantwire.IntegrationResourceID(m.manifest.ID))
+		if builtinKey != key {
+			c.aliases[builtinKey] = key
+		}
+	}
+	if host := m.manifest.HostTarget; host != nil && host.Kind == modapi.HostTargetExtension {
+		if contributions, ok := extension.RetiredModuleContributions(m.manifest.ID); ok {
+			for _, contribution := range contributions {
+				point, cid, found := strings.Cut(contribution, "/")
+				if found && (point == "connector" || point == "connectors") && cid != "" {
+					c.aliases[Resource(assistantwire.IntegrationKindConnector, assistantwire.IntegrationResourceID(cid))] = key
+				}
+			}
+		}
+	}
+}
+
+// Root resolves a detail request to exactly the same resource that appears in the catalog,
+// falling back to resolution-only aliases for hidden retired placeholders and legacy connector addresses.
 func (c *Capabilities) Root(key Key) (Key, bool) {
 	root := c.book.canonical(key)
-	_, ok := c.items[root]
-	return root, ok
+	if _, ok := c.items[root]; ok {
+		return root, true
+	}
+	if target, ok := c.aliases[key]; ok {
+		if _, exists := c.items[target]; exists {
+			return target, true
+		}
+	}
+	return root, false
 }
 
 // Incomplete reports when counts would omit an unreadable source.

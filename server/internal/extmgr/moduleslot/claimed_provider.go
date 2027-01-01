@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -19,20 +20,18 @@ func DeclaredProvider(id string) assistantwire.IntegrationModuleProvider {
 
 // InstalledProviderModule returns the module contract an official installed package may satisfy
 // for integration catalog projection: either a host-listed extension module or a retired built-in
-// connector module named by extraConnectors.
-func InstalledProviderModule(id string, extraConnectors ...string) (modapi.ExtensionModule, bool) {
+// module whose required contributions were registered by the composition root.
+func InstalledProviderModule(id string) (modapi.ExtensionModule, bool) {
 	for _, m := range modapi.ExtensionModules() {
 		if string(m.ID) == id {
 			return m, true
 		}
 	}
-	for _, cid := range extraConnectors {
-		if cid != "" && cid == id {
-			return modapi.ExtensionModule{
-				ID:            modapi.ModuleID(cid),
-				Contributions: []string{"connectors/" + cid},
-			}, true
-		}
+	if contributions, ok := extension.RetiredModuleContributions(id); ok {
+		return modapi.ExtensionModule{
+			ID:            modapi.ModuleID(id),
+			Contributions: contributions,
+		}, true
 	}
 	return modapi.ExtensionModule{}, false
 }

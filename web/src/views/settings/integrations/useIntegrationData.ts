@@ -18,7 +18,8 @@ import { legacyModuleItems, readLegacyModules } from "./compat/legacy-modules";
 import { capabilityDetailModel, projectedDetailModel, projectedIntegrationTarget } from "./projectedDetail";
 import { integrationResourceKey } from "./model";
 import {
-  capabilityCatalogItem, capabilityResource, isExtensionProviderMissing, projectedCatalogItem, projectedResource, projectionSourceErrors,
+  capabilityCatalogItem, capabilityResource, isExtensionProviderMissing, projectedCatalogItem, projectedResource,
+  projectionSourceErrors, visibleCapabilityCategories,
 } from "./projectedCatalog";
 import {
   useCapabilitiesCatalogProjection, useCapabilityDetailProjection, useIntegrationCatalogProjection,
@@ -148,9 +149,10 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
 
   // Uninstalled retired extension shells are not integrations: hide them from the list even on older Hubs that still
   // send the provider_missing placeholder. Direct detail routes still resolve through the detail endpoint.
+  const rawCapItems = useMemo(() => capCatalog.value?.items ?? [], [capCatalog.value]);
   const visibleCapItems = useMemo(
-    () => (capCatalog.value?.items ?? []).filter((item) => !isExtensionProviderMissing(item)),
-    [capCatalog.value],
+    () => rawCapItems.filter((item) => !isExtensionProviderMissing(item)),
+    [rawCapItems],
   );
   // Pure capabilities catalog preserves switched-off built-in modules (`module_off`) so users can discover and open them.
   const capabilityRows = useMemo(() => visibleCapItems.map(capabilityCatalogItem), [visibleCapItems]);
@@ -160,7 +162,12 @@ export function useIntegrationData(route: IntegrationsRoute, manager: string, sp
     [manager, legacyModules.value]);
   const catalogItems = legacy ? legacyCatalog.items : capabilities ? capabilityRows : v1Rows;
   const items = useMemo(() => moduleRows.length ? [...catalogItems, ...moduleRows] : catalogItems, [catalogItems, moduleRows]);
-  const categories = capabilities ? (capCatalog.value?.categories ?? EMPTY_CATEGORIES) : EMPTY_CATEGORIES;
+  const categories = useMemo(
+    () => (capabilities
+      ? visibleCapabilityCategories(capCatalog.value?.categories ?? EMPTY_CATEGORIES, rawCapItems.length, visibleCapItems)
+      : EMPTY_CATEGORIES),
+    [capabilities, capCatalog.value, rawCapItems.length, visibleCapItems],
+  );
 
   const legacyTarget = legacy && showDetail && !moduleId && resolveIntegrationTarget(route, catalogItems, manager);
   const local = legacyTarget ? legacyDetailTarget(legacyTarget, manager) : undefined;

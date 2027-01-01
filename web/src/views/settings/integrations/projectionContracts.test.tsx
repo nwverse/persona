@@ -11,7 +11,9 @@ import { integrationManagerID, integrationResourceID, type IntegrationCatalogIte
 import { MANAGER_HEADER, resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
-import { capabilityCatalogItem, isExtensionProviderMissing, projectedCatalogItem } from "./projectedCatalog";
+import {
+  capabilityCatalogItem, isExtensionProviderMissing, projectedCatalogItem, visibleCapabilityCategories,
+} from "./projectedCatalog";
 import { groupIntegrationItems } from "./catalog";
 import { capabilityDetailModel, projectedDetailModel } from "./projectedDetail";
 import { useDetailConnectors } from "./useDetailConnectors";
@@ -418,7 +420,7 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     },
   };
 
-  it("recognizes the explicit flag and the legacy reason/action fallback, but not explicit false", () => {
+  it("recognizes the explicit flag and the legacy reason/action fallback, but not explicit false or live providers", () => {
     expect(isExtensionProviderMissing(placeholder())).toBe(true);
     expect(isExtensionProviderMissing(placeholder({
       reason_code: "missing_dependency", next_action: "install",
@@ -426,9 +428,16 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     expect(isExtensionProviderMissing(placeholder({
       reason_code: "missing_dependency", next_action: "install", provider_missing: false,
     }))).toBe(false);
+    // A live builtin_extension whose child connector reports missing_dependency keeps availability "available"
+    // on an older Hub that omits provider_missing; the legacy fallback must not hide it.
+    const liveChildDependencyMissing = {
+      ...placeholder({ reason_code: "missing_dependency", next_action: "install" }),
+      availability: { state: "available" },
+    };
+    expect(isExtensionProviderMissing(liveChildDependencyMissing)).toBe(false);
   });
 
-  it("filters placeholders out of the list and attention grouping while real failures stay", () => {
+  it("filters placeholders out of the list, attention grouping, and legacy-Hub category counts while real failures stay", () => {
     const raw = [
       placeholder(),
       placeholder({ reason_code: "missing_dependency", next_action: "install" }),
@@ -436,6 +445,15 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     ];
     const visible = raw.filter((item) => !isExtensionProviderMissing(item));
     expect(visible.map((item) => item.ref.id)).toEqual(["broken"]);
+
+    const legacyCategories = [
+      { id: integrationCategoryID("apps"), label: "Apps", count: 2 },
+      { id: integrationCategoryID("tools"), label: "Tools", count: 1 },
+    ];
+    const recomputed = visibleCapabilityCategories(legacyCategories, raw.length, visible);
+    expect(recomputed.map((c) => [c.id, c.count])).toEqual([["apps", 0], ["tools", 1]]);
+    // New Hubs omit placeholders server-side, so categories pass through unchanged.
+    expect(visibleCapabilityCategories(legacyCategories, visible.length, visible)).toBe(legacyCategories);
 
     const rows = visible.map((item) => capabilityCatalogItem(item as never));
     const grouped = groupIntegrationItems(rows);
