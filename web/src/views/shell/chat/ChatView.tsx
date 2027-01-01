@@ -5162,7 +5162,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // Streaming makes the turn live again, but an Agent's existing wait / subagent bar stays as it was while the answer
   // streams. Only the new command line is withheld there; in a quiet turn the four-kind order decides the bar.
   const commandQueueHeld = session?.agent === "agy" && session.background_waiting === true && hasBlockingBackgroundCommand(session);
-  const supervisedTaskWait = Boolean(session && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session));
+  // The stale wait flag can outlive the turn. Hide only the background-only presentation; once the foreground turn is
+  // active again, keep the normal dock and live status.
+  const taskOnlyWait = Boolean(session && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session));
+  const backgroundOnlyTaskWait = taskOnlyWait && backgroundEnded;
   const wait = commandQueueHeld || (streaming && !outgoing && !awaiting) ? backgroundWaitLine(session) : backgroundState?.kind === "waiting" ? backgroundState.line : null;
   const subtasks = streaming ? waitingOnSubagents(session, subagents) && !outgoing && !awaiting : backgroundState?.kind === "subtasks";
   const command = backgroundState?.kind === "command" ? backgroundState.line : null;
@@ -5174,7 +5177,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // phase (not on the live line being mounted) keeps the bar out even while a transcript loads or a state push is in flight.
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
-  const dockBarShown = !compactingOnly && (isAssistantMode ? backgroundOnly && !supervisedTaskWait : !supervisedTaskWait);
+  const dockBarShown = !compactingOnly && (isAssistantMode ? backgroundOnly && !backgroundOnlyTaskWait : !backgroundOnlyTaskWait);
   const assistantTokenSpeed = useAssistantTokenSpeed();
   const assistantSpeedShown = !compactingOnly && isAssistantMode && !backgroundOnly && assistantTokenSpeed;
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
@@ -5866,7 +5869,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         items={assistantSpeedShown ? tr.items : undefined}
         step={step}
         background={!backgroundState || backgroundState.kind === "workflow" ? background : null}
-        wait={supervisedTaskWait ? null : wait} subtasks={subtasks} command={command}
+        wait={taskOnlyWait ? null : wait} subtasks={subtasks} command={command}
         hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
         backgroundRound={canStopBackgroundRound}
         onStop={canStopBackgroundRound ? interrupt : undefined}
@@ -6406,6 +6409,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const persistentStatus = (isMain || isNonMainAssistant) && !embedded && !notFound && (
     <PersistentAssistantStatus sid={sid} manager={session?.manager ?? assistantManager}
       direction={isNonMainAssistant ? session : undefined} section={section?.kind === "auto" ? section.ordinal : undefined}
+      foregroundActive={foregroundActive || streaming || outgoing > 0 || awaiting}
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 

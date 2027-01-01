@@ -492,6 +492,21 @@ describe("backgroundWaitLine (#6045)", () => {
     expect(hasBlockingBackgroundCommand(summaryCount)).toBe(true);
     expect(backgroundWaitLine(summaryCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
 
+    const retainedAgentWithCommandCount: Session = {
+      ...supervisedOnly,
+      background: [{ id: "agent-1", kind: "agent" }],
+      background_tasks_count: 1,
+    };
+    expect(hasBlockingBackgroundCommand(retainedAgentWithCommandCount)).toBe(true);
+    expect(backgroundWaitLine(retainedAgentWithCommandCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
+
+    const retainedAgentWithoutCount: Session = {
+      ...supervisedOnly,
+      background: [{ id: "agent-1", kind: "agent" }],
+    };
+    expect(hasBlockingBackgroundCommand(retainedAgentWithoutCount)).toBe(false);
+    expect(backgroundWaitLine(retainedAgentWithoutCount)).toEqual({ what: "", more: 0 });
+
     const withShell: Session = {
       ...supervisedOnly,
       background: [{ id: "b1", kind: "shell", description: "Watch CI checks", command: "gh pr checks --watch" }],

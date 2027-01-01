@@ -244,6 +244,10 @@ describe("ChatView inline runtime status", () => {
     };
     expect(await renderDirection(supervisedOnly)).toBeNull();
 
+    transcriptState.streaming = "Working";
+    expect((await renderDirection(supervisedOnly))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+    transcriptState.streaming = "";
+
     const commandWait: Session = {
       ...supervisedOnly,
       background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }],

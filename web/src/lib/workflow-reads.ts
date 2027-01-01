@@ -225,9 +225,13 @@ function commandLine(tasks: NonNullable<Session["background"]>, since?: string):
 export function backgroundWaitLine(s: Session | undefined): WaitLine | null {
   if (!s || !backgroundWaiting(s)) return null;
   const tasks = backgroundCommands(s);
-  if (!tasks) return null;
-  const hasCommandWait = tasks.length > 0 || (s.background_tasks_count ?? 0) > 0;
-  return commandLine(tasks, hasCommandWait ? s.state_since : undefined);
+  if (tasks) {
+    const hasCommandWait = tasks.length > 0 || (s.background_tasks_count ?? 0) > 0;
+    return commandLine(tasks, hasCommandWait ? s.state_since : undefined);
+  }
+  // A retained agent/workflow entry can coexist with a summary count of live shell/Monitor commands.
+  if ((s.background_tasks_count ?? 0) > 0) return commandLine([], s.state_since);
+  return null;
 }
 
 /** Whether a `background_waiting` session actually holds blocking shell/monitor background commands (including summary
@@ -236,7 +240,8 @@ export function backgroundWaitLine(s: Session | undefined): WaitLine | null {
 export function hasBlockingBackgroundCommand(s: Session | undefined): boolean {
   if (!s) return false;
   const tasks = backgroundCommands(s);
-  return Boolean((tasks && tasks.length > 0) || (!s.background?.length && (s.background_tasks_count ?? 0) > 0));
+  // The summary count is authoritative even when a retained array also contains non-shell agent/workflow entries.
+  return Boolean((tasks && tasks.length > 0) || (s.background_tasks_count ?? 0) > 0);
 }
 
 /** A real background command after the turn (#7341): the same first command and count as the wait line, but timed from

@@ -379,6 +379,7 @@ describe("follow-up delivery while a reply is running", () => {
   it.each([
     ["a shell command", { background: [{ id: "cmd", kind: "shell", description: "Watch CI", command: "gh pr checks --watch" }] }],
     ["a summary background count", { background_tasks_count: 1 }],
+    ["a retained agent entry with a summary count", { background: [{ id: "agent-1", kind: "agent" }], background_tasks_count: 1 }],
   ])("keeps the Antigravity queue prompt and waiting row for %s", async (_label, patch) => {
     captured.session = { ...working, status: "done", background_working: true, background_waiting: true, ...patch };
     setPreference(true);
@@ -414,6 +415,20 @@ describe("follow-up delivery while a reply is running", () => {
     };
     await draw();
     expect(dockBar()?.getAttribute("data-running-background")).toBe("subtasks");
+  });
+
+  it("keeps an Agent's dock live when a new turn starts over a stale supervised wait", async () => {
+    captured.session = {
+      ...working,
+      assistant: false,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+    };
+    transcript.streaming = "New answer";
+    await draw();
+    expect(dockBar()).not.toBeNull();
+    expect(host.querySelector('[data-running-background="waiting"]')).toBeNull();
   });
 
   it("sends immediately across Assistant runtimes (native Claude, Agent SDK, Codex, generic runtime) when enabled", async () => {

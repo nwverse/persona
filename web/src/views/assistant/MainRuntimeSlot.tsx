@@ -22,13 +22,12 @@ export function MainRuntimeSlot({ portal, ...props }: { sid?: string; starting?:
 }
 
 /** Concise active status for non-main assistant conversations. Idle, offline, and unknown stay hidden. */
-export function directionRuntimeSummary(session: Session): string {
+export function directionRuntimeSummary(session: Session, foregroundActive = false): string {
   if (session.starting) return t("main-runtime.active_starting");
   const state = activityOf(session);
   if (state === "idle" || state === "offline" || state === "unknown") return "";
-  // A supervision-only wait is not foreground work: keep the header quiet like an idle chat. Real commands and active
-  // subagents/workflows continue to show Working.
-  if (state === "working" && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session)) return "";
+  // A supervision-only wait is not foreground work once the turn is over; while a new turn is active, keep Working.
+  if (!foregroundActive && state === "working" && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session)) return "";
   return stateName(state);
 }
 
@@ -39,12 +38,12 @@ export function MainRotationSlot({ sid, manager }: { sid?: string; manager?: str
 }
 
 /** Main execution has a dedicated report. Non-main assistant chats show their own live state while active. */
-export function PersistentAssistantStatus({ sid, manager, direction, section, showRuntime, runtimePortal }: {
-  sid: string; manager?: string; direction?: Session; section?: number; showRuntime: boolean; runtimePortal?: Element | null;
+export function PersistentAssistantStatus({ sid, manager, direction, section, showRuntime, runtimePortal, foregroundActive = false }: {
+  sid: string; manager?: string; direction?: Session; section?: number; showRuntime: boolean; runtimePortal?: Element | null; foregroundActive?: boolean;
 }) {
   if (!direction) return <MainRotationSlot sid={sid} manager={manager} />;
   if (direction.session_id !== sid) return null;
-  const runtime = showRuntime ? directionRuntimeSummary(direction) : "";
+  const runtime = showRuntime ? directionRuntimeSummary(direction, foregroundActive) : "";
   if (!runtime && !section) return null;
   const inlineMode = runtimePortal !== undefined;
   const inlineRuntime = inlineMode && runtimePortal && runtime
