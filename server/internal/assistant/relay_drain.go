@@ -155,11 +155,11 @@ func (s *Service) sendPicked(d *relaySend) {
 	defer s.relays.EndPicked()
 	var settled relay.Settled
 	var settledOK bool
-	// After the head really left the queue and nothing waits behind it, recheck the owner answer whose turn ended
-	// while it was blocked. Registered before the routing lock so the deferred order releases that lock (and the
-	// settlement's relay lock) before the outside-lock recheck, and endInflight runs last.
+	// Recheck the blocked owner answer after the last head leaves, unless its accepted send opened a turn still
+	// running; the answer's own head may confirm the earlier end. Deferred after the routing and settlement locks.
 	defer func() {
-		if settledOK && settled.Left() && !settled.More() {
+		openedTurn := !d.landed && !d.stale && !d.refused && d.err == nil && !settled.TurnEnded()
+		if settledOK && settled.Left() && !settled.More() && (!openedTurn || d.msg.Owner && d.msg.Tool == relay.AskAnswerTool) {
 			s.recoverCardWakes(s.runCtx(), d.machine, d.Session, true)
 		}
 	}()

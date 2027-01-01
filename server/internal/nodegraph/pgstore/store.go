@@ -1,4 +1,9 @@
-package db
+// Package pgstore persists Persona's L0 Node & Connection graph (nodes,
+// connections, and nodegraph_signals) in PostgreSQL over the domain-neutral
+// db.Executor seam.
+//
+//persona:layer application
+package pgstore
 
 import (
 	"context"
@@ -8,28 +13,32 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodegraphwire"
 )
 
-type dbExec interface {
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+// Store reads and writes the L0 nodes, connections, and signal tables.
+type Store struct {
+	exec db.Executor
 }
 
-// NodeGraphStore reads and writes the L0 nodes, connections, and signal tables.
-type NodeGraphStore struct {
-	pool *guardedPool
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	return &Store{exec: exec}
 }
 
-// NodeGraph returns a store backed by the unified L0 nodegraph tables.
-func (d *DB) NodeGraph() *NodeGraphStore {
-	if d == nil {
-		return nil
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool and role bulkheads.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
 	}
-	return &NodeGraphStore{pool: d.pool}
+	return s.exec, nil
 }
 
 func defaultGraphConnID(src nodegraphwire.NodeID, kind nodegraphwire.ConnectionKind, dst nodegraphwire.NodeID) nodegraphwire.ConnectionID {
@@ -155,7 +164,7 @@ func scanGraphConnRow(row pgx.Row) (nodegraphwire.Connection, bool, error) {
 	}, true, nil
 }
 
-func ensureGraphNodeEndpointTx(ctx context.Context, exec dbExec, id nodegraphwire.NodeID, now time.Time) error {
+func ensureGraphNodeEndpointTx(ctx context.Context, exec db.Querier, id nodegraphwire.NodeID, now time.Time) error {
 	if id.IsZero() {
 		return fmt.Errorf("nodegraph: endpoint node id is required")
 	}
@@ -166,11 +175,11 @@ func ensureGraphNodeEndpointTx(ctx context.Context, exec dbExec, id nodegraphwir
 	return err
 }
 
-func upsertGraphNodeTx(ctx context.Context, exec dbExec, node nodegraphwire.Node) (nodegraphwire.Node, error) {
+func upsertGraphNodeTx(ctx context.Context, exec db.Querier, node nodegraphwire.Node) (nodegraphwire.Node, error) {
 	return upsertGraphNodeAt(ctx, exec, node, graphSystemTime())
 }
 
-func upsertGraphNodeAt(ctx context.Context, exec dbExec, node nodegraphwire.Node, now time.Time) (nodegraphwire.Node, error) {
+func upsertGraphNodeAt(ctx context.Context, exec db.Querier, node nodegraphwire.Node, now time.Time) (nodegraphwire.Node, error) {
 	if err := nodegraphwire.CheckNode(node); err != nil {
 		return nodegraphwire.Node{}, err
 	}
@@ -197,11 +206,11 @@ func upsertGraphNodeAt(ctx context.Context, exec dbExec, node nodegraphwire.Node
 	return saved, err
 }
 
-func putGraphConnectionTx(ctx context.Context, exec dbExec, conn nodegraphwire.Connection) (nodegraphwire.Connection, error) {
+func putGraphConnectionTx(ctx context.Context, exec db.Querier, conn nodegraphwire.Connection) (nodegraphwire.Connection, error) {
 	return putGraphConnectionAt(ctx, exec, conn, graphSystemTime())
 }
 
-func putGraphConnectionAt(ctx context.Context, exec dbExec, conn nodegraphwire.Connection, now time.Time) (nodegraphwire.Connection, error) {
+func putGraphConnectionAt(ctx context.Context, exec db.Querier, conn nodegraphwire.Connection, now time.Time) (nodegraphwire.Connection, error) {
 	if err := nodegraphwire.CheckConnection(conn); err != nil {
 		return nodegraphwire.Connection{}, err
 	}
@@ -296,7 +305,7 @@ func putGraphConnectionAt(ctx context.Context, exec dbExec, conn nodegraphwire.C
 	return saved, err
 }
 
-func deleteGraphConnectionsTx(ctx context.Context, exec dbExec, filter nodegraphwire.ConnFilter) error {
+func deleteGraphConnectionsTx(ctx context.Context, exec db.Querier, filter nodegraphwire.ConnFilter) error {
 	var srcStr, dstStr string
 	if filter.Src != nil {
 		srcStr = filter.Src.String()
@@ -314,11 +323,15 @@ func deleteGraphConnectionsTx(ctx context.Context, exec dbExec, filter nodegraph
 }
 
 // GetGraphNode reads one node by its canonical NodeID from the nodes index.
-func (s *NodeGraphStore) GetGraphNode(ctx context.Context, id nodegraphwire.NodeID) (*nodegraphwire.Node, error) {
+func (s *Store) GetGraphNode(ctx context.Context, id nodegraphwire.NodeID) (*nodegraphwire.Node, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if id.IsZero() {
 		return nil, nil
 	}
-	n, ok, err := scanGraphNodeRow(s.pool.QueryRow(ctx, `SELECT `+graphNodeColumns+` FROM nodes WHERE node_id = $1`, id.String()))
+	n, ok, err := scanGraphNodeRow(exec.QueryRow(ctx, `SELECT `+graphNodeColumns+` FROM nodes WHERE node_id = $1`, id.String()))
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -326,16 +339,19 @@ func (s *NodeGraphStore) GetGraphNode(ctx context.Context, id nodegraphwire.Node
 }
 
 // ListGraphNodes queries nodes matching filter from the nodes index.
-func (s *NodeGraphStore) ListGraphNodes(ctx context.Context, filter nodegraphwire.NodeFilter) ([]nodegraphwire.Node, error) {
+func (s *Store) ListGraphNodes(ctx context.Context, filter nodegraphwire.NodeFilter) ([]nodegraphwire.Node, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var labelsFilter []byte
 	if len(filter.Labels) > 0 {
-		var err error
 		labelsFilter, err = json.Marshal(filter.Labels)
 		if err != nil {
 			return nil, err
 		}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+graphNodeColumns+`
+	rows, err := exec.Query(ctx, `SELECT `+graphNodeColumns+`
 		FROM nodes
 		WHERE ($1 = '' OR kind = $1)
 		  AND ($2 = '' OR scope = $2)
@@ -360,7 +376,11 @@ func (s *NodeGraphStore) ListGraphNodes(ctx context.Context, filter nodegraphwir
 }
 
 // ListGraphConnections queries connections matching filter from the connections index.
-func (s *NodeGraphStore) ListGraphConnections(ctx context.Context, filter nodegraphwire.ConnFilter) ([]nodegraphwire.Connection, error) {
+func (s *Store) ListGraphConnections(ctx context.Context, filter nodegraphwire.ConnFilter) ([]nodegraphwire.Connection, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	var srcStr, dstStr string
 	if filter.Src != nil {
 		srcStr = filter.Src.String()
@@ -368,7 +388,7 @@ func (s *NodeGraphStore) ListGraphConnections(ctx context.Context, filter nodegr
 	if filter.Dst != nil {
 		dstStr = filter.Dst.String()
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+graphEdgeColumns+`
+	rows, err := exec.Query(ctx, `SELECT `+graphEdgeColumns+`
 		FROM connections
 		WHERE ($1 = '' OR kind = $1)
 		  AND ($2 = '' OR src_node_id = $2)
@@ -395,14 +415,22 @@ func (s *NodeGraphStore) ListGraphConnections(ctx context.Context, filter nodegr
 }
 
 // UpsertGraphNode inserts or updates a node in the nodes index.
-func (s *NodeGraphStore) UpsertGraphNode(ctx context.Context, node nodegraphwire.Node) (nodegraphwire.Node, error) {
-	return upsertGraphNodeTx(ctx, s.pool, node)
+func (s *Store) UpsertGraphNode(ctx context.Context, node nodegraphwire.Node) (nodegraphwire.Node, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nodegraphwire.Node{}, err
+	}
+	return upsertGraphNodeTx(ctx, exec, node)
 }
 
 // PutGraphConnection atomically upserts endpoint nodes and the connection in one SQL transaction.
-func (s *NodeGraphStore) PutGraphConnection(ctx context.Context, conn nodegraphwire.Connection) (nodegraphwire.Connection, error) {
+func (s *Store) PutGraphConnection(ctx context.Context, conn nodegraphwire.Connection) (nodegraphwire.Connection, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nodegraphwire.Connection{}, err
+	}
 	var saved nodegraphwire.Connection
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err = db.BeginTxWithOptions(ctx, exec, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		var err error
 		saved, err = putGraphConnectionTx(ctx, tx, conn)
 		return err
@@ -411,19 +439,31 @@ func (s *NodeGraphStore) PutGraphConnection(ctx context.Context, conn nodegraphw
 }
 
 // RemoveGraphConnection deletes one connection by ID.
-func (s *NodeGraphStore) RemoveGraphConnection(ctx context.Context, id nodegraphwire.ConnectionID) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM connections WHERE id = $1`, string(id))
+func (s *Store) RemoveGraphConnection(ctx context.Context, id nodegraphwire.ConnectionID) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	_, err = exec.Exec(ctx, `DELETE FROM connections WHERE id = $1`, string(id))
 	return err
 }
 
 // RemoveGraphConnections deletes all connections matching filter.
-func (s *NodeGraphStore) RemoveGraphConnections(ctx context.Context, filter nodegraphwire.ConnFilter) error {
-	return deleteGraphConnectionsTx(ctx, s.pool, filter)
+func (s *Store) RemoveGraphConnections(ctx context.Context, filter nodegraphwire.ConnFilter) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	return deleteGraphConnectionsTx(ctx, exec, filter)
 }
 
 // GraphGrantEdges reads the connections of one authority chain from a single snapshot.
-func (s *NodeGraphStore) GraphGrantEdges(ctx context.Context, ids []nodegraphwire.ConnectionID) ([]nodegraphwire.Connection, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+graphEdgeColumns+` FROM connections WHERE id = ANY($1::text[])`, ids)
+func (s *Store) GraphGrantEdges(ctx context.Context, ids []nodegraphwire.ConnectionID) ([]nodegraphwire.Connection, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, `SELECT `+graphEdgeColumns+` FROM connections WHERE id = ANY($1::text[])`, ids)
 	if err != nil {
 		return nil, err
 	}

@@ -1224,9 +1224,6 @@ private fun CockpitContent(
                                             onClearSkipNextRun = { taskId, at, token, gen ->
                                                 controller.clearSkipNextAssistantRoutineRun(taskId, at, token, expectedHubGen = gen)
                                             },
-                                            onRevokeStartGrant = { taskId, kind, gen ->
-                                                controller.revokeAssistantRoutineStartGrant(taskId, kind, expectedHubGen = gen)
-                                            },
                                             onOpenRunSession = { key, gen ->
                                                 controller.openAssistantThread(key, expectedHubGen = gen)
                                             },

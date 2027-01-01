@@ -1003,6 +1003,11 @@ func (w cardWaits) WaitFacts(machine, session string) (cards []string, state str
 	return w.s.fleet.cards.WaitingOf(machine, session, &w.s.fleet.list)
 }
 
+// PermissionWaiting delegates to the card book; only a session's own pending permission card counts.
+func (w cardWaits) PermissionWaiting(_, session string) bool {
+	return w.s.fleet.cards.PermissionWaiting(session)
+}
+
 func (w cardWaits) ManagerCardsOf(machine, id string) (int, bool) {
 	views := w.s.fleet.cards.ViewsOn(machine)
 	b := &w.s.questions

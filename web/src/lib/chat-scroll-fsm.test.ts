@@ -5,9 +5,13 @@ import {
   clearAtQuery,
   createScrollWriterState,
   decideToEndStrategy,
+  earlierPrefetchReach,
+  EARLIER_REACH,
   isScrollbarTrackPress,
   LONG_JUMP_MIN_PX,
+  postRewriteAutoEarlierGuard,
   SCROLLBAR_EDGE_HIT_PX,
+  viewportUnderfilled,
   writeScrollTop,
   type ScrollMode,
 } from "./chat-scroll-fsm";
@@ -67,6 +71,45 @@ describe("chat-scroll-fsm", () => {
     expect(canAutoLoadEarlier({ ...base, first: true })).toBe(false);
     expect(canAutoLoadEarlier({ ...base, suppressAutoEarlier: true })).toBe(false);
     expect(canAutoLoadEarlier({ ...base, hasPendingEarlierRead: true })).toBe(false);
+  });
+
+  it("arms the post-rewrite cascade guard only when the replacement fills the viewport with safe headroom", () => {
+    // One tiny folded supervision row visible in an under-filled viewport keeps auto-fill armed.
+    expect(postRewriteAutoEarlierGuard(true, true, true, 350, 800)).toBe(false);
+    // Filled with safe scrollable headroom arms the guard.
+    expect(postRewriteAutoEarlierGuard(true, true, true, 1100, 800)).toBe(true);
+    // No visible surface never arms the guard, and exhausted history never arms it either.
+    expect(postRewriteAutoEarlierGuard(true, true, false, 2000, 800)).toBe(false);
+    expect(postRewriteAutoEarlierGuard(true, false, true, 2000, 800)).toBe(false);
+    expect(postRewriteAutoEarlierGuard(false, true, true, 2000, 800)).toBe(false);
+    expect(postRewriteAutoEarlierGuard(true, true, true, 2000, 0)).toBe(false);
+  });
+
+  it("classifies viewport fill and scales the upward prefetch reach", () => {
+    expect(viewportUnderfilled(1099, 800)).toBe(true);
+    expect(viewportUnderfilled(1100, 800)).toBe(false);
+    expect(viewportUnderfilled(0, 0)).toBe(false);
+    expect(earlierPrefetchReach(0)).toBe(EARLIER_REACH);
+    expect(earlierPrefetchReach(400)).toBe(EARLIER_REACH);
+    expect(earlierPrefetchReach(800)).toBe(600);
+  });
+
+  it("scales the upward prefetch reach with the viewport height", () => {
+    const base = {
+      mode: "reading" as ScrollMode,
+      detached: false,
+      scrollTop: 500,
+      hasMore: true,
+      loadingEarlier: false,
+      loading: false,
+      replacing: false,
+      first: false,
+      suppressAutoEarlier: false,
+      hasPendingEarlierRead: false,
+    };
+    expect(canAutoLoadEarlier({ ...base, clientHeight: 800 })).toBe(true);
+    expect(canAutoLoadEarlier({ ...base, clientHeight: 800, scrollTop: 600 })).toBe(false);
+    expect(canAutoLoadEarlier({ ...base, clientHeight: 0, scrollTop: 500 })).toBe(false);
   });
 
   it("chooses instant, short_hop_glide, or glide strategy based on distance and deferred segments", () => {

@@ -73,7 +73,7 @@ describe("confirmed permissions for plan launch", () => {
     expect(host.querySelector("[data-plan-permission-summary]")?.textContent).toContain("1 项可启动 · 1 项待处理");
     expect(host.querySelector("[data-plan-task-permission]")?.textContent).toBe("完全访问");
     await clickStart();
-    expect(startPlan).toHaveBeenCalledExactlyOnceWith(plan, false, undefined, false, { permissions: mixed.permissions, startReadyOnly: true });
+    expect(startPlan).toHaveBeenCalledExactlyOnceWith(plan, false, undefined, { permissions: mixed.permissions, startReadyOnly: true });
   });
 
   it("focuses the first blocked task when opening the plan editor", async () => {
@@ -133,7 +133,7 @@ describe("confirmed permissions for plan launch", () => {
     await clickStart();
     expect(startPlan).toHaveBeenCalledTimes(1);
     expect(startPlan.mock.lastCall?.[0]).toBe(partial);
-    expect(startPlan.mock.lastCall?.[4]).toEqual({ permissions: resumed.permissions, startReadyOnly: false });
+    expect(startPlan.mock.lastCall?.[3]).toEqual({ permissions: resumed.permissions, startReadyOnly: false });
   });
 
   it("pauses when permissions cannot be verified and offers a recheck", async () => {
@@ -160,7 +160,7 @@ describe("confirmed permissions for plan launch", () => {
     expect(startPlan).toHaveBeenCalledTimes(1);
     expect(host.querySelector("[data-plan-permission-summary]")?.textContent).toContain("启动权限已变化");
     await clickStart();
-    expect(startPlan.mock.lastCall?.[4]).toEqual({ permissions: refreshed.permissions, startReadyOnly: true });
+    expect(startPlan.mock.lastCall?.[3]).toEqual({ permissions: refreshed.permissions, startReadyOnly: true });
   });
 });
 
@@ -180,7 +180,7 @@ describe("the owner's own confirmation of an unverified row", () => {
     expect(host.querySelector("[data-plan-permission-confirmable]")?.textContent).toContain("无法确认这台电脑上实际会运行哪个 Agent");
     expect(confirmButton()?.textContent).toBe("我确认，用完全访问启动");
     await act(async () => confirmButton()?.click());
-    expect(startPlan).toHaveBeenCalledExactlyOnceWith(single, false, undefined, false,
+    expect(startPlan).toHaveBeenCalledExactlyOnceWith(single, false, undefined,
       { permissions: review.permissions, startReadyOnly: false, confirmUnverified: [0] });
   });
 
@@ -192,7 +192,7 @@ describe("the owner's own confirmation of an unverified row", () => {
     expect(startPlan).not.toHaveBeenCalled();
     expect(host.querySelector("[data-plan-permission-confirmed]")?.textContent).toContain("已确认：开始时用完全访问启动");
     await clickStart();
-    expect(startPlan).toHaveBeenCalledExactlyOnceWith(plan, false, undefined, false,
+    expect(startPlan).toHaveBeenCalledExactlyOnceWith(plan, false, undefined,
       { permissions: review.permissions, startReadyOnly: false, confirmUnverified: [1] });
 
     startPlan.mockReset();

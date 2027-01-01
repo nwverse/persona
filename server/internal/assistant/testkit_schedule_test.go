@@ -656,8 +656,8 @@ func (g *grantFixture) setItems(items []proto.Item) {
 }
 
 func depsTask() schedule.Task {
-	return schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the app's dependencies and open a PR", Repeat: schedule.RepeatDaily,
-		Time: "09:00", Enabled: true, CreatedBy: "assistant"}
+	return withOwnerTrust(schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the app's dependencies and open a PR", Repeat: schedule.RepeatDaily,
+		Time: "09:00", Enabled: true, CreatedBy: "assistant"})
 }
 
 // round runs task id the way the scheduler does and gives its conversation the turn that round started: what came before
@@ -675,7 +675,7 @@ func (g *grantFixture) roundAs(id string, retried bool, earlier []proto.Item, ex
 		g.t.Fatalf("no task %s", id)
 	}
 	now := time.Now()
-	sess, err := g.s.schedule().RunTask(task, now, now, true, retried) // Run now: a round the hub starts too
+	sess, err := g.s.schedule().RunTask(task, now, now, false, retried) // a scheduled round the hub starts
 	if err != nil {
 		g.t.Fatal(err)
 	}

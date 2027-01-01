@@ -1242,6 +1242,7 @@ go server/internal/nodecmd core
 go server/internal/nodecmd/commandport core
 go server/internal/nodecmd/localrpc core
 go server/internal/nodegraph core
+go server/internal/nodegraph/pgstore core
 go server/internal/nodegraphwire core
 go server/internal/nodeproto core
 go server/internal/noderunner core

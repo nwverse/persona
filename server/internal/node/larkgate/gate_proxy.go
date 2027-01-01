@@ -109,6 +109,8 @@ type Proxy struct {
 	spaces map[string]struct{}
 	// remotes latches conversations known to carry remote-runtime confirm-writes posture (MarkRemote).
 	remotes map[string]struct{}
+	// gateTools latches conversations that expose command-gate MCP tools (MarkGateTools).
+	gateTools map[string]struct{}
 
 	// reporting holds a slot for each report to the manager in flight (gateReportsMax).
 	reporting chan struct{}
@@ -424,6 +426,30 @@ func (p *Proxy) RemoteSession(session string) bool {
 	return ok && session != ""
 }
 
+// MarkGateTools latches that session exposes command-gate MCP tools.
+func (p *Proxy) MarkGateTools(session string) {
+	if p == nil || session == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gateTools == nil {
+		p.gateTools = map[string]struct{}{}
+	}
+	p.gateTools[session] = struct{}{}
+}
+
+// HasGateTools reports whether session was latched as exposing command-gate MCP tools.
+func (p *Proxy) HasGateTools(session string) bool {
+	if p == nil || session == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.gateTools[session]
+	return ok
+}
+
 // Close stops listening and forgets every address and grant (tests; the node's proxy lives as long as the node).
 func (p *Proxy) Close() {
 	defer p.sp.Close()
@@ -637,7 +663,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf); ok {
 			session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
 		} else if (gk.space || gk.remote || taintEnf || n.RemoteSession(session)) && !LarkGateRead(g, c) {
-			gateNeedsPhone(w, command, c)
+			gateNeedsPhone(w, g, c, p.HasGateTools(session))
 			return
 		} else if rule, ok := FirstLarkForGate(g, c); ok {
 			through = proto.LarkLetThrough{Kind: proto.LarkThroughRule, Rule: &rule}
@@ -654,7 +680,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf)
 		if !ok {
-			gateNeedsPhone(w, command, c)
+			gateNeedsPhone(w, g, c, p.HasGateTools(session))
 			return
 		}
 		session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
@@ -768,9 +794,13 @@ func (p *Proxy) reportSent(n Endpoint, s proto.LarkSent, body []byte, isJSON boo
 }
 
 // gateNeedsPhone refuses a call that goes only after the user confirmed it on the phone, and says how to ask.
-func gateNeedsPhone(w http.ResponseWriter, command string, c LarkCall) {
-	gateRefuse(w, http.StatusForbidden, "这个操作要用户先在手机上确认（"+c.Method+" "+c.Path+"）：单独一条 `"+command+
-		" METHOD PATH [BODY]` 发，不放进脚本、循环或 $(…) 里，确认卡片会发到用户手机上，确认过的才发得出去。")
+func gateNeedsPhone(w http.ResponseWriter, g proto.CommandGate, c LarkCall, hasGateTool bool) {
+	toolHint := ""
+	if hasGateTool && g.Tool != nil && g.Tool.Name != "" {
+		toolHint = "也可以直接调用 `" + g.Tool.Name + "` 工具触发手机确认。"
+	}
+	gateRefuse(w, http.StatusForbidden, "这个操作要用户先在手机上确认（"+c.Method+" "+c.Path+"）：单独一条 `"+g.Command+
+		" METHOD PATH [BODY]` 发，不放进脚本、循环或 $(…) 里，确认卡片会发到用户手机上，确认过的才发得出去。"+toolHint)
 }
 
 // gateRefuse answers for the proxy, in JSON as the APIs do: the gated command prints it, so the model reads why.
@@ -836,22 +866,24 @@ func (p *Proxy) Sources() *sourceproxy.Lazy {
 // Lease is one address a runner-hosted conversation's CLI reaches the proxy by (the key in its base), carried from one
 // node process to the next with the runner: the CLI keeps its environment. Only the handover record reads it, as JSON.
 type Lease struct {
-	key     string
-	command string
-	space   bool
-	remote  bool
+	key       string
+	command   string
+	space     bool
+	remote    bool
+	gateTools bool
 }
 
 // leaseRecord is a Lease in the handover record.
 type leaseRecord struct {
-	Key     string `json:"key"`
-	Command string `json:"command"`
-	Space   bool   `json:"space,omitempty"`
-	Remote  bool   `json:"remote,omitempty"`
+	Key       string `json:"key"`
+	Command   string `json:"command"`
+	Space     bool   `json:"space,omitempty"`
+	Remote    bool   `json:"remote,omitempty"`
+	GateTools bool   `json:"gate_tools,omitempty"`
 }
 
 func (l Lease) MarshalJSON() ([]byte, error) {
-	return json.Marshal(leaseRecord{l.key, l.command, l.space, l.remote})
+	return json.Marshal(leaseRecord{l.key, l.command, l.space, l.remote, l.gateTools})
 }
 
 func (l *Lease) UnmarshalJSON(b []byte) error {
@@ -859,7 +891,7 @@ func (l *Lease) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
 	}
-	*l = Lease{r.Key, r.Command, r.Space, r.Remote}
+	*l = Lease{r.Key, r.Command, r.Space, r.Remote, r.GateTools}
 	return nil
 }
 
@@ -867,10 +899,11 @@ func (l *Lease) UnmarshalJSON(b []byte) error {
 func (p *Proxy) LeasesOf(session string) []Lease {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	_, gateTools := p.gateTools[session]
 	var out []Lease
 	for key, gk := range p.keys {
 		if gk.session == session {
-			out = append(out, Lease{key: key, command: gk.command, space: gk.space, remote: gk.remote})
+			out = append(out, Lease{key: key, command: gk.command, space: gk.space, remote: gk.remote, gateTools: gateTools})
 		}
 	}
 	slices.SortFunc(out, func(a, b Lease) int { return strings.Compare(a.key, b.key) })
@@ -905,6 +938,12 @@ func (p *Proxy) RestoreLeases(session string, leases []Lease) (func(), error) {
 				p.remotes = map[string]struct{}{}
 			}
 			p.remotes[session] = struct{}{}
+		}
+		if l.gateTools && session != "" {
+			if p.gateTools == nil {
+				p.gateTools = map[string]struct{}{}
+			}
+			p.gateTools[session] = struct{}{}
 		}
 		keys = append(keys, l.key)
 	}
