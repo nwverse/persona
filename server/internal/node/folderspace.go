@@ -5,11 +5,17 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// projectSpace prefixes the space of a repository's desktop-app sessions on a
+// computer, shared by Codex and Claude desktop projects. Clients remember it.
+const projectSpace = "codex-project:"
 
 // One folder, one space (#13533). Each way an Agent runs names its space its own way: a terminal host by its workspace
 // (herdr's w1), the desktop apps by their project (projectSpace), a runtime with no workspaces of its own by its
@@ -36,7 +42,7 @@ func spaceFolder(s *proto.Session) string {
 	}
 	dir, project := strings.CutPrefix(s.SpaceID, projectSpace)
 	if !project {
-		if _, engine := engineRuntimes[s.SourceInstanceID]; s.SourceKind != proto.SourceRuntime || engine {
+		if engine := runtimeowner.IsEngine(s.SourceInstanceID); s.SourceKind != proto.SourceRuntime || engine {
 			return ""
 		}
 	}
@@ -59,7 +65,7 @@ func (n *Node) terminalWorkspaces() []folderWorkspace {
 	for kind, l := range n.panes.View().Layouts() {
 		h := n.hosts.Get(kind)
 		for w := range l.SpaceValues() {
-			if w.Cwd != "" && !homeSpaceCandidate(h, w) {
+			if w.Cwd != "" && !scan.HomeSpaceCandidate(h, w) {
 				out = append(out, folderWorkspace{kind, w})
 			}
 		}
@@ -83,7 +89,7 @@ func (n *Node) joinFolderSpaces(list []proto.Session, agents map[string]host.Age
 		}
 	}
 	isExited := func(id string) bool {
-		return n.codices != nil && n.codices.exits.IsExited(id)
+		return n.codexPool != nil && n.codexPool.Exits().IsExited(id)
 	}
 	codexhierarchy.ClearSpacesFor(list, isExited)
 	if len(workspaces) == 0 || !codexhierarchy.HasUnplacedRunningCodexRoot(list, isExited) {
@@ -113,5 +119,5 @@ func placeInFolders(list []proto.Session, workspaces []folderWorkspace, def stri
 		ws = append(ws, codexhierarchy.NewFolderWorkspace(w.kind, w.space))
 	}
 	codexhierarchy.PlaceInFolders(list, ws, def, projectSpace, dirSpace, codexAppKind,
-		physical, rowDir, spaceFolder, codexdesktop.FolderKey, orcahost.StandsForFolder)
+		physical, rowDir, spaceFolder, localpath.FolderKey, orcahost.StandsForFolder)
 }

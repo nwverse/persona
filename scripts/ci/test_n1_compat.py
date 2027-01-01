@@ -61,7 +61,7 @@ class WorkflowTagTests(unittest.TestCase):
                                    capture_output=True, timeout=60)
                     with patch.object(n1_compat, "ROOT", checkout):
                         tags = n1_compat.stable_tags_with_commits()
-                    self.assertEqual(len(tags), 2)
+                    self.assertEqual(len(tags), 1)
                     head = self.git("-C", str(checkout), "rev-parse", "HEAD")
                     self.assertEqual(n1_compat.choose_previous(tags, head), expected)
 

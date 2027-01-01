@@ -3,30 +3,13 @@ package node
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func (n *Node) codexSpeedRow(s *proto.Session) {
-	c, thread, ok := n.codexEffortThread(s.SessionID)
-	if !ok {
-		return
-	}
-	c.mu.Lock()
-	tiers := c.models[n.codexModelNow(s.SessionID, c, thread, s.Model)].Tiers
-	unmanaged := c.unmanaged
-	c.mu.Unlock()
-	n.codexPermissionRow(s, thread, unmanaged)
-	if thread.serviceTier != "" {
-		s.ServiceTier = thread.serviceTier
-	}
-	s.ServiceTiers = codex.SpeedChoices(tiers)
-}
 
 // Speed is a separate RPC so an older node cannot silently ignore it in modes.
 // There is no optimistic or next-message fallback for a billable speed choice.
@@ -35,7 +18,7 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if !codex.ValidSpeedTier(tier) {
 		return speedUnsupported()
 	}
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return err
 	}
@@ -49,36 +32,11 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if proc != nil && proc.StartedWith().Agent == "codex" && proc.Codex() != nil {
 		return n.setCodexSpeed(ctx, proc.Codex(), tier)
 	}
-	c, thread, ok := n.codexEffortThreadCtx(ctx, id)
+	c, thread, ok := n.codexPool.EffortThreadCtx(ctx, id)
 	if !ok {
 		return n.setTerminalSpeed(ctx, id, tier)
 	}
-	model := n.codexModelNow(id, c, thread, n.metaOf(id).model)
-	c.mu.Lock()
-	tiers := c.models[model].Tiers
-	c.mu.Unlock()
-	native := codex.NativeSpeed(tiers, tier)
-	if native == "" {
-		return refusal("session_speed_unsupported", "This model does not advertise the requested speed.", nil)
-	}
-	call, cancel := context.WithTimeout(ctx, nodeassistant.CodexEffortTimeout)
-	defer cancel()
-	if err := c.wire.Call(call, "thread/settings/update", map[string]any{"threadId": thread.id, "serviceTier": native}, nil); err != nil {
-		return fmt.Errorf("couldn't change Codex speed: %w", err)
-	}
-	c.mu.Lock()
-	if current, exists := c.threads[thread.id]; exists {
-		// A native settings notification received during the RPC is newer.
-		if current.serviceTierRevision == thread.serviceTierRevision {
-			current.serviceTier = tier
-			current.serviceTierRevision++
-		}
-		current.revision++
-		c.threads[thread.id] = current
-	}
-	c.mu.Unlock()
-	n.notifyCodex()
-	return nil
+	return n.codexPool.SetSpeed(ctx, id, tier, c, thread, n.metaOf(id).model)
 }
 
 // setCodexTerminalSpeed uses the same rollout acknowledgment as terminal model changes, with the input lock held by
@@ -113,7 +71,7 @@ func (n *Node) setCodexTerminalSpeed(ctx context.Context, id, tier string) error
 	if errors.As(err, &outcome) {
 		switch outcome.Code {
 		case proto.CodeModesCodexRefused:
-			return refusal("session_speed_refused", outcome.Message, nil)
+			return sessionexec.Refusal("session_speed_refused", outcome.Message, nil)
 		case proto.CodeModesCodexUnconfirmed:
 			return terminalSpeedUnconfirmed()
 		}

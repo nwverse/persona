@@ -1,6 +1,9 @@
 package codexqueue
 
-import "github.com/nwverse/persona/server/internal/rpc"
+import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
 
 // codexSubmission describes the information needed to match a queue entry.
 // The app-server wire format stays with the connection that decodes it.
@@ -38,7 +41,7 @@ func PlanCodexQueuedStart[T codexSubmission](want string, entries []T) (T, *rpc.
 	if len(entries) == 0 {
 		return zero, &rpc.Error{Code: "nothing_queued", Message: "Nothing is queued for the Codex conversation any more."}
 	}
-	if want == "" && len(entries) == 1 && entries[0].HasID() {
+	if want == "" && len(entries) == 1 && entries[0].HasID() && !codexcache.Internal(entries[0].Text()) {
 		return entries[0], nil
 	}
 	return planCodexQueuedEntry(want, entries, false)
@@ -52,15 +55,22 @@ func planCodexQueuedEntry[T codexSubmission](want string, entries []T, requireTe
 	if len(entries) == 0 {
 		return zero, &rpc.Error{Code: "send_now_unsupported", Message: "This Codex surface keeps its queue in the terminal, so Persona cannot send it now without risking a duplicate."}
 	}
-	if !entries[0].HasID() || !codexQueueTextMatches(want, entries[0].Text()) {
+	firstVisible := -1
+	for i, entry := range entries {
+		if !codexcache.Internal(entry.Text()) {
+			firstVisible = i
+			break
+		}
+	}
+	if firstVisible < 0 || !entries[firstVisible].HasID() || !codexQueueTextMatches(want, entries[firstVisible].Text()) {
 		return zero, &rpc.Error{Code: "send_now_unrecognized", Message: "The displayed message is no longer first in the Codex queue."}
 	}
-	for _, other := range entries[1:] {
-		if other.HasID() && codexQueueTextMatches(want, other.Text()) {
+	for _, other := range entries[firstVisible+1:] {
+		if other.HasID() && !codexcache.Internal(other.Text()) && codexQueueTextMatches(want, other.Text()) {
 			return zero, &rpc.Error{Code: "send_now_unrecognized", Message: "Several identical Codex messages are queued; Persona cannot tell which one to send now."}
 		}
 	}
-	entry := entries[0]
+	entry := entries[firstVisible]
 	if requireTextOnly {
 		// The steer carries the entry's preserved input items when it can
 		// validate them; otherwise fall back to the text-only guard so a

@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Supervisor scope for ordinary Agents' cards (Settings.AgentCardSupervision, #22285; older on/off form
@@ -99,7 +100,7 @@ func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction)
 	defer cancel()
 	cfg := s.settings(ctx)
 	scope := effectiveCardSupervisionScope(s, cfg)
-	if scope == agentCardSupervisionAll || ix.SessionID == "" || ix.ToolName == "ask_user" {
+	if scope == agentCardSupervisionAll || ix.SessionID == "" || toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return false
 	}
 	switch ix.Kind {

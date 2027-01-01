@@ -4,6 +4,7 @@ package node
 
 import (
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,7 +45,7 @@ func TestCodexInventoryArchiveOverridesLoadedCache(t *testing.T) {
 		t.Fatalf("archived loaded cache revived: %+v", rows)
 	}
 	// A valid loaded thread without a rollout stays; after its owner disconnects it is not a ghost row.
-	c.close()
+	fixtureDisconnect(c)
 	if rows = n.codexSessions(map[string]bool{}); len(rows) != 0 {
 		t.Fatalf("stale owner inventory: %+v", rows)
 	}
@@ -57,12 +58,12 @@ func TestCodexArchivedChildDoesNotRemoveParent(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
 	// Exercise source-scoped identities on every OS, including symlinked macOS temporary homes.
-	n.configureCodex(proto.CodexConfig{LegacyHome: filepath.Join(n.home, "other-codex")})
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: filepath.Join(n.home, "other-codex")})
 	writeRollout(t, n.home, remoteRaw, "/work/project", time.Now(), time.Now())
 	p := filepath.Join(home, "archived_sessions", "rollout-test-"+remoteOther+".jsonl")
 	writeFile(t, p, `{"type":"session_meta","payload":{"originator":"Codex Desktop","source":"vscode","parent_thread_id":"`+remoteRaw+`","cwd":"/work/project"}}`+"\n")
-	n.registerCodex(home, remoteOther, p)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Register(home, remoteOther, p)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	rows := n.codexSessions(map[string]bool{})
 	if len(rows) != 1 || rows[0].SourceThreadID != remoteRaw {
 		t.Fatalf("valid parent lost: %+v", rows)
@@ -91,7 +92,7 @@ func TestCodexArchivedRolloutThroughHomeSymlink(t *testing.T) {
 	}
 	p := filepath.Join(alias, "archived_sessions", "rollout-test-"+remoteRaw+".jsonl")
 	writeFile(t, p, "{}\n")
-	n.registerCodex(alias, remoteRaw, p)
+	n.codexPool.Register(alias, remoteRaw, p)
 	if rows := n.codexSessions(map[string]bool{}); len(rows) != 0 {
 		t.Fatalf("alias revived archive: %+v", rows)
 	}
@@ -99,11 +100,11 @@ func TestCodexArchivedRolloutThroughHomeSymlink(t *testing.T) {
 
 func TestCodexDesktopNativeQuestionArchive(t *testing.T) {
 	n, id, _, path := appEffortChat(t)
-	src, _ := n.codexSource(id)
+	src, _ := n.codexPool.Source(id)
 	appendLine(t, path, cxToday(cxAsyncItemLine))
 	n.claudeDirs = newTestClaudeDirs(n)
-	codexapptest.CheckNativeQuestionArchive(t, src.home, id, path, appArchived, n.claudeDirsOwner().SetBlockedClaude, func() {
-		expireRollouts(src.home, true)
+	codexapptest.CheckNativeQuestionArchive(t, src.Home(), id, path, appArchived, n.claudeDirsOwner().SetBlockedClaude, func() {
+		expireRollouts(src.Home(), true)
 		n.sessionList(t.Context(), false)
 	}, archiveQuestionPublisher(t, n))
 }
@@ -122,12 +123,12 @@ func TestCodexDesktopNativeQuestionArchiveColdStart(t *testing.T) {
 	t.Run("scoped SQLite only", func(t *testing.T) {
 		n := remoteTestNode(t)
 		home, cwd := canonicalCodexHome(t.TempDir(), n.home), t.TempDir()
-		n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+		n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 		at := time.Now().Add(-time.Minute).Truncate(time.Second)
 		sqliteWrite(t, filepath.Join(home, "state_5.sqlite"), codexAppSchema+codexAppRow(appChat, "", cwd, "Archived", at.Add(-time.Hour), 1)+
 			codexAppRow(appArchived, "", cwd, "Unrelated", at, 1)+
 			fmt.Sprintf("ALTER TABLE threads ADD COLUMN archived_at INTEGER; UPDATE threads SET archived_at = %d;", at.Unix()))
-		check(t, n, codexSourceID(home, appChat, n.legacyCodexHome()), at)
+		check(t, n, codexhome.SourceID(home, appChat, n.legacyCodexHome()), at)
 	})
 }
 

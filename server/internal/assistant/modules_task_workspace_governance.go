@@ -178,7 +178,7 @@ func (p workspaceGovernancePort) ConfirmWrite(ctx context.Context, call modapi.T
 		Summary: i18n.T(p.s.lang(ctx), "assistant-tasks.workspace_write_confirm"), ToolInput: json.RawMessage(call.Args),
 		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
-	answer, err := p.s.ask(ctx, card)
+	answer, err := p.s.Ask(ctx, card)
 	if err != nil {
 		return err
 	}

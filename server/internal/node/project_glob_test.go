@@ -1,13 +1,13 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
 
 // claude.GlobLiteralLast finds what filepath.Glob finds, in the same order, without reading the directories its last
@@ -80,12 +80,12 @@ func BenchmarkTranscriptPathMiss(b *testing.B) {
 		}
 	}
 	id := listID(999_999)
-	if p := n.transcriptPath(id); p != "" {
+	if p := n.TranscriptPath(id); p != "" {
 		b.Fatalf("found %s", p)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		n.transcriptPath(id)
+		n.TranscriptPath(id)
 	}
 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import OSLog
+import PersonaWire
 import SwiftUI
 import Synchronization
 

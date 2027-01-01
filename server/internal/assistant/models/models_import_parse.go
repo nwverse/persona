@@ -257,8 +257,9 @@ func matchPaste(drafts []pasteDraft, stored []StoredLauncher, open func(sealed s
 	for i := range drafts {
 		d := &drafts[i]
 		var same, other []PasteMatch
+		draftBase := proto.CanonicalProtocolGatewayURL(d.Provider.BaseURL, d.Provider.API)
 		for _, l := range stored {
-			if l.LaunchBaseURL() != d.Provider.BaseURL || pasteAPI(l) != d.Provider.API {
+			if proto.CanonicalProtocolGatewayURL(l.LaunchBaseURL(), d.Provider.API) != draftBase || pasteAPI(l) != d.Provider.API {
 				continue
 			}
 			m := PasteMatch{Name: l.Name, DisplayName: l.DisplayName}

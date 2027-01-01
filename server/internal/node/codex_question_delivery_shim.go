@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -25,9 +25,9 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	}
 	a, live := n.agent(session)
 	if !live {
-		return refusal(proto.CodexAnswerGone, "The Agent has ended.", nil)
+		return sessionexec.Refusal(proto.CodexAnswerGone, "The Agent has ended.", nil)
 	}
-	joined := n.codexJoined(session)
+	joined := n.codexPool.Joined(session)
 	var s screen.CodexScreen
 	if !joined {
 		s, err = n.codexScreen(ctx, card.pane)
@@ -41,7 +41,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	}
 	tail := n.cx.tail(session, n.codexPath(session))
 	if tail == nil {
-		return refusal(proto.CodexAnswerGone, "The question's conversation record is no longer available.", nil)
+		return sessionexec.Refusal(proto.CodexAnswerGone, "The question's conversation record is no longer available.", nil)
 	}
 	tail.mu.Lock()
 	read := tail.read()
@@ -59,7 +59,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 		return codexask.AnswerWaiting("The conversation record is temporarily unavailable.", "transcript_unavailable")
 	}
 	if !open {
-		return refusal(proto.CodexAnswerGone, "The question is no longer open.", nil)
+		return sessionexec.Refusal(proto.CodexAnswerGone, "The question is no longer open.", nil)
 	}
 	defer func() {
 		tail.mu.Lock()
@@ -106,14 +106,14 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 		if interrupt {
 			return codexask.InterruptedAnswerUnconfirmed()
 		}
-		return refusal(proto.CodexAnswerGone, "This session is no longer available.", nil)
+		return sessionexec.Refusal(proto.CodexAnswerGone, "This session is no longer available.", nil)
 	}
 	if protocol {
-		err = n.sendCodexInterjection(ctx, session, msg)
+		err = n.codexPool.SendInterjection(ctx, session, msg)
 	} else if native {
 		err = n.deliverNativeCodexQuestion(ctx, card, r)
 	} else if joined {
-		err = n.sendCodex(ctx, session, msg, nil)
+		err = n.codexPool.Send(ctx, session, msg, nil)
 	} else {
 		err = n.submitCodexQuestionReply(ctx, card.pane, msg)
 	}
@@ -143,14 +143,14 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 			return nil
 		}
 		if read && !open && !interrupt {
-			return refusal(proto.CodexAnswerGone, "The question closed before Codex confirmed the answer.", nil)
+			return sessionexec.Refusal(proto.CodexAnswerGone, "The question closed before Codex confirmed the answer.", nil)
 		}
 		if _, live := n.agent(session); !live {
-			return refusal(proto.CodexAnswerGone, "The Agent ended before confirming the answer.", nil)
+			return sessionexec.Refusal(proto.CodexAnswerGone, "The Agent ended before confirming the answer.", nil)
 		}
 		select {
 		case <-ctx.Done():
-			return refusal(proto.AnswerUnconfirmed, "Codex did not confirm delivery. Check the conversation before answering again.", nil)
+			return sessionexec.Refusal(proto.AnswerUnconfirmed, "Codex did not confirm delivery. Check the conversation before answering again.", nil)
 		case <-tick.C:
 		}
 	}
@@ -184,13 +184,13 @@ func awaitInterruptedQuestion(ctx context.Context, tail *codexTail, original tra
 // by it while an explicit owner action interrupts, settles and sends that answer.
 func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, joined bool) error {
 	if joined {
-		c, t, err := n.codexOwnerCtx(ctx, session)
+		c, t, err := n.codexPool.OwnerCtx(ctx, session)
 		if err != nil {
 			return err
 		}
-		_, err = c.turns.Interrupt(ctx, agentexec.SessionBinding(t.id), agentexec.InterruptRequest{})
+		err = c.InterruptThread(ctx, t.ID())
 		if err != nil && !errors.Is(err, codexdaemon.ErrNoTurn) {
-			return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
+			return sessionexec.Refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
 		}
 	} else {
 		s, err := n.codexScreen(ctx, pane)
@@ -198,15 +198,15 @@ func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, j
 			return err
 		}
 		if s.Draft != "" {
-			return refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), nil)
+			return sessionexec.Refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), nil)
 		}
 		if s.View == screen.CodexAsyncPane || s.View == screen.CodexTranscript {
 			if err := n.codexReady(ctx, pane, true); err != nil {
 				return err
 			}
 		}
-		if err := n.sendKeys(ctx, pane, "esc"); err != nil {
-			return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
+		if err := n.paneIO().SendKeys(ctx, pane, "esc"); err != nil {
+			return sessionexec.Refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
 		}
 	}
 	for {
@@ -234,7 +234,7 @@ func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, j
 			return nil
 		}
 		if err := codexPause(ctx); err != nil {
-			return refusal(proto.AnswerUnconfirmed, "The Agent has not confirmed that its turn stopped.", nil)
+			return sessionexec.Refusal(proto.AnswerUnconfirmed, "The Agent has not confirmed that its turn stopped.", nil)
 		}
 	}
 }
@@ -258,7 +258,7 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 		return codexask.AnswerWaiting("The native question is unavailable.", "native_unavailable")
 	}
 	if s.View == screen.CodexComposer && s.AsyncReady && s.Draft == "" {
-		if err := n.sendKeys(ctx, card.pane, "shift+left"); err != nil {
+		if err := n.paneIO().SendKeys(ctx, card.pane, "shift+left"); err != nil {
 			return err
 		}
 		if err := codexPause(ctx); err != nil {
@@ -289,19 +289,19 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 		selected := s.Question.Selected()
 		if selected.Key == target.Key && codexask.SameText(selected.Label, target.Label) {
 			if custom {
-				if err := n.sendText(ctx, card.pane, pasteStart+inertControls(answer)+pasteEnd); err != nil {
-					return refusal(proto.AnswerUnconfirmed, "The native answer editor write was not confirmed.", nil)
+				if err := n.paneIO().SendText(ctx, card.pane, pasteStart+inertControls(answer)+pasteEnd); err != nil {
+					return sessionexec.Refusal(proto.AnswerUnconfirmed, "The native answer editor write was not confirmed.", nil)
 				}
 				if err := codexPause(ctx); err != nil {
-					return refusal(proto.AnswerUnconfirmed, "The native answer editor write was not confirmed.", nil)
+					return sessionexec.Refusal(proto.AnswerUnconfirmed, "The native answer editor write was not confirmed.", nil)
 				}
 				s, err = n.codexScreen(ctx, card.pane)
 				if err != nil || s.View != screen.CodexAsyncPane || !matchesQuestion(s.Question) || s.Question.Selected() == nil || s.Question.Selected().Key != target.Key || !codexask.SameText(s.Question.Selected().Label, inertControls(answer)) {
-					return refusal(proto.AnswerUnconfirmed, "The native answer editor did not show the exact answer.", nil)
+					return sessionexec.Refusal(proto.AnswerUnconfirmed, "The native answer editor did not show the exact answer.", nil)
 				}
 			}
-			if err := n.sendKeys(ctx, card.pane, "enter"); err != nil {
-				return refusal(proto.AnswerUnconfirmed, "Native answer submission was not confirmed.", nil)
+			if err := n.paneIO().SendKeys(ctx, card.pane, "enter"); err != nil {
+				return sessionexec.Refusal(proto.AnswerUnconfirmed, "Native answer submission was not confirmed.", nil)
 			}
 			return nil
 		}
@@ -309,7 +309,7 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 		if codexask.AtoiKey(selected.Key) > codexask.AtoiKey(target.Key) {
 			key = "up"
 		}
-		if err := n.sendKeys(ctx, card.pane, key); err != nil {
+		if err := n.paneIO().SendKeys(ctx, card.pane, key); err != nil {
 			return err
 		}
 		if err := codexPause(ctx); err != nil {

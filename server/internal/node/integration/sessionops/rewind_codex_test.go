@@ -90,7 +90,10 @@ func newCodexPast(t *testing.T, state map[string]any, turns ...codexTurn) *codex
 		_ = json.Unmarshal(params, &last)
 		return p.keepsTurns(len(p.turns) - last.Turns)
 	})
-	p.must("node.configure", map[string]any{"codex": proto.CodexConfig{Homes: []string{home}}, "keep_sessions": []string{p.id}})
+	// Keep the non-default home and thread identity, but do not discover unrelated
+	// Codex processes on the machine while waiting for the rewind and its next turn.
+	cfg := proto.CodexConfig{Homes: []string{home}, Discovery: new(false)}
+	p.must("node.configure", map[string]any{"codex": cfg, "keep_sessions": []string{p.id}})
 	p.until("the history to be read", func() bool { return p.ask("session.items", p.id, map[string]any{"limit": 1}).result != "" })
 	return p
 }
@@ -267,7 +270,8 @@ func TestRewindCodexRefusals(t *testing.T) {
 	refusedWith(t, q.rewinds(q.id, map[string]any{"prompt": "hello", "occurrence": 1, "restore": "code_and_conversation"}), "rewind_unsupported")
 
 	n := rested(t, map[string]any{"launcher": "traex"})
-	n.must("node.configure", map[string]any{"keep_sessions": []string{resting}})
+	cfg := proto.CodexConfig{Homes: []string{n.codexHome}, Discovery: new(false)}
+	n.must("node.configure", map[string]any{"codex": cfg, "keep_sessions": []string{resting}})
 	n.until("the TRAE conversation", func() bool { return n.row(resting).Capabilities != nil })
 	if got := may(n.row(resting)); got != [4]bool{} {
 		t.Fatalf("the TRAE CLI offers %v", got)

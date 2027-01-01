@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -220,7 +221,7 @@ func (s *Service) remindReply(machine string, sess proto.Session) error {
 	defer cancel()
 	if to, _ := s.nonOwnerCardTarget(ctx, machine, sess.SessionID); to != "" {
 		text := fmt.Sprintf("Agent waiting for a reply (machine=%s session_id=%s): %s\n%s", machine, sess.SessionID, head, body)
-		if _, kept := s.keepRelayLater(to, relayMsg{
+		if _, kept := s.keepRelayLater(to, relay.Message{
 			From:      cardAgentReply,
 			FromTitle: head,
 			Tool:      cardAgentReply,

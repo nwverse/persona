@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
@@ -106,11 +107,11 @@ func TestQueuedMainAskFreshness(t *testing.T) {
 			ix := askQuestion("queued-card", "worker-1")
 			answer := e.raise(ix)
 			waitFor(t, "card held by Main", func() bool { return len(e.s.heldAsks(e.todo.ID, "conv1")) == 1 })
-			g := superviseSignal{Todo: e.todo.ID, Kind: sigAsk, Key: ix.ID + "@0", To: "conv1", Cards: e.s.heldAsks(e.todo.ID, "conv1")}
+			g := supervisequeue.Signal{Todo: e.todo.ID, Kind: supervisequeue.SigAsk, Key: ix.ID + "@0", To: "conv1", Cards: e.s.heldAsks(e.todo.ID, "conv1")}
 			if state == "owner-facing" {
-				g.Kind, g.Key = sigEscalated, "ask@"+ix.ID
+				g.Kind, g.Key = supervisequeue.SigEscalated, "ask@"+ix.ID
 			}
-			msg := digestRelayMsg([]superviseSignal{g}, time.Now())
+			msg := digestRelayMsg([]supervisequeue.Signal{g}, time.Now())
 			failSupervisionIf(t, e.s.queueRelay("conv1", msg) != 1, "ask did not enter the queue")
 			switch state {
 			case "answered":
@@ -125,7 +126,7 @@ func TestQueuedMainAskFreshness(t *testing.T) {
 				t.Fatalf("pending ask delivery: %q", got)
 			}
 			failSupervisionIf(t, state != "pending" && len(got) != 0, "%s card woke Main: %q", state, got)
-			failSupervisionIf(t, e.s.queuedFor("conv1") != 0, "completed relay still queued")
+			failSupervisionIf(t, e.s.relays.QueueCount("conv1") != 0, "completed relay still queued")
 		})
 	}
 }
@@ -797,7 +798,7 @@ func TestRestoredQuestionStaysWithItsSupervisor(t *testing.T) {
 }
 
 // Without leaders, non-six-class permission and question cards on an open supervised task still take askLadder ->
-// routeAsk -> active sigAsk wake-up and askTick reminders on the main conversation instead of deadlocking in
+// routeAsk -> active supervisequeue.SigAsk wake-up and askTick reminders on the main conversation instead of deadlocking in
 // handNonOwnerCard's passive keepRelayLater queue (#16291). The main conversation can answer or escalate them, while
 // six-class owner cards, supervising conversations' own cards, closed/needs-user tasks, and agent-supervised workers
 // retain their existing guards.
@@ -823,7 +824,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
 			}
 
-			// Non-six-class IxPermission actively wakes main via sigAsk (never parked in keepRelayLater or routed to bg1),
+			// Non-six-class IxPermission actively wakes main via supervisequeue.SigAsk (never parked in keepRelayLater or routed to bg1),
 			// enters askTick reminders, and can be answered by main.
 			perm := askPermission("ix_perm_nolead", "worker-1")
 			permDone := e.raise(perm)
@@ -854,7 +855,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 				t.Fatalf("permission resolution = %+v, want assistant allow", r)
 			}
 
-			// Non-six-class IxQuestion actively wakes main via sigAsk (never parked in keepRelayLater), enters askTick
+			// Non-six-class IxQuestion actively wakes main via supervisequeue.SigAsk (never parked in keepRelayLater), enters askTick
 			// reminders, and can be escalated to the user via ask_escalate.
 			q := askQuestion("ix_q_nolead", "worker-2")
 			qDone := e.raise(q)

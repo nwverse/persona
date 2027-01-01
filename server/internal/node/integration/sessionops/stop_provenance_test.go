@@ -157,21 +157,7 @@ func TestStopProvenanceOnlyRunsForStoppableLiveTerminalAgent(t *testing.T) {
 		// Persist live state.put updates into n.saved so state.load readback succeeds with the exact
 		// StopUser revision written by saveStopCause.
 		n.mu.Lock()
-		n.heard = func(name, params string) {
-			if name != "state.put" {
-				return
-			}
-			var put struct {
-				SessionID string          `json:"session_id"`
-				State     json.RawMessage `json:"state"`
-			}
-			if json.Unmarshal([]byte(params), &put) == nil && put.SessionID != "" {
-				if n.saved == nil {
-					n.saved = map[string]any{}
-				}
-				n.saved[put.SessionID] = put.State
-			}
-		}
+		n.heard = n.saveStatePut
 		var once atomic.Bool
 		n.stateLoadErr = func(params json.RawMessage) error {
 			var q struct {

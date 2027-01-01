@@ -2,6 +2,7 @@ package taskapp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -448,6 +449,30 @@ func TestTurnEndInterruptedAndSettleVeto(t *testing.T) {
 	if !SessionPendingWorkVeto(proto.Session{Status: proto.StatusDone, Queued: []string{"next"}}) {
 		t.Fatal("queued input must be vetoed")
 	}
+	internal := proto.Session{Status: proto.StatusDone}
+	internal.SetQueuedInternal(1)
+	if !SessionPendingWorkVeto(internal) {
+		t.Fatal("hidden supervision input must be vetoed")
+	}
+	raw, err := json.Marshal(internal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "queued_internal")
+	delete(fields, "queued_internal_unconfirmed")
+	legacyRaw, _ := json.Marshal(fields)
+	var oldManager proto.Session
+	if err := json.Unmarshal(legacyRaw, &oldManager); err != nil {
+		t.Fatal(err)
+	}
+	oldManager.Queued = internal.RestoreLegacyQueuedInternal()
+	if len(oldManager.Queued) == 0 || oldManager.QueuedInternal() != 0 || !SessionPendingWorkVeto(oldManager) {
+		t.Fatalf("old manager lost hidden busy state: queued=%q internal=%d", oldManager.Queued, oldManager.QueuedInternal())
+	}
 	if !SessionSettleVeto(proto.Session{Status: proto.StatusDone, Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitAgent, WakeAt: now.Add(time.Hour)}}, now) {
 		t.Fatal("future WakeAt must be vetoed")
 	}
@@ -836,6 +861,12 @@ func TestTaskAgentSettledWithLeftOverShells(t *testing.T) {
 		{"stalled shell, downgraded", with(bg(proto.StateUnread, started), func(c *proto.Session) { c.BackgroundStalledSince = stalled }), true, true},
 		{"stalled shell, raw row", with(bg("", started), func(c *proto.Session) { c.BackgroundStalledSince = stalled }), true, true},
 		{"a running shell", bg(proto.StateWorking, started), false, false},
+		{"unverified agy pane with active background shell", with(bg(proto.StateWorking, started), func(c *proto.Session) {
+			c.Agent, c.PaneID = "agy", "w1:p1"
+		}), false, false},
+		{"unverified agy pane with stalled background shell", with(bg(proto.StateUnread, started), func(c *proto.Session) {
+			c.Agent, c.PaneID, c.BackgroundStalledSince = "agy", "w1:p1", stalled
+		}), true, true},
 		{"a moved shell", bg(proto.StateWorking, moved), false, true},
 		{"a waiting shell", with(bg(proto.StateWorking, started), func(c *proto.Session) { c.BackgroundWaiting = true }), false, true},
 		{"a moved shell beside a running one", bg(proto.StateWorking, moved, started), false, false},

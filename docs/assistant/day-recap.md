@@ -283,8 +283,9 @@ full-state `PUT /api/v1/recordings/{id}` and then grows by appends:
     the latest transcribed chunk). The hub reads the day only up to here.
   - `gaps`: `[{"from", "to", "reason"}]`, time with no text and why: the control events' `paused`, `interrupted` and
     `stopped`, `pending` (the watch still holds the audio), `lost` and `erased`. Recorded silence is not a gap. The hub
-    mends what it gets (sorts, merges overlaps, where reasons differ the gap that starts first keeps the overlap,
-    clamps to 0 and above, keeps an unknown `reason`) and never refuses it for that. Over 500 gaps it joins the closest
+    mends what it gets (sorts, merges same-reason overlaps, keeps `erased` exact over all other reasons and confirmed
+    non-`pending` intervals over speculative `pending` by splitting overlapping `pending` spans, uses first-start-wins
+    within the same precedence tier, clamps to 0 and above, keeps an unknown `reason`) and never refuses it for that. Over 500 gaps it joins the closest
     gaps of the same reason; `erased` gaps are kept exactly, never joined, and are what the recap's withdrawal reads.
 - `complete` is `true` only once the day recording is closed (the watch's `closed` applied), no gap is `pending`, and
   every chunk below `seq_count` is transcribed and appended, reported lost, or erased. A part closed early ("Parts")
@@ -462,14 +463,14 @@ The minutes' routes serve a day recording too, so no route is added for them:
 
 ## How the hub writes the recap
 
-The recap's writer lives in the recording extension (`extensions/recording/internal/recording/summarywriter` and
-`server/extensions/recording/summarywriter`: `day_recap.go` the round, the recap and the push, `day_due.go` when it is
+The recap's writer lives in the recording extension (`extensions/recording/internal/recording/summarywriter`:
+`day_recap.go` the round, the recap and the push, `day_due.go` when it is
 due, `day_notes.go` the notes, `calendar.go` the day's known
 meetings, `day_repair.go` what an upload does to a recap), reading and writing through the `kbdoc`
 host seam (`recap_notes.json`, `recap.json`, and companion `recap.md`). Reading a recap that exists (`ReadDayRecap`,
 the detail, the evening briefing) is the knowledge base's own and works without the extension
 (`docs/architecture/core-and-modules.md` "Recording"). With a host that keeps no `recap_notes.json`, the notes last as
-long as the extension's process. `server/internal/modules/all/recording_parts_test.go` verifies that no answer is paid
+long as the extension's process. `extensions/recording/internal/recording/summarywriter/parts_test.go` verifies that no answer is paid
 for twice across restarts and write failures. Note:
 
 - It does not name speakers, and reads no notes made with them.

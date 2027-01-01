@@ -15,7 +15,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -33,7 +35,7 @@ func TestRuntimeSupportsGuestFailClosed(t *testing.T) {
 		if !n.runtimeSupportsGuest(conn) {
 			t.Fatal("verified built-in companion advertising caps.guest_isolation should satisfy runtimeSupportsGuest")
 		}
-		launchers := n.runtimes.launchers()
+		launchers := n.runtimes.Launchers()
 		i := slices.IndexFunc(launchers, func(l proto.Launcher) bool { return l.Name == agyAgent })
 		if i < 0 || !launchers[i].GuestIsolation {
 			t.Fatalf("runtime launchers = %+v, want GuestIsolation=true on %s", launchers, agyAgent)
@@ -47,7 +49,7 @@ func TestRuntimeSupportsGuestFailClosed(t *testing.T) {
 		if n.runtimeSupportsGuest(conn) {
 			t.Fatal("companion without caps.guest_isolation must be refused")
 		}
-		launchers := n.runtimes.launchers()
+		launchers := n.runtimes.Launchers()
 		i := slices.IndexFunc(launchers, func(l proto.Launcher) bool { return l.Name == agyAgent })
 		if i < 0 || launchers[i].GuestIsolation {
 			t.Fatalf("runtime launchers = %+v, want GuestIsolation=false", launchers)
@@ -70,10 +72,10 @@ func TestRuntimeSupportsGuestFailClosed(t *testing.T) {
 				"guest_isolation":       true,
 			},
 		})
-		var conn *runtimeConn
+		var conn *runtimeowner.Conn
 		waitFor(t, "external runtime registered", func() bool {
 			conn = n.runtimeOf("ext-agy")
-			return conn != nil && conn.ready
+			return conn != nil && conn.Facts().Ready()
 		})
 		if n.runtimeSupportsGuest(conn) {
 			t.Fatal("external non-attested runtime spoofing caps.guest_isolation must be refused")
@@ -136,10 +138,10 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 		roomID    = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 		runtimeID = "agy-room-1111"
 	)
-	prepAny, err := n.assistantGuestPrepare(mustHistoryJSON(t, map[string]any{
+	prepAny, err := n.guestPaths(nil).Prepare(mustHistoryJSON(t, map[string]any{
 		"dir":       testLegacyGuestMeetingDir + "/" + recID,
 		"claude_md": "# Meeting room instructions",
-		"kind":      guestMeeting,
+		"kind":      assistant.GuestMeeting,
 	}))
 	if err != nil {
 		t.Fatalf("assistantGuestPrepare: %v", err)
@@ -216,7 +218,7 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 		"is_main":        false,
 		"launcher":       agyAgent,
 		"config_dir":     "meeting",
-		"guest":          map[string]any{"tools": guestTools, "kind": guestMeeting},
+		"guest":          map[string]any{"tools": guestTools, "kind": assistant.GuestMeeting},
 		"client_msg_id":  "meeting-" + recID,
 	})
 	if err != nil {
@@ -243,7 +245,7 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 		t.Fatalf("guest start must not receive supervision_instructions: %#v", sp)
 	}
 	gp, _ := sp["guest_policy"].(map[string]any)
-	if gp["strip_builtin_tools"] != true || gp["isolate_owner_setup"] != true || gp["kind"] != guestMeeting {
+	if gp["strip_builtin_tools"] != true || gp["isolate_owner_setup"] != true || gp["kind"] != assistant.GuestMeeting {
 		t.Fatalf("guest_policy = %#v", gp)
 	}
 	if _, hasCtx := mp["context"]; hasCtx {
@@ -260,7 +262,7 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 		"new_session_id": roomID,
 		"is_main":        false,
 		"launcher":       agyAgent,
-		"guest":          map[string]any{"tools": guestTools, "kind": guestMeeting},
+		"guest":          map[string]any{"tools": guestTools, "kind": assistant.GuestMeeting},
 	})
 	if err != nil {
 		t.Fatalf("idempotent retry failed: %v", err)
@@ -330,7 +332,7 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 	// assistant.guest_delete closes the runtime session, clears persisted GuestRoomID, removes state, and deletes the room directory.
 	persisted := map[string]recordtest.Row{}
 	recordtest.OnSave(n.state, func(id string, v recordtest.Row) { persisted[id] = v })
-	delAny, err := n.assistantGuestDelete(mustHistoryJSON(t, map[string]any{
+	delAny, err := n.deleteRoom(context.Background(), mustHistoryJSON(t, map[string]any{
 		"dir":        testLegacyGuestMeetingDir + "/" + recID,
 		"session_id": runtimeID,
 	}))
@@ -385,7 +387,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			}
 		}
-		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
+		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, assistant.GuestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
@@ -412,7 +414,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 				var attRes map[string]any
 				_ = fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 					"session_id":  "agy-escalated-1",
-					"kind":        guestMeeting,
+					"kind":        assistant.GuestMeeting,
 					"tools":       []string{"agent_read"},
 					"guest_token": token,
 					"worker_pid":  workerPID,
@@ -430,7 +432,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 			}
 		}
 		roomID := "room-escalated-retry-1"
-		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), roomID)
+		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, assistant.GuestMeeting, nil), roomID)
 		_, err := n.admitAssistant(ctx, assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "escalated permission mode") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected permission escalation failure, got: %v", err)
@@ -467,7 +469,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 				var attRes map[string]any
 				_ = fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 					"session_id":  "agy-attested-a",
-					"kind":        guestMeeting,
+					"kind":        assistant.GuestMeeting,
 					"tools":       []string{"agent_read"},
 					"guest_token": token,
 					"worker_pid":  workerPID,
@@ -485,7 +487,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 			}
 		}
 		roomID := "room-mismatch-retry-1"
-		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), roomID)
+		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, assistant.GuestMeeting, nil), roomID)
 		_, err := n.admitAssistant(ctx, assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
@@ -506,8 +508,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		n.dir = filepath.Join(n.home, ".persona")
 		assistantHub(hub)
 		dialBuiltinAgyForInbox(t, n, "builtin-guest-disabled", map[string]any{"guest_isolation": false})
-		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
-		if !errors.Is(err, errGuestAgent) {
+		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, assistant.GuestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
+		if !errors.Is(err, assistantguest.ErrAgent) {
 			t.Fatalf("expected errGuestAgent, got: %v", err)
 		}
 	})
@@ -541,10 +543,10 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			AppMode:          proto.ModeDefault,
 			RuntimeAssistant: true,
 			Guest:            guestTools,
-			GuestKind:        guestMeeting,
+			GuestKind:        assistant.GuestMeeting,
 			GuestRoomID:      roomID,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		var mu sync.Mutex
 		var seenParams map[string]any
@@ -592,8 +594,10 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("guest startRuntimeCompactionLocked failed: %v", err)
 		}
-		compaction.settle("")
-		<-compaction.done
+		if !n.runtimes.SettleGeneration(conn, sid, "", compaction.Generation(), false) {
+			t.Fatal("guest settlement rejected")
+		}
+		<-compaction.Done()
 
 		mu.Lock()
 		gotParams := seenParams
@@ -616,18 +620,17 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			t.Fatalf("guest /compact must not create owner wrapper bin dir in guest cwd: err=%v", err)
 		}
 		gp, _ := gotParams["guest_policy"].(map[string]any)
-		if gp["kind"] != guestMeeting || gp["strip_builtin_tools"] != true || gp["isolate_owner_setup"] != true || gp["cwd"] != cwd {
+		if gp["kind"] != assistant.GuestMeeting || gp["strip_builtin_tools"] != true || gp["isolate_owner_setup"] != true || gp["cwd"] != cwd {
 			t.Fatalf("guest /compact guest_policy = %#v", gp)
 		}
 		if gotTok == "" {
 			t.Fatal("guest /compact missing guest_token")
 		}
 		// One-time token must be removed after the call finishes.
-		n.runtimes.mu.Lock()
-		remaining := len(n.runtimes.guestStarts)
-		n.runtimes.mu.Unlock()
-		if remaining != 0 {
-			t.Fatalf("guestStarts len after /compact = %d, want 0", remaining)
+		if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
+			"session_id": sid, "guest_token": gotTok, "worker_pid": os.Getpid(),
+		}, nil); err == nil {
+			t.Fatal("dangling guest_token after /compact unexpectedly succeeded")
 		}
 	})
 
@@ -644,18 +647,18 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			Cwd:              cwd,
 			RuntimeAssistant: true,
 			Guest:            []string{"agent_read"},
-			GuestKind:        guestMeeting,
+			GuestKind:        assistant.GuestMeeting,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		_, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false)
-		if !errors.Is(err, errGuestAgent) {
+		if !errors.Is(err, assistantguest.ErrAgent) {
 			t.Fatalf("expected errGuestAgent, got: %v", err)
 		}
 		if got := fr.got("session.send"); len(got) != 0 {
 			t.Fatalf("session.send called %d times on unsupported runtime, want 0", len(got))
 		}
-		if n.runtimes.activeCompaction(sid) != nil {
+		if n.runtimes.ActiveCompaction(sid) != nil {
 			t.Fatal("active compaction recorded on unsupported guest runtime")
 		}
 	})
@@ -670,17 +673,17 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			sid   = "agy-guest-compact-corrupt-1"
 			recID = "22222222-3333-4444-5555-666666666666"
 		)
-		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
+		roomCwd := assistantguest.AssistantDirOf(n.dir, n.home, testLegacyGuestMeetingDir+"/"+recID)
 		recordtest.Put(n.state, sid, recordtest.Row{
 			Launcher:         agyAgent,
 			Cwd:              roomCwd,
 			RuntimeAssistant: true,
 			// Simulates a room record that lost Guest and GuestKind.
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
 
 		_, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false)
-		if !errors.Is(err, errRoomRecord) {
+		if !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("expected errRoomRecord, got: %v", err)
 		}
 		if got := fr.got("session.send"); len(got) != 0 {
@@ -697,13 +700,13 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 
 		const sid = "agy-guest-empty-tools-1"
 		tok := "tok-empty-tools"
-		n.runtimes.beginGuestStart(conn, tok, guestMeeting, []string{"meeting_lines", "meeting_earlier"}, agyAgent, filepath.Join(n.dir, "guest-meeting", "r1"), "room-1", sid)
-		defer n.runtimes.endGuestStart(tok)
+		n.runtimes.BeginGuestStart(conn, tok, assistant.GuestMeeting, []string{"meeting_lines", "meeting_earlier"}, agyAgent, filepath.Join(n.dir, "guest-meeting", "r1"), "room-1", sid)
+		defer n.runtimes.EndGuestStart(tok)
 
 		var attRes map[string]any
 		err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 			"session_id":  sid,
-			"kind":        guestMeeting,
+			"kind":        assistant.GuestMeeting,
 			"tools":       []string{},
 			"guest_token": tok,
 			"worker_pid":  workerPID,
@@ -734,10 +737,10 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			AppMode:          proto.ModeDefault,
 			RuntimeAssistant: true,
 			Guest:            []string{"meeting_lines", "meeting_earlier"},
-			GuestKind:        guestMeeting,
+			GuestKind:        assistant.GuestMeeting,
 			GuestRoomID:      roomID,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
 
 		var mu sync.Mutex
 		var queuedTok string
@@ -766,7 +769,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		var attRes map[string]any
 		if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 			"session_id":  sid,
-			"kind":        guestMeeting,
+			"kind":        assistant.GuestMeeting,
 			"tools":       []string{"meeting_earlier", "meeting_lines"},
 			"guest_token": tok,
 			"worker_pid":  workerPID,
@@ -776,7 +779,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		// Token must be deleted after consumption (no replay).
 		if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 			"session_id":  sid,
-			"kind":        guestMeeting,
+			"kind":        assistant.GuestMeeting,
 			"tools":       []string{"meeting_earlier", "meeting_lines"},
 			"guest_token": tok,
 			"worker_pid":  workerPID,
@@ -795,7 +798,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		}
 		if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 			"session_id":  sid,
-			"kind":        guestMeeting,
+			"kind":        assistant.GuestMeeting,
 			"tools":       []string{"meeting_earlier", "meeting_lines"},
 			"guest_token": tok2,
 			"worker_pid":  workerPID,
@@ -814,7 +817,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		}
 		if err := fr.peer.Call(context.Background(), "session.attest_guest", map[string]any{
 			"session_id":  sid,
-			"kind":        guestMeeting,
+			"kind":        assistant.GuestMeeting,
 			"tools":       []string{"meeting_earlier", "meeting_lines"},
 			"guest_token": tok3,
 			"worker_pid":  workerPID,
@@ -833,15 +836,15 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			sid   = "agy-guest-missing-cwd-1"
 			recID = "33333333-4444-5555-6666-777777777777"
 		)
-		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
+		roomCwd := assistantguest.AssistantDirOf(n.dir, n.home, testLegacyGuestMeetingDir+"/"+recID)
 		// Session state missing Cwd/Guest/GuestKind while companion lists roomCwd.
 		recordtest.Put(n.state, sid, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
 
-		if _, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false); !errors.Is(err, errRoomRecord) {
+		if _, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("compact with room row.Cwd and missing state err = %v, want errRoomRecord", err)
 		}
-		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{}); !errors.Is(err, errRoomRecord) {
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{}); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("send with room row.Cwd and missing state err = %v, want errRoomRecord", err)
 		}
 		if got := fr.got("session.send"); len(got) != 0 {
@@ -850,9 +853,9 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 
 		// n.state == nil must not panic in startRuntimeCompactionLocked.
 		nNil := detachedNilStateNode(t, n)
-		roomCwdNil := nNil.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
-		nNil.runtimes.setSessions(conn, []proto.Session{{SessionID: "agy-nil-state-room", Agent: agyAgent, Cwd: roomCwdNil, Status: proto.StatusIdle}})
-		if _, err := nNil.startRuntimeCompactionLocked(context.Background(), conn, "agy-nil-state-room", true, false, false); !errors.Is(err, errRoomRecord) {
+		roomCwdNil := assistantguest.AssistantDirOf(nNil.dir, nNil.home, testLegacyGuestMeetingDir+"/"+recID)
+		nNil.runtimes.SetSessions(conn, []proto.Session{{SessionID: "agy-nil-state-room", Agent: agyAgent, Cwd: roomCwdNil, Status: proto.StatusIdle}})
+		if _, err := nNil.startRuntimeCompactionLocked(context.Background(), conn, "agy-nil-state-room", true, false, false); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("n.state==nil room compact err = %v, want errRoomRecord", err)
 		}
 	})
@@ -865,7 +868,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		workerPID := spawnTestWorkerChild(t)
 
 		const sid = "agy-non-room-guest-1"
-		cwd := n.assistantDirOf(".persona/guest")
+		cwd := assistantguest.AssistantDirOf(n.dir, n.home, ".persona/guest")
 		if err := os.MkdirAll(cwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -876,7 +879,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			Guest:            []string{"read_only"},
 			GuestKind:        "",
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		var seen map[string]any
 		fr.answer = func(method string, raw json.RawMessage) (any, error) {
@@ -951,7 +954,7 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 			placeholderID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 			runtimeID     = "agy-guest-20011"
 		)
-		prepAny, err := n.assistantGuestPrepare(mustHistoryJSON(t, map[string]any{
+		prepAny, err := n.guestPaths(nil).Prepare(mustHistoryJSON(t, map[string]any{
 			"dir":       ".persona/guest",
 			"claude_md": "# Guest instructions",
 		}))
@@ -1111,7 +1114,7 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 
 		// session.modes on legacy empty GuestKind also defaults kind to "guest".
 		restartWithOlder()
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: runtimeID, Agent: agyAgent, Cwd: guestCwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: runtimeID, Agent: agyAgent, Cwd: guestCwd, Status: proto.StatusIdle}})
 		if err := n.setModes(context.Background(), runtimeID, "", "low"); err != nil {
 			t.Fatalf("setModes on non-room guest with empty GuestKind failed: %v", err)
 		}
@@ -1142,18 +1145,18 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 	t.Run("isRoom validation still requires guestMeeting and unknown wire guest.kind stays rejected", func(t *testing.T) {
 		n, _ := runtimeNode(t)
 		n.dir = filepath.Join(n.home, ".persona")
-		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/44444444-5555-4666-8777-888888888888")
-		if err := n.validateGuestRuntimePolicy(true, "", []string{"meeting_lines"}, roomCwd); !errors.Is(err, errRoomRecord) {
+		roomCwd := assistantguest.AssistantDirOf(n.dir, n.home, testLegacyGuestMeetingDir+"/44444444-5555-4666-8777-888888888888")
+		if err := n.guestPaths(nil).ValidateRuntimePolicy(true, "", []string{"meeting_lines"}, roomCwd); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("validateGuestRuntimePolicy(isRoom=true, kind=\"\") = %v, want errRoomRecord", err)
 		}
-		if err := n.validateGuestRuntimePolicy(true, assistant.GuestDefault, []string{"meeting_lines"}, roomCwd); !errors.Is(err, errRoomRecord) {
+		if err := n.guestPaths(nil).ValidateRuntimePolicy(true, assistant.GuestDefault, []string{"meeting_lines"}, roomCwd); !errors.Is(err, assistantguest.ErrRoomRecord) {
 			t.Fatalf("validateGuestRuntimePolicy(isRoom=true, kind=%q) = %v, want errRoomRecord", assistant.GuestDefault, err)
 		}
-		if err := n.validateGuestRuntimePolicy(false, "", []string{"bot_group_reply"}, n.assistantDirOf(".persona/guest")); err != nil {
+		if err := n.guestPaths(nil).ValidateRuntimePolicy(false, "", []string{"bot_group_reply"}, assistantguest.AssistantDirOf(n.dir, n.home, ".persona/guest")); err != nil {
 			t.Fatalf("validateGuestRuntimePolicy(isRoom=false, kind=\"\") = %v, want nil", err)
 		}
 		if _, err := nodeCall(t, n, "assistant.send", map[string]any{
-			"cwd":   n.assistantDirOf(".persona/guest"),
+			"cwd":   assistantguest.AssistantDirOf(n.dir, n.home, ".persona/guest"),
 			"text":  "hi",
 			"guest": map[string]any{"tools": []string{"bot_group_reply"}, "kind": "unknown_kind"},
 		}); err == nil || !strings.Contains(err.Error(), `unknown guest kind "unknown_kind"`) {

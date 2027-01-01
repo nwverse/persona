@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -457,7 +459,7 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 		if !it.Open() {
 			t.Fatal("no-agent fallback must keep Inbox item open")
 		}
-		if q := queuedRelays(s, "conv1"); len(q) != 1 || q[0].Tool != noticeTool ||
+		if q := queuedRelays(s, "conv1"); len(q) != 1 || q[0].Tool != relay.NoticeTool ||
 			q[0].FromTitle != "任务「No agent PR task」" || !strings.Contains(q[0].Text, it.ID) { // i18n-ignore: expected localized title
 			t.Fatalf("expected a localized fallback notice in the supervisor's queue, got %+v", q)
 		}
@@ -545,9 +547,7 @@ func hasFallbackDelivery(s *Service, f *fakeHub, convID, itemID string) bool {
 		}
 	}
 	f.mu.Unlock()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	for _, msg := range queueIn(s.relays.st.Queue, convID) {
+	for _, msg := range queuedRelays(s, convID) {
 		if strings.Contains(msg.Text, itemID) && strings.Contains(msg.Text, "Inbox auto-forward fallback") {
 			return true
 		}
@@ -571,7 +571,7 @@ func (f *flakyLedger) store() *memOver {
 			f.mu.Unlock()
 			return errors.New("ledger write failed")
 		}
-		if key == relayKey && f.failRelay {
+		if key == relayStateKey && f.failRelay {
 			f.mu.Unlock()
 			return errors.New("relay queue write failed")
 		}
@@ -840,14 +840,14 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback {
 			t.Fatalf("missing supervisor fallback after refused relay: %+v", it.TodoForward)
 		}
-		want := superviseSignal{Todo: todo.ID, Kind: sigInbox, Report: inboxForwardFailure, Key: it.ID + "@" + it.Last,
+		want := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInbox, Report: supervisequeue.InboxForwardFailure, Key: it.ID + "@" + it.Last,
 			Inbox: &prompts.SuperviseInbox{Item: it.ID}}
 		box, _ := s.todoOutbox()
 		row, found, err := box.Lookup(ctx, wakeDeliveryKey(want))
 		if err != nil || !found {
 			t.Fatalf("failed forwarding did not persist a supervisor wake: %v", err)
 		}
-		var g superviseSignal
+		var g supervisequeue.Signal
 		mustDo(t, row.Decode(&g))
 		if e, ok := s.digestEntry(ctx, g, ""); !ok || e.Inbox == nil || e.Inbox.Item != it.ID {
 			t.Fatalf("signal did not render for supervision: %+v, %v", e, ok)

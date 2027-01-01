@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -325,7 +326,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			mustDo(t, err)
 			waitFor(t, "writable replacement on original to-do", func() bool { return len(todoNow(e.s, id).Agents) == 2 })
 			starts := e.f.started()
-			if len(starts) != 2 || starts[0]["permission_mode"] != "plan" || starts[1]["permission_mode"] != "bypassPermissions" {
+			if len(starts) != 2 || starts[0]["permission_mode"] != "default" || starts[1]["permission_mode"] != "bypassPermissions" {
 				t.Fatalf("Codex permission transition: %+v", starts)
 			}
 			prompt, _ := starts[1]["prompt"].(string)
@@ -348,8 +349,8 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 				t.Fatalf("replacement is not the original assignment's Agent: %+v", replacement)
 			}
 			e.sessions("box", proto.Session{SessionID: replacement.SessionID, Agent: "codex", Launcher: "codex",
-				Cwd: plan.Tasks[0].Cwd, Status: proto.StatusWorking})
-			spawn := e.s.mcpCall(ctx, "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
+				Cwd: plan.Tasks[0].Cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass})
+			spawn := e.s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), "bypass")), "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
 			if spawn.IsError {
 				t.Fatalf("the writable replacement could not spawn: %+v", spawn.Content)
 			}
@@ -371,7 +372,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			if handed := todoNow(e.s, id); handed.Origin != "m3" || handed.Supervision.Supervisor != "m3" {
 				t.Fatalf("the to-do did not follow the main handovers: %+v", handed)
 			}
-			spawn = e.s.mcpCall(ctx, "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
+			spawn = e.s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission(replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), "bypass")), "box", replacement.SessionID, "task_spawn", json.RawMessage(spawnArgs), false)
 			if spawn.IsError {
 				t.Fatalf("the replacement could not spawn after main handovers: %+v", spawn.Content)
 			}

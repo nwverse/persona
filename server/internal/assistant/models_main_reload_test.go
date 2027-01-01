@@ -5,6 +5,7 @@ package assistant
 import (
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,7 +38,7 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 			t.Fatalf("user sendModel ignored purposeMain override on unpinned segment: %v", userParams)
 		}
 		f.sends = nil
-		if err := s.deliverRelay(t.Context(), "server", "main", relayMsg{From: "other", Text: "status update", Tool: "conversation_send"}); err != nil {
+		if err := s.deliverRelay(t.Context(), "server", "main", relay.Message{From: "other", Text: "status update", Tool: "conversation_send"}); err != nil {
 			t.Fatal(err)
 		}
 		if relayParams := f.lastSend(t); relayParams["launcher"] != "agy" || relayParams["model"] != "gemini-4-neon-main" || relayParams["effort"] != "high" {
@@ -96,7 +97,7 @@ func TestRuntimeMainInheritsSameLauncherAssistantModelWithoutCrossingLaunchers(t
 	}
 
 	f.sends = nil
-	if err := s.deliverRelay(t.Context(), "server", "main", relayMsg{From: "other", Text: "wake main", Tool: "conversation_send"}); err != nil {
+	if err := s.deliverRelay(t.Context(), "server", "main", relay.Message{From: "other", Text: "wake main", Tool: "conversation_send"}); err != nil {
 		t.Fatal(err)
 	}
 	relayParams := f.lastSend(t)
@@ -114,7 +115,7 @@ func TestRuntimeMainInheritsSameLauncherAssistantModelWithoutCrossingLaunchers(t
 		t.Fatalf("foreign global assistant setting crossed into runtime main: %v", userParams)
 	}
 	f.sends = nil
-	if err := s.deliverRelay(t.Context(), "server", "main", relayMsg{From: "other", Text: "wake main foreign", Tool: "conversation_send"}); err != nil {
+	if err := s.deliverRelay(t.Context(), "server", "main", relay.Message{From: "other", Text: "wake main foreign", Tool: "conversation_send"}); err != nil {
 		t.Fatal(err)
 	}
 	relayParams = f.lastSend(t)

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
@@ -111,7 +112,7 @@ func recoveryState(t *testing.T, database *db.DB, todoID string) db.TodoRecovery
 	return rec
 }
 
-func recoveryReports(t *testing.T, s *Service) []superviseSignal {
+func recoveryReports(t *testing.T, s *Service) []supervisequeue.Signal {
 	t.Helper()
 	box, ok := s.todoOutbox()
 	if !ok {
@@ -121,10 +122,10 @@ func recoveryReports(t *testing.T, s *Service) []superviseSignal {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var reports []superviseSignal
+	var reports []supervisequeue.Signal
 	for _, e := range pending {
 		if e.Key().Purpose() == todoruntime.RestartRecovery() {
-			var signal superviseSignal
+			var signal supervisequeue.Signal
 			if err := e.Decode(&signal); err != nil {
 				t.Fatal(err)
 			}
@@ -156,7 +157,7 @@ func TestRestartRecoveryPostgresPolicySwitch(t *testing.T) {
 	waitFor(t, "supervisor receipt for the original interruption", func() bool {
 		return todoDeliveryState(t, s, reportKey) == todoruntime.Acked()
 	})
-	if got := wakeupDigests(f, "conv1", task.ID, sigRecovered); len(got) != 1 {
+	if got := wakeupDigests(f, "conv1", task.ID, supervisequeue.SigRecovered); len(got) != 1 {
 		t.Fatalf("supervisor received %d restart reports, want one", len(got))
 	}
 

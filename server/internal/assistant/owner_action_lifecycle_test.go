@@ -142,7 +142,7 @@ func TestPersistentOwnerActionSurvivesFormerDeadlineCallerAndRestart(t *testing.
 				}
 				endedMu.Unlock()
 			}
-			restarted.restoreInteractions(context.Background())
+			restarted.RestoreInteractions(context.Background())
 			assertPersistentOwnerSurfaces(t, restarted, book, batchIX.ApprovalBatchID, ids)
 
 			// A reconnecting caller must not revive the stale timestamp as a timer.

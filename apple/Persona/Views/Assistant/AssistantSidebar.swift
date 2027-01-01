@@ -23,13 +23,16 @@ struct AssistantSidebar: View {
     #if os(iOS)
     @Environment(\.duoRegularWindow) private var duoRegularWindow
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
     /// True only when rendered as a regular-width sidebar column (unfolded Duo / iPad); strictly false on compact
     /// phone drawers and Duo outer folded cover screens so compact keeps `origin/main` verbatim.
     private var isDuoRegularSidebar: Bool { duoRegularWindow && drawer == nil }
     private var duoLandscapeSafeBottom: CGFloat? { isDuoRegularSidebar ? duoExpandedSafeBottom : nil }
+    private var isFoldedCodexDrawer: Bool { drawer != nil && duoFoldedCodexEdge != nil }
     #else
     private var isDuoRegularSidebar: Bool { false }
     private var duoLandscapeSafeBottom: CGFloat? { nil }
+    private var isFoldedCodexDrawer: Bool { false }
     #endif
     var current: SessionKey?
     var open: (SessionKey) -> Void
@@ -98,6 +101,9 @@ struct AssistantSidebar: View {
     /// Axis for `shellFooter` (`.horizontal` at the bottom of the sidebar; `.vertical` when hosted in
     /// `DuoTrailingActionRail` on unfolded iPhone Duo landscape, #48627).
     var footerAxis: Axis = .horizontal
+    /// True only when hosted inside `DuoFoldedCodexRail` on iPhone Duo's folded cover screen: places blue New Chat
+    /// at the top of the rail (under `×`) and pins the vertical `[⚙ Settings / 🔍 Search]` capsule to the bottom.
+    var foldedCodexRail = false
     private var isVerticalRailFooter: Bool { part == .footer && footerAxis == .vertical }
     /// What the parts share (the search, the open dialogs); nil: this sidebar's own.
     var shared: AssistantSidebarUI? = nil
@@ -287,9 +293,9 @@ struct AssistantSidebar: View {
         let archived = tabDrawer ? 0 : shownArchived
         VStack(spacing: 0) {
             topBar
-                .padding(.horizontal, Theme.Space.xl)
-                .padding(.top, besideBar ? AssistantTopBar.topInset : Theme.Space.s)
-                .padding(.bottom, Theme.Space.s)
+                .padding(.horizontal, isFoldedCodexDrawer ? Theme.Space.l : Theme.Space.xl)
+                .padding(.top, isFoldedCodexDrawer ? Theme.Space.xs : (besideBar ? AssistantTopBar.topInset : Theme.Space.s))
+                .padding(.bottom, isFoldedCodexDrawer ? Theme.Space.xs : Theme.Space.s)
             // A list (not a stack in a scroll view) for its rows' own swipe: a conversation swipes left to Archive.
             List {
                 // Each part a segment of its own (#36129, as #28975): unoptimized, every slot of the list's chain
@@ -310,7 +316,7 @@ struct AssistantSidebar: View {
                         spacesSection.stackSegment()
                         VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
                         conversations(all, archived: archived).stackSegment()
-                        if usesDrawerFooter, !isShell {
+                        if usesDrawerFooter, !isShell, !isFoldedCodexDrawer {
                             AssistantProfileFooter(machineID: machineID, openProfile: openProfile, openSettings: nil)
                         }
                     } else {
@@ -324,14 +330,22 @@ struct AssistantSidebar: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 0)
-            .contentMargins(.bottom, Theme.Space.l, for: .scrollContent)
+            .contentMargins(.bottom, isFoldedCodexDrawer ? Theme.Shell.codexDrawerBottomFade + Theme.Space.l : Theme.Space.l, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
-            if usesDrawerFooter {
-                phoneDrawerFooter
-            } else {
-                footer
+            #if os(iOS)
+            .modifier(DuoFoldedCodexListMask(edge: isFoldedCodexDrawer ? duoFoldedCodexEdge : nil))
+            #endif
+            if !isFoldedCodexDrawer {
+                if usesDrawerFooter {
+                    phoneDrawerFooter
+                } else {
+                    footer
+                }
             }
         }
+        #if os(iOS)
+        .padding(duoFoldedCodexEdge == .leading ? .leading : .trailing, isFoldedCodexDrawer ? Theme.Space.s : Theme.Space.flush)
+        #endif
         #if os(iOS)
         // A column (the iPad's split, the open iPhone Duo) keeps out of the keyboard only while its own search field is
         // typed in, so the chats found stay above it. Another field's keyboard, above all a sheet's over the page, shrank
@@ -611,15 +625,19 @@ extension AssistantSidebar {
         let title = isMain ? String(localized: "Main Chat") : named ?? (s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title)
         let preview = s.lastText.map { Fmt.plain($0).replacingOccurrences(of: "\n", with: " ") } ?? ""
         let isDirection = model.assistantLeaderIDs.contains(s.sessionID)
-        let direction = isDirection ? model.directionTree?.leader(s.sessionID) : nil
+        let direction = isDirection ? model.directionTree?.leader(s.sessionID)
+            : (isMain ? (model.directionTree?.secretary(s.sessionID) ?? model.directionTree?.secretary())
+                : model.directionTree?.conversation(s.sessionID))
         let regularDirectionCounts = (isDuoRegularSidebar && isDirection && !isMain)
             ? direction.flatMap { DirectionTreeRegularPresentation.countsSummary($0.counts) }
             : nil
         let counts = regularDirectionCounts ?? direction?.counts.labelWithDeferred
-        // One activity mark for the whole row (#6230): it spins whether this conversation runs its own turn or anything
-        // under it runs (the tree's `running`, an Agent at work, #6626); the row's own needs-you / unread dot still takes
+        // One activity mark for the whole row (#6230, #51731): foreground replies spin amber while background-only work
+        // (finished turn with background tasks/workflows, or subordinate Agents under an idle row) shows a neutral
+        // pulsing waveform and pure background waiting shows the waiting clock; needs-you / unread dots still take
         // precedence. It is the only way the row says so: no "N working" beside it.
         let leadWorking = direction?.running ?? false
+        let rowMarkKind = RowStateMark.resolve(s, working: leadWorking)
         // What opened it when Persona did (#5195): the rule All Chats' filters use, so its mark and its filter agree. One
         // an extension opened is marked with that extension's own icon when it can be (#10358).
         let source = isMain ? nil : AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
@@ -636,7 +654,7 @@ extension AssistantSidebar {
                         .scaledFrame(width: isShell ? Theme.Sidebar.glyphColumn : Theme.Sidebar.mark)
                 } else if isDuoRegularSidebar && isDirection {
                     Circle()
-                        .fill(leadWorking ? StatusPalette.working.dot : (s.state == .needsYou ? StatusPalette.needsYou.dot : Color.secondary.opacity(0.65)))
+                        .fill(Self.duoDirectionDotColor(for: rowMarkKind))
                         .frame(width: Theme.Size.dot, height: Theme.Size.dot)
                 } else if isShell {
                     EmptyView()
@@ -656,6 +674,8 @@ extension AssistantSidebar {
                 Spacer(minLength: Theme.Space.xs)
                 // What waits on you under a direction ("N need you", #4331); what runs is the mark after it (#6626).
                 directionStatus(counts, state: s.state, running: leadWorking,
+                                backgroundWorking: s.isBackgroundWorking,
+                                backgroundWaiting: s.waitsInBackground,
                                 deferredTitles: direction?.deferredTasks.map(\.title) ?? [])
                 if isDuoRegularSidebar && isDirection && !isMain {
                     ThemedIcon(Theme.Icon.more)
@@ -765,15 +785,28 @@ extension AssistantSidebar {
         }))
     }
 
+    /// Leading dot color for a regular Duo direction row, matching `RowStateMark.Kind` priority (#51731).
+    nonisolated static func duoDirectionDotColor(for kind: RowStateMark.Kind) -> Color {
+        switch kind {
+        case .needsYou: StatusPalette.needsYou.dot
+        case .unread: StatusPalette.unread.dot
+        case .foregroundWorking: StatusPalette.working.dot
+        case .backgroundWaiting: StatusPalette.backgroundWaiting.dot
+        case .backgroundWorking, .none: Color.secondary.opacity(0.65)
+        }
+    }
+
     /// The direction status shared by conversation-backed and outside rows. `state` is the row's own conversation state;
     /// an outside row passes idle so its bound Agent's state never replaces the tree's running value (#8236).
     @ViewBuilder func directionStatus(_ counts: String?, state: AgentState, running: Bool,
+                                      backgroundWorking: Bool = false, backgroundWaiting: Bool = false,
                                       deferredTitles: [String] = []) -> some View {
         Group {
             if let counts {
                 Text(counts).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
             }
-            RowStateMark(state: state, working: running)
+            RowStateMark(state: state, working: running,
+                         backgroundWorking: backgroundWorking, backgroundWaiting: backgroundWaiting)
         }
         .help(deferredTitles.filter { !$0.isEmpty }.joined(separator: ", "))
     }
@@ -878,11 +911,18 @@ extension AssistantSidebar {
     /// trailing system edge column on unfolded iPhone Duo landscape (#48627).
     var shellFooter: some View {
         let outerLayout = isVerticalRailFoot
-            ? AnyLayout(VStackLayout(spacing: Theme.Space.m))
+            ? AnyLayout(VStackLayout(spacing: foldedCodexRail ? Theme.Shell.sideRailSpacing : Theme.Space.m))
             : AnyLayout(HStackLayout(spacing: Theme.Space.m))
-        let capsuleLayout = isVerticalRailFoot
-            ? AnyLayout(VStackLayout(spacing: Theme.Space.xxs))
-            : AnyLayout(HStackLayout(spacing: Theme.Space.flush))
+        let capsuleLayout: AnyLayout = {
+            #if os(iOS)
+            if foldedCodexRail {
+                return AnyLayout(FoldedRailPairLayout(spacing: Theme.Space.xxs, reversed: true))
+            }
+            #endif
+            return isVerticalRailFoot
+                ? AnyLayout(VStackLayout(spacing: Theme.Space.xxs))
+                : AnyLayout(HStackLayout(spacing: Theme.Space.flush))
+        }()
         return outerLayout {
             Button(action: newConversation) {
                 if isVerticalRailFoot {
@@ -901,7 +941,7 @@ extension AssistantSidebar {
             .accessibilityShowsLargeContentViewer { Label("New Chat [Quick Actions ea4b29]", systemImage: Theme.Icon.compose) }
             .accessibilityIdentifier("sidebar-new")
             .layoutPriority(1) // offered the row's room before the spacer, so the name shows wherever it fits
-            if !isVerticalRailFoot {
+            if !isVerticalRailFoot || foldedCodexRail {
                 Spacer(minLength: Theme.Space.s)
             }
             if envShell?.phoneChats == true {
@@ -924,10 +964,6 @@ extension AssistantSidebar {
                         Capsule().strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline)
                     }
                 }
-                .compositingGroup()
-                .shadow(color: isVerticalRailFoot ? StyleSpec.current.softShadow : .clear,
-                        radius: isVerticalRailFoot ? Theme.Space.s : Theme.Space.flush,
-                        y: isVerticalRailFoot ? Theme.Space.xxs : Theme.Space.flush)
             } else if let openSettings {
                 Button(action: openSettings) {
                     ChromeCircleLabel(symbol: Theme.Icon.settings, style: .glass, metrics: .sidebarAvatar)

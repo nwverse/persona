@@ -193,6 +193,47 @@ func TestAnnualReviewDayBoundsLeapYearAndDST(t *testing.T) {
 	if future := annualReviewDayBounds(2027, time.Date(2026, time.December, 31, 23, 0, 0, 0, ny), ny); future != nil {
 		t.Fatalf("future year bounds = %v, want nil", future)
 	}
+
+	// Midnight spring-forward zone (America/Santiago 2024): 2024-09-08 starts at 01:00 -03,
+	// every day has a unique local YYYY-MM-DD label and strictly ascending bounds.
+	santiago, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatalf("load America/Santiago: %v", err)
+	}
+	sBounds := annualReviewDayBounds(2024, time.Date(2025, time.January, 5, 12, 0, 0, 0, santiago), santiago)
+	if len(sBounds) != 367 {
+		t.Fatalf("santiago 2024 bounds = %d, want 367", len(sBounds))
+	}
+	seen := make(map[string]bool, 366)
+	for i := range len(sBounds) - 1 {
+		if !sBounds[i+1].After(sBounds[i]) {
+			t.Fatalf("santiago bounds not strictly ascending at %d: %v <= %v", i+1, sBounds[i+1], sBounds[i])
+		}
+		label := sBounds[i].In(santiago).Format(time.DateOnly)
+		if seen[label] {
+			t.Fatalf("duplicate annual review date label %q at index %d", label, i)
+		}
+		seen[label] = true
+	}
+	if !seen["2024-09-08"] {
+		t.Fatal("santiago 2024 annual review missing 2024-09-08")
+	}
+
+	// Skipped date-line day (Pacific/Apia 2011): 2011-12-30 did not exist, so 2011 has 364
+	// strictly ascending existing days and no duplicate thresholds.
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatalf("load Pacific/Apia: %v", err)
+	}
+	aBounds := annualReviewDayBounds(2011, time.Date(2012, time.January, 5, 12, 0, 0, 0, apia), apia)
+	if len(aBounds) != 365 {
+		t.Fatalf("apia 2011 bounds = %d, want 365 (364 existing days + end)", len(aBounds))
+	}
+	for i := 1; i < len(aBounds); i++ {
+		if !aBounds[i].After(aBounds[i-1]) {
+			t.Fatalf("apia bounds not strictly ascending at %d: %v <= %v", i, aBounds[i], aBounds[i-1])
+		}
+	}
 }
 
 // annualReviewMemStore is a thread-safe in-memory store implementing Store, usageHistoryStore and usageProjectStore

@@ -64,7 +64,7 @@ func TestManualReadOverTheHub(t *testing.T) {
 	h := newTestHub(t)
 	h.store = newMeshStore()
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	connectAssistant(t, h, &settingsOnlyStore{set: map[string][]byte{}})
 	app := &client{device: "phone", out: make(chan []byte, 1024)}
 	h.onClientMessage(context.Background(), app, []byte(`{"type":"client_hello"}`))
@@ -143,9 +143,9 @@ func TestManualReadOnSecondaryManager(t *testing.T) {
 	h.store = newMeshStore()
 	h.bus.idents = &memIdents{}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	owner := "m-0b0b0b"
-	h.devices.kept = map[string]string{"box": owner}
+	h.restoreKeepers(map[string]string{"box": owner})
 	mux := http.NewServeMux()
 	h.busRoutes(mux)
 	srv := httptest.NewServer(mux)

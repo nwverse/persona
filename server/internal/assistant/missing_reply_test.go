@@ -430,7 +430,7 @@ func TestMissingReplyOnFirstInventoryAfterRestart(t *testing.T) {
 			})
 			second := withSettings(t, f, New(Options{Hub: f, Devices: devs, Store: func() Store { return st }, Logf: testLogf(t)}))
 			if mode != "offline" {
-				missingreply.NewWired(second, second, missingreply.WithAfterSettle(second.afterSettle), missingreply.WithAppendFeedOnce(second.appendFeedOnce), missingreply.WithHeldBy(second.heldBy), missingreply.WithHistorySource(second.historySource), missingreply.WithQueuedFor(second.queuedFor), missingreply.WithSendParams(second.sendParams), missingreply.WithClaimReply(second.humanSent.claimReply)).RecheckSession(t.Context(), mid, sid)
+				missingreply.NewWired(second, second, missingreply.WithAfterSettle(second.afterSettle), missingreply.WithAppendFeedOnce(second.appendFeedOnce), missingreply.WithHeldBy(second.heldBy), missingreply.WithHistorySource(second.historySource), missingreply.WithQueuedFor(second.relays.QueueCount), missingreply.WithSendParams(second.sendParams), missingreply.WithClaimReply(second.humanSent.claimReply)).RecheckSession(t.Context(), mid, sid)
 				assertMissingReplyNotices(t, second, sid, 0)
 				if got := attempts.Load(); got != 0 {
 					t.Fatalf("obsolete retry calls = %d, want zero", got)

@@ -111,8 +111,10 @@ func TestRestartedExternalGateJudgesExtensionMuteOnVisibleRowPostgres(t *testing
 				hub.mu.Lock()
 				hub.cfgErr = errors.New("configuration unavailable")
 				hub.mu.Unlock()
-				if _, err := restarted.InboxSourceMutes(t.Context(), ""); err != nil { // loads the Inbox
-					t.Fatalf("load the restarted Inbox: %v", err)
+				code, out, raw := callWorkContext(t, restarted, http.MethodGet, "/api/v1/inbox/mutes", "", nil)
+				mutes, _ := out["mutes"].([]any)
+				if code != http.StatusOK || len(mutes) != 1 {
+					t.Fatalf("load the restarted Inbox during the outage: %d %s, want one mute", code, raw)
 				}
 				hub.mu.Lock()
 				hub.cfgErr = nil

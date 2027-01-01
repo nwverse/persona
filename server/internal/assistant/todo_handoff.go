@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todohandoff"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -16,8 +17,7 @@ import (
 // A handoff park has its own source. In particular, the PR and external-reply
 // observers must never treat its title or check as external wait evidence.
 const (
-	parkTodoHandoff  = "todo_handoff"
-	sigHandoffResult = "handoff_result"
+	parkTodoHandoff = "todo_handoff"
 )
 
 // taskHandoffRequest is the stage-gated handoff contract: the caller names the exact evidence the receiver must
@@ -179,7 +179,7 @@ func (s *Service) recordTaskHandoff(ctx context.Context, h *preparedHandoff) err
 }
 
 func (s *Service) reportTaskHandoff(ctx context.Context, machine, session string, receipt taskHandoffReceipt, kind, text string, evidence []string, now time.Time) (string, error) {
-	if kind != upReportDone && kind != upReportBlocked {
+	if kind != supervisequeue.UpReportDone && kind != supervisequeue.UpReportBlocked {
 		return "", fmt.Errorf("a handoff receipt requires kind done or blocked")
 	}
 	todoID, receiptID := strings.TrimSpace(string(receipt.TodoID)), strings.TrimSpace(string(receipt.ID))
@@ -214,7 +214,7 @@ func (s *Service) reportTaskHandoff(ctx context.Context, machine, session string
 		return "", fmt.Errorf("no matching confirmed handoff; check the originating to-do, handoff ID, evidence (head or artifact_ref) and check")
 	}
 	outcome := "received"
-	if kind == upReportBlocked {
+	if kind == supervisequeue.UpReportBlocked {
 		outcome = "failed"
 	}
 	for _, item := range evidence[:min(8, len(evidence))] {
@@ -306,13 +306,13 @@ func matchingParkedHandoffs(s *Service, ctx context.Context, machine, session, c
 	})
 }
 
-func handoffResultSignal(id string, h *taskHandoff) superviseSignal {
-	return superviseSignal{Todo: id, Kind: sigHandoffResult, Key: h.ID}
+func handoffResultSignal(id string, h *taskHandoff) supervisequeue.Signal {
+	return supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigHandoffResult, Key: h.ID}
 }
 
-func (s *Service) handoffResultsTold(ctx context.Context, signals []superviseSignal) {
+func (s *Service) handoffResultsTold(ctx context.Context, signals []supervisequeue.Signal) {
 	for _, g := range signals {
-		if g.Kind != sigHandoffResult {
+		if g.Kind != supervisequeue.SigHandoffResult {
 			continue
 		}
 		if _, _, err := s.updateSupervision(ctx, g.Todo, func(v *Supervision) bool {

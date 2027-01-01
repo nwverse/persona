@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,16 +16,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Switching a running terminal Agent between Claude Code and Codex with the user's next message (engine_switch.go,
+// Switching a running terminal Agent between Claude Code and Codex with the user's next message (sessionexec/switchflow/move.go,
 // #5054), against a fake herdr as launcher_switch_test.go does. The handoff's text is engine_handoff.go's: these tests
 // look at the block it is carried in and at the user's words after it, not at its wording.
 
@@ -81,7 +85,7 @@ func TestEngineSwitchIsPendingUntilCancelled(t *testing.T) {
 		t.Fatalf("the switch was not kept with the record: %+v", puts)
 	}
 	mustNoErr(t, pick(t, n, map[string]any{"launcher": "claude", "from": "claude"}))
-	if ps := n.pendingSwitch(sidA); ps != nil {
+	if ps := n.switching().Pending(sidA); ps != nil {
 		t.Fatalf("its own launcher left the switch pending: %+v", ps)
 	}
 	if got := drove(f); len(got) != 0 {
@@ -95,12 +99,12 @@ func TestEngineSwitchOwners(t *testing.T) {
 	n := &Node{}
 	for agent, want := range map[string]bool{"": true, "claude": true, "codex": true, agyAgent: true, traexAgent: false,
 		cursorAgent: false, opencodeAgent: false, "pi": false, "omp": false, "grok": false} {
-		_, leaves := n.cli(agent).(switchOrigin)
-		_, takes := n.cli(agent).(switchTarget)
+		_, leaves := n.cli(agent).(switchflow.Source)
+		_, takes := n.cli(agent).(switchflow.Target)
 		if leaves != want || takes != want {
 			t.Errorf("%q: can be left %v, moved to %v, want %v", agent, leaves, takes, want)
 		}
-		if _, moves := n.cli(agent).(launcherChange); moves != (agent == "" || agent == "claude") {
+		if _, moves := n.cli(agent).(switchflow.Relauncher); moves != (agent == "" || agent == "claude") {
 			t.Errorf("%q: moves between launchers = %v", agent, moves)
 		}
 	}
@@ -122,14 +126,9 @@ func TestEngineSwitchRefusals(t *testing.T) {
 		}, map[string]any{"launcher": "cx"}, proto.CodeSwitchUnsupported},
 		{"a runtime's session", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
 			if n.runtimes == nil {
-				n.runtimes = newRuntimeRegistry()
+				n.runtimes = newRuntimeDir()
 			}
-			n.runtimes.mu.Lock()
-			if n.runtimes.known == nil {
-				n.runtimes.known = map[string]knownSession{}
-			}
-			n.runtimes.known[sidA] = knownSession{runtime: "rt", label: "Runtime", at: time.Now()}
-			n.runtimes.mu.Unlock()
+			rememberRuntimeSession(t, n.runtimes, "rt", "Runtime", sidA)
 			// A runtime's session keeps its launcher: session.modes refuses any other, the other engine's too (#21852).
 		}, map[string]any{"launcher": "cx"}, proto.CodeLauncherIncompatible},
 		{"a session Persona cannot tell the launcher of", func(t *testing.T, n *Node, f *fakeHerdr, cwd string) {
@@ -148,10 +147,10 @@ func TestEngineSwitchRefusals(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "invalid model") {
 					t.Fatalf("refused with %v", err)
 				}
-			} else if code, data := refusalOf(t, err); code != tc.code || data["delivered"] != deliveredNone {
+			} else if code, data := refusalOf(t, err); code != tc.code || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("refused with %q (%v), want %q", code, err, tc.code)
 			}
-			if ps := n.pendingSwitch(sidA); ps != nil {
+			if ps := n.switching().Pending(sidA); ps != nil {
 				t.Errorf("a refused switch was kept: %+v", ps)
 			}
 			if got := drove(f); len(got) != 0 {
@@ -184,7 +183,7 @@ func TestEngineSwitchRefusesAndEvictsVanishedPane(t *testing.T) {
 			}
 
 			err := tell(t, n, "continue", true)
-			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != "terminal_finished" || data["delivered"] != deliveredNone {
+			if code, data := refusalOf(t, err); code != termflow.NotDelivered || data["reason"] != "terminal_finished" || data["delivered"] != sessionexec.DeliveredNone {
 				t.Fatalf("send = %v, data = %v", err, data)
 			}
 			if got := f.trace("pane.read"); len(got) != tc.reads {
@@ -196,7 +195,7 @@ func TestEngineSwitchRefusesAndEvictsVanishedPane(t *testing.T) {
 			if a, ok := n.agent(sidA); ok {
 				t.Errorf("the vanished terminal still has a live agent: %+v", a)
 			}
-			if n.pendingSwitch(sidA) == nil {
+			if n.switching().Pending(sidA) == nil {
 				t.Error("the switch no longer waits")
 			}
 		})
@@ -212,7 +211,7 @@ func TestEngineSwitchOfACodexSession(t *testing.T) {
 		t.Fatalf("another Codex launcher: %v", err)
 	}
 	mustNoErr(t, pickFor(t, n, sidB, map[string]any{"launcher": "claude", "from": "codex"}))
-	if ps := n.pendingSwitch(sidB); ps == nil || ps.Agent != "claude" || ps.Launcher != "claude" {
+	if ps := n.switching().Pending(sidB); ps == nil || ps.Agent != "claude" || ps.Launcher != "claude" {
 		t.Fatalf("pending switch = %+v", ps)
 	}
 }
@@ -237,7 +236,7 @@ func pickFor(t *testing.T, n *Node, id string, params map[string]any) error {
 func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	agent := claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")
-	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-1@m1/" + sidA, personaTabToken: sidA}
+	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-1@m1/" + sidA, reclaim.TabToken: sidA}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agent}, nil))
 	title := rowOf(t, n, sidA).Title
 	mustNoErr(t, pick(t, n, map[string]any{"launcher": "cx", "model": "gpt-6", "effort": "max"}))
@@ -285,7 +284,7 @@ func TestEngineSwitchToCodexOnTheUsersNextMessage(t *testing.T) {
 	if !ok || len(row.EngineHistory()) != 1 || row.EngineHistory()[0].SessionID != sidA || row.Title != title {
 		t.Fatalf("the conversation's row = %+v (history %+v, listed %v), want title %q", row, row.EngineHistory(), ok, title)
 	}
-	if n.switches().inFlight(sidA) || n.pendingSwitch(sidA) != nil {
+	if n.books().Switches().InFlight(sidA) || n.switching().Pending(sidA) != nil {
 		t.Error("the switch is left under way or pending")
 	}
 }
@@ -297,13 +296,13 @@ func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, _, cwd, until := codexSwitchNode(t)
 	// Persona joined the Codex thread on its app-server: it does not join it again once the conversation moved on.
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
-	n.codices.mu.Lock()
-	n.codices.config.Joined = map[string]string{sidB: "daemon"}
-	n.codices.mu.Unlock()
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
+
+	n.codexPool.Configure(proto.CodexConfig{Joined: map[string]string{sidB: "daemon"}})
+
 	listSessions(t, n)
 	f.reset()
 	n.state.QueueLauncher(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
@@ -334,9 +333,9 @@ func TestEngineSwitchBackResumesTheEarlierSession(t *testing.T) {
 	if b, _ := recordtest.Get(n.state, sidB); b.EngineHistory != nil || b.PendingSwitch != nil {
 		t.Errorf("the Codex thread's record = %+v", b)
 	}
-	n.codices.mu.Lock()
-	_, rejoins := n.codices.config.Joined[sidB]
-	n.codices.mu.Unlock()
+
+	_, rejoins := n.codexPool.Inventory().Joined[sidB]
+
 	if rejoins {
 		t.Error("the Codex thread the conversation moved on from is still joined again on a reconnect")
 	}
@@ -396,7 +395,7 @@ func TestEngineSwitchFailureRollsBack(t *testing.T) {
 	codexComesUp(t, f, home, "w1:p1", false)
 	claudeComesUp(t, f, cwd, func(typed string) bool { return strings.Contains(typed, "--resume "+sidA) })
 	err := tell(t, n, "hello", true)
-	if code, data := refusalOf(t, err); code != proto.CodeSwitchFailed || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != proto.CodeSwitchFailed || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("refused with %q (%v)", code, err)
 	}
 	if got := f.trace("tab.close", "pane.close"); len(got) != 0 {
@@ -412,7 +411,7 @@ func TestEngineSwitchFailureRollsBack(t *testing.T) {
 	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "claude" || st.PendingSwitch != nil || st.EngineHistory != nil {
 		t.Errorf("record after the failed switch = %+v", st)
 	}
-	if n.pendingSwitch(sidA) != nil || n.switches().inFlight(sidA) {
+	if n.switching().Pending(sidA) != nil || n.books().Switches().InFlight(sidA) {
 		t.Error("the failed switch still waits, or is left under way")
 	}
 }
@@ -430,7 +429,7 @@ func TestEngineSwitchWaitsWhileBusy(t *testing.T) {
 	if got := promptsTo(f); len(got) != 1 || got[0] != "hello" {
 		t.Errorf("the message did not go to the agent: %q", got)
 	}
-	if ps := n.pendingSwitch(sidA); ps == nil || ps.Agent != "codex" {
+	if ps := n.switching().Pending(sidA); ps == nil || ps.Agent != "codex" {
 		t.Errorf("the switch no longer waits: %+v", ps)
 	}
 
@@ -439,13 +438,13 @@ func TestEngineSwitchWaitsWhileBusy(t *testing.T) {
 	f.reset()
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "look", "apply_switch": true,
 		"images": []any{map[string]any{"mime": "image/png", "data": "aGk="}}})
-	if code, data := refusalOf(t, err); code != proto.CodeSwitchUnsupported || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != proto.CodeSwitchUnsupported || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("a message with photos: %q (%v)", code, err)
 	}
 	if got := drove(f); len(got) != 0 {
 		t.Errorf("drove the terminal: %q", got)
 	}
-	if n.pendingSwitch(sidA) == nil {
+	if n.switching().Pending(sidA) == nil {
 		t.Error("the switch no longer waits")
 	}
 }
@@ -476,56 +475,19 @@ func TestCodexStartRunsInItsDirectory(t *testing.T) {
 	}
 }
 
-// A switch to the other engine whose connection went away hands on the record of the session it started too (its
-// last stretch names the switch's session), as it does its own session's; any other record is not a switch's.
-func TestSwitchShareKeepsTheRecordOfTheSessionAnEngineSwitchStarts(t *testing.T) {
-	old, _ := testNode(t)
-	share := old.switches()
-	share.begin(sidA, proto.Session{SessionID: sidA, Starting: true})
-	defer share.end(sidA)
-	started := recordtest.Row{Launcher: "cx", Cwd: "/w", EngineHistory: []proto.EngineLeg{{SessionID: sidA, Agent: "claude", Until: time.Now()}}}
-	if !share.keep(old, recordtest.Saved(switchedThread, started)) {
-		t.Fatal("the started session's record was not kept")
-	}
-	if share.keep(old, recordtest.Saved(sidC, recordtest.Row{Launcher: "claude", Cwd: "/w"})) {
-		t.Error("another session's record was kept")
-	}
-	next, _ := testNode(t)
-	next.share.Store(share)
-	share.receive(next)
-	if st, ok := recordtest.Get(next.state, switchedThread); !ok || len(st.EngineHistory) != 1 || st.EngineHistory[0].SessionID != sidA {
-		t.Fatalf("the next Node has %+v (%v)", st, ok)
-	}
-}
-
 // A switch under way is listed as one until it ends, however long before its message it was picked: its row and the
-// session's own still show it past switchMaxAge while the other engine starts, or while the thread of a Codex it started
-// is looked for late (watchLateCodex; a row of its own when nothing else lists the session), and neither a launcher of
-// the same engine picked since nor a later look that ended hides it. The thread's record and the stretch's own (an
-// Antigravity pane's conversation, as carryOutEngine names it) are kept for the next connection's Node (#33523).
+// session's own still show it past switchflow.MaxAge while the other engine starts. One looked for late, and the records
+// kept for the next connection, are switchflow's own (TestASwitchUnderWayKeepsItsRecords).
 func TestASwitchUnderWayIsListedPastItsAge(t *testing.T) {
-	ps := proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now().Add(-switchMaxAge - time.Second)}
-	for _, late := range []bool{false, true} {
-		n, _ := testNode(t)
-		row, leg := proto.Session{SessionID: sidA, Starting: !late, SessionPending: &proto.SessionPending{PendingSwitch: &ps}}, "agy-c1"
-		if late {
-			defer n.switches().looking(row, leg)()
-			n.switches().looking(row, sidA)()
-			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", PendingSwitch: &proto.PendingSwitch{Launcher: "claude-b", At: time.Now()}})
-		} else if n.putPendingSwitch(sidA, &ps); n.switches().begin(sidA, row) {
-			defer n.switches().end(sidA)
-			n.switches().carrying(sidA, leg)
-		}
-		listed := slices.DeleteFunc(n.sessionList(t.Context(), false), func(s proto.Session) bool { return s.SessionID != sidA })
-		for _, s := range append(listed, proto.Session{SessionID: sidA}) {
-			if n.decorateIn(&s, nil); len(listed) != 1 || s.PendingSwitchValue() == nil || s.PendingSwitchValue().Agent != "codex" {
-				t.Errorf("a switch under way (late %v) past switchMaxAge is not listed (%d rows): %+v", late, len(listed), s.SessionPending)
-			}
-		}
-		for id, v := range map[string]recordtest.Row{switchedThread: {EngineHistory: []proto.EngineLeg{{SessionID: leg, Agent: "agy"}}}, leg: {}} {
-			if !n.switches().keep(n, recordtest.Saved(id, v)) {
-				t.Errorf("the record of %s, of a switch (late %v), is not kept", id, late)
-			}
+	ps := proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now().Add(-switchflow.MaxAge - time.Second)}
+	n, _ := testNode(t)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", PendingSwitch: &ps})
+	release, _ := n.switching().Occupy(sidA, proto.Session{SessionID: sidA, Starting: true, SessionPending: &proto.SessionPending{PendingSwitch: &ps}})
+	defer release()
+	listed := slices.DeleteFunc(n.sessionList(t.Context(), false), func(s proto.Session) bool { return s.SessionID != sidA })
+	for _, s := range append(listed, proto.Session{SessionID: sidA}) {
+		if n.decorateIn(&s, nil); len(listed) != 1 || s.PendingSwitchValue() == nil || s.PendingSwitchValue().Agent != "codex" {
+			t.Errorf("a switch under way past switchflow.MaxAge is not listed (%d rows): %+v", len(listed), s.SessionPending)
 		}
 	}
 }
@@ -535,13 +497,13 @@ func TestASwitchUnderWayIsListedPastItsAge(t *testing.T) {
 func TestLauncherDefaultModelSkipsThePlaceholder(t *testing.T) {
 	n, _ := testNode(t)
 	shellLaunchersOf(t, proto.Launcher{Name: "codex", Model: "默认", Agent: "codex"}, proto.Launcher{Name: "cx", Model: "gpt-6", Agent: "codex"}) // i18n-ignore: the node's own placeholder
-	if got := n.launcherDefaultModel("codex"); got != "" {
+	if got := (switchSessions{n}).LauncherModel("codex"); got != "" {
 		t.Errorf("the placeholder came back as a model: %q", got)
 	}
-	if got := n.launcherDefaultModel("cx"); got != "gpt-6" {
+	if got := (switchSessions{n}).LauncherModel("cx"); got != "gpt-6" {
 		t.Errorf("cx's own model = %q, want gpt-6", got)
 	}
-	if got := n.launcherDefaultModel("missing"); got != "" {
+	if got := (switchSessions{n}).LauncherModel("missing"); got != "" {
 		t.Errorf("a launcher not in the list named %q", got)
 	}
 }
@@ -595,6 +557,11 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 		t.Run(map[bool]string{false: "clearsTheOldSession", true: "keepsAReusedSession"}[reused], func(t *testing.T) {
 			withShortCodexWaits(t, time.Second, 20*time.Second)
 			n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
+			boundary := &proto.BoundaryConstraints{NoGitPushMerge: true, WritableRoots: []string{cwd}}
+			recordtest.Edit(n.state, sidA, func(v *recordtest.Row) bool {
+				v.AppMode, v.BoundaryConstraints = proto.ModeBypass, boundary
+				return true
+			})
 			n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
 			f.reset()
 			quitsToShell(f, cwd)
@@ -603,7 +570,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 			claudeComesUp(t, f, cwd, func(string) bool { return true }) // a rollback would bring the claude back
 			token := bindReadonlyReport(t, n, "w1:p1", sidA)
 			err := tell(t, n, "hello", true)
-			if code, data := refusalOf(t, err); code != "" || data["delivered"] != deliveredUnknown {
+			if code, data := refusalOf(t, err); code != "" || data["delivered"] != sessionexec.DeliveredUnknown {
 				t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 			}
 			starts := typedStarts(f, "w1:p1")
@@ -617,11 +584,11 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 			if got := promptsTo(f); len(got) != 0 {
 				t.Errorf("the message was typed: %q", got)
 			}
-			if n.pendingSwitch(sidA) != nil || n.switches().inFlight(sidA) {
+			if n.switching().Pending(sidA) != nil || n.books().Switches().InFlight(sidA) {
 				t.Error("the switch still waits, or is left under way")
 			}
 			bound, guarded := n.panes.View().Session("w1:p1"), n.panes.View().Starting("w1:p1")
-			if st, _ := recordtest.Get(n.state, sidA); bound == sidA || st.Pane == "w1:p1" || !guarded || n.readonlyReports.Make().Has(token) {
+			if st, _ := recordtest.Get(n.state, sidA); bound == sidA || st.Pane == "w1:p1" || !guarded || n.reportGrants.Make().Has(token) {
 				t.Fatalf("the pane is still the old session's (bound %q, record %q) or open to a guess (%v)", bound, st.Pane, guarded)
 			}
 			row := proto.Session{SessionID: sidA} // listed as switching while the thread is looked for: it may yet make a session (#33523)
@@ -630,7 +597,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 			}
 			var kept []proto.EngineLeg
 			if reused {
-				waitWithin(t, 5*time.Second, "the late look to start", func() bool { return n.switches().lateOf(sidA) != nil })
+				waitWithin(t, 5*time.Second, "the late look to start", func() bool { return n.books().Switches().Late(sidA) != nil })
 				kept = []proto.EngineLeg{{SessionID: sidC, Agent: "claude", Until: time.Now().Add(-time.Minute).UTC()}}
 				n.state.TransferEngineHistory(sidA, kept) // the user took sidA up again; a newer switch is picked
 				n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
@@ -646,6 +613,10 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 				st, ok := recordtest.Get(n.state, switchedThread)
 				return ok && len(st.EngineHistory) == 1 && st.EngineHistory[0].SessionID == sidA && st.Pane == "w1:p1"
 			})
+			// It has no record of a start: Codex says the mode, the session left the boundary.
+			if st, _ := recordtest.Get(n.state, switchedThread); st.AppMode != proto.ModeBypass || !st.BoundaryConstraints.Equal(boundary) {
+				t.Errorf("the late thread has mode %q, boundary %+v", st.AppMode, st.BoundaryConstraints)
+			}
 			old, _ := recordtest.Get(n.state, sidA)
 			if reused {
 				if !proto.SameEngineHistory(old.EngineHistory, kept) || old.PendingSwitch == nil {
@@ -654,7 +625,7 @@ func TestEngineSwitchStopsWhenTheStartMayHaveTheMessage(t *testing.T) {
 			} else if old.EngineHistory != nil {
 				t.Errorf("the old session still carries the history: %+v", old.EngineHistory)
 			}
-			waitWithin(t, 15*time.Second, "the late look to end", func() bool { return n.switches().lateOf(sidA) == nil })
+			waitWithin(t, 15*time.Second, "the late look to end", func() bool { return n.books().Switches().Late(sidA) == nil })
 		})
 	}
 }
@@ -671,7 +642,7 @@ func TestLateLookEndingLeavesTheNextStartItsPane(t *testing.T) {
 	quitsToShell(f, cwd)
 	codexReadsAndRuns(f)
 	f.setScreen("w1:p1", codexStartError+" agent sandbox: codex-start not wrapped (off)\n")
-	if err := tell(t, n, "hello", true); err == nil || n.switches().lateOf(sidA) == nil {
+	if err := tell(t, n, "hello", true); err == nil || n.books().Switches().Late(sidA) == nil {
 		t.Fatalf("no late thread is looked for: %v", err)
 	}
 	f.setScreen("w1:p1", cxLoading)
@@ -695,7 +666,7 @@ func TestLateLookEndingLeavesTheNextStartItsPane(t *testing.T) {
 		started <- str(res["session_id"])
 	}()
 	<-typed
-	waitWithin(t, 15*time.Second, "the late look to end", func() bool { return n.switches().lateOf(sidA) == nil })
+	waitWithin(t, 15*time.Second, "the late look to end", func() bool { return n.books().Switches().Late(sidA) == nil })
 	for _, x := range listSessions(t, n) {
 		if x.PaneID == "w1:p1" {
 			t.Errorf("while the start waits for its box, its Codex is listed as %s", x.SessionID)
@@ -722,7 +693,7 @@ func TestEngineSwitchStopsWhenTheFirstPromptIsUnconfirmed(t *testing.T) {
 	claudeComesUp(t, f, cwd, func(string) bool { return true })
 	f.handle("agent.prompt", func(map[string]any) any { return herdrFail{Code: "server_error", Message: "the connection went away"} })
 	err := tellTo(t, n, sidB, "and now?")
-	if code, data := refusalOf(t, err); code != "" || data["delivered"] != deliveredUnknown {
+	if code, data := refusalOf(t, err); code != "" || data["delivered"] != sessionexec.DeliveredUnknown {
 		t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 	}
 	if starts := typedStarts(f, "w1:p1"); len(starts) != 1 || !strings.Contains(starts[0], "--resume "+sidA) {
@@ -837,7 +808,7 @@ func TestEngineSwitchLeavesAnEarlierSessionBeingResumed(t *testing.T) {
 	n.state.QueueLauncher(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
 	claudeComesUp(t, f, cwd, func(string) bool { return true })
-	done, ok := n.switches().resuming(sidA) // a Resume of it, between its wait and its start
+	done, ok := n.books().Switches().Resuming(sidA) // a Resume of it, between its wait and its start
 	if !ok {
 		t.Fatal("no Resume could be registered")
 	}
@@ -925,10 +896,10 @@ func engineSwitchToAnUnrecordedCodexThread(t *testing.T, taken bool) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	until := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
 	writeThread(t, home, thread, cwd, "earlier, in Codex")
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.state.TransferEngineHistory(sidA, []proto.EngineLeg{{SessionID: thread, Agent: "codex", Until: until}})
 	listSessions(t, n)
 	n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
@@ -943,7 +914,7 @@ func engineSwitchToAnUnrecordedCodexThread(t *testing.T, taken bool) {
 		})
 	}
 	err := tell(t, n, "hello", true)
-	if code, data := refusalOf(t, err); code != "" || data["delivered"] != deliveredUnknown {
+	if code, data := refusalOf(t, err); code != "" || data["delivered"] != sessionexec.DeliveredUnknown {
 		t.Fatalf("answered %q %v (%v), want delivered unknown", code, data, err)
 	}
 	if got := files(); taken {
@@ -1069,8 +1040,8 @@ func TestEngineSwitchHandoffGoesInOnceWithTheHeldFirstMessage(t *testing.T) {
 		t.Fatalf("the held first message was typed %d times: %q", len(got), got)
 	}
 	checkHandoffBlock(t, got[0], "codex", "claude", "", true, "and now?")
-	if p, ok := n.lostFirst.get(sidA); ok {
-		t.Errorf("still marked lost: %s", p.why)
+	if p, ok := n.lostFirst.Get(sidA); ok {
+		t.Errorf("still marked lost: %s", p.Reason())
 	}
 	// The next message goes without the handoff: the session has it already.
 	listSessions(t, n)
@@ -1116,7 +1087,7 @@ func TestEngineSwitchKeepsTheHandoffUntilTheMessageIsIn(t *testing.T) {
 	teach := screenFixture(t, "claude-2.1.318-teach-auto-mode-184.txt")
 	guidePane(t, f, home, cwd, func(int) string { return teach })
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "go on"})
-	if _, data := refusalOf(t, err); data["delivered"] != deliveredUnknown {
+	if _, data := refusalOf(t, err); data["delivered"] != sessionexec.DeliveredUnknown {
 		t.Fatalf("answered %v", err)
 	}
 	if st, _ := recordtest.Get(n.state, sidA); st.PendingHandoff == nil {
@@ -1222,7 +1193,7 @@ func TestEngineSwitchFallsBackWhenCodexStartFailedLate(t *testing.T) {
 	})
 	claudeComesUp(t, f, cwd, func(typed string) bool { return strings.Contains(typed, "--resume "+sidA) })
 	err := tell(t, n, "hello", true)
-	if code, data := refusalOf(t, err); code != proto.CodeSwitchFailed || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != proto.CodeSwitchFailed || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("answered %q %v (%v), want switch_failed", code, data, err)
 	}
 }
@@ -1254,7 +1225,7 @@ func TestCodexStartClaimWaitsForABusyFile(t *testing.T) {
 // The user's Resume of an id that is no session's waits for nothing, even with a switch's flight under that name.
 func TestResumeTurnOfAnInvalidID(t *testing.T) {
 	n, _ := testNode(t)
-	n.switches().begin("not a session", proto.Session{})
+	n.switching().Occupy("not a session", proto.Session{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -1264,25 +1235,6 @@ func TestResumeTurnOfAnInvalidID(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Resume of an invalid id did not return")
-	}
-}
-
-// A late Codex thread leaves the session switched away from as it is when the user took that one up again meanwhile
-// (a switch picked for it since).
-func TestTookUpAgain(t *testing.T) {
-	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	left := time.Now().Add(-time.Minute)
-	n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
-	if !n.tookUpAgain(sidA, left) {
-		t.Error("a session that runs, with a switch picked since, counts as not taken up")
-	}
-	deleteLiveAgent(n, sidA)
-	if !n.tookUpAgain(sidA, left) {
-		t.Error("a switch picked since does not count")
-	}
-	n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: left.Add(-time.Hour)})
-	if n.tookUpAgain(sidA, left) {
-		t.Error("a switch picked before the session was left counts")
 	}
 }
 
@@ -1334,7 +1286,7 @@ func TestEngineSwitchToCodexAcceptsMinimalAndUltraEffort(t *testing.T) {
 		if err := pickFor(t, n, sidA, map[string]any{"launcher": "cx", "effort": level}); err != nil {
 			t.Fatalf("switch to Codex with effort %q: %v", level, err)
 		}
-		ps := n.pendingSwitch(sidA)
+		ps := n.switching().Pending(sidA)
 		if ps == nil || ps.Agent != "codex" || ps.Launcher != "cx" || ps.Effort != level {
 			t.Fatalf("pending switch for effort %q = %+v", level, ps)
 		}
@@ -1400,16 +1352,23 @@ func TestEngineSwitchToClaudePreservesBypassAndClampsReadonly(t *testing.T) {
 			t.Fatalf("redline: read-only Claude state = %+v, want AppMode=%q DispatchReadonly=true", st, proto.ModePlan)
 		}
 	})
+}
 
-	t.Run("engine_switched_to_codex_keeps_bypass_app_mode", func(t *testing.T) {
-		n, _, _, cwd, _ := codexSwitchNode(t)
-		const freshCodex = "01a19a00-0000-7000-8000-00000000c0df"
-		c := &engineCarry{id: sidA, prev: recordtest.View(t, sidA, recordtest.Row{BoundaryConstraints: &proto.BoundaryConstraints{NoGitPushMerge: true, WritableRoots: []string{cwd}}}),
-			ps: proto.PendingSwitch{Launcher: "cx", Agent: "codex"}, mode: proto.ModeBypass,
-			plan: &enginePlan{from: "claude", to: "codex", cwd: cwd, a: host.Agent{PaneID: "w1:p1", Cwd: cwd}, target: codexCLI{plainCLI: plainCLI{n}}}}
-		n.engineSwitchedTo(context.Background(), c, freshCodex, false)
-		if st, _ := recordtest.Get(n.state, freshCodex); st.AppMode != proto.ModeBypass || !st.BoundaryConstraints.Equal(c.prev.BoundaryConstraints()) {
-			t.Fatalf("codex state after bypass switch = %+v, want AppMode=%q BoundaryConstraints=%+v", st, proto.ModeBypass, c.prev.BoundaryConstraints())
+// A fresh thread of the real Codex keeps the mode the switch starts it in and the boundaries of the session it continues.
+func TestEngineSwitchToAFreshCodexKeepsModeAndBoundary(t *testing.T) {
+	for readonly, want := range map[bool]string{false: proto.ModeBypass, true: proto.ModePlan} {
+		n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
+		boundary := &proto.BoundaryConstraints{NoGitPushMerge: true, WritableRoots: []string{cwd}}
+		recordtest.Edit(n.state, sidA, func(v *recordtest.Row) bool {
+			v.AppMode, v.DispatchReadonly, v.BoundaryConstraints = proto.ModeBypass, readonly, boundary
+			return true
+		})
+		n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "cx", Agent: "codex", At: time.Now()})
+		quitsToShell(f, cwd)
+		codexComesUp(t, f, home, "w1:p1", true)
+		mustNoErr(t, tellTo(t, n, sidA, "go on"))
+		if st, _ := recordtest.Get(n.state, switchedThread); st.AppMode != want || st.DispatchReadonly != readonly || !st.BoundaryConstraints.Equal(boundary) {
+			t.Errorf("read-only %v: the new thread has mode %q, read-only %v, boundary %+v", readonly, st.AppMode, st.DispatchReadonly, st.BoundaryConstraints)
 		}
-	})
+	}
 }

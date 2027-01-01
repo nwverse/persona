@@ -183,6 +183,8 @@ type exitTraceCacheKey struct {
 type carrierSnapshots struct {
 	ov         *overview.State
 	led        *ledger.State
+	pt         *portrait.Portrait
+	ptReady    bool
 	stances    []entry.StanceExportView
 	stancesGen uint64
 }
@@ -604,6 +606,7 @@ func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (a
 	if p.Limit < 1 || p.Limit > memsrc.MaxLimit || len(p.After) > memsrc.MaxAfter {
 		return nil, &ext.Error{Code: "invalid", Message: fmt.Sprintf("limit is 1 to %d, after at most %d bytes", memsrc.MaxLimit, memsrc.MaxAfter)}
 	}
+	a.observeHubSpaceDomain(p.Space, p.Domain, strings.TrimSpace(p.Query) == "")
 	res, _, err := a.memoryPageCtx(ctx, p)
 	if errors.Is(err, memsrc.ErrBadAfter) {
 		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
@@ -820,9 +823,14 @@ func (a *app) captureCarrierSnapshots() carrierSnapshots {
 	if a.c != nil {
 		stances, stancesGen = a.c.StancesSnapshot()
 	}
+	a.portraitMu.RLock()
+	pt, ptReady := a.portraitSnap, a.portraitSnap != nil || a.portraitHasFP
+	a.portraitMu.RUnlock()
 	return carrierSnapshots{
 		ov:         ov,
 		led:        a.ledgerSnapshot(),
+		pt:         pt,
+		ptReady:    ptReady,
 		stances:    stances,
 		stancesGen: stancesGen,
 	}
@@ -920,7 +928,7 @@ func (a *app) buildExtrasKeyWithSnapshots(st *store.State, includeAllLedger bool
 		ledTombLen = len(led.RejectedLineages)
 		ledUpdated = led.UpdatedAt
 	}
-	pt := a.portraitLoadedSnapshot()
+	pt := snaps.pt
 	ptGen := ""
 	ptBasis := ""
 	ptTombLen := 0
@@ -1567,6 +1575,7 @@ func (a *app) exitTracesOnEffective(eff *store.State) ([]memsrc.Candidate, []ent
 		}
 		compileOpts := newResidentCompileOptions(asOfDay, allocMode, claimsIn)
 		compileOpts.ActiveSources = activeSources
+		compileOpts.SpaceDomains = a.hubSpaceDomainsSnapshot()
 		if isApp {
 			compileOpts.WireApplicabilityActive = wireActive
 			if wireActive && wireFoldOpts != nil {
@@ -1668,8 +1677,9 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 		extrasGen = a.memCache.memExtrasGen
 	}
 	a.memCacheMu.RUnlock()
+	selfCardWant := a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != ""
 	var selfCard *memsrc.SelfCardSurface
-	if a.selfcardAtlasEnabled() && a.c != nil && a.c.St != nil && strings.TrimSpace(a.c.St.Dir) != "" {
+	if selfCardWant {
 		surface, err := a.frozenSelfCardSurfaceWithSnapshots(eff, asOfDay, extras, memGen, claimsIn, active, snaps)
 		if err != nil {
 			log.Printf("enkeep-memory: selfcard_atlas surface build failed; serving the standard standing set: %v", err)
@@ -1678,12 +1688,16 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 		}
 	}
 	cleanup()
+	standingReady := snaps.led != nil &&
+		(snaps.ov != nil || a.overviewStandingMode() == curate.OverviewStandingSingle) &&
+		snaps.ptReady && !claimsIn.CorrectionsUnreadable && (!selfCardWant || selfCard != nil)
 	wp := memsrc.Params{
 		Contribution: memorySourceID, AsOfDay: asOfDay, StandingProfile: profileName,
 		ResidentBytes: room, ExtrasGen: extrasGen, UnifiedLine: unified, Views: memsrc.NewViewSet(),
-		SelfCardSurface: selfCard,
-		ActiveSources:   snap.RetiredSources, WireApplicability: active,
+		SelfCardSurface: selfCard, StandingReady: standingReady,
+		ActiveSources: snap.RetiredSources, WireApplicability: active,
 		WireHubReincluded: reincluded, ExitQuarantine: a.currentExitQuarantine(),
+		SpaceDomains: a.hubSpaceDomainsSnapshot(),
 	}
 	if active {
 		wp.WirePlaceIndex = a.wirePlaceIndexSnapshot()
@@ -1778,6 +1792,9 @@ func (a *app) servedParams(s *servedInputs, req memsrc.Params, claimsIn sharedCl
 	}
 	if req.ExitQuarantine != nil {
 		p.ExitQuarantine = req.ExitQuarantine
+	}
+	if req.SpaceDomains != nil {
+		p.SpaceDomains = req.SpaceDomains
 	}
 	if len(req.WireBase.KnownProjects) > 0 || len(req.WireBase.MainSpaceNames) > 0 || len(req.WireBase.TodoClosed) > 0 {
 		p.WireBase = req.WireBase

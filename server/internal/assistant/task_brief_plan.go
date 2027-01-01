@@ -20,8 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
-	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly, modelLed)
+func briefRequiredForPolicy(t *PlanTask) (string, error) {
+	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly)
 }
 
 func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Time, bool) {
@@ -179,7 +179,7 @@ func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conver
 	}
 	return taskapp.AllowReadonlyContinuation(s.autonomousCaller(ctx, machine, conversation).Allowed() && !s.sessionSpacePolicyBlocked(ctx, machine, conversation),
 		pred.agent.MachineID == t.Machine, s.planSupervisorOrchestrates(ctx, machine, conversation, []PlanTask{*t}), todobook.TodoHasActiveAgent(todo),
-		func() (proto.Session, bool, bool, error) { return s.todoAgentStopPresenceRow(ctx, pred.agent) }, func() bool { return s.trustedInternalCaller(ctx, machine, conversation) })
+		func() (proto.Session, bool, bool, error) { return s.todoAgentStopPresenceRow(ctx, pred.agent, false) }, func() bool { return s.trustedInternalCaller(ctx, machine, conversation) })
 }
 
 // planBriefs gives each task of a plan from conversation (on machine) its brief as it will be kept, for the card to
@@ -241,7 +241,7 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			origin = &o
 		}
 		rec := *origin
-		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok {
+		if current, ok := s.tbriefs.CommittedOfTodo(s, t.ReuseTodo); ok && !t.manualReview {
 			if contract.ChangesFrom(current) != (briefs.TaskContract{}) {
 				reused, _ := s.todoNow(t.ReuseTodo)
 				return dispatchmatch.ContinuationContractError(i+1, t.ReuseTodo, false, reused.ClosedForGood())

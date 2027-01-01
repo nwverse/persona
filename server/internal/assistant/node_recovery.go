@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
@@ -377,9 +378,9 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 				if t.DoneAt == nil {
 					detail := fmt.Sprintf("%s; taken over by %s; old Agent released and leftover waits/gates withdrawn",
 						recoveryEventHeader(ev, outageMin), cov.by)
-					s.signal(superviseSignal{
+					s.signal(supervisequeue.Signal{
 						Todo:    t.ID,
-						Kind:    sigRecovered,
+						Kind:    supervisequeue.SigRecovered,
 						Key:     baseKey + ":covered",
 						Machine: plan.onNode[0].agent.MachineID,
 						Session: plan.onNode[0].agent.SessionID,
@@ -397,9 +398,9 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 				res.Conflicts++
 				detail := fmt.Sprintf("%s; diverging progress conflict (old Agent kept frozen, supervisor decision required): %s",
 					recoveryEventHeader(ev, outageMin), cov.detail)
-				s.signal(superviseSignal{
+				s.signal(supervisequeue.Signal{
 					Todo:    t.ID,
-					Kind:    sigRecovered,
+					Kind:    supervisequeue.SigRecovered,
 					Key:     baseKey + ":conflict",
 					Machine: plan.onNode[0].agent.MachineID,
 					Session: plan.onNode[0].agent.SessionID,
@@ -473,11 +474,11 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			continue
 		}
 		detail, rebootCut := report.Detail(recoveryEventHeader(ev, outageMin))
-		kind := sigRecovered
+		kind := supervisequeue.SigRecovered
 		if allGone && !rebootCut {
-			kind = sigOrphaned
+			kind = supervisequeue.SigOrphaned
 		}
-		sig := superviseSignal{
+		sig := supervisequeue.Signal{
 			Todo:    t.ID,
 			Kind:    kind,
 			Key:     baseKey,
@@ -486,7 +487,7 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			Minutes: outageMin,
 			Detail:  detail,
 		}
-		if kind == sigOrphaned {
+		if kind == supervisequeue.SigOrphaned {
 			sig.Orphan = orphanReason
 		}
 		s.signal(sig)

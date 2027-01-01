@@ -122,18 +122,23 @@ type minimalAdminStore struct {
 func (m *minimalAdminStore) AdminPasswordHash(ctx context.Context) (string, error) {
 	return m.inner.AdminPasswordHash(ctx)
 }
+
 func (m *minimalAdminStore) SetAdminPassword(ctx context.Context, hash string, ifUnset bool) (bool, error) {
 	return m.inner.SetAdminPassword(ctx, hash, ifUnset)
 }
+
 func (m *minimalAdminStore) SetAdminPasswordSignOut(ctx context.Context, hash, keep string) error {
 	return m.inner.SetAdminPasswordSignOut(ctx, hash, keep)
 }
+
 func (m *minimalAdminStore) CreateAdminSession(ctx context.Context, s db.AdminSession) error {
 	return m.inner.CreateAdminSession(ctx, s)
 }
+
 func (m *minimalAdminStore) AdminSessionByHash(ctx context.Context, hash string) (*db.AdminSession, error) {
 	return m.inner.AdminSessionByHash(ctx, hash)
 }
+
 func (m *minimalAdminStore) DeleteAdminSession(ctx context.Context, hash string) error {
 	return m.inner.DeleteAdminSession(ctx, hash)
 }
@@ -167,12 +172,12 @@ func (t *txOnlyAdminStore) Transaction(_ context.Context, fn func(pgx.Tx) error)
 func newRenewalTestAdmin(t *testing.T, sessionHours int, store AdminStore, clock func() time.Time) *Admin {
 	t.Helper()
 	return New(Deps{
-		Now:        clock,
-		HubName:    func() string { return "Test Hub" },
-		Version:    func() string { return "test" },
-		File:       func() AdminConfig { return AdminConfig{Access: AccessLAN, SessionHours: sessionHours} },
-		Security:   func() SecurityView { return SecurityView{} },
-		Scope:      func() AdminScope { return AdminScope{Access: AccessAny} },
+		Now:      clock,
+		HubName:  func() string { return "Test Hub" },
+		Version:  func() string { return "test" },
+		File:     AdminConfig{Access: AccessAny, SessionHours: sessionHours},
+		Security: func() SecurityView { return SecurityView{} },
+
 		AdminStore: func() (AdminStore, bool) { return store, true },
 		Logf:       func(string, ...any) {},
 	})

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,7 +51,7 @@ func TestParkWaitReadingAcrossTurns(t *testing.T) {
 	}
 	current = todoNow(s, todo.ID)
 	agent := current.Agents[0]
-	if _, err := s.reportNow(t.Context(), current, agent.MachineID, agent.SessionID, upReportProgress, "Produced a new result", []string{"https://example.com/output/1"}, 0, 0, time.Now(), true); err != nil {
+	if _, err := s.reportNow(t.Context(), current, agent.MachineID, agent.SessionID, supervisequeue.UpReportProgress, "Produced a new result", []string{"https://example.com/output/1"}, 0, 0, time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reviewErr(s, todo.ID, args); err != nil {

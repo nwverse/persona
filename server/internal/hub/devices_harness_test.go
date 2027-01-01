@@ -158,7 +158,7 @@ func mirror(t *testing.T, h *Hub, id string) *Machine {
 	t.Helper()
 	var m *Machine
 	eventually(t, 10*time.Second, "the manager reports "+id, func() bool {
-		m = h.machineByID(id)
+		m = h.reg().MachineByID(id)
 		if m == nil {
 			return false
 		}

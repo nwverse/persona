@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -473,7 +474,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 			}
 			detail := s.outboundText(ctx, "unconfirmed_record", i18n.Args{"quote": e.Reply.Text,
 				"url": e.Reply.URL, "due": e.DueAt.Format(time.RFC3339)})
-			s.signal(superviseSignal{Todo: e.Reply.TodoID, Kind: sigReport, Report: upReportBlocked,
+			s.signal(supervisequeue.Signal{Todo: e.Reply.TodoID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 				Key: "promise:" + e.Reply.ID, At: e.DueAt, Detail: detail, Evidence: []string{e.Reply.URL}})
 			continue
 		}
@@ -506,7 +507,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 		}
 		detail := s.outboundText(ctx, "overdue", i18n.Args{"quote": e.Reply.Text, "url": e.Reply.URL,
 			"due": e.DueAt.Format(time.RFC3339)})
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigReport, Report: upReportBlocked, Key: "promise:" + e.Reply.ID,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: "promise:" + e.Reply.ID,
 			Detail: detail, Evidence: []string{e.Reply.URL}, At: e.DueAt})
 		if now.Before(e.DueAt.Add(outboundFollowPeriod)) || !e.OwnerAt.IsZero() {
 			continue
@@ -548,7 +549,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 		if err := s.putOutboundLocked(ctx, next); err != nil {
 			s.logf("outward commitment escalation receipt: %v", err)
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigDecide, Key: "promise-owner:" + e.Reply.ID, At: now, Detail: detail})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigDecide, Key: "promise-owner:" + e.Reply.ID, At: now, Detail: detail})
 	}
 }
 
@@ -603,7 +604,7 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 	return err
 }
 
-func (s *Service) outboundSignalHolds(ctx context.Context, g superviseSignal) bool {
+func (s *Service) outboundSignalHolds(ctx context.Context, g supervisequeue.Signal) bool {
 	b := &s.commitments
 	b.mu.Lock()
 	defer b.mu.Unlock()

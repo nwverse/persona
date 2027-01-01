@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -86,15 +87,15 @@ cat >/dev/null
 
 		const recID = "11111111-2222-4333-8444-555555555555"
 		const roomID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-		prepRaw, err := n.assistantGuestPrepare(json.RawMessage(fmt.Sprintf(
-			`{"dir":".persona/guest-meeting/%s","claude_md":"# meeting","kind":%q}`, recID, guestMeeting,
+		prepRaw, err := n.guestPaths(nil).Prepare(json.RawMessage(fmt.Sprintf(
+			`{"dir":".persona/guest-meeting/%s","claude_md":"# meeting","kind":%q}`, recID, sessionassistant.GuestMeeting,
 		)))
 		if err != nil {
 			t.Fatalf("assistantGuestPrepare: %v", err)
 		}
 		roomDir := prepRaw.(map[string]any)["cwd"].(string)
 
-		sendCtx := sessionassistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"meeting_lines", "meeting_earlier"}, guestMeeting, nil), roomID)
+		sendCtx := sessionassistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"meeting_lines", "meeting_earlier"}, sessionassistant.GuestMeeting, nil), roomID)
 		gotID, err := n.admitAssistant(sendCtx, assistantMessage{cwd: roomDir, launcher: launcher, text: "Meeting started"})
 		if setupWrapper {
 			if err == nil || !strings.Contains(err.Error(), "probe did not answer") {
@@ -179,7 +180,7 @@ cat >/dev/null
 		t.Cleanup(func() { _ = ln.Close() })
 		t.Setenv("NODE_TEST_LAUNCH", "1")
 
-		prepRaw, err := n.assistantGuestPrepare(json.RawMessage(`{"dir":".persona/guest","claude_md":"# guest"}`))
+		prepRaw, err := n.guestPaths(nil).Prepare(json.RawMessage(`{"dir":".persona/guest","claude_md":"# guest"}`))
 		if err != nil {
 			t.Fatalf("assistantGuestPrepare: %v", err)
 		}
@@ -216,7 +217,7 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 	n, _ := testNode(t)
 	n.home = home
 	n.dir = filepath.Dir(nodeclient.SocketPath())
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	n.setManaged([]proto.ManagedLauncher{
 		{Name: "gw", BaseURL: "https://gw.example.com", Model: "m1", APIKey: "sk-test-gw"},
 		{Name: "other-gw", BaseURL: "https://other.example.com", Model: "m1", APIKey: "sk-test-other"},
@@ -241,7 +242,7 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 		Launcher:  "gw",
 		Cwd:       roomDir,
 		Guest:     []string{"meeting_lines"},
-		GuestKind: guestMeeting,
+		GuestKind: sessionassistant.GuestMeeting,
 	})
 	selfProc := &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
 	p := testProc(agentexec.ProcessStart{ID: guestID, Agent: "claude", Launcher: "gw", Cwd: roomDir, Cmd: selfProc, Guest: true, PIDStart: assistantPIDStart(selfProc)}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
@@ -266,8 +267,8 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 
 	// Pre-start: requesting another managed launcher is refused and does not consume bootstrap.
 	otherOut := dialRaw(fmt.Sprintf(`{"kind":"launcher.env","name":"other-gw","launch_key":%q}`, key))
-	if otherOut["error"] != asideScriptRefusal || otherOut["env"] != nil {
-		t.Fatalf("other managed launcher during bootstrap = %v, want %q", otherOut, asideScriptRefusal)
+	if otherOut["error"] != hooks.ScriptRefusal || otherOut["env"] != nil {
+		t.Fatalf("other managed launcher during bootstrap = %v, want %q", otherOut, hooks.ScriptRefusal)
 	}
 
 	// Pre-start: missing/wrong launch key is refused by launchKeyRefusal and does not consume bootstrap.
@@ -285,8 +286,8 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 
 	// Pre-start second attempt: one-shot bootstrap already consumed -> refused.
 	secondOut := dialRaw(fmt.Sprintf(`{"kind":"launcher.env","name":"gw","launch_key":%q}`, key))
-	if secondOut["error"] != asideScriptRefusal || secondOut["env"] != nil {
-		t.Fatalf("second bootstrap launcher.env = %v, want %q", secondOut, asideScriptRefusal)
+	if secondOut["error"] != hooks.ScriptRefusal || secondOut["env"] != nil {
+		t.Fatalf("second bootstrap launcher.env = %v, want %q", secondOut, hooks.ScriptRefusal)
 	}
 
 	// Post-start (even with a fresh proc that never called launcher.env): refused once p.started() closed ready.
@@ -296,8 +297,8 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 	n.processes.Register(guestID, "", p2)
 	n.mu.Unlock()
 	postStartOut := dialRaw(fmt.Sprintf(`{"kind":"launcher.env","name":"gw","launch_key":%q}`, key))
-	if postStartOut["error"] != asideScriptRefusal || postStartOut["env"] != nil {
-		t.Fatalf("post-start launcher.env = %v, want %q", postStartOut, asideScriptRefusal)
+	if postStartOut["error"] != hooks.ScriptRefusal || postStartOut["env"] != nil {
+		t.Fatalf("post-start launcher.env = %v, want %q", postStartOut, hooks.ScriptRefusal)
 	}
 
 	// All other sensitive socket endpoints remain refused for a local Claude guest (pre-start included).
@@ -325,14 +326,14 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 		"bundle_update.prepare",
 	} {
 		out := dialRaw(fmt.Sprintf(`{"kind":%q,"launch_key":%q}`, kind, key))
-		if out["error"] != asideScriptRefusal {
-			t.Fatalf("%s from guest = %v, want error=%q", kind, out, asideScriptRefusal)
+		if out["error"] != hooks.ScriptRefusal {
+			t.Fatalf("%s from guest = %v, want error=%q", kind, out, hooks.ScriptRefusal)
 		}
 	}
 	netOut := dialRaw(`{"kind":"net.list"}`)
 	netErr, _ := netOut["error"].(map[string]any)
-	if netOut["ok"] != false || netErr["message"] != asideScriptRefusal {
-		t.Fatalf("net.list from guest = %v, want ok=false error.message=%q", netOut, asideScriptRefusal)
+	if netOut["ok"] != false || netErr["message"] != hooks.ScriptRefusal {
+		t.Fatalf("net.list from guest = %v, want ok=false error.message=%q", netOut, hooks.ScriptRefusal)
 	}
 
 	// Plain claude guest never gets launcher.env bootstrap even pre-start.
@@ -341,8 +342,8 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 	n.processes.Register(guestID, "", pPlain)
 	n.mu.Unlock()
 	plainOut := dialRaw(fmt.Sprintf(`{"kind":"launcher.env","name":"gw","launch_key":%q}`, key))
-	if plainOut["error"] != asideScriptRefusal || plainOut["env"] != nil {
-		t.Fatalf("launcher.env from plain claude guest = %v, want %q", plainOut, asideScriptRefusal)
+	if plainOut["error"] != hooks.ScriptRefusal || plainOut["env"] != nil {
+		t.Fatalf("launcher.env from plain claude guest = %v, want %q", plainOut, hooks.ScriptRefusal)
 	}
 
 	// Revoked guest is refused even pre-start before bootstrap was consumed.
@@ -350,16 +351,16 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register(guestID, "", pRev)
 	n.mu.Unlock()
-	n.state.RevokeGuest(guestID, guestMeeting, "")
+	n.state.RevokeGuest(guestID, sessionassistant.GuestMeeting, "")
 	revokedOut := dialRaw(fmt.Sprintf(`{"kind":"launcher.env","name":"gw","launch_key":%q}`, key))
-	if revokedOut["error"] != asideScriptRefusal || revokedOut["env"] != nil {
-		t.Fatalf("launcher.env from revoked guest = %v, want %q", revokedOut, asideScriptRefusal)
+	if revokedOut["error"] != hooks.ScriptRefusal || revokedOut["env"] != nil {
+		t.Fatalf("launcher.env from revoked guest = %v, want %q", revokedOut, hooks.ScriptRefusal)
 	}
 }
 
 // A read-only side chat (originAside) can use launcher.env (`personad launch`) and the net tunnel (`net.list`,
 // `net.dial`), plus read-only `decision.get`, while ask, notify, direction writes, decision raise/withdraw,
-// kb writes, and bundle updates remain refused with asideScriptRefusal.
+// kb writes, and bundle updates remain refused with hooks.ScriptRefusal.
 func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("POSIX Unix socket peer PID test")
@@ -445,9 +446,9 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		t.Fatalf("net.dial from side chat = %v (dialed=%v), want ok=true", dialOut, dialed)
 	}
 
-	// Read-only decision.get is not blocked by asideScriptRefusal.
+	// Read-only decision.get is not blocked by hooks.ScriptRefusal.
 	decGetOut := dialRaw(fmt.Sprintf(`{"kind":%q,"input":{"id":"dec-1"}}`, assistantwire.MethodDecisionGet))
-	if decGetOut["error"] == asideScriptRefusal {
+	if decGetOut["error"] == hooks.ScriptRefusal {
 		t.Fatalf("decision.get from side chat was refused as read-only: %v", decGetOut)
 	}
 
@@ -469,7 +470,7 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		"bundle_update.prepare",
 	} {
 		out := dialRaw(fmt.Sprintf(`{"kind":%q}`, kind))
-		if out["error"] == asideScriptRefusal {
+		if out["error"] == hooks.ScriptRefusal {
 			t.Fatalf("%s from side chat retained the obsolete refusal: %v", kind, out)
 		}
 	}

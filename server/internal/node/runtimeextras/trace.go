@@ -39,12 +39,6 @@ func NodeRPCSpanName(method string) string {
 	}
 }
 
-// BeginNodeSend starts a relayed message.node span for a runtime or work-agent send and attaches it to ctx.
-func BeginNodeSend(ctx context.Context, logf func(string, ...any), clientMsgID, route string) (context.Context, telemetry.NodeSendTiming) {
-	timing := telemetry.NodeSendIn(ctx, logf, proto.SendTraceID(clientMsgID), rpc.CallerTrace(ctx)).Via(route)
-	return telemetry.WithNodeSend(ctx, timing), timing
-}
-
 // StartNodeSpanIn is StartNodeSpan targeting an explicit ring (for tests; nil uses causaltrace.Default()).
 func StartNodeSpanIn(ctx context.Context, ring *causaltrace.Ring, method string) (context.Context, func(error)) {
 	if method == "ping" || method == proto.MethodDebugTraceQuery {

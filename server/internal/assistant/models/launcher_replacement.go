@@ -56,7 +56,7 @@ func (c *Component) MachineFallbackCandidates(ctx context.Context, machine, pref
 	}
 	add(preferred)
 	add(configured)
-	add(c.host.LauncherNow(ctx))
+	add(c.LauncherNow(ctx))
 	for _, fb := range alternatives {
 		add(fb)
 	}

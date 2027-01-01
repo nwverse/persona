@@ -116,6 +116,95 @@ describe("a model error's fix", () => {
   });
 });
 
+describe("quoted safety classifications in 503 diagnostics (#51937)", () => {
+  const AMBIGUOUS_BODIES = [
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"refusal"}}',
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"content_filter"}}',
+    '{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"}',
+    '{"error":{"message":"unavailable"},"request":{"note":"safety classifier refused"}}',
+    '{"error":{"message":"unavailable"},"input":"[frontier_llm] request too large"}',
+    '{"error":{"message":"unavailable"},"trace":"{\\"stop_reason\\":\\"refusal\\"}"}',
+    '{"type":"response.failed","response":{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"},"trace":{"id":"t1"}}',
+  ];
+
+  it.each(AMBIGUOUS_BODIES)(
+    "keeps retry off, reports an unconfirmed cause instead of safeguards, and preserves raw details: %s",
+    (body) => {
+      const text = `API Error: 503 ${body}`;
+      const info = parseAPIError(text)!;
+      expect(info.status).toBe(503);
+      expect(info.code).toBeUndefined();
+      expect(info.transient).toBe(false);
+
+      const html = banner(text, false, { onEditLastMessage: () => {}, onCompactAndResend: () => {} });
+      expect(html).not.toContain("模型的安全检查拦截了这条消息");
+      expect(html).not.toContain("图片数量过多");
+      expect(html).not.toContain("压缩并重发");
+      expect(html).not.toContain("编辑上一条消息");
+      expect(html).not.toContain(">重试</button>");
+      expect(html).toContain("原因未确认");
+      expect(html).toContain("已关闭自动重试");
+      expect(html).toContain("详情");
+
+      const assistantHtml = banner(text, true, { onCompactAndResend: () => {} });
+      expect(assistantHtml).not.toContain("模型的安全检查拦截了这条消息");
+      expect(assistantHtml).not.toContain("图片数量过多");
+      expect(assistantHtml).not.toContain("压缩并重发");
+      expect(assistantHtml).not.toContain("换个模型");
+      expect(assistantHtml).not.toContain("重新发送");
+      expect(assistantHtml).not.toContain(">重试</button>");
+      expect(assistantHtml).toContain("原因未确认");
+
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      act(() => root.render(<ErrorBanner line={line(text)} onRetry={() => {}} onDismiss={() => {}} assistant={false} />));
+      act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "详情")!.click());
+      const details = host.querySelector("[data-error-details]")!;
+      expect(details.textContent).toContain("503");
+      expect(details.querySelector("pre")!.textContent).toBe(text);
+      act(() => root.unmount());
+      host.remove();
+    },
+  );
+
+  it.each([
+    '{"error":{"message":"safety classifier refused"},"trace":{"note":"unrelated diagnostic"}}',
+    '{"error":"blocked","message":"safety classifier refused","trace":{"id":"t1"}}',
+    '{"error":[{"message":"safety classifier refused"}],"trace":{"id":"t1"}}',
+    '{"type":"response.failed","response":{"error":{"message":"safety classifier refused"}},"trace":{"id":"t1"}}',
+    '{"error":{"message":"unavailable"},"stop_reason":"refusal","trace":{"note":"unrelated diagnostic"}}',
+    '{"stop_reason":"refusal","trace":{"note":"unrelated diagnostic"}}',
+    '{"stop_reason":"content_filter","trace":{"id":"t1"}}',
+    '{"stop_details":{"type":"refusal"}}',
+  ])("keeps direct safeguards attribution and stop semantics even alongside trace metadata: %s", (body) => {
+    const text = `API Error: 503 ${body}`;
+    const info = parseAPIError(text)!;
+    expect(info.status).toBe(503);
+    expect(info.code).toBe("safeguards");
+    expect(info.transient).toBe(false);
+
+    const html = banner(text, false, { onEditLastMessage: () => {} });
+    expect(html).toContain("模型的安全检查拦截了这条消息");
+    expect(html).toContain("编辑上一条消息");
+    expect(html).not.toContain(">重试</button>");
+  });
+
+  it("keeps plain 503 unavailable transient and retryable", () => {
+    const text = 'API Error: 503 {"error":{"message":"unavailable"}}';
+    const info = parseAPIError(text)!;
+    expect(info.status).toBe(503);
+    expect(info.code).toBeUndefined();
+    expect(info.transient).toBe(true);
+
+    const html = banner(text, false);
+    expect(html).toContain("模型服务暂时不可用");
+    expect(html).toContain(">重试</button>");
+    expect(html).not.toContain("模型的安全检查拦截了这条消息");
+    expect(html).not.toContain("原因未确认");
+  });
+});
+
 describe("a gateway that refused on-demand tools (tool_search_unsupported)", () => {
   // i18n-ignore: a gateway's words
   const edge = "API Error: 400 request is not representable on this edge: ToolSearch is not supported on this endpoint (defer_loading:true, tool_search_*, tool_reference); resend with all tools loaded";
@@ -613,5 +702,25 @@ describe("an Antigravity quota refusal (#26984)", () => {
   it("keeps the session's own limit line when the hub sends one", () => {
     const html = renderToStaticMarkup(<ChatLineView line={quotaLine()} mid="m" sid="s" expandFold={async () => {}} limit="用量上限 · 15:00 重置" />);
     expect(html).toContain("用量上限 · 15:00 重置");
+  });
+});
+
+describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
+  it.each([
+    'API Error: 429 {"error":{"type":"account_suspended"}}',
+    'API Error: 503 {"error":{"code":"account_disabled"}}',
+  ])("suppresses Retry and distinguishes from auth key and safeguards cards: %s", (raw) => {
+    const html = banner(raw, true, { turnErrorCode: "account_restricted" });
+    expect(html).toContain("该账号已被停用或受限");
+    expect(html).toContain("重试无法解决");
+    expect(html).not.toContain(">重试</button>");
+    expect(html).not.toContain("修复");
+    expect(html).not.toContain("换个模型");
+    expect(html).not.toContain("重新发送");
+  });
+
+  it("keeps Retry available for ordinary 429 and 503 temporarily unavailable", () => {
+    expect(banner("API Error: 429 Too Many Requests", false)).toContain(">重试</button>");
+    expect(banner("API Error: 503 temporarily unavailable", false)).toContain(">重试</button>");
   });
 });

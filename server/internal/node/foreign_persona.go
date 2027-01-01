@@ -7,7 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +38,7 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
-	return ownPersonaWithHome(home, realHome(home), nil, nodeassistant.W122GuestPathFold(), dataDirs...)
+	return ownPersonaWithHome(home, localpath.RealHome(home), nil, sessionassistant.GuestPathFold(), dataDirs...)
 }
 
 func ownPersonaWithHome(home, homeReal string, pass *listFS, fold bool, dataDirs ...string) ownPersona {
@@ -106,7 +106,7 @@ func (o ownPersona) assistantProject(base string) bool {
 		}
 	}
 	for _, prefix := range o.meetings {
-		if rest, ok := strings.CutPrefix(base, prefix); ok && uuidRe.MatchString(rest) {
+		if rest, ok := strings.CutPrefix(base, prefix); ok && sessionassistant.UUIDPattern.MatchString(rest) {
 			return true
 		}
 	}
@@ -161,7 +161,7 @@ func (n *Node) ownsSessionRecord(id string) bool {
 		}
 	}
 	if n.runtimes != nil {
-		if _, _, ok := n.runtimes.rowOf(id); ok {
+		if _, _, ok := n.runtimes.RowOf(id); ok {
 			return true
 		}
 	}
@@ -187,5 +187,5 @@ func (n *Node) lazyOwnPersona() func() ownPersona {
 // Session inventory and its pane-less native question cards share this ownership gate.
 // A rollout can be readable from disk while the session belongs to another manager.
 func (n *Node) sessionSourceVisible(s *proto.Session, own func() ownPersona) bool {
-	return !n.isRoundFork(s.SessionID) && n.sessionScopeAllows(s.Cwd) && !n.foreignAssistantRow(s.SessionID, s.PaneID, s.Cwd, own)
+	return n.processes.RoundParent(n.state, s.SessionID) == "" && n.sessionScopeAllows(s.Cwd) && !n.foreignAssistantRow(s.SessionID, s.PaneID, s.Cwd, own)
 }

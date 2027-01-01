@@ -21,11 +21,12 @@ import {
   defaultModel, effortOfModel, effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier,
 } from "./launcher-model-reads";
 import type { AgentModel, LauncherDefault, LauncherModels, UnavailableLauncher } from "./launcher-models";
-import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher, stoppedClaudeModes } from "./model-switch";
+import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sameLauncherModel, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
 import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
 import { chosenManager, defaultKnown, defaultManager, onDefaultManager, onManagerChoice } from "./manager-choice";
+import { registerSessionModelsReader } from "./model-catalog-scope";
 
 /** One launcher's list as read: `list` undefined until a read answered, null from an older hub (it has no list). */
 export interface ModelList {
@@ -406,6 +407,20 @@ export function currentModelRow(models: AgentModel[], model: string | undefined)
   return hits.find((m) => !m.default) ?? hits[0];
 }
 
+/** Whether `model` is one of `row`'s effort variants, read with the fold that picks the row (currentModelRow): a routed
+ *  echo or the other 1M spelling of an effort ID still names that effort. */
+const namesRowEffort = (row: Pick<AgentModel, "effort_models" | "effort_options">, model: string | undefined): boolean =>
+  [...(row.effort_options ?? []).map((o) => o.model), ...Object.values(row.effort_models ?? {})].some((id) => sameLauncherModel(model, id));
+
+/** The IDs of the row the catalog lists for the request, not its label or any effort variants folded into the picker:
+ *  the row's own ID alone when it declares no other. None for an ID the catalog does not list (typed or unknown). */
+export function replyAliases(models: AgentModel[] | undefined, asked: string | undefined): string[] | undefined {
+  if (!asked || !models) return undefined;
+  const row = currentModelRow(models, asked);
+  if (!row || row.default || row.custom || namesRowEffort(row, asked)) return undefined;
+  return rowModelIds(row).filter((id): id is string => Boolean(id) && !namesRowEffort(row, id));
+}
+
 /** A model ID by its name for people where no list names it (#26534, lib/model-display.ts): "Opus 5.5", "GPT-6.2 Sol",
  *  "Seed Ultrafast", without a gateway's route or a context-window marker. The ID itself is in the model's details
  *  (the panel's row, the reply's model label, Session info), never the label. */
@@ -552,6 +567,8 @@ export function resetModelListsForTests(): void {
 
 /** Subscribes to every change of what was read (views/NewAgentModel.tsx useModelList follows one list with it). */
 export const subscribeModelLists = subscribe;
+
+registerSessionModelsReader({ subscribe, modelList, replyAliases, mainDefault });
 
 // For lib/session-model-more.ts only: the model panels' half, which loads with the panels rather than with the first
 // screen.

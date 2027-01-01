@@ -29,7 +29,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 	}
 	c.Noticed(method, params)
 	n, p := ownerOf(c.Process(), n), c.Process()
-	ev, ok := nodeassistant.ParseW123CodexNotification(params)
+	ev, ok := nodeassistant.ParseCodexNotification(params)
 	if !ok {
 		return
 	}
@@ -46,17 +46,17 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		}
 	case "turn/plan/updated":
 		if c.PlanUpdated(ev.ThreadID(), ev.TurnID(), params) {
-			n.notifyCodex()
+			n.codexPool.Notify()
 		}
 	case "thread/reverted":
 		c.PlanGone()
-		n.notifyCodex()
+		n.codexPool.Notify()
 	case "thread/closed", "thread/archived":
 		c.ThreadGone(ev.ThreadID())
-		n.notifyCodex()
+		n.codexPool.Notify()
 	case "thread/settings/updated":
 		c.SettingsChanged(ev)
-		n.notifyCodex()
+		n.codexPool.Notify()
 	case "turn/started":
 		if !c.TurnStarted(ev.ThreadID(), ev.TurnObjectID()) {
 			return // a duplicate notification after turn/completed cannot make the same turn active again
@@ -134,18 +134,21 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		c.TurnEnded(ev.TurnObjectID())
 		var failure, failureKind string
 		modelServiceFailure := false
-		failure, failureKind, modelServiceFailure = nodeassistant.W123CodexTurnFailure(ev.TurnStatus(), ev.TurnError())
+		failure, failureKind, modelServiceFailure = nodeassistant.CodexTurnFailure(ev.TurnStatus(), ev.TurnError())
 		if stop, model := c.EndTurnLoop(); stop != "" {
-			// The loop's interrupt (assistant_codex_compaction_loop.go): the user's to act on, never a "Continue".
+			// The loop's interrupt (assistant/codex_compaction_loop.go): the user's to act on, never a "Continue".
 			if failure == "" {
 				failure, failureKind, modelServiceFailure = stop, proto.TurnErrorUser, false
 			}
-			n.leaveLoopingFallback(p.ID(), model)
+			if from, leave := nodeassistant.LoopingFallback(n.modelRecovery(p.ID()), model); leave {
+				n.logger.Printf("assistant %s: leaving fallback %s, whose window cannot hold the conversation", short(p.ID()), model)
+				n.releaseModelRecovery(p.ID(), from)
+			}
 		}
 		if failure != "" {
 			n.logger.Printf("assistant codex %s: turn %s: %s", short(p.ID()), ev.TurnStatus(), failure)
 		}
-		failureKinds, failureKind := nodeassistant.W123CodexFailureKinds(failureKind, modelServiceFailure, assistantrecovery.ModelServiceFailure)
+		failureKinds, failureKind := nodeassistant.CodexFailureKinds(failureKind, modelServiceFailure, assistantrecovery.ModelServiceFailure)
 		recovering := n.recoverAssistantResult(p, failure != "", failure, failureKinds...)
 		if !recovering {
 			n.clearAssistantRecovery(p, failure == "")
@@ -156,7 +159,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		manual, turnOK := p.CodexTurnEnded(recovering, ev.TurnStatus() == "completed", failure, failureKind)
 		n.clearExitErrorBy(p)
 		if manual && !n.successorCompacts(p) { // the turn the compaction ran in ended before its item came: done, unless it failed
-			n.compactionEnded(p.ID(), snippet(failure))
+			n.compactions().EndCompaction(p.ID(), snippet(failure))
 		}
 		if f, err := n.file(p.ID()); err == nil {
 			n.refresh(p.ID(), f)
@@ -179,5 +182,12 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 	case "serverRequest/resolved":
 		// Answered some other way (the turn was interrupted): drop the phone's question.
 		c.AnsweredElsewhere(string(ev.RequestID()))
+	}
+}
+
+func (n *Node) stopCodexLoop(c *nodeassistant.CodexConn, input, window int64, model string) {
+	p := c.Process()
+	if c.StopCompactionLoop(input, window, model, ownerOf(p, n).logger) {
+		requestTaskSync(p)
 	}
 }

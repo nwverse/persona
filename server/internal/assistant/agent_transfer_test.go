@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +38,7 @@ func TestAgentTransferPreservesRunningWorkAndRoutesSupervision(t *testing.T) {
 		if got, exists := s.tbriefs.OfTodo(s, task.ID); !exists || !reflect.DeepEqual(got, brief) {
 			t.Fatalf("transfer rewrote its brief: %+v", got)
 		}
-		if to := s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: task.ID, Kind: sigStalled}); to != destination {
+		if to := s.digestTo(ctx, s.settings(ctx), supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigStalled}); to != destination {
 			t.Fatalf("supervision goes to %s, want %s", to, destination)
 		}
 		failSupervisionIf(t, taskCardWake(s, destination, task.ID) != wakeActive, "the destination does not show the existing task card")
@@ -77,7 +78,7 @@ func TestAgentTransferLeadHandsOffOwnTask(t *testing.T) {
 		if got, exists := s.tbriefs.OfTodo(s, task.ID); !exists || !reflect.DeepEqual(got, brief) {
 			t.Fatalf("transfer rewrote its brief: %+v", got)
 		}
-		if to := s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: task.ID, Kind: sigStalled}); to != destination {
+		if to := s.digestTo(ctx, s.settings(ctx), supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigStalled}); to != destination {
 			t.Fatalf("supervision goes to %s, want %s", to, destination)
 		}
 		failSupervisionIf(t, taskCardWake(s, destination, task.ID) != wakeActive, "destination %s does not show the existing task card", destination)

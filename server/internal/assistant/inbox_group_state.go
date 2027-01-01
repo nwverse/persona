@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -20,7 +21,7 @@ func (s *Service) logicalConversationKey(machine, session string) string {
 		return ""
 	}
 	if _, index, err := s.logicalHistory().LogicalIndex(); err == nil && index != nil {
-		if c, lErr := s.physicalLogicalIndex(index, machine, session); lErr == nil && c != nil {
+		if c, lErr := s.logicalHistory().PhysicalLogicalIndex(index, machine, session); lErr == nil && c != nil {
 			return c.MachineID + "/" + c.SessionID
 		}
 	}
@@ -28,7 +29,7 @@ func (s *Service) logicalConversationKey(machine, session string) string {
 }
 
 func (s *Service) sendSilentOriginWake(ctx context.Context, machine, session, cardID, notice string, private bool) {
-	msg := relayMsg{From: coordWakeFrom + cardID, FromTitle: "Outbound update", Tool: noticeTool, Text: cardpolicy.OriginSendWakeText(cardID, notice), At: time.Now().UTC(), Private: private}
+	msg := relay.Message{From: coordWakeFrom + cardID, FromTitle: "Outbound update", Tool: relay.NoticeTool, Text: cardpolicy.OriginSendWakeText(cardID, notice), At: time.Now().UTC(), Private: private}
 	if c, ok := s.session(ctx, machine, session); !ok || (c.Status != proto.StatusWorking && !c.Starting) {
 		if err := s.tryDirectRelay(ctx, machine, session, &msg); err == nil || refusedForGood(err) {
 			return
@@ -43,7 +44,7 @@ func (s *Service) handleSettledSendFact(ev approvaldurable.SendFactEvent) {
 	}
 	ctx, cancel := context.WithTimeout(s.runCtx(), 5*time.Second)
 	defer cancel()
-	peers := s.approvalDurable().ExpandPeersForSendFact(ctx, ev)
+	peers := s.Durable().ExpandPeersForSendFact(ctx, ev)
 	if len(peers) == 0 {
 		return
 	}
@@ -55,7 +56,7 @@ func (s *Service) handleSettledSendFact(ev approvaldurable.SendFactEvent) {
 	}
 	refreshed := make(map[string]proto.Interaction, len(cards))
 	evMachine, evSession := ev.LogicalConversation()
-	actions := s.approvalDurable().ApplySendFactToPendingCards(ev, peers, s.logicalConversationKey(evMachine, evSession), cards, s.lang(ctx), loc, now, s.logicalConversationKey, history.FormatLiveSendCardNotice,
+	actions := s.Durable().ApplySendFactToPendingCards(ev, peers, s.logicalConversationKey(evMachine, evSession), cards, s.lang(ctx), loc, now, s.logicalConversationKey, history.FormatLiveSendCardNotice,
 		func(id string, createdAt time.Time, applyNotice func()) bool {
 			ix, ok := s.fleet.cards.NoteOnApproval(id, createdAt, applyNotice)
 			if ok {
@@ -65,7 +66,7 @@ func (s *Service) handleSettledSendFact(ev approvaldurable.SendFactEvent) {
 		})
 	for _, act := range actions {
 		if ix, ok := refreshed[act.InteractionID()]; ok {
-			s.show(ix)
+			s.ShowCard(ix)
 		}
 		if act.ShouldWake() {
 			s.sendSilentOriginWake(ctx, act.MachineID(), act.SessionID(), act.InteractionID(), act.Notice(), act.Private())

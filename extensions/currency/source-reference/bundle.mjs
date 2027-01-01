@@ -147,14 +147,14 @@ var fields = {
   link: ["title", "url"],
   field: ["name", "label", "kind", "bind", "value", "choices", "placeholder", "earliest", "latest", "detail"],
   divider: [],
-  chart: ["kind", "series", "title", "unit", "stacked", "detail", "center", "rising"],
+  chart: ["kind", "series", "title", "unit", "stacked", "detail", "center", "rising", "reference_lines", "reference_bands", "right_unit"],
   stat_grid: ["stats"],
   segmented: ["name", "choices", "value", "action"],
   markdown: ["text"],
-  table: ["columns", "rows", "caption"],
+  table: ["columns", "rows", "caption", "sortable", "cell_styles"],
   empty: ["title", "detail", "icon", "button", "icon_color"],
   loading: ["title"],
-  header: ["title", "subtitle", "badges", "facts", "avatar"],
+  header: ["title", "subtitle", "badges", "facts", "avatar", "thumbnail"],
   breadcrumb: ["crumbs"],
   file_tree: ["entries", "selected", "action", "expand"],
   code: ["path", "language", "text", "start_line", "highlight", "truncated", "load", "line_url", "navigate"],
@@ -164,7 +164,7 @@ var fields = {
   image: ["src", "alt", "caption", "aspect", "fit", "no_zoom"],
   grid: ["tiles", "max_columns"],
   carousel: ["title", "tiles", "width"],
-  graph: ["nodes", "edges", "layout", "direction", "selected", "folded"],
+  graph: ["nodes", "edges", "steps", "layout", "direction", "selected", "folded"],
   scene: ["alt", "caption", "poster", "camera", "shapes", "labels", "pins"],
   map: ["title", "alt", "caption", "aspect", "viewport", "markers", "routes", "links", "static", "show_list"],
   cell_strip: ["title", "caption", "cells"],
@@ -173,6 +173,8 @@ var fields = {
   formula: ["title", "terms", "caption"],
   control_bar: ["kind", "label", "bind", "options", "min", "max", "step", "unit"]
 };
+var viewAllowed = ["title", "state", "no_cache", "model", "display_mode", "refresh_after", "search", "filter", "tabs", "layout", "review"];
+var sectionAllowed = ["title", "footer", "more", "pane", "span", "icon", "icon_color", "link", "columns", "collapsible", "collapsed", "visible"];
 function pathPart(parent, ...segments) {
   return parent + segments.map((segment) => `${segment.length}:${segment}`).join("");
 }
@@ -228,7 +230,7 @@ var Renderer = class {
   pendingEffects = 0;
   pendingLoads = /* @__PURE__ */ new Set();
   dirtyLoads = /* @__PURE__ */ new Set();
-  loadFailed = false;
+  failedLoads = /* @__PURE__ */ new Set();
   readiness;
   readinessGuard;
   limits;
@@ -268,7 +270,7 @@ var Renderer = class {
       keys.add(key);
       return key;
     };
-    const lower = (value, key, depth, ancestors, slot) => {
+    const lower = (value, key, depth, ancestors, slot, allowCallbacks = true) => {
       if (++propCount > this.limits.props) throw new Error("UI prop limit exceeded");
       if (depth > this.limits.depth) throw new Error("UI depth limit exceeded");
       if (typeof value === "string") {
@@ -279,14 +281,15 @@ var Renderer = class {
       if (typeof value === "number" && Number.isFinite(value)) return value;
       if (typeof value !== "object") throw new Error("only native JSON props and registered callbacks are allowed");
       if (callbackTag in value) {
+        if (!allowCallbacks) throw new Error("invalid callback action options");
         const cb = value;
         const identity = JSON.stringify([key, slot]);
         if (registrations.size >= this.limits.callbacks) throw new Error("UI callback limit exceeded");
         const id = previousActions.get(identity) ?? `cb.${globalThis.crypto.randomUUID()}`;
-        const options = lower(cb.options === void 0 ? {} : cb.options, key, depth + 1, ancestors, pathPart(slot, "options"));
+        const options = lower(cb.options === void 0 ? {} : cb.options, key, depth + 1, ancestors, pathPart(slot, "options"), false);
         const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
         if (!isRecord(options) || Object.keys(options).some((name) => !["confirm", "submit", "push", "values"].includes(name))) throw new Error("invalid callback action options");
-        if (options.values !== void 0 && !isRecord(options.values)) throw new Error("invalid callback action options");
+        if (options.values !== void 0 && (!isRecord(options.values) || Object.values(options.values).some((v) => typeof v !== "string"))) throw new Error("invalid callback action options");
         if (options.push !== void 0) {
           if (!isRecord(options.push)) throw new Error("invalid callback action options");
           if (options.push.page !== void 0 || Object.keys(options.push).some((name) => !["ui", "state", "title", "presentation"].includes(name))) throw new Error("assistant-only action");
@@ -299,8 +302,9 @@ var Renderer = class {
       ancestors.add(value);
       try {
         if (Array.isArray(value)) {
-          if (value.length > this.limits.props - propCount) throw new Error("UI prop limit exceeded");
-          return Array.from(value, (item, index) => lower(item, key, depth + 1, ancestors, pathPart(slot, "array", String(index))));
+          const length = value.length;
+          if (length > this.limits.props - propCount) throw new Error("UI prop limit exceeded");
+          return Array.from({ length }, (_, index) => lower(value[index], key, depth + 1, ancestors, pathPart(slot, "array", String(index)), allowCallbacks));
         }
         if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) throw new Error("native props must be plain JSON");
         if (elementTag in value) throw new Error("unsupported native prop");
@@ -311,7 +315,7 @@ var Renderer = class {
           if (propCount >= this.limits.props) throw new Error("UI prop limit exceeded");
           const item = value[name];
           if (item !== void 0) {
-            Object.defineProperty(out, name, { value: lower(item, key, depth + 1, ancestors, pathPart(slot, "prop", name)), enumerable: true });
+            Object.defineProperty(out, name, { value: lower(item, key, depth + 1, ancestors, pathPart(slot, "prop", name), allowCallbacks), enumerable: true });
           } else ++propCount;
         }
         return out;
@@ -324,16 +328,18 @@ var Renderer = class {
       if (depth > this.limits.depth) throw new Error("UI depth limit exceeded");
       if (node === null || node === void 0 || node === false) return [];
       if (Array.isArray(node)) {
-        if (node.length > this.limits.props - traversalCount) throw new Error("UI prop limit exceeded: child traversal limit");
+        const length = node.length;
+        if (length > this.limits.props - traversalCount) throw new Error("UI prop limit exceeded: child traversal limit");
+        const children2 = Array.from({ length }, (_, index) => node[index]);
         const siblingKeys = /* @__PURE__ */ new Set();
-        for (const child of node) {
+        for (const child of children2) {
           if (child && !Array.isArray(child) && child.type !== Fragment) {
             if (!child.key || siblingKeys.has(child.key)) throw new Error("missing or duplicate sibling key");
             siblingKeys.add(child.key);
           }
         }
         const items = [];
-        for (const child of node) items.push(...resolve(child, parent, depth + 1));
+        for (const child of children2) items.push(...resolve(child, parent, depth + 1));
         return items;
       }
       const element = node;
@@ -363,7 +369,7 @@ var Renderer = class {
       const key = addKey(element.key);
       const identity = nativeIdentity(JSON.stringify([path, kind]));
       const { children, ...props } = element.props;
-      const allowed = kind === "view" ? ["title", "state", "no_cache", "model", "refresh_after", "search", "filter", "tabs", "layout", "review"] : kind === "section" ? ["title", "footer", "more", "pane", "span", "icon", "icon_color", "link", "columns", "collapsible", "collapsed", "visible"] : [...fields[kind], "span", "visible"];
+      const allowed = kind === "view" ? viewAllowed : kind === "section" ? sectionAllowed : [...fields[kind], "span", "visible"];
       if (!allowed || Object.keys(props).some((name) => !allowed.includes(name))) throw new Error("unknown native component prop");
       if (kind === "view" || kind === "section") {
         const items = resolve(children, path, depth + 1);
@@ -389,6 +395,7 @@ var Renderer = class {
       } else out = lower(props, key, depth + 1, /* @__PURE__ */ new Set(), JSON.stringify([identity, kind]));
       return [{ kind: "component", key, value: { ...out, type: kind, key } }];
     };
+    let published;
     try {
       const roots = resolve(this.tree, "", 0);
       if (roots.length !== 1 || roots[0].kind !== "view") throw new Error("one native View root is required");
@@ -402,6 +409,7 @@ var Renderer = class {
       for (const [controller, id] of this.activeEvents) if (!registrations.has(id)) controller.abort();
       for (const instance of this.instances.values()) for (const hook2 of instance.hooks) {
         if (hook2.kind === "effect") {
+          if (!hook2.snapshot || hook2.changed) this.failedLoads.delete(hook2);
           if (hook2.snapshot && hook2.changed) this.dirtyLoads.add(hook2);
           else this.dirtyLoads.delete(hook2);
           if (hook2.changed) hook2.stop?.();
@@ -410,21 +418,22 @@ var Renderer = class {
       this.registrations = registrations;
       this.callbackIDs = new Map([...registrations].map(([id, registration]) => [registration.identity, id]));
       this.nativeNodes = nativeNodes;
-      const published = this.snapshot = freeze(snapshot);
-      try {
-        this.options.onRender?.(published);
-      } catch (error) {
-        this.report(error);
-      }
-      this.commitEffects();
-      return published;
+      published = this.snapshot = freeze(snapshot);
     } catch (error) {
       this.dispose();
       throw error;
     } finally {
       this.rendering = false;
-      this.readiness?.();
     }
+    const visibility = this.visibility;
+    try {
+      this.options.onRender?.(published);
+    } catch (error) {
+      this.report(error);
+    }
+    if (this.snapshot === published && this.visibility === visibility) this.commitEffects();
+    this.readiness?.();
+    return published;
   }
   /** Read the latest immutable snapshot without triggering rendering or advancing its version. */
   current() {
@@ -488,7 +497,7 @@ var Renderer = class {
         }
         if (drains > workLimit) throw new Error("snapshot readiness work limit");
         check();
-        if (this.loadFailed) throw new Error("snapshot loading effect failed");
+        if (this.failedLoads.size) throw new Error("snapshot loading effect failed");
         if (!this.pendingLoads.size && !this.dirtyLoads.size && !this.scheduled && !this.activeEvents.size) return this.current();
         if (this.scheduled) continue;
         await waiting;
@@ -523,9 +532,11 @@ var Renderer = class {
     this.readiness?.();
   }
   commitEffects() {
+    const visibility = this.visibility;
+    const snapshot = this.snapshot;
     for (const instance of this.instances.values()) {
       for (const hook2 of instance.hooks) {
-        if (this.disposed || this.suspended) return;
+        if (this.disposed || this.suspended || this.visibility !== visibility || this.snapshot !== snapshot) return;
         if (hook2.kind === "effect" && hook2.changed) this.runEffect(hook2);
       }
     }
@@ -537,6 +548,7 @@ var Renderer = class {
     }
     hook2.changed = false;
     this.dirtyLoads.delete(hook2);
+    this.failedLoads.delete(hook2);
     const snapshot = hook2.snapshot;
     const controller = new AbortController();
     let cleanup;
@@ -568,7 +580,7 @@ var Renderer = class {
       if (stopped) clean();
     };
     const failed = (error) => {
-      if (snapshot && !controller.signal.aborted) this.loadFailed = true;
+      if (snapshot && !controller.signal.aborted) this.failedLoads.add(hook2);
       stop();
       this.report(error);
     };
@@ -605,6 +617,7 @@ var Renderer = class {
     instance.active = false;
     for (const hook2 of instance.hooks) if (hook2.kind === "effect") {
       this.dirtyLoads.delete(hook2);
+      this.failedLoads.delete(hook2);
       hook2.stop?.();
     }
   }
@@ -661,17 +674,18 @@ var Renderer = class {
         return this.options.transformResult ? this.options.transformResult(value) : value;
       }).finally(() => {
         if (invoked && this.snapshot && this.snapshot.version >= 9007199254740991) this.dispose();
-        if (invoked && this.snapshot && !this.disposed) {
+        const notify = invoked && this.snapshot && !this.disposed;
+        if (notify) {
           this.snapshot = freeze({ ...this.snapshot, version: this.snapshot.version + 1 });
-          if (!this.suspended) {
-            try {
-              this.options.onRender?.(this.snapshot);
-            } catch (error) {
-              this.report(error);
-            }
-          }
         }
         this.activeEvents.delete(controller);
+        if (notify && !this.suspended && this.snapshot) {
+          try {
+            this.options.onRender?.(this.snapshot);
+          } catch (error) {
+            this.report(error);
+          }
+        }
         this.readiness?.();
       });
       this.receipts.set(saved.eventId, { fingerprint, result });
@@ -695,8 +709,9 @@ var Renderer = class {
       ancestors.add(item);
       try {
         if (Array.isArray(item)) {
-          if (item.length > this.limits.props - count) throw new Error("UI event value limit exceeded");
-          return Array.from(item, (child) => copy(child, depth + 1));
+          const length = item.length;
+          if (length > this.limits.props - count) throw new Error("UI event value limit exceeded");
+          return Array.from({ length }, (_, index) => copy(item[index], depth + 1));
         }
         if (Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) throw new Error("UI event values must be plain JSON");
         const keys = [];
@@ -718,7 +733,7 @@ var Renderer = class {
     if (this.disposed || this.suspended) return;
     this.suspended = true;
     this.visibility++;
-    this.loadFailed = false;
+    this.failedLoads.clear();
     this.readiness?.();
     this.scheduled = false;
     ++this.ticket;
@@ -731,13 +746,14 @@ var Renderer = class {
   }
   /** Publish a new full snapshot before effects/timers restart. Never replay a stale callback table. */
   resume() {
-    if (this.disposed || !this.suspended) throw new Error("renderer cannot resume");
+    if (this.disposed || !this.suspended || this.rendering) throw new Error("renderer cannot resume");
     this.suspended = false;
     return this.render();
   }
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.failedLoads.clear();
     this.readiness?.();
     this.scheduled = false;
     ++this.ticket;
@@ -786,7 +802,7 @@ function withExactParams(handler) {
 }
 
 // persona-extension.json
-var persona_extension_default = { manifest_version: 1, id: "currency", name: "\u6C47\u7387\u548C\u5355\u4F4D\u6362\u7B97", version: "0.1.7", icon: "assets/icon.png", description: "\u6362\u7B97\u5E38\u7528\u8D27\u5E01\u4E0E\u65E5\u5E38\u5355\u4F4D\u3002\u6C47\u7387\u4F7F\u7528\u6CE8\u660E\u65E5\u671F\u7684\u6B27\u6D32\u592E\u884C\u53C2\u8003\u6570\u636E\uFF1B\u957F\u5EA6\u3001\u8D28\u91CF\u3001\u6E29\u5EA6\u3001\u4F53\u79EF\u3001\u9762\u79EF\u3001\u901F\u5EA6\u3001\u65F6\u957F\u548C\u6570\u636E\u5355\u4F4D\u5728 hub \u672C\u5730\u6362\u7B97\u3002", publisher: "nwverse", homepage: "https://github.com/nwverse/persona-extensions/blob/main/extensions/currency/README.md", tags: ["\u8D27\u5E01", "\u6C47\u7387", "\u5355\u4F4D\u6362\u7B97"], engines: { plugin_protocol: 1 }, runtime: { mode: "deno", source: { entry: "src/index.ts", bundle: "build/currency.mjs", sha256: "" } }, contributes: { connectors: [{ id: "currency", name: "Currency and units", capabilities: ["status", "tools"], hosts: ["api.frankfurter.dev"], agent_tools: ["currency_*", "unit_convert"] }], ui: [{ id: "converter", title: "\u6C47\u7387\u548C\u5355\u4F4D\u6362\u7B97", placement: "nav_page", icon: "money" }] }, permissions: { network: ["api.frankfurter.dev"] } };
+var persona_extension_default = { manifest_version: 1, id: "currency", name: "\u6C47\u7387\u548C\u5355\u4F4D\u6362\u7B97", version: "0.1.8", icon: "assets/icon.png", description: "\u6362\u7B97\u5E38\u7528\u8D27\u5E01\u4E0E\u65E5\u5E38\u5355\u4F4D\u3002\u6C47\u7387\u4F7F\u7528\u6CE8\u660E\u65E5\u671F\u7684\u6B27\u6D32\u592E\u884C\u53C2\u8003\u6570\u636E\uFF1B\u957F\u5EA6\u3001\u8D28\u91CF\u3001\u6E29\u5EA6\u3001\u4F53\u79EF\u3001\u9762\u79EF\u3001\u901F\u5EA6\u3001\u65F6\u957F\u548C\u6570\u636E\u5355\u4F4D\u5728 hub \u672C\u5730\u6362\u7B97\u3002", publisher: "nwverse", homepage: "https://github.com/nwverse/persona-extensions/blob/main/extensions/currency/README.md", tags: ["\u8D27\u5E01", "\u6C47\u7387", "\u5355\u4F4D\u6362\u7B97"], engines: { plugin_protocol: 1 }, runtime: { mode: "deno", source: { entry: "src/index.ts", bundle: "build/currency.mjs", sha256: "" } }, contributes: { connectors: [{ id: "currency", name: "Currency and units", capabilities: ["status", "tools"], hosts: ["api.frankfurter.dev"], agent_tools: ["currency_*", "unit_convert"] }], ui: [{ id: "converter", title: "\u6C47\u7387\u548C\u5355\u4F4D\u6362\u7B97", placement: "nav_page", icon: "money" }] }, permissions: { network: ["api.frankfurter.dev"] } };
 
 // src/model.ts
 var limits = Object.freeze({ request: 12e3, page: 15e3, tool: 15e3, response: 256 << 10, fresh: 6 * 60 * 6e4, cache: 32, cacheBytes: 256 << 10, gap: 200 });
@@ -1500,12 +1516,26 @@ function fields2(values) {
   if (!values || typeof values !== "object" || Array.isArray(values)) return {};
   return values;
 }
+function carryCurrencyAmount(value) {
+  try {
+    return amount(value);
+  } catch {
+    return initialState.amount;
+  }
+}
+function carryUnitAmount(value, from, to, d) {
+  try {
+    return unitConversion(value, from, to, d).amount;
+  } catch {
+    return initialState.amount;
+  }
+}
 function transition(state, id, values = {}) {
   const f = fields2(values);
   if (id.startsWith("mode:")) {
     const mode = id.slice(5) === "units" ? "units" : "currency";
-    if (mode === "currency") return { mode, amount: state.amount, from: "USD", to: "CNY", dimension: "length", converted: false };
-    return { mode, amount: state.amount, from: "km", to: "mi", dimension: "length", converted: false };
+    if (mode === "currency") return { mode, amount: carryCurrencyAmount(state.amount), from: "USD", to: "CNY", dimension: "length", converted: false };
+    return { mode, amount: carryUnitAmount(state.amount, "km", "mi", "length"), from: "km", to: "mi", dimension: "length", converted: false };
   }
   if (id === "tab") {
     const selected = f.tab === "units" ? "units" : f.tab === "currency" ? "currency" : state.mode;
@@ -1523,7 +1553,8 @@ function transition(state, id, values = {}) {
   if (id.startsWith("dimension:")) {
     try {
       const d = dimension(id.slice("dimension:".length)), options = { length: ["km", "mi"], mass: ["kg", "lb"], temperature: ["\xB0C", "\xB0F"], volume: ["L", "US gal"], area: ["m\xB2", "ft\xB2"], speed: ["km/h", "mph"], duration: ["min", "h"], data: ["MiB", "MB"] };
-      return { mode: "units", amount: state.amount, from: options[d][0], to: options[d][1], dimension: d, converted: false };
+      const [from, to] = options[d];
+      return { mode: "units", amount: carryUnitAmount(state.amount, from, to, d), from, to, dimension: d, converted: false };
     } catch {
       return state;
     }

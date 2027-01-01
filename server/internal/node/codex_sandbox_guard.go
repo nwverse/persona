@@ -10,6 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -63,7 +67,7 @@ func guardCodexWritableSymlinks(ctx context.Context, argv, env []string, cwd, ho
 	}
 	roots[0] = effective
 	configs := writeboundary.CodexGuardConfigPaths(envValue(env, "CODEX_HOME"), effective, home)
-	reason := codexSandboxModeReason(argv, env, home, configs...)
+	reason := secgate.CodexSandboxModeReason(argv, env, home, configs...)
 	if reason == nil || reason.Key != "node-doctor.sandbox_codex_own" || reason.Args["mode"] != "workspace-write" {
 		return nil
 	}
@@ -97,16 +101,16 @@ func guardCodexWritableSymlinks(ctx context.Context, argv, env []string, cwd, ho
 
 func checkCodexSandboxRootLinks(ctx context.Context, roots []string) error {
 	return writeboundary.CheckCodexSandboxRootLinks(roots, func(name string) error {
-		return refusal("codex_writable_symlink", i18n.T(i18n.From(ctx), "rpc-errors.codex_writable_symlink", i18n.Args{"name": name}), nil)
+		return sessionexec.Refusal("codex_writable_symlink", i18n.T(i18n.From(ctx), "rpc-errors.codex_writable_symlink", i18n.Args{"name": name}), nil)
 	})
 }
 
 func (n *Node) checkCodexWritableSymlinks(ctx context.Context, launch host.Launcher, launcher string, argv []string, cwd string) error {
 	env := append(os.Environ(), codexPaneEnv(launch)...)
-	env = append(withoutEnv(env, []string{"CODEX_HOME"}), "CODEX_HOME="+n.codexHome())
+	env = append(modelswitch.WithoutEnv(env, []string{"CODEX_HOME"}), "CODEX_HOME="+n.codexHome())
 	for len(argv) > 0 && shellcmd.AssignRe.MatchString(argv[0]) {
 		key, _, _ := strings.Cut(argv[0], "=")
-		env = append(withoutEnv(env, []string{key}), argv[0])
+		env = append(modelswitch.WithoutEnv(env, []string{key}), argv[0])
 		argv = argv[1:]
 	}
 	if managed, ok := n.managed.Launcher(launcher); ok && len(argv) >= 3 && argv[0] == n.bin && argv[1] == "launch" {
@@ -114,7 +118,7 @@ func (n *Node) checkCodexWritableSymlinks(ctx context.Context, launch host.Launc
 			return nil
 		} // final provider environment is checked by Launch
 		argv = append(append([]string{"codex"}, managed.Args...), argv[3:]...)
-		if envValue(env, codexBypassEnv) == "1" {
+		if envValue(env, launchers.CodexBypassEnv) == "1" {
 			argv = codexstart.BypassArgs(argv, codexstart.ValueFlags)
 		}
 	}

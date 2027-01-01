@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -198,7 +199,7 @@ func TestScheduledTodoAskWaitsForTheFloor(t *testing.T) {
 	putTodo(s, cur)
 	assessTodoBaseline(t, s, task.ID)
 	assessTodoRun(t, s, task.ID, nil)
-	if got := pendingFor(s, todo.ID); len(got) != 1 || got[0].Kind != sigCheck {
+	if got := pendingFor(s, todo.ID); len(got) != 1 || got[0].Kind != supervisequeue.SigCheck {
 		t.Fatalf("the first no-progress run did not tell the supervisor: %+v", got)
 	}
 	_, second := assessTodoRun(t, s, task.ID, nil)
@@ -230,10 +231,10 @@ func TestScheduledTodoCheckSignalNamesTheAgent(t *testing.T) {
 		t.Fatalf("pending signals: %+v", got)
 	}
 	g := got[0]
-	if g.Kind != sigCheck || g.Report != checkNoProgressReport || g.Machine != "box" || g.Session != "worker" {
+	if g.Kind != supervisequeue.SigCheck || g.Report != checkNoProgressReport || g.Machine != "box" || g.Session != "worker" {
 		t.Fatalf("the check's signal is not about the task's Agent: %+v", g)
 	}
-	if g.immediate() || g.waitsOnDecision() || g.id() != todo.ID+"|check:no_progress" {
+	if relay.SignalClass(g).AtOnce() || relay.WaitsOnDecision(g) || g.ID() != todo.ID+"|check:no_progress" {
 		t.Fatalf("a no-progress check jumped the supervision gap or shared a report's slot: %+v", g)
 	}
 	e, ok := s.digestEntry(t.Context(), g, "")
@@ -270,7 +271,7 @@ func TestScheduledTodoCheckLarkOptionReplyGoesToSupervisor(t *testing.T) {
 				t.Fatal("the check option was sent to the task's Agent")
 			}
 			for _, g := range pendingFor(s, todo.ID) {
-				if g.Report == checkDecidedReport && g.Detail == label && g.Decision != nil {
+				if g.Report == supervisequeue.CheckDecidedReport && g.Detail == label && g.Decision != nil {
 					return
 				}
 			}
@@ -316,15 +317,15 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 				t.Fatal("the to-do still waits on the owner")
 			}
 			s.supervise.mu.Lock()
-			g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
+			g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigCheck+":"+supervisequeue.CheckDecidedReport]
 			s.supervise.mu.Unlock()
-			if !ok || g.Detail != label || g.Decision == nil || len(g.Decision.Options) != 2 || !g.immediate() ||
+			if !ok || g.Detail != label || g.Decision == nil || len(g.Decision.Options) != 2 || !relay.SignalClass(g).AtOnce() ||
 				g.Machine != todo.Agents[0].MachineID || g.Session != todo.Agents[0].SessionID {
 				t.Fatalf("the supervisor was not handed the owner's option: %+v", g)
 			}
 			// Where the task's other supervision messages go: its supervisor, now that it no longer waits on the owner.
 			cfg := s.settings(ctx)
-			if to, want := s.digestTo(ctx, cfg, g), s.digestTo(ctx, cfg, superviseSignal{Todo: todo.ID, Kind: sigIdle}); to == "" || to != want {
+			if to, want := s.digestTo(ctx, cfg, g), s.digestTo(ctx, cfg, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle}); to == "" || to != want {
 				t.Fatalf("the owner's option went to %q, not the task's supervisor %q", to, want)
 			}
 			e, ok := s.digestEntry(ctx, g, "")
@@ -370,7 +371,7 @@ func TestScheduledTodoCheckDecisionToldGoesToSupervisor(t *testing.T) {
 				t.Fatal("the to-do still waits on the owner")
 			}
 			s.supervise.mu.Lock()
-			g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
+			g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigCheck+":"+supervisequeue.CheckDecidedReport]
 			s.supervise.mu.Unlock()
 			if !ok || g.Detail != label || g.Decision == nil {
 				t.Fatalf("the supervisor was not handed the owner's option: %+v", g)
@@ -415,7 +416,7 @@ func TestScheduledTodoCheckDecisionAnsweredOffTheCard(t *testing.T) {
 					t.Fatalf("the owner's answer to the check was sent to the Agent: %q", got)
 				}
 				s.supervise.mu.Lock()
-				g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
+				g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigCheck+":"+supervisequeue.CheckDecidedReport]
 				s.supervise.mu.Unlock()
 				if !ok || g.Detail != label || g.Told != told {
 					t.Fatalf("the supervisor's signal (told %v): %+v", told, g)
@@ -504,7 +505,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 				t.Errorf("manual decision: %+v, %v", rows, err)
 			}
 			s.supervise.mu.Lock()
-			g, ok := s.supervise.pending[todo.ID+"|"+sigCheck+":"+checkDecidedReport]
+			g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigCheck+":"+supervisequeue.CheckDecidedReport]
 			s.supervise.mu.Unlock()
 			if !ok || g.Detail != words || g.Told || g.Decision == nil {
 				t.Errorf("the supervisor was not handed the owner's words: %+v", g)
@@ -561,7 +562,7 @@ func TestScheduledTodoWorkerCheckDecisionGoesAboveTheLeader(t *testing.T) {
 		t.Fatalf("choose: %+v %v", result, err)
 	}
 	s.supervise.mu.Lock()
-	g, ok := s.supervise.pending[worker.ID+"|"+sigCheck+":"+checkDecidedReport]
+	g, ok := s.supervise.pending[worker.ID+"|"+supervisequeue.SigCheck+":"+supervisequeue.CheckDecidedReport]
 	s.supervise.mu.Unlock()
 	if !ok || g.To != "conv1" {
 		t.Fatalf("the worker's decision did not go to the conversation above its leader: %+v", g)

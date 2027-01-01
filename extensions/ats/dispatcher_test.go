@@ -1467,12 +1467,13 @@ func TestAgentRunningTooLongIsInterruptedAndTimesOut(t *testing.T) {
 	}
 }
 
-func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
+func TestWatchMissingSessionAfterOfflineKeepsOriginalDeadline(t *testing.T) {
+	const recoveryGrace = 2 * time.Minute
 	for _, tc := range []struct {
 		name       string
 		offlineFor time.Duration
 	}{
-		{name: "returns after grace", offlineFor: lostSessionAfter + dispatchInterval},
+		{name: "returns after grace", offlineFor: recoveryGrace + dispatchInterval},
 		{name: "returns within grace", offlineFor: refreshInterval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1480,9 +1481,9 @@ func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
 			zero := 0
 			task := r.enqueue(EnqueueInput{MaxRetries: &zero})
 			r.tick()
-			sid := r.task(task.ID).Exec.SessionID
+			e := r.task(task.ID).Exec
 			r.hub.machines[0].Online = false
-			delete(r.hub.sessions, sid)
+			delete(r.hub.sessions, e.SessionID)
 			r.now = r.now.Add(refreshInterval)
 			r.tick()
 			offlineAt := r.now
@@ -1490,8 +1491,8 @@ func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
 				t.Fatalf("offline timestamp was not recorded at %v: %+v", offlineAt, got.Exec)
 			}
 
-			if tc.offlineFor > lostSessionAfter {
-				r.now = offlineAt.Add(lostSessionAfter - dispatchInterval)
+			if tc.offlineFor > recoveryGrace {
+				r.now = offlineAt.Add(recoveryGrace - dispatchInterval)
 				r.tick()
 				if got := r.task(task.ID); got.State != StateRunning {
 					t.Fatalf("attempt ended while the machine was still offline: %+v", got)
@@ -1502,19 +1503,27 @@ func TestWatchMissingSessionAfterOfflineFailsAsLost(t *testing.T) {
 			r.d.refreshMachines(t.Context())
 			r.tick()
 
-			if tc.offlineFor < lostSessionAfter {
+			if tc.offlineFor < recoveryGrace {
 				if got := r.task(task.ID); got.State != StateRunning {
 					t.Fatalf("attempt ended before the grace period: %+v", got)
 				}
-				r.now = offlineAt.Add(lostSessionAfter - dispatchInterval)
+				r.now = offlineAt.Add(recoveryGrace - dispatchInterval)
 				r.tick()
 				if got := r.task(task.ID); got.State != StateRunning {
 					t.Fatalf("attempt ended at the grace period boundary: %+v", got)
 				}
 				r.tick()
 			}
-			if got := r.task(task.ID); got.State != StateFailed || got.FailureReason != "lost" || got.AttemptNo != 1 {
-				t.Fatalf("missing session did not fail as lost after grace: %+v", got)
+			if got := r.task(task.ID); got.State != StateRunning || got.AttemptNo != 1 || got.Exec == nil ||
+				got.Exec.SessionID != e.SessionID || got.Exec.Worktree != e.Worktree || !got.Exec.PhaseSince.Equal(e.PhaseSince) ||
+				len(r.hub.detached) != 0 || len(r.hub.interrupts) != 0 || slices.Contains(r.nodes.calls, "ats.release") {
+				t.Fatalf("an empty page ended a recovering attempt after grace: %+v", got)
+			}
+			r.now = e.PhaseSince.Add(r.cfg.taskTimeout() - dispatchInterval)
+			r.tick()
+			if got := r.task(task.ID); got.State != StateFailed || got.FailureReason != "timeout" || got.AttemptNo != 1 ||
+				!slices.Equal(r.hub.interrupts, []string{e.SessionID}) {
+				t.Fatalf("missing session did not time out at the original deadline: %+v", got)
 			}
 		})
 	}
@@ -1583,7 +1592,7 @@ func TestDispatcherUsesConfiguredOfflineGraceAndRefreshesSlots(t *testing.T) {
 			r.hub.machines = append(r.hub.machines, hubMachine{ID: alternate})
 			task := r.enqueue(EnqueueInput{})
 			r.tick()
-			r.hub.set("session-1", func(s *hubSession) { s.State = "unknown" })
+			r.hub.set("session-1", func(s *hubSession) { s.State = "offline" })
 			r.tick()
 			offlineAt := r.now
 			r.hub.machines[1].Online = true
@@ -1591,7 +1600,7 @@ func TestDispatcherUsesConfiguredOfflineGraceAndRefreshesSlots(t *testing.T) {
 			r.now = offlineAt.Add(tc.grace - 2*dispatchInterval)
 			r.tick()
 			if got := r.task(task.ID); got.Exec == nil || got.AttemptNo != 1 || got.Exec.OfflineSince == nil || !got.Exec.OfflineSince.Equal(offlineAt) {
-				t.Fatalf("unknown session did not wait through the grace period: %+v", got)
+				t.Fatalf("offline session did not wait through the grace period: %+v", got)
 			}
 			r.tick()
 			if got := r.task(task.ID); got.Exec == nil || got.Exec.MachineID != alternate || got.AttemptNo != 2 {
@@ -2196,7 +2205,8 @@ func TestWatchUsesRateLimitResetHints(t *testing.T) {
 					return
 				}
 				writeJSON(w, http.StatusOK, map[string]any{"sessions": []map[string]string{{
-					"session_id": sessionID, "state": "idle", "turn_error": tc.message, "turn_error_resets_at": tc.resetsAt,
+					"machine_id": testMachine, "session_id": sessionID, "state": "idle",
+					"turn_error": tc.message, "turn_error_resets_at": tc.resetsAt,
 				}}})
 			}))
 			defer srv.Close()

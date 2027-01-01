@@ -407,7 +407,7 @@ func (s *Service) cancelAgentWaitOnWork(ctx context.Context, t Todo) {
 
 // interceptAgentWaitReview turns a provider's ordinary "condition met, supervisor review" signal into a worker wake.
 // The durable outcome is committed before the signal is dropped, so a restart performs the same wake once.
-func (s *Service) interceptAgentWaitReview(g superviseSignal) bool {
+func (s *Service) interceptAgentWaitReview(g supervisequeue.Signal) bool {
 	if g.Kind != supervisequeue.SigReview || g.Todo == "" {
 		return false
 	}
@@ -550,7 +550,7 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 				}
 				var re *rpc.Error
 				if !w.DialogNotified && errors.As(err, &re) && re.Code == screen.DialogOpen {
-					g := superviseSignal{Todo: t.ID, Kind: sigReport, Report: upReportBlocked,
+					g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 						Key: "wait-until-dialog@" + r.At.UTC().Format(time.RFC3339Nano), Machine: w.Machine, Session: w.Session,
 						Detail: i18n.T(s.lang(ctx), "assistant-wait_until.dialog_pending", i18n.Args{"agent": w.Session, "outcome": w.Outcome, "detail": re.Message})}
 					if s.signalReplacing(nil, g) {
@@ -602,7 +602,7 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 				}
 			}
 			if outcome == agentWaitOutcomeFailed {
-				s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: "wait-until-failed@" + r.At.UTC().Format(time.RFC3339Nano),
+				s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: "wait-until-failed@" + r.At.UTC().Format(time.RFC3339Nano),
 					Detail: "The Agent-owned condition watch failed repeatedly after " + r.At.UTC().Format(time.RFC3339) + ": " + w.Failure})
 			}
 		}()
@@ -714,8 +714,8 @@ func (s *Service) sendAgentWaitWake(ctx context.Context, t Todo, r *TaskReview) 
 // outcome make the signal key stable across sweep retries; ordinary worker-owned waits stay silent as before.
 func (s *Service) notifyLinkedAgentWait(t Todo, r *TaskReview, outcome string, now time.Time) {
 	w := r.AgentWait
-	s.signal(superviseSignal{
-		Todo: t.ID, Kind: sigReport, Report: upReportBlocked,
+	s.signal(supervisequeue.Signal{
+		Todo: t.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 		Machine: w.Machine, Session: w.Session, At: now,
 		Key:    "agent-wait-linked@" + r.At.UTC().Format(time.RFC3339Nano) + "@" + outcome,
 		Detail: "The Agent wait linked to your park ended (" + outcome + "): " + oneLine(r.Reason),
@@ -723,7 +723,7 @@ func (s *Service) notifyLinkedAgentWait(t Todo, r *TaskReview, outcome string, n
 }
 
 func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at time.Time, wakeErr error) {
-	g := superviseSignal{Todo: id}
+	g := supervisequeue.Signal{Todo: id}
 	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		p := agentWaitReviewAt(Todo{Supervision: v}, at)
 		if p == nil || p.AgentWait.Fallback {
@@ -739,9 +739,9 @@ func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at
 		if w.Outcome == agentWaitOutcomeTimeout && v.State == todobook.ReviewParked {
 			if !p.DueDeliveredAt.IsZero() {
 				w.RefusalPending = true
-				g.Kind, g.Key = sigParkedDue, parkKey(p)+wakeRefusalSuffix
+				g.Kind, g.Key = supervisequeue.SigParkedDue, parkKey(p)+supervisequeue.WakeRefusalSuffix
 			} else if p.DueAt.IsZero() { // queued reminders recheck the ledger before delivery
-				g.Kind, g.Key = sigParkedDue, parkDueKey(p)
+				g.Kind, g.Key = supervisequeue.SigParkedDue, parkDueKey(p)
 			}
 		} else {
 			v.State, v.PendingSince = todobook.ReviewPending, nil

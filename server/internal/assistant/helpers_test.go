@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -81,24 +82,6 @@ func (s *Service) accepted(ctx context.Context, id, card string) bool {
 	return ok.taken
 }
 
-// agentArchiveChanges is when each of machine's archive records last changed, by session id. A later archive/restore
-// supersedes an older delete tombstone. A subsequent explicit delete still works, without a non-atomic write to two
-// settings keys.
-func (svc *Service) agentArchiveChanges(machine string) map[string]time.Time {
-	out := map[string]time.Time{}
-	defer svc.agentArchives.snapshot.Read()()
-	records := svc.agentArchives.snapshot.Load()
-	if records == nil {
-		return out
-	}
-	for _, rec := range *records {
-		if rec.Session.MachineID == machine {
-			out[rec.Session.SessionID] = rec.ChangedAt
-		}
-	}
-	return out
-}
-
 // inboxAgentPrompt is the AI twin's first message for an item (prompts/inbox/agent.md).
 func (b *inboxBook) inboxAgentPrompt(it *record.InboxItem, owner string, kbc *prompts.KBContext) string {
 	return b.inboxAgentPromptFor(it, owner, kbc, nil, 1, time.UTC)
@@ -108,7 +91,7 @@ func (b *inboxBook) inboxAgentPrompt(it *record.InboxItem, owner string, kbc *pr
 // larkDefault is lark.account: the Feishu account lark_messages reads unless the prompt names another.
 // loc: the user's time zone, which the chain's times are read in.
 func (b *inboxBook) inboxAgentPromptFor(it *record.InboxItem, owner string, kbc *prompts.KBContext, linked *prompts.InboxTask, larkDefault int, loc *time.Location) string {
-	a := b.inboxAgentFor(it, owner, linked, larkDefault, loc)
+	a := b.sorter.AgentFor(it, owner, linked, larkDefault, loc, answerLanguage(string(b.UserLang())))
 	a.KB = kbc
 	return prompts.RenderInboxAgent(a)
 }
@@ -121,6 +104,9 @@ func (s *Service) waitWorkEvents() { s.work.eventWrites.Wait() }
 // withKnowledge gives s, a Service a test built as a literal, the knowledge component and the Inbox's book New gives
 // every Service, with no knowledge base: a literal's knowledge field is nil.
 func withKnowledge(s *Service) *Service {
+	if s.relays == nil {
+		s.relays = relay.New(relayHosts(s), &s.sendFanout.Woken, nil, nil)
+	}
 	s.inbox.assemble(inboxHost{s})
 	s.knowledge = newKnowledge(s, nil)
 	return s

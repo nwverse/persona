@@ -695,9 +695,13 @@ func TestTailReadsTheOldFileToItsEndOnRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = r.Write([]byte("2\n")) // to the old file
-	_, _ = r.Write([]byte("3\n")) // moves it aside first
-	r.Close()
+	defer r.Close()
+	if _, err := r.Write([]byte("2\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Write([]byte("3\n")); err != nil {
+		t.Fatalf("rotate while following the log: %v", err)
+	}
 	waitText(t, &out, "1\n2\n3\n")
 	cancel()
 	if err := <-done; err != nil {

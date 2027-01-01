@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -63,11 +64,11 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 		return time.Time{}, false
 	}
 	if spinning {
-		if handled, known := s.stalledHandled(ctx, t.ID, sigNoProgress, c.SessionID, npSig.Key); !known || handled {
+		if handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigNoProgress, c.SessionID, npSig.Key); !known || handled {
 			return time.Time{}, false
 		}
 	} else {
-		if handled, known := s.stalledHandled(ctx, t.ID, sigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved)); !known || handled {
+		if handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved)); !known || handled {
 			return time.Time{}, false
 		}
 	}
@@ -85,14 +86,14 @@ func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Sess
 	}
 	npSig, spinning := s.noProgressSignal(t, c, now)
 	if spinning {
-		handled, known := s.stalledHandled(ctx, t.ID, sigNoProgress, c.SessionID, npSig.Key)
+		handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigNoProgress, c.SessionID, npSig.Key)
 		return !known || handled
 	}
 	moved := taskprojection.LastSessionProgress(c)
 	if moved.After(intent) {
 		return true
 	}
-	handled, known := s.stalledHandled(ctx, t.ID, sigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved))
+	handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved))
 	return !known || handled
 }
 
@@ -301,7 +302,7 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 			return nil, err
 		}
 		resume := map[string]any{"resume_session_id": a.SessionID, "prompt": continueText}
-		_, err = s.startResolved(sctx, resolved.FollowReadonlyMode(prior, s.followupReadonlyMode(sctx, task)), resume, launchCustodyMeta{Origin: "timeout_continue", TodoID: task.ID})
+		_, err = s.startResolved(sctx, resolved.FollowReadonlyMode(prior, ""), resume, launchCustodyMeta{Origin: "timeout_continue", TodoID: task.ID})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("continue timed-out task in its original session: %w", err)

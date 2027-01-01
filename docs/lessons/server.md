@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Check the computers before taking the update snapshot (#52440)
+
+An empty restart interruption list can still leave a computer unable to confirm an idle session.
+Ask before pausing writers, then ask again because the first check leaves the computer free to start work.
+Test both refusals with an empty interruption list and verify that a late refusal reuses the snapshot.
+
 ## Keep selector values in the read-only proof (#49366)
 
 Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
@@ -349,6 +355,13 @@ credentials with it.
   test that only waits for "two machines" passes without the fix; start merged, mark one pending, and wait for the
   split.
 
+## Keep rejected computers out until their manager lets go
+
+A missing trust row means confirmed. During rejection, mark the computer as leaving before asking its keeper
+to remove it. Undo the mark if that request fails. After removal, keep the block and the pending row until
+credential revocation and trust cleanup succeed. Ordinary removal revokes credentials before deleting the entry
+so a failed revocation leaves a target for retry. Exercise the two orders separately.
+
 ## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
 
 An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
@@ -600,10 +613,10 @@ has already closed the connection, so over TLS the write returns a bare `net.Err
 connection"). Retrying the whole operation on a new login sends the search again, and the server ends that connection
 too: two QQ accounts' `mail_search` failed on every try with `fetch: use of closed network connection`, and nothing
 was logged. What a try already got (the search's UIDs) has to survive into the retry, so the retry only does what
-failed (`listOne` in `server/extensions/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
+failed (`listOne` in `extensions/mail/internal/mail/imap_list.go`). Tell a dead connection by `Client.State() ==
 ConnStateLogout`: the reader sets it before it fails the waiting commands, so a command that failed sees it already,
 and `Client.Close()` then returns the reader's own error, the reason to log. A proxy that closes after a chosen tagged
-answer reproduces it (`server/extensions/mail/program/closed_conn_test.go`).
+answer reproduces it (`extensions/mail/internal/program/closed_conn_test.go`).
 
 ## Under a full-tunnel VPN the default route's address is the tunnel's (#11125)
 
@@ -2563,7 +2576,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
   outside. Test through Node RPC with actual temporary links and no creation.
 - **Literal checks don't stop links**: `stat` / `file` only checked whether the resolved string contained `/Library/Mobile Documents`; a `~/x` symlink into iCloud still reached `os.Stat`, hanging the batch on a locked Mac.
 - **`filepath.EvalSymlinks` isn't enough**: it `Lstat`s component by component; after following a link into iCloud it stats the next component there, so checks after return are too late.
-  Walk components ourselves (`realPath` in `node/pathguard.go`), checking `offLimits` before each `Lstat`; lowercase comparisons because macOS is case-insensitive by default.
+  Walk components ourselves (`Guard.RealPath` in `node/secgate/paths/pathguard.go`), checking `Guard.OffLimits` before each `Lstat`; lowercase comparisons because macOS is case-insensitive by default.
 - **One hung stat mustn't stall the batch**: network drives and sleeping disks hang too. `statPaths` runs 8 concurrently, waits at most 3 seconds overall, and treats nonresponses as `missing`.
 
 ## Verify saved settings on the wire (#7100)
@@ -2689,7 +2702,7 @@ Official extension catalogs embed payload and signatures in one document. Reject
 - Rule: **user sessions outliving their initiating request, connection, or daemon belong in their own transient units** (Linux: `systemd-run --user --unit=…`, fallback `setsid` without user bus).
   Linux `setsid` detaches process groups, not cgroups; default `KillMode=control-group` (Persona hub/node units don't set `KillMode`) kills all same-cgroup processes on service stop/restart.
 - How Persona currently meets this (code review and real-machine checks, 2026-11-04):
-  - herdr server and all panes / Agents: `launchHerdrServer` (`server/internal/node/herdrstart_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
+  - herdr server and all panes / Agents: `LaunchServer` (`server/internal/node/agentexec/termhost/herdr/launcher_unix.go`) detects `systemd/private` under `XDG_RUNTIME_DIR` and available `systemd-run`,
     then launches `systemd-run --user --quiet --collect --unit=persona-herdr-server` into that unit's cgroup, unaffected by hub/node stop or update;
     environments without user systemd (containers etc.) fall back to `setsid`. Real `personad.service` cgroup contained only hub, local `node --stdio`, and `assistant`, no herdr, claude, codex.
   - node self-update rollback: `nodeupdate/watch.go` uses `systemd-run --user --unit=persona-node-update-<id>` ("persona-link passive mode and node service" above).
@@ -3000,7 +3013,8 @@ Explicit `docker.io` references use the same `registry-1.docker.io` API endpoint
 Hub self-update downloaded node binaries only for machines whose platforms were known at that moment. Later-added machines, or never-connected machines with empty os / arch during update, had platforms absent from downloads.
 The release manifest is read only during self-update, with no later fallback: `nodeBinary` in `internal/devices` searches only local `~/.persona/bin/nodes/`, returning
 "hub has no personad for `<os>/<arch>`" if absent; repeated Redeploy fails. If an old platform binary remains from the previous release, it sends that old version and mismatch persists.
-Now download every platform in the release manifest (four, matching `deploy.sh` and images); the hub platform's node binary is the same as hub itself, so reuse that download.
+The first fix downloaded every platform in the release manifest. Since the manager fetches a missing platform from the release itself (`internal/devices/packages.go`), self-update downloads only
+the deployed platforms again (#52680), and sets aside the builds of an earlier update that it does not replace: that second half of the failure does not go away with the fallback.
 For any download/build list derived from current runtime state, consider objects appearing only after update.
 
 The same applies to independent assistants in Web development builds (#30851). A live connection list misses
@@ -3678,6 +3692,9 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
 
 ## A digest instead of the last bytes, a mirror without the lists (2026-11-13, #3197)
 
+- A sender guard keeps the bus up but cannot deliver a large catalog (#13466). Budget the encoded RPC envelope,
+  base64 expansion and newline. Resume only the same owner's exact revision after a new offer, and check ownership
+  again after decoding. A machine can change hands while the last page is being processed.
 - To tell a list only when it changed, `publishList` kept each machine's last `fleet.sessions` bytes for as long as the
   manager ran: 3.6 MB of 36 MB live at 20 computers of 200 sessions. Keep the length and SHA-256 of the JSON instead
   (`sentList`), encode every list into one buffer reused under the lock that orders the sends (`sentMu`), and copy out
@@ -4399,7 +4416,7 @@ Resident/Node and keep only genuinely process-scope, pre-construction tables as 
 parallel state machine for the same table; the hot-upgrade handover has exactly one authority per row.
 
 Lock order across the generations is `Node.mu -> assistant.Resident.mu -> assistant.Recoveries.mu -> assistant.Owner.mu`, with
-`Output.Order.mu -> Node.mu`, `Node.mu -> state.mu` and `titleMu -> switchShare.mu` elsewhere. The cross-generation
+`Output.Order.mu -> Node.mu` and `Node.mu -> state.mu` elsewhere; the lock of a book in `resident.Books` is a leaf. The cross-generation
 recovery chain (`assistant.Recovery`) is guarded by the shared `Recoveries.mu`, **not** by the `Node.mu` of the generation
 that spawned the worker: after an upgrade the adopted Node `b` can end the attempt while the old Node `a`'s handover waits
 on it, and holding `a.mu` does not exclude `b`. Its fields are private to `node/assistant`; wait with `Recoveries.Sending`.

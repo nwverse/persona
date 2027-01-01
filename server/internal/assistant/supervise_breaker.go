@@ -4,32 +4,35 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Circuit breaker and backoff for the background supervisor (#12650). The state and its rules live in
 // assistant/task/background; these Service methods gather the task, session and settings facts the rules need.
 
 // backgroundRoundDelivered records that a supervision digest was delivered to the background supervisor.
-func (s *Service) backgroundRoundDelivered(ctx context.Context, to string, msg relayMsg, now time.Time) {
-	if msg.Tool != superviseTool || !s.isBackground(ctx, to) {
+func (s *Service) backgroundRoundDelivered(ctx context.Context, to string, msg relay.Message, now time.Time) {
+	if msg.Tool != relay.SuperviseTool || !s.isBackground(ctx, to) {
 		return
 	}
-	end, _ := ctx.Value(backgroundDeliveryKey{relayMsgID(to, msg)}).(supervisionEnd)
+	end, _ := ctx.Value(backgroundDeliveryKey{relay.MessageID(to, msg)}).(supervisionEnd)
 	if end.caller.MachineID == "" {
 		end.caller.MachineID = s.directionMachineNow(ctx, to)
 	}
 	end.caller.SessionID = cmp.Or(end.caller.SessionID, to)
 	end.key = to
-	signals, _ := decodeDigestSignals(msg.Signals)
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	snapshots := map[string]background.Snapshot{}
 	for _, g := range signals {
-		if g.Kind != sigAllStopped || g.Todo == "" {
+		if g.Kind != supervisequeue.SigAllStopped || g.Todo == "" {
 			continue
 		}
 		snap := background.NewSnapshot(g.Key, false, "", 0, time.Time{})
@@ -71,6 +74,10 @@ func (s *Service) noteAssistantDenied(ctx context.Context, machine, session, too
 	s.background.Denied(time.Now, tool, short(session), backgroundHost{s})
 }
 
+func backgroundToolProgress(call ToolCall, result string) bool {
+	return supervisepure.BackgroundToolProgress(toolcaps.ForTool(call.Name).BackgroundProgress(), result)
+}
+
 // noteBackgroundToolProgress records the receipt of a tool call that started at ref and made progress.
 func (s *Service) noteBackgroundToolProgress(ctx context.Context, ref background.RoundRef, call ToolCall) {
 	var a struct {
@@ -80,7 +87,7 @@ func (s *Service) noteBackgroundToolProgress(ctx context.Context, ref background
 	}
 	_ = json.Unmarshal(call.Arguments, &a)
 	todoID := a.TodoID
-	if todoID == "" && call.Name == "agent_send" && a.SessionID != "" {
+	if todoID == "" && toolcaps.ForTool(call.Name).ProgressUsesSession() && a.SessionID != "" {
 		if m, ok := s.machineByName(ctx, a.Machine); ok {
 			todoID = s.ActiveTodoOf(m.ID, a.SessionID)
 		} else if a.Machine != "" {
@@ -109,7 +116,7 @@ func (s *Service) recheckBackgroundRound(ctx context.Context, end supervisionEnd
 	owner := end.caller
 	c, ok := s.session(ctx, owner.MachineID, owner.SessionID)
 	if !ok || c.Starting || s.isPlaceholderBackground(owner.MachineID, c) || c.Status != proto.StatusIdle && c.Status != proto.StatusDone ||
-		len(proto.WaitingQueued(c)) != 0 || todoruntime.BackgroundRunning(c) {
+		proto.WaitingQueuedCount(c) != 0 || todoruntime.BackgroundRunning(c) {
 		return
 	}
 	id, kind := s.supervisionInput(ctx, owner.MachineID, owner.SessionID, &c, now)
@@ -127,7 +134,7 @@ func (s *Service) recheckBackgroundRound(ctx context.Context, end supervisionEnd
 
 // applyBackgroundBreaker decides whether a signal routed to the background supervisor may wake it now, fall back
 // once to the main conversation, or be suppressed during backoff.
-func (s *Service) applyBackgroundBreaker(ctx context.Context, here Settings, to string, g superviseSignal, now time.Time) (string, superviseSignal) {
+func (s *Service) applyBackgroundBreaker(ctx context.Context, here Settings, to string, g supervisequeue.Signal, now time.Time) (string, supervisequeue.Signal) {
 	if to == "" || to != here.BackgroundSupervisor || to == here.Main {
 		return to, g
 	}
@@ -135,13 +142,13 @@ func (s *Service) applyBackgroundBreaker(ctx context.Context, here Settings, to 
 	s.background.RecheckActive(ctx, now)
 	decision := s.background.DecideWake(now, to, g.Todo, g.Kind, here.Main, independent, backgroundHost{s})
 	if until := decision.HeldUntil(); !until.IsZero() {
-		g.hold, g.NotBefore = g.hold.DeferUntil(until, g.NotBefore)
+		g.RetryHold, g.NotBefore = g.RetryHold.DeferUntil(until, g.NotBefore)
 	}
 	if decision.Fallback() != nil {
 		// Only the fallback rewrites the signal's recipient; pass-through and suppression keep g.To so the dedup key is stable.
 		g.To = decision.To()
 		fb := decision.Fallback()
-		g.Breaker = &breakerFallback{Kind: fb.Kind(), Tool: fb.Tool(), Rounds: fb.Rounds(), Reason: fb.Reason()}
+		g.Breaker = &supervisequeue.BreakerFallback{Kind: fb.Kind(), Tool: fb.Tool(), Rounds: fb.Rounds(), Reason: fb.Reason()}
 	}
 	return decision.To(), g
 }

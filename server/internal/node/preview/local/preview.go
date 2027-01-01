@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -67,6 +68,10 @@ const (
 
 // previewStillDelay is how long the page stays without a new screencast frame before sending a sharper still frame.
 var previewStillDelay = 150 * time.Millisecond
+
+// previewStillEchoWindow is how long after a still capture finishes a screencast frame is still treated as the
+// compositor echo Page.captureScreenshot caused, rather than a new picture of the page.
+var previewStillEchoWindow = 100 * time.Millisecond
 
 // Binary messages to the web: a picture of the page or a screenshot.
 const (
@@ -137,12 +142,13 @@ type tabItem struct {
 }
 
 type previewTab struct {
-	b       *previewBrowser
-	target  string
-	session string
-	frame   string // the main frame's id
-	conn    io.ReadWriteCloser
-	ua      string // the browser's own user agent (a phone-sized preview changes it)
+	b        *previewBrowser
+	target   string
+	session  string
+	frame    string // the main frame's id
+	windowID int    // the browser window holding the tab (0 when the browser cannot say)
+	conn     io.ReadWriteCloser
+	ua       string // the browser's own user agent (a phone-sized preview changes it)
 
 	wmu sync.Mutex // writes to conn
 
@@ -167,12 +173,21 @@ type previewTab struct {
 	allowPrivate bool
 	proxyAuth    remoteProxyAuth
 
+	// bridge, streamID and tabID bind the active tab to the preview input bridge (input_bridge.go). streamID is
+	// preview.open's stream/session id and tabID is the tab label bound in WebRTC signaling.
+	bridge   *previewInputBridge
+	streamID nodeproto.PreviewSessionID
+	tabID    nodeproto.PreviewTabID
+
 	featPNG            bool
 	frameGen           uint64
 	stillTimer         *time.Timer
 	stillInFlight      bool
 	stillPendingGen    uint64
+	stillDoneGen       uint64 // generation whose still capture was already started (at most one still per generation)
 	stillSentPNG       bool
+	stillEchoBudget    int       // screencast frames still treated as Page.captureScreenshot echoes
+	stillEchoUntil     time.Time // until when a late capture echo is still expected
 	hasLastScreencast  bool
 	lastScreencastHash [32]byte
 	lastScreencastW    uint16
@@ -246,6 +261,7 @@ func (t *previewTab) async(method string, params any, then func(json.RawMessage,
 func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams.Mux, logf func(string, ...any)) (any, error) {
 	var p struct {
 		ID     string  `json:"id"`
+		Tab    string  `json:"tab"`
 		Port   int     `json:"port"`
 		Path   string  `json:"path"`
 		W      int     `json:"w"`
@@ -256,6 +272,11 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 	if err := json.Unmarshal(params, &p); err != nil || p.ID == "" || p.Port <= 0 || p.Port > 65535 {
 		return nil, errors.New("preview.open: need id and port")
 	}
+	tab, err := normalizePreviewTab(p.Tab)
+	if err != nil {
+		return nil, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
+	}
+	p.Tab = string(tab)
 	if p.Path == "" || p.Path[0] != '/' {
 		p.Path = "/" + p.Path
 	}
@@ -284,10 +305,16 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 		host.release(logf)
 		return nil, &rpc.Error{Code: "browser_failed", Message: err.Error()}
 	}
+	if _, err := host.bindPreviewTab(nodeproto.PreviewSessionID(p.ID), tab, t); err != nil {
+		t.close()
+		host.release(logf)
+		return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+	}
 	mine, theirs := net.Pipe()
 	if err := mux.Open(p.ID); err != nil {
 		mine.Close()
 		theirs.Close()
+		t.stopInputBridge()
 		t.close()
 		host.release(logf)
 		return nil, err
@@ -333,6 +360,14 @@ func (b *previewBrowser) newTabWith(ctx context.Context, vp previewViewport, han
 	b.mu.Lock()
 	b.pages[t.session] = t
 	b.mu.Unlock()
+	// Keep the tab's window in step with its logical viewport. A browser that does not know the window (an
+	// older build, a refused command) still gets the emulated viewport below.
+	var window struct {
+		WindowID int `json:"windowId"`
+	}
+	if b.cdp.call(ctx, "", "Browser.getWindowForTarget", map[string]any{"targetId": t.target}, &window) == nil {
+		t.windowID = window.WindowID
+	}
 	var version struct {
 		UserAgent string `json:"userAgent"`
 	}
@@ -381,6 +416,7 @@ func (b *previewBrowser) newTabWith(ctx context.Context, vp previewViewport, han
 // applyViewport sizes the page and (re)starts its pictures at that size.
 func (t *previewTab) applyViewport(restart bool) {
 	v := t.vp
+	t.syncWindowBounds(v)
 	t.cdp("Emulation.setDeviceMetricsOverride", map[string]any{
 		"width": v.w, "height": v.h, "deviceScaleFactor": v.dpr, "mobile": v.mobile, "screenWidth": v.w, "screenHeight": v.h,
 	})
@@ -402,6 +438,35 @@ func (t *previewTab) applyViewport(restart bool) {
 		"format": "jpeg", "quality": previewQuality,
 		"maxWidth": int(math.Round(float64(v.w) * v.dpr)), "maxHeight": int(math.Round(float64(v.h) * v.dpr)), "everyNthFrame": 1,
 	})
+}
+
+// syncWindowBounds keeps the browser window at the logical CSS viewport so its compositor surface matches the
+// emulated metrics (and Page.startScreencast's pixel size). Best effort: a browser that does not support
+// Browser.setWindowBounds, or refuses a state change, keeps the emulated viewport and the tab still opens.
+func (t *previewTab) syncWindowBounds(v previewViewport) {
+	if t.windowID == 0 || t.b == nil || t.b.cdp == nil {
+		return
+	}
+	_ = t.b.cdp.sendNoReply("", "Browser.setWindowBounds", map[string]any{
+		"windowId": t.windowID,
+		"bounds":   map[string]any{"left": 0, "top": 0, "width": v.w, "height": v.h, "windowState": "normal"},
+	})
+}
+
+// frameMatchesViewport reports whether a screencast frame's metadata can belong to the current logical viewport.
+// Uninitialized (zero) metadata is accepted because t.vp is authoritative; logical CSS dimensions and physical
+// pixel dimensions (logical x device scale factor) of the current viewport are accepted. Any other dimensions are
+// a frame from a previous viewport generation and are rejected.
+func (t *previewTab) frameMatchesViewport(metaW, metaH float64) bool {
+	if metaW <= 0 || metaH <= 0 {
+		return true
+	}
+	v := t.vp
+	near := func(a, b float64) bool { return math.Abs(a-b) <= 1 }
+	if near(metaW, float64(v.w)) && near(metaH, float64(v.h)) {
+		return true
+	}
+	return near(metaW, float64(v.w)*v.dpr) && near(metaH, float64(v.h)*v.dpr)
 }
 
 // mobileUA is a desktop Chrome user agent as a phone's (what a dev server's "is this a phone" check looks for).
@@ -431,10 +496,11 @@ func (t *previewTab) close() {
 // run serves the tab until the web leaves or the tab goes away.
 func (t *previewTab) run(start string) {
 	defer t.conn.Close()
+	defer t.stopInputBridge()
 	defer t.stopStill()
 	defer t.close()
 	go t.readWeb()
-	t.send(map[string]any{"t": "ready", "browser": t.b.name, "w": t.vp.w, "h": t.vp.h})
+	t.send(map[string]any{"t": "ready", "browser": t.b.name, "w": t.vp.w, "h": t.vp.h, "session": t.streamID})
 	t.navigate(start)
 	for range t.wake {
 		for _, it := range t.take() {

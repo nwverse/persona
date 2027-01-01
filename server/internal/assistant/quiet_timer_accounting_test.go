@@ -18,9 +18,7 @@ func TestQuietTimerStopDrainsRegisteredCallback(t *testing.T) {
 	s, _ := newQuietServiceOn(t, st)
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(st.release) }) })
-	s.relays.mu.Lock()
-	s.relays.loaded = false
-	s.relays.mu.Unlock()
+	rereadRelay(s)
 	st.mu.Lock()
 	st.block = true
 	st.mu.Unlock()

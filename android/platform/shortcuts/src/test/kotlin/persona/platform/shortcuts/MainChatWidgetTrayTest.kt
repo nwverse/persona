@@ -26,6 +26,7 @@ import persona.core.contracts.api.AssistantInboxDraft
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.domain.sort.AgentPreferences
+import persona.core.domain.tasks.Asker
 import persona.core.domain.tasks.TrayNeedsYouRow
 import persona.core.navigation.HubLinks
 import persona.core.navigation.HubPage
@@ -131,7 +132,8 @@ class MainChatWidgetTrayTest {
         val up = Interaction("budget", "hub", "garden", kind = "question", delegate = Delegate(reason = "Only the owner knows."),
             manager = main.manager, createdAt = at)
         fun shown(card: Interaction, mutes: AgentPreferences = AgentPreferences(), lead: Session = lead0, askers: List<Session> = emptyList()) =
-            MainChatWidgetState.mainTrayNeedsYou(mainKey, main, listOf(main, lead), listOf(card), MainChatTray(mutes = mutes, askers = askers), now, manager)
+            MainChatWidgetState.mainTrayNeedsYou(mainKey, main, listOf(main, lead), listOf(card),
+                MainChatTray(mutes = mutes, askers = askers.associate { it.key to Asker.of(it) }), now, manager)
         assertEquals(listOf("budget"), shown(up).own.map { it.id })
         assertEquals(1, shown(up).count)
         assertEquals(0, shown(up.copy(delegating = true)).count)
@@ -145,6 +147,39 @@ class MainChatWidgetTrayTest {
         assertEquals(1, shown(helper).count)
         assertEquals(0, shown(helper, askers = listOf(Session("hub", "helper", hiddenByDirectory = true))).count)
         assertEquals(0, shown(helper, askers = listOf(Session("hub", "helper", sessionHidden = true))).count)
+    }
+
+    /** Nothing is known of who asked: that something waits, and the way to it, but not what (#51926). */
+    @Test fun aCardOfAnAskerNobodyKnowsYetShowsNoWords() {
+        val card = Interaction("budget", "box", "helper", sessionTitle = "SECRET", kind = "question", summary = "SECRET", foldedUnder = "garden", foldedUnderMachineId = "hub",
+            delegate = Delegate(reason = "SECRET"), createdAt = at)
+        val garden = Session("hub", "garden", assistant = true, status = "idle")
+        fun widget(askers: Map<SessionKey, Asker>?, mutes: AgentPreferences = AgentPreferences()) = MainChatWidgetState.build(
+            paired = true, assistant = AssistantSnapshot(mainSession = mainKey, conversations = listOf(main)), sessions = listOf(main, garden),
+            interactions = listOf(card), resources = context.resources, tray = MainChatTray(mutes = mutes, askers = askers), now = now, manager = manager)
+        val unknown = widget(emptyMap())
+        assertEquals(1 to "Has a question", unknown.pendingCount to unknown.pending?.title)
+        assertEquals("budget" to SessionKey("box", "helper"), unknown.pending!!.let { it.id to SessionKey(it.machineId, it.sessionId) })
+        assertEquals(false, unknown.toString().contains("SECRET"))
+        val helper = SessionKey("box", "helper")
+        assertEquals(1 to "SECRET", widget(mapOf(helper to Asker(hidden = false))).let { it.pendingCount to it.pending?.title })
+        for ((why, got) in listOf(
+            "hidden, as its last row said" to widget(mapOf(helper to Asker(hidden = true))),
+            "hidden, as an earlier run knew" to widget(mapOf(helper to Asker(hidden = true, current = false))),
+            "muted by itself" to widget(emptyMap(), AgentPreferences(sessions = listOf("box/helper"))),
+            "its space is muted" to widget(mapOf(helper to Asker.of(Session("box", "helper", spaceName = "yard"))), AgentPreferences(spaces = listOf("box/yard"))),
+            "what was kept is not read yet" to widget(null),
+        )) assertEquals(why, 0 to null, got.pendingCount to got.pending)
+    }
+
+    /** The stored widget stands in until the app is there: it does not say again what another session asked. */
+    @Test fun aStoredBannerSaysNothingOfAnotherSession() {
+        fun stored(session: SessionKey, target: MainChatPendingTarget = MainChatPendingTarget.Request) = MainChatWidgetState.withoutOthersWords(MainChatWidgetSnapshot(
+            paired = true, phase = MainChatPhase.NeedsYou, mainSession = mainKey, pendingCount = 1,
+            pending = MainChatPendingItem("c", session.machineId, session.sessionId, false, "permission", "SECRET", target)), context.resources).pending!!.title
+        assertEquals("Waiting for your approval", stored(SessionKey("box", "helper")))
+        assertEquals("the main conversation's own", "SECRET", stored(mainKey))
+        assertEquals("a to-do is the owner's own list", "SECRET", stored(mainKey, MainChatPendingTarget.Todo))
     }
 
     @Test fun eachRowOpensItsOwnPlace() {

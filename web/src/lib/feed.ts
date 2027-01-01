@@ -84,6 +84,12 @@ export interface PlanTaskDispatch {
   args?: Record<string, string | number | boolean>;
 }
 
+export interface PlanTaskReroute {
+  from_machine: string;
+  to_machine: string;
+  reason?: string;
+}
+
 export interface PlanTask {
   title: string;
   prompt: string;
@@ -103,7 +109,10 @@ export interface PlanTask {
     choice?: string;
     session_id?: string;
     at?: string;
+    reroute?: PlanTaskReroute;
   };
+  /** Hub-owned reroute trail when a task moved off its originally requested computer. */
+  reroute?: PlanTaskReroute;
   cwd: string;
   workspace?: TaskWorkspace;
   workspace_inferred?: boolean;
@@ -378,6 +387,22 @@ export function hasRestartNotice(feed: readonly FeedItem[], user: { ts?: string 
  *  it is drawn folded as Persona's (`SentLine`), never as the user's bubble. What the user sent has no `from`. */
 export function sentByPersona(it: FeedItem): boolean {
   return it.kind === "routed" && it.body?.from === "assistant";
+}
+
+/** Whether a `routed` feed item carries a fail-visible body lock (interrupted, still_running, owner provenance, or an
+ *  assistant-authored non-inbox receipt missing both non-blank `text` and `new_agent`), matching server
+ *  `timelineRoutedFacts` so unverdicted fallback coalescing fails closed. */
+export function hasLockedRoutedBody(it: FeedItem): boolean {
+  const b = it.body;
+  return !!b && (b.interrupted === true || b.still_running === true
+    || b.owner_quoted === true || b.owner_subscribed === true
+    || b.owner_referenced === true || !!b.owner_reference
+    || (sentByPersona(it) && !isInboxAutoForwardFeed(it) && !field(it, "text")?.trim() && !field(it, "new_agent")));
+}
+
+/** Fallback timeline class for an unverdicted automated `routed` feed item, matching server `timelineRoutedFacts`. */
+export function routedFallbackTimelineClass(it: FeedItem): "inbox_auto_forward" | "settled_dispatch" | "supervision" {
+  return isInboxAutoForwardFeed(it) ? "inbox_auto_forward" : field(it, "new_agent") || field(it, "new_agent_machine") ? "settled_dispatch" : "supervision";
 }
 
 const INBOX_AUTO_FORWARD_PREFIX = /^Inbox auto-forward \(([^)]+)\):/;

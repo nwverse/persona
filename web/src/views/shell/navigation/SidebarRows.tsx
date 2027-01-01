@@ -10,7 +10,7 @@ import { composing } from "../../../lib/send-history";
 import { stateCount, stateName } from "../../../lib/state-labels";
 import { useAgentRowStyle } from "../../../lib/agents-display";
 import { useAgentNaming } from "../../../lib/agent-naming";
-import { activityOf, baseName, externalLink, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionTitle, sessionTitleDetail, stateOf, tabLabel, viewOf } from "../../../lib/format";
+import { activityOf, backgroundWorking, baseName, externalLink, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionTitle, sessionTitleDetail, stateOf, tabLabel, viewOf } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { firstAndCurrent } from "../../../lib/persona-nav";
@@ -19,7 +19,7 @@ import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../
 import { pickMainChat } from "../../../lib/handoff";
 import { stripBase } from "../../../lib/base";
 import { href, mainChatHref, navigate, parse, routePath, type Route } from "../../../lib/router";
-import { recordSmartSessionFocus } from "../../../lib/smart-agent-sort";
+import { recordSmartSessionFocusLazy as recordSmartSessionFocus, useWaitClockTitle } from "../../../lib/sidebar-lazy-helpers";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
 import { endPlacementDrag, isLarkOriginatedConversation, isMovedToAgents, startPlacementDrag } from "../../../lib/conversation-placement";
 import { getState, rememberSessionRow, taskSessionLookup, useStore } from "../../../lib/store";
@@ -38,6 +38,8 @@ import { planInRow, planLabel, planLine } from "../../../lib/plan";
 import { answeredSession, answerPending, lastAnsweredAt } from "../../assistant/answered-lookup";
 import { PersonaAvatar } from "../../assistant/Persona";
 import type { AgentState, Session } from "../../../lib/types";
+import type { Todo } from "../../../lib/todos";
+const EMPTY_TODOS: readonly Todo[] = [];
 import { cx, SidebarFoldChevron, useMenu, useNow } from "../../../ui/atoms";
 import { SecondLine } from "../../../ui/SecondLine";
 import { InfoTip } from "../../../ui/InfoTip";
@@ -45,7 +47,6 @@ import { askConfirm } from "../../../ui/confirm";
 import { PersonaProgressOrbit, StateTally, StatusMark } from "../../../ui/StatusMark";
 import { When } from "../../../ui/When";
 import { runningWorkflows, workflowLine, workflowShortLine } from "../../../lib/workflow-reads";
-import { waitClockTitle } from "../../../lib/background-wait-detail";
 import { ultracodeMarkShown } from "../../../lib/ultracode-reads";
 import { Rolling } from "../../../ui/Rolling";
 import { BrandMark } from "../../../ui/BrandMark";
@@ -125,8 +126,12 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const directPending = waiting ?? main?.pending_interactions ?? 0;
   const pending = badge ?? background?.needs_you ?? directPending;
   const waits = main && !background?.running && isPureBackgroundWait(main);
-  const waitTitle = useStore((store) => (waits && main ? waitClockTitle(main, store.todos) : ""));
-  const busy = background?.running || st === "working" && !waits;
+  const mainTodos = useStore((store) => (waits && main ? store.todos : EMPTY_TODOS));
+  const waitTitle = useWaitClockTitle(Boolean(waits && main), main, mainTodos);
+  const ownBackgroundWork = Boolean(main && !waits && backgroundWorking(main));
+  const ownForegroundWork = Boolean(main && st === "working" && !waits && !ownBackgroundWork && !main.background_waiting);
+  const busy = Boolean(background?.running) || ownForegroundWork || ownBackgroundWork;
+  const backgroundOnly = busy && !ownForegroundWork;
   const treeEnabled = background !== undefined;
   const hint = directionHint(background, t);
   const seenMark = useStore((store) => main?.unseen_result ? store.seen[runtimeIdentity(main)] : undefined);
@@ -135,7 +140,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   );
   const rowDisplay = useConversationRowDisplay();
   const result = directPending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
-  const description = [t("sidebar.persona_main"), (waits || busy && treeEnabled) && (waits ? waitTitle : stateName("working")), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
+  const description = [t("sidebar.persona_main"), (waits || busy && treeEnabled) && (waits ? waitTitle : backgroundOnly ? stateName("background") : stateName("working")), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
   // words left unsent in the main conversation's box, once you are not in it (#5568): its hover card says them
   const draft = draftLine(useLeftDraft(main ? `${main.machine_id}/${main.session_id}` : null));
@@ -185,7 +190,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   if (row) {
     const classicTrailing = pending > 0
       ? <span aria-hidden className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-status-needs/12 px-1 text-label font-semibold text-status-needs-ink tabular-nums">{pending}</span>
-      : ownMark && <span aria-hidden={!waits || undefined} className="flex shrink-0"><StatusMark state={ownMark} waiting={waits} title={waitTitle || undefined} /></span>;
+      : ownMark && <span aria-hidden={!waits || undefined} className="flex shrink-0"><StatusMark state={ownMark} waiting={waits} background={ownBackgroundWork} title={waitTitle || undefined} /></span>;
     const treeTrailing = hint
       ? <span className={cx("min-w-0 shrink-[20] truncate text-submeta tabular-nums", pending > 0 ? "font-medium text-status-needs-ink" : "text-ink-3")}>{hint}</span>
       : rowDisplay.timestamp && main?.updated_at && <When at={main.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className="shrink-0 whitespace-nowrap text-submeta text-ink-3" />;
@@ -213,7 +218,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       >
         <span className="relative inline-flex size-5 shrink-0 items-center justify-center">
           {rpgIcons ? <rpgIcons.RpgRoleIcon role="wizard" size={20} /> : <PersonaAvatar size={18} />}
-          {treeEnabled && busy && <PersonaProgressOrbit shape={rpgIcons ? "tile" : "circle"} />}
+          {treeEnabled && busy && <PersonaProgressOrbit shape={rpgIcons ? "tile" : "circle"} background={backgroundOnly} />}
           {result && <span className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px"><UnseenResultMark small /></span>}
         </span>
         <span className="min-w-(--row-title-min) flex-1 truncate text-meta font-medium text-ink">{label}</span>
@@ -239,8 +244,9 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       </div>
     );
   }
-  const compactMark = treeEnabled && busy ? "working" : pending === 0 ? ownMark : undefined;
-  const both = pending > 0 && Boolean(compactMark);
+  // One mark on the 28 px icon: the waiting count when something waits (the work it is doing is in its name and
+  // tooltip), else the working or own state mark. Two marks on one small icon overlapped.
+  const compactMark = pending > 0 ? undefined : treeEnabled && busy ? "working" : ownMark;
   return (
     <a
       data-compact-main-chat
@@ -259,10 +265,11 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       <Icon name="home" size={16} stroke={1.8} />
       {result && <span className="absolute -bottom-1 -left-1 flex rounded-full bg-canvas"><UnseenResultMark small /></span>}
       {pending > 0 && (
-        <span data-main-compact-badge aria-hidden className={cx("absolute -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface px-1 text-[10.5px] font-semibold text-status-needs-ink tabular-nums shadow-hairline", both ? "end-0" : "-end-1")}>{pending}</span>
+        // just outside the icon's corner, cut out of the rail by a ring in its color
+        <span data-main-compact-badge aria-hidden className="absolute -top-1.5 -end-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface px-1 text-submeta leading-none font-semibold text-status-needs-ink tabular-nums ring-2 ring-canvas">{pending}</span>
       )}
       {compactMark && (
-        <span data-main-compact-status className={cx("absolute flex", both ? "bottom-0.5 end-0.5" : "-top-0.5 -end-0.5")}><StatusMark state={compactMark} waiting={waits} label={Boolean(waits)} title={waitTitle || undefined} /></span>
+        <span data-main-compact-status className="absolute -top-0.5 -end-0.5 flex"><StatusMark state={compactMark} waiting={waits} background={compactMark === "working" && (treeEnabled ? backgroundOnly : ownBackgroundWork)} label={Boolean(waits)} title={waitTitle || undefined} /></span>
       )}
     </a>
   );
@@ -688,7 +695,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const displayTitle = naming ? t("chat-chatview.auto_renaming") : label ?? title;
   const st = activityOf(s);
   const backgroundWait = isPureBackgroundWait(s);
-  const waitTitle = useStore((store) => (backgroundWait ? waitClockTitle(s, store.todos) : ""));
+  const rowTodos = useStore((store) => (backgroundWait ? store.todos : EMPTY_TODOS));
+  const waitTitle = useWaitClockTitle(backgroundWait, s, rowTodos);
   // The mark draws the activity, which tells Unread, Just finished and Awaiting reply apart within `done`; an `error`
   // phase (a refused start, a usage limit, an interrupted session) has no activity of its own, so it draws the phase.
   const phase = stateOf(s);
@@ -705,15 +713,17 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const unread = !showState && unreadShown(s);
   const unseen = unread || (!showState && finished);
   // A conversation row whose own chat is idle / just_finished / usage_limit reflects its subtasks' highest-priority
-  // active phase: needs_you (blue alert ring-dot) > running (spinning orange arc) > starting (hollow orange ring).
+  // active phase: needs_you (blue alert ring-dot) > running (neutral breathing pulse) > starting (hollow orange ring).
   // The conversation's own working, needs_you, unread, or actionable error state always takes precedence.
   const subtaskPhase = !showState ? subtask?.phase : undefined;
+  const ownBackgroundWork = !showState && !backgroundWait && backgroundWorking(s);
   const ownWorking = st === "working" && !backgroundWait;
   const ownPriority = ownWorking || st === "needs_you" || unread || actionableError;
   const subtaskNeeds = !showState && !ownPriority && subtaskPhase === "needs_you";
   const subtaskRunning = !showState && !ownPriority && (subtaskPhase === "running" || (!subtaskPhase && workingMark));
   const subtaskStarting = !showState && !ownPriority && subtaskPhase === "starting";
   const leadActive = subtaskNeeds || subtaskRunning || subtaskStarting;
+  const rowBackgroundWork = ownBackgroundWork || subtaskRunning;
   // where it was opened, marked at the row's end: not on a tab with several panes (endRoom), where a herdr tab is a
   // terminal by definition, each pane's row under it says so, and the mark's room is the title's
   const botSession = showState && !s.assistant && Boolean(s.bot);
@@ -773,7 +783,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const rowDisplay = useConversationRowDisplay();
   const isConvRow = !showState;
   const subtaskNeedsBadge = subtask?.phase === "needs_you" && subtask.needsYou > 0;
-  const subtaskRunBadge = Boolean(subtask && (subtask.phase === "running" || subtask.phase === "starting") && subtask.activeCount > 0);
+  const subtaskRunBadge = Boolean(subtask && (subtask.phase === "running" || subtask.phase === "starting" || subtask.phase === "queued") && subtask.activeCount > 0);
   const subtaskDeferredBadge = (subtask?.deferred ?? 0) > 0;
   const subtaskVerifyBadge = (subtask?.userCheck ?? 0) > 0;
   const showSubtaskBadge = Boolean(
@@ -818,6 +828,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
     <StatusMark
       state={stateMarkState}
       starting={subtaskStarting}
+      background={rowBackgroundWork}
       awaiting={leadActive ? false : awaiting}
       finished={leadActive ? false : finished}
       waiting={!leadActive && backgroundWait}
@@ -835,6 +846,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const chatRow = !showState && icon === "chat";
   const combinedRoleAvatar = Boolean(rpgIcons && role && (!thin || alignDirectionEnd));
   const roleOrbit = ownWorking || subtaskRunning || subtaskStarting;
+  const roleOrbitBackground = rowBackgroundWork && !subtaskStarting;
   const roleStatusBadge = result
     ? { result: true }
     : (unseen || st === "needs_you" || subtaskNeeds || actionableError || backgroundWait && !leadActive || (thin && (st === "unread" || awaiting || finished || phase === "error")))
@@ -971,7 +983,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           navigate({ name: "todos", view: "list", ...(main && row.session_id !== main ? { conversation: row.session_id } : {}) });
           return;
         }
-        if (badgeKind === "running" || badgeKind === "starting") requestRunningTray(row.session_id);
+        if (badgeKind === "running" || badgeKind === "starting" || badgeKind === "queued") requestRunningTray(row.session_id);
       }
       rememberSessionRow(row);
       if (!row.assistant) recordSmartSessionFocus(row.machine_id, row.session_id);
@@ -1140,7 +1152,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           time; a row without the agent's mark keeps the state in its own slot at the start */}
       {style === "cards" && <span aria-hidden className="absolute inset-y-2 left-1 w-1 rounded-full" style={{ background: STRIPE[stripeOf(st, phase, leadActive)] }} />}
       {rpgIcons && role && !thin && (
-        <rpgIcons.RpgRoleIcon role={role} size={20} slot orbit={roleOrbit} status={roleStatusBadge} />
+        <rpgIcons.RpgRoleIcon role={role} size={20} slot orbit={roleOrbit} orbitBackground={roleOrbitBackground} status={roleStatusBadge} />
       )}
       {style === "avatar" ? (
         <span className="relative mt-0.5 flex shrink-0">
@@ -1150,7 +1162,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       ) : thin ? (
         <>
           {rpgIcons && role ? (
-            <rpgIcons.RpgRoleIcon role={role} size={18} slot={alignDirectionEnd} orbit={alignDirectionEnd && roleOrbit} status={alignDirectionEnd ? roleStatusBadge : undefined} />
+            <rpgIcons.RpgRoleIcon role={role} size={18} slot={alignDirectionEnd} orbit={alignDirectionEnd && roleOrbit} orbitBackground={alignDirectionEnd && roleOrbitBackground} status={alignDirectionEnd ? roleStatusBadge : undefined} />
           ) : (
             <CodingAgentAvatar session={s} size={16} markSize={15} ring="canvas" />
           )}

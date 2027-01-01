@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// New Agent's workspaces (#7259): the selected computer's catalog workspaces an Agent can start in, Paseo's main
 /// checkouts, worktrees and folders included. The same rule as the web's `lib/workspace-start.ts` and Android's

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -270,7 +272,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		if err := setModel(t, n, sidA, "opus"); err == nil {
 			t.Fatal("confirmed with nothing to go by")
 		}
-		n.noteSwitchedModel(sidA, proto.PendingSwitch{}) // the session moved to another launcher's process
+		switchConnection{n}.NoteSwitchedModel(sidA, proto.PendingSwitch{}) // the session moved to another launcher's process
 		record("opus")
 		if got := shownModelOf(t, n); got == "opus" {
 			t.Fatalf("the old process's switch shows on the new launcher: %q", got)
@@ -430,20 +432,17 @@ func TestSetModelHonorsContextCancel(t *testing.T) {
 func TestCCPluginSetSettingsHonorsContextCancel(t *testing.T) {
 	n, _, home := herdrNode(t)
 	noPaneEnv(t)
-	oldPick := ccPluginPickupWait
-	ccPluginPickupWait = 200 * time.Millisecond
-	t.Cleanup(func() { ccPluginPickupWait = oldPick })
-
+	n.pluginDelivery = ccplugin.NewDelivery(200*time.Millisecond, 0, 0, 0)
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "idle", nil, nil)
 	n.ccPlugins.Mu.Lock()
 	if n.ccPlugins.Sessions == nil {
-		n.ccPlugins.Sessions = map[string]*ccPluginSession{}
+		n.ccPlugins.Sessions = map[string]*peer.PluginSession{}
 	}
-	n.ccPlugins.Sessions[sidA] = &ccPluginSession{
+	n.ccPlugins.Sessions[sidA] = &peer.PluginSession{
 		Pid:  os.Getpid(),
-		Caps: ccPluginCaps{Settings: true},
+		Caps: peer.PluginCaps{Settings: true},
 		Seen: time.Now(),
-		Acks: map[string]chan ccPluginAck{},
+		Acks: map[string]chan peer.PluginAck{},
 	}
 	n.ccPlugins.Mu.Unlock()
 
@@ -500,22 +499,22 @@ func TestCCPluginSetSettingsHonorsContextCancel(t *testing.T) {
 func TestSetModelAndModesRefusesPluginDuringSwitch(t *testing.T) {
 	n, _, home := herdrNode(t)
 	noPaneEnv(t)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "idle", nil, nil)
 	n.ccPlugins.Mu.Lock()
 	if n.ccPlugins.Sessions == nil {
-		n.ccPlugins.Sessions = map[string]*ccPluginSession{}
+		n.ccPlugins.Sessions = map[string]*peer.PluginSession{}
 	}
-	n.ccPlugins.Sessions[sidA] = &ccPluginSession{
+	n.ccPlugins.Sessions[sidA] = &peer.PluginSession{
 		Pid:  os.Getpid(),
-		Caps: ccPluginCaps{Settings: true},
+		Caps: peer.PluginCaps{Settings: true},
 		Seen: time.Now(),
-		Acks: map[string]chan ccPluginAck{},
+		Acks: map[string]chan peer.PluginAck{},
 	}
 	n.ccPlugins.Mu.Unlock()
 
-	done := n.markSwitching(sidA)
+	done := n.books().Switches().Mark(sidA)
 	defer done()
 
 	_, _, _, err := n.setModelAndModes(context.Background(), sidA, "opus", "", "high", false, nil)

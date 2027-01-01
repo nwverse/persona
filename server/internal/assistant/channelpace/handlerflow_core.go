@@ -176,7 +176,7 @@ func ReplyToolsHidden(machine, session string, aside bool) bool {
 
 // AnchorPresent reports whether a reply anchor exists for the canonical
 // machine/session.
-func AnchorPresent(anchors channelroute.Anchors, canonicalMachine, session string) bool {
+func AnchorPresent(anchors channel.Anchors, canonicalMachine, session string) bool {
 	_, ok := anchors.Lookup(canonicalMachine, session)
 	return ok
 }
@@ -184,7 +184,7 @@ func AnchorPresent(anchors channelroute.Anchors, canonicalMachine, session strin
 // SendChannelReply validates the anchor and dispatches a channel reply, recording
 // the reply mark when send succeeds. Local assistant-directory images are read
 // only when the original request was verified as a private reply to the owner.
-func SendChannelReply(anchors channelroute.Anchors, machine, session string, aside bool, args json.RawMessage,
+func SendChannelReply(anchors channel.Anchors, machine, session string, aside bool, args json.RawMessage,
 	stillCurrent func(machine, session, id string, original assistantwire.ChannelAnchor) bool,
 	send func(contribution string, reply channel.SendParams, machine string, current func() bool) error,
 	noteReplied func(contribution, replyTo string),
@@ -192,7 +192,7 @@ func SendChannelReply(anchors channelroute.Anchors, machine, session string, asi
 	if aside {
 		session = ""
 	}
-	return anchors.SendReply(machine, session, args, func(original assistantwire.ChannelAnchor, id string, reply channel.SendParams) error {
+	return channelroute.SendReply(anchors, machine, session, args, func(original assistantwire.ChannelAnchor, id string, reply channel.SendParams) error {
 		localMachine := "" // files on its computer only in an answer the owner alone sees
 		if original.Private {
 			localMachine = machine

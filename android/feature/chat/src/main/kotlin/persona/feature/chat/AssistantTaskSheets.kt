@@ -629,6 +629,7 @@ private fun TaskBoardSheet(host: AssistantTaskHost, onDismiss: () -> Unit) {
             agents.filter { it.agentState != AgentState.NeedsYou })
         section(R.string.chat_task_board_unread, rows.filter { it.second == TaskState.Unread })
         section(R.string.chat_task_board_followup, rows.filter { it.second == TaskState.Followup })
+        section(persona.core.designsystem.R.string.designsystem_core_state_unknown, rows.filter { it.second == TaskState.Unknown })
         section(R.string.chat_task_board_done, rows.filter { it.second == TaskState.Done })
         section(R.string.chat_task_board_failed, rows.filter { it.second == TaskState.Failed })
     }

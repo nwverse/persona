@@ -1170,8 +1170,9 @@ body {
 .dark { --project-other: #4bbfcc; }
 /* The user's own messages: iOS Agents' pale blue (apple/Shared/Design/Styles/Glass.swift, ColorSpec.blue, #2672);
    a message relayed from another conversation and a tool's inline detail keep the neutral gray. */
-@theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); }
+@theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); --color-status-working: var(--status-working); }
 @keyframes breathe{0%,to{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+@keyframes bg-pulse{0%,to{opacity:.95}50%{opacity:.42}}
 @keyframes slide-up{0%{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
 /* a Feishu message a Pin jumped to: lit, then gone */
 @keyframes pin-flash{0%,35%{opacity:.9}to{opacity:0}}
@@ -1361,9 +1362,9 @@ button:disabled { cursor: default; }
   &:is(p, li, blockquote) { text-wrap: pretty; }
   &:not(:has(.code-block, pre, .md-table, .md-table-wrap, table, .katex-display, img, .card-ui)) {
     max-width: 65ch;
-    /* The transcript column itself is the measure: its source rows, cards and reply edges stay aligned at every
-       width. Public shares and other prose surfaces keep their independent reading measure. */
-    &:where([data-chat-scroll] [data-answer] *) { max-width: none; }
+    &:where([data-chat-scroll] [data-answer] .prose-j:lang(zh) *) { max-width: 42ic; }
+    /* Wide is an explicit choice to use the whole column. */
+    &:where(:root[data-chat-width="wide"] [data-chat-scroll] *) { max-width: none; }
   }
 }
 .prose-j :is(h1, h2, h3, h4) { font-weight: 600; }
@@ -1624,9 +1625,9 @@ a.path-link { text-decoration-color: transparent; }
 
 [data-question-body] { --question-body-limit: 220px; }
 /* Chat reading width (Settings › Appearance, ui/look.ts; ChatView's header): the transcript column, and the message box
-   either matching it (the default) or, with data-chat-composer="wide", overhanging it by 64 px. Focus 760, Comfort 1040,
+   either matching it (the default) or, with data-chat-composer="wide", overhanging it by 64 px. Focus 760, Comfort 880,
    Wide 1160; the orthogonal composer rule follows whichever transcript width is chosen. */
-:root { --chat-stream-max: 1040px; --chat-composer-max: var(--chat-stream-max); }
+:root { --chat-stream-max: 880px; --chat-composer-max: var(--chat-stream-max); }
 :root[data-chat-width="focus"] { --chat-stream-max: 760px; }
 :root[data-chat-width="wide"] { --chat-stream-max: 1160px; }
 :root[data-chat-composer="wide"] { --chat-composer-max: calc(var(--chat-stream-max) + 64px); }
@@ -1887,15 +1888,22 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; }
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
+.status-mark[data-shape="bg"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; animation: bg-pulse 2.4s ease-in-out infinite; }
+.status-mark[data-shape="bg"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
+.status-mark[data-shape="bg"] > svg { width: 100%; height: 100%; }
 .status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--status-arc); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
-.status-mark.sidebar-persona-orbit[data-shape="arc"] {
-  --mark-color: var(--orange);
+.status-mark.sidebar-persona-orbit[data-shape="arc"],
+.status-mark.sidebar-persona-orbit[data-shape="bg"] {
   --mark-spin-size: var(--sidebar-persona-orbit);
   position: absolute;
   inset: calc((100% - var(--sidebar-persona-orbit)) / 2);
+  width: var(--mark-spin-size);
+  height: var(--mark-spin-size);
   margin: 0;
   pointer-events: none;
 }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] { --mark-color: var(--orange); }
+.status-mark.sidebar-persona-orbit[data-shape="bg"] { color: var(--mark-color); border-radius: 9999px; }
 .status-mark.sidebar-persona-orbit[data-orbit-shape="tile"] {
   --mark-spin-size: var(--sidebar-tile-orbit, 24px);
   inset: calc((100% - var(--mark-spin-size)) / 2);
@@ -1906,6 +1914,13 @@ select:not([multiple], [size], .appearance-none) {
   animation: none;
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
+}
+.status-mark.sidebar-persona-orbit[data-orbit-shape="tile"][data-shape="bg"] {
+  padding: 0;
+  overflow: visible;
+  mask: none;
+  box-shadow: inset 0 0 0 1.5px var(--mark-color);
+  animation: bg-pulse 2.4s ease-in-out infinite;
 }
 .sidebar-tile-orbit-track {
   position: absolute;
@@ -2013,10 +2028,10 @@ select:not([multiple], [size], .appearance-none) {
     padding-left: var(--mac-header-inset, 1rem);
   }
   [data-app-shell][data-mac-bay="rail"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
-    padding-left: 202px;
+    padding-left: 146px;
   }
   [data-app-shell][data-mac-bay="hidden"] > main > .min-h-0 :is(header.h-14, header[data-terminal-header]) {
-    padding-left: 256px;
+    padding-left: 200px;
   }
   [data-app-shell]:is([data-mac-bay="rail"], [data-mac-bay="hidden"], [data-sidebar-animating="1"]) > main > .min-h-0 > * > :not(:first-child) :is(header.h-14, header[data-terminal-header]) {
     padding-left: 1rem;

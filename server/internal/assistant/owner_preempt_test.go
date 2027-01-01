@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 
@@ -53,10 +54,10 @@ func preemptService(t *testing.T) (*Service, *fakeHub, string) {
 func TestOwnerPreemptsBackgroundRound(t *testing.T) {
 	ctx := context.Background()
 	notice := prompts.RenderTaskNotice(prompts.TaskNotice{Title: "Build", Machine: "server", State: "done", Text: "Built."})
-	for _, msg := range []relayMsg{
-		{Tool: superviseTool, Text: "A supervision prompt."},
+	for _, msg := range []relay.Message{
+		{Tool: relay.SuperviseTool, Text: "A supervision prompt."},
 		{Tool: "conversation_send", From: "c2", FromTitle: "Side", Text: "Please look."},
-		{Tool: noticeTool, From: "todo1", FromTitle: "Build", Text: notice, State: "done"},
+		{Tool: relay.NoticeTool, From: "todo1", FromTitle: "Build", Text: notice, State: "done"},
 	} {
 		t.Run(msg.Tool, func(t *testing.T) {
 			s, f, main := preemptService(t)
@@ -66,7 +67,7 @@ func TestOwnerPreemptsBackgroundRound(t *testing.T) {
 			if _, set := f.lastSend(t)["interject_background"]; set {
 				t.Fatal("the background message itself interjects")
 			}
-			if held := s.supervising(main); held != (msg.Tool == superviseTool) {
+			if held := s.supervising(main); held != (msg.Tool == relay.SuperviseTool) {
 				t.Fatalf("pushes held: %v", held)
 			}
 			// Before any list shows the round working, and after.
@@ -101,7 +102,7 @@ func TestOwnerPreemptsBackgroundRound(t *testing.T) {
 func TestOwnerPreemptSurvivesFailedSend(t *testing.T) {
 	ctx := context.Background()
 	s, f, main := preemptService(t)
-	if err := s.deliverRelay(ctx, "server", main, relayMsg{Tool: superviseTool, Text: "A supervision prompt."}); err != nil {
+	if err := s.deliverRelay(ctx, "server", main, relay.Message{Tool: relay.SuperviseTool, Text: "A supervision prompt."}); err != nil {
 		t.Fatal(err)
 	}
 	seeStatus(s, f, main, proto.StatusWorking)
@@ -118,7 +119,7 @@ func TestOwnerPreemptSurvivesFailedSend(t *testing.T) {
 // backgroundRoundStartWait.
 func TestOwnerPreemptRoundNeverSeen(t *testing.T) {
 	ctx := context.Background()
-	supervise := relayMsg{Tool: superviseTool, Text: "A supervision prompt."}
+	supervise := relay.Message{Tool: relay.SuperviseTool, Text: "A supervision prompt."}
 	s, f, main := preemptService(t)
 	if err := s.deliverRelay(ctx, "server", main, supervise); err != nil {
 		t.Fatal(err)
@@ -194,7 +195,7 @@ func TestViewActionPreemptsBackgroundRound(t *testing.T) {
 	ctx := context.Background()
 	s, f, main := preemptService(t)
 	action := db.AssistantViewActionRow{Conversation: main, MachineID: "server", MessageID: "m1", Text: "Yes."}
-	if err := s.deliverRelay(ctx, "server", main, relayMsg{Tool: superviseTool, Text: "A supervision prompt."}); err != nil {
+	if err := s.deliverRelay(ctx, "server", main, relay.Message{Tool: relay.SuperviseTool, Text: "A supervision prompt."}); err != nil {
 		t.Fatal(err)
 	}
 	seeStatus(s, f, main, proto.StatusWorking)
@@ -219,7 +220,7 @@ func TestViewActionPreemptsBackgroundRound(t *testing.T) {
 func TestManagerMessagePreemptsNothing(t *testing.T) {
 	ctx := context.Background()
 	s, f, main := preemptService(t)
-	if err := s.deliverRelay(ctx, "server", main, relayMsg{Tool: superviseTool, Text: "A supervision prompt."}); err != nil {
+	if err := s.deliverRelay(ctx, "server", main, relay.Message{Tool: relay.SuperviseTool, Text: "A supervision prompt."}); err != nil {
 		t.Fatal(err)
 	}
 	seeStatus(s, f, main, proto.StatusWorking)
@@ -266,7 +267,7 @@ func TestOwnerRoundKeepsSetting(t *testing.T) {
 	s, f, main := preemptService(t)
 	ownerSend(t, s, main, "do the long thing")
 	seeStatus(s, f, main, proto.StatusWorking)
-	if err := s.deliverRelay(ctx, "server", main, relayMsg{Tool: superviseTool, Text: "A supervision prompt."}); err != nil {
+	if err := s.deliverRelay(ctx, "server", main, relay.Message{Tool: relay.SuperviseTool, Text: "A supervision prompt."}); err != nil {
 		t.Fatal(err)
 	}
 	if got := ownerSend(t, s, main, "one more thing"); got["interject_background"] != nil {
@@ -284,7 +285,7 @@ func TestOwnerRoundKeepsSetting(t *testing.T) {
 func TestOwnerPreemptMark(t *testing.T) {
 	ctx := context.Background()
 	s, f, main := preemptService(t)
-	supervise := relayMsg{Tool: superviseTool, Text: "A supervision prompt."}
+	supervise := relay.Message{Tool: relay.SuperviseTool, Text: "A supervision prompt."}
 	if err := s.deliverRelay(ctx, "server", main, supervise); err != nil {
 		t.Fatal(err)
 	}

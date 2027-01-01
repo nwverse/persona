@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -157,9 +158,9 @@ func TestOwnerPresentAndIdleKeepTheCurrentDecisionCard(t *testing.T) {
 	if notified {
 		t.Fatal("presence claimed another wake for the current decision")
 	}
-	for _, g := range []superviseSignal{
-		{Todo: todo.ID, Kind: sigOwnerPresent, Key: key},
-		{Todo: todo.ID, Kind: sigIdle, Key: "old-stop"},
+	for _, g := range []supervisequeue.Signal{
+		{Todo: todo.ID, Kind: supervisequeue.SigOwnerPresent, Key: key},
+		{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "old-stop"},
 	} {
 		if _, ok, _ := s.digestEntryRecheck(t.Context(), g, "", true); ok {
 			t.Fatalf("queued %s can still wake the supervisor", g.Kind)

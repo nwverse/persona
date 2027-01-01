@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -65,7 +66,7 @@ func TestAssistantHandoffPreservesMixedLanguageSummaryAboveRuneGate(t *testing.T
 	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{id: time.Now()})
 	n.localTranscripts.Files().Put(id, transcript.NewFile(path))
 
-	handoff, err := n.assistantHandoff(context.Background(), id, false)
+	handoff, err := n.assistantHandoff(context.Background(), id, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,7 @@ func TestAssistantHandoffReferenceOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var h Handoff
+		var h sessionassistant.Handoff
 		if err := json.Unmarshal(raw, &h); err != nil || h.NativeSessionID != id || h.TranscriptPath != want || h.Summary != "" || len(h.Recent) != 0 {
 			t.Fatalf("reference = %s, err = %v", raw, err)
 		}
@@ -127,12 +128,12 @@ func TestAssistantHandoffReferenceOnly(t *testing.T) {
 
 func TestAssistantHandoffCodexThread(t *testing.T) {
 	n, _ := testNode(t)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	const thread = "11111111-2222-4333-8444-555555555555"
 	home := t.TempDir()
 	writeMetaRollout(t, home, thread, `{"id":"`+thread+`","cwd":"/work/app","source":"cli"}`, time.Now())
 	path := rolloutPath(home, thread)
-	id := n.registerCodex(home, thread, path)
+	id := n.codexPool.Register(home, thread, path)
 	native, got := n.handoffReference(id)
 	if id == thread || native != thread || path == "" || got != path {
 		t.Fatalf("key %q resolved to (%q, %q), want (%q, %q)", id, native, got, thread, path)

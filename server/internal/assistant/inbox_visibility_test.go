@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -128,7 +129,7 @@ func TestInboxVisibilityQuarantineReleasesQueuedAndHandling(t *testing.T) {
 				it.Agent.State, it.Agent.SessionID = record.AgentRunning, "synthetic-session"
 				it.SetHandling(record.HandlingLooking, "", now)
 			}
-			h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
+			h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 			if !it.VisibilityExcluded {
 				t.Fatal("quarantine marker was not persisted on the item")
 			}
@@ -191,7 +192,7 @@ func TestInboxVisibilityQuarantineAndFreshConfigBlocksSuggestions(t *testing.T) 
 	t.Run("quarantine", func(t *testing.T) {
 		h, lark, it := handledPrivateLarkHub(t, "Synthetic reply before quarantine")
 		setPrivateVisibility(h)
-		h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
+		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 		if record.CurrentSuggestion(it) == nil {
 			t.Fatal("quarantine deleted the suggestion instead of retaining its audit")
 		}
@@ -233,8 +234,8 @@ func TestInboxVisibilityQuarantineAndFreshConfigBlocksSuggestions(t *testing.T) 
 			t.Fatalf("test setup: sent=%d attempt=%+v", len(lark.got), a)
 		}
 		text, proposal := a.Text, a.Proposal
-		h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
-		h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
+		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
+		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 		if !it.VisibilityExcluded || len(it.SuggestionAttempts) != 1 || a.Status != suggestionSent || a.Text != text || a.Proposal != proposal || len(lark.got) != 1 {
 			t.Fatalf("sent audit or resend changed during quarantine: attempts=%+v sent=%+v", it.SuggestionAttempts, lark.got)
 		}
@@ -273,7 +274,7 @@ func TestInboxVisibilityFreshNonReplySuggestion(t *testing.T) {
 				it.Agent.SessionID = "session-visibility-association"
 				h.Service.inbox.Release()
 			}
-			if _, _, err := h.Service.suggest(context.Background(), "session-visibility-association", suggestIn{Kind: SuggestConclusion, Text: "Delayed private conclusion", Outcome: "fyi"}); err == nil || record.CurrentSuggestion(it) != nil {
+			if _, _, err := h.Service.suggest(context.Background(), "session-visibility-association", assist.SuggestIn{Kind: SuggestConclusion, Text: "Delayed private conclusion", Outcome: "fyi"}); err == nil || record.CurrentSuggestion(it) != nil {
 				t.Fatalf("conclusion used pre-wait visibility: err=%v sug=%+v", err, record.CurrentSuggestion(it))
 			}
 		})
@@ -387,7 +388,7 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 			})
 			it := putLarkVisibilityItem(h, "lark:synthetic-private:classifier", "synthetic-private", time.Now())
 			it.Context, it.VisibilityExcluded = "SECRET-PRIVATE-CLASSIFIER", persistent
-			h.Service.classifyInboxReplyPolicies(t.Context(), policy)
+			h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), policy)
 			if !it.VisibilityExcluded || it.ReplyCategory != "" || len(calls()) != 0 {
 				t.Fatalf("excluded classifier: excluded=%v cat=%q calls=%d", it.VisibilityExcluded, it.ReplyCategory, len(calls()))
 			}
@@ -398,7 +399,7 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 		setPrivateVisibility(h)
 		it := putLarkVisibilityItem(h, "lark:synthetic-private:folder", "synthetic-private", time.Now())
 		it.Preview, it.FolderOf = "SECRET-PRIVATE-FOLDER", ""
-		if err := h.Service.fileBatch(t.Context(), []string{it.ID}); err != nil || !it.VisibilityExcluded || len(calls()) != 0 {
+		if err := assist.FileBatch(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, []string{it.ID}); err != nil || !it.VisibilityExcluded || len(calls()) != 0 {
 			t.Fatalf("folder pass: err=%v excluded=%v calls=%d", err, it.VisibilityExcluded, len(calls()))
 		}
 	})
@@ -457,7 +458,7 @@ func TestInboxVisibilityFolderExamplesVetoBeforeModel(t *testing.T) {
 	addEx("lark:synthetic-allowed:folder-example", "synthetic-allowed", "ORDINARY-EXAMPLE", "Ordinary Sender", false)
 	target := putLarkVisibilityItem(h, "lark:synthetic-allowed:folder-target", "synthetic-allowed", time.Now())
 	target.Title = "ORDINARY-TARGET"
-	if err := h.Service.fileBatch(t.Context(), []string{target.ID}); err != nil || len(calls()) != 1 {
+	if err := assist.FileBatch(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, []string{target.ID}); err != nil || len(calls()) != 1 {
 		t.Fatalf("folder classification: err=%v calls=%d", err, len(calls()))
 	}
 	prompt := calls()[0].System + "\n" + calls()[0].User

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/codexwake"
 	"github.com/nwverse/persona/server/internal/db"
@@ -226,8 +227,8 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 	if terminal {
 		key = "codex_goal_sync:terminal:" + ref.MachineID + ":" + ref.SessionID + ":" + string(code)
 	}
-	s.signal(superviseSignal{
-		Todo: t.ID, Kind: sigCheck, Report: checkErrorReport,
+	s.signal(supervisequeue.Signal{
+		Todo: t.ID, Kind: supervisequeue.SigCheck, Report: checkErrorReport,
 		Key:     key,
 		Machine: ref.MachineID, Session: ref.SessionID,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.codex_goal_sync_failed", i18n.Args{"reason": clip(detail, 500)}),

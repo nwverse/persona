@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -17,43 +19,20 @@ import (
 // Herdr names the raw thread. A running process identifies its home; without one
 // use a unique indexed rollout, or verify a legacy rollout before claiming it.
 func (n *Node) codexPaneOwner(a host.Agent, reported, bound string) (home string, verified bool) {
-	r := n.codices
+	r := n.codexPool
 	if r == nil {
 		return n.codexHome(), true
 	}
 	if kind := host.ParsePane(a.PaneID).Kind; kind != host.Herdr && kind != host.HerdrCore {
 		if reported == "" && bound != "" {
-			if s, ok := n.codexSource(bound); ok && s.home != "" {
-				return s.home, true
+			if s, ok := n.codexPool.Source(bound); ok && s.Home() != "" {
+				return s.Home(), true
 			}
 		}
 		return n.codexPaneHome(a.PaneID), true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	paneHome := r.byPane[a.PaneID]
-	var boundHome string
-	boundOK, boundUsable := false, false
-	if reported == "" && bound != "" {
-		if s, ok := r.threads[bound]; ok {
-			boundOK = true
-			boundUsable = s.path != "" || bound != s.thread
-			boundHome = s.home
-		}
-	}
-	var matches []codexhome.OwnerThread
-	if reported != "" {
-		for _, s := range r.threads {
-			if s.thread == reported && s.path != "" {
-				matches = append(matches, codexhome.NewOwnerThread(s.home, s.thread, s.path))
-			}
-		}
-	}
-	_, _, titleNamed := codexrewrite.TitleName(a.Title)
-	decision := codexhome.ResolveHerdrOwner(codexhome.NewHerdrOwnerFacts(
-		paneHome, boundHome, boundOK, boundUsable, matches, reported == "",
-		len(r.config.Homes) > 1, titleNamed, n.codexHome()))
-	return decision.Home(), decision.Verified()
+	_, _, named := codexrewrite.TitleName(a.Title)
+	return r.HerdrOwner(a.PaneID, reported, bound, named, n.codexHome())
 }
 
 type codexPaneQuery struct {
@@ -126,7 +105,7 @@ func (n *Node) codexPaneIdentityWith(a host.Agent, bound string, waiting bool, t
 	}
 	if reported == "" && hook != "" {
 		bound = hook
-	} else if n.codices != nil && bound != "" && n.otherProduct(bound) {
+	} else if n.codexPool != nil && bound != "" && n.OtherProduct(bound) {
 		bound = "" // a switch from another engine started this Codex in that session's pane (#34362): not its thread
 	}
 	q := codexPaneQuery{reported: reported, bound: bound, title: a.Title, waiting: waiting, hook: hook}
@@ -140,19 +119,19 @@ func (n *Node) codexPaneIdentityWith(a host.Agent, bound string, waiting bool, t
 				q.moved = st.Pane() != "" && st.Pane() != a.PaneID
 			}
 		}
-		if source, ok := n.codexSource(bound); ok && source.home == q.home {
-			q.bound = source.thread // a pane binding is already a public ID
-		} else if n.codices != nil && strings.HasPrefix(bound, "c0de-") {
+		if source, ok := n.codexPool.Source(bound); ok && source.Home() == q.home {
+			q.bound = source.Thread() // a pane binding is already a public ID
+		} else if n.codexPool != nil && strings.HasPrefix(bound, "c0de-") {
 			return codexPaneMatch{}, false
 		}
 	}
 	if _, _, ok := codexrewrite.TitleName(a.Title); ok || (q.reported != "" && n.hasCodexRewriteCandidate(q.home, q.reported, q.hook, q.bound)) {
 		q.taken = strings.Join(slices.Sorted(maps.Keys(taken)), "\x00")
 	}
-	if n.codices == nil {
+	if n.codexPool == nil {
 		return n.readCodexPane(q, a, taken), true
 	}
-	p := &n.codices.paneReads
+	p := &n.codexPaneReads
 	p.Lock()
 	if p.pending == nil {
 		p.pending = make(map[string]*codexPaneRead)
@@ -234,11 +213,11 @@ func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]ho
 		thread, path := mainThreadRollout(q.home, q.reported)
 		reported = codexhome.NewOwnerThread(q.home, thread, path)
 	}
-	if source, ok := n.codexSource(q.hook); ok && source.home == q.home {
-		hook = codexhome.NewOwnerThread(q.home, source.thread, source.path)
+	if source, ok := n.codexPool.Source(q.hook); ok && source.Home() == q.home {
+		hook = codexhome.NewOwnerThread(q.home, source.Thread(), source.Path())
 	}
-	if source, ok := n.codexSource(q.bound); ok && source.home == q.home {
-		bound = codexhome.NewOwnerThread(q.home, source.thread, source.path)
+	if source, ok := n.codexPool.Source(q.bound); ok && source.Home() == q.home {
+		bound = codexhome.NewOwnerThread(q.home, source.Thread(), source.Path())
 	}
 	var byID map[string]string
 	var byForkParent map[string][]string
@@ -253,9 +232,9 @@ func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]ho
 			return meta.forkedFrom, meta.sub
 		},
 		func(pids []int) (map[int][]string, bool) {
-			procs := make([]codexProcess, len(pids))
+			procs := make([]codexdiscovery.Process, len(pids))
 			for i, pid := range pids {
-				procs[i] = codexProcess{pid: pid}
+				procs[i] = codexdiscovery.Process{PID: pid}
 			}
 			return scanOpenRolloutsOS(procs)
 		},
@@ -265,9 +244,9 @@ func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]ho
 		threadFormerlyNamed,
 	)
 	match := codexPaneMatch{id: m.ID(), named: m.Named(), titled: m.Titled()}
-	if home, thread, path, ok := m.Registration(); ok && n.codices != nil {
+	if home, thread, path, ok := m.Registration(); ok && n.codexPool != nil {
 		// A home the registry refuses names no session.
-		if public := n.registerCodex(home, thread, path); match.named != "" {
+		if public := n.codexPool.Register(home, thread, path); match.named != "" {
 			match.named = public
 		} else {
 			match.id = public
@@ -280,7 +259,7 @@ func (n *Node) hasCodexRewriteCandidate(home, reported, hook, bound string) bool
 	if snap := rolloutCacheFor(home).published.Load(); snap != nil && len(snap.byForkParent[reported]) > 0 {
 		return true
 	}
-	pub := codexSourceID(home, reported, n.legacyCodexHome())
+	pub := codexhome.SourceID(home, reported, n.legacyCodexHome())
 	return codexhome.RewriteCandidate(pub, hook, bound)
 }
 
@@ -292,10 +271,8 @@ func (n *Node) codexRewritePIDs(a host.Agent) []int {
 		}
 	}
 	add(a.ForegroundPID)
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		rpid, start := n.codices.byPanePID[a.PaneID], n.codices.byPanePIDStart[a.PaneID]
-		n.codices.mu.Unlock()
+	if n.codexPool != nil {
+		rpid, start := n.codexPool.PaneProcess(a.PaneID)
 		if rpid > 0 && (start == "" || procStartMarkOf(rpid) == start) {
 			add(rpid)
 		}

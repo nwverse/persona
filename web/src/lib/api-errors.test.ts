@@ -6,11 +6,15 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ACCOUNT_RESTRICTED_CODE,
   CONTEXT_TOO_LONG_CODE,
   MEDIA_BUDGET_CODE,
   RUNTIME_STEP_DESYNC_CODE,
+  accountRestrictedError,
   compactResendKind,
   contextTooLongError,
+  errorObjectHasTerminalStop,
+  errorObjectIsNonRetryable,
   inlineMediaBudgetError,
   safeguardsError,
   isBareContextTooLongLine,
@@ -250,6 +254,35 @@ describe("model error request IDs", () => {
   });
 });
 
+describe("response identifiers in model errors (#51909)", () => {
+  it.each([
+    ['503 {"error":{"message":"unavailable"},"trace":{"request_id":"req_TRACE000","session_id":"trace-only"}}', undefined, undefined],
+    ['503 {"request":{"request_id":"req_ECHO0000"},"request_id":"req_CURRENT1"}', "req_CURRENT1", undefined],
+    ['503 {"request_id":"req_FIRST000","error":{"request_id":"req_OTHER000"}}', undefined, undefined],
+    ['503 {"request_id":"req_CUT00000","trace":', undefined, undefined],
+    ['{"status":503,"requestId":"req_CURRENT1","session_id":"current"}', "req_CURRENT1", "current"],
+    ['503 {"request_id":"req_FIRST000","requestId":"req_OTHER000","session_id":"current"}', undefined, "current"],
+    ['503 {"error":{"message":"Req req_ECHO0000 Session echoed","request_id":"req_CURRENT1","session_id":"current"}}', "req_CURRENT1", "current"],
+    ['503 {"request_id":"req_CURRENT1","session_id":"first-session","error":{"request_id":"req_CURRENT1","session_id":"other-session"}}', "req_CURRENT1", undefined],
+    ['503 [{"request_id":"req_TRACE000"}]', undefined, undefined],
+    ['503 {"request_id":"req_CURRENT1 extra","session_id":["trace-only"]}', undefined, undefined],
+    ["503 upstream error: Req 202610302115A1B2C3D4E5F6 Session sample:123", "202610302115A1B2C3D4E5F6", "sample:123"],
+  ] as const)("keeps the original details and attributes only unambiguous IDs for %s", (body, requestId, session) => {
+    const answer = `API Error: ${body}`;
+    const expected = { status: 503, transient: true, requestId, session };
+    expect.soft(parseAPIError(answer)).toMatchObject({ ...expected, raw: answer });
+    expect.soft(parseRetryAPIError(body)).toMatchObject({ ...expected, raw: body });
+  });
+
+  it("keeps interrupted streams distinct from final answers even with a trace ID", () => {
+    const body = '{"error":{"message":"unexpected EOF","trace":{"request_id":"req_TRACE000"}}}';
+    expect(parseAPIError(`API Error: ${body}`)).toMatchObject({ requestId: undefined, reason: t("lib-api-errors.failed") });
+    expect(parseRetryAPIError(body)).toMatchObject({
+      requestId: undefined, reason: t("lib-api-errors.connection_dropped"), transient: true, raw: body,
+    });
+  });
+});
+
 describe("compactResendKind", () => {
   it("names context_too_long from either the line code or the session code", () => {
     expect(compactResendKind(CONTEXT_TOO_LONG_CODE, undefined)).toBe(CONTEXT_TOO_LONG_CODE);
@@ -478,6 +511,75 @@ describe("a safeguards refusal", () => {
     expect(generic400.code).toBeUndefined();
     expect(generic400.reason).toBe(t("lib-api-errors.bad_request"));
   });
+
+  it.each([
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"refusal"}}',
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"content_filter"}}',
+    '{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"}',
+    '{"error":{"message":"unavailable"},"request":{"note":"safety classifier refused"}}',
+    '{"error":{"message":"unavailable","trace":{"stop_reason":"refusal"}}}',
+    '{"error":{"message":"unavailable"},"input":"[frontier_llm] request too large"}',
+    '{"error":{"message":"unavailable"},"trace":"{\\"stop_reason\\":\\"refusal\\"}"}',
+    '{"error":{"message":"unavailable"},"trace":"{\\"stop_details\\":{\\"type\\":\\"refusal\\"}}"}',
+    '{"type":"response.failed","response":{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"},"trace":{"id":"t1"}}',
+  ])("treats quoted refusal markers in 503 diagnostic/echo fields as unconfirmed with retry off (#51937): %s", async (body) => {
+    const raw = `API Error: 503 ${body}`;
+    expect(safeguardsError(raw)).toBe(false);
+    for (const info of [parseAPIError(raw), parseRetryAPIError(raw.slice("API Error: ".length))]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(503);
+      expect(info!.code).toBeUndefined();
+      expect(info!.transient).toBe(false);
+      expect(info!.unconfirmed).toBe(true);
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.unconfirmed_failure"));
+      expect(info!.reason).not.toBe(t("lib-api-errors.safeguards"));
+    }
+
+    await initI18n("en");
+    const enInfo = parseAPIError(raw)!;
+    expect(enInfo.reason.toLowerCase()).toContain("unconfirmed");
+    expect(enInfo.reason.toLowerCase()).not.toContain("safeguards");
+    expect(t("lib-api-errors.unconfirmed_failure_hint").toLowerCase()).toContain("unconfirmed");
+  });
+
+  it.each([
+    '{"error":{"message":"safety classifier refused"},"trace":{"note":"unrelated diagnostic"}}',
+    '{"error":"blocked","message":"safety classifier refused","trace":{"id":"t1"}}',
+    '{"error":[{"message":"safety classifier refused"}],"trace":{"id":"t1"}}',
+    '{"type":"response.failed","response":{"error":{"message":"safety classifier refused"}},"trace":{"id":"t1"}}',
+    '{"error":{"message":"The model\'s safeguards flagged this message. Details: [frontier_llm]"},"trace":{"id":"t1"}}',
+    '{"error":{"code":"content_filter","message":"blocked"},"trace":{"note":"unrelated"}}',
+    '{"error":{"message":"unavailable"},"stop_reason":"refusal","trace":{"note":"unrelated"}}',
+    '{"error":{"message":"unavailable","stop_reason":"refusal"},"trace":{"note":"unrelated"}}',
+    '{"stop_reason":"refusal","trace":{"note":"unrelated"}}',
+    '{"stop_reason":"content_filter","trace":{"id":"t1"}}',
+    '{"stop_details":{"type":"refusal"}}',
+  ])("keeps direct safeguards error messages and stop_reason confirmed alongside trace fields (#51937): %s", (body) => {
+    const raw = `API Error: 503 ${body}`;
+    expect(safeguardsError(raw)).toBe(true);
+    for (const info of [parseAPIError(raw), parseRetryAPIError(raw.slice("API Error: ".length))]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(503);
+      expect(info!.code).toBe("safeguards");
+      expect(info!.transient).toBe(false);
+      expect(info!.unconfirmed).toBeUndefined();
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.safeguards"));
+    }
+  });
+
+  it("keeps plain 503 unavailable JSON transient and retryable (#51937)", () => {
+    const raw = 'API Error: 503 {"error":{"message":"unavailable"}}';
+    expect(safeguardsError(raw)).toBe(false);
+    const info = parseAPIError(raw)!;
+    expect(info.status).toBe(503);
+    expect(info.code).toBeUndefined();
+    expect(info.transient).toBe(true);
+    expect(info.unconfirmed).toBeUndefined();
+    expect(retryable(info)).toBe(true);
+    expect(info.reason).toBe(t("lib-api-errors.unavailable"));
+  });
 });
 
 describe("embedded HTTP status extraction and provider error classification (#50766)", () => {
@@ -576,5 +678,129 @@ describe("embedded HTTP status extraction and provider error classification (#50
     expect(info.status).toBe(429);
     expect(info.reason).toBe(t("lib-usage-limit.short"));
     expect(info.transient).toBe(false);
+  });
+});
+
+describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
+  it.each([
+    ['API Error: 429 {"error":{"type":"account_suspended"}}', 429],
+    ['API Error: 503 {"error":{"code":"account_disabled"}}', 503],
+    ['API Error: 429 {"type":"error","error":{"type":"account_suspended","message":"Suspended"}}', 429],
+    ['API Error: 503 {"error":{"code":503,"status":"UNAVAILABLE","details":[{"reason":"CONSUMER_SUSPENDED"}]}}', 503],
+    ['API Error: 429 {"error":{"code":"ACCOUNT-DISABLED"}} · Request id: req_12345678', 429],
+    ['API Error: ⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['API Error: ⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+    ['⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+    ['RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+  ] as const)("marks %s as non-transient account_restricted", (raw, expectedStatus) => {
+    const retryInput = raw.startsWith("API Error: ") ? raw.slice("API Error: ".length) : raw;
+    for (const info of [parseAPIError(raw), parseRetryAPIError(retryInput)]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(expectedStatus);
+      expect(info!.code).toBe(ACCOUNT_RESTRICTED_CODE);
+      expect(info!.transient).toBe(false);
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.account_restricted"));
+    }
+  });
+
+  it("localizes account_restricted distinctly from auth expiry and rate limits", async () => {
+    for (const [locale, expected] of [
+      ["en", "This account is suspended or disabled"],
+      ["zh-Hans", "该账号已被停用或受限"],
+      ["ja", "このアカウントは停止または無効化されています"],
+    ] as const) {
+      await initI18n(locale);
+      const info = parseAPIError('API Error: 429 {"error":{"type":"account_suspended"}}')!;
+      expect(info.reason).toBe(expected);
+      expect(info.reason).not.toBe(t("lib-api-errors.bad_key"));
+      expect(info.reason).not.toBe(t("lib-api-errors.login_expired"));
+      expect(info.reason).not.toBe(t("lib-api-errors.rate_limited"));
+      expect(info.reason).not.toBe(t("lib-api-errors.safeguards"));
+    }
+    await initI18n("zh-Hans");
+  });
+
+  it("preserves ordinary 429/503 recovery, auth expiry, refusal, and never matches prose or tool output", () => {
+    const rateLimit = parseAPIError("API Error: 429 Too Many Requests")!;
+    expect(rateLimit.transient).toBe(true);
+    expect(retryable(rateLimit)).toBe(true);
+    expect(rateLimit.code).toBeUndefined();
+
+    const rateLimitWithProse = parseAPIError('API Error: 429 {"error":{"type":"rate_limit_error","message":"see docs about account_suspended"}}')!;
+    expect(rateLimitWithProse.transient).toBe(true);
+    expect(rateLimitWithProse.code).toBeUndefined();
+
+    const temp503 = parseAPIError("API Error: 503 temporarily unavailable")!;
+    expect(temp503.transient).toBe(true);
+    expect(retryable(temp503)).toBe(true);
+    expect(temp503.code).toBeUndefined();
+
+    const cliTemp503 = parseAPIError("API Error: ⚠ UNAVAILABLE (code 503): temporarily unavailable")!;
+    expect(cliTemp503.status).toBe(503);
+    expect(cliTemp503.transient).toBe(true);
+    expect(retryable(cliTemp503)).toBe(true);
+    expect(cliTemp503.code).toBeUndefined();
+
+    const authExpired = parseAPIError("API Error: 401 OAuth token has expired")!;
+    expect(authExpired.code).toBe("auth_failed");
+    expect(authExpired.transient).toBe(false);
+
+    const refusal = parseAPIError("API Error: 400 Request blocked due to prohibited content guidelines.")!;
+    expect(refusal.code).toBe("safeguards");
+    expect(refusal.transient).toBe(false);
+
+    for (const nonEnvelope of [
+      "The fixture checked account_suspended and account_disabled.",
+      'I read API Error: 429 {"error":{"type":"account_suspended"}} from the test log.',
+      'grep: test.json:1: {"error":{"code":"account_disabled"}}',
+      'Status report: {"status":"ok","code":"account_disabled"}',
+      'Error handling: {"code":"account_disabled"}',
+      'Error: I ran grep {"error":{"code":"account_disabled"}}',
+      'INFO: {"status":"ok","code":"account_disabled"}',
+      '⚠ Careful: {"error":{"code":"account_disabled"}}',
+      '{"status":"ok","code":"account_disabled"}',
+      '{"note":"account_suspended"}',
+    ]) {
+      expect(accountRestrictedError(nonEnvelope)).toBe(false);
+      expect(parseAPIError(nonEnvelope)).toBeNull();
+      const viaRetry = parseRetryAPIError(nonEnvelope);
+      expect(viaRetry?.code).not.toBe(ACCOUNT_RESTRICTED_CODE);
+      expect(viaRetry?.transient).not.toBe(false);
+    }
+  });
+});
+
+describe("bounded error and response.error retry guards", () => {
+  it("detects terminal stops under bounded error and response.error envelopes without misclassifying bare retryable:false", () => {
+    expect(errorObjectHasTerminalStop({ error: { stop_reason: "refusal" } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ error: { code: "safeguards_refusal" } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { stop_reason: "refusal" } } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { code: "safeguards_refusal" } } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { type: "account_suspended" } } })).toBe(true);
+
+    expect(errorObjectIsNonRetryable({ response: { error: { retryable: false } } })).toBe(true);
+    expect(errorObjectIsNonRetryable({ error: { retryable: false } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { retryable: false } } })).toBe(false);
+    expect(errorObjectHasTerminalStop({ error: { retryable: false } })).toBe(false);
+  });
+
+  it("ignores diagnostic echoes, trace fields, and unbounded nesting", () => {
+    const echoAndTrace = {
+      error: {
+        message: "Unavailable",
+        trace: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false },
+      },
+      request: { error: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false } },
+      response: { trace: { retryable: false } },
+    };
+    expect(errorObjectHasTerminalStop(echoAndTrace)).toBe(false);
+    expect(errorObjectIsNonRetryable(echoAndTrace)).toBe(false);
+
+    const tooDeep = { error: { error: { error: { stop_reason: "refusal", retryable: false } } } };
+    expect(errorObjectHasTerminalStop(tooDeep)).toBe(false);
+    expect(errorObjectIsNonRetryable(tooDeep)).toBe(false);
   });
 });

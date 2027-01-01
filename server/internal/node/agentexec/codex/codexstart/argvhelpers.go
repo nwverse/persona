@@ -107,6 +107,10 @@ func MergeManagedArgs(launchArgs, args []string, valueFlags map[string]bool) []s
 // ProviderArgs formats the -c overrides pointing a managed Codex launcher at a
 // gateway provider table.
 func ProviderArgs(base string, hasKey bool, catalog string, bindings map[string]string, options proto.CodexProviderOptions) []string {
+	// Codex appends /responses to base_url for wire_api="responses". Canonicalize through the shared
+	// protocol helper so a bare origin becomes .../v1, /v1 is never doubled, and custom versioned prefixes
+	// are preserved exactly as configured.
+	base = proto.CanonicalProtocolURL(base, "responses")
 	// JSON string escapes are valid in TOML basic strings. TOML also forbids a literal DEL.
 	q := func(s string) string {
 		b, _ := json.Marshal(s)

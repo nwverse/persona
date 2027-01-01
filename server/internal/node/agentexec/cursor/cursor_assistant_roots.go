@@ -86,7 +86,35 @@ type AssistantBridgeHost interface {
 
 // WireAssistantBridge binds a live ACPBridge to its Node-provided AssistantBridgeHost and
 // triggers authority-gated root restoration if a host is already attached.
+// ReadonlyPolicyHost is the optional narrower capability a bridge host provides for Cursor's read-only proof.
+// It is separate from AssistantBridgeHost so adding it does not widen that existing interface.
+type ReadonlyPolicyHost interface {
+	ReadonlyPolicy() ReadonlyPolicy
+}
+
+type currentReadonlyPolicy struct{ current func() AssistantBridgeHost }
+
+func (p currentReadonlyPolicy) get() ReadonlyPolicy {
+	if h := p.current(); h != nil {
+		if host, ok := h.(ReadonlyPolicyHost); ok {
+			return host.ReadonlyPolicy()
+		}
+	}
+	return nil
+}
+
+func (p currentReadonlyPolicy) PathAllowed(home, arg, baseCwd string, recursive bool) bool {
+	return pathAllowed(p.get(), home, arg, baseCwd, recursive)
+}
+func (p currentReadonlyPolicy) LocalBashAllowed(home, command, cwd, launchCwd string) bool {
+	return localBashReadOnly(p.get(), home, command, cwd, launchCwd)
+}
+func (p currentReadonlyPolicy) LocalCommandAllowed(home, name string, args []string, cwd string, piped bool) bool {
+	return localCommandAllowed(p.get(), home, name, args, cwd, piped)
+}
+
 func WireAssistantBridge(b *ACPBridge, current func() AssistantBridgeHost) {
+	b.readonlyPolicy = currentReadonlyPolicy{current: current}
 	b.nodeInfo = func() (bin, dir string) {
 		if h := current(); h != nil {
 			return h.NodeInfo()

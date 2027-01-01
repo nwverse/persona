@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -119,7 +120,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	s.questions.mu.Lock()
 	pending, own := "", false
 	for id, q := range s.questions.m {
-		if !q.later || q.ix.ToolName != "park_watch" || !time.Now().Before(q.ix.ExpiresAt) {
+		if !q.later || !toolcaps.ForQuestion(q.ix.ToolName).Park() || !time.Now().Before(q.ix.ExpiresAt) {
 			continue
 		}
 		var other parkWatchPermission
@@ -399,7 +400,7 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 	}
 	if changed {
 		s.logf("task %s: watch requested review park=%s hit=%t failures=%d terminal=%t", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures, o.FailureTerminal)
-		signal := superviseSignal{Todo: row.TodoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true}
+		signal := supervisequeue.Signal{Todo: row.TodoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true}
 		signal.Detail = routinecheck.FailureAlertDetail(o, 3, 600)
 		s.signal(signal)
 	}
@@ -469,7 +470,7 @@ const (
 // reviewer's allow of a read-only query. The reviewer is never the requester: the route refuses that answer
 // (answerParkWatchCard, routedTo), and the binding says so too.
 func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
-	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission {
+	if !toolcaps.ForQuestion(ix.ToolName).Park() || ix.Kind != proto.IxPermission {
 		return nil
 	}
 	var input parkWatchPermission

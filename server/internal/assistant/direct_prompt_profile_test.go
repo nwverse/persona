@@ -38,9 +38,9 @@ func TestDirectPromptProfileMainSupervisionFlow(t *testing.T) {
 		t.Fatalf("direct main policy = %q, leader direct %v", pointer, leader.Direct)
 	}
 	_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
-	g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review-" + todo.ID, Detail: "Needs supervisor review", To: "conv1", At: time.Now().UTC()}
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
-	if !s.deliverDigest(ctx, cfg, "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}) || f.lastSend(t)["supervision_instructions"] != pointer {
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review-" + todo.ID, Detail: "Needs supervisor review", To: "conv1", At: time.Now().UTC()}
+	keepPending(s, g)
+	if !s.deliverDigest(ctx, cfg, "conv1", []supervisequeue.Signal{g}, "", time.Now(), time.Time{}) || f.lastSend(t)["supervision_instructions"] != pointer {
 		t.Fatal("the supervision wake did not reach the direct main conversation with its pointer")
 	}
 	args, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "note": "Verified the merged PR and both screenshots."})

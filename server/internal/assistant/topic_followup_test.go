@@ -369,7 +369,7 @@ func TestLinkedTopicFollowupQueuedCopyIsInvalidatedByRebinding(t *testing.T) {
 	requireSupervisionOK(t, err)
 	_, err = s.bindThread(context.Background(), task.ID, *task.Thread, nil)
 	requireSupervisionOK(t, err)
-	g.queuedCopy = true
+	g.QueuedCopy = true
 	_, ok = s.digestEntry(t.Context(), g, "")
 	flushLinkedFollowup(s)
 	failSupervisionIf(t, ok || len(f.notices()) != 0, "old binding's queued notification survived rebinding: %v %v", ok, f.notices())
@@ -705,7 +705,7 @@ func TestLinkedTopicFollowupProvisionalSentIsNotAnAck(t *testing.T) {
 	stopRelayTimer(s, "conv1")
 	unseen(false)
 	own, reopened, at := s.queuedDigestSignals("conv1")[0], todoNow(s, task.ID), now.Add(time.Minute)
-	own.queuedCopy, reopened.ReopenedAt = true, &at
+	own.QueuedCopy, reopened.ReopenedAt = true, &at
 	for _, record := range []string{"told", "ended"} { // the topic's next look ends the record of what is marked as told
 		current, _ := s.topicFollowupSignalHolds(t.Context(), todoNow(s, task.ID), own)
 		holds, err := s.topicFollowupSignalHolds(t.Context(), reopened, own)
@@ -729,7 +729,7 @@ func TestLinkedTopicFollowupBusySupervisorKeepsTypedWorkPending(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusWorking})
 	flushLinkedFollowup(s)
 	holdDigest(s)
-	if len(f.notices()) != 0 || s.queuedFor("conv1") != 0 ||
+	if len(f.notices()) != 0 || s.relays.QueueCount("conv1") != 0 ||
 		!slices.Contains(pendingKinds(s, task.ID), "topic_followup") ||
 		linkedFollowupStoredPending(t, database, task.ID)["supervisor_told"] == true {
 		t.Fatal("busy supervisor received an unchecked rendered relay or a false acknowledgment")

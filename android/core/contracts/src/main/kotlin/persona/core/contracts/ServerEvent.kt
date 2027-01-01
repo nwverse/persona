@@ -423,6 +423,9 @@ data class AssistantNotificationsEvent(val manager: String? = null) : ServerEven
 /** Broadcast when the hub's push grading switch or held pushes change (`push_grading`). */
 data object PushGradingEvent : ServerEvent
 
+/** Broadcast when the hub's enabled `people_lookup` providers change (`people_lookup_changed`). */
+data object PeopleLookupChangedEvent : ServerEvent
+
 @Serializable
 data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
 
@@ -638,6 +641,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
             )
             "push_grading" -> PushGradingEvent
+            "people_lookup_changed" -> PeopleLookupChangedEvent
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
             "persona_session_filter" -> PersonaSessionFilterEvent(
                 machineId = (obj["machine_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
@@ -750,6 +754,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
             }
             PushGradingEvent -> "push_grading" to JsonObject(emptyMap())
+            PeopleLookupChangedEvent -> "people_lookup_changed" to JsonObject(emptyMap())
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
             is PersonaSessionFilterEvent -> "persona_session_filter" to buildJsonObject {
                 value.machineId?.takeIf(String::isNotBlank)?.let { put("machine_id", it) }

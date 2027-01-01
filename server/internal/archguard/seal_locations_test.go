@@ -40,8 +40,6 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/extmgr/extension_market_routes.go":                 1, // plugin_markets.token_sealed
 		"internal/extension/registry_settings.go":                    1, // plugin_secrets
 		"internal/extmgr/mailhost/store.go":                          2, // rewrap mail_accounts and mail.microsoft_client for the process pipe and back
-		"extensions/mail/store.go":                                   1, // transport box for accounts, Microsoft settings and sign-in state
-		"extensions/mail/program/box.go":                             1, // AES-GCM with only the derived Mail key
 		"internal/devices/sharing.go":                                2, // its box and sealShareToken: agent_shares.token_sealed
 		// other keys
 		"internal/assistant/knowledge/kb_owner.go": 1, // handles.key's cipher for the owner record
@@ -63,7 +61,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 		"internal/proto/secretstore.go":                        1, // HPKE to the provider node's one-time key: write values, never stored by Persona
 		"internal/relay/relay.go":                              1, // the push relay's grants
 		"internal/modules/screen-share/screenlink/udp_wire.go": 1, // a live screen's UDP packets: keys from the direct route's TLS exporter, never stored
-		"internal/extmgr/browser_cookies_sync.go":              1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
+		"internal/extmgr/cookiesync/cookiesync.go":             1, // ephemeral per-hub random AES-256-GCM relay key for cross-machine cookie sync, never stored
 	}
 	lineComment := regexp.MustCompile(`(?m)^\s*//.*$`) // comments may name them freely
 	seal := regexp.MustCompile(`\.Seal\(|[sS]ealKey\(|\.encrypt\(|SealWith(AAD)?\(|secretkey\.New`)

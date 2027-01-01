@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Localized copy for removing a paired computer (`machine_remove`, docs/protocol/protocol.md "Removing a computer").

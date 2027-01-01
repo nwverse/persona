@@ -170,7 +170,7 @@ SelfReplySpec(c) == c \in GroupSelfReplyTrueCases
 GuardDoneRefuseCases ==
   {"not_found", "merged", "external", "pending_filing",
    "version_mismatch", "watermark", "in_flight", "suggestion",
-   "owner_response", "owed_reply"}
+   "owner_response"}
 GuardUndoRefuseCases ==
   {"not_found", "merged", "external", "pending_filing",
    "reconcile_mismatch"}
@@ -718,8 +718,8 @@ EvalSelfReply(c) ==
    Guard actions (reconcile.go EvaluateDoneGuard / EvaluateUndoGuard)
    --------------------------------------------------------------------------- *)
 
-GuardOverrideCases == {"override_suggestion", "override_owner_response", "override_owed_reply"}
-GuardAllowCases == {"done_allow"} \cup GuardOverrideCases
+GuardOverrideCases == {"override_suggestion", "override_owner_response"}
+GuardAllowCases == {"done_allow", "owed_reply"} \cup GuardOverrideCases
 
 GuardDoneAllow(c) ==
   /\ c \in GuardAllowCases

@@ -108,7 +108,7 @@ func TestLedgerSnapshotsKeepJudgmentIdentity(t *testing.T) {
 	at := time.Unix(3000, 0).UTC()
 	jd := &TurnJudged{
 		At: at, Check: TaskDoneCheck{Verdict: "done", ClaimCurrent: []string{"claim-a"}, ClaimEarlier: []string{"old"}},
-		Unlinked: []UnlinkedPane{{MachineID: "m", SessionID: "s"}},
+		Unlinked: []supervisequeue.UnlinkedPane{{MachineID: "m", SessionID: "s"}},
 		Deferred: &assistantwire.DeferredTaskAction{ResultID: "result-1"},
 	}
 	st := newMemStore()
@@ -249,7 +249,7 @@ func TestReplayQueuesBeforeReplacement(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	var queued []string
-	enqueue := func(n TurnSignal, _, _ string, _ []UnlinkedPane) {
+	enqueue := func(n TurnSignal, _, _ string, _ []supervisequeue.UnlinkedPane) {
 		entered <- struct{}{}
 		<-release
 		mu.Lock()

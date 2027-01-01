@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -39,7 +41,7 @@ func (js jsRuntime) env(base []string) []string {
 }
 
 func commonNodePaths() []string {
-	return light.CommonNodePaths(agentSystemDirs, distroNodeDir, light.Home(), fnmNodePaths)
+	return light.CommonNodePaths(agentSystemDirs, distroNodeDir, light.Home(), launchhook.FnmNodePaths)
 }
 
 // processExecutable is the executable a process of this user runs, as the kernel says ("" when it cannot be told):
@@ -122,7 +124,7 @@ var paseoBridgeCommand = func(ctx context.Context, rh *RuntimeHost) (*exec.Cmd, 
 		return nil, fmt.Errorf("write the bridge: %w", err)
 	}
 	home := light.PaseoHome()
-	js, err := light.FindPaseoJSRuntime(ctx, home, agentSystemDirs, distroNodeDir, light.Home(), fnmNodePaths, processExecutable)
+	js, err := light.FindPaseoJSRuntime(ctx, home, agentSystemDirs, distroNodeDir, light.Home(), launchhook.FnmNodePaths, processExecutable)
 	if err != nil {
 		return nil, err
 	}
@@ -146,16 +148,12 @@ func (rh *RuntimeHost) runPaseoBridge(ctx context.Context) error {
 // the Paseo daemon answers; its version is Paseo's (what the bridge said in its hello).
 func (n *Node) paseoEngine(ctx context.Context) proto.Engine {
 	e := proto.Engine{ID: proto.EnginePaseo, Name: proto.EngineNames[proto.EnginePaseo]}
-	var h *runtimeConn
+	var h *runtimeowner.Conn
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(paseoRuntimeID)
-		n.runtimes.mu.Unlock()
+		h = n.runtimes.Runtime(paseoRuntimeID)
 	}
 	if h != nil {
-		h.mu.Lock()
-		e.Version = h.hello.Version
-		h.mu.Unlock()
+		e.Version = h.Facts().Hello().Version
 		e.Available = true
 		e.Note = light.PaseoVersionNote(e.Version)
 		return e

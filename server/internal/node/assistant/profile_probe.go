@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -262,6 +263,86 @@ func (c *ProfileProbeCache) SetHomeTimes(home string, at, used time.Time) {
 			c.got[key] = entry
 		}
 	}
+}
+
+// ShellStampWithDiscovery hashes the node environment, shell startup files, and discovered launcher wrapper scripts.
+func ShellStampWithDiscovery(home, launcher string, fingerprint func(string) string) (string, bool) {
+	return ShellStamp(home, launcher, mprobe.DefaultDiscovery.StampScriptPaths(launcher), fingerprint)
+}
+
+// TakeProbe executes either a login-shell env probe (empty launcher) or a launcher probe and verifies that any
+// wrapper script did not change during the probe.
+func TakeProbe(
+	ctx context.Context,
+	launcher string,
+	args []string,
+	runShell func(context.Context, string) (string, error),
+	runLauncher func(context.Context, string, ...string) (mprobe.Probe, error),
+	fingerprint func(string) string,
+) (mprobe.Probe, bool, error) {
+	var p mprobe.Probe
+	var err error
+	if launcher == "" {
+		p, err = mprobe.ShellEnvProbe(ctx, runShell)
+	} else {
+		p, err = runLauncher(ctx, launcher, args...)
+	}
+	if err != nil {
+		return p, false, err
+	}
+	accept := p.File == "" || (p.FileFP != "" && fingerprint(p.File) == p.FileFP)
+	return p, accept, nil
+}
+
+// GetProbe returns a cached launcher or login-shell probe for home, taking a fresh one when missing, expired, or
+// invalidated by startup-file or wrapper edits.
+func (c *ProfileProbeCache) GetProbe(
+	ctx context.Context,
+	home, launcher string,
+	args []string,
+	fingerprint func(string) string,
+	take func(context.Context, string, []string) (mprobe.Probe, bool, error),
+) (mprobe.Probe, error) {
+	if err := ctx.Err(); err != nil {
+		return mprobe.Probe{}, err
+	}
+	stamp, settled := ShellStampWithDiscovery(home, launcher, fingerprint)
+	val, err := c.Get(ctx, home, launcher, args, stamp, settled, func(probeCtx context.Context) (any, bool, error) {
+		return take(probeCtx, launcher, args)
+	})
+	p, _ := val.(mprobe.Probe)
+	return p, err
+}
+
+// RenewHome refreshes every due cached probe belonging to home and returns how many were renewed.
+func (c *ProfileProbeCache) RenewHome(
+	ctx context.Context,
+	home string,
+	fingerprint func(string) string,
+	take func(context.Context, string, []string) (mprobe.Probe, bool, error),
+) int {
+	return c.Renew(
+		ctx,
+		home,
+		func(launcher string) (string, bool) { return ShellStampWithDiscovery(home, launcher, fingerprint) },
+		func(probeCtx context.Context, launcher string, args []string) (any, bool, error) {
+			return take(probeCtx, launcher, args)
+		},
+	)
+}
+
+// LauncherProfileEnv returns the probed environment map for launcher or a contextual error refusing profile selection.
+func (c *ProfileProbeCache) LauncherProfileEnv(
+	ctx context.Context,
+	home, launcher string,
+	fingerprint func(string) string,
+	take func(context.Context, string, []string) (mprobe.Probe, bool, error),
+) (map[string]string, error) {
+	p, err := c.GetProbe(ctx, home, launcher, nil, fingerprint, take)
+	if err != nil {
+		return nil, fmt.Errorf("launcher %q probe did not answer; refusing to select a profile or start a session: %w", launcher, err)
+	}
+	return p.Env, nil
 }
 
 // ShellStamp hashes the node environment, interactive shell startup files, and

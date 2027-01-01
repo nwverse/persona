@@ -24,12 +24,14 @@ func ResolveStop(cause proto.StopCause, retire, closeTerminal, automatic bool) (
 }
 
 // StopPaneCheckOutcome classifies a post-saveStopCause live pane re-verification.
-type StopPaneCheckOutcome int
+type StopPaneCheckOutcome struct {
+	v int
+}
 
-const (
-	StopPaneConfirmed StopPaneCheckOutcome = iota
-	StopPaneGone
-	StopPaneChanged
+var (
+	StopPaneConfirmed = StopPaneCheckOutcome{v: 0}
+	StopPaneGone      = StopPaneCheckOutcome{v: 1}
+	StopPaneChanged   = StopPaneCheckOutcome{v: 2}
 )
 
 // ClassifyStopPaneRecheck evaluates whether session id still owns expectedPane after a blocking
@@ -49,35 +51,6 @@ func ClassifyStopPaneRecheck(id, expectedPane string, stillRunning bool, curPane
 		return StopPaneChanged
 	}
 	return StopPaneGone
-}
-
-// RecheckStopPane strictly refreshes expectedPane's host after a blocking stop-provenance readback
-// and verifies session id still owns expectedPane before any terminal key is sent.
-func RecheckStopPane(
-	ctx context.Context,
-	id, expectedPane string,
-	refresh func(context.Context, string) error,
-	currentAgent func(string) (pane string, ok bool),
-	paneOccupant func(string) (hasAgent bool, owner string),
-	absentVerdict func() error,
-	changedErr func() error,
-) (proceed bool, err error) {
-	if err := refresh(ctx, expectedPane); err != nil {
-		return false, err
-	}
-	curPane, still := currentAgent(id)
-	hasAgent, owner := paneOccupant(expectedPane)
-	switch ClassifyStopPaneRecheck(id, expectedPane, still, curPane, hasAgent, owner) {
-	case StopPaneConfirmed:
-		return true, nil
-	case StopPaneChanged:
-		return false, changedErr()
-	default:
-		if lerr := absentVerdict(); lerr != nil {
-			return false, lerr
-		}
-		return false, nil
-	}
 }
 
 // ConfirmPaneGone verifies after a pane_not_found reply that neither id is running elsewhere

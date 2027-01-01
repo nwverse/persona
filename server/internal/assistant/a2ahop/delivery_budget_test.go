@@ -34,7 +34,7 @@ func TestBudgetA2AReceiptMatchesExpandAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := &receiptBudgetDeps{allow: tc.allow}
 			eng := New(deps, nil, nil)
-			got, err := eng.BudgetA2AReceipt(t.Context(), &a2aTask{ID: "task-1"}, &a2aEvent{Kind: "status", State: a2aComplete, Text: long},
+			got, err := eng.BudgetA2AReceipt(t.Context(), &a2aTask{ID: "task-1"}, &a2aEvent{Kind: "status", State: Complete, Text: long},
 				a2aRef{Machine: "server", Session: "target"}, a2aRef{Machine: "server", Session: "source"})
 			if err != nil {
 				t.Fatal(err)

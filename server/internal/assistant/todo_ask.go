@@ -176,7 +176,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		a.Question, a.Responses, a.Response = decisionFullQuestion(&w.ask), ownerResponses, w.ask.Response
 		a.Headline, a.Detail = decisionHeadlineAndDetail(&w.ask)
 		// question goes on with the follow-up preview and the visual evidence, which the parts leave to their own fields.
-		a.FollowUpPreview = formatCompositeFollowUpsSection(l, &w.ask, nil, false)
+		a.FollowUpPreview = w.ask.FollowUpsSection(l, nil, false)
 		if a.FollowUpPreview != "" {
 			a.Question = strings.TrimPrefix(a.Question+"\n\n"+a.FollowUpPreview, "\n\n")
 		}
@@ -225,7 +225,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 // CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptance.Ask, agents []TodoAgent) string {
-	if a.IsFindingDrop() || manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+	if a.IsFindingDrop() || manualTerminalRecommendation(a, agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, acceptance.NeverDefault(a.WhyOwner)) || a.HasFollowUps() || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe

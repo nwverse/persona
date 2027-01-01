@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // hubClient calls the Persona hub's API with the credential the hub hands its plugins (PERSONA_HUB_URL / PERSONA_HUB_TOKEN).
@@ -637,4 +638,33 @@ func randomID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+type skydiveBatchResponse struct {
+	Receipt json.RawMessage   `json:"receipt"`
+	State   skydivecore.State `json:"state"`
+}
+
+func (h *hubClient) skydiveBatch(ctx context.Context, machine string, req skydivecore.BatchRequest) (skydiveBatchResponse, error) {
+	var out skydiveBatchResponse
+	err := h.call(ctx, "POST", "/api/v1/machines/"+url.PathEscape(machine)+"/skydive/batch", req, &out)
+	return out, err
+}
+
+func (h *hubClient) skydiveMode(ctx context.Context, req skydivecore.ModeRequest) (skydivecore.ModeResponse, error) {
+	var out skydivecore.ModeResponse
+	err := h.call(ctx, "POST", "/api/v1/skydive/mode", req, &out)
+	return out, err
+}
+
+func (h *hubClient) skydiveEmergencyStop(ctx context.Context, machine, reason string) (skydivecore.ModeResponse, error) {
+	var out skydivecore.ModeResponse
+	err := h.call(ctx, "POST", "/api/v1/skydive/emergency-stop", skydivecore.EmergencyRequest{Machine: machine, Reason: reason}, &out)
+	return out, err
+}
+
+func (h *hubClient) skydiveState(ctx context.Context, machine string) (skydivecore.StateResponse, error) {
+	var out skydivecore.StateResponse
+	err := h.call(ctx, "GET", "/api/v1/skydive/state?machine="+url.QueryEscape(machine), nil, &out)
+	return out, err
 }

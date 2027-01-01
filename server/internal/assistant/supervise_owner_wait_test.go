@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -257,7 +258,7 @@ func TestLateOwnerWaitDoesNotOverwriteTerminalReview(t *testing.T) {
 				t.Errorf("the late judgment replaced the terminal ledger: %+v", current.Supervision)
 			}
 			s.supervise.mu.Lock()
-			_, signalled := s.supervise.pending[todo.ID+"|"+sigIdle]
+			_, signalled := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 			s.supervise.mu.Unlock()
 			if signalled {
 				t.Error("the rejected owner wait emitted an idle signal")

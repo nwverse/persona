@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/db"
@@ -33,15 +34,16 @@ const startRemedyRetries = 3
 
 // StartRemedy is a task's start being remedied, or how that ended.
 type StartRemedy struct {
-	State   string    `json:"state"`             // remedying, started, failed
-	Attempt int       `json:"attempt,omitempty"` // the assistant's retries so far
-	By      string    `json:"by,omitempty"`      // who acted last: assistant, user, hub
-	Machine string    `json:"machine,omitempty"` // the machine id of the kept tab
-	Pane    string    `json:"pane,omitempty"`    // the kept tab, while remedying
-	Until   time.Time `json:"until,omitzero"`    // until when the computer keeps it
-	Code    string    `json:"code,omitempty"`    // why it did not start: shell_waiting, agent_start_stalled…
-	Reason  string    `json:"reason,omitempty"`  // the same in the user's language
-	At      time.Time `json:"at"`                // when it last changed
+	State       string    `json:"state"`                  // remedying, started, failed
+	Attempt     int       `json:"attempt,omitempty"`      // explicit retry identity, always increasing
+	AutoAttempt int       `json:"auto_attempt,omitempty"` // hub automatic remedy/retry count, capped separately
+	By          string    `json:"by,omitempty"`           // who acted last: assistant, user, hub
+	Machine     string    `json:"machine,omitempty"`      // the machine id of the kept tab
+	Pane        string    `json:"pane,omitempty"`         // the kept tab, while remedying
+	Until       time.Time `json:"until,omitzero"`         // until when the computer keeps it
+	Code        string    `json:"code,omitempty"`         // why it did not start: shell_waiting, agent_start_stalled…
+	Reason      string    `json:"reason,omitempty"`       // the same in the user's language
+	At          time.Time `json:"at"`                     // when it last changed
 }
 
 // StartRemedy.State values.
@@ -86,17 +88,19 @@ func (s *Service) beginRemedy(ctx context.Context, planID string, i int, t PlanT
 		return false
 	}
 	attempt := 0
+	autoAttempt := 0
 	if t.Start != nil {
 		attempt = t.Start.Attempt
+		autoAttempt = t.Start.AutoAttempt
 	}
-	if attempt >= startRemedyRetries {
+	if autoAttempt >= startRemedyRetries {
 		return false
 	}
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok {
 		return false
 	}
-	r := &StartRemedy{State: remedying, Attempt: attempt, By: "hub", Machine: m.ID, Pane: pane, Until: until,
+	r := &StartRemedy{State: remedying, Attempt: attempt, AutoAttempt: autoAttempt + 1, By: "hub", Machine: m.ID, Pane: pane, Until: until,
 		Code: code, Reason: reason, At: time.Now().UTC()}
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		pt.Error = err.Error()
@@ -107,7 +111,7 @@ func (s *Service) beginRemedy(ctx context.Context, planID string, i int, t PlanT
 		return false
 	}
 	s.logf("task %s: did not start (%s); its tab %s is kept until %s for the supervisor", t.TodoID, code, r.Pane, until.Format(time.RFC3339))
-	if s.independentFollowup(s.settings(ctx), superviseSignal{Todo: todo.ID, Kind: sigFailed, Remedying: true}) {
+	if s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, Remedying: true}) {
 		text := startfailure.OwnerNotice(s.lang(ctx), todo.Title, until.In(s.location(ctx)))
 		if _, err := s.appendFeedOnce(ctx, "feed_start_wait_"+todo.ID+"_"+strconv.FormatInt(until.Unix(), 10), todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}); err != nil {
 			s.logf("task %s: start prompt notice: %v", todo.ID, err)
@@ -144,7 +148,7 @@ func (s *Service) startRemedyAllowed(ctx context.Context, self string, todo Todo
 // Only a delivered failure permits a same-launcher retry during that review.
 func (s *Service) independentRetry(ctx context.Context, self string, t Todo) bool {
 	base := s.supervisionHoldKey(ctx, self)
-	if !t.FailedStart() || !s.independentFollowup(s.settings(ctx), superviseSignal{Todo: t.ID, Kind: sigFailed}) || !s.backgroundSupervises(ctx, base, t) {
+	if !t.FailedStart() || !s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigFailed}) || !s.backgroundSupervises(ctx, base, t) {
 		return false
 	}
 	b := &s.supervise
@@ -269,9 +273,6 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 	if pt.Start != nil {
 		attempt = pt.Start.Attempt + 1
 	}
-	if attempt > startRemedyRetries && pt.startAttempt == nil { // a kept key asks after the same start: not one more
-		return "", fmt.Errorf("already started again %d times: tell the user why it does not start and what to check", startRemedyRetries)
-	}
 	from := s.ranLauncher(ctx, pt) // what the failed start ran, which a tier or a policy may have chosen
 	step := startRemedyBody{Action: "retry", By: cmp.Or(with.by, "assistant"), Attempt: attempt, Reason: reason}
 	switch {
@@ -301,6 +302,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 				savedPlacement = t.Placement
 				if t.Start != nil {
 					t.Start.Attempt, t.Start.By, t.Start.At = attempt, "assistant", time.Now().UTC()
+					t.Start.AutoAttempt = 0 // an explicit retry starts the automatic remedy budget again
 				}
 				t.WorkspaceError = nil
 				t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", nil, nil
@@ -316,12 +318,12 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 			s.remedyStep(ctx, p.Conversation, todo.ID, step)
 			s.logf("task %s: retrying its start via placement queue (plan %s)", todo.ID, p.ID)
 			s.onPendingPlacementEnqueued(ctx, p.ID, todo.ID, 1)
-			return startfailure.RetryReceipt("", step.LauncherTo, attempt, startRemedyRetries), nil
+			return startfailure.RetryReceipt("", step.LauncherTo, attempt, 0), nil
 		}
 	case todo.FailedStart(): // failed for good: reopened, in a new tab
 		// Marked first: the start retryTask runs reads its task as the plan has it, and tells the supervisor how it ends.
 		prev := pt.Start
-		mark := &StartRemedy{State: remedying, Attempt: attempt, By: "assistant", Reason: todo.StartError, At: time.Now().UTC()}
+		mark := &StartRemedy{State: remedying, Attempt: attempt, AutoAttempt: 0, By: "assistant", Reason: todo.StartError, At: time.Now().UTC()}
 		if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Start = mark }); err != nil {
 			return "", err
 		}
@@ -344,7 +346,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 			step.LauncherFrom, step.LauncherTo = from, with.launcher
 		}
 		s.remedyStep(ctx, p.Conversation, todo.ID, step)
-		return startfailure.RetryReceipt("", step.LauncherTo, attempt, startRemedyRetries), nil
+		return startfailure.RetryReceipt("", step.LauncherTo, attempt, 0), nil
 	default:
 		return "", fmt.Errorf("task %s did not fail to start", todo.ID)
 	}
@@ -391,6 +393,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 		t.RetryFromAgent, t.RetryFromAllowAll = pt.RetryFromAgent, pt.RetryFromAllowAll
 		next := *t.Start
 		next.Attempt, next.By, next.At = attempt, step.By, time.Now().UTC()
+		next.AutoAttempt = 0 // an explicit retry starts the automatic remedy budget again
 		t.Start = &next
 		t.WorkspaceError = nil
 		t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", nil, nil
@@ -404,12 +407,12 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 	}
 	s.remedyStep(ctx, p.Conversation, todo.ID, step)
 	start := *pt.Start
-	start.Attempt, start.By = attempt, step.By
+	start.Attempt, start.By, start.AutoAttempt = attempt, step.By, 0
 	pt.Start = &start
 	pt.inPane = inPane
 	pt.startClaim = st
 	s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, true, nil)
-	return startfailure.RetryReceipt(inPane, step.LauncherTo, attempt, startRemedyRetries), nil
+	return startfailure.RetryReceipt(inPane, step.LauncherTo, attempt, 0), nil
 }
 
 // retryUnsettledStart is task_retry on an open task whose start has no outcome yet. One that waits for its computer is
@@ -460,7 +463,7 @@ func (s *Service) remedyStarted(ctx context.Context, planID, conversation string
 	})
 	s.remedyStep(ctx, conversation, t.TodoID, startRemedyBody{Action: "started", By: cmp.Or(t.Start.By, "assistant"), Attempt: t.Start.Attempt})
 	// The supervisor tells the user it started after all, and why it had not.
-	s.signal(superviseSignal{Todo: t.TodoID, Machine: t.Machine, Kind: sigStarted, Key: fmt.Sprintf("retry %d", t.Start.Attempt),
+	s.signal(supervisequeue.Signal{Todo: t.TodoID, Machine: t.Machine, Kind: supervisequeue.SigStarted, Key: fmt.Sprintf("retry %d", t.Start.Attempt),
 		Detail: t.Start.Reason, At: time.Now()})
 }
 
@@ -557,14 +560,14 @@ func (s *Service) remedySeen(todo string, at time.Time) {
 // remedyGoesTo notes conversation to as the one that gets the failed starts among the signals list, before their
 // entries are written (remedyEntry): only its turn ends what is left of them (remedyTurnEnded). Another held
 // conversation's turn, a leader's or the background supervisor's, has not seen the failure and ends nothing.
-func (s *Service) remedyGoesTo(to string, list []superviseSignal) {
+func (s *Service) remedyGoesTo(to string, list []supervisequeue.Signal) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	now := time.Now()
 	for _, g := range list {
-		if g.Kind == sigFailed {
+		if g.Kind == supervisequeue.SigFailed {
 			b.failSeen[g.Todo] = failSeen{at: now, to: to}
 		}
 	}
@@ -604,7 +607,7 @@ func (s *Service) remedyFinishedStarts(ctx context.Context, end supervisionEnd) 
 		}
 		if t.DoneAt == nil {
 			// The independent reviewer cannot operate a kept terminal. The owner and the expiry watch retain it.
-			if !s.isBackground(ctx, end.key) && !s.independentFollowup(s.settings(ctx), superviseSignal{Todo: todo, Kind: sigFailed, Remedying: true}) {
+			if !s.isBackground(ctx, end.key) && !s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Todo: todo, Kind: supervisequeue.SigFailed, Remedying: true}) {
 				s.giveUpStart(ctx, todo, "assistant", end.hold.Visible)
 			}
 			continue
@@ -637,7 +640,6 @@ func (s *Service) remedyEntry(ctx context.Context, t Todo, e *prompts.SuperviseE
 	}
 	e.KeptUntil = r.Until.In(s.location(ctx)).Format("15:04")
 	e.Question, e.Screen = pt.ErrorArgs["line"], strings.TrimRight(pt.ErrorArgs["screen"], "\n")
-	e.RetriesLeft = startRemedyRetries - r.Attempt
 	if r.Code == proto.CodeShellWaiting {
 		e.Detail = "" // the question says it, with the screen
 	}

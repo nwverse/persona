@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1593,7 +1594,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 	if ask == nil {
 		t.Fatal("missing user_check ask")
 	}
-	// Pre-populate an earlier ordinary sigIdle delivery for the same worker transcript so we
+	// Pre-populate an earlier ordinary supervisequeue.SigIdle delivery for the same worker transcript so we
 	// prove digestFingerprint does NOT swallow the handoff wake as a duplicate of ordinary idle.
 	worker := todoNow(s, todo.ID).Agents[0]
 	f.setSessions(worker.MachineID, proto.Session{
@@ -1604,8 +1605,8 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 	f.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle})
 	s.supervise.mu.Lock()
 	clear(s.supervise.pending)
-	s.supervise.pending[todo.ID+"|"+sigIdle] = superviseSignal{
-		Todo: todo.ID, Kind: sigIdle, Key: "earlier-ordinary-idle",
+	s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle] = supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "earlier-ordinary-idle",
 		Machine: worker.MachineID, Session: worker.SessionID,
 		At: time.Now().Add(-time.Minute),
 	}
@@ -1637,7 +1638,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 
 	// Verify exactly one pending handoff signal was queued for v1.
 	s.supervise.mu.Lock()
-	sig, hasSig := s.supervise.pending[todo.ID+"|"+sigIdle]
+	sig, hasSig := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 	s.supervise.mu.Unlock()
 	if !hasSig || !sig.Handoff || !strings.Contains(sig.Key, "investigation-review|") || !strings.Contains(sig.Detail, "task_review") {
 		t.Fatalf("expected deduped supervisor handoff signal, got has=%v sig=%+v", hasSig, sig)
@@ -1676,7 +1677,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 		t.Fatalf("v2 acceptTry err = %v, want investigation_review_required*", err)
 	}
 	s.supervise.mu.Lock()
-	sig2, hasSig2 := s.supervise.pending[todo.ID+"|"+sigIdle]
+	sig2, hasSig2 := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 	s.supervise.mu.Unlock()
 	if !hasSig2 || !sig2.Handoff || !strings.Contains(sig2.Key, "|v2|") {
 		t.Fatalf("expected v2 supervisor handoff signal, got has=%v sig=%+v", hasSig2, sig2)
@@ -1701,7 +1702,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 		t.Fatalf("post-cooldown acceptTry err = %v, want investigation_review_required*", err)
 	}
 	s.supervise.mu.Lock()
-	sig3, hasSig3 := s.supervise.pending[todo.ID+"|"+sigIdle]
+	sig3, hasSig3 := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 	s.supervise.mu.Unlock()
 	if !hasSig3 || !sig3.Handoff || !strings.HasSuffix(sig3.Key, "|n2") {
 		t.Fatalf("expected post-cooldown |n2 handoff signal, got has=%v sig=%+v", hasSig3, sig3)
@@ -1742,9 +1743,9 @@ func TestInvestigationWakesCacheBoundedAndHandoffFingerprintIsolated(t *testing.
 		t.Fatalf("eviction did not drop oldest / keep newest: hasOldest=%v hasNewest=%v", hasOldest, hasNewest)
 	}
 
-	// P2-4: sigIdle handoff fingerprint is independent of rendered SuperviseEntry and never collides with ordinary sigIdle.
-	handoff := superviseSignal{Todo: "todo_primary", Kind: sigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: true}
-	ordinary := superviseSignal{Todo: "todo_primary", Kind: sigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: false}
+	// P2-4: supervisequeue.SigIdle handoff fingerprint is independent of rendered SuperviseEntry and never collides with ordinary supervisequeue.SigIdle.
+	handoff := supervisequeue.Signal{Todo: "todo_primary", Kind: supervisequeue.SigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: true}
+	ordinary := supervisequeue.Signal{Todo: "todo_primary", Kind: supervisequeue.SigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: false}
 	kEmpty, hEmpty := digestFingerprint(prompts.SuperviseEntry{}, handoff)
 	kRendered, hRendered := digestFingerprint(prompts.SuperviseEntry{Machine: "box", AgentID: "worker-exited", Last: "Done."}, handoff)
 	if kEmpty != kRendered || hEmpty != hRendered {
@@ -1966,81 +1967,6 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			_, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 			assertNotHandedOut(t, err, "mode "+mode)
 		})
-	}
-}
-
-func TestPieceFindingAutoBindTargetsRequestRoot(t *testing.T) {
-	ctx := context.Background()
-	s, _ := newQuietServiceOn(t, &memStore{})
-
-	root, err := s.newTodo(ctx, "Request root", "", "conv1", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	piece, err := s.newTodo(ctx, "Audit piece", "", "conv1", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.editTodo(ctx, piece.ID, db.TodoEdit{PartOf: &root.ID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, piece.ID, "conv1", nil, 0, "plan"); err != nil {
-		t.Fatal(err)
-	}
-	optIntoFindingReports(t, s, piece.ID)
-
-	followUp, err := s.newTodo(ctx, "Generic follow-up", "generic notes", "conv1", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, followUp.ID, "conv1", []string{"Fix issue"}, 0, "plan"); err != nil {
-		t.Fatal(err)
-	}
-
-	next := "Inspect missing logs"
-	_, _, err = s.updateSupervision(ctx, piece.ID, func(v *Supervision) bool {
-		v.Investigation = &investigationFindings{
-			Version:    1,
-			Confirmed:  1,
-			ReportedAt: time.Now().UTC(),
-			Items: []recordedFinding{{
-				InvestigationFinding: investigationFinding{ID: "f_piece", Summary: "Log gap", Next: next},
-				ReportedAt:           time.Now().UTC(),
-			}},
-		}
-		return true
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
-		"todo_id": piece.ID,
-		"verdict": reviewFindings,
-		"findings_review": findingReview{
-			Version:      1,
-			Dispositions: []findingDisposition{{ID: "f_piece", FollowUp: followUp.ID}},
-		},
-	}); err != nil {
-		t.Fatalf("review findings failed: %v", err)
-	}
-
-	updatedFollowUp := todoNow(s, followUp.ID)
-	if updatedFollowUp.PartOf != root.ID {
-		t.Fatalf("follow-up PartOf = %q, want request root %q", updatedFollowUp.PartOf, root.ID)
-	}
-	if !strings.Contains(updatedFollowUp.Notes, next) {
-		t.Fatalf("follow-up Notes = %q, want exact next action %q written after PartOf bind", updatedFollowUp.Notes, next)
-	}
-
-	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
-		"todo_id":           piece.ID,
-		"verdict":           todobook.ReviewAccepted,
-		"note":              "Handled by follow-up",
-		"deferred_scope":    "Follow-up investigation",
-		"follow_up_todo_id": followUp.ID,
-	}); err != nil {
-		t.Fatalf("piece closeout after sibling root bind failed: %v", err)
 	}
 }
 

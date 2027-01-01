@@ -9,11 +9,11 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -39,6 +39,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -90,7 +91,6 @@ type fakeHub struct {
 	modelExts            []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
 	needTriage           []string
 	ownModels            bool                         // the test sets hello.Models itself: no fake model
-	dispatchMatch        string                       // optional response from the dispatch overlap judge
 	infoTagModel         bool                         // the service tags with information categories (Service.noInfoTag off)
 	devices              []Device                     // devices.list answers these when set (else one per machine with sessions)
 	devicesFull          bool                         // devices.list says its list is complete (a machine not in it was removed)
@@ -788,6 +788,11 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.guestPrepared = append(f.guestPrepared, a)
 		return json.Marshal(map[string]any{"cwd": "/home/me/.persona/guest"})
+	case proto.MethodGitStatus: // a clean checkout at the commit pipeline tests report
+		if a["identity_only"] == true {
+			break
+		}
+		return json.Marshal(map[string]any{"is_repo": true, "root": a["cwd"], "head": map[string]any{"hash": strings.Repeat("a", 40)}, "files": []any{}})
 	case "worktree.status":
 		return json.Marshal(proto.WorktreeStatus{})
 	case "workspace.resolve":
@@ -833,7 +838,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			instead = f.startReply(a, &sess)
 		}
 		return json.Marshal(map[string]any{"session": sess, "instead": instead})
-	case "session.interrupt": // a node whose agent's turn ended (settled); tests answer otherwise through f.nodes
+	case "session.interrupt", "session.close": // a node whose agent's turn ended (settled) or closed (ok); tests answer otherwise through f.nodes
 		return json.RawMessage(`{"ok":true,"settled":true}`), nil
 	case DeviceSessionSend, proto.MethodSessionSendUnseen:
 		if f.failSend != nil {
@@ -1525,8 +1530,12 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
-	bindRelayTimings(t, &s.relays)
-	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
+	limits := new(atomic.Pointer[relay.Timing])
+	bindRelayTimings(t, limits)
+	relayLimits.Store(s, limits)
+	t.Cleanup(func() { relayLimits.Delete(s) })
+	s.relays = testRelayLedger(s, relayHosts(s))
+	t.Cleanup(func() { stopRelayCallbacks(s) })
 	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal(); todosFlush.Delete(s) })
 	t.Cleanup(func() { endLoops(s) })
 	last := new(sync.Map)                                         // under 0, the push still settling: todosPushSoon arms one at a time
@@ -1824,7 +1833,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 	}
 	jsonOnly := strings.TrimSpace(prompts.RenderJSONOnly(""))
 	tabName := prompts.RenderTabName()
-	dispatchReuse := strings.TrimSpace(prompts.RenderDispatchReuse())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.modelRequests++
@@ -1883,8 +1891,6 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
-		case strings.HasPrefix(in.System, dispatchReuse):
-			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly) && !strings.HasPrefix(in.System, "Write the What's New highlights"):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)
@@ -2102,9 +2108,9 @@ func keepRuns(s *Service, now func() time.Time, runs ...*channel.Run) *channelbo
 // storedChannels is what the store keeps of the channels' state, storedChannelPrefs of each one's settings.
 type (
 	storedChannels struct {
-		Runs          []*channel.Run       `json:"runs"`
-		Seen          map[string][]string  `json:"seen"`
-		ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+		Runs          []*channel.Run      `json:"runs"`
+		Seen          map[string][]string `json:"seen"`
+		ChannelAnchor channel.Anchors     `json:"channel_anchor"`
 	}
 	storedChannelPrefs struct {
 		Target       *channel.Target              `json:"target"`

@@ -353,6 +353,35 @@ func (c *ClaudeDirs) expiredTemporary(dir, real string, sources map[string]bool,
 	)
 }
 
+// DisposableDirs are the real paths of temporary roots known only from a process scan, live ones included: each
+// short-lived profile is a new directory, so work that starts a process per directory leaves them out. A root another
+// source names, one the user configured, and a temporary link to a lasting directory are not listed.
+func (c *ClaudeDirs) DisposableDirs() []string {
+	snapshot := c.candidates()
+	resolve := claude.MemoizeResolver(c.dirResolver())
+	disposable := map[string]bool{}
+	for _, candidate := range snapshot.candidates {
+		real, err := resolve(candidate.dir)
+		if err != nil {
+			continue
+		}
+		if yes, seen := disposable[real]; !seen || yes {
+			// Temporary first: DirExplicit may stat the configured roots.
+			disposable[real] = usageledger.TempDir(filepath.Clean(real)) &&
+				claude.AutomaticOnlySources(candidate.sources, snapshot.explicitKnown) &&
+				!claude.DirExplicit(candidate.dir, real, snapshot.explicit, c.expandDir)
+		}
+	}
+	var out []string
+	for real, yes := range disposable {
+		if yes {
+			out = append(out, real)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func (c *ClaudeDirs) dirTemporary(dir, real string) bool {
 	return usageledger.TempDir(filepath.Clean(c.expandDir(dir))) ||
 		(real != "" && usageledger.TempDir(filepath.Clean(real)))

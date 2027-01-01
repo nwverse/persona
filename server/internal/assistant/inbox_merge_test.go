@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
@@ -231,24 +232,6 @@ func TestInboxTodoUndoDeleteFailureKeepsRowFiled(t *testing.T) {
 
 // A to-do suggestion: it needs a readable due, only the processing conversation may make one, and confirming adds the
 // to-do (the user's edited due wins) and files the row.
-func TestSuggestTodoValidation(t *testing.T) {
-	for _, c := range []struct {
-		in suggestIn
-		ok bool
-	}{
-		{suggestIn{Kind: "todo", Text: "Send the numbers", Due: "2026-11-15"}, true},
-		{suggestIn{Kind: "todo", Text: "Send the numbers", Due: "2026-11-15T18:00:00+08:00"}, true},
-		{suggestIn{Kind: "todo", Text: "Send the numbers"}, true},
-		{suggestIn{Kind: "todo", Text: "Send the numbers", Due: "Friday"}, false},
-		{suggestIn{Kind: "reply", Text: "ok", Due: "2026-11-15"}, false},
-		{suggestIn{Kind: "todo", Text: "x", Item: "a"}, true},
-	} {
-		if err := c.in.check(); (err == nil) != c.ok {
-			t.Errorf("%+v: %v", c.in, err)
-		}
-	}
-}
-
 func TestConfirmTodoSuggestion(t *testing.T) {
 	h := muteHub(t)
 	mergeItems(h)
@@ -345,7 +328,7 @@ func TestMergedRowTitle(t *testing.T) {
 		if got := out["item"].(map[string]any)["title"]; got != "Budget deadline" {
 			t.Fatalf("the reply carries the newest title before the model answers: %v", got)
 		}
-		h.Service.inbox.titling.Wait()
+		h.Service.inbox.arranging.Wait()
 		sv := h.Service.inbox.look().Items()["b"]
 		if sv.Title != "Budget for the quarter" || sv.TitleBy != TitleByMerged || sv.PreMergeTitle != "Budget deadline" {
 			t.Fatalf("after the model: %q by %q (was %q)", sv.Title, sv.TitleBy, sv.PreMergeTitle)
@@ -370,7 +353,7 @@ func TestMergedRowTitle(t *testing.T) {
 		mergeItems(h)
 		h.Service.inbox.look().Items()["b"].TitleBy = TitleByUser
 		merge(h, `{"id":"a"},{"id":"b"}`)
-		h.Service.inbox.titling.Wait()
+		h.Service.inbox.arranging.Wait()
 		if sv := h.Service.inbox.look().Items()["b"]; sv.Title != "Budget deadline" || sv.TitleBy != TitleByUser {
 			t.Fatalf("the user's title: %q by %q", sv.Title, sv.TitleBy)
 		}
@@ -378,7 +361,7 @@ func TestMergedRowTitle(t *testing.T) {
 		h2.in.setModel(fakeModel(t, `not json`))
 		mergeItems(h2)
 		merge(h2, `{"id":"a"},{"id":"b"}`)
-		h2.Service.inbox.titling.Wait()
+		h2.Service.inbox.arranging.Wait()
 		if sv := h2.Service.inbox.look().Items()["b"]; sv.Title != "Budget deadline" || sv.TitleBy == TitleByMerged {
 			t.Fatalf("after a failed answer: %q by %q", sv.Title, sv.TitleBy)
 		}
@@ -388,7 +371,7 @@ func TestMergedRowTitle(t *testing.T) {
 		h.in.setModel(fakeModel(t, `{"title":"One matter"}`))
 		mergeItems(h)
 		merge(h, `{"id":"a"},{"id":"b"}`)
-		h.Service.inbox.titling.Wait()
+		h.Service.inbox.arranging.Wait()
 		if !h.Service.inbox.look().Items()["b"].KeepsWords() {
 			t.Fatal("grouping would rewrite the merged title")
 		}
@@ -397,7 +380,7 @@ func TestMergedRowTitle(t *testing.T) {
 		sv := h.Service.inbox.look().Items()["b"]
 		h.Service.inbox.Unmerge(sv, time.Now())
 		h.Service.inbox.Release()
-		h.Service.rewriteMergedTitle(context.Background(), "b")
+		assist.RewriteMergedTitle(context.Background(), h.Service.inbox.Book, organizerHost{h.Service}, "b")
 		if sv.Title != "Budget deadline" || sv.MergeTitle != "" {
 			t.Fatalf("after undo and a late answer: %q %q", sv.Title, sv.MergeTitle)
 		}

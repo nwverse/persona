@@ -47,6 +47,7 @@ struct ChatView: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @Environment(\.leadingIconRailShown) var leadingRail
+    @Environment(\.duoFoldedCodexEdge) var duoFoldedCodexEdge
     @StoredValue(AssistantReplyPresentation.preferenceKey) var prefersMinimalReplies = AssistantReplyPresentation.enabledByDefault
     #endif
 
@@ -89,6 +90,8 @@ struct ChatView: View {
     @State var sideUI: SideSessionsUI
     /// Its bot's chats, when it is a bot's (#50237): one reference too.
     @State var botUI = BotChatsUI()
+    /// Native profile card & direct chat presenter for tapped inline person pills (`people_lookup`, #51808): one reference.
+    @State var personCard = PersonCardPresenter()
     #if os(iOS)
     /// The review page of this session's changes (#151).
     @State var reviewRequest: ReviewRequest?
@@ -635,9 +638,16 @@ struct ChatView: View {
         let phoneProcess = phoneProcessActive
         #if os(iOS)
         // All three presentations of Background activity can be outside the chat's environment.
-        // Use the active phone shell as well as the device opt-in, never the sheet's reading layout.
-        let phoneActivity = style == .assistant && shownKey == model.assistantMain && viewing == nil && !historyActive
-            && session?.inSpace != true && model.usesPhoneChats && (shell ?? (model.tabRouter as? ShellState))?.phoneChats == true
+        // Match `phoneProcess` whenever the phone opt-in is active (including iPhone Duo folded and unfolded).
+        let phoneActivity = ChatLines.usesPhoneActivity(
+            style: style,
+            isMain: shownKey == model.assistantMain,
+            viewingChild: viewing != nil,
+            history: historyActive,
+            inSpace: session?.inSpace == true,
+            usesPhoneChats: model.usesPhoneChats,
+            shellPhoneChats: (shell ?? (model.tabRouter as? ShellState))?.phoneChats == true
+        )
         #else
         let phoneActivity = false
         #endif
@@ -1995,14 +2005,17 @@ struct ChatView: View {
     /// Minimalist top-left floating Liquid Glass capsule for compact single-screen Agent chats:
     /// 1) Back / Sidebar button,
     /// 2) Offline-only connection status icon button (when `link != .online`, taps open Connection Details),
-    /// 3) Optional soft-tinted Files button when the session has workspace files,
-    /// 4) `•••` More menu mounting full `moreMenuItems`.
+    /// 3) Plain Session Info button (no tinted disc, matching back and `•••`, opening `SessionOverviewSheet`),
+    /// 4) `•••` More menu mounting full `moreMenuItems` (keeping workspace `Files` reachable whenever available).
     func agentCompactFloatingTopBar() -> some View {
         let link = model.connection.shown
         let showBack = !hidesBack && !railOpensSidebar
-        let hasFiles = panes.contains(.files)
+        let showOverview = CompactFloatingChromeState.showsCompactOverviewShortcut(
+            connection: link,
+            placements: headerShellPlacements
+        )
         return ChatSideSessionsHost(parent: key, on: host == nil, ui: sideUI) {
-            CompactFloatingTopCapsule {
+            CompactFloatingTopChrome(leadingInset: Theme.Space.m, hasPrimary: showBack) {
                 if showBack {
                     Button(action: back) {
                         CompactFloatingTopIconLabel(
@@ -2017,29 +2030,21 @@ struct ChatView: View {
                         if backShowsList { CompactFloatingWaitingDot() }
                     }
                 }
+            } actions: {
                 CompactFloatingOfflineStatus(
                     connection: link,
-                    id: "chat-top-connection"
+                    id: "chat-top-connection",
+                    showsOverview: showOverview,
+                    overviewID: "chat-top-info",
+                    onOverview: { overviewUI.openOverview() }
                 ) {
                     showLink = true
-                }
-                if hasFiles {
-                    CompactFloatingTintedCircleButton(
-                        symbol: Theme.Icon.folder,
-                        label: SessionPane.files.title,
-                        id: "chat-top-files",
-                        tint: Theme.Hue.blue
-                    ) {
-                        withAnimation(Theme.Motion.standard) { pane = .files }
-                    }
                 }
                 moreMenu {
                     CompactFloatingTopIconLabel(symbol: Theme.Icon.more)
                 }
                 .connectionDetails($showLink)
             }
-            .padding(.leading, Theme.Space.m)
-            .padding(.top, AssistantTopBar.topInset)
         }
     }
 

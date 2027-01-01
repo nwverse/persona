@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // granted is t with a grant for box's /code/app repository, given under t as it is.
@@ -312,9 +313,10 @@ func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 	}
 }
 
-// A scheduled round whose task_plan is refused because the schedule's previous round is still on the same task is in
-// the schedule's history as skipped, with why; the previous round's run stays as it was (#20861).
-func TestRoundRefusedForItsPreviousRoundsTaskIsRecordedSkipped(t *testing.T) {
+// A scheduled round in the same repository directory while the previous round's Agent still runs is confirmed
+// overlap: its plan is auto-covered and dismissed without starting a second Agent, and the previous run stays ok.
+// Host/non-repository directories stay suspected and are recorded as skipped (TestRoundInHomeIsStillSkipped...).
+func TestRoundInRepoScopeIsCoveredByPreviousRound(t *testing.T) {
 	g := newGrantFixture(t)
 	machine, session := g.round("deps", nil)
 	out, err := roundTaskPlan(g, machine, session, "/wt/app/deps-1")
@@ -324,21 +326,34 @@ func TestRoundRefusedForItsPreviousRoundsTaskIsRecordedSkipped(t *testing.T) {
 	w := httptest.NewRecorder()
 	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{"schedule_grant":true}`)))
 	waitFor(t, "the first round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	firstID := onlyTodo(g.s).ID
 	g.s.schedule().EndRound(machine, session, "deps")
 
 	machine, session2 := g.round("deps", nil)
-	if _, err := roundTaskPlan(g, machine, session2, "/wt/app/deps-2"); err == nil || !strings.Contains(err.Error(), "matches this request") {
-		t.Fatalf("the next round's same task while the first runs: %v", err)
+	out2, err := roundTaskPlan(g, machine, session2, "/wt/app/deps-1")
+	if err != nil {
+		t.Fatalf("a confirmed same-scope duplicate is auto-covered, not refused: %v", err)
 	}
-	run := newestRun(t, g.s, "deps", session2)
-	if run.Status != schedule.RunSkipped || !strings.Contains(run.Error, "Update dependencies") {
-		t.Fatalf("the refused round's run = %+v, want skipped with the previous round's task named", run)
+	planID := planIDPattern.FindString(out2)
+	waitFor(t, "the covered round's plan to settle", func() bool {
+		p, perr := g.s.loadPlan(context.Background(), planID)
+		return perr == nil && p.State == planDismissed
+	})
+	p, err := g.s.loadPlan(context.Background(), planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Tasks) != 1 || !p.Tasks[0].Skipped || p.Tasks[0].CoveredBy == nil || p.Tasks[0].CoveredBy.TodoID != wireids.TodoID(firstID) {
+		t.Fatalf("second round plan = %+v, want dismissed task covered by %s", p.Tasks, firstID)
+	}
+	if starts := startCount(g.f); starts != 1 {
+		t.Fatalf("covered round started %d agents, want only the first", starts)
 	}
 	if first := newestRun(t, g.s, "deps", session); first.Status != schedule.RunOK {
 		t.Fatalf("the previous round's run = %+v, want it left ok", first)
 	}
-	if task, _ := taskByID(g.s, "deps"); task.LastStatus != schedule.RunSkipped {
-		t.Fatalf("the schedule's last status = %q, want skipped", task.LastStatus)
+	if run := newestRun(t, g.s, "deps", session2); run.Status != schedule.RunOK {
+		t.Fatalf("the covered round's run = %+v, want ok (the plan was covered, not refused)", run)
 	}
 }
 

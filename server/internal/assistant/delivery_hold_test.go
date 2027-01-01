@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
@@ -97,13 +98,13 @@ func TestDeliveryHoldGoesToItsSupervisorOnce(t *testing.T) {
 	}
 	forgetSignals(t, s)
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("told twice: %v", got)
 	}
 	// The same hold reported again with no review since: still told.
 	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at.Add(time.Minute)})
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("the same hold told again: %v", got)
 	}
 	// A review, then a new owner hold: told anew.
@@ -148,7 +149,7 @@ func TestDeliveryHoldAfterNeedsUserIsTheOwners(t *testing.T) {
 		t.Fatal("the snapshot's task list does not say it waits for the owner")
 	}
 	s.superviseWatch(ctx, time.Now())
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("an owner's hold went to the supervisor: %v", got)
 	}
 }

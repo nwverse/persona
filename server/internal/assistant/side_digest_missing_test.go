@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,8 +36,8 @@ func TestSupervisionDigestDoesNotWaitForMissingSideConversation(t *testing.T) {
 			if s.sideDigestWaits(ctx, cfg, "side1") {
 				t.Fatal("a digest waits on a conversation that is only missing from the session list")
 			}
-			for _, kind := range []string{sigAllStopped, sigOverdue, sigOrphaned} {
-				g := superviseSignal{Todo: "todo_side", Kind: kind, Key: "missing-" + kind}
+			for _, kind := range []string{supervisequeue.SigAllStopped, supervisequeue.SigOverdue, supervisequeue.SigOrphaned} {
+				g := supervisequeue.Signal{Todo: "todo_side", Kind: kind, Key: "missing-" + kind}
 				for name, got := range map[string]string{
 					"digestTarget":        s.digestTarget(ctx, cfg, g),
 					"recheckDigestTarget": s.recheckDigestTarget(ctx, cfg, g),

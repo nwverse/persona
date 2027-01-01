@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -239,7 +240,7 @@ func TestUnresolvedBlockedCloseoutKeepsOriginalRecheck(t *testing.T) {
 	s.supervise.mu.Lock()
 	warned := false
 	for _, g := range s.supervise.pending {
-		if g.Todo == task.ID && g.Kind == sigReport && g.Report == upReportBlocked && strings.Contains(g.Detail, "task_review parked") {
+		if g.Todo == task.ID && g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportBlocked && strings.Contains(g.Detail, "task_review parked") {
 			warned = true
 		}
 	}
@@ -248,7 +249,7 @@ func TestUnresolvedBlockedCloseoutKeepsOriginalRecheck(t *testing.T) {
 		t.Fatal("unresolved stopped wait did not ask supervisor to schedule it")
 	}
 	due := watchSignals(cur, []proto.Session{c}, now)
-	if len(due) != 1 || !due[0].reportedBlock() {
+	if len(due) != 1 || !due[0].ReportedBlock() {
 		t.Fatalf("expired blocked closeout stayed silent: %+v", due)
 	}
 	if to := s.routeTo(t.Context(), s.settings(t.Context()), due[0], func(string) bool { return true }); to != task.Supervision.Supervisor {

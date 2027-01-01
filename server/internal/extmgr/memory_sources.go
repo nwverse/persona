@@ -34,7 +34,7 @@ func (ps *extensions) memoryHost() *memoryhost.Sources {
 		}
 		return nil
 	}
-	return memoryhost.NewSources(ps.reg, &ps.memory, lookup, sameExtensionRevision, ps.logf)
+	return memoryhost.NewSources(ps.reg, &ps.memory, lookup, sameExtensionRevision, ps.logf, ps.h.store, ps.runtimeContext(context.Background()))
 }
 
 func (h *Manager) memoryService() *memoryhost.Service {

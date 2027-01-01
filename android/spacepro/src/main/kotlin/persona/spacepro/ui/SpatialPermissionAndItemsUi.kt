@@ -53,6 +53,7 @@ import persona.core.contracts.generated.VoiceLintReport
 import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerDraft
+import persona.core.domain.answer.OutboundBodySource
 import persona.core.domain.answer.OutboundDraftHash
 import persona.core.domain.answer.OutboundPreviewFoldLines
 import persona.core.domain.answer.OutboundPreviewSummary
@@ -300,7 +301,11 @@ internal fun SpatialPermissionControls(
     }
 }
 
-/** Outward full-preview gate for SpacePro: canonical body required; folded or visually overflowing previews need explicit expand. */
+/**
+ * Outward full-preview gate for SpacePro (U1-V2/V5): canonical body required; a server-truncated preview never
+ * approves by expanding unless a non-blank editable draft replaces the body; folded or visually overflowing
+ * previews need explicit expand. Mirrors phone [outboundPreviewApprovalGateOpen].
+ */
 internal fun spatialOutboundAllowGate(
     interaction: Interaction,
     previewExpanded: Boolean,
@@ -310,6 +315,7 @@ internal fun spatialOutboundAllowGate(
     if (!interaction.hasCanonicalOutboundBody) return false
     if (interaction.messagePreview == null) return true
     val summary = interaction.outboundPreviewSummary()
+    if (summary.truncated && summary.bodySource != OutboundBodySource.EditableText) return false
     val bodyFolded = summary.bodyLines > OutboundPreviewFoldLines || previewOverflows
     return !bodyFolded || previewExpanded
 }

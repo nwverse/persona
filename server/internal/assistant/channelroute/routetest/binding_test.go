@@ -52,7 +52,7 @@ func TestReceiveMarshalsMessageAndRepeats(t *testing.T) {
 
 func TestLookupMatrixWithChannelRouteTopics(t *testing.T) {
 	const legacyKey = "group:root"
-	topicKey := channelroute.TopicKey("group", "root")
+	topicKey := channel.TopicKey("group", "root")
 	view := channel.View{ID: "chat", Capabilities: channel.Capabilities{Threads: true}}
 	routing := channelroute.For(view, channel.ThreadModePerTopic)
 	keys := routing.Keys(channel.Message{ChatKind: channel.ChatKindTopic, ChatID: "group", TopicID: "root", Thread: legacyKey})

@@ -218,10 +218,13 @@ func TestComputerInspectCapabilityAnnouncedAndOptional(t *testing.T) {
 // them and the hub keeps the cua/lcu path.
 func TestPersonaControlCapabilitiesAnnouncedAndOptional(t *testing.T) {
 	want := []string{
-		PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1,
+		PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1, PersonaNativeWriteV2,
 	}
 	if PersonaBatchV1 != "persona_batch_v1" {
 		t.Fatalf("PersonaBatchV1 = %q, want persona_batch_v1", PersonaBatchV1)
+	}
+	if PersonaNativeWriteV2 != "persona_native_write_v2" {
+		t.Fatalf("PersonaNativeWriteV2 = %q, want persona_native_write_v2", PersonaNativeWriteV2)
 	}
 	for _, c := range want {
 		if !slices.Contains(Announced, c) {
@@ -233,6 +236,23 @@ func TestPersonaControlCapabilitiesAnnouncedAndOptional(t *testing.T) {
 	}
 	if Version != 2 || MinVersion != 1 {
 		t.Fatalf("protocol version must stay 2 with min 1 for additive capabilities, got %d/%d", Version, MinVersion)
+	}
+}
+
+// Skydive is opt-in and default off: its capability is never required and is not announced by a node until the
+// owner enables it, so old hubs and unconfigured nodes keep the existing control path.
+func TestPersonaSkydiveCapabilityOptionalAndDefaultOff(t *testing.T) {
+	if PersonaSkydiveV1 != "persona_skydive_v1" {
+		t.Fatalf("PersonaSkydiveV1 = %q, want persona_skydive_v1", PersonaSkydiveV1)
+	}
+	if slices.Contains(Required, PersonaSkydiveV1) {
+		t.Fatalf("%q must be optional, never in Required", PersonaSkydiveV1)
+	}
+	if slices.Contains(Announced, PersonaSkydiveV1) {
+		t.Fatalf("%q must be default off and not in Announced", PersonaSkydiveV1)
+	}
+	if Version != 2 || MinVersion != 1 {
+		t.Fatalf("protocol version must stay 2 with min 1, got %d/%d", Version, MinVersion)
 	}
 }
 
@@ -369,5 +389,29 @@ func TestSupportsPersonaNativeTool(t *testing.T) {
 		if SupportsPersonaNativeTool(tool) {
 			t.Fatalf("SupportsPersonaNativeTool(%q) = true", tool)
 		}
+	}
+}
+
+func TestRemoteBrowserCookiesV1AnnouncedAndOptional(t *testing.T) {
+	if RemoteBrowserCookiesV1 != "remote_browser_cookies_v1" {
+		t.Fatalf("RemoteBrowserCookiesV1 = %q", RemoteBrowserCookiesV1)
+	}
+	if !slices.Contains(Announced, RemoteBrowserCookiesV1) {
+		t.Fatalf("Announced lacks %q", RemoteBrowserCookiesV1)
+	}
+	if slices.Contains(Required, RemoteBrowserCookiesV1) {
+		t.Fatalf("%q must be optional, not in Required", RemoteBrowserCookiesV1)
+	}
+}
+
+func TestRemoteBrowserStorageStateV1AnnouncedAndOptional(t *testing.T) {
+	if RemoteBrowserStorageStateV1 != "remote_browser_storage_state_v1" {
+		t.Fatalf("RemoteBrowserStorageStateV1 = %q", RemoteBrowserStorageStateV1)
+	}
+	if !slices.Contains(Announced, RemoteBrowserStorageStateV1) {
+		t.Fatalf("Announced lacks %q", RemoteBrowserStorageStateV1)
+	}
+	if slices.Contains(Required, RemoteBrowserStorageStateV1) {
+		t.Fatalf("%q must be optional, not in Required", RemoteBrowserStorageStateV1)
 	}
 }

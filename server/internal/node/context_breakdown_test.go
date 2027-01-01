@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -94,7 +95,8 @@ func TestRuntimeNormalizeAndMergePiPreservesExactBreakdown(t *testing.T) {
 	}
 	invalid.SetContextBreakdown(&proto.ContextBreakdown{Source: "fabricated", Conversation: proto.Int(100)})
 
-	h := saidHello(&runtimeConn{hello: runtimeHello{Runtime: "pi", Agent: "pi", Name: "pi"}})
+	reg := newRuntimeDir()
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "pi", Agent: "pi", Name: "pi"})
 	normalized := normalizeRuntimeSessions(h, []proto.Session{row, invalid})
 	if len(normalized) != 2 {
 		t.Fatalf("expected 2 normalized rows, got %d", len(normalized))
@@ -111,11 +113,7 @@ func TestRuntimeNormalizeAndMergePiPreservesExactBreakdown(t *testing.T) {
 	}
 
 	// mergePiRow carries ContextTokens, ContextWindow, and ContextBreakdown onto the herdr row.
-	reg := newRuntimeRegistry()
-	rh := reg.add(nil)
-	rh.acceptHello(h.hello)
-	rh.ready = true
-	reg.setSessions(rh, normalized)
+	reg.SetSessions(h, normalized)
 	n := &Node{runtimes: reg}
 	herdrRow := proto.Session{SessionID: "pi-1", Agent: "pi", Status: proto.StatusIdle}
 	n.mergePiRow(&herdrRow)

@@ -7,12 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's agent_switch (#5973): session.send with switch_now carries the switch it just picked out with the
-// message now, or refuses the message with nothing typed and drops the switch (launcher_switch.go switchNowReady).
+// message now, or refuses the message with nothing typed and drops the switch (switchflow.Flow.ReadyNow).
 
 // An idle agent is quit and resumed on the launcher picked, and the message goes to it there, as the user's would.
 func TestSwitchNowCarriesTheSwitchOut(t *testing.T) {
@@ -46,13 +48,13 @@ func TestSwitchNowRefusedAndDroppedWhenItCannotGoNow(t *testing.T) {
 		n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 		f.reset()
 		err := tellNow(t, n, sidA, "go on")
-		if code, data := refusalOf(t, err); code != proto.CodeSwitchBusy || data["delivered"] != deliveredNone {
+		if code, data := refusalOf(t, err); code != proto.CodeSwitchBusy || data["delivered"] != sessionexec.DeliveredNone {
 			t.Fatalf("refused with %q (%v)", code, err)
 		}
 		if got := drove(f); len(got) != 0 {
 			t.Errorf("drove the terminal: %q", got)
 		}
-		if ps := n.pendingSwitch(sidA); ps != nil {
+		if ps := n.switching().Pending(sidA); ps != nil {
 			t.Errorf("the switch still waits for the user's next message: %+v", ps)
 		}
 	})
@@ -68,7 +70,7 @@ func TestSwitchNowRefusedAndDroppedWhenItCannotGoNow(t *testing.T) {
 		if got := drove(f); len(got) != 0 {
 			t.Errorf("drove the terminal: %q", got)
 		}
-		if ps := n.pendingSwitch(sidA); ps != nil {
+		if ps := n.switching().Pending(sidA); ps != nil {
 			t.Errorf("the switch still waits for the user's next message: %+v", ps)
 		}
 	})
@@ -87,7 +89,7 @@ func TestSwitchNowNeedsARunningAgentWithASwitch(t *testing.T) {
 	if code, _ := refusalOf(t, err); code != proto.CodeSwitchUnsupported {
 		t.Fatalf("not running: refused with %q (%v)", code, err)
 	}
-	if n.pendingSwitch(other) != nil {
+	if n.switching().Pending(other) != nil {
 		t.Error("the switch of an agent that is not running still waits")
 	}
 	if got := drove(f); len(got) != 0 {
@@ -129,7 +131,7 @@ func TestSessionSwitchWithNoMessage(t *testing.T) {
 	if got := drove(bf); len(got) != 0 {
 		t.Errorf("busy: drove the terminal: %q", got)
 	}
-	if busy.pendingSwitch(sidA) != nil {
+	if busy.switching().Pending(sidA) != nil {
 		t.Error("busy: the switch still waits for the user's next message")
 	}
 }
@@ -154,7 +156,7 @@ func TestSessionSwitchPointsAStoppedSessionAtTheLauncher(t *testing.T) {
 	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "work" || st.Model != "opus" {
 		t.Fatalf("record = %+v", st)
 	}
-	if r := n.resumeWith(sidA, sendOpts{}); r.launcher != "work" || r.execution.Model != "opus" {
+	if r := n.resumeWith(sidA, inputwire.SendOptions{}); r.launcher != "work" || r.execution.Model != "opus" {
 		t.Errorf("resumes with %s %q", r.launcher, r.execution.Model)
 	}
 	_, err := request(t, n, "session.switch", map[string]any{"session_id": sidA, "launcher": "bare", "from": "claude", "model": "m"})

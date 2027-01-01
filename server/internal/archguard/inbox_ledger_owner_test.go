@@ -295,6 +295,10 @@ func inboxLedgerImportAllowed(rel string) bool {
 	if strings.HasPrefix(rel, "internal/assistant/") && !strings.Contains(strings.TrimPrefix(rel, "internal/assistant/"), "/") {
 		return true
 	}
+	// Only the organizer itself reads snapshots and applies named user actions.
+	if filepath.ToSlash(filepath.Dir(rel)) == "internal/assistant/inbox/organize" {
+		return true
+	}
 	for _, prefix := range inboxLedgerAllowedPackages {
 		if rel == prefix || strings.HasPrefix(rel, prefix+"/") {
 			return true
@@ -442,6 +446,8 @@ func TestInboxLedgerComingBackIsFound(t *testing.T) {
 		"internal/assistant/inbox_book.go":                false,
 		"internal/assistant/inbox/ledger/book.go":         false,
 		"internal/assistant/inbox/ledger/ledgertest/x.go": false,
+		"internal/assistant/inbox/organize/x.go":          false,
+		"internal/assistant/inbox/organize/sub/x.go":      true,
 		"internal/assistant/inbox/sending/x.go":           false,
 		"internal/assistant/inbox/assist/x.go":            false,
 		"internal/assistant/inbox/source/x.go":            false,

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -293,7 +294,7 @@ func TestPRLifecycleDemotionReopensOnlyEligibleSatisfiedDependents(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	s.todoReadyTold(ctx, []superviseSignal{{Todo: dep.ID, Kind: sigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
+	s.todoReadyTold(ctx, []supervisequeue.Signal{{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
 	if recorded, err := s.todos.markers.ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || !recorded {
 		t.Fatalf("seed readiness marker = %v, %v", recorded, err)
 	}

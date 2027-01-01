@@ -48,7 +48,7 @@ func (s *Service) stoppedHistory(ctx context.Context, t Todo, listed []proto.Ses
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.Active()
 	}, func(ctx context.Context, m, id string) *proto.Session {
-		return taskapp.ProbeStoppedHistoryRow(ctx, m, id, s.call, s.machineFresh, s.tasks.turns.ProofEpoch, s.loadWork, s.queuedFor, func(m, id string) (proto.WorkState, bool, bool, bool) {
+		return taskapp.ProbeStoppedHistoryRow(ctx, m, id, s.call, s.machineFresh, s.tasks.turns.ProofEpoch, s.loadWork, s.relays.QueueCount, func(m, id string) (proto.WorkState, bool, bool, bool) {
 			e, ok := s.workEntry([2]string{m, id})
 			return e.Work, e.InteractionID != "", e.WakeAt != nil, ok
 		})
@@ -73,7 +73,7 @@ func (s *Service) taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone 
 }
 
 func (s *Service) taskAgentSettledIn(t Todo, agents []proto.Session, c proto.Session) bool {
-	return (s == nil || s.queuedFor(c.SessionID) == 0) && todobook.TaskAgentSettledIn(t, agents, c)
+	return (s == nil || s.relays.QueueCount(c.SessionID) == 0) && todobook.TaskAgentSettledIn(t, agents, c)
 }
 
 // taskAgentSettled: c's turn is over and nothing of it goes on: no question or card waits, no background work runs
@@ -194,14 +194,14 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 	if s.staleAcceptRefusalAtWork(t.ID, todobook.ReviewAccepted, true, true, &at) == nil {
 		return nil, false
 	}
-	active, mark, roundRefused := activeUnsupersededAgents(t, nil), s.archiveMark(), false
+	active, mark, roundRefused := activeUnsupersededAgents(t, nil), s.archives().Mark(), false
 	_, unconf := s.tasks.turns.Unconfirmed(ctx, t.ID) // read only, and used only when no agent is linked
 	check := taskapp.ReviewResumedStops(ctx, len(t.Agents), len(active), s.taskStartInFlight(t.ID), s.tasks.judging.Has(t.ID), unconf, func() bool {
 		roundRefused = s.resumedRoundStop(ctx, t, at).Refuses()
 		return roundRefused
 	},
 		func(i int) (string, string) { return active[i].MachineID, active[i].SessionID },
-		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.queuedFor, func(c proto.Session) bool {
+		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.relays.QueueCount, func(c proto.Session) bool {
 			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		})
 	if check == nil {
@@ -228,7 +228,7 @@ func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []Tod
 		curHeard, _ = s.turnStartHeard(id)
 	}
 	curUnconf = s.tasks.turns.ReviewUnconfirmed(id)
-	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archiveMark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
+	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archives().Mark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
 }
 
 func (s *Service) resumedRoundStop(ctx context.Context, t Todo, at time.Time) taskapp.RoundStop {
@@ -252,7 +252,7 @@ func (s *Service) resumedAcceptError(ctx context.Context, t Todo) error {
 	lists := machineSessions{}
 	rawAgents := s.withPersonWait(s.taskAgentsIn(ctx, t, lists))
 	_, cur, _, gone, _ := settledRoundAgents(ctx, s, t, rawAgents, true)
-	active, now := activeUnsupersededAgents(t, gone), time.Now()
+	active, now := s.taskRunLinks(ctx, activeUnsupersededAgents(t, gone)), time.Now()
 	return taskapp.ResumedReviewError(t.ID, rawAgents, cur, func() taskapp.RoundStop { return s.resumedRoundStop(ctx, t, *t.Supervision.ResumedAt) }, len(active), func(i int) (string, string, string, bool) {
 		a := active[i]
 		return a.MachineID, a.SessionID, a.Title, !s.machineFresh(a.MachineID) || lists[a.MachineID].err != nil

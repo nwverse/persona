@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -107,7 +108,7 @@ func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, exp
 	return "", false
 }
 func parkedDueReminder(r *TaskReview, key string) (int, bool) {
-	if r == nil || key == parkKey(r)+wakeRefusalSuffix {
+	if r == nil || key == parkKey(r)+supervisequeue.WakeRefusalSuffix {
 		return 0, r != nil && r.AgentWait != nil && r.AgentWait.RefusalPending
 	}
 	return taskapp.ParkReminderReceipt(key, parkKey(r), !r.DueAt.IsZero(), r.DueResends)
@@ -227,7 +228,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 		return
 	}
 	if wasParked {
-		s.dropPendingSignals(id, sigParkedDue)
+		s.dropPendingSignals(id, supervisequeue.SigParkedDue)
 	}
 }
 
@@ -562,7 +563,7 @@ func (s *Service) clearDoneProgress(ctx context.Context, id string) {
 	s.todos.mu.Lock()
 	cur := s.todos.todos[id]
 	cleared := false
-	if cur != nil && cur.Supervision != nil && cur.Supervision.Progress != nil && cur.Supervision.Progress.Kind == upReportDone {
+	if cur != nil && cur.Supervision != nil && cur.Supervision.Progress != nil && cur.Supervision.Progress.Kind == supervisequeue.UpReportDone {
 		v := cur.Supervision.Clone()
 		v.Progress = nil
 		cur.Supervision = v

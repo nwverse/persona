@@ -22,7 +22,11 @@ build script, the cargo profile, the ABIs, and the NDK's clang/lld/ar/strip/read
 directory is not one, so another checkout can take the result from the build cache. Standalone JVM tests do not require the NDK.
 Debug packages build with the `android-dev` cargo profile (cargo's unoptimised dev profile with line tables;
 `native/app-core/Cargo.toml`), and `-Ppersona.abis=arm64-v8a` (or `x86_64`) limits a debug build to one ABI.
-`buildAndroidReleaseCore` always builds both ABIs with the release profile.
+`buildAndroidCore` retains the three `NativeDiagnostics` methods used by the shared instrumentation tests and
+checks their exports on every selected Debug ABI. The counters are inactive until a test enables them.
+`buildAndroidReleaseCore` always builds both ABIs with the release profile and no diagnostic exports. For optimized
+instrumentation only, the attribution runner adds `-Ppersona.coreAttributionTest=true` so its test APK takes a
+separate library with counters. The release AAR and ordinary benchmark and control builds use the production library.
 A second invocation with unchanged inputs must report it `UP-TO-DATE` (or `FROM-CACHE`), with no Cargo compilation.
 Both the symbol-retaining `build/native/symbols/<abi>/libpersona_core.so` and the stripped packaged `.so` under
 `build/native/jni/<abi>/` are build outputs; no compiled library is committed. The unstripped symbols and ELF reports

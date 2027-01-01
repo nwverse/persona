@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -15,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,11 +29,11 @@ func (h *Hub) agentSessionArchivesSupported() bool {
 func archiveRelayHub(t *testing.T, failingStatus ...int) (*Hub, *httptest.Server, *guardManager, *guardManager) {
 	t.Helper()
 	h, srv, _ := newBusHub(t)
-	if err := h.store.PutSetting(t.Context(), deletedSessionsKey, map[string]time.Time{}); err != nil {
+	if err := h.store.PutSetting(t.Context(), sessioncache.DeletedSessionsKey, map[string]time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := h.store.PutSetting(context.Background(), deletedSessionsKey, map[string]time.Time{}); err != nil {
+		if err := h.store.PutSetting(context.Background(), sessioncache.DeletedSessionsKey, map[string]time.Time{}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -79,13 +80,13 @@ func archiveRelayHub(t *testing.T, failingStatus ...int) (*Hub, *httptest.Server
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer("mb", "codex", true))
 	archiveManagerCapability(t, a, true)
 	archiveManagerCapability(t, b, true)
-	if _, err := h.moveMachine(context.Background(), "mb", b.id); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", b.id); err != nil {
 		t.Fatal(err)
 	}
 	a.report(t, devicewire.State{Machine: proto.Machine{ID: "ma", Name: "ma"}})
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
 	eventually(t, 5*time.Second, "archive machine owners", func() bool {
-		return h.localMachine("ma") != nil && h.localMachine("mb") != nil
+		return h.reg().MachineByID("ma") != nil && h.reg().MachineByID("mb") != nil
 	})
 	return h, srv, a, b
 }
@@ -164,7 +165,7 @@ func TestAgentSessionArchivesRelayToOwnerAndMergeManagers(t *testing.T) {
 		t.Fatalf("merged archives: %d %+v", code, body)
 	}
 	for _, row := range rows {
-		if row.Manager != h.machineOwner(row.MachineID) || !row.Archived || row.ArchiveChangedAt == nil || row.ArchiveChangedAt.IsZero() {
+		if row.Manager != h.reg().MachineOwner(row.MachineID) || !row.Archived || row.ArchiveChangedAt == nil || row.ArchiveChangedAt.IsZero() {
 			t.Fatalf("manager identity or visibility lost: %+v", row)
 		}
 	}
@@ -252,7 +253,7 @@ func TestAgentSessionArchivesCapabilitiesAndOfflineAreExplicit(t *testing.T) {
 
 func TestAgentSessionArchivesRelayFiltersDeleteTimestamps(t *testing.T) {
 	h, srv, _, _ := archiveRelayHub(t)
-	if err := h.noteDeleted(t.Context(), "mb", "same", time.Now().Add(-time.Minute)); err != nil {
+	if err := h.deletions().Note(t.Context(), "mb", "same", time.Now().Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/api/v1/sessions/archived", "/api/v1/sessions/archived?machine_id=mb"} {
@@ -261,7 +262,7 @@ func TestAgentSessionArchivesRelayFiltersDeleteTimestamps(t *testing.T) {
 			t.Fatalf("old delete hid a newer archive: %s: %d %+v", path, code, body)
 		}
 	}
-	if err := h.noteDeleted(t.Context(), "mb", "same", time.Now().Add(time.Minute)); err != nil {
+	if err := h.deletions().Note(t.Context(), "mb", "same", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	code, body := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/sessions/archived", nil)
@@ -298,7 +299,7 @@ func TestAgentSessionArchivesMergedReadRejectsPartialSuccess(t *testing.T) {
 func TestAgentSessionArchivesOrdinaryAndPagedInventory(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "computer"})
-	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(m.cfg.ID, m)
 	for _, agent := range []string{"claude", "codex"} {
 		m.sessions = append(m.sessions, proto.Session{MachineID: m.cfg.ID, SessionID: agent, Agent: agent,
 			Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: time.Now().Add(-time.Hour)})
@@ -335,16 +336,16 @@ func TestAgentSessionArchivesRestoreDeletePrecedence(t *testing.T) {
 			h := newTestHub(t)
 			h.store = &settingsStore{vals: map[string][]byte{}}
 			deleted := time.Now().UTC()
-			if err := h.noteDeleted(t.Context(), "computer", "same", deleted); err != nil {
+			if err := h.deletions().Note(t.Context(), "computer", "same", deleted); err != nil {
 				t.Fatal(err)
 			}
 			row := proto.Session{MachineID: "computer", SessionID: "same", Agent: "codex", Status: proto.StatusOffline,
 				UpdatedAt: deleted.Add(-time.Hour), ArchiveChangedAt: new(deleted.Add(tc.delta))}
-			if got := len(h.shown("computer", []proto.Session{row})) == 1; got != tc.visible {
+			if got := len(h.deletions().Shown("computer", []proto.Session{row})) == 1; got != tc.visible {
 				t.Fatalf("visibility=%v want %v", got, tc.visible)
 			}
 			row.MachineID = "other"
-			if len(h.shown("other", []proto.Session{row})) != 1 {
+			if len(h.deletions().Shown("other", []proto.Session{row})) != 1 {
 				t.Fatal("delete leaked across machines with the same session id")
 			}
 		})

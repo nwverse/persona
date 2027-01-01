@@ -113,7 +113,7 @@ separate questions.
 
 The hub only handles communication: app and other clients ↔ managers, hub ↔ hub (linked hubs), connections (WebSocket, node / connector links), pairing and auth, the admin UI, push delivery, and various relays.
 Business logic lives in the managers (`server/internal/assistant`, `devices`, `extmgr`; see `docs/server/machines.md`, `docs/extensions/extensions.md` ("Who owns what"), `docs/assistant/assistant.md`, and `docs/architecture/server-first-logic.md` for the server-first / thin-client boundary):
-the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/ownership_lists.go`, `server/internal/hub/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
+the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/routeowner/lists/ownership_lists.go`, `server/internal/hub/routeowner/lists/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
 An ordinary route goes as one `http.request` on the bus, its body read whole (a body of 1 MiB or more goes on a relay stream of its own beside the bus, `http.request_streamed`, so the bus is not held up behind it: `docs/protocol/protocol.md` "Forwarding App requests"); a route that upgrades to a WebSocket cannot, so the extensions' routes and the assistant's
 WebSocket routes (`assistantwire.SocketRoutes`: a meeting's audio socket, `docs/assistant/meeting-minutes.md` "Audio from the phone") go over a relay stream instead
 (`extwire.MethodAccept`): the manager dials the relay and serves the request there, and later ones while the hub keeps the stream open (`docs/extensions/extensions.md` ("Who owns what")), and the manager's extensions layer hands the assistant's to it
@@ -159,7 +159,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 
 - **App auth and public sharing do not use cookies**: the web App stores its bearer token in origin-isolated `localStorage` (`web/src/lib/api.ts`) and sends `Authorization: Bearer …`; the public share viewer authenticates via URL capability tokens and `server/internal/shareproxy/shareproxy.go` strips inbound `Cookie` and rejects upstream `Set-Cookie`; isolated dev previews already use host-only `__Host-persona_preview` (`server/internal/hub/preview_origin.go`).
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
-  - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
+  - Hub admin session (`server/internal/hub/httpauth/admin_gate.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
   - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
@@ -1588,16 +1588,14 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   adapters stay there. The root constructs the engine in `service.go` through `kernel/assembly/a2ahop.go`, whose
   `a2ahop.Deps` adapter embeds the platform base and session lookup and delegates every other question to typed
   function ports. The launch-budget, stop-loss and content-taint capabilities remain optional assertions on that
-  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The relay book and its lock
-  stay in the root beside the conversation code; their queue and hop operations are among the ports, so no lock or
-  mutable relay state crosses into `kernel/assembly`. Historical type aliases, error identities, status constants,
-  message projections and one-line engine forwarders remain in `a2ahop_delegators.go` for the staying adapters,
-  white-box tests and the frozen task/to-do call sites.
+  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The queue and hop operations
+  of `conversation/relay.Ledger`, which owns the relay's state and lock, are among the ports, so neither crosses into
+  `kernel/assembly`. The root's callers use the engine directly.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
   codemod (`server/scripts/assistant_extract/schedule.map` has the replay command): 26 of its issue's list, and
-  `schedule_cas.go`, which the preparation split from `state_cas.go`. Its state (the schedule, the delayed waits'
+  `schedule_cas.go`, which the preparation split from the relay queue's own saves. Its state (the schedule, the delayed waits'
   recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks and the turn poll tests set) is
   the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it on
   first use like `s.models()`. Its `Host` hands it two sibling components whole, `Models()` and `Knowledge()`, so it is
@@ -1891,7 +1889,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   conversation (`assistant.keep_undelivered`), saved in order, sent once the conversation can start, looked for rather
   than sent again when its first attempt's outcome is unknown, and the `/undelivered/{msg}` retry and drop routes,
   `undelivered.go` moved with the codemod (`server/scripts/assistant_extract/undelivered.map` has the replay command and
-  the hand edits). The root reaches it through `s.keptMessages()` (`relay_later.go`), which makes it on first use;
+  the hand edits). The root reaches it through `s.keptMessages()` (`quiet_messages.go`), which makes it on first use;
   `kernel/assembly` supplies its `Host` over `platform.Base` and `platform.Routes` and registers its routes and loop
   through `kernel/seam`. The hub and the computers come through the
   `Host` as their ports (`ports.Hub` for a credential's revocation, `ports.Devices` for the held Agent messages the
@@ -2005,10 +2003,9 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   state, so the `Service` gains no field: the root makes it at each use through `s.inboxVisibility()`, whose `Host`
   over `platform.Base` the root answers in `inbox_visibility.go`. The `Host` asks the extension manager about a tool in
   its own words (the source it reads, whether its provider declares the boundary's preflight), so no root type is in
-  its signatures. The Inbox's side of the boundary stays in `inbox_visibility.go`, because it reads and writes the
-  Inbox's book under its lock and names the Inbox's item, book and write, which wait for the Inbox plan's steps S8 and
-  S9: an item's exclusion with its merged members, the quarantine, the check before a model reads an item, the reply
-  preview and the owner style's inbox checks. The root's integration tests of the boundary run it through a whole
+  its signatures. The Inbox's side of the boundary now lives in `inbox/assist/access`: an item's exclusion with its merged members, the
+  quarantine, the check before a model reads an item, the reply preview and the owner style's inbox checks. The root
+  `inbox_visibility.go` is the narrow Host adapter and the construction of the tool-call component. The root's integration tests of the boundary run it through a whole
   `Service` and stay in the root; the component's own tests run on a `platformtest.FakeBase`.
 - **The memory dreaming** is `assistant/memorydream` (#7891): the loop that settles the runs a restart or a lost reply
   left open and runs the two passes (the preferences pass, which turns the owner's new words in the idle main
@@ -2117,10 +2114,10 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   the lock that orders changes; the archive's lock is innermost and is not held while the store writes.
   `conversations.go` adapts the root's providers. Archguard's `TestConversationArchiveHasOneOwner` lists who else may
   name the row and who may stage an edit. Pins read the archive through the owner (`convpins`).
-- **Delivery between conversations** is moving to `assistant/conversation/relay` (#43445), one group of operations at a
-  time. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
+- **Delivery between conversations** is `assistant/conversation/relay` (#43445). `Ledger` has the queues, everything saved
+  with them, what is remembered of the tries, the timers and the one lock over it. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
   order, what is put back when a save fails. The feature a message comes from decides its words, its identity and how
-  long it is worth sending. What such a feature keeps beside the queue in `relayState` (the wake cap and the notes of
+  long it is worth sending. What such a feature keeps beside the queue in `relay.state` (the wake cap and the notes of
   `keptwatch`, the conclusions of `scheduledrun`, the failures of `deploymentwake`, the cards' wakes, supervision's
   pending signals, the conversations a conversation opened) is saved in the same write and not interpreted.
   A message enters a queue by `Enqueue` (it may join one that waits; the caller says whether a failed save gives it back
@@ -2136,10 +2133,16 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `keptwatch`'s (`move.go`). A queue is a `relay.Lines`: only the package can put a message in, take one out or change one,
   and everyone else reads copies; the load may mend what it just read (`Mended`). After a removal that could not be saved the head still waits, so the next look is at the
   time its attempt was given, not at once; what came of it is told once, at the first of these tries that has
-  something to tell, and not after one that delivered it. The state and its lock still lie in the root; `relayReceiver` in
-  `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
-  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function that touches them, by
-  field and by type, so that an alias counts too, with the step that takes it away.
+  something to tell, and not after one that delivered it. `Service.relays` is a pointer to the ledger, and the root only calls
+  its methods: each takes the lock, reads the state unless it is in memory, changes and saves it, and puts it back when
+  that fails. What it is given and what it returns are copies, a supervision signal with everything it points to; only what
+  a message points to is shared, and nobody writes to it. There is no operation that takes an arbitrary change: a
+  few ask their caller under the lock, each about one value and never with a table of the ledger. The ledger asks the root through five small ports (`Hosts`, bound in
+  `relay_ledger.go`): where it is saved, what a restart restores, who drains, the transcript check of one conversation,
+  and what follows a quiet message that was taken. The lock comes after those of the to-dos, the questions and the
+  hand-overs and before the cards' own; nothing is sent and no node is called while it is held. Archguard's
+  `TestRelayStateAccess` holds the root to that pointer: no field of the ledger is open, and its list of root functions
+  that touch the state is empty.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2451,7 +2454,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
 - **The workout uploads** are `assistant/workouts` (#7891): the host side of the phone's report of a finished workout.
   `POST /api/v1/assistant/health/workouts` checks who sends and how much, and hands the report to the claimed Health
   extension without the schedule's lock. The extension checks the report, asks for its one-off task through
-  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt. Before the schedule deletes or prunes such a
+  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt; for an extension before 0.1.22
+  `healthhost/compat_workouts.go` makes the task and names it in the upload. Before the schedule deletes or prunes such a
   task, `KeepReceipt` records the workout in the manager's send ledger (`sent_messages`); when that write fails the
   task stays, and a recorded workout never gets a second task, whatever became of the extension's receipt. The component
   also assembles the strength report's prompt again when the task runs. It holds no state: `s.workouts()` in `health.go`
@@ -2610,7 +2614,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   that one attempt, and lets a manager that comes up after a restart look again. `missing_reply.go` and
   `missing_reply_input.go` moved with the codemod (`server/scripts/assistant_extract/missingreply.map` has the replay
   command and the hand edits). It holds no state, so the root makes it at each use through `s.missingReply()` and the
-  `Service` gains no field; `relay_drain.go`'s `ownerTurnMax`, the bound on how old an input the recheck looks at, is
+  `Service` gains no field; `relay_drain.go`'s `relay.Timing.MaxTurn`, the bound on how old an input the recheck looks at, is
   handed to `Recheck`. The root keeps `missing_reply.go` for its side: `firstReplySendID`, the ledger key of a first
   message, which the record of the owner's sends uses (`secret_handoff.go`, `start.go`); the accessor; the `Host`
   over `platform.Base` and `platform.SessionLookup` (beyond them, the settled-turn timer, the feed's once-only write,
@@ -2852,24 +2856,23 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   devices). The root's switch tests run it through a whole `Service` and reach the queue through `hooks.go`; both
   tools' moves and refusals, the plans, the batch, and the queue's runs, drops, retries and load are the component's
   own tests, on a fake `Host`.
-- **The native archive** is `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`): an archive or
-  restore the user makes in Persona is asked of the tool that owns the session too (`session.archive` /
-  `session.unarchive` on its node), what the tool answered is kept per session under the `sessions.archived.native`
-  setting, a pending one is tried again with a backoff when its computer's session list comes in, a refusal is asked
-  again when the node lists new evidence about the session, and a restore Persona makes by itself on new activity is
-  followed, unless the archive was Persona's alone. `agent_archive_native.go`'s body moved with the codemod
-  (`server/scripts/assistant_extract/nativearchive.map` has the replay command and the hand edits). Its state is the
-  `Service`'s `agentNative` field, whose type `agentNativeBook` is an alias of the component's `Book`, so the `Service`
-  gains no field: the root makes the component at each use on that field through `s.nativeArchives()`. The root keeps
-  `agent_archive_native.go` for its side: the alias, the node's methods and the states under their old names, the
-  accessor, the `Host` adapter, and one-line forwarders that keep `agent_archives.go`, `agent_archive_close.go`,
-  `agent_archive_idle.go`, `agent_archive_tools.go` and `service.go` unchanged. Its `Host` names the store, the log,
-  the node call, the node's own listing of a session (the root reads the physical devices), the read receipt, and
-  Persona's own archive records, which the adapter hands over as one loaded snapshot per session list, so no root
-  type is in the `Host`. The root's native archive tests run it through a whole `Service` and reach the records' key,
-  the records' read after a restart, a book read with one pending archive and one call of the worker through
-  `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
-  answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
+- **Agent archives and terminal shutdown** live in `assistant/agent/archive`. The manager wires one owner for
+  each service. It owns the archive records, pending restores, tail index, write generations, native worker and
+  idle audit. Fleet and task readers use `Published`. A list keeps an opaque version for comparison and a read-only
+  partition for deferred rows. The ledger gate precedes the publication lock. Readers of a published list can
+  finish while a storage write is pending.
+  A guarded idle close takes a session reservation, checks the session and archive generation, then asks the task
+  side to check open links and responsibility and reserve the close under its write lock. The task side releases
+  that lock before returning. The owner rechecks the computer, session activity, interactions and archive generation
+  before calling the node. Only the writer of the current provisional generation can roll it back. Task writers
+  wait on the fence outside their write lock. Automatic archival also respects pinned and snoozed conversations.
+- **The native archive** lives in `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`). The archive
+  owner creates the worker and its book together. The worker asks the tool that owns the session to archive or
+  restore it (`session.archive` or `session.unarchive`) and saves the result under `sessions.archived.native`.
+  A new computer list retries pending requests with backoff. A refusal waits for new evidence about the session.
+  Automatic restores follow new activity unless the original archive applied only to Persona. The worker reads
+  a single published snapshot per list via the owner's adapter. The manager tests exercise the complete wiring,
+  while the archive and native worker packages test stale replies and competing requests.
 - **The extension memory read** is `assistant/memoryread` (#7891, `docs/extensions/extensions.md` "Assistant memory"):
   what an extension granted `assistant.memory.read` reads of the assistant's memory (`assistant.memory`), the memory
   files of every space it may be shown, the main track's first, without the index, with their frontmatter read and,
@@ -2926,8 +2929,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   handler keeps it. The root keeps `space_close.go` for its side: the alias, the outcomes its tests compare under their
   old names, the forwarder `spaceCloseRoutes` (which keeps `service.go` unchanged) and the `Host` adapter. Its `Host`
   embeds nothing: it names the `platform.Base` methods it uses (`Call`, `Logf`), the route, the machine's id and its
-  list as the archive sees it, and the archive's rules and operations, which stay in `agent_archives.go` and
-  `agent_archive_close.go`: whether an Agent is busy, the archive-and-close answered as its outcome, reason key and
+  list as the archive sees it, and the operations of `assistant/agent/archive`. These include the busy check,
+  the archive-and-close result with its outcome, reason key and
   detail, a refusal's status and code, a restore, the archive's error answer, the list's publish and the archive's
   source. The list timeout and the three archive-and-close outcomes it reads are `New`'s arguments, not copies. The
   root's space close tests run the route through a whole `Service`; the tokens' expiry, the outcomes of the preview, the
@@ -3065,7 +3068,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `mainAutoCompact` field, so the root makes the component at each call over it through `s.autoCompact()` and the
   `Service` gains no field. The root keeps `main_auto_compact.go` for its side: the accessor, the `Host` adapter, the
   setting parsers (which the settings call), `compactRole` and the conversations `mainAutoCompactSessions` tracks on
-  a machine (their `cfg.Leaders` reads are frozen in `supervision_sites.txt`), the relay check over a `relayMsg`, and
+  a machine (their `cfg.Leaders` reads are frozen in `supervision_sites.txt`), the relay check over a `relay.Message`, and
   one-line forwarders that keep `service.go` and `start.go` unchanged. Its `Host` embeds nothing: it names the
   `platform.Base` methods it uses (`Call`, `Logf`), the settings at one read (the policy, and the root's `compactRole`
   for a conversation, asked only when needed), the decorated session row, whether background work runs, the relay
@@ -3237,6 +3240,12 @@ does not count, so the ratchets measure state, not only files:
   refuses an exported name that takes or gives a whole record. Tests outside the package make and read records through
   `record/recordtest`, in the stored format.
 
+- **Starting an agent again in its terminal**: `sessionexec/switchflow` owns the one order for a move to another
+  launcher, another CLI or a permission mode no key reaches, and the books of what is under way (`switchflow.Book`,
+  held by the resident process through `resident.Books`). A CLI answers only for itself, through `Source`, `Target`,
+  `Relauncher` and `Restarter`; the root says where a session runs and does what its terminals are asked. When to look
+  again, what may be sent twice and what a failure goes back to change there and nowhere else.
+
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.
 
@@ -3300,3 +3309,20 @@ Every database caller in the hub and managers follows four structural rules enfo
 **A message never waits long for its live context (#38846).** A computer asks for `assistant.context` before every message and gives up after 8s. `Service.Context` runs on `:fg` and makes many reads, some of which wait on a lock or a connection whatever the request's deadline says, so the whole answer has one budget: `logicalhistory.Component.AnswerNode` runs it, the caller's checks included, on its own goroutine through `server/internal/assistant/logicalhistory/contextbudget`. A message waits 2.5s when the conversation's last answer (at most 5 minutes old, same computer, same conversation, and only once the late read passed its authority checks) can stand in, 4s when none can. It then goes with that text at the current time, or with no context: never with part of one, which the node would read as sections that are gone. The late read goes on for up to 10s and serves the next message; until it ends, further messages do not wait. The log names each step's time for a context that was late or took over 1.5s. Keep new reads on this path short all the same: connector snapshots stop after 3s, in a read a message waits at most 1.5s for while it has a snapshot; scene memory stops after 350ms; standing and project memory come from the cached batch; project context is read from local files; nothing opens extension storage.
 
 Deep health exposes each pool's maximum, total, acquired, idle and waiting connections. `db_lock_waiting` counts this process's backends currently waiting for a Postgres lock, with bounded per-backend rows; `db_lock_not_available_total` counts SQLSTATE `55P03` from both `lock_timeout` and `NOWAIT`. They are telemetry only: they add no alert, restart, or other private operational policy.
+
+### Database store boundary
+
+`server/internal/db` is linked by both `persona-hub` and `persona-manager`, and its `*db.DB` receiver is frozen against further domain growth (#34788, #52508). Two shrink-only guards in `server/internal/archguard/db_root_test.go` enforce this boundary:
+
+- `TestDBExportedMethodsOnlyShrink` holds exported `(*DB)` / `(DB)` methods in `server/internal/db` non-test Go files to `server/internal/archguard/testdata/db_root.txt` (`python3 scripts/ci/lower_baselines.py --only db-root`).
+- `TestDBInternalImportsOnlyShrink` holds repository-internal non-test imports of `server/internal/db` to `server/internal/archguard/testdata/db_imports.txt` (`python3 scripts/ci/lower_baselines.py --only db-imports`), which only loses lines.
+
+New bounded-context persistence does not add methods to `*db.DB` or import domain/`*wire` packages from `server/internal/db`. Instead, the owning domain package defines its own store over the narrow low-level SQL/transaction interfaces in `server/internal/db/executor.go`:
+
+- `db.Querier` (`Exec`, `Query`, `QueryRow`), implemented by both `db.SQLHandle` and `pgx.Tx` so SQL helpers work identically outside or inside a transaction;
+- `db.TxRunner` (`Transaction`, `TransactionContext`, `ReadSnapshot`);
+- `db.Executor` (`Querier` + `TxRunner` + `SendBatch`), satisfied by `db.NewExecutor(database)`;
+- `db.RequireWriterLeaseTx(ctx, tx)` for domain writes that must fail closed when the manager's writer lease is missing, stale, or in probation.
+
+`db.NewExecutor(database)` routes every call through `DB`'s `guardedPool`, preserving role bulkheads (`db.Background`, `db.Control`, `db.WithRole`), `#18578` bounded acquires and re-entry detection (`TransactionContext`), and manager writer-lease fencing without expanding `*db.DB`'s exported method set. Domain stores follow the same `#18578` rules (never hold `pgx.Tx` or open `pgx.Rows` across I/O or callbacks) and declare only the narrowest interface they need (or accept `db.Executor` / `db.TxRunner` directly); see `server/internal/assistant/bgjob/jobstore/store.go` for the reference domain store.
+

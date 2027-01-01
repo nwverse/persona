@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The Orca bridge's book of chats: each chat it listed, under the Persona session id it gave it, with what a row of it
@@ -28,7 +29,7 @@ const (
 	closedMax    = 80
 	closedWindow = 7 * 24 * time.Hour
 	// StartPrefix starts the Orca session id of a chat Persona started: the rest is its id.
-	StartPrefix = "persona-"
+	StartPrefix = orcahost.StartPrefix
 )
 
 // runtimeID is the Persona runtime/session id shape.
@@ -123,10 +124,7 @@ func (b *Book) KeepBotQuestions(kept []orcawire.BotQuestion) {
 // StartID validates a requested Persona chat session id for Orca chat start, falling back to fallback when the
 // requested id is not a valid runtime id or cannot form a valid prefixed Orca chat id.
 func StartID(requested string, fallback func() string) string {
-	if !runtimeID.MatchString(requested) || !orcahost.ValidChatID(StartPrefix+requested) {
-		return fallback()
-	}
-	return requested
+	return orcahost.StartID(requested, fallback)
 }
 
 // personaID is the Persona session id of a chat the book has no entry for.
@@ -204,6 +202,25 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		b.byOrca[e.Orca] = &c
 	}
 	return e
+}
+
+// OfBots takes back that a chat was seen to be nobody's when it is one of chats, those that Orca lists of its bots, by its Orca session: one
+// can be given to a bot after it was closed too, and Note does not see it then. Any other entry stays. It calls tell when there was one, once
+// that is written, and at once when no chats are given.
+func (b *Book) OfBots(chats map[string]proto.BotRef, tell func()) {
+	taken := chats == nil
+	b.mu.Lock()
+	for orca, e := range b.byOrca {
+		if bot, ok := chats[orca]; ok && e.Nobodys {
+			e.BotID, e.Bot, e.Nobodys = orcawire.BotID(bot.ID), bot.Name, false
+			b.dirty, b.savedAt, taken = true, time.Time{}, true
+		}
+	}
+	b.mu.Unlock()
+	if taken {
+		b.Flush(time.Now(), false)
+		tell()
+	}
 }
 
 // Name records the name somebody gave a chat in Persona. It stays the chat's after Orca has its title from it, so a

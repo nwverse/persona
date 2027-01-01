@@ -19,7 +19,7 @@ import (
 // so each use can make it, also on a Service a test builds as a literal.
 func (s *Service) autoFresh() *autofresh.Component {
 	return assembly.NewAutoFresh(s, assembly.AutoFreshPorts{
-		ConversationSwitchBusy: s.conversationSwitchBusy,
+		ConversationSwitchBusy: s.logicalHistory().ConversationSwitchBusy,
 		Convswitch:             s.convswitch,
 		HasPendingMainInteraction: func(machine, sid string) bool {
 			return s.autoCompact().HasPendingInteraction(machine, sid)
@@ -32,7 +32,7 @@ func (s *Service) autoFresh() *autofresh.Component {
 		MeetingTurnNow:  s.meetingHooks().TurnNow,
 		Models:          s.models,
 		Policy:          s.autoFreshSegmentPolicy,
-		QueuedFor:       s.queuedFor,
+		QueuedFor:       func(id string) int { return s.relays.QueueCount(id) },
 		Roles:           s.autoFreshRoles,
 		Rotates:         s.autoFreshRotates,
 		SegmentsEnabled: s.segmentsEnabled,

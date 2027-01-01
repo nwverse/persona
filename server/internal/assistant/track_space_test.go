@@ -109,19 +109,19 @@ func TestSpaceClaudeMDRules(t *testing.T) {
 	}
 }
 
-func TestSpaceClaudeMDRequiresValidGeneralProfile(t *testing.T) {
+func TestSpaceClaudeMDExcludesPrivateNotesAcrossProfiles(t *testing.T) {
 	f := healthHub()
 	f.hello.OwnerNotes = "private notes sentinel"
 	s := newTestService(t, f)
 	e := trackEntry{Slug: "team", DirName: "tracks/team"}
 	for _, tc := range []struct {
 		domain, mode string
-		want         bool
 	}{
-		{"", "", false}, {"work", "", false}, {"invalid", "", false}, {"general", "broken", false}, {"general", "", true},
+		{"", ""}, {"work", ""}, {"invalid", ""}, {"general", "broken"}, {"general", ""},
 	} {
 		e.Config.Domain, e.Config.Context = tc.domain, tc.mode
-		if strings.Contains(s.spaceClaudeMD(t.Context(), "server", e, false), f.hello.OwnerNotes) != tc.want {
+		full, guide := s.spaceClaudeMD(t.Context(), "server", e, false), s.spaceClaudeMD(t.Context(), "server", e, true)
+		if strings.Contains(full, f.hello.OwnerNotes) || strings.Contains(guide, f.hello.OwnerNotes) {
 			t.Fatalf("unexpected notes visibility for %+v", tc)
 		}
 	}

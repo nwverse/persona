@@ -461,7 +461,7 @@ def _sanitize_markdown(value):
 def _markdown(rich, marked=False):
     """A safe Markdown display form of LarkAgentX's decoded richText, or None when it cannot be rebuilt.
 
-    The plain normalized text remains authoritative for mentions, /agent and archives. This tree walk retains child
+    The plain normalized text remains authoritative for mentions and /agent. This tree walk retains child
     order and list nesting; unknown containers still render their children instead of discarding readable text. With
     marked, mentions are marks (mention_marks) and not their labels.
     """
@@ -537,9 +537,18 @@ def _markdown(rich, marked=False):
                 else:
                     code_parts.append(render(child, depth))
             return _inline_code("".join(code_parts))
-        if tag == 31:  # CODE_BLOCK
+        if tag in (31, _POST_CODE_BLOCK_V2):
+            if tag == 31:
+                code = _string(prop, 2) or _string(prop, 1)
+            else:
+                try:
+                    code, _ = _post_code_block_v2(prop)
+                except ValueError:
+                    code = ""
+            if not code:
+                return render_children()
             # A fence is only a fence at the start of a line, including when the preceding element was plain text.
-            return "\n" + _code_block(_string(prop, 1) if prop else "") + "\n\n" + render_children()
+            return "\n" + _code_block(code) + "\n\n" + render_children()
         if tag == 32:  # HR
             return "---\n\n" + render_children()
         if tag == _MARKDOWN_TAG:
@@ -551,8 +560,15 @@ def _markdown(rich, marked=False):
             own = _safe_markdown_link(_string(prop, 1), _string(prop, 2) or _string(prop, 3)) if prop else ""
         elif tag == _EMOTION:
             own = _escape_markdown(_emotion(prop))
-        elif tag == 17:  # LINK / LinkProperty.url
+        elif tag == 17:  # LINK carries its label in child text nodes.
+            if children and all(isinstance(dictionary.get(child), dict) and dictionary[child].get("tag") == 1
+                                and not dictionary[child].get("childIds") for child in children):
+                label = "".join(_string(dictionary[child].get("property"), 1) for child in children if child not in seen)
+                seen.update(children)
+                return _safe_markdown_link(_string(prop, 1), label)
             own = _safe_markdown_link(_string(prop, 1)) if prop else ""
+        elif tag in (_POST_MENTION, _POST_AT_USER_GROUP, _POST_TIME):
+            own = _escape_markdown(_string(prop, 2))
         elif tag == _AT:
             own = _escape_markdown(_string(prop, 2)) if prop else ""
             if marked:
@@ -1372,10 +1388,16 @@ def normalize(msg, extract_key):
         text = re.sub(r",\s*key=%s(?=[)\s]|$)" % re.escape(key), "", text)
     if name == "CARD" and isinstance(data, dict):
         from .cards import summary
-        text = summary(data, text)
+        text = summary(data, text, _markdown(data.get("richtext")))
+    if name == "MERGE_FORWARD":
+        from .forwards import render
+        removed = any(msg.get(key) for key in ("is_removed", "recalled", "is_deleted", "deleted", "is_no_trace_removed"))
+        text = "" if removed else render(data, normalize, extract_key)
     mentions = _mentions(data, text)
     post = name == "POST"
     rich = data.get("richText") if name in ("TEXT", "POST") and isinstance(data, dict) else None
+    if post and not rich and isinstance(data, dict):
+        rich = data.get("richTextWithMd")
     linked = _linked(rich, always=post) if name in ("TEXT", "POST") else None
     markdown = _markdown(rich) if name in ("TEXT", "POST") else None
     if linked and linked[0]:  # an empty rebuild keeps LarkAgentX's text, as its own `extract_rich_text(...) or text` does
@@ -2917,7 +2939,12 @@ class RealBackend:
         from larkx.proto import decoders
         message_type = decoders.enum_to_int(v.get("type", 0))
         chat_type = decoders.enum_to_int(v.get("chatType", 0))
-        summary, data = decoders.decode_message_content(message_type, v.get("content", b""))
+        if message_type == 11:
+            # The SDK recursively renders a 20-child preview before returning the envelope.
+            # Pass through the bytes so visibility and depth limits apply before any child decoding.
+            summary, data = "", v.get("content", b"")
+        else:
+            summary, data = decoders.decode_message_content(message_type, v.get("content", b""))
         root_id = _clean_id(v.get("rootId"))
         thread_id = _clean_id(v.get("threadId"))
         scope, anchor = decoders.resolve_scope(v.get("id"), message_type, chat_type, root_id, thread_id,
@@ -3061,6 +3088,95 @@ class RealBackend:
                 cursor = next_cursor
 
         return {"chats": [chats_by_id[cid] for cid in order], "messages": decoded_messages}
+
+    def feed_groups(self, wanted_groups, *, page_size=100, max_pages=20):
+        """Read personal custom feed groups and their CHAT member IDs via LarkAgentX read-only feed RPCs.
+
+        Returns {"complete": True, "groups": {group_name: frozenset(chat_ids)}, "group_ids": {group_name: group_id}}
+        only when every required page finished cleanly. Any incomplete page, stalled cursor, or error returns
+        {"complete": False, "reason": ...} so callers fail closed and never widen triage scope.
+        """
+        from .feed import match_feed_groups, parse_feed_group_items_response, parse_feed_groups_response
+        specs = tuple(str(x).strip() for x in (wanted_groups or ()) if isinstance(x, str) and str(x).strip())
+        if not specs:
+            return {"complete": True, "groups": {}, "group_ids": {}}
+        if not hasattr(self._client, "api"):
+            return {"complete": False, "reason": "sdk_api_unavailable"}
+
+        requested_page_size = int(page_size or 100)
+        groups_page_size = max(1, min(requested_page_size, 49))
+        items_page_size = max(1, min(requested_page_size, 199))
+        max_pages = max(1, min(int(max_pages or 20), 100))
+
+        groups_by_id = {}
+        deleted_group_ids = set()
+        cursor = ""
+        seen_cursors = set()
+        for page in range(max_pages):
+            params = {"count": groups_page_size, "isRebuilding": True, "version": 1}
+            if cursor:
+                params["cursor"] = cursor
+            resp = self._api_call("feed.PullFeedGroupsRequest", params)
+            if not isinstance(resp, dict):
+                return {"complete": False, "reason": "invalid_groups_response"}
+            groups, deleted, has_more, next_cursor, need_rebuilding = parse_feed_groups_response(resp)
+            if need_rebuilding and page > 0:
+                return {"complete": False, "reason": "groups_need_rebuilding"}
+            deleted_group_ids.update(deleted)
+            for g in groups:
+                groups_by_id[g["id"]] = g
+            if not has_more:
+                break
+            if not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+                return {"complete": False, "reason": "groups_cursor_stalled"}
+            seen_cursors.add(cursor)
+            cursor = next_cursor
+        else:
+            return {"complete": False, "reason": "groups_page_limit"}
+
+        for gid in deleted_group_ids:
+            groups_by_id.pop(gid, None)
+        matched = match_feed_groups(list(groups_by_id.values()), specs)
+        if not matched:
+            return {"complete": True, "groups": {}, "group_ids": {}}
+
+        members_by_name = {}
+        group_ids_by_name = {}
+        for gid, gname in matched.items():
+            added = set()
+            removed = set()
+            icursor = ""
+            seen_icursors = set()
+            for page in range(max_pages):
+                item_args = {"count": items_page_size, "isRebuilding": True}
+                if icursor:
+                    item_args["cursor"] = icursor
+                resp = self._api_call("feed.PullFeedGroupItemsRequest", {
+                    "args": {str(gid): item_args},
+                    "version": 1,
+                })
+                if not isinstance(resp, dict):
+                    return {"complete": False, "reason": "invalid_group_items_response"}
+                found, cids, excl, has_more, next_cursor, need_rebuilding = parse_feed_group_items_response(resp, gid)
+                if not found:
+                    return {"complete": False, "reason": "missing_group_items_entry"}
+                if need_rebuilding and page > 0:
+                    return {"complete": False, "reason": "group_items_need_rebuilding"}
+                added.update(cids)
+                removed.update(excl)
+                if not has_more:
+                    break
+                if not next_cursor or next_cursor == icursor or next_cursor in seen_icursors:
+                    return {"complete": False, "reason": "group_items_cursor_stalled"}
+                seen_icursors.add(icursor)
+                icursor = next_cursor
+            else:
+                return {"complete": False, "reason": "group_items_page_limit"}
+            resolved = added - removed
+            members_by_name[gname] = members_by_name.get(gname, frozenset()) | frozenset(resolved)
+            group_ids_by_name.setdefault(gname, gid)
+
+        return {"complete": True, "groups": members_by_name, "group_ids": group_ids_by_name}
 
     def chat_read_states(self, chat_ids):
         """Batch read-position, unread, mute, collapsed, done, and unreadable state for chat_ids."""
@@ -4007,7 +4123,7 @@ class RealBackend:
     def _doc_request(self, origin, path, *, referer, body=None, timeout=20):
         """Send one authenticated Feishu /space/api/* request using the active web session cookies."""
         import requests
-        from .docs import DocError, is_trusted_doc_host
+        from .docs import DocError, collection_guard, is_trusted_doc_host
         url = origin + path
         headers = {"referer": referer, "user-agent": BROWSER}
         if body is not None:
@@ -4017,6 +4133,8 @@ class RealBackend:
                 headers["x-csrftoken"] = csrf
         try:
             for hop in range(2):
+                if guard := collection_guard.get():
+                    timeout = guard()
                 if body is not None:
                     r = requests.post(url, cookies=self._auth.cookies, headers=headers, json=body,
                                       timeout=timeout, allow_redirects=False)
@@ -4064,7 +4182,7 @@ class RealBackend:
 
     def _read_docx_pages(self, origin, token, referer, extra=None):
         """Fetch all client_vars pages for a docx document with bounded pagination and partial fallback."""
-        from .docs import DocError
+        from .docs import DocError, collection_guard
         extra = dict(extra or {})
         blocks = {}
         users = {}
@@ -4094,8 +4212,8 @@ class RealBackend:
                 qs = urllib.parse.urlencode(params)
                 try:
                     data = self._doc_request(origin, "/space/api/docx/pages/client_vars?" + qs, referer=referer)
-                except DocError:
-                    if first_round:
+                except DocError as e:
+                    if first_round or (collection_guard.get() and e.status in (401, 403, 404, 429)):
                         raise
                     skipped = True
                     continue
@@ -4137,7 +4255,8 @@ class RealBackend:
 
     def read_document(self, raw_url):
         """Read a Feishu docx, wiki (pointing to docx/legacy doc), or legacy docs link via web session cookies."""
-        from .docs import (DocError, TOKEN_RE, decode_legacy_doc_blocks, parse_doc_url, parse_document_authority)
+        from .docs import (DocError, TOKEN_RE, collection_guard, decode_legacy_doc_blocks, parse_doc_url,
+                           parse_document_authority)
         parsed = parse_doc_url(raw_url)
         origin, kind, token, url = parsed["origin"], parsed["kind"], parsed["token"], parsed["url"]
         extra = {}
@@ -4176,7 +4295,7 @@ class RealBackend:
                 if up.get("status") == 2 and TOKEN_RE.fullmatch(rel):
                     upgraded = rel
             except DocError as e:
-                if e.status == 401:
+                if e.status == 401 or collection_guard.get():
                     raise
             if upgraded:
                 token = upgraded
@@ -4195,7 +4314,8 @@ class RealBackend:
                         referer=url, body={"token": token, "type": 2, "actions": ["copy", "print", "export"]})
                     raw["authority"] = parse_document_authority(auth_data)
                 except DocError:
-                    pass
+                    if collection_guard.get():
+                        raise
                 return raw
         blocks, users, metadata, partial = self._read_docx_pages(origin, token, url, extra=extra)
         if not title and isinstance(metadata.get("title"), str):
@@ -4207,7 +4327,8 @@ class RealBackend:
                 referer=url, body={"token": token, "type": obj_type, "actions": ["copy", "print", "export"]})
             authority = parse_document_authority(auth_data)
         except DocError:
-            pass
+            if collection_guard.get():
+                raise
         owner_id = str(metadata.get("owner_id") or "")
         owner_name = ""
         if owner_id and isinstance(users.get(owner_id), dict):

@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"testing"
 	"time"
 )
@@ -26,18 +27,18 @@ func TestSpawnedSubagentDoneReportDowngradedWhilePrimaryActive(t *testing.T) {
 		},
 	}
 
-	if _, err := e.s.reportNow(context.Background(), td, "mac", "sub-1", upReportDone, "sub-part finished", nil, 0, 0, now, false); err != nil {
+	if _, err := e.s.reportNow(context.Background(), td, "mac", "sub-1", supervisequeue.UpReportDone, "sub-part finished", nil, 0, 0, now, false); err != nil {
 		t.Fatalf("reportNow for spawned subagent failed: %v", err)
 	}
-	if updated, ok := e.s.todoNow(e.todo.ID); ok && updated.Supervision != nil && updated.Supervision.Progress != nil && updated.Supervision.Progress.Kind == upReportDone {
+	if updated, ok := e.s.todoNow(e.todo.ID); ok && updated.Supervision != nil && updated.Supervision.Progress != nil && updated.Supervision.Progress.Kind == supervisequeue.UpReportDone {
 		t.Fatalf("parent task progress was marked done by spawned subagent: %+v", updated.Supervision.Progress)
 	}
 
 	// Primary agent reporting done is NOT downgraded.
-	if _, err := e.s.reportNow(context.Background(), td, "mac", "worker-1", upReportDone, "parent task complete", nil, 0, 0, now.Add(time.Second), false); err != nil {
+	if _, err := e.s.reportNow(context.Background(), td, "mac", "worker-1", supervisequeue.UpReportDone, "parent task complete", nil, 0, 0, now.Add(time.Second), false); err != nil {
 		t.Fatalf("reportNow for primary agent failed: %v", err)
 	}
-	if updated, ok := e.s.todoNow(e.todo.ID); !ok || updated.Supervision == nil || updated.Supervision.Progress == nil || updated.Supervision.Progress.Kind != upReportDone {
+	if updated, ok := e.s.todoNow(e.todo.ID); !ok || updated.Supervision == nil || updated.Supervision.Progress == nil || updated.Supervision.Progress.Kind != supervisequeue.UpReportDone {
 		t.Fatalf("primary agent done report did not record done progress: %+v", updated.Supervision)
 	}
 
@@ -48,10 +49,10 @@ func TestSpawnedSubagentDoneReportDowngradedWhilePrimaryActive(t *testing.T) {
 		{MachineID: "mac", SessionID: "worker-1", Title: "Primary", ReleasedAt: &releasedAt},
 		{MachineID: "mac", SessionID: "sub-1", Title: "Subagent", Source: sourceSpawned, Via: "mac/worker-1"},
 	}
-	if _, err := e.s.reportNow(context.Background(), tdReleased, "mac", "sub-1", upReportDone, "remaining work finished", nil, 0, 0, now.Add(3*time.Second), false); err != nil {
+	if _, err := e.s.reportNow(context.Background(), tdReleased, "mac", "sub-1", supervisequeue.UpReportDone, "remaining work finished", nil, 0, 0, now.Add(3*time.Second), false); err != nil {
 		t.Fatalf("reportNow for solo spawned subagent failed: %v", err)
 	}
-	if p := todoNow(e.s, e.todo.ID).Supervision.Progress; p == nil || p.Kind != upReportDone || p.Text != "remaining work finished" {
+	if p := todoNow(e.s, e.todo.ID).Supervision.Progress; p == nil || p.Kind != supervisequeue.UpReportDone || p.Text != "remaining work finished" {
 		t.Fatalf("spawned subagent done report downgraded despite no active primary agent: %+v", p)
 	}
 }

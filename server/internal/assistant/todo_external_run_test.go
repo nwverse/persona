@@ -160,7 +160,7 @@ func TestTodoExternalRunWakesSupervision(t *testing.T) {
 		externalRunBody("workflow", "run-failed", assistantwire.TodoExternalRunStatusFailed, at.Add(time.Minute))); w.Code != http.StatusOK {
 		t.Fatalf("failed: %d %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(strings.Join(pendingKinds(s, failed.ID), ","), sigIdle) {
+	if !strings.Contains(strings.Join(pendingKinds(s, failed.ID), ","), supervisequeue.SigIdle) {
 		t.Fatalf("failed run did not wake follow-up: %v", pendingKinds(s, failed.ID))
 	}
 }
@@ -458,17 +458,17 @@ type externalRunRelayFault struct {
 }
 
 func (s *externalRunRelayFault) checkBlockedRelay(key string, value any) error {
-	if key == relayKey && s.blocked.Load() {
+	if key == relayStateKey && s.blocked.Load() {
 		raw, err := json.Marshal(value)
 		if err != nil {
 			return err
 		}
-		var state relayState
+		var state savedRelay
 		if err := json.Unmarshal(raw, &state); err != nil {
 			return err
 		}
 		for _, g := range state.SupervisePending {
-			if g.Kind == sigIdle && strings.HasPrefix(g.Key, "external-run:") {
+			if g.Kind == supervisequeue.SigIdle && strings.HasPrefix(g.Key, "external-run:") {
 				s.hit.Store(true)
 				return errors.New("test external run relay write failure")
 			}
@@ -535,7 +535,7 @@ func TestTodoExternalRunFollowUpSurvivesRelayFailure(t *testing.T) {
 			if err != nil || stored.ExternalRun == nil || stored.ExternalRun.Status != terminal {
 				t.Fatalf("terminal binding was not committed: row=%+v err=%v", stored, err)
 			}
-			relayID := todo.ID + "|" + sigIdle
+			relayID := todo.ID + "|" + supervisequeue.SigIdle
 			if _, found := storedSupervisePending(t, s)[relayID]; found {
 				t.Fatal("the blocked relay write unexpectedly succeeded")
 			}
@@ -611,7 +611,7 @@ func TestTodoExternalRunFollowUpWaitsThroughPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireTodoDeliveryState(t, restarted, key, todoruntime.Queued())
-	if _, found := storedSupervisePending(t, restarted)[g.id()]; found {
+	if _, found := storedSupervisePending(t, restarted)[g.ID()]; found {
 		t.Fatal("the follow-up reached the relay while paused")
 	}
 
@@ -619,7 +619,7 @@ func TestTodoExternalRunFollowUpWaitsThroughPause(t *testing.T) {
 	if err := restarted.replayTodoOutbox(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if pending, found := storedSupervisePending(t, restarted)[g.id()]; !found ||
+	if pending, found := storedSupervisePending(t, restarted)[g.ID()]; !found ||
 		pending.Key != g.Key || len(pending.Deliveries) != 1 || pending.Deliveries[0] != key {
 		t.Fatalf("the original follow-up did not resume: %+v", pending)
 	}
@@ -645,7 +645,7 @@ func TestTodoExternalRunFollowUpOutboxRollback(t *testing.T) {
 		t.Fatalf("retry after recovery: %d %s", w.Code, w.Body.String())
 	}
 	var key todoruntime.Key
-	if g, ok := storedSupervisePending(t, s)[todo.ID+"|"+sigIdle]; ok && len(g.Deliveries) == 1 {
+	if g, ok := storedSupervisePending(t, s)[todo.ID+"|"+supervisequeue.SigIdle]; ok && len(g.Deliveries) == 1 {
 		key = g.Deliveries[0]
 	}
 	if key.Purpose() != todoruntime.ExternalRunFollowUp() {

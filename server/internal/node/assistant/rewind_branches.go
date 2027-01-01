@@ -10,7 +10,7 @@ import (
 
 // BranchDeps opens the conversation transcript file for a session id.
 type BranchDeps interface {
-	OpenTranscript(id string) (*transcript.File, error)
+	Transcript(id string) (*transcript.File, error)
 }
 
 // BranchSubtreeResult is the typed projection of an abandoned JSONL subtree.
@@ -31,7 +31,7 @@ func (r BranchSubtreeResult) Partial() bool       { return r.partial }
 
 // SessionBranches returns read-only branch summaries for session id.
 func SessionBranches(d BranchDeps, id string) ([]proto.BranchPoint, error) {
-	f, err := d.OpenTranscript(id)
+	f, err := d.Transcript(id)
 	if err != nil {
 		return nil, nil
 	}
@@ -41,7 +41,7 @@ func SessionBranches(d BranchDeps, id string) ([]proto.BranchPoint, error) {
 
 // BranchSubtree returns the items of one abandoned Claude JSONL subtree.
 func BranchSubtree(d BranchDeps, id, rootUUID string, foldWork bool) (BranchSubtreeResult, error) {
-	f, err := d.OpenTranscript(id)
+	f, err := d.Transcript(id)
 	if err != nil {
 		return BranchSubtreeResult{}, err
 	}

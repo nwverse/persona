@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -39,7 +38,6 @@ const (
 	prEventMerged           = prwait.PREventMerged
 	prEventTerminal         = prwait.PREventTerminal
 	prEventTerminalOrReview = prwait.PREventTerminalOrReview
-	externalPRReviewPrefix  = "external-pr@"
 )
 
 func externalParkAcceptsStatus(cur Todo, held *TaskReview, status stages.TodoPRStatus) bool {
@@ -61,7 +59,7 @@ func externalParkAcceptsStatus(cur Todo, held *TaskReview, status stages.TodoPRS
 	return true
 }
 
-func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *TaskReview, status stages.TodoPRStatus, delivers, conflictRouted, reviewRouted bool, wake func(superviseSignal)) (bool, error) {
+func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *TaskReview, status stages.TodoPRStatus, delivers, conflictRouted, reviewRouted bool, wake func(supervisequeue.Signal)) (bool, error) {
 	source := todobook.ExternalParkPRURL(held)
 	if source == "" || source != triageNormalizePRURL(status.URL) || held.At.IsZero() ||
 		status.CheckedAt.IsZero() || status.CheckedAt.Before(held.At) ||
@@ -75,7 +73,7 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		hint = s.closedPRSuccessors(ctx, t, status.URL)
 	}
 	if t.Supervision.ExternalPRWakeFrom(held, status) {
-		wake(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(t.Supervision), Detail: hint})
+		wake(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(t.Supervision), Detail: hint})
 		return true, nil
 	}
 	s.todos.writing.Lock()
@@ -108,12 +106,8 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		return false, err
 	}
 	if changed && v.State == todobook.ReviewPending {
-		wake(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: hint})
+		wake(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: hint})
 		return true, nil
 	}
 	return false, nil
-}
-
-func (g superviseSignal) externalPRReview() bool {
-	return g.Kind == supervisequeue.SigReview && strings.HasPrefix(g.Key, externalPRReviewPrefix)
 }

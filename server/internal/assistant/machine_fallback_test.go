@@ -7,12 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
-	"strings"
-	"testing"
-	"time"
-
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -20,6 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"slices"
+	"strings"
+	"testing"
+	"time"
 )
 
 func machineFallbackBatches(t *testing.T, s *Service) []convswitch.ConversationSwitchBatch {
@@ -84,7 +84,7 @@ func (r *machineFallbackTestRig) moveFromAlias(t *testing.T, id, target, summary
 	conversationSwitchTestDrive(t, r.s, b[0].ID, map[string]string{id: convswitch.Switched})
 	r.s.undeliveredPass(ctx, time.Now())
 	waitFor(t, "backlog to reach "+target, func() bool {
-		r.s.logicalSweep(ctx)
+		r.s.logicalHistory().LogicalSweep(ctx)
 		return len(r.sendsOn(target)) != 0
 	})
 	return fmt.Sprint(r.sendsOn(target)[0]["text"])
@@ -112,8 +112,8 @@ func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing
 	quiesceRelaysBeforeRestore(t, r.s)
 	r.supervisionOK["backup-a"] = false
 	// Keep the cached revision in sync so the first failover wake can claim the head.
-	_, err := r.s.queueRelayDurable("leader-1", relayMsg{
-		From: "todo_42", Tool: superviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
+	_, err := r.s.queueRelayDurable("leader-1", relay.Message{
+		From: "todo_42", Tool: relay.SuperviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
 	})
 	mustDo(t, err)
 	text := r.moveFromAlias(t, "leader-1", "backup-b", "Supervising task T-42.")
@@ -122,7 +122,7 @@ func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing
 	}
 	waitFor(t, "leader relay queue to drain", func() bool { return len(queuedRelays(r.s, "leader-1")) == 0 })
 	todo := Todo{ID: "todo_42", Supervision: &Supervision{Supervisor: "leader-1"}}
-	role, err := r.s.logicalRoleRequired(ctx, "server", "leader-1")
+	role, err := r.s.logicalHistory().LogicalRoleRequired(ctx, "server", "leader-1")
 	mustDo(t, err)
 	if !role || !r.s.isLeader(ctx, "leader-1") || r.s.effectiveSupervisor(ctx, r.s.settings(ctx), todo) != "leader-1" {
 		t.Fatal("leader-1 lost supervision ownership")
@@ -142,7 +142,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 
 	r.setOnline("server", true)
 	r.s.nodeConnectedAt(ctx, "server", time.Now())
-	r.s.logicalSweep(ctx)
+	r.s.logicalHistory().LogicalSweep(ctx)
 
 	if _, _, _, err := r.s.logicalCaller(ctx, "server", "main-chat"); err == nil {
 		t.Fatalf("expected retired source segment on server to be rejected by logicalCaller")
@@ -155,7 +155,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 		t.Fatalf("expected active backup-a segment to authenticate as server/main-chat, got %s/%s err=%v", lm, ls, err)
 	}
 	waitFor(t, "retired segment server/main-chat to be closed on reconnect", func() bool {
-		r.s.logicalSweep(ctx)
+		r.s.logicalHistory().LogicalSweep(ctx)
 		return slices.Contains(r.closedSessions(), "server/main-chat")
 	})
 
@@ -255,7 +255,7 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 			c, err := r.d.LogicalConversation(ctx, "server", id)
 			mustDo(t, err)
 			if c != nil && c.Switch != nil {
-				mustDo(t, r.s.advanceLogicalConversation(ctx, r.d, c))
+				mustDo(t, r.s.logicalHistory().AdvanceLogicalConversation(ctx, r.d, c))
 			}
 			state, err := r.s.convswitch().Refresh(ctx)
 			mustDo(t, err)
@@ -281,20 +281,21 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 	fleet.add("server", "server")
 	fleet.setSessions("server", []proto.Session{{SessionID: "neighbor", Assistant: true, Status: proto.StatusIdle}})
 	r.s.devs = fleet
-	b := &r.s.relays
 	batch := convswitch.ConversationSwitchBatch{CreatedAt: time.Now(), MachineFallback: &convswitch.ConversationSwitchMachineFallback{}}
 	for _, id := range []string{"accepted", "refused"} {
 		keepForFailover(t, r.s, id)
 		batch.Items = append(batch.Items, convswitch.ConversationSwitchItem{Machine: "server", ConversationID: id, Outcome: convswitch.Switching})
 	}
-	b.mu.Lock()
-	r.s.relayLocked(ctx)
-	for _, item := range batch.Items {
-		setQueueIn(&b.st.Queue, item.ConversationID, []relayMsg{{Text: "pending"}})
-	}
-	setQueueIn(&b.st.Queue, "neighbor", []relayMsg{{Text: "waiting", Due: time.Now().Add(time.Hour)}})
-	b.tries.Restore(db.DeliveryTries{Wait: map[string]bool{"neighbor": true}, Failed: map[string]time.Time{"neighbor": time.Now(), "accepted": time.Now(), "refused": time.Now()}}, time.Time{}, 9, 9)
-	b.mu.Unlock()
+	editRelay(t, r.s, func(rs *savedRelay) {
+		for _, item := range batch.Items {
+			rs.Queue[item.ConversationID] = []relay.Message{{Text: "pending"}}
+		}
+		rs.Queue["neighbor"] = []relay.Message{{Text: "waiting", Due: time.Now().Add(time.Hour)}}
+	})
+	editRelayMemory(t, r.s, func(m *relayMemory) {
+		m.Wait = map[string]bool{"neighbor": true}
+		m.Failed = map[string]time.Time{"neighbor": time.Now(), "accepted": time.Now(), "refused": time.Now()}
+	})
 	state := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{batch}}
 	before, _ := r.s.keptMessages().Views(ctx)
 	batch.Items[1].Outcome = convswitch.Refused
@@ -306,8 +307,6 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 		t.Fatal("expected one settlement")
 	}
 	after, _ := r.s.keptMessages().Views(ctx)
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	for _, id := range []string{"accepted", "refused"} {
 		want := id == "accepted"
 		if !relayFacts(r.s).Wait["neighbor"] || relayFacts(r.s).Failed[id].IsZero() != want || after[id][0].NextAt.Before(before[id][0].NextAt) != want {

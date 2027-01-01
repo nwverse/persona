@@ -231,3 +231,134 @@ func cutCursorModelTags(line string) (body string, isCurrent, isDefault bool) {
 	}
 	return strings.TrimSpace(line[:open]), isCurrent, isDefault
 }
+
+// cursorACPModelContext summarizes the context-window options reported by Cursor ACP for one base model.
+type cursorACPModelContext struct {
+	DefaultWindow int  // default/non-1m window in tokens (e.g. 300_000, 272_000)
+	Has1M         bool // true when ACP offers both a "1m" tier and a smaller tier
+}
+
+func parseACPModelContext(opt acpConfigOption) (cursorACPModelContext, bool) {
+	var has1M bool
+	var non1MWindow int
+	curWindow := parseCursorContextOption(opt.CurrentValue)
+	for _, v := range opt.Options {
+		if strings.EqualFold(strings.TrimSpace(v.Value), "1m") {
+			has1M = true
+			continue
+		}
+		if w := parseCursorContextOption(v.Value); w > 0 && non1MWindow == 0 {
+			non1MWindow = w
+		}
+	}
+	if has1M && non1MWindow > 0 {
+		defWin := non1MWindow
+		if curWindow > 0 && curWindow != 1_000_000 {
+			defWin = curWindow
+		}
+		return cursorACPModelContext{DefaultWindow: defWin, Has1M: true}, true
+	}
+	if curWindow > 0 {
+		return cursorACPModelContext{DefaultWindow: curWindow, Has1M: false}, true
+	}
+	if non1MWindow > 0 {
+		return cursorACPModelContext{DefaultWindow: non1MWindow, Has1M: false}, true
+	}
+	if has1M {
+		return cursorACPModelContext{DefaultWindow: 1_000_000, Has1M: false}, true
+	}
+	return cursorACPModelContext{}, false
+}
+
+// applyCursorACPContexts annotates base models with their ACP default context window and
+// synthesizes a sibling "<id>[1m]" entry for every model whose ACP configOptions advertise
+// both a smaller context tier (e.g. 300k / 272k) and a 1M tier.
+func applyCursorACPContexts(models []proto.AgentModel, contexts map[string]cursorACPModelContext) []proto.AgentModel {
+	if len(models) == 0 || len(contexts) == 0 {
+		return models
+	}
+	existing := make(map[string]bool, len(models))
+	for _, m := range models {
+		existing[strings.ToLower(strings.TrimSpace(m.ID))] = true
+	}
+	out := make([]proto.AgentModel, 0, len(models)+len(contexts))
+	for _, m := range models {
+		lowID := strings.ToLower(strings.TrimSpace(m.ID))
+		mc, ok := contexts[lowID]
+		if !ok {
+			if base, cut := strings.CutSuffix(lowID, "-fast"); cut && base != "" {
+				mc, ok = contexts[base]
+			}
+		}
+		if ok && mc.DefaultWindow > 0 && m.ContextWindow == 0 {
+			m.ContextWindow = mc.DefaultWindow
+		}
+		out = append(out, m)
+		if !ok || !mc.Has1M || strings.HasSuffix(lowID, proto.OneMillionSuffix) {
+			continue
+		}
+		variantID := m.ID + proto.OneMillionSuffix
+		if existing[strings.ToLower(variantID)] {
+			continue
+		}
+		existing[strings.ToLower(variantID)] = true
+		out = append(out, synthesizeCursor1MVariant(m))
+	}
+	return out
+}
+
+func synthesizeCursor1MVariant(base proto.AgentModel) proto.AgentModel {
+	v := proto.AgentModel{
+		ID:            base.ID + proto.OneMillionSuffix,
+		Name:          cursorOneMillionVariantName(base.Name),
+		ContextWindow: 1_000_000,
+		Default:       false,
+		Efforts:       slices.Clone(base.Efforts),
+		DefaultEffort: base.DefaultEffort,
+	}
+	if len(base.EffortOptions) > 0 {
+		v.EffortOptions = make([]proto.ModelEffortOption, len(base.EffortOptions))
+		for i, opt := range base.EffortOptions {
+			v.EffortOptions[i] = proto.ModelEffortOption{
+				ID:    opt.ID,
+				Model: appendOneMillionSuffix(opt.Model),
+			}
+		}
+	}
+	if len(base.EffortModels) > 0 {
+		v.EffortModels = make(map[string]string, len(base.EffortModels))
+		for k, concrete := range base.EffortModels {
+			v.EffortModels[k] = appendOneMillionSuffix(concrete)
+		}
+	}
+	if len(base.Aliases) > 0 {
+		v.Aliases = make([]string, 0, len(base.Aliases))
+		for _, a := range base.Aliases {
+			v.Aliases = append(v.Aliases, appendOneMillionSuffix(a))
+		}
+	}
+	return v
+}
+
+func cursorOneMillionVariantName(baseName string) string {
+	name := strings.TrimSpace(baseName)
+	if name == "" {
+		return "1M"
+	}
+	low := strings.ToLower(name)
+	if strings.Contains(low, "(1m") {
+		return name
+	}
+	if strings.HasSuffix(low, " 1m") || strings.Contains(low, " 1m ") {
+		return name + " (1M context)"
+	}
+	return name + " (1M)"
+}
+
+func appendOneMillionSuffix(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.HasSuffix(strings.ToLower(id), proto.OneMillionSuffix) {
+		return id
+	}
+	return id + proto.OneMillionSuffix
+}

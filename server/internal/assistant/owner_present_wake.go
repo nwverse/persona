@@ -8,15 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// sigOwnerPresent wakes a supervisor when the user becomes present (an app connects online or the
-// user speaks in any conversation) while a task or supervisor conversation is waiting on an
-// owner-only action, so the supervisor can issue a fresh card on the spot.
-const sigOwnerPresent = "owner_present"
 
 type ownerActionWait struct {
 	CardID     string
@@ -203,7 +200,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		}
 		detail := ownerPresentCardDetail(w)
 		if w.TodoID != "" && todoPtr != nil && todoPtr.Supervision != nil {
-			s.signal(superviseSignal{Todo: w.TodoID, Kind: sigOwnerPresent, Key: w.MatterKey, Detail: detail, At: now})
+			s.signal(supervisequeue.Signal{Todo: w.TodoID, Kind: supervisequeue.SigOwnerPresent, Key: w.MatterKey, Detail: detail, At: now})
 			continue
 		}
 		if !s.nudgeSupervisorOwnerPresent(ctx, w, now) {
@@ -222,7 +219,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 			continue
 		}
 		key, detail, ok := ownerPresentTodoWait(t)
-		if !ok || s.relays.timings().recentOwnerInput(t, now) {
+		if !ok || recentOwnerInput(s.relays.Timings(), t, now) {
 			continue
 		}
 		if s.ownerCardAlreadyPending(t) {
@@ -231,7 +228,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		if !s.ownerWaits.claimNotify(key, now) {
 			continue
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigOwnerPresent, Key: key, Detail: detail, At: now})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigOwnerPresent, Key: key, Detail: detail, At: now})
 	}
 }
 
@@ -266,8 +263,8 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 	return "", "", false
 }
 
-// ownerPresentStillHolds revalidates a sigOwnerPresent signal at digest delivery time.
-func (s *Service) ownerPresentStillHolds(t Todo, g superviseSignal) bool {
+// ownerPresentStillHolds revalidates a supervisequeue.SigOwnerPresent signal at digest delivery time.
+func (s *Service) ownerPresentStillHolds(t Todo, g supervisequeue.Signal) bool {
 	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		return false
 	}
@@ -300,16 +297,16 @@ func (s *Service) nudgeSupervisorOwnerPresent(ctx context.Context, w ownerAction
 		"📋 督办：用户已经在线或刚发来消息\n（这是 Persona 的督办消息，不是用户发的。）\n<persona-supervision level=\"triage\" />\n你之前发起的「%s」操作卡片在用户未查看时已过期，用户现在已出现，请立即当场重新发卡让用户处理。", // i18n-ignore: supervisor prompt
 		cmp.Or(w.Summary, w.ToolName, "需要用户本人操作"),
 	)
-	msg := relayMsg{
-		From:      superviseTool,
+	msg := relay.Message{
+		From:      relay.SuperviseTool,
 		FromTitle: "督办", // i18n-ignore: supervisor prompt
-		Tool:      superviseTool,
+		Tool:      relay.SuperviseTool,
 		Text:      text,
 		Urgent:    true,
 		At:        now.UTC(),
 	}
 	c, ok := s.session(ctx, machine, to)
-	if ok && (c.Starting || c.Status == proto.StatusWorking || s.relayWaits(to, msg)) {
+	if ok && (c.Starting || c.Status == proto.StatusWorking || s.relays.Waits(to, msg, false)) {
 		n, err := s.queueRelayDurable(to, msg)
 		if err != nil || n == 0 {
 			return false

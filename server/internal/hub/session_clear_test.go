@@ -44,7 +44,7 @@ func TestSessionClearRoute(t *testing.T) {
 			})
 			row := tc.row
 			row.SessionID = "original"
-			m := h.machineByID("box")
+			m := h.reg().MachineByID("box")
 			m.mu.Lock()
 			m.sessions = []proto.Session{row}
 			m.mu.Unlock()
@@ -157,7 +157,7 @@ func TestSessionClearKeepsCodexTitleFromNamingLedger(t *testing.T) {
 		return nil, nil
 	})
 	connectAssistant(t, h, newDetachMemStore())
-	m := h.machineByID(machine)
+	m := h.reg().MachineByID(machine)
 	raw := proto.Session{SessionID: session, Agent: "codex", Title: "Review the changelog", Status: proto.StatusIdle}
 	m.setSessions([]proto.Session{raw})
 

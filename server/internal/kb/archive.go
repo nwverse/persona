@@ -162,6 +162,15 @@ type Engine struct {
 	itemAliasScanMu   sync.Mutex
 	itemAliasScanNext time.Time
 
+	// ingestWrites serializes source resolution, admission and the resulting item writes within one engine. The
+	// knowledge component's itemWrites already covers push/pull/forget; this also makes direct engine ingestion
+	// safe and closes same-key creation races between batches.
+	ingestWrites sync.Mutex
+
+	// beforeItemAdmission is a deterministic test checkpoint between the initial item read and the locked
+	// admission reread. It is nil in production.
+	beforeItemAdmission func()
+
 	// ownerNow is how the owner is called as the knowledge base loop last read it (SetOwner); its lanes read it while
 	// it is set (#4247), so it is not the Owner field. Nil: Owner.
 	ownerNow atomic.Pointer[string]

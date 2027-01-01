@@ -10,6 +10,8 @@ require (
 	github.com/nwverse/persona/sdk/go v0.0.0
 )
 
+require pgregory.net/rapid v1.3.0
+
 require (
 	golang.org/x/net v0.57.0
 	golang.org/x/text v0.40.0

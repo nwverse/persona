@@ -6,10 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
-	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,11 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -165,7 +165,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), r.Context(), r.PathValue("id"), in.Text, strings.TrimSpace(in.ClientMsgID), nil, expected); err != nil {
 			switch {
 			case errors.Is(err, cardbook.ErrCannotAsk):
 				apierr.Write(w, http.StatusGone, err)
@@ -266,7 +266,7 @@ func (s *Service) localSessionsComplete(ctx context.Context, machine string) (li
 	if !found {
 		return nil, map[string]bool{}, false, true, ErrNoDevice
 	}
-	mark := s.archiveMark()
+	mark := s.archives().Mark()
 	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
 	if known {
 		var aerr error
@@ -576,9 +576,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 	}
 	var err error
 	if expected == nil {
-		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
+		err = (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, nil)
 	} else {
-		err = clarifyFlow.ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
+		err = (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(s), ctx, id, text, clientMsgID, origin, expected)
 	}
 	if err != nil {
 		if errors.Is(err, cardbook.ErrCannotAsk) {
@@ -591,7 +591,9 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 
 func (s *Service) reactionGate() toolscope.ReactionEligibility {
 	return toolscope.ReactionEligibility{
-		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
+		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: func(ctx context.Context, machine, session, originHint string) bool {
+			return s.inboxAccess().IsModelCall(ctx, machine, session, originHint)
+		},
 		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: sessionauth.IsMeetingRoomCwd,
 		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
 	}
@@ -603,7 +605,7 @@ func (s *Service) reactions() agentdelivery.Reactions {
 		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
 		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
 		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
-			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+			s.conversationEvent(ctx, id, assistantwire.MessageReactionsEvent{Type: assistantwire.MessageReactionsChanged, MachineID: assistantwire.ReactionMachineID(m), SessionID: assistantwire.ReactionSessionID(id), History: h, Revision: rev})
 		},
 		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
 		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {

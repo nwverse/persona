@@ -298,7 +298,7 @@
                 // them; an HTML page in place of a hashed file is one too
                 var signin = r.type === "opaqueredirect" || r.redirected || r.status === 0 || (r.status >= 300 && r.status < 400) ||
                   [401, 403, 407, 511].indexOf(r.status) !== -1 || (r.ok && /^text\/html/i.test(r.headers.get("Content-Type") || ""));
-                answer(r.status === 404 || r.status === 410 ? "gone" : signin ? "signin" : "");
+                answer(signin ? "signin" : r.status === 404 || r.status === 410 ? "gone" : "");
               },
               function () { answer(""); }
             );

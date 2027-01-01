@@ -6,6 +6,7 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 )
 
@@ -41,21 +42,24 @@ func stopAndWait(procs []*nodeassistant.Process) int {
 // residentShare is what the connections of a resident node use together: the conversations they hand on, their recovery
 // chains, the warm cache connections and the gate proxy whose addresses the kept processes hold.
 type residentShare struct {
-	kept       *nodeassistant.Resident
-	recoveries *nodeassistant.Recoveries
-	warm       *nodeassistant.WarmPool
-	// gates is the process's gate proxy: the conversations kept hold their addresses at it (Node.gateOwner).
+	kept *nodeassistant.Resident
+	warm *nodeassistant.WarmPool
+	// gates is the process's gate proxy: the conversations kept hold their addresses at it (larkgate.Connection).
 	gates larkgate.Gates
+	// reviews is the connection a Codex review that outlived its own is asked on.
+	reviews sessionexec.LoadedConnection[reviewSeat]
 }
 
 func newResidentShare() *residentShare {
 	recoveries, warm := nodeassistant.NewRecoveries(), nodeassistant.NewWarmPool()
-	return &residentShare{kept: nodeassistant.NewResident(recoveries, warm), recoveries: recoveries, warm: warm}
+	return &residentShare{kept: nodeassistant.NewResident(recoveries, warm), warm: warm}
 }
 
 // joins has n be one of its connections, before n serves.
 func (r *residentShare) joins(n *Node) {
-	n.handsOn, n.sharedGates, n.assistantState.recoveries, n.assistantState.cacheWarm = r.kept, &r.gates, r.recoveries, r.warm
+	n.commands.Share(&r.gates)
+	n.processes.JoinResident(r.kept)
+	n.assistantState.cacheWarm, n.reviews = r.warm, &r.reviews
 }
 
 // end ends what is kept, after the last connection handed it over.
@@ -72,7 +76,7 @@ func (r *residentShare) end() {
 
 // seat is n's place among the connections of its node process.
 func (n *Node) seat() nodeassistant.Seat {
-	return nodeassistant.NewSeat(n.handsOn, n, &n.processes, &n.policy)
+	return nodeassistant.NewSeat(n.processes.Resident(), n, &n.processes, n.commands.Policy())
 }
 
 func (n *Node) publishSession(p *nodeassistant.Process) bool {
@@ -85,7 +89,7 @@ func (n *Node) publishSession(p *nodeassistant.Process) bool {
 func (n *Node) takeOverAssistants() (taken []*nodeassistant.Process) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	taken, n.carriedFailures = n.seat().TakeOver()
+	taken = n.seat().TakeOver()
 	return taken
 }
 
@@ -93,8 +97,7 @@ func (n *Node) takeOverAssistants() (taken []*nodeassistant.Process) {
 // would read empty state and write it back (#3495). Without state, or when a failure cannot continue, publish it final.
 func (n *Node) resumeAdoptedFailures(loaded bool) {
 	n.mu.Lock()
-	carried, recoveries := n.carriedFailures, n.recoveries()
-	n.carriedFailures = nil
+	carried, recoveries := n.processes.TakeCarried(), n.processes.Recoveries()
 	n.mu.Unlock()
 	for _, c := range carried {
 		p, chain, text, kinds := c.Resume()
@@ -128,7 +131,7 @@ func (n *Node) resumeAssistants(adopted []*nodeassistant.Process) {
 		}
 		n.deltaOrder.Unlock()
 		if p.Codex() != nil {
-			scheduleTaskSync(p, false)
+			nodeassistant.ScheduleTaskSync(p, false, commitTaskRead)
 		}
 	}
 	if len(adopted) > 0 {
@@ -149,11 +152,11 @@ func (n *Node) persistAdoptedTasks(adopted []*nodeassistant.Process) {
 func (n *Node) takeStoppedTasks() (stopped []recordwire.AssistantLaunch) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.assistantState.recoveryClosed {
+	if n.processes.RecoveryClosed() {
 		return nil
 	}
 	for id, p := range n.seat().TakeStopped() {
-		stopped = append(stopped, launchOf(p, id))
+		stopped = append(stopped, nodeassistant.LaunchOf(p, id))
 	}
 	return stopped
 }
@@ -163,9 +166,9 @@ func (n *Node) takeStoppedTasks() (stopped []recordwire.AssistantLaunch) {
 func (n *Node) handOverAssistants() {
 	n.execution().Held().Wait() // the next connection would find the one being sent in the state still
 	n.mu.Lock()
-	n.assistantState.recoveryClosed = true
+	n.processes.CloseRecovery()
 	// The table was published empty at AttachWithTransport before handoff, so gap failures write this same table (#33387).
-	recoveries := n.recoveries()
+	recoveries := n.processes.Recoveries()
 	standing := recoveries.Standing() // under the same lock: a Stop from now on ends the chain, and waits for the send all the same
 	n.mu.Unlock()
 	if assistantRecoveryGapGate != nil {

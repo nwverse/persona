@@ -214,13 +214,13 @@ func TestInboxReviewsKeepReachingSupervisorAfterAcceptance(t *testing.T) {
 	receive(b, it, "review:3", "Please check the final wording.", 1)
 	b.Release()
 	s.linkInboxTaskURLs(ctx)
-	waitFor(t, "post-acceptance review to queue", func() bool { return s.queuedFor("conv1") == 1 })
+	waitFor(t, "post-acceptance review to queue", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	b.Hold()
 	it.Connector.ThreadState = "closed"
 	b.Release()
 	drainQueuedDigest(t, s, f)
-	if len(f.notices()) != 2 || s.queuedFor("conv1") != 0 {
-		t.Fatalf("queued review after PR closure: notices=%q queue=%d", f.notices(), s.queuedFor("conv1"))
+	if len(f.notices()) != 2 || s.relays.QueueCount("conv1") != 0 {
+		t.Fatalf("queued review after PR closure: notices=%q queue=%d", f.notices(), s.relays.QueueCount("conv1"))
 	}
 	if after := todoNow(s, task.ID); after.DoneAt == nil || !acceptanceStands(after) || len(sentToAgent(f)) != before {
 		t.Fatalf("post-acceptance notifications changed the work: %+v, sends=%v", after.Supervision, sentToAgent(f))

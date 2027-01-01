@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -69,7 +70,7 @@ func TestDispatchRealSupervisionReports(t *testing.T) {
 	start := time.Now().UTC()
 	for i := 0; i < 3; i++ {
 		current, _ := s.todoNow(todo.ID)
-		if _, err := s.reportNow(t.Context(), current, a.MachineID, a.SessionID, upReportProgress, "same private finding", nil, 1, 3, start.Add(time.Duration(i)*time.Second), true); err != nil {
+		if _, err := s.reportNow(t.Context(), current, a.MachineID, a.SessionID, supervisequeue.UpReportProgress, "same private finding", nil, 1, 3, start.Add(time.Duration(i)*time.Second), true); err != nil {
 			t.Fatal(err)
 		}
 	}

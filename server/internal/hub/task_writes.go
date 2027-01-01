@@ -45,7 +45,7 @@ func (h *Hub) taskWriteRelay(pattern string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		by := h.byRequest
 		if routeowner.TodoOwnerRoute(pattern) {
-			by = h.byTodo
+			by = h.managerSelector().ByTodo
 		}
 		if id, ok := h.owner(w, r, by); ok {
 			relay(w, withManager(r, id))

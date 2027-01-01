@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -64,7 +65,7 @@ func (h *Manager) claimedModuleContributes(id string) bool {
 func (h *Manager) ModuleProviderStatus(ctx context.Context) (modapi.InstallationProviderStatus, error) {
 	if h == nil || h.opts.ClaimedModule == nil {
 		// Older stores and unit-test doubles predate the authority row and retain the legacy behavior.
-		return modapi.InstallationProviderStatus{Authority: modapi.ModuleOwnershipLegacy}, nil
+		return modapi.InstallationProviderStatus{Authority: string(modapi.ModuleOwnershipLegacy)}, nil
 	}
 	return h.moduleProviderStatus(ctx, h.opts.ClaimedModule)
 }
@@ -75,7 +76,7 @@ func (h *Manager) moduleProviderStatus(ctx context.Context, policy modapi.Claime
 	if err != nil {
 		return modapi.InstallationProviderStatus{}, err
 	}
-	status := modapi.InstallationProviderStatus{Authority: authority.State, Epoch: authority.Epoch}
+	status := modapi.InstallationProviderStatus{Authority: string(authority.State), Epoch: authority.Epoch}
 	if authority.State != modapi.ModuleOwnershipClaimed || h.extensions == nil {
 		return status, nil
 	}
@@ -196,7 +197,7 @@ func (h *Manager) refreshClaimedModuleEvidenceAfterUpgrade(ctx context.Context, 
 // installation timestamp; the quick/scope and device pseudonyms do, so a reinstall invalidates old device consent and
 // quick tickets without changing the durable business namespace.
 func claimedProviderIdentity(managerID string, p *extension.Extension) modapi.InstallationIdentity {
-	ownerRef, dataInstallationRef := recordInitializationRefs(managerID, p.Record.StorageKey())
+	ownerRef, dataInstallationRef := storage.RecordInitializationRefs(managerID, p.Record.StorageKey())
 	generation := p.Record.InstalledAt.UTC().UnixMicro()
 	return modapi.InstallationIdentity{
 		DataOwnerRef:         ownerRef,

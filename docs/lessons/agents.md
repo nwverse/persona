@@ -3,7 +3,7 @@
 ## Classic terminal delivery states and refusal markers (#50115)
 
 - herdr's `done` is a live agent waiting after a completed turn, alongside `idle` and `working` for prompt delivery. Cover both sides of the paste boundary, including registration while `done`, when validating terminal state.
-- `host.ErrNoAgent` lets the node use its fallback paste path (`server/internal/node/send.go`). An identified agent with a pending launch or unknown status must instead return `host.ErrNotDelivered` before input; assert no text or Enter was sent and no no-agent marker escaped. After paste, do not claim that nothing was delivered.
+- `host.ErrNoAgent` lets the node use its fallback paste path (`server/internal/node/sessionexec/terminal/input.go`). An identified agent with a pending launch or unknown status must instead return `host.ErrNotDelivered` before input; assert no text or Enter was sent and no no-agent marker escaped. After paste, do not claim that nothing was delivered.
 
 ## A new CLI in a chat bridge needs its senders read back, not only its name listed
 
@@ -267,7 +267,7 @@ rule for its own `settings.json` refused without asking. So the companion's answ
 close that folder, and the exception belongs there: a read or an in-file search of the asking conversation's own
 `steps`, where the written path is under an `inbox-*` folder and every resolved form is inside the real
 `brain/<conversation>/.system_generated/steps` (`inboxOwnSteps` in `integrations/antigravity/lib/inbox-policy.js`
-and in `server/internal/node/inbox_policy.go`). Before closing a directory a runtime is started on, find what the
+and in `server/internal/node/hooks/inbox.go`). Before closing a directory a runtime is started on, find what the
 runtime itself writes there and tells the model to read, with the real binary; a fake that never spills cannot show it.
 
 ## Claude Code's verbose setting turns `-p --output-format json` into an array (#24079)
@@ -301,7 +301,7 @@ machine whose launcher keeps its routing in `<config dir>/settings.json`'s `env`
 `NODE_EXTRA_CA_CERTS`, a placeholder credential) that probe therefore signed in on the default credential path: it
 answered no windows for a directory the person uses every day, and that fallback rewrote the credential store of a
 directory a live session was using, which then reported its login expired. Flag settings always load whatever the
-sources say, so the fix carries that vocabulary in the probe's own `--settings` — `guestSettingsKeys` of the directory's
+sources say, so the fix carries that vocabulary in the probe's own `--settings` — `Settings` of the directory's
 `settings.json` (its `env`, login keys and model) through `keepGuestSettings`, written 0600 inside the probe's own
 temporary directory and never inline in argv, since that `env` can hold a token — read from the real directory even where
 the child's `CLAUDE_CONFIG_DIR` stays unset to reach the default Keychain item. Whenever a probe limits the setting
@@ -858,8 +858,8 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   (`CLAUDE_CONFIG_DIR`): reproduce it only with a throwaway config directory, never your own.
 - Seeing an input box doesn't mean Claude can receive text (2026-11-05, #2423): an automatic update on Claude Code startup ("Updated to latest…") also showed an Auto mode explanation.
   After node waited for the input box, `agent prompt` swallowed the first message. The transcript was only 1 KB, with no user message, and the Agent sat idle for 1.5 hours. Check the transcript after sending;
-  if it didn't arrive, wait for readiness and resend, finally mark "Needs you" (`node/firstprompt.go`). Sending alone isn't success.
-- A new reason a first message did not go in (`lostFirst`, `node/firstprompt.go`) must reach every reader of the reasons, not only the list (#7897): #5464's
+  if it didn't arrive, wait for readiness and resend, finally mark "Needs you" (`node/sessionexec/terminal/first.go`). Sending alone isn't success.
+- A new reason a first message did not go in (`lostFirst`, `node/sessionexec/terminal/first.go`) must reach every reader of the reasons, not only the list (#7897): #5464's
   `lostDialogHeld` (the node types the held message itself once the dialog is answered) was missed by `firstPromptHeldBack`, and a switch between Claude Code and Codex
   stopped keeping its handoff for the next message. `grep -n 'lostDialog\b'` finds them. Whether a message went in since is a decision: read the transcript as written now
   (`metaNow` in `promptedSince`), not the list's read of up to 3 s ago, or a handoff the held message carried goes in front of the next one again.
@@ -936,7 +936,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - Ordinary `PermissionRequest` allows must NOT echo back an unmodified `tool_input` as `updatedInput` (#43204, measured on Claude Code 2.1.353):
   Claude Code re-runs `safetyCheck` / `dangerousRemoval` when `updatedInput` is present and rejects the approved call even if the input is unchanged.
   Return `{behavior: "allow"}` (with optional `updatedPermissions`) for unmodified ordinary tool, MCP and folded meta-tool allows; reserve
-  `updatedInput` for `AskUserQuestion` (`answers`), `ExitPlanMode` (`PlanAllowDecision`), and edited `PreToolUse` commands (`larkgate_edit.go`).
+  `updatedInput` for `AskUserQuestion` (`answers`), `ExitPlanMode` (`PlanAllowDecision`), and edited `PreToolUse` commands (`node/larkgate/approval/edit.go`).
 - A recorded post-plan mode must reach the interaction, not only the node's session state: the clients' legacy primary actions hard-code different modes. Put `plan_then` on the card, show that one mode, and normalize the answer in the manager as well as the hook so old clients cannot make history disagree with Claude's actual `setMode` (#3784). Terminal decisions use `answered_by: "terminal"`; a dismissal alone also covers other hand-backs and does not prove the source.
 - Every `enforce_readonly` Claude dispatch launches in `default` (ask) mode with `PERSONA_DISPATCH_READONLY=1` and a dedicated wildcard `onFailure: "block"` `PreToolUse` hook (`claude-hooks/readonly` or merged `launcher-settings/readonly-*.json`; older Claude versions that ignore `onFailure` fall back to the hook client's fail-closed denial and the `PermissionRequest` second gate), refusing `EnterPlanMode` and `session.modes` → `plan`, keeping persisted `AppMode: "plan"` for older-node rollback safety, and clamping both `SourcePermission` and reported session rows to `plan`, while the hub keeps sending wire `permission_mode: "plan"` (#4864, #34501). Keeping Claude in Plan Mode contradicts `readonlyguard` because Plan Mode requires writing a plan file (`plansDirectory` cannot leave the workspace root per #32759) and calling `ExitPlanMode` (which cannot be allowed because leaving Plan Mode lifts read-only). Using `bypassPermissions` would drop Claude's `PermissionRequest` → hub capability-rule/card second gate, whereas `default` mode avoids Plan Mode while preserving that second gate (`--allowedTools` pre-allows `assistantwire.AgentOwnTools` plus built-in skill no-ask Bash rules, so `file_transfer`, folded `persona_tool_call`, and any tool reaching `PermissionRequest` if hooks fail or are disabled by project settings are still checked or denied by the hub). As the first gate, `PERSONA_DISPATCH_READONLY=1` / `--dispatch-readonly` routes `PowerShell` to the node and fails closed on invalid JSON, unreachable node, or standby; `readonlyguard` is default-deny (allowing only known read-only built-ins, provably read-only `Bash`, and Persona's exact MCP namespace, deliberately denying `Skill`, `Task`, `Agent` including `Agent(Explore)`, and internal task/output tools such as `TodoWrite`, `TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`, and `TaskOutput` because the node cannot verify nested skill, subagent, or local task-file side effects pre-execution); `dispatchReadonlyDecision` runs before muted-session/folder early returns; non-readonly sessions never load the wildcard `onFailure: "block"` hook and never fail closed on missing state; and `DispatchReadonly` is propagated across resume, herdr backfill (including non-plugin merged settings), engine switch, fork/aside, session clear, and secret-ticket wrapping (`withSecretTicket` before `PERSONA_DISPATCH_READONLY=1`), keeping one-shot `fastMode` out of the persisted resume spec. Codex read-only tasks keep the plan-mode sandbox; TRAE CLI and omp start with no mode at all, so the hub must not send `plan`, a default mode or a tier's effort to them, or the node refuses the start (#7559); the work agents pi, cursor and agy (`proto.WorkAgentTypes`) get none either, but the node ignores rather than refuses one, so the hub drops a caller's instead of refusing it (#8151); a read-only task for one of them is refused when it is planned instead, since sending no mode would bypass the node's `plan` refusal and leave only the prompt line (#8316). Name the agents that take no modes (`proto.NoModeAgentTypes`, `proto.WorkAgentTypes`) rather than the ones that do: Paseo providers report the agent `paseo` and take `bypassPermissions` through their bridge (#8141), and an allow-list of Claude and Codex would drop it. If a read-only task is already in plan mode, resolve its `ExitPlanMode` request with a denial and instructions to return findings before registering a card; allowing the exit would lift that constraint. Look up the task's saved `readonly` value, including a reused topic to-do whose plan carries its binding instead of `Todo.PlanID` (#3985).
 - After approving a plan in `herdr`, the `PermissionRequest` hook may not exit promptly, and `interaction.cancel` may not reach hub (2026-11-01: the transcript already had a successful `ExitPlanMode` tool_result, session working, phone still needs_you). On sessions / revs changes, hub reads bounded transcript pages for pending plans and ends them using the matching tool_use_id's tool_result. For old hooks without an id, accept only a unique ExitPlanMode call within 30 seconds before creation, with a result no earlier than card creation. Ambiguous matches, offline nodes, "working" alone, or model text never clear it. A 30-second timer covers lost events; per-card rate limiting and single-flight avoid duplicate disk reads.
@@ -1317,7 +1317,7 @@ refused replies to a fallback model the gateway does not serve, but only in the 
 days, 71 such stops there ended without a switch, while all 4 switches in Persona conversations ended in 404. Those run
 in a private config directory (`<PERSONA_HOME>/profiles/<launcher>`, #4310), and Claude Code reads the user settings of
 the config directory it runs in, never `~/.claude`'s. Something that must hold wherever Persona runs claude goes into the
-managed launcher's environment (`providerEnv`, `node/launcherenv.go`): that reaches `personad launch` and the
+managed launcher's environment (`providerEnv`, `node/machineops/launchers/launcherenv.go`): that reaches `personad launch` and the
 generated `--settings` env, whatever profile the process uses. A rule Persona applies to every provider
 of a kind is code there (as #7319 is for gateways whose model list lacks a fallback model); a user's own choice is the
 provider's `env` field, where a value, an empty one too, overrides a Persona default. Check such a setting in the
@@ -1932,7 +1932,7 @@ Closing is not durable merely because the card vanished: persist the interaction
 - While herdr's server is stopping, its socket still accepts connections and `ping` still answers; only calls that need the
   server's state, such as `session.snapshot`, return `server_unavailable`. Measured shutdown time: about 0.15 s with no
   panes, about 1 s with ten, and 40–120 s when one child process hangs.
-- So neither dialing the socket nor `ping` is a liveness check. `herdrAlive` (`node/herdrstart.go`) only dials and would
+- So neither dialing the socket nor `ping` is a liveness check. `herdrAlive` (now `Alive` in `node/agentexec/termhost/herdr/herdrstart.go`) only dials and would
   call a stopping herdr alive, and `ensureHerdr` / `startHerdr` then skip starting a new one although the old one is about
   to be gone. Where the question is "may I use it", call something that needs state (`session.snapshot`); keep the dial only
   for "is this socket stale / mine".
@@ -2386,13 +2386,13 @@ its own safety checks ("Dangerous rm operation …", asked in bypass mode too, w
 them, plain or with `updatedPermissions`; a deny it takes. herdr kept saying working, so no screen card came, and every message was
 refused as `dialog_open` with nothing on the phone to answer.
 
-- Don't take a hook's return for the dialog's end: read the pane after an allow (`node/allowwatch.go`) and let what is on screen
+- Don't take a hook's return for the dialog's end: read the pane after an allow (`node/hooks/allowwatch.go`) and let what is on screen
   decide the state.
 - Measure a hook's effect on a real pty with a throwaway `--settings` hook and an empty config directory, answering both ways: the
   same check that ignored allow honoured deny.
 - `--setting-sources project` does not keep a `--settings` file out: flag settings always load, hooks, plugins and output
   style included. A launcher alias's `--settings` is a user settings file, so a process that must carry none of the user's
-  setup (a guest conversation, `node/assistant_guest.go` `guestSettingsKeys`) copies only what it needs from it (env, login, model).
+  setup (a guest conversation, `node/assistant/guest/prepare.go` `Settings`) copies only what it needs from it (env, login, model).
 - A node's session state is stored by the hub's manager (`db.NodeSession`): a field it does not keep is gone after the next node
   restart. Persist what decides how a process runs (a guest's tools and kind), and fail closed when it is missing.
 
@@ -2519,7 +2519,7 @@ With `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` on, Claude Code caches the gat
 while that is the running gateway. Several providers on one computer overwrite each other's list, so a headless
 `initialize` answer is not a stable source for a provider's gateway models. Turning discovery off to hide entries is
 wrong too: it removes the gateway's list from every `/model` the user opens. Read the gateway itself
-(`node/launcher_gateway_models.go`) and compare lists from several computers before concluding a list is clean.
+(`node/machineops/launchers/launcher_gateway_models.go`) and compare lists from several computers before concluding a list is clean.
 
 ## A Claude session without Persona's hooks still asks with AskUserQuestion (#8515)
 
@@ -2588,7 +2588,7 @@ The assistant's profile check (#4310) ran the launcher probe before every messag
 shell sourcing the user's startup files, and some resume paths ran it twice. On one install every message to a running
 conversation waited about a second per probe, and in three days none reached it within a second. A check on the send
 path reuses its probe the way `launcherProbeCached` and `modelProbeCache` do: kept for a bounded time, and taken again at
-once when the files it depends on change (`shellStamp` in `server/internal/node/assistant_profile_probe.go`). A change the
+once when the files it depends on change (`ShellStampWithDiscovery` in `server/internal/node/assistant/profile_probe.go`). A change the
 stamp cannot see waits out the bound. In a test, count the shells a send starts with a launcher that appends to a file
 each time it runs, not only the send's result.
 
@@ -3278,3 +3278,27 @@ message by what it says and when, not by its place or number, and let one in dou
 - A counter that says "somebody learned more since I looked" must move for everybody who learns, not for all but one.
 - A field added to a type inside `Session` needs its line in `proto/session_wire.go` too. Without it every row silently
   takes the slow encoder. `go test ./internal/proto` says so, the tests of the package that sets the field do not.
+
+## A row says how a session is listed now, not where it came from (#51692)
+
+- A chat of Orca's is listed by the bridge at first and from its agent's transcript later, with the same id: Orca does not run, or
+  closed it a week ago. A rule that read the row's source and its bot mark let such a chat out of a blocked folder. Hold a rule about
+  a session against what is kept of its id (`devices.Withholds`), and use the row only for what is true of the row.
+- `keep_sessions` exempts a session from the folder rules in every list that a computer makes, its history and its full-text search
+  too. A new call that answers about several sessions has to go through the same rule on the manager.
+- An archive record is written anew from the row of now. What only the first record knew has to be carried over (`Record.Replaces`).
+  Records that lost it before cannot be mended from here, but look at what others still know by the same id. The computer answered
+  `unknown` for these chats, "Orca had it, I cannot say whose", and the server read it as no answer (#51904).
+- A sweep that finds nothing proves nothing about a source that the made-up data does not have. The stand-in agent wrote no
+  transcript, and a sandbox below the system's temporary folder has no Codex home for the node. Check first that each sample is told
+  while no rule is set.
+- What is kept of a file by its size and time may only be what the file says. The full-text search kept the decision whether a session may
+  be found as well, and that goes by the rules, the filters and the kept sessions too. So a chat first searched for under a rule stayed
+  lost after the lift, and one searched for before the rule stayed found (#51852). Try both orders, and touch no file in between.
+- One Codex thread has another session id in each Codex home. Take every id from where the lists take it (`codexhome.SourceID`), and
+  give the made-up computer more than one home.
+- A test that is skipped passes. The App chats' part of that search had a check that never ran, since it needs `sqlite3`, and that had
+  not even set the rule. Run new checks once with `-v`, look for `SKIP`, and see them fail without the fix (#51930). Where a tool may be
+  missing, test the decision by itself as well.
+- An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
+  knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.

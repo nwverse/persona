@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -142,7 +143,7 @@ func TestHerdrCoreSendCannotEndItsPaste(t *testing.T) {
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello\x1b[201~\x1b[Z"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.prompt(context.Background(), "herdr-core:t1", "go on\x1b[201~\x1b[Z\u009b"); err != nil {
+	if err := n.terminalInput().Prompt(context.Background(), "herdr-core:t1", "go on\x1b[201~\x1b[Z\u009b"); err != nil {
 		t.Fatal(err)
 	}
 	assertTrace(t, hc.trace("terminal.send"), []string{
@@ -361,11 +362,11 @@ func TestHerdrCoreOldCoreHasNoTerminalStream(t *testing.T) {
 // another machine's.
 func TestHerdrCoreEventsKickARefresh(t *testing.T) {
 	n, _, hc, _ := hcNode(t)
-	sig := newWatcherSignals()
-	n.hostSig = map[string]*watcherSignals{host.HerdrCore: sig}
+	n.eng.watchers = termherdr.NewWatchers(host.HerdrCore)
+	sig, _ := n.watcherSignal(host.HerdrCore)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go n.watchHost(ctx, n.hosts.Get(host.HerdrCore).(host.Watcher), sig)
+	go termherdr.RunHostWatch(ctx, n.hosts.Get(host.HerdrCore).(host.Watcher), sig)
 	select {
 	case <-hc.subbed:
 	case <-time.After(3 * time.Second):
@@ -431,7 +432,6 @@ func TestHerdrCoreAbsentOrGone(t *testing.T) {
 	if err := hc.stop(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second) // past the failed list kept for Agents
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +484,7 @@ func TestHerdrCoreSkipsANestedHerdr(t *testing.T) {
 func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 	n, _, hc, home := hcNode(t)
 	const shellPID, wrapperPID, agentPID = 255517, 260927, 261033
-	wrapped := func(cmd string) *herdrCoreHost {
+	wrapped := func(cmd string) *herdr.CoreHost {
 		procs := map[int]proc{
 			shellPID: {cmd: "bash"}, wrapperPID: {ppid: shellPID, cmd: "bash"},
 			wrapperPID + 1: {ppid: wrapperPID, cmd: "bwrap"},

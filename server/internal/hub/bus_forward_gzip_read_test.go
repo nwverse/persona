@@ -152,8 +152,7 @@ func TestBusReadGzipMergedInbox(t *testing.T) {
 		}
 	})
 	t.Run("uncached merge also fails", func(t *testing.T) {
-		h.inboxAnswers.off = true
-		defer func() { h.inboxAnswers.off = false }()
+		routes = uncachedInbox(routes)
 		bad := read(t, "", "truncated", false)
 		if bad.Code != http.StatusBadGateway || !strings.Contains(bad.Body.String(), "decode manager gzip response") {
 			t.Fatalf("corrupt uncached inbox: %d %v %s", bad.Code, bad.Header(), bad.Body)

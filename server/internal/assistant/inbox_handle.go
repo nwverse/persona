@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -38,18 +40,6 @@ import (
 
 // The processing conversation (docs/assistant/inbox.md): each Needs you event binds one conversation by event id.
 // Later notes go to that conversation instead of starting over; a gone or cross-engine session is replaced with recap and chain.
-
-func renderNote(n record.InboxNote, owner string) string { return renderNoteIn(n, owner, "") }
-
-func renderNoteIn(n record.InboxNote, owner, language string) string {
-	return prompts.RenderInboxHandlingNote(n.Name, prompts.InboxHandlingNote{Language: language, Owner: owner, Text: n.Text, Edited: n.Edited, AutoStarted: n.AutoStarted, Failed: n.Failed,
-		Context: n.Context, Machine: n.Machine, Session: n.Session, Continued: n.Continued, Who: n.Who, Next: n.Next, TaskID: string(n.TaskID), Checks: n.Checks})
-}
-
-// chainLine is a chain entry as the conversation reads it, its time in loc (the user's zone).
-func chainLine(e record.InboxChainEntry, loc *time.Location) string {
-	return inboxreconcile.FormatChainLine(e.At, e.Text, e.Detail, loc)
-}
 
 // escalate hands the manager its work, under b.mu: a newly triaged Needs you event (recent) gets a processing
 // conversation (queued); new content of an event that has one — being handled, or triaged Needs you again — is sent into
@@ -102,8 +92,8 @@ func inboxOriginDeleted(s *Service, rows map[string]deletedConversation, ids map
 	if machine == "" {
 		return ids[sid]
 	}
-	return slices.ContainsFunc(s.physicalAliases(machine), func(alias string) bool {
-		_, ok := lookupRuntimeListID(rows, alias, sid)
+	return slices.ContainsFunc(s.PhysicalAliases(machine), func(alias string) bool {
+		_, ok := archiveread.LookupRuntimeListID(rows, alias, sid)
 		return ok
 	})
 }
@@ -166,9 +156,9 @@ func (s *Service) deliverNotes(ctx context.Context, r ledger.Ref) {
 		// Pending notes contain the item's full context. An unknown current boundary leaves them queued, never delivered.
 		return
 	}
-	s.quarantineInboxVisibility(ctx, fullCfg.Visibility)
+	s.inboxAccess().Quarantine(ctx, fullCfg.Visibility)
 	owner, language := inboxPromptOwner(hello), answerLanguage(hello.Locale)
-	turnDraftSeq, turnDraftSeqErr := s.approvalDurable().CurrentGlobalSeq(ctx)
+	turnDraftSeq, turnDraftSeqErr := s.Durable().CurrentGlobalSeq(ctx)
 	now := time.Now()
 	// Forgotten (drop) while this was on its way: nothing goes, and the lock this may have put back goes again. One of an
 	// item kept under the id since is another's, and stays.
@@ -179,11 +169,11 @@ func (s *Service) deliverNotes(ctx context.Context, r ledger.Ref) {
 	}
 	defer d.Close(ctx)
 	// Reauthorize the current item and merged members after any quarantine rollback.
-	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, id)
+	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, id)
 	if visibilityErr != nil || !allowed || ctx.Err() != nil {
 		return
 	}
-	texts := inboxcontext.MapStrings(d.Notes(), func(n record.InboxNote) string { return renderNoteIn(n, owner, language) })
+	texts := inboxcontext.MapStrings(d.Notes(), func(n record.InboxNote) string { return assist.RenderHandlingNote(n, owner, language) })
 	prompt := inboxProcessingPrompt(d.Turn(), strings.Join(texts, "\n\n---\n\n"))
 	if !d.Begin(ctx, turnDraftSeq, turnDraftSeqErr == nil) {
 		return
@@ -356,7 +346,7 @@ func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
 	return s.todoHasActiveAgent(ctx, t) || inboxcontext.HasActiveAgentSession(t.Agents,
 		func(a TodoAgent) bool { return a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" },
 		func(a TodoAgent) bool {
-			if s.queuedFor(a.SessionID) > 0 {
+			if s.relays.QueueCount(a.SessionID) > 0 {
 				return true
 			}
 			_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
@@ -433,7 +423,7 @@ func (s *Service) inboxCoordinationContext(ctx context.Context, itemID, language
 	}
 	cards := approvaldurable.PendingSends(&s.fleet.cards)
 	bindings := approvaldurable.BindingsFromPairs(s.externalSources().LookupBindingLabels(ctx, extPath))
-	return history.FormatCoordinationContext(coordinationInputFromView(s.approvalDurable().BuildCoordinationView(ctx, tk, "", "", cards, bindings, now)), language, loc)
+	return history.FormatCoordinationContext(coordinationInputFromView(s.Durable().BuildCoordinationView(ctx, tk, "", "", cards, bindings, now)), language, loc)
 }
 
 func inboxAgentRichContext(ctx context.Context, s *Service, itemID string, snap inboxcontext.ItemSnapshot, sent inboxcontext.AgentSends, kbc *prompts.KBContext, owner, language string, loc *time.Location, now time.Time) *prompts.InboxAgentRichContext {
@@ -528,7 +518,7 @@ func (s *Service) judgeInboxAssociation(ctx context.Context, r ledger.Ref, froze
 	if tasks = s.scopeInboxTasks(repo, keys, tasks); len(tasks) == 0 {
 		return "", "", false, nil
 	}
-	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, asked.ID)
+	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, asked.ID)
 	if visibilityErr != nil {
 		return "", "", false, visibilityErr
 	}
@@ -541,7 +531,7 @@ func (s *Service) judgeInboxAssociation(ctx context.Context, r ledger.Ref, froze
 		current = s.inbox.CopyOf(r)
 		asked = &current
 	}
-	input := prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: language, Summary: asked.Summary, Item: s.inbox.promptItemIn(asked, language), Tasks: tasks})
+	input := prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: language, Summary: asked.Summary, Item: s.inbox.sorter.PromptItemIn(asked, language), Tasks: tasks})
 	eventText := taskapp.FoldSpace(strings.Join([]string{asked.Title, asked.Preview, asked.Context}, "\n"))
 	system := prompts.RenderInboxJudge(prompts.InboxJudge{Language: language, Owner: inboxPromptOwner(hello),
 		Rules: s.inboxConfig(ctx).AgentRules, Routing: routing})

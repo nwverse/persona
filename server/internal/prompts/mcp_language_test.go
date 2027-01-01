@@ -51,6 +51,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	// The assistant's meeting bookings from the chat (#34156).
 	newTools = append(newTools, meetingBookingTools...)
 	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "memory_remember", "outbound_doc_prepare")
+	newTools = append(newTools, "skydive_control", "skydive_mode")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -192,6 +193,10 @@ func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 
 var workspaceOKRTools = []string{
 	"workspace_okr_get",
+	"workspace_okr_save",
+	"workspace_okr_note",
+	"workspace_metrics_save",
+	"workspace_metrics_record",
 }
 
 func TestMCPWorkspaceOKRGoldens(t *testing.T) {

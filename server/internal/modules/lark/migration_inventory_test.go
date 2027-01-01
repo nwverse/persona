@@ -96,10 +96,7 @@ func TestLarkMigrationInventory(t *testing.T) {
 			delete(owners, key)
 		}
 	}
-	// Count registrations per key. A key listed once may appear once in source. The two
-	// successor declarations convert two different reserved contribution ids, so that one
-	// conversion legitimately appears twice; the extension id/program are computed once and
-	// shared. Any other duplicate is a real double registration.
+	// Each contribution has one declaration and a single composition site.
 	occurrences := map[string]int{}
 	check := func(key string) {
 		listed := owners[key] != ""
@@ -118,7 +115,7 @@ func TestLarkMigrationInventory(t *testing.T) {
 			if !listed {
 				t.Errorf("missing Lark owner for %s in lark-migration-inventory.md", key)
 			}
-		} else if key != "all/lark.go#capabilitywire.ContributionID" || occurrences[key] > 2 {
+		} else {
 			t.Errorf("duplicate Lark registration: %s", key)
 		}
 		delete(owners, key)
@@ -343,17 +340,15 @@ func larkEntries(f *ast.File, file string, add func(string)) {
 				capability := ""
 				if typeName == "capabilitywire.SuccessorDecl" {
 					for _, field := range x.Elts {
-						if pair, ok := field.(*ast.KeyValueExpr); ok && types.ExprString(pair.Key) == "Point" {
-							if lit, ok := pair.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-								capability = strings.Trim(lit.Value, `"`)
-							}
+						if pair, ok := field.(*ast.KeyValueExpr); ok && types.ExprString(pair.Key) == "Capability" {
+							_, capability, _ = strings.Cut(types.ExprString(pair.Value), ".")
 						}
 					}
 				}
 				for _, field := range x.Elts {
 					if pair, ok := field.(*ast.KeyValueExpr); ok {
 						key := typeName + "." + types.ExprString(pair.Key)
-						// Several successor declarations share one shape (sync and bot); disambiguate
+						// Several successor declarations share one shape (sync, Inbox and bot); disambiguate
 						// by their capability so each field is owned exactly once.
 						if capability != "" {
 							key += "@" + capability

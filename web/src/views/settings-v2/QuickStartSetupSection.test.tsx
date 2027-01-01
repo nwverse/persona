@@ -27,12 +27,12 @@ const headerOf = (init: RequestInit | undefined, name: string) => new Headers(in
 const isPost = (init?: RequestInit) => (init?.method ?? "GET").toUpperCase() === "POST";
 const DEFAULT_UNDO = {
   changes: [
-    { key: "assistant.readonly_mode", before: { kind: "text", text: "sandbox" }, after: { kind: "text", text: "prompt" } },
+    { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-existing" }, after: { kind: "text", text: "prefer-new" } },
     { key: "assistant.autopull_idle_directions", before: { kind: "boolean" }, after: { kind: "boolean", boolean: true } },
   ],
 };
 const CONDITIONAL_CONFLICTS = [
-  { key: "assistant.readonly_mode", expected: { kind: "text", text: "prompt" }, actual: { kind: "unset" } },
+  { key: "assistant.task_workspace_preference", expected: { kind: "text", text: "prefer-new" }, actual: { kind: "unset" } },
   { key: "assistant.autopull_idle_directions", expected: { kind: "boolean", boolean: true }, actual: { kind: "boolean" } },
 ];
 
@@ -41,7 +41,7 @@ const CATALOG: OnboardPresetCatalog = {
     { id: "daily", settings: [{ key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } }, { key: "assistant.auto_supervision_mode", value: { kind: "text", text: "outcomes" } }, { key: "assistant.autopull_idle_directions", value: { kind: "boolean" } }] },
     { id: "development", settings: [{ key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-new" } }] },
     { id: "multi_machine", settings: [{ key: "assistant.auto_supervision_mode", value: { kind: "text", text: "all" } }] },
-    { id: "read_only", settings: [{ key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox" } }, { key: "assistant.auto_supervision_mode", value: { kind: "text", text: "off" } }, { key: "assistant.autopull_idle_directions", value: { kind: "boolean" } }] },
+    { id: "read_only", settings: [{ key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } }, { key: "assistant.auto_supervision_mode", value: { kind: "text", text: "off" } }, { key: "assistant.autopull_idle_directions", value: { kind: "boolean" } }] },
   ],
 };
 
@@ -161,7 +161,7 @@ describe("QuickStartSetupSection", () => {
     let applyMode: "fail" | "ok" | "forbid" | "undo_fail" = "fail";
     const calls: { path: string; method: string; body?: unknown }[] = [];
     const readOnlyChanges = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
       { key: "assistant.autopull_idle_directions", before: { kind: "boolean", boolean: true }, after: { kind: "boolean" } },
     ];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -218,7 +218,7 @@ describe("QuickStartSetupSection", () => {
     const applyCall = calls.filter((c) => c.method === "POST" && c.path.endsWith("/onboard-presets/conditional-apply")).at(-1);
     expect(applyCall?.body).toEqual({
       changes: [
-        { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.autopull_idle_directions", before: { kind: "boolean", boolean: true }, after: { kind: "boolean" } },
       ],
     });
@@ -513,7 +513,7 @@ describe("QuickStartSetupSection", () => {
   it("shows a failed preset apply error exactly once when another preset was applied before", async () => {
     let applyCalls = 0;
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const p = new URL(String(input), "http://localhost").pathname;
@@ -960,7 +960,7 @@ describe("QuickStartSetupSection", () => {
 
   it("folds matrix and presets into a single collapsed disclosure when onboarding is ready, with concise preset summary and zero nested disclosures", async () => {
     const readOnlyChanges = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
       { key: "assistant.autopull_idle_directions", before: { kind: "boolean", boolean: true }, after: { kind: "boolean" } },
     ];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1005,7 +1005,7 @@ describe("QuickStartSetupSection", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset-card="read_only"]')!.click());
     await flush();
     const summary = host.querySelector("[data-preset-preview-summary]");
-    expect(summary?.textContent).toContain("Safety boundary");
+    expect(summary?.textContent).toContain("Project folders");
     expect(summary?.textContent).toContain("Auto-pick idle tasks");
     expect(summary?.textContent).not.toContain("readonly_mode");
     expect(host.querySelectorAll("[data-preview-diff]")).toHaveLength(2);
@@ -1093,7 +1093,7 @@ describe("QuickStartSetupSection", () => {
   ])("uses plain guided steps and explains the advanced fold in $lang", async ({ lang, copy, openWhenNeeded, jargon }) => {
     await initI18n(lang);
     const changes = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const p = new URL(String(input), "http://localhost").pathname;
@@ -1143,10 +1143,10 @@ describe("QuickStartSetupSection", () => {
     ["ja", "適用直後なら元に戻せます", "いつでも元に戻せます"],
   ])("promises immediate undo in %s for changed settings (including unset), never with an anytime wording", async (lang, honest, anytime) => {
     await initI18n(lang);
-    const undoable: OnboardPresetDiff[] = [{ key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } }];
+    const undoable: OnboardPresetDiff[] = [{ key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } }];
     // The second setting was never set: conditional apply restores it with an explicit unset undo value.
     const unsetBefore: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
       { key: "assistant.autopull_idle_directions", after: { kind: "boolean" } },
     ];
     let changes: OnboardPresetDiff[] = undoable;
@@ -1172,7 +1172,7 @@ describe("QuickStartSetupSection", () => {
     expect(undoableSummary.getAttribute("data-preview-undoable")).toBe("true");
     expect(undoableSummary.textContent).toContain(honest);
     expect(undoableSummary.textContent).not.toContain(anytime);
-    expect(host.querySelector('[data-preview-diff="assistant.readonly_mode"]')).not.toBeNull();
+    expect(host.querySelector('[data-preview-diff="assistant.task_workspace_preference"]')).not.toBeNull();
 
     // A never-set setting is restored through an explicit unset undo value, so the summary still promises undo.
     changes = unsetBefore;
@@ -1228,12 +1228,12 @@ describe("QuickStartSetupSection", () => {
       preset: {
         id: "read_only",
         settings: [
-          { key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox" } },
+          { key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } },
           { key: "assistant.auto_supervision_mode", value: { kind: "text", text: "off" } },
         ],
       },
       changes: [
-        { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
       ],
       unsupported: [{ key: "assistant.future_flag" }],
     };
@@ -1254,9 +1254,9 @@ describe("QuickStartSetupSection", () => {
     expect(host.querySelector("[data-preview-comparison-header]")?.textContent).toContain("After");
     const changeRows = host.querySelectorAll('[data-preview-group="changes"] [data-preview-diff]');
     expect(changeRows).toHaveLength(1);
-    expect(changeRows[0]?.getAttribute("data-preview-diff")).toBe("assistant.readonly_mode");
-    expect(changeRows[0]?.textContent).toContain("Ask before editing");
-    expect(changeRows[0]?.textContent).toContain("Safe read-only");
+    expect(changeRows[0]?.getAttribute("data-preview-diff")).toBe("assistant.task_workspace_preference");
+    expect(changeRows[0]?.textContent).toContain("Fresh folder per task");
+    expect(changeRows[0]?.textContent).toContain("Reuse existing folder");
 
     const unchangedRows = host.querySelectorAll('[data-preview-group="unchanged"] [data-preview-unchanged]');
     expect(unchangedRows).toHaveLength(1);
@@ -1315,11 +1315,11 @@ describe("QuickStartSetupSection", () => {
     // Late read_only reply must be fenced and never replace development preview.
     await act(async () => resolveReadOnly(json({
       preset: CATALOG.presets[3],
-      changes: [{ key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } }],
+      changes: [{ key: "assistant.auto_supervision_mode", before: { kind: "text", text: "all" }, after: { kind: "text", text: "off" } }],
     })));
     await flush();
     expect(host.querySelector('[data-preset-preview="development"]')).not.toBeNull();
-    expect(host.querySelector('[data-preview-diff="assistant.readonly_mode"]')).toBeNull();
+    expect(host.querySelector('[data-preview-diff="assistant.auto_supervision_mode"]')).toBeNull();
     expect(host.querySelector('[data-preview-diff="assistant.task_workspace_preference"]')).not.toBeNull();
 
     // Wrong-scenario response from server is rejected cleanly without rendering wrong diffs or apply button.
@@ -1342,7 +1342,7 @@ describe("QuickStartSetupSection", () => {
     let finishComplete!: (res: Response) => void;
     let finishProbe!: (res: Response) => void;
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     const readinessBase = {
       version: 1, mode: "full", ready: true, next: null, machine: { id: "m1", name: "Mac" }, launcher: "claude",
@@ -1424,7 +1424,7 @@ describe("QuickStartSetupSection", () => {
     let applyStatus = 404;
     let previewExtra: Record<string, unknown> = {};
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const p = new URL(String(input), "http://localhost").pathname;
@@ -1446,7 +1446,7 @@ describe("QuickStartSetupSection", () => {
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset-card="read_only"]')!.click());
     await flush();
-    expect(host.querySelector('[data-preview-diff="assistant.readonly_mode"]')).not.toBeNull();
+    expect(host.querySelector('[data-preview-diff="assistant.task_workspace_preference"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="preset-apply-confirm"]')).toBeNull();
     expect(host.querySelector('[data-preset-apply-readonly="true"]')).not.toBeNull();
     expect(writes.filter((w) => w.path.endsWith("/apply") || w.path.endsWith("/assistant") || w.path.endsWith("/conditional-apply"))).toHaveLength(0);
@@ -1489,8 +1489,8 @@ describe("QuickStartSetupSection", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-apply-confirm"]')!.click());
     await flush();
     expect(host.querySelector('[data-preset-conflicts="apply"]')).not.toBeNull();
-    expect(host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent).toContain("Expected: Ask before editing");
-    expect(host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent).toContain("Current: Not set");
+    expect(host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent).toContain("Expected: Fresh folder per task");
+    expect(host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent).toContain("Current: Not set");
     expect(host.querySelector('[data-testid="preset-reload-latest"]')).not.toBeNull();
     expect(host.querySelector("[data-preset-applied]")).toBeNull();
   });
@@ -1721,7 +1721,7 @@ describe("QuickStartSetupSection", () => {
     await act(async () => {
       resolvePreviewA(json({
         preset: CATALOG.presets[3],
-        changes: [{ key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } }],
+        changes: [{ key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } }],
       }));
       resolveProbeA(json({ ...readinessOk("Mac A"), probe: { ok: true, answer: "stale-ok" } }));
     });
@@ -1876,7 +1876,7 @@ describe("QuickStartSetupSection", () => {
     let applyMode: "ok" | "conflict" | "unavailable" | "undo_fail" | "undo_conflict" = "ok";
     let pendingPreviewResolve: ((r: Response) => void) | null = null;
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
 
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -1944,8 +1944,8 @@ describe("QuickStartSetupSection", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-apply-confirm"]')!.click());
     await flush();
     expect(host.querySelector('[data-preset-conflicts="apply"]')).not.toBeNull();
-    expect(host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent).toContain("Expected: Ask before editing");
-    expect(host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent).toContain("Current: Not set");
+    expect(host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent).toContain("Expected: Fresh folder per task");
+    expect(host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent).toContain("Current: Not set");
     expect(host.querySelector('[data-testid="preset-apply-confirm"]')).toBeNull();
     previewBody = { revision: "rev-1b" };
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-reload-latest"]')!.click());
@@ -1957,7 +1957,7 @@ describe("QuickStartSetupSection", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-apply-confirm"]')!.click());
     await flush();
     expect(applyPayloads.at(-1)).toEqual({
-      changes: [{ key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } }],
+      changes: [{ key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } }],
     });
     expect(host.querySelector('[data-testid="preset-undo"]')).not.toBeNull();
 
@@ -1977,8 +1977,8 @@ describe("QuickStartSetupSection", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-undo"]')!.click());
     await flush();
     expect(host.querySelector('[data-preset-conflicts="undo"]')).not.toBeNull();
-    expect(host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent).toContain("Expected: Ask before editing");
-    expect(host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent).toContain("Current: Not set");
+    expect(host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent).toContain("Expected: Fresh folder per task");
+    expect(host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent).toContain("Current: Not set");
     expect(host.querySelector('[data-preset-applied="read_only"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="preset-undo"]')).toBeNull();
     const postsBeforeReload = applyPayloads.length;
@@ -2144,11 +2144,11 @@ describe("QuickStartSetupSection", () => {
       preset: {
         id: "read_only",
         settings: [
-          { key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox" } },
+          { key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } },
           { key: "assistant.auto_supervision_mode", value: { kind: "text", text: "off" } },
         ],
       },
-      changes: [{ key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } }],
+      changes: [{ key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } }],
       unsupported: [{ key: "assistant.future_flag" }],
     };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -2192,12 +2192,12 @@ describe("QuickStartSetupSection", () => {
       preset: {
         id: "read_only",
         settings: [
-          { key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox" } },
+          { key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } },
           { key: "assistant.auto_supervision_mode", value: { kind: "text", text: "off" } },
         ],
       },
       changes: [
-        { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.auto_supervision_mode", before: { kind: "text", text: "all" }, after: { kind: "text", text: "off" } },
       ],
       unsupported: [{ key: "assistant.future_flag" }],
@@ -2226,17 +2226,16 @@ describe("QuickStartSetupSection", () => {
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset-card="read_only"]')!.click());
     await flush();
-    expect(host.querySelector('[data-preview-diff="assistant.readonly_mode"]')).not.toBeNull();
+    expect(host.querySelector('[data-preview-diff="assistant.task_workspace_preference"]')).not.toBeNull();
     expect(host.querySelector('[data-preset-preview-summary]')?.getAttribute("data-preview-undoable")).toBe("false");
     expect(host.querySelector('[data-testid="preset-apply-confirm"]')).toBeNull();
     expect(host.querySelector('[data-preset-apply-unsupported="true"]')).not.toBeNull();
     expect(conditionalPosts).toBe(0);
     expect(legacyApplyCalls).toBe(0);
 
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-manual-safety"]')!.click());
-    expect(onNavigate).toHaveBeenLastCalledWith("safety", { anchor: "assistant-write-boundary" });
+    expect(host.querySelector('[data-testid="preset-manual-safety"]')).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-manual-automation"]')!.click());
-    expect(onNavigate).toHaveBeenLastCalledWith("automation", { anchor: "dispatch-tasks" });
+    expect(onNavigate).toHaveBeenLastCalledWith("automation", { anchor: "workspace-preference" });
 
     // 2. Old version 1 capability still fails closed (no Apply, no legacy write).
     act(() => root.unmount());
@@ -2255,7 +2254,7 @@ describe("QuickStartSetupSection", () => {
     previewPayload = {
       preset: {
         id: "read_only",
-        settings: [{ key: "assistant.readonly_mode", value: { kind: "text", text: "sandbox" } }],
+        settings: [{ key: "assistant.task_workspace_preference", value: { kind: "text", text: "prefer-existing" } }],
       },
       changes: [],
       unsupported: [{ key: "assistant.future_flag" }],
@@ -2530,7 +2529,7 @@ describe("QuickStartSetupSection", () => {
 
   it("unlocks conditional apply only for a strict version 2 probe and never posts to legacy /apply", async () => {
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
       { key: "assistant.autopull_idle_directions", after: { kind: "boolean" } },
     ];
     const probeReplies: { label: string; reply: () => Promise<Response> }[] = [
@@ -2598,7 +2597,7 @@ describe("QuickStartSetupSection", () => {
     await flush();
     expect(posts).toEqual([{
       changes: [
-        { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+        { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
         { key: "assistant.autopull_idle_directions", before: { kind: "unset" }, after: { kind: "boolean" } },
       ],
     }]);
@@ -2619,10 +2618,10 @@ describe("QuickStartSetupSection", () => {
     let nonConflictPosts = 0;
     const posts: unknown[] = [];
     const firstChanges: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     const reloadedChanges: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "sandbox" }, after: { kind: "text", text: "prompt" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-existing" }, after: { kind: "text", text: "prefer-new" } },
     ];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const p = new URL(String(input), "http://localhost").pathname;
@@ -2636,7 +2635,7 @@ describe("QuickStartSetupSection", () => {
             code: "settings_conflict",
             error: "Settings changed",
             conflicts: [
-              { key: "assistant.readonly_mode", expected: { kind: "text", text: "prompt" }, actual: { kind: "text", text: "sandbox" } },
+              { key: "assistant.task_workspace_preference", expected: { kind: "text", text: "prefer-new" }, actual: { kind: "text", text: "prefer-existing" } },
               { key: "assistant.autopull_idle_directions", expected: { kind: "unset" }, actual: { kind: "boolean", boolean: true } },
             ],
           }, 409);
@@ -2661,9 +2660,9 @@ describe("QuickStartSetupSection", () => {
 
     // 409 conflict: expected vs current for every item, zero applied banner, reload button offered.
     expect(host.querySelector('[data-preset-conflicts="apply"]')).not.toBeNull();
-    const readOnlyConflict = host.querySelector('[data-conflict-row="assistant.readonly_mode"]')?.textContent ?? "";
-    expect(readOnlyConflict).toContain("Expected: Ask before editing");
-    expect(readOnlyConflict).toContain("Current: Safe read-only");
+    const readOnlyConflict = host.querySelector('[data-conflict-row="assistant.task_workspace_preference"]')?.textContent ?? "";
+    expect(readOnlyConflict).toContain("Expected: Fresh folder per task");
+    expect(readOnlyConflict).toContain("Current: Reuse existing folder");
     const idleConflict = host.querySelector('[data-conflict-row="assistant.autopull_idle_directions"]')?.textContent ?? "";
     expect(idleConflict).toContain("Expected: Not set");
     expect(idleConflict).toContain("Current: On");
@@ -2676,7 +2675,7 @@ describe("QuickStartSetupSection", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="preset-reload-latest"]')!.click());
     await flush();
     expect(host.querySelector("[data-preset-conflicts]")).toBeNull();
-    expect(host.querySelector('[data-preview-diff="assistant.readonly_mode"]')?.textContent).toContain("Safe read-only");
+    expect(host.querySelector('[data-preview-diff="assistant.task_workspace_preference"]')?.textContent).toContain("Reuse existing folder");
     expect(host.querySelector('[data-testid="preset-apply-confirm"]')).not.toBeNull();
 
     // Apply succeeds, then a double-clicked undo sends one request; the consumed handle leaves no second undo button.
@@ -2699,7 +2698,7 @@ describe("QuickStartSetupSection", () => {
     let applySignal: AbortSignal | null | undefined;
     let resolveApply!: (res: Response) => void;
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const p = new URL(String(input), "http://localhost").pathname;
@@ -2737,7 +2736,7 @@ describe("QuickStartSetupSection", () => {
 
   it("shows clear apply errors for 400, 403, 503 and network failures without legacy fallback", async () => {
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     const modes: { label: string; status?: number; body?: unknown; reject?: boolean; expect: RegExp }[] = [
       { label: "201", status: 201, body: { applied: true, undo: DEFAULT_UNDO }, expect: /unexpected response/ },
@@ -2797,7 +2796,7 @@ describe("QuickStartSetupSection", () => {
   it("completely invalidates stale preview, errors, applied banner, and busy flags on offline and fences bounded seeded probe/refresh/switch/offline interleavings", async () => {
     const noopRemoval = JSON.stringify(["__noop", "__noop"]);
     const changes: OnboardPresetDiff[] = [
-      { key: "assistant.readonly_mode", before: { kind: "text", text: "prompt" }, after: { kind: "text", text: "sandbox" } },
+      { key: "assistant.task_workspace_preference", before: { kind: "text", text: "prefer-new" }, after: { kind: "text", text: "prefer-existing" } },
     ];
     const readinessOk = (mgr: string, probeOk = false) => ({
       version: 1, mode: "full", ready: true, next: null,

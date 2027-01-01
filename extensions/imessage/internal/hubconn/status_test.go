@@ -264,15 +264,22 @@ func TestNewErrorMappings(t *testing.T) {
 		if d := c.Detail(ctx); d.Via != "launchd" {
 			t.Fatalf("first detail via = %q, want launchd", d.Via)
 		}
-		// A content-gate refusal on a status read must not overwrite the healthy status or its guide/via.
-		c.nodes = func(context.Context, string, string, any, any) error { return ErrNotHanded }
-		c.Check(ctx)
-		st := c.Status(ctx)
-		if st.State != StateOK || st.Error != "" {
-			t.Fatalf("after not_handed status = %+v, want the previous ok status", st)
-		}
-		if d := c.Detail(ctx); d.Via != "launchd" {
-			t.Fatalf("after not_handed detail via = %q, want launchd", d.Via)
+		// A content-gate refusal on a status read must not overwrite the healthy status or its guide/via,
+		// whether returned as the mapped sentinel, a raw *ext.Error, or a wrapped *ext.Error.
+		for _, refusal := range []error{
+			ErrNotHanded,
+			&ext.Error{Code: "not_handed", Message: "sharing off"},
+			fmt.Errorf("hub call: %w", &ext.Error{Code: "not_handed", Message: "sharing off"}),
+		} {
+			c.nodes = func(context.Context, string, string, any, any) error { return refusal }
+			c.Check(ctx)
+			st := c.Status(ctx)
+			if st.State != StateOK || st.Error != "" {
+				t.Fatalf("after not_handed (%v) status = %+v, want the previous ok status", refusal, st)
+			}
+			if d := c.Detail(ctx); d.Via != "launchd" {
+				t.Fatalf("after not_handed (%v) detail via = %q, want launchd", refusal, d.Via)
+			}
 		}
 	})
 }

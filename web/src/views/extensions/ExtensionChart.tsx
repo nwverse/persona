@@ -13,7 +13,7 @@
 // lib/extension-chart-shape.ts.
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { barPath, centerLines, curvePath, dotsFit, glide, readoutOrder, tipTransform, tipWidth } from "../../lib/extension-chart-shape";
-import { barSpans, chartExtent, chartLabels, compactNumber, edgeLabels, labelWidth, linear, niceTicks, pointText, valueAxis, seriesColors, sliceColors, stackedShare, thinLabels, type SharePart } from "../../lib/extension-ui-presentation";
+import { barSpans, chartExtent, chartLabels, compactNumber, edgeLabels, formatAxisTicks, labelWidth, linear, niceTicks, pointText, valueAxis, seriesColors, sliceColors, stackedShare, thinLabels, type SharePart } from "../../lib/extension-ui-presentation";
 import type { ChartPoint, UIItem } from "../../lib/extension-ui";
 import { arcPath, areaBands, candleColors, candleExtent, candleOf, shareText, slices } from "../../lib/extension-ui-v6";
 import { t } from "../../i18n";
@@ -150,8 +150,9 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
   // a line of values far from zero (a weight, a resting heart rate) hugs them; bars and areas grow from zero
   const axis = kind === "candlestick" ? niceTicks(mn, mx, compact ? 2 : 4, false) : valueAxis(mn, mx, kind, compact ? 2 : 4);
   // the numbers on the right take what the widest needs
+  const tickLabels = formatAxisTicks(axis.ticks);
   const maxVol = volume ? Math.max(1, ...(series[0]?.points ?? []).map((p) => p.volume ?? 0)) : 1;
-  const axisW = compact ? 0 : Math.max(28, ...[...axis.ticks, ...(volume ? [maxVol] : [])].map((v) => labelWidth(compactNumber(v), font) + 8));
+  const axisW = compact ? 0 : Math.max(28, ...[...tickLabels, ...(volume ? [compactNumber(maxVol)] : [])].map((text) => labelWidth(text, font) + 8));
   const plotW = Math.max(0, width - axisW);
   const y = useMemo(() => linear(axis.lo, axis.hi, H, TOP), [axis.lo, axis.hi, H]);
   const zero = y(Math.max(axis.lo, Math.min(axis.hi, 0)));
@@ -304,11 +305,11 @@ function XYChart({ item, compact }: { item: UIItem; compact?: boolean }) {
           >
             {/* grid: hairlines at round values, short numbers on the right; a compact chart keeps only the zero line */}
             {!compact &&
-              axis.ticks.map((v) => (
+              axis.ticks.map((v, i) => (
                 <g key={v}>
                   <line x1={0} x2={plotW} y1={y(v)} y2={y(v)} stroke={v === 0 && kind !== "candlestick" ? "var(--line-strong)" : "var(--line)"} strokeWidth={1} shapeRendering="crispEdges" />
                   <text x={plotW + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(FONT) }} fill="var(--ink-3)" className="tabular-nums">
-                    {compactNumber(v)}
+                    {tickLabels[i]}
                   </text>
                 </g>
               ))}

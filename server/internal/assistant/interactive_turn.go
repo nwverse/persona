@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -164,7 +165,7 @@ func (s *Service) executeInteractiveTurn(ctx context.Context, row db.AssistantTu
 		err = errors.New("missing assistant turn input")
 	}
 	if err != nil {
-		if errors.Is(err, startops.ErrUnconfirmedSegment) || startResultUnknown(err) || nodeMayHaveTaken(err) || relayInDoubt(err) {
+		if errors.Is(err, startops.ErrUnconfirmedSegment) || startResultUnknown(err) || nodeMayHaveTaken(err) || supervisequeue.RelayInDoubt(err) {
 			return "unknown", s.interactiveTurnError(ctx, in, err), 0
 		}
 		return "failed", s.interactiveTurnError(ctx, in, err), 0

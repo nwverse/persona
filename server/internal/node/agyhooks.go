@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -115,7 +116,7 @@ func agyAgentMCPWanted(bin, dir, home string) (json.RawMessage, error) {
 func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	d := agy.HooksOrchDeps{
 		AgyAgent:   agyAgent,
-		TabToken:   personaTabToken,
+		TabToken:   reclaim.TabToken,
 		OffFile:    agyHooksOffFile,
 		ShellQuote: shellQuote,
 		DataDir:    identity.DataDir,
@@ -145,15 +146,15 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	d.SweepEnabled = n.sessionScope == nil && n.home != ""
 	d.DataRoot = n.agyDataRoot
 	d.Starting = func(pane string) bool { return n.agyStarting.Has(pane) }
-	d.PaneCaller = n.paneCaller
+	d.PaneCaller = n.PaneCaller
 	d.StateOwnsLaunch = func(id string) bool { return n.state != nil && n.state.OwnsLaunch(id) }
 	d.Agent = n.agent
 	d.Lock = n.mu.Lock
 	d.Unlock = n.mu.Unlock
-	d.AgentTerms = func(pane string) string { return n.agentTerms[pane] }
-	d.TabMarkID = func(pane string) string { return n.herdrTabMarks[pane].id }
+	d.AgentTerms = n.terminals.OpenedFor
+	d.TabMarkID = func(pane string) string { _, id := n.terminals.Pending(pane); return id }
 	d.Panes = n.panes.View
-	d.PersonaTabLocked = n.personaTabLocked
+	d.PersonaTabLocked = func(v panes.View, p host.Agent) string { return n.terminals.Owner(n.state, v, p) }
 	d.PaneLive = func(ctx context.Context, pane string) (*host.Agent, bool) {
 		if n.hosts == nil {
 			return nil, false
@@ -203,8 +204,8 @@ func (n *Node) authorizeAgyAgentMCP(ctx context.Context, c net.Conn, peerLine []
 	if n == nil {
 		return false
 	}
-	inRuntime := n.runtimes != nil && func() bool { h, i := n.runtimes.localIn(peerLine); return h != nil && i > 0 }()
-	isAsst := c != nil && func() bool { _, ok := n.assistantCaller(c); return ok }()
+	inRuntime := n.runtimes != nil && func() bool { h, i := n.runtimes.LocalIn(peerLine); return h != nil && i > 0 }()
+	isAsst := c != nil && func() bool { _, ok := n.assistantCallers().AssistantCaller(c); return ok }()
 	return runtimeextras.AuthorizeAgyAgentMCP(
 		runtimeextras.NewAgyAgentAuth(req.Pane, isDesktop, req.Assistant, req.Guest, inRuntime, isAsst).
 			WithLineage(peerLine, paneEnvOfPID, n.enginePaneRefs).

@@ -103,3 +103,18 @@ func (p TodoPRStatus) NeedsWork() bool {
 func (p *TodoPRStatus) supersededBy(next TodoPRStatus) bool {
 	return p == nil || !next.CheckedAt.Before(p.CheckedAt) && (p.State != "merged" || next.State == "merged")
 }
+
+// PRStatusFromFacts projects a prfacts.GitHubPRStatus observation into a TodoPRStatus.
+func PRStatusFromFacts(got prfacts.GitHubPRStatus, branch string) TodoPRStatus {
+	sr, ar, fc := got.SubmittedReview(), got.ActionableReview(), got.FailingCheck()
+	return TodoPRStatus{
+		Title: got.Title(), HeadOID: got.HeadOID(), BaseOID: got.BaseOID(),
+		Mergeable: got.Mergeable(), State: got.State(), Draft: got.Draft(), Own: got.Own(),
+		Review: got.Review(), ChangesRequestedAt: got.ChangesRequestedAt(), MergedAt: got.MergedAt(),
+		Checks: got.Checks(), Conflicts: got.Conflicts(),
+		TerminalAt: got.TerminalAt(), MergeProof: got.MergeProof(), CurrentHeadReviewed: got.CurrentHeadReviewed(),
+		SubmittedReview:  PrSubmittedReview{ID: sr.ID(), SubmittedAt: sr.SubmittedAt(), State: sr.State()},
+		ActionableReview: PrActionableReview{ID: ar.ID(), Author: ar.Author(), State: ar.State(), Body: ar.Body(), URL: ar.URL(), SubmittedAt: ar.SubmittedAt()},
+		FailingCheck:     PrFailingCheck{Branch: branch, ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
+	}
+}

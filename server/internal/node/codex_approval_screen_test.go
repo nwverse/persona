@@ -42,8 +42,8 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			hub := withFakeHub(t, n)
 			home := t.TempDir()
 			f, remote := connectRemoteFixture(t, n, home, "approval-owner", remoteRaw, remoteOther)
-			f.mu.Lock()
-			f.response = func(method string, params map[string]any) (any, bool) {
+			f.Mu.Lock()
+			f.Response = func(method string, params map[string]any) (any, bool) {
 				if method != "thread/read" || params["threadId"] != remoteOther {
 					return nil, false
 				}
@@ -52,11 +52,11 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 					"source": map[string]any{"subAgent": map[string]any{"thread_spawn": map[string]any{"parent_thread_id": remoteRaw}}},
 					"status": map[string]any{"type": "idle"}}}, true
 			}
-			f.mu.Unlock()
-			if err := remote.refresh(); err != nil {
+			f.Mu.Unlock()
+			if err := fixtureRefresh(remote); err != nil {
 				t.Fatal(err)
 			}
-			rootID := n.registerCodex(home, remoteRaw, "")
+			rootID := n.codexPool.Register(home, remoteRaw, "")
 			seedLiveAgent(n, rootID, host.Agent{Agent: "codex", Cwd: home, PaneID: "w1:p1", AgentStatus: proto.StatusBlocked, ForegroundPID: 7})
 			checkFallback := func(want bool) {
 				t.Helper()
@@ -73,8 +73,8 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				}
 				checkFallback(true)
 			}
-			requestSession := n.registerCodex(home, requestThread, "")
-			if err := remote.join(t.Context(), requestSession, false); err != nil {
+			requestSession := n.codexPool.Register(home, requestThread, "")
+			if err := remote.Join(t.Context(), requestSession, false); err != nil {
 				t.Fatal(err)
 			}
 			answers := make(chan proto.Resolution, 1)
@@ -86,7 +86,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{
 				"threadId": requestThread, "itemId": "command", "command": approvalScreenCommand,
 			})
-			remote.message(m)
+			fixtureNotice(remote, m)
 			waitFor(t, "native permission request", func() bool { return len(hub.interactions()) == 1 })
 			if ix := hub.interactions()[0]; ix.SessionID != requestSession || !strings.HasPrefix(ix.ID, "codex-") {
 				t.Fatalf("wrong native card: %+v", ix)
@@ -102,7 +102,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			checkFallback(false)
 			yes := true
 			answers <- proto.Resolution{Allow: &yes}
-			waitFor(t, "app-server approval reply", func() bool { return f.replyCount() == 1 })
+			waitFor(t, "app-server approval reply", func() bool { return f.ReplyCount() == 1 })
 			// Codex's screen has not repainted yet. Capture between answer and
 			// serverRequest/resolved, then again after the settlement arrived.
 			checkOwned(true)
@@ -111,7 +111,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			remote.message(agentexec.CodexMessage{Method: "serverRequest/resolved", Params: params})
+			fixtureNotice(remote, agentexec.CodexMessage{Method: "serverRequest/resolved", Params: params})
 			if child {
 				a, _ := n.agent(rootID)
 				n.codexOwnsApprovalScreen(rootID, a, screen.ReadCodex(approvalComposer), oldCheckpoint)
@@ -166,7 +166,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				checkFallback(true)
 
 				m.ID = agentexec.CodexRequestID(json.RawMessage(`18`))
-				remote.message(m)
+				fixtureNotice(remote, m)
 				waitFor(t, "second native permission request", func() bool { return len(hub.interactions()) == 2 })
 				setScreen(approvalComposer)
 				codexApprovalCapture(t, n, rootID, true, "", "")
@@ -178,7 +178,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				seedLiveAgent(n, rootID, a)
 				checkOwned(false) // the replacement occupant does not inherit a stale command
 				answers <- proto.Resolution{Allow: &yes}
-				waitFor(t, "second app-server approval reply", func() bool { return f.replyCount() == 2 })
+				waitFor(t, "second app-server approval reply", func() bool { return f.ReplyCount() == 2 })
 			} else {
 				tall := strings.Replace(overlay, approvalScreenCommand, approvalScreenCommand+strings.Repeat("\n  echo continued", screen.DialogLines), 1)
 				setScreen(tall)
@@ -193,7 +193,7 @@ func TestCodexApprovalCaptureKeepsNativeOwnershipAfterAnswer(t *testing.T) {
 				}
 				setScreen(overlay)
 			}
-			remote.close()
+			fixtureDisconnect(remote)
 			checkOwned(false)
 		})
 	}

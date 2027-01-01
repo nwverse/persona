@@ -3,9 +3,14 @@ package extension
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 )
+
+type uninstallStopShellStore interface {
+	HasUninstallStopShell(context.Context, string) (bool, error)
+}
 
 // AllowBuiltinHandoff registers this built-in's public ID for a same-ID package
 // verified against the host's pinned official catalog. Register before Load.
@@ -43,6 +48,25 @@ func (r *Registry) PersistedBuiltinRow(ctx context.Context, id string) (*Record,
 		}
 	}
 	return nil, nil
+}
+
+// BlocksLegacyConfigMigration keeps startup manager.json migration away from a disabled slot left by uninstall.
+// A genuine built-in row without an uninstall receipt still migrates. Unknown receipt state fails closed.
+func (r *Registry) BlocksLegacyConfigMigration(ctx context.Context, row Record) bool {
+	if row.Source != SourceBuiltin || row.Enabled || r.store == nil {
+		return false
+	}
+	stops, ok := r.store.(uninstallStopShellStore)
+	if !ok {
+		r.logf("extension %s: store cannot inspect uninstall stop shells", row.ID)
+		return true
+	}
+	stopped, err := stops.HasUninstallStopShell(ctx, row.ID)
+	if err != nil {
+		r.logf("extension %s: checking uninstall stop shell: %v", row.ID, err)
+		return true
+	}
+	return stopped
 }
 
 // AutoBuiltinHandoffOptedIn reports the host's explicit automatic-handoff
@@ -219,6 +243,22 @@ func (r *Registry) guardHandoff(ctx context.Context, old *Extension, row *Record
 		// Only this persisted row can prove continuity. A real built-in row is the original owner; an installed
 		// successor keeps the proof its own verified predecessor committed. The in-memory `want` bit is not enough.
 		row.LegacyDataOwner = want.Source == SourceBuiltin || saved.LegacyDataOwner
+		if want.Source == SourceBuiltin && !saved.LegacyDataOwner {
+			stops, ok := r.store.(uninstallStopShellStore)
+			if !ok {
+				return fmt.Errorf("%w: extension store cannot inspect uninstall stop shells", ErrIdentity)
+			}
+			stopped, err := stops.HasUninstallStopShell(ctx, saved.ID)
+			if err != nil {
+				return err
+			}
+			if stopped {
+				if !untouchedStopShellRevision(saved) {
+					return fmt.Errorf("%w: built-in %s stop shell was changed after uninstall; resolve its retained data before handoff", ErrIdentity, saved.ID)
+				}
+				row.LegacyDataOwner = false
+			}
+		}
 		row.pinBaseline(saved)
 		row.InstalledAt = saved.InstalledAt
 		return nil
@@ -240,6 +280,11 @@ func (r *Registry) guardHandoff(ctx context.Context, old *Extension, row *Record
 		row.InstalledAt = want.InstalledAt
 	}
 	return nil
+}
+
+func untouchedStopShellRevision(row Record) bool {
+	return !row.Enabled && !row.InstalledAt.IsZero() && row.UpdatedAt.Equal(row.InstalledAt) &&
+		sameJSON(compactConfig(row.Config), []byte(`{}`))
 }
 
 // Keep the identity error contract for older callers while explaining why

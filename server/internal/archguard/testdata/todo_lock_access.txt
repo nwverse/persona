@@ -34,7 +34,6 @@
 (*Service).clearTodoExternalRun: mu
 (*Service).closeStalledTask: mu
 (*Service).closedTaskOf: mu
-(*Service).commitExpiredQuestionAnswer: mu
 (*Service).completedTodo: mu
 (*Service).coveredBySources: mu
 (*Service).decisionsChanged: mu
@@ -232,6 +231,7 @@
 (*todoBook).releasedFromTasks: mu
 (*todoBook).repoTaskIDs: mu
 (*todoBook).rerouted: mu
+(*todoBook).reread: mu
 (*todoBook).resident: mu
 (*todoBook).resolveBlockerTargets: mu
 (*todoBook).resourceLockCount: mu

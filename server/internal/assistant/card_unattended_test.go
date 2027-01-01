@@ -10,8 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background/backgroundtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -49,7 +51,7 @@ func mustRejectAnswer(t *testing.T, s *Service, self string, args map[string]any
 func unattendedSess(id string, status string) proto.Session {
 	return proto.Session{SessionID: id, MachineID: "server", Cwd: assistantHome, Assistant: true, Status: status}
 }
-func goneCardHead(t *testing.T, e *routeEnv, ix proto.Interaction) relayMsg {
+func goneCardHead(t *testing.T, e *routeEnv, ix proto.Interaction) relay.Message {
 	h := boundGoneCardMsg(t, e, ix.ID)
 	h.Tool, h.From, h.Internal = cardAgentPermission, cardAgentPermission, true
 	return h
@@ -154,7 +156,7 @@ func TestUnattendedPermissionRestoresAndExpiresWithoutOwner(t *testing.T) {
 	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginTask)
 	e.supervisorState(proto.StatusWorking, proto.StatusIdle)
 	done := e.raise(ix)
-	var old relayMsg
+	var old relay.Message
 	waitFor(t, "unattended wake queued", func() bool {
 		for _, msg := range queuedRelays(e.s, "conv1") {
 			if msg.Card == ix.ID {
@@ -169,7 +171,7 @@ func TestUnattendedPermissionRestoresAndExpiresWithoutOwner(t *testing.T) {
 	}
 	resetOriginsCache(e)
 	failIf(t, !e.s.restoreRoute(context.Background(), ix), "unattended permission lost its route after restart")
-	_, obsolete := e.s.fleet.cards.Woken(old.wake("conv1"), time.Now())
+	_, obsolete := e.s.fleet.cards.Woken(cardWakeOf(old, "conv1"), time.Now())
 	failIf(t, obsolete, "obsolete wake still owns the restored card")
 	mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}))
 	got := answerOf(t, done)
@@ -421,23 +423,23 @@ func TestInboxGoneReviewerFallsBackToMain(t *testing.T) {
 	out := fallbackGone(e, "bg1", msg)
 	failIf(t, !out.committed || out.dst != "conv1" || out.machine != "server", "gone bg1 reviewer did not fall back to Main: %+v", out)
 	failIf(t, goneRouteAt(e, ix.ID) != "conv1", "route target after fallback = %q, want conv1", goneRouteAt(e, ix.ID))
-	failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "fallback did not durable-queue the card relay to Main")
+	failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relay.Message) bool { return m.Card == ix.ID }), "fallback did not durable-queue the card relay to Main")
 	mustJSONAnswer(t, e.s, "conv1", cardAnswerMap(ix, true))
 	got := answerOf(t, done)
 	failIf(t, got.Allow == nil || !*got.Allow, "fallback card answer not delivered: %+v", got)
 }
-func boundGoneCardMsg(t *testing.T, e *routeEnv, cardID string) relayMsg {
+func boundGoneCardMsg(t *testing.T, e *routeEnv, cardID string) relay.Message {
 	t.Helper()
 	v, _ := e.s.fleet.cards.View(cardID)
 	if !v.Routed() {
-		return relayMsg{Card: cardID}
+		return relay.Message{Card: cardID}
 	}
 	held, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, cardID) // the reviewer is the card's first rung: it was routed when it was held
-	return relayMsg{Card: cardID, At: held, CardCreatedAt: v.Ix().CreatedAt, CardRouted: true}
+	return relay.Message{Card: cardID, At: held, CardCreatedAt: v.Ix().CreatedAt, CardRouted: true}
 }
 
 // fallbackGone is the fallback of a relay whose reviewer goneID was not found on the server.
-func fallbackGone(e *routeEnv, goneID string, msg relayMsg) goneFallbackOutcome {
+func fallbackGone(e *routeEnv, goneID string, msg relay.Message) goneFallbackOutcome {
 	return e.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", goneID, msg)
 }
 func TestInboxGoneReviewerFallbackGuards(t *testing.T) {
@@ -454,7 +456,7 @@ func TestInboxGoneReviewerFallbackGuards(t *testing.T) {
 	out := fallbackGone(e, "other", bound)
 	failIf(t, !out.committed || out.dst != "bg1", "a relay for a different reviewer: %+v, want it with the card's own", out)
 	unmoved("a relay for a different reviewer")
-	out = fallbackGone(e, "bg1", relayMsg{Card: "missing", At: bound.At})
+	out = fallbackGone(e, "bg1", relay.Message{Card: "missing", At: bound.At})
 	failIf(t, out != goneFallbackOutcome{terminal: true}, "a missing card's relay: %+v, want it retired", out)
 	unmoved("a missing card's relay")
 	stale := bound
@@ -532,7 +534,7 @@ func TestDrainCardRelaySessionNotFoundRepointsToMain(t *testing.T) {
 	e.s.drainRelays("server", []proto.Session{unattendedSess("bg1", proto.StatusIdle)})
 	waitFor(t, "route repointed to Main", func() bool { return goneRouteAt(e, ix.ID) == "conv1" })
 	waitFor(t, "Main relay durably queued", func() bool {
-		return slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID })
+		return slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relay.Message) bool { return m.Card == ix.ID })
 	})
 	waitSignal(t, enteredMain, "Main relay dispatch after fallback")
 	close(releaseMain)
@@ -545,11 +547,6 @@ func seedGoneRoute(e *routeEnv, ix proto.Interaction, now time.Time) {
 }
 func goneRouteAt(e *routeEnv, id string) string {
 	return cardbooktest.RungOf(&e.s.fleet.cards, id)
-}
-func replacingCount(s *Service, id string) int {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return s.relays.replacing[id] + s.relays.drainHolds[id]
 }
 
 type routeGate struct {
@@ -570,7 +567,7 @@ func installGate(t *testing.T, hook *func()) *routeGate {
 	t.Cleanup(func() { *hook = old; g.open() })
 	return g
 }
-func goneMigrationEnv(t *testing.T) (*routeEnv, proto.Interaction, relayMsg, time.Time) {
+func goneMigrationEnv(t *testing.T) (*routeEnv, proto.Interaction, relay.Message, time.Time) {
 	t.Helper()
 	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
@@ -579,15 +576,20 @@ func goneMigrationEnv(t *testing.T) (*routeEnv, proto.Interaction, relayMsg, tim
 	e.listed("server", unattendedSess("conv1", proto.StatusWorking), unattendedSess("bg1", proto.StatusIdle))
 	return e, ix, goneCardHead(t, e, ix), now
 }
-func setBg1Draining(t testing.TB, e *routeEnv, head relayMsg, extra ...relayMsg) {
+func setBg1Draining(t testing.TB, e *routeEnv, head relay.Message, extra ...relay.Message) {
 	t.Helper()
-	b := &e.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	failSupervisionIf(t, !e.s.relayLocked(context.Background()), "relay book did not load")
-	setQueueIn(&b.st.Queue, "bg1", append([]relayMsg{head}, extra...))
-	markSending(b, "bg1")
-	t.Cleanup(func() { b.mu.Lock(); defer b.mu.Unlock(); b.sending.Release("bg1") })
+	if n := e.s.relays.QueueCount("bg1"); n != 0 {
+		t.Fatalf("%d messages wait for bg1 already", n)
+	}
+	for i, m := range append([]relay.Message{head}, extra...) {
+		if e.s.relays.Enqueue("bg1", m) != i+1 {
+			t.Fatalf("message %d for bg1 is not queued", i)
+		}
+	}
+	markSending(t, e.s, "bg1")
+	if q := queuedRelays(e.s, "bg1"); q[0].Card != head.Card || q[0].Text != head.Text {
+		t.Fatalf("another message is on its way: %+v", q[0])
+	}
 }
 func runBgLost(e *routeEnv) <-chan struct{} {
 	done := make(chan struct{})
@@ -598,7 +600,7 @@ func runBgLost(e *routeEnv) <-chan struct{} {
 	return done
 }
 func queueHasCard(s *Service, id, card string, at ...time.Time) bool {
-	return slices.ContainsFunc(queuedRelays(s, id), func(m relayMsg) bool {
+	return slices.ContainsFunc(queuedRelays(s, id), func(m relay.Message) bool {
 		if m.Card != card {
 			return false
 		}
@@ -621,18 +623,11 @@ func TestBackgroundLostGoneRouteCoordination(t *testing.T) {
 			seedGoneRoute(e, ix, now)
 			e.listed("server", list...)
 			head := goneCardHead(t, e, ix)
-			waiting := relayMsg{From: "bg1", Tool: "conversation_send", Text: "behind", At: now}
+			waiting := relay.Message{From: "bg1", Tool: "conversation_send", Text: "behind", At: now}
 			if drain {
 				setBg1Draining(t, e, head, waiting)
 			} else {
-				b := &e.s.relays
-				b.mu.Lock()
-				if !e.s.relayLocked(context.Background()) {
-					b.mu.Unlock()
-					t.Fatal("relay book did not load")
-				}
-				setQueueIn(&b.st.Queue, "bg1", []relayMsg{head})
-				b.mu.Unlock()
+				editRelay(t, e.s, func(rs *savedRelay) { rs.Queue["bg1"] = []relay.Message{head} })
 			}
 			e.s.backgroundLost(context.Background(), "bg1", "conv1", e.s.webBase(context.Background()))
 			if drain {
@@ -643,9 +638,9 @@ func TestBackgroundLostGoneRouteCoordination(t *testing.T) {
 			failIf(t, goneRouteAt(e, ix.ID) != "conv1", "route=%q want conv1", goneRouteAt(e, ix.ID))
 			_, machine := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
 			failIf(t, machine != "server", "machine=%q want server", machine)
-			failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "Main lacks the card replacement relay")
+			failIf(t, !slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relay.Message) bool { return m.Card == ix.ID }), "Main lacks the card replacement relay")
 			if !drain {
-				_, staleOK := e.s.fleet.cards.Woken(head.wake("conv1"), time.Now())
+				_, staleOK := e.s.fleet.cards.Woken(cardWakeOf(head, "conv1"), time.Now())
 				failIf(t, !staleOK, "migrated relay stale against synced route")
 			}
 		})
@@ -686,9 +681,12 @@ func TestFallbackHidesReplacementUntilRouteSwitch(t *testing.T) {
 		waitFor(t, "the fallback to reach the cards", func() bool {
 			return slices.ContainsFunc(goroutineStacks(), func(st string) bool { return strings.Contains(st, "cardbook.(*Book).TakeOver(") })
 		})
-		if e.s.relays.mu.TryLock() {
-			e.s.relays.mu.Unlock()
+		looked := make(chan struct{})
+		go func() { e.s.relays.QueueCount("conv1"); close(looked) }()
+		select {
+		case <-looked:
 			t.Fatal("the fallback waits for the cards without the relay lock: a drain could come in between")
+		case <-time.After(20 * time.Millisecond):
 		}
 		go func() {
 			e.s.drainRelays("server", []proto.Session{unattendedSess("conv1", proto.StatusIdle)})
@@ -718,66 +716,28 @@ func TestBackgroundLostReservesSourceDrainAcrossSync(t *testing.T) {
 		close(done)
 	}()
 	<-gate.entered
-	failIf(t, replacingCount(e.s, "bg1") <= 0, "source drain reservation not held during route sync")
+	failIf(t, !e.s.relays.IsReserved("bg1"), "source drain reservation not held during route sync")
 	e.s.drainRelays("server", []proto.Session{unattendedSess("bg1", proto.StatusIdle)})
 	q := queuedRelays(e.s, "bg1")
 	failIf(t, len(q) != 1 || q[0].Card != ix.ID, "new drain disturbed deferred head: %+v", q)
 	gate.open()
 	<-done
 }
-func TestReserveDrainRefcountOverlap(t *testing.T) {
-	b := &relayBook{}
-	count := func() int { b.mu.Lock(); defer b.mu.Unlock(); return b.drainHolds["conv1"] }
-	rels := make([]func(), 8)
-	for i := range rels {
-		rels[i] = b.reserveDrain("conv1") // each concurrent fallback A/B holds one ref
-	}
-	failIf(t, count() != len(rels), "held count=%d want %d", count(), len(rels))
-	rels[0]() // A releases while B.. hold: stay reserved
-	failIf(t, count() != len(rels)-1 || !b.replacingLocked("conv1"), "A release unblocked early")
-	var wg sync.WaitGroup
-	for _, r := range rels[1:] {
-		wg.Add(1)
-		go func(r func()) { defer wg.Done(); r() }(r)
-	}
-	wg.Wait()
-	failIf(t, b.replacingLocked("conv1") || count() != 0, "final release did not clear")
-	rels[0]() // once-guarded duplicate release must not decrement below zero or resurrect
-	failIf(t, b.replacingLocked("conv1"), "duplicate release resurrected")
-}
-
-// A transient fallback reserve blocks selection but must not be concrete retirement evidence for the backstop sweep.
-func TestTransientDrainHoldNotRetirementMarker(t *testing.T) {
-	b := &relayBook{}
-	release := b.reserveDrain("research")
-	b.mu.Lock()
-	transient, concrete, held := b.drainHolds["research"], b.replacing["research"], b.replacingLocked("research")
-	b.mu.Unlock()
-	failIf(t, transient != 1 || concrete != 0 || !held, "hold not split: transient=%d concrete=%d held=%v", transient, concrete, held)
-	release()
-	b.mu.Lock()
-	cleared, heldAfter := b.drainHolds["research"], b.replacingLocked("research")
-	b.mu.Unlock()
-	failIf(t, cleared != 0 || heldAfter, "transient hold leaked after release: %d held=%v", cleared, heldAfter)
-}
 
 type relayReadFailStore struct{ Store }
 
 func (s *relayReadFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == relayKey {
+	if key == relayStateKey {
 		return false, errors.New("relay store outage")
 	}
 	return s.Store.Setting(ctx, key, out)
 }
 func TestBackgroundLostNilReplacingMapSafe(t *testing.T) {
 	e := newRouteEnv(t, &relayReadFailStore{Store: &memStore{}}, true)
-	e.s.relays.mu.Lock()
-	failIf(t, e.s.relayLocked(context.Background()), "store should fail the relay read")
-	e.s.relays.replacing = nil // force the never-initialized state
-	e.s.relays.mu.Unlock()
+	failIf(t, e.s.relays.EnsureLoaded(context.Background()), "store should fail the relay read")
 	signals := e.s.backgroundLost(context.Background(), "bg1", "conv1", e.s.webBase(context.Background()))
 	failIf(t, signals != nil, "unexpected signals: %v", signals)
-	failIf(t, replacingCount(e.s, "bg1") != 0, "migration ref leaked: %d", replacingCount(e.s, "bg1"))
+	failIf(t, e.s.relays.IsReserved("bg1"), "migration ref leaked")
 }
 func TestDrainHeldRelaysKeepsReservedCardRelay(t *testing.T) {
 	t.Run("source_migration", func(t *testing.T) {
@@ -794,15 +754,15 @@ func TestDrainHeldRelaysKeepsReservedCardRelay(t *testing.T) {
 	})
 	t.Run("main_fallback", func(t *testing.T) {
 		e, ix, head, _ := goneMigrationEnv(t)
-		swept, reserved, at := make(chan struct{}), 0, ""
+		swept, at := make(chan struct{}), ""
 		st := &relaySaveHookStore{Store: e.s.store(), onSave: func() { // under the relay lock, by the fallback itself
-			reserved, at = e.s.relays.drainHolds["conv1"], goneRouteAt(e, ix.ID)
+			at = goneRouteAt(e, ix.ID)
 			go func() { e.s.drainHeldRelays(context.Background(), time.Now()); close(swept) }()
 		}}
 		e.s.setStore(func() Store { return st })
 		out := fallbackGone(e, "bg1", head)
 		failIf(t, !out.committed, "fallback did not complete: %+v", out)
-		failIf(t, reserved <= 0 || at != "conv1", "as the replacement was saved: Main reserved %d times, card at %q; want reserved, and moved with it", reserved, at)
+		failIf(t, at != "conv1", "as the replacement was saved the card was at %q, want it moved with it", at)
 		waitSignal(t, swept, "the sweep that came meanwhile")
 		failIf(t, !queueHasCard(e.s, "conv1", ix.ID), "Main replacement relay pruned")
 	})
@@ -816,7 +776,7 @@ type relaySaveHookStore struct {
 }
 
 func (s *relaySaveHookStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey {
+	if key == relayStateKey {
 		s.once.Do(s.onSave)
 	}
 	return s.Store.PutSetting(ctx, key, v)
@@ -827,9 +787,7 @@ func TestBackgroundLostRetryableRequeueMovesRouteWithHead(t *testing.T) {
 	gate := installGate(t, &goneSyncRoutesHook)
 	done := runBgLost(e)
 	<-gate.entered
-	e.s.relays.mu.Lock() // retryable attempt ends: draining clears, head stays with the same At
-	e.s.relays.sending.Release("bg1")
-	e.s.relays.mu.Unlock()
+	unmarkSending(e.s, "bg1")
 	gate.open()
 	<-done
 	failIf(t, goneRouteAt(e, ix.ID) != "conv1", "route=%q want conv1 (split)", goneRouteAt(e, ix.ID))
@@ -850,14 +808,14 @@ func TestBackgroundLostSameCardIDDifferentOccurrence(t *testing.T) {
 	seedGoneRoute(e, newer, newAt)
 	newHead := head
 	newHead.At, newHead.CardRouted, newHead.CardCreatedAt = newAt, true, ix.CreatedAt.Add(time.Hour)
-	e.s.relays.mu.Lock()
-	queueIn(e.s.relays.st.Queue, "bg1")[0] = newHead
-	e.s.relays.mu.Unlock()
+	editRelay(t, e.s, func(rs *savedRelay) {
+		rs.Queue["bg1"][0] = newHead
+	})
 	gate.open()
 	<-done
 	failIf(t, goneRouteAt(e, ix.ID) != "conv1", "different-occurrence route not repointed: at=%q", goneRouteAt(e, ix.ID))
 	failIf(t, !queueHasCard(e.s, "conv1", ix.ID, newAt), "new occurrence head did not migrate: %+v", queuedRelays(e.s, "conv1"))
-	_, boundOK := e.s.fleet.cards.Woken(newHead.wake("conv1"), time.Now())
+	_, boundOK := e.s.fleet.cards.Woken(cardWakeOf(newHead, "conv1"), time.Now())
 	failIf(t, !boundOK, "migrated different-occurrence relay does not bind the repointed route")
 }
 func TestFallbackRecheckUsesFreshExpiry(t *testing.T) {
@@ -872,7 +830,7 @@ func TestFallbackRecheckUsesFreshExpiry(t *testing.T) {
 	out := fallbackGone(e, "bg1", head)
 	failIf(t, out != goneFallbackOutcome{}, "fallback moved a card that expired meanwhile: %+v", out)
 	failIf(t, goneRouteAt(e, ix.ID) != "bg1", "route moved to %q despite expiry", goneRouteAt(e, ix.ID))
-	failIf(t, slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relayMsg) bool { return m.Card == ix.ID }), "expired fallback left the replacement relay queued")
+	failIf(t, slices.ContainsFunc(queuedRelays(e.s, "conv1"), func(m relay.Message) bool { return m.Card == ix.ID }), "expired fallback left the replacement relay queued")
 }
 func TestResolveBackgroundReviewerCancelKeepsFlight(t *testing.T) {
 	oldCD := backgroundStartCooldown
@@ -957,7 +915,7 @@ type toggleRelayStore struct {
 }
 
 func (s *toggleRelayStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == relayKey && s.fail.Load() {
+	if key == relayStateKey && s.fail.Load() {
 		return false, errors.New("relay store outage")
 	}
 	return s.Store.Setting(ctx, key, out)
@@ -994,7 +952,7 @@ func TestOwnerAuthorityAndStrangerPending(t *testing.T) {
 }
 func TestOrdinaryInFlightHeadNotMigrated(t *testing.T) {
 	e, _, _, now := goneMigrationEnv(t)
-	head := relayMsg{Tool: "conversation_send", From: "conv1", FromTitle: "Main", Text: "in-flight ordinary send", At: now, Internal: true}
+	head := relay.Message{Tool: "conversation_send", From: "conv1", FromTitle: "Main", Text: "in-flight ordinary send", At: now, Internal: true}
 	setBg1Draining(t, e, head)
 	gate := installGate(t, &goneSyncRoutesHook)
 	done := runBgLost(e)
@@ -1002,30 +960,27 @@ func TestOrdinaryInFlightHeadNotMigrated(t *testing.T) {
 	gate.open()
 	<-done
 	bg := queuedRelays(e.s, "bg1")
-	failIf(t, len(bg) != 1 || relayMsgID("bg1", bg[0]) != relayMsgID("bg1", head), "ordinary head duplicated/moved: %+v", bg)
+	failIf(t, len(bg) != 1 || relay.MessageID("bg1", bg[0]) != relay.MessageID("bg1", head), "ordinary head duplicated/moved: %+v", bg)
 	failIf(t, len(queuedRelays(e.s, "conv1")) != 0, "ordinary head leaked into conv1: %+v", queuedRelays(e.s, "conv1"))
-	failIf(t, replacingCount(e.s, "bg1") != 0, "migration ref leaked: %d", replacingCount(e.s, "bg1"))
+	failIf(t, e.s.relays.IsReserved("bg1"), "migration ref leaked")
 }
 func TestRelayReadFailureAbortsRouteMove(t *testing.T) {
 	e, ix, head, now := goneMigrationEnv(t)
 	st := &toggleRelayStore{Store: e.s.store()}
 	e.s.setStore(func() Store { return st })
 	requireSupervisionOK(t, supervisionEditError(e.s.queueRelayDurable("bg1", head)))
-	r := &e.s.relays
 	st.fail.Store(true)
-	r.mu.Lock()
-	r.loaded = false
-	failIf(t, e.s.relayLocked(context.Background()), "relay read should fail while armed")
-	r.mu.Unlock()
+	rereadRelay(e.s)
+	failIf(t, e.s.relays.EnsureLoaded(context.Background()), "relay read should fail while armed")
 	e.s.backgroundLost(context.Background(), "bg1", "conv1", e.s.webBase(context.Background()))
 	failIf(t, goneRouteAt(e, ix.ID) != "bg1", "failed read repointed route to %q", goneRouteAt(e, ix.ID))
-	failIf(t, !queueHasCard(e.s, "bg1", ix.ID, head.At), "failed read touched the queue: %+v", queuedRelays(e.s, "bg1"))
-	failIf(t, replacingCount(e.s, "bg1") != 0, "reserve ref leaked on failed read: %d", replacingCount(e.s, "bg1"))
+	failIf(t, e.s.relays.IsReserved("bg1"), "reserve ref leaked on failed read")
 	st.fail.Store(false)
+	failIf(t, !queueHasCard(e.s, "bg1", ix.ID, head.At), "failed read touched the queue: %+v", queuedRelays(e.s, "bg1"))
 	e.listed("server", unattendedSess("conv1", proto.StatusWorking), unattendedSess("bg1", proto.StatusWorking))
 	e.s.drainHeldRelays(context.Background(), now)
 	failIf(t, !queueHasCard(e.s, "bg1", ix.ID, head.At), "recovery pruned the valid bg1 card: %+v", queuedRelays(e.s, "bg1"))
-	if _, bound := e.s.fleet.cards.Woken(head.wake("bg1"), time.Now()); !bound {
+	if _, bound := e.s.fleet.cards.Woken(cardWakeOf(head, "bg1"), time.Now()); !bound {
 		t.Fatal("card no longer bound to bg1 after recovery")
 	}
 }
@@ -1043,13 +998,13 @@ func TestAnnouncementEnqueueFollowsLiveRung(t *testing.T) {
 	waitSignal(t, raiseReady, "raise to finish after the barrier released")
 	waitFor(t, "announcement relocated to conv1", func() bool { return goneRouteAt(e, ix.ID) == "conv1" && queueHasCard(e.s, "conv1", ix.ID) })
 	failIf(t, queueHasCard(e.s, "bg1", ix.ID), "announcement stranded on stale bg1: %+v", queuedRelays(e.s, "bg1"))
-	var msg relayMsg
+	var msg relay.Message
 	for _, m := range queuedRelays(e.s, "conv1") {
 		if m.Card == ix.ID {
 			msg = m
 		}
 	}
-	if _, bound := e.s.fleet.cards.Woken(msg.wake("conv1"), time.Now()); !bound {
+	if _, bound := e.s.fleet.cards.Woken(cardWakeOf(msg, "conv1"), time.Now()); !bound {
 		t.Fatal("relocated announcement does not bind conv1")
 	}
 	mustJSONAnswer(t, e.s, "conv1", cardAnswerMap(ix, true))
@@ -1064,15 +1019,13 @@ func TestMigrationFollowsChangedSupervisor(t *testing.T) {
 	done := runBgLost(e)
 	<-gate.entered
 	mustDo(t, e.s.linkTodoAgent(context.Background(), e.todo.ID, "server", ix.SessionID, "Daily report", assistantHome, "claude"))
-	e.s.relays.mu.Lock() // retryable offline end: draining clears, head keeps its At
-	e.s.relays.sending.Release("bg1")
-	e.s.relays.mu.Unlock()
+	unmarkSending(e.s, "bg1")
 	gate.open()
 	<-done
 	failIf(t, goneRouteAt(e, ix.ID) != "lead1", "route=%q want lead1", goneRouteAt(e, ix.ID))
 	failIf(t, !queueHasCard(e.s, "lead1", ix.ID, head.At), "card relay not moved to lead1: %+v", queuedRelays(e.s, "lead1"))
 	failIf(t, len(queuedRelays(e.s, "bg1")) != 0, "bg1 still holds the card: %+v", queuedRelays(e.s, "bg1"))
-	if _, bound := e.s.fleet.cards.Woken(head.wake("lead1"), time.Now()); !bound {
+	if _, bound := e.s.fleet.cards.Woken(cardWakeOf(head, "lead1"), time.Now()); !bound {
 		t.Fatal("migrated card not bound to lead1")
 	}
 	mustJSONAnswer(t, e.s, "lead1", cardAnswerMap(ix, true))
@@ -1103,17 +1056,15 @@ func TestMigrationKeepsItsTaskOffANewerCard(t *testing.T) {
 func linkLeadReviewer(e *routeEnv, ix proto.Interaction) {
 	mustDo(e.t, e.s.linkTodoAgent(context.Background(), e.todo.ID, "server", ix.SessionID, "Daily report", assistantHome, "claude"))
 }
-func queueRelayTo(e *routeEnv, to string, msgs ...relayMsg) {
-	b := &e.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_ = e.s.relayLocked(context.Background())
-	setQueueIn(&b.st.Queue, to, append(queueIn(b.st.Queue, to), msgs...))
+func queueRelayTo(e *routeEnv, to string, msgs ...relay.Message) {
+	editRelay(e.t, e.s, func(rs *savedRelay) {
+		rs.Queue[to] = append(rs.Queue[to], msgs...)
+	})
 }
 
 // quietMigrationEnv builds a bound bg1 card whose final session list omits bg1, so no async Idle drain races the
 // non-draining migration (mirrors TestBackgroundLostGoneRouteCoordination's deterministic setup).
-func quietMigrationEnv(t *testing.T, link bool) (*routeEnv, proto.Interaction, relayMsg, time.Time) {
+func quietMigrationEnv(t *testing.T, link bool) (*routeEnv, proto.Interaction, relay.Message, time.Time) {
 	e, ix := unattendedPermissionEnv(t, conversationhistory.OriginInbox)
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	now := time.Now().UTC()
@@ -1170,7 +1121,7 @@ type writeFailRelayStore struct {
 }
 
 func (s *writeFailRelayStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey && s.fail.Load() {
+	if key == relayStateKey && s.fail.Load() {
 		if s.beforeFailure != nil {
 			s.beforeFailure()
 		}
@@ -1264,8 +1215,8 @@ func ownGuardPerm(id, sess string) proto.Interaction {
 func ownGuardSeedRoute(e *routeEnv, ix proto.Interaction, rung, todo string, at time.Time) {
 	pendCard(e.s, cardbooktest.Card{Ix: ix, Route: cardbooktest.ReviewedBy(todo, "server", rung, 0, at)})
 }
-func ownGuardHead(ix proto.Interaction, at time.Time) relayMsg {
-	return relayMsg{Card: ix.ID, Tool: cardAgentPermission, From: cardAgentPermission, At: at, CardCreatedAt: ix.CreatedAt}
+func ownGuardHead(ix proto.Interaction, at time.Time) relay.Message {
+	return relay.Message{Card: ix.ID, Tool: cardAgentPermission, From: cardAgentPermission, At: at, CardCreatedAt: ix.CreatedAt}
 }
 
 // Transfer membership, occurrence identity and reviewer-probe regressions.
@@ -1316,19 +1267,19 @@ func TestOwnGuardIdentityAndGenerationGuards(t *testing.T) {
 	ix4 := ownGuardPerm("ix_blocked_occurrence", "worker-1")
 	t1 := time.Now().UTC()
 	ownGuardSeedRoute(e4, ix4, "bg1", "", t1)
-	mk := func(ca time.Time) relayMsg { return relayMsg{Card: ix4.ID, At: t1, CardCreatedAt: ca} }
-	failSupervisionIf(t, !e4.s.fleet.cards.StaysWith("bg1", mk(ix4.CreatedAt).stay()), "matching identity should bind")
-	failSupervisionIf(t, e4.s.fleet.cards.StaysWith("bg1", mk(time.Time{}).stay()), "zero identity must fail closed")
-	failSupervisionIf(t, e4.s.fleet.cards.StaysWith("bg1", mk(t1.Add(time.Second)).stay()), "newer CreatedAt must not bind")
+	mk := func(ca time.Time) relay.Message { return relay.Message{Card: ix4.ID, At: t1, CardCreatedAt: ca} }
+	failSupervisionIf(t, !e4.s.fleet.cards.StaysWith("bg1", cardStayOf(mk(ix4.CreatedAt))), "matching identity should bind")
+	failSupervisionIf(t, e4.s.fleet.cards.StaysWith("bg1", cardStayOf(mk(time.Time{}))), "zero identity must fail closed")
+	failSupervisionIf(t, e4.s.fleet.cards.StaysWith("bg1", cardStayOf(mk(t1.Add(time.Second)))), "newer CreatedAt must not bind")
 }
 
 func TestOwnGuardPendingMergeAndProbeCancel(t *testing.T) {
-	old := superviseSignal{Todo: "t", Kind: sigAsk, Key: "k", At: time.Now().Add(-time.Hour)}
-	newer := superviseSignal{Todo: "t", Kind: sigAsk, Key: "k", At: time.Now()}
-	p := map[string]superviseSignal{}
-	mergePendingSignalNewer(p, newer)
-	mergePendingSignalNewer(p, old)
-	failSupervisionIf(t, !p[newer.id()].At.Equal(newer.At), "older signal overwrote newer pending")
+	old := supervisequeue.Signal{Todo: "t", Kind: supervisequeue.SigAsk, Key: "k", At: time.Now().Add(-time.Hour)}
+	newer := supervisequeue.Signal{Todo: "t", Kind: supervisequeue.SigAsk, Key: "k", At: time.Now()}
+	p := map[string]supervisequeue.Signal{}
+	supervisequeue.KeepNewer(p, newer)
+	supervisequeue.KeepNewer(p, old)
+	failSupervisionIf(t, !p[newer.ID()].At.Equal(newer.At), "older signal overwrote newer pending")
 	e := newRouteEnv(t, nil, true)
 	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
 	entered, release := make(chan struct{}, 1), make(chan struct{})
@@ -1358,7 +1309,7 @@ type ownGuardSwapStore struct {
 }
 
 func (w *ownGuardSwapStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey && !w.swapped.Load() {
+	if key == relayStateKey && !w.swapped.Load() {
 		w.swapped.Store(true)
 		now := time.Now().UTC()
 		old, _ := w.s.fleet.cards.View(w.id)
@@ -1390,20 +1341,14 @@ func TestOwnGuardStrandedPendingOrdering(t *testing.T) {
 	st := &writeFailRelayStore{Store: newFleetMem()}
 	e := newRouteEnv(t, st, true)
 	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "mac" })
-	g := superviseSignal{Todo: e.todo.ID, Kind: sigAsk, To: "bg1", Key: "k@0", Machine: "server", Session: "worker-1"}
+	g := supervisequeue.Signal{Todo: e.todo.ID, Kind: supervisequeue.SigAsk, To: "bg1", Key: "k@0", Machine: "server", Session: "worker-1"}
 	b := &e.s.supervise
 	b.mu.Lock()
 	b.init()
-	b.setQueuedLocked("bg1", []superviseSignal{g})
+	b.setQueuedLocked("bg1", []supervisequeue.Signal{g})
 	b.mu.Unlock()
-	head := relayMsg{Tool: superviseTool, At: time.Now().UTC(), Signals: encodeDigestSignals([]superviseSignal{g})}
+	head := relay.Message{Tool: relay.SuperviseTool, At: time.Now().UTC(), Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g})}
 	queueRelayTo(e, "bg1", head)
-	e.s.relays.mu.Lock()
-	if err := e.s.saveRelayLocked(); err != nil {
-		e.s.relays.mu.Unlock()
-		t.Fatal(err)
-	}
-	e.s.relays.mu.Unlock()
 	st.fail.Store(true)
 	e.s.backgroundStranded(context.Background())
 	requireSupervisionEqual(t, len(queuedRelays(e.s, "bg1")), 1, "old queue len=%d want 1 preserved after failed pending write")
@@ -1449,13 +1394,13 @@ func TestUnattendedPermissionReviewerTurnError(t *testing.T) {
 	seedHealthyBackgroundReviewer(t, e, "bg1")
 	done := e.raise(ix)
 	input := cardWakeInput(e.noticeWith("bg1", "interaction_id="+ix.ID))
-	waitFor(t, "permission delivered", func() bool { return relayRouteDelivered(e.s, ix.ID, "bg1") && e.s.queuedFor("bg1") == 0 })
+	waitFor(t, "permission delivered", func() bool { return relayRouteDelivered(e.s, ix.ID, "bg1") && e.s.relays.QueueCount("bg1") == 0 })
 	reviewer := unattendedSess("bg1", proto.StatusWorking)
 	reviewer.TurnError = "API Error: 503"
 	check := func(held bool, items ...proto.Item) {
 		t.Helper()
 		ownerDeliveryHistory(e.f, "bg1", items...)
-		e.s.recoverCardWakes(t.Context(), "server", reviewer)
+		e.s.recoverCardWakes(t.Context(), "server", reviewer, false)
 		e.s.askTick(time.Now())
 		shown := e.lastShown(ix.ID)
 		failIf(t, shown.Delegating != held || !shown.ExpiresAt.Equal(ix.ExpiresAt) || e.pushesOf(ix.ID) != 0, "want held=%v without a push, got %+v", held, shown)

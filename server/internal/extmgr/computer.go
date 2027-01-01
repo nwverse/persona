@@ -7,11 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
@@ -22,6 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 )
 
 const cuaExtensionID = "cua"
@@ -127,20 +127,18 @@ func (h *Manager) keepComputer(m *Machine, c proto.Computer, asked time.Time) bo
 		when = asked
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if when.Before(m.computerAt) {
+		m.mu.Unlock()
 		return false
 	}
 	old := m.computer
 	m.computer, m.computerAt = &c, when
+	m.mu.Unlock()
+	h.skydive().ObserveComputerStatus(m.cfg.ID, old, &c)
 	return old == nil || !sameComputer(*old, c)
 }
 
-// sameComputer: the same apart from when it was checked; the job and the displays by value.
-func sameComputer(a, b proto.Computer) bool {
-	a.Checked, b.Checked = time.Time{}, time.Time{}
-	return reflect.DeepEqual(a, b)
-}
+func sameComputer(a, b proto.Computer) bool { return computerpersona.SameComputer(a, b) } // the same apart from when it was checked; job and displays by value
 
 // computerChanged: the plugin was turned on or off, or its machines changed: ask the Macs again (every one while it is
 func (h *Manager) computerChanged(ctx context.Context) {
@@ -323,19 +321,22 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
-	if name == "computer_run" && computerpersona.RunUnsupported(h.cua().backend()) {
-		return proto.TextResult("persona_native is selected and serves the semantic tree and typed batch DSL, not run_steps/run_script; switch Control Backend to cua or auto", true)
+	if name == "computer_run" && computerpersona.RunUnsupported(h.cua().backend()) && (a.Script != "" || len(a.Steps) == 0) {
+		return proto.TextResult(computerpersona.RunScriptRefusal(), true)
 	}
 	var reads *screenReads      // what this call read of the screen is read once (computer_reads.go)
 	if name == "computer_run" { // a fill's references: computer_secrets.go
 		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
 			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
 		}
-		refs, err := stepSecretRefs(a.Steps)
+		refs, err := computerpersona.StepSecretRefs(a.Steps)
 		if err != nil {
 			return proto.TextResult("Nothing was filled: "+err.Error(), true)
 		}
 		if len(refs) > 0 {
+			if computerpersona.RunUnsupported(h.cua().backend()) {
+				return proto.TextResult(computerpersona.SecretRefusal(), true)
+			}
 			var b struct {
 				Delay int `json:"delay_ms"`
 			}
@@ -346,9 +347,48 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		reads = newScreenReads(h, m)
 		ctx = reads.with(ctx)
 	}
+	var plan *computerpersona.WritePlan
+	native := false
+	if name == "computer_run" && len(a.Steps) > 0 && a.Script == "" {
+		configured := h.cua().backend()
+		decision := h.resolveBackend(m, "batch")
+		if configured == nodeproto.PersonaControlBackend {
+			if decision.FailClosed {
+				return proto.TextResult(decision.Reason, true)
+			}
+			p, err := computerpersona.PlanSteps(m.name(), a.App, a.PID, a.WindowID, a.Steps)
+			if err != nil {
+				return proto.TextResult(err.Error(), true)
+			}
+			if err := computerpersona.ValidateObserve(a.Observe); err != nil {
+				return proto.TextResult(err.Error(), true)
+			}
+			if a.ObserveDiff {
+				return proto.TextResult("observe_diff is Cua Driver only; persona_native observe returns the semantic tree", true)
+			}
+			plan, native = p, true
+		} else if configured == "auto" && decision.Backend == nodeproto.PersonaControlBackend && !decision.FailClosed {
+			p, err := computerpersona.PlanSteps(m.name(), a.App, a.PID, a.WindowID, a.Steps)
+			switch {
+			case err == nil:
+				if err := computerpersona.ValidateObserve(a.Observe); err != nil {
+					return proto.TextResult(err.Error(), true)
+				}
+				if a.ObserveDiff {
+					return proto.TextResult("observe_diff is Cua Driver only; persona_native observe returns the semantic tree", true)
+				}
+				plan, native = p, true
+			case computerpersona.CanFallback(err):
+			default:
+				return proto.TextResult(err.Error(), true)
+			}
+		}
+	}
 	session := cuaConversationLabel(sessionID)
-	lcu := h.callBackend(m, "") == "lcu"
-	if a.PID != 0 || a.WindowID != 0 {
+	lcu := !native && h.callBackend(m, "") == "lcu"
+	// Native pid/window targets are resolved authoritatively by the node control service, which enforces owner
+	// consistency and protected-app checks without requiring Cua Driver.
+	if !native && (a.PID != 0 || a.WindowID != 0) {
 		switch {
 		case lcu:
 			return proto.TextResult("pid and window_id are Cua Driver's: this machine's computer-use backend is LCU; name the app", true)
@@ -391,7 +431,19 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			}
 		}
 	case len(a.Steps) > 0:
-		if lcu {
+		if native {
+			tool = "run_steps"
+			in["steps"] = a.Steps
+			if plan.App() != "" {
+				in["app"] = plan.App()
+			}
+			if plan.PID() != 0 {
+				in["pid"] = plan.PID()
+			}
+			if plan.WindowID() != 0 {
+				in["window_id"] = plan.WindowID()
+			}
+		} else if lcu {
 			code, err := lcuconfirm.StepsJS(a.App, a.Steps)
 			if err != nil {
 				return proto.TextResult(err.Error(), true)
@@ -433,6 +485,11 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		}
 	} else {
 		guard = func(tool string, in map[string]any) protectedapps.Verdict {
+			if native {
+				var v protectedapps.Verdict
+				v, known = h.nativeScreenCheck(ctx, m, session, tool, in)
+				return v
+			}
 			raw, _ := json.Marshal(in)
 			look := h.protectedLook(ctx, m, nil)
 			lastLook = look
@@ -488,8 +545,15 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if !lcu && a.ObserveDiff {
 		callMore = map[string]any{"diff": true}
 	}
-
-	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
+	if native {
+		res, err = computerpersona.RunWriteWithContext(ctx, func(callCtx context.Context, tool string, args map[string]any) (*proto.ComputerResult, error) {
+			var more map[string]any
+			if tool == "batch" {
+				more = callMore
+			}
+			return h.computerNativeCall(callCtx, m, session, sessionID, tool, args, more)
+		}, plan, a.Observe)
+	} else if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
 		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
 			reads.newEpoch() // the step before it ran: the screen may have changed
 			return guard("run_steps", map[string]any{"steps": []json.RawMessage{step}})
@@ -498,13 +562,20 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	} else {
 		res, err = h.computerCallMore(ctx, m, session, sessionID, tool, in, callMore)
 	}
+	var refused *proto.ToolResult
+	if native {
+		refused = computerpersona.Failure(res)
+	}
 	h.logf("[%s] computer_run for %s: %s, %v, %s", m.cfg.ID, convID(sessionID), computerLogWhat(tool, a.Script, a.Steps),
-		time.Since(start).Round(time.Millisecond), map[bool]string{true: "failed", false: "ok"}[err != nil || stopped != ""])
+		time.Since(start).Round(time.Millisecond), map[bool]string{true: "failed", false: "ok"}[err != nil || stopped != "" || refused != nil])
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
 	if stopped != "" {
 		return proto.TextResult(stopped, true)
+	}
+	if refused != nil {
+		return *refused
 	}
 	return computerResult(res)
 }
@@ -546,17 +617,7 @@ func (m *Machine) computerCapable(want string) bool {
 	return true
 }
 func visualCallOptions(diff bool, zoomRegion *proto.ImageRect) map[string]any {
-	if !diff && zoomRegion == nil {
-		return nil
-	}
-	more := make(map[string]any, 2)
-	if diff {
-		more["diff"] = true
-	}
-	if zoomRegion != nil {
-		more["zoom_region"] = zoomRegion
-	}
-	return more
+	return computerpersona.VisualCallOptions(diff, zoomRegion)
 }
 func inspectAmbiguousResult(app string, amb *proto.ComputerInspectAmbiguous) proto.ToolResult {
 	pick := windowPick{
@@ -745,108 +806,127 @@ func (h *Manager) computerCallWith(ctx context.Context, m *Machine, session, con
 	return &res, nil
 }
 
-// computerVisualHint renders a compact visual-delta line, empty when no delta metadata is present.
-func computerVisualHint(r *proto.ComputerResult) string {
-	if r == nil {
-		return ""
+// computerNativeCall runs one persona_native control operation through computer.call with the resolved native
+// backend, keeping the assistant's session/conversation envelope and optional visual-delta params.
+func (h *Manager) computerNativeCall(ctx context.Context, m *Machine, session, conversation, tool string, args, more map[string]any) (*proto.ComputerResult, error) {
+	var res proto.ComputerResult
+	s := h.cua()
+	params := map[string]any{
+		"session": session, "conversation": conversation, "tool": tool, "args": args,
+		"backend": nodeproto.PersonaControlBackend, "keep_awake": s.awake(), "click_sound": s.ClickSound,
 	}
-	if r.Unchanged {
-		return "[visual: unchanged]"
+	for k, v := range more {
+		params[k] = v
 	}
-	if r.DirtyRect != nil {
-		if r.FullWidth > 0 && r.FullHeight > 0 {
-			return fmt.Sprintf("[visual: dirty_rect=(%d,%d,%d,%d) full=%dx%d]",
-				r.DirtyRect.X, r.DirtyRect.Y, r.DirtyRect.Width, r.DirtyRect.Height, r.FullWidth, r.FullHeight)
-		}
-		return fmt.Sprintf("[visual: dirty_rect=(%d,%d,%d,%d)]",
-			r.DirtyRect.X, r.DirtyRect.Y, r.DirtyRect.Width, r.DirtyRect.Height)
+	if err := m.callBuiltin(ctx, "computer.call", params, &res); err != nil {
+		return nil, err
 	}
-	return ""
+	return &res, nil
 }
+
+// computerVisualHint renders a compact visual-delta line, empty when no delta metadata is present.
+func computerVisualHint(r *proto.ComputerResult) string { return computerpersona.ComputerVisualHint(r) }
 
 // appendVisualMeta appends the visual-delta hint/image onto a result (legacy full-screen fallback path).
 func appendVisualMeta(out *proto.ToolResult, r *proto.ComputerResult) {
-	if r == nil {
-		return
-	}
-	if hint := computerVisualHint(r); hint != "" {
-		if len(out.Content) > 0 && out.Content[0].Type == "text" {
-			if out.Content[0].Text == "" {
-				out.Content[0].Text = hint
-			} else {
-				out.Content[0].Text += "\n" + hint
-			}
-		} else {
-			out.Content = append([]proto.Content{{Type: "text", Text: hint}}, out.Content...)
-		}
-	}
-	if !r.Unchanged && r.Image != nil {
-		out.Content = append(out.Content, proto.Content{Type: "image", Data: r.Image.Data, MimeType: r.Image.Mime})
-	}
+	computerpersona.AppendVisualMeta(out, r)
 }
 
 // computerResult is the model-facing tool answer: JSON (cut at computerMost), visual-delta metadata, then image.
 func computerResult(r *proto.ComputerResult) proto.ToolResult {
-	text := r.Text
-	if len(r.Output) > 0 {
-		text = string(r.Output)
-	}
-	if len(text) > computerMost {
-		cut := computerMost
-		for cut > 0 && !utf8.RuneStart(text[cut]) {
-			cut--
-		}
-		text = text[:cut] + fmt.Sprintf("\n… (%d more bytes: narrow it with query)", len(text)-cut)
-	}
-	out := proto.TextResult(text, false)
-	appendVisualMeta(&out, r)
-	return out
+	return computerpersona.ComputerResult(r, computerMost)
 }
 
 // computerSummary is the confirmation-card line: Mac, script first line or step actions (run_script/js).
 func computerSummary(l i18n.Lang, machine, tool, script string, steps json.RawMessage) string {
-	if script != "" {
-
-		line, _, _ := strings.Cut(strings.TrimSpace(script), "\n")
-		return i18n.T(l, "hub-computer.confirm_script", i18n.Args{"machine": machine, "line": line})
-	}
-	return i18n.T(l, "hub-computer.confirm_steps", i18n.Args{"machine": machine,
-		"steps": strings.Join(stepActions(steps), i18n.T(l, "hub-computer.list_sep"))})
+	return computerpersona.ComputerSummary(l, machine, tool, script, steps)
 }
 
 // computerLogWhat is the log's account of a run: the kind and the actions, never what is typed or clicked.
 func computerLogWhat(tool, script string, steps json.RawMessage) string {
-	if script != "" {
-		return fmt.Sprintf("run_script (%d bytes)", len(script))
-	}
-	return "run_steps [" + strings.Join(stepActions(steps), " ") + "]"
+	return computerpersona.ComputerLogWhat(tool, script, steps)
 }
 
 // stepActions are the tools of run_steps' steps: {"tool": "click", …} or {"click": {…}}; a check alone is "check".
-func stepActions(steps json.RawMessage) []string {
-	var list []map[string]json.RawMessage
-	_ = json.Unmarshal(steps, &list)
-	out := make([]string, 0, len(list))
-	for _, s := range list {
-		var tool string
-		if raw, ok := s["tool"]; ok {
-			_ = json.Unmarshal(raw, &tool)
-		}
-		for k := range s {
-			if tool == "" && k != "args" && k != "wait_for" && k != "expect" && k != "tool" {
-				tool = k
-			}
-		}
-		if tool == "" {
-			tool = "check"
-		}
-		out = append(out, tool)
-	}
-	return out
-}
+func stepActions(steps json.RawMessage) []string { return computerpersona.StepActions(steps) }
 
 // jsString is s as a JavaScript string literal.
-func jsString(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
+func jsString(s string) string { return computerpersona.JSString(s) }
+
+// skydive is the manager's Skydive control plane, created once on first use.
+func (h *Manager) skydive() *controlplane.Service {
+	h.skydiveOnce.Do(func() { h.skydiveSvc = controlplane.NewService(skydiveManagerHost{h}) })
+	return h.skydiveSvc
+}
+
+type skydiveManagerHost struct{ h *Manager }
+
+func (s skydiveManagerHost) ResolveMachine(machine string) (string, bool) {
+	m := s.machine(machine)
+	if m == nil {
+		return "", false
+	}
+	return m.cfg.ID, true
+}
+
+func (s skydiveManagerHost) SkydiveCapable(machine string) bool {
+	m := s.machine(machine)
+	return m != nil && s.h.skydiveCapableMachine(m)
+}
+
+func (s skydiveManagerHost) machine(machine string) *Machine {
+	if m := s.h.localMachine(machine); m != nil {
+		return m
+	}
+	return s.h.machineByName(machine)
+}
+
+func (s skydiveManagerHost) Facts(machine string) (bool, string) {
+	m := s.machine(machine)
+	if m == nil {
+		return false, "unknown machine"
+	}
+	c := s.h.computerOf(m)
+	if c == nil || !c.Enabled {
+		return false, "computer use is not enabled on this machine"
+	}
+	if !m.isOnline() {
+		return false, "machine is offline"
+	}
+	if !s.h.skydiveCapableMachine(m) {
+		return false, "node does not advertise persona_skydive_v1 with the persona control capabilities"
+	}
+	return true, ""
+}
+
+func (s skydiveManagerHost) Backend(machine string) (string, bool, string) {
+	m := s.machine(machine)
+	if m == nil {
+		return "", true, "unknown machine"
+	}
+	d := s.h.resolveBackend(m, "batch")
+	return d.Backend, d.FailClosed, d.Reason
+}
+
+func (s skydiveManagerHost) Batch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error) {
+	m := s.machine(machine)
+	if m == nil {
+		return nil, &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
+	}
+	args := map[string]any{"batch": batch}
+	if app != "" {
+		args["app"] = app
+	}
+	res, err := s.h.computerCall(ctx, m, session, conversation, "batch", args)
+	if err != nil {
+		return nil, err
+	}
+	return res.Output, nil
+}
+
+func (h *Manager) skydiveCapableMachine(m *Machine) bool {
+	return m.computerCapable(nodeproto.PersonaSkydiveV1) &&
+		m.computerCapable(nodeproto.PersonaControlV1) &&
+		m.computerCapable(nodeproto.PersonaHIDArbiterV1) &&
+		m.computerCapable(nodeproto.PersonaBatchV1)
 }

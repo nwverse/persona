@@ -806,13 +806,7 @@ func waitForWaiters[T any](t *testing.T, cache *taskMetaCache[T], key string, wa
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		cache.mu.Lock()
-		f := cache.inFlight[key]
-		n := 0
-		if f != nil {
-			n = f.waiters
-		}
-		cache.mu.Unlock()
+		n := cache.Waiters(key)
 		if n >= want {
 			return
 		}

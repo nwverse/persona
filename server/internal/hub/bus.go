@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/memtrim"
@@ -119,7 +120,9 @@ var errBusOffline = errors.New("not connected to the bus")
 var errBusDropped = fmt.Errorf("dropped while the call was out: %w", errBusOffline)
 
 type busState struct {
-	audience               socketAudience // app-side recipients, guarded by Hub.mu
+	installCodesOnce       sync.Once
+	installCodes           federation.InstallCodes // manager install-code owner and its log throttle
+	audience               socketAudience          // app-side recipients, guarded by Hub.mu
 	mu                     sync.Mutex
 	live                   map[*busConn]struct{} // every open connection, handshake or not
 	current                map[string]*busConn   // the roster: identity id -> the connection whose handshake went through last
@@ -139,7 +142,6 @@ type busState struct {
 	// A failed lookup backs off new dials until storeDown (UnixNano).
 	storeErrLog     everyMinute
 	storeDown       atomic.Int64
-	voidErrLog      everyMinute
 	broadcastGapLog everyMinute
 	// onBroadcastDeliver is an optional test hook invoked in drainBroadcasts before each delivery.
 	onBroadcastDeliver func()
@@ -206,7 +208,7 @@ type busConn struct {
 	replaced bool // a newer connection of the identity took over
 	ended    bool
 	// The two reported views expire with the connection.
-	inboxNeedsYou inboxCounts
+	inboxNeedsYou federation.InboxCounts
 	countsView    json.RawMessage
 
 	// roster is the managers event on its way to it (sendRoster): the newest list, its number and the one sent last.
@@ -272,7 +274,7 @@ func (h *Hub) busCaller(w http.ResponseWriter, r *http.Request, roles ...string)
 		h.securityError(w, r, http.StatusForbidden, "tls_required", 0)
 		return db.BusIdentity{}, false
 	}
-	if public && h.authRateLimited(w, r, false) {
+	if public && h.failureBudget().RateLimited(w, r, false) {
 		return db.BusIdentity{}, false
 	}
 	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -550,7 +552,7 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 				"does not open; update it", c.ident.ID, assistantwire.CapabilityConfigOwn)
 		}
 	}
-	devices := h.devicesHelloForConn(c.ident.ID, c, helloPending)
+	devices := h.reg().DevicesHelloForConn(c.ident.ID, c, helloPending)
 	helloPending = false
 	reply := busHelloReply{Name: c.ident.Name, Role: c.ident.Role, Managers: h.busManagers(ctx), Probation: probation, Hello: h.assistantHelloFor(ctx, c.ident.ID),
 		BusEpochHello:      assistantwire.BusEpochHello{BusEpoch: c.busEpoch.Load()},
@@ -645,7 +647,7 @@ func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (o
 	} else if c.ident.Role == bus.RoleManager {
 		p.tasksKernel = slices.Contains(p.Capabilities, assistantwire.CapabilityTaskKernelReady)
 		// Bind reports and disconnects to the accepted epoch before exposing the new connection.
-		h.beginDeviceConnection(c.ident.ID, epoch)
+		h.reg().BeginDeviceConnection(c.ident.ID, epoch)
 	}
 	putEntry(&h.bus.current, c.ident.ID, c)
 	h.bus.moduleHold.Clear(c.ident.ID)
@@ -849,14 +851,14 @@ func (h *Hub) dropProbationConn(id, reason string) {
 		prob.probation.Store(false)
 	}
 	cur := h.bus.current[id]
-	generation := h.deviceGeneration(id)
+	generation := h.reg().DeviceGeneration(id)
 	h.bus.mu.Unlock()
 	if prob != nil {
 		prob.close(websocket.StatusNormalClosure, reason)
 	}
 	if reason == "handover hold timed out" && cur == nil {
 		go func() {
-			h.devicesGone(id, generation)
+			h.reg().DevicesGone(id, generation, h)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			h.busSeen(ctx, id, nil)
@@ -1004,7 +1006,7 @@ func (h *Hub) busEnded(c *busConn) {
 	c.ended = true
 	current := h.bus.current[c.ident.ID] == c
 	if current && c.ident.Role != bus.RoleComponent {
-		h.extLost.lost(c.ident.ID, time.Now()) // as it goes off the bus: its extensions may still call (extensions_proof.go)
+		h.extProofs.Lost(c.ident.ID, time.Now()) // as it goes off the bus: its extensions may still call (extensions_proof.go)
 	}
 	if current {
 		delete(h.bus.current, c.ident.ID)
@@ -1027,7 +1029,7 @@ func (h *Hub) busEnded(c *busConn) {
 		h.dropLeftManager(c.ident.ID)
 	}
 	h.forgetDevicesSentConn(c)
-	h.retireRelays(c.ident.ID, c) // its idle relay streams (extensions_relays.go)
+	h.ext.relays.Retire(c.ident.ID, c) // its idle relay streams (extensions_relays.go)
 	if current {
 		h.busSlog().Info("bus: disconnected", slog.String("event", "disconnected"), slog.String("manager", c.ident.ID))
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1042,7 +1044,7 @@ func (h *Hub) busEnded(c *busConn) {
 		}
 		h.countsViewEnded(c) // the apps hear that its view stopped (counts_view.go); they keep the one they have
 		if c.ident.Role == bus.RoleManager {
-			go h.devicesGone(c.ident.ID, c.busEpoch.Load()) // its machines (devices_reports.go)
+			go h.reg().DevicesGone(c.ident.ID, c.busEpoch.Load(), h) // its machines (devices_reports.go)
 		}
 		h.busSeen(ctx, c.ident.ID, nil)
 		h.busRosterChanged(ctx, nil)
@@ -1201,7 +1203,7 @@ func (h *Hub) callBusAsIsDetail(ctx context.Context, id, method string, params, 
 		ctx = rpc.WithAfterDispatched(ctx, release)
 	}
 	// A handover wait can outlive the machine assignment used for send preparation.
-	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == devicewire.MethodCall && h.machineOwner(route.machine) != route.owner {
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == devicewire.MethodCall && h.reg().MachineOwner(route.machine) != route.owner {
 		return rpc.NotSent(h.sendOwnerChanged(ctx))
 	}
 	c := h.busConnOf(id)
@@ -1255,7 +1257,7 @@ func (h *Hub) busHangUp(id string, code websocket.StatusCode, reason string) {
 		if c.ident.ID == id {
 			c.replaced, cut = true, append(cut, c)
 			if h.bus.current[id] == c && c.ident.Role != bus.RoleComponent {
-				h.extLost.lost(id, time.Now())
+				h.extProofs.Lost(id, time.Now())
 			}
 		}
 	}
@@ -1344,9 +1346,9 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	h.clearModuleHold(id, true)
-	h.todoAnswers.forgetManager(id)
+	h.listReads.ForgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
-	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)
+	h.extProofs.Forget(id) // not in the roster any more, from now on (extensions_proof.go)
 	h.releaseComponentPrefixes(id)
 	h.busHangUp(id, bus.CloseRevoked, "its token was revoked")
 	return ok, nil

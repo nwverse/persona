@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,101 +39,11 @@ import (
 // The clock: a brief past max(expect_minutes × 3, a day) since it was handed out (or since its latest scope change)
 // with no end raises one overdue signal to its supervisor, recorded in the log; a scope change starts the clock again.
 
-// sigOverdue: the task's brief passed its clock with no end (briefClock).
-const sigOverdue = "overdue"
-
-// sigEstimateDue: an explicit expect_minutes checkpoint reached 1x, or an automatic (learned / system_default)
-// estimate reached its bounded high-floor overrun checkpoint (briefClock, briefs.TaskBrief.EstimateCheckpointAt).
-const sigEstimateDue = "estimate_due"
-
 const (
 	briefCompletionReport = "report_to_supervisor"
 	briefCompletionReview = "task_review"
 	briefCompletionJudge  = "judge"
 )
-
-// scopeRisk are the risky words text adds that were not part of the work as known: the words of a step only the owner
-// decides (ownerOnlyWords) that text names to be done (not after a negation) and known does not, and the supervisor's
-// own steps (the rest of cardpolicy.RiskyWords) that known holds off (names only after a negation).
-func scopeRisk(text, known string) []string {
-	text, known = strings.ToLower(text), strings.ToLower(known)
-	var out []string
-	for _, w := range riskyWordsIn(text) {
-		if !mentionedToDo(text, w) || mentionedToDo(known, w) {
-			continue
-		}
-		// A step that is the supervisor's (merge, deploy…) is added freely, unless the owner's words on record hold it
-		// off ("do not merge; stop at a PR"): that is their decision, and only they change it.
-		if !slices.Contains(ownerOnlyWords, w) && !strings.Contains(known, w) {
-			continue
-		}
-		out = append(out, w)
-	}
-	return out
-}
-
-// addedDeliverySteps lets scopeRisk see new merge or deploy obligations even if the change summary names only a mode.
-func addedDeliverySteps(floor string, before, after assistantwire.CompletionMode) string {
-	if after == "" {
-		return ""
-	}
-	next := taskapp.EffectiveDeliveryGate(floor, after)
-	previous := taskapp.EffectiveDeliveryGate(floor, before)
-	var steps string
-	if previous == deliveryGateOff && next != deliveryGateOff {
-		steps += "\nmerge 合并 合入" // i18n-ignore: input for scopeRisk
-	}
-	if next == deliveryGateLive && previous != deliveryGateLive {
-		steps += "\ndeploy 部署 上线" // i18n-ignore: input for scopeRisk
-	}
-	return steps
-}
-
-// ownerOnlyWords are the risky words (cardpolicy.RiskyWords) naming a step only the owner decides: speaking for them to other people (3), spending their money (4), deleting
-// what is theirs (5). Merging, pushing, releasing and deploying work the owner ordered belong to the supervisor: a
-// deploy with a backup and an automatic rollback is reversible, so it is not the owner's, and a task's scope may add
-// it without asking anyone.
-var ownerOnlyWords = []string{"发消息", "回复", "评论", "comment", "send", "发送", "提审", "删除", "delete", "购买", "付费", "续费", "充值"} // i18n-ignore: matched
-
-// ownerOnRecord is what the owner already said that bears on task t, for scopeRisk's known text: the decisions the
-// owner made on it and its continuation ancestors (by hand, on a card, in its thread; not an agent's, not one pulled
-// out of a reply) and the standing authorizations they granted (their actions and words). What is on record is not
-// asked again, and the owner is never asked to register it once more.
-func (s *Service) ownerOnRecord(ctx context.Context, t Todo) string {
-	var b strings.Builder
-	if st := s.todoDB(); st != nil {
-		for _, id := range s.tbriefs.ContinuationTodos(t.ID) {
-			rows, err := st.ListTodoDecisions(ctx, id, false)
-			if err != nil {
-				continue
-			}
-			for _, r := range rows {
-				switch r.Source {
-				case db.DecisionManual, db.DecisionCard, db.DecisionThread:
-					b.WriteString("\n" + r.Question + "\n" + r.Choice)
-				}
-			}
-		}
-	}
-	if all, err := standing.Read(ctx, s); err == nil {
-		for _, a := range all.Authorizations {
-			b.WriteString("\n" + strings.Join(a.Actions, " ") + "\n" + a.Quote)
-		}
-	}
-	return b.String()
-}
-
-// ownerStepRoute is where conversation by takes a step only the owner may allow: a direction lead hands it to the main
-// conversation (which batches what the owner must decide), never to the owner directly; the main conversation asks
-// the owner, with what they said before, what is new and its recommendation.
-func (s *Service) ownerStepRoute(ctx context.Context, by string) string {
-	if s.isMain(ctx, by) {
-		return "Ask the owner (ask_user, or task_review needs_user), with what they said before, what is new and what you " +
-			"recommend, and call task_scope again in the turn their answer starts"
-	}
-	return "Hand it to the main conversation (conversation_send, or task_review needs_user) with the owner's words, what is " +
-		"new and what you recommend; do not ask the owner yourself"
-}
 
 // taskScopeTitleMax bounds an optional title update through task_scope (aligned with inboxTodoTitleMax).
 const taskScopeTitleMax = inboxTodoTitleMax
@@ -160,16 +70,15 @@ func cleanScopeTitle(raw string) (string, error) {
 // scopeChange changes the fields it supplies. Approval is the owner's message that started the turn making the change.
 type scopeChange struct {
 	briefs.TaskContract
-	By, Change, Why       string
-	Title                 string
-	DoneWhen              []string
-	Expect                int
-	Approval              *briefs.BriefRequest
-	DecisionID            string
-	executionSummary      *string
-	preservePendingAnchor bool   // anchor legacy pending_review tasks with PendingSince==nil to their prior UpdatedAt (#12648)
-	eventID               string // in-memory identity of an aborted continuation's own event
-	afterCommit           func() // test synchronization after the brief commit and before ledger propagation; nil in production
+	By, Change, Why  string
+	Title            string
+	DoneWhen         []string
+	Expect           int
+	Approval         *briefs.BriefRequest
+	DecisionID       string
+	executionSummary *string
+	eventID          string // in-memory identity of an aborted continuation's own event
+	afterCommit      func() // test synchronization after the brief commit and before ledger propagation; nil in production
 }
 
 // errScopeNothing: the change changes nothing (the same criteria and time, no words).
@@ -268,28 +177,10 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 			skip = true
 			return briefs.BriefEvent{}, false, nil
 		}
-		known := strings.Join(append(append([]string{current.Goal, t.Title, current.Handover}, current.DoneWhen...), current.Criteria...), "\n")
-		if current.Request != nil {
-			known += "\n" + current.Request.Text
-		}
-		known += s.ownerOnRecord(ctx, t)
 		kind := briefs.EventScope
-		var risk []string
 		if expect > 0 && c.DoneWhen == nil && !contractChanged && !titleChanged {
 			// Estimate explanations are audit data and never extend the authorized work.
 			kind = briefs.EventEstimate
-		} else {
-			steps := addedDeliverySteps(floor, current.CompletionModeNow, contract.CompletionMode)
-			riskText := c.Change + "\n" + strings.Join(added, "\n") + steps
-			if titleChanged {
-				riskText += "\n" + titleTo
-			}
-			risk = scopeRisk(riskText, known)
-		}
-		if words := risk; len(words) > 0 && c.Approval == nil {
-			return briefs.BriefEvent{}, false, fmt.Errorf("this change adds a step only the owner may allow (%s: speaking for them to others, "+
-				"spending their money or deleting what is theirs), and neither the brief, the owner's request nor their recorded "+
-				"decisions and standing authorizations say it: it was not applied. %s", strings.Join(words, ", "), s.ownerStepRoute(ctx, c.By))
 		}
 		scopes := current.ScopeCount()
 		scopeLimit := briefs.LogMax
@@ -320,9 +211,6 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 			if ev.DoneWhen == nil {
 				ev.DoneWhen = []string{}
 			}
-		}
-		if len(risk) > 0 {
-			ev.Approval = c.Approval
 		}
 		return ev, true, nil
 	}
@@ -364,12 +252,6 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 				continue
 			}
 			if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-				if c.preservePendingAnchor && v.State == todobook.ReviewPending && v.PendingSince == nil && !v.UpdatedAt.IsZero() {
-					// Anchor legacy pending_review ledgers before updateSupervision refreshes UpdatedAt so
-					// a done_when-only exemption cannot reset the 10-minute #12648 settle clock.
-					prior := v.UpdatedAt
-					v.PendingSince = &prior
-				}
 				v.DoneWhen, v.ExpectMinutes = slices.Clone(briefNow.Criteria), briefNow.ExpectNow
 				if criteriaChanged {
 					v.RecordAssignments(o.Agents, ev.At)
@@ -487,28 +369,9 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if supervisor != self && !s.governsSpaceTask(ctx, self, t) && !(s.isMain(ctx, self) && !s.supervisionRoleOf(ctx, supervisor).IsLeader()) && !s.backgroundSupervises(ctx, self, t) {
 		return "", fmt.Errorf("task %s is supervised by another conversation: only its supervisor changes its scope", t.ID)
 	}
-	// A card-less owner wait must not be pushed further out by an estimate extension or scope change (#12648); the
-	// refusal happens before the brief is written. Only a done_when-only update on a task blocked by stale or pending
-	// investigation findings is exempted, and estimate_due / expect_minutes remains strictly immutable.
 	var nextDoneWhen []string
 	if a.DoneWhen != nil {
 		nextDoneWhen = cleanDoneWhen(*a.DoneWhen)
-	}
-	var currentCriteria []string
-	if curBrief, ok := s.tbriefs.OfTodo(s, t.ID); ok {
-		currentCriteria = curBrief.Criteria
-	} else if t.Supervision != nil {
-		currentCriteria = t.Supervision.DoneWhen
-	}
-	guardReq := taskScopeGuardRequest{
-		hasDoneWhen:        a.DoneWhen != nil && len(nextDoneWhen) > 0,
-		doneWhenChanged:    a.DoneWhen != nil && len(nextDoneWhen) > 0 && criteriaSetDiffers(currentCriteria, nextDoneWhen),
-		changesEstimate:    a.ExpectMinutes != 0 || jsonHasKey(args, "expect_minutes") || jsonHasKey(args, "estimate_due"),
-		changesOtherFields: a.WorkMode != nil || a.CompletionMode != nil || strings.TrimSpace(a.InboxItem) != "" || nextTitle != "",
-	}
-	findingsExempt, err := s.cardlessOwnerWaitGuard(ctx, t, guardReq)
-	if err != nil {
-		return "", err
 	}
 	source := PlanTask{InboxItem: a.InboxItem}
 	if err := s.planExistingTaskInbox(ctx, machine, self, &source, t); err != nil {
@@ -516,15 +379,14 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	}
 	var executionSummary string
 	c := scopeChange{
-		executionSummary:      &executionSummary,
-		TaskContract:          contract,
-		By:                    self,
-		Change:                a.Change,
-		Why:                   a.Why,
-		Title:                 nextTitle,
-		Expect:                a.ExpectMinutes,
-		DecisionID:            strings.TrimSpace(a.DecisionID),
-		preservePendingAnchor: findingsExempt,
+		executionSummary: &executionSummary,
+		TaskContract:     contract,
+		By:               self,
+		Change:           a.Change,
+		Why:              a.Why,
+		Title:            nextTitle,
+		Expect:           a.ExpectMinutes,
+		DecisionID:       strings.TrimSpace(a.DecisionID),
 	}
 	if a.DoneWhen != nil {
 		c.DoneWhen = nextDoneWhen
@@ -553,12 +415,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 			return "", fmt.Errorf("scope updated on task %s, but its Inbox link was not saved: %w", t.ID, err)
 		}
 	}
-	// On the findingsExempt path Expect is strictly 0, so applyScope leaves EstimateClockAt,
-	// EstimateDueAt, EstimateDueToldAt, and ExpectNow untouched; skipping clearOverdue also
-	// preserves any pending estimate_due/overdue signals instead of snoozing them.
-	if !findingsExempt {
-		s.clearOverdue(t.ID)
-	}
+	s.clearOverdue(t.ID)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Logged on task %s's brief (the owner sees it in the next digest). Scope revision: %s. "+
 		"Original brief goal: %q. Original criteria: %s. Effective criteria: %s. Dropped criteria: ",
@@ -573,12 +430,8 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if len(dropped) == 0 {
 		b.WriteString("none")
 	}
-	if findingsExempt {
-		fmt.Fprintf(&b, ". expect_minutes %d (unchanged; estimate_due preserved while pending_review investigation findings are resolved).", brief.ExpectNow)
-	} else {
-		fmt.Fprintf(&b, ". expect_minutes %d; the clock restarts and runs to %s.", brief.ExpectNow,
-			brief.DueAt.In(s.location(ctx)).Format("2006-01-02 15:04"))
-	}
+	fmt.Fprintf(&b, ". expect_minutes %d; the clock restarts and runs to %s.", brief.ExpectNow,
+		brief.DueAt.In(s.location(ctx)).Format("2006-01-02 15:04"))
 	if contract.WorkMode != "" {
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
 	}
@@ -674,14 +527,14 @@ func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) 
 		return
 	}
 	if key, minutes, due := brief.EstimateDueAtNow(now); due && s.estimateDueCurrent(t, brief, key, false) {
-		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: minutes}, now)
+		s.signalAgain(ctx, supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigEstimateDue, Key: key, At: now, Minutes: minutes}, now)
 	}
 }
 
 // estimateDueTold persists accepted delivery for every supervisor route (conversation, direct leader, resumed leader).
-func (s *Service) estimateDueTold(ctx context.Context, list []superviseSignal) {
+func (s *Service) estimateDueTold(ctx context.Context, list []supervisequeue.Signal) {
 	for _, g := range list {
-		if g.Kind != sigEstimateDue {
+		if g.Kind != supervisequeue.SigEstimateDue {
 			continue
 		}
 		brief, ok := s.tbriefs.OfTodo(s, g.Todo)
@@ -707,7 +560,7 @@ func (s *Service) clearEstimateDue(todoID string) {
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
-	delete(b.pending, todoID+"|"+sigEstimateDue)
+	delete(b.pending, todoID+"|"+supervisequeue.SigEstimateDue)
 	b.mu.Unlock()
 }
 
@@ -716,8 +569,8 @@ func (s *Service) clearOverdue(todoID string) {
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
-	delete(b.pending, todoID+"|"+sigOverdue)
-	s.forgetSupervisePending(todoID + "|" + sigOverdue)
+	delete(b.pending, todoID+"|"+supervisequeue.SigOverdue)
+	s.forgetSupervisePending(todoID + "|" + supervisequeue.SigOverdue)
 	b.mu.Unlock()
 	s.clearEstimateDue(todoID)
 }
@@ -751,7 +604,7 @@ func (s *Service) briefClock(ctx context.Context, t Todo, now time.Time) {
 		return
 	}
 	s.todosChanged(ctx)
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigOverdue, Key: brief.ID + "@" + clock.UTC().Format(time.RFC3339),
+	s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigOverdue, Key: brief.ID + "@" + clock.UTC().Format(time.RFC3339),
 		Minutes: int(now.Sub(clock).Minutes()), At: now})
 }
 

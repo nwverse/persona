@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -39,22 +41,22 @@ func TestSupervisorFollowUpDecisionQuestionAfterReplyNotice(t *testing.T) {
 			s, _ := newQuietService(t)
 			s.stopSuperviseTimers()
 			// A delivered reply notice is not a task review or an answer to the worker's decision request.
-			reply := superviseSignal{Todo: todo.ID, Kind: sigAgentSendReplies, To: "parent", Key: "reply-notice"}
-			if out, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{{ID: todo.ID, Kind: reply.Kind}}, []superviseSignal{reply}, fixture.ReplyNoticeAt); err != nil || len(out) != 1 {
+			reply := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigAgentSendReplies, To: "parent", Key: "reply-notice"}
+			if out, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{{ID: todo.ID, Kind: reply.Kind}}, []supervisequeue.Signal{reply}, fixture.ReplyNoticeAt); err != nil || len(out) != 1 {
 				t.Fatalf("reply notice: %d, %v", len(out), err)
 			}
 			before := fixture.StoppedAt.Add(15*time.Minute - time.Nanosecond)
 			for _, g := range watchSignals(todo, []proto.Session{worker}, before) {
-				if g.supervisorFollowUp() {
+				if g.SupervisorFollowUp() {
 					t.Fatal("decision question woke before fifteen quiet minutes")
 				}
 			}
 			signals := watchSignals(todo, []proto.Session{worker}, fixture.CheckAt)
-			if len(signals) != 1 || !signals[0].supervisorFollowUp() || signals[0].Session != worker.SessionID {
+			if len(signals) != 1 || !signals[0].SupervisorFollowUp() || signals[0].Session != worker.SessionID {
 				t.Fatalf("unanswered decision lost after reply notice: %+v", signals)
 			}
 			g := signals[0]
-			if !g.immediate() || supervisionTriageEligible(g) || turnSignalKind(g) || defaultRelayTimings().routineSupervisionSuppressed(todo, g, fixture.CheckAt) {
+			if !relay.SignalClass(g).AtOnce() || supervisionTriageEligible(g) || g.TurnSignalKind() || routineSupervisionSuppressed(relay.New(relay.Hosts{}, nil, nil, nil).Timings(), todo, g, fixture.CheckAt) {
 				t.Fatal("decision question was delayed, triaged, judged, or muted")
 			}
 			if out, _, _, err := s.reserveSupervision(t.Context(), []prompts.SuperviseEntry{{ID: todo.ID, Kind: g.Kind, AgentID: g.Session, Last: worker.LastText}}, signals, fixture.CheckAt); err != nil || len(out) != 1 {
@@ -85,7 +87,7 @@ func TestSupervisorFollowUpWorkersAndAssignmentsAreIndependent(t *testing.T) {
 		t.Fatalf("first worker hid another overdue worker or woke a fresh assignment: %+v", signals)
 	}
 	st := &memStore{}
-	reserve := func(s *Service, gs []superviseSignal, at time.Time) []superviseSignal {
+	reserve := func(s *Service, gs []supervisequeue.Signal, at time.Time) []supervisequeue.Signal {
 		t.Helper()
 		if err := s.ensureTodosLoaded(t.Context()); err != nil {
 			t.Fatal(err)
@@ -98,7 +100,7 @@ func TestSupervisorFollowUpWorkersAndAssignmentsAreIndependent(t *testing.T) {
 		for i, g := range gs {
 			entries[i] = prompts.SuperviseEntry{ID: todo.ID, Kind: g.Kind, AgentID: g.Session, Last: "Waiting for the supervisor to decide."}
 			key, _ := digestFingerprint(entries[i], g)
-			rendered[[2]string{g.id(), g.Key}] = key
+			rendered[[2]string{g.ID(), g.Key}] = key
 		}
 		_, kept, _, err := s.reserveSupervision(t.Context(), entries, gs, at)
 		if err != nil {
@@ -141,7 +143,7 @@ func TestSupervisorFollowUpDoesNotTreatCompletedDecisionAsARequest(t *testing.T)
 		todo := Todo{ID: "todo_completed_decision", Supervision: v}
 		worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, UpdatedAt: now.Add(-time.Hour), LastText: text}
 		for _, g := range watchSignals(todo, []proto.Session{worker}, now) {
-			if g.supervisorFollowUp() {
+			if g.SupervisorFollowUp() {
 				t.Fatalf("completed decision mistaken for outstanding approval: %s", text)
 			}
 		}
@@ -165,13 +167,13 @@ func TestSupervisorFollowUpSurvivesUserCheckAndRestart(t *testing.T) {
 				}
 			}
 			signals := watchSignals(todo, []proto.Session{worker}, now)
-			if len(signals) != 1 || signals[0].Kind != sigIdle {
+			if len(signals) != 1 || signals[0].Kind != supervisequeue.SigIdle {
 				t.Fatalf("missing decision wake: %+v", signals)
 			}
-			if supervisionTriageEligible(signals[0]) || !signals[0].immediate() || turnSignalKind(signals[0]) {
+			if supervisionTriageEligible(signals[0]) || !relay.SignalClass(signals[0]).AtOnce() || signals[0].TurnSignalKind() {
 				t.Fatal("decision backstop treated as routine or a judged turn")
 			}
-			if defaultRelayTimings().routineSupervisionSuppressed(todo, signals[0], now) {
+			if routineSupervisionSuppressed(relay.New(relay.Hosts{}, nil, nil, nil).Timings(), todo, signals[0], now) {
 				t.Fatal("follow-up wake muted")
 			}
 			if todo.Supervision.State != state {
@@ -221,7 +223,7 @@ func TestFreshUserCheckJudgmentStillWakesSupervisor(t *testing.T) {
 	s.stopSuperviseTimers()
 	work := time.Now().Add(time.Second)
 	s.applyTaskDone(t.Context(), todo, work, true, turns.TaskDoneCheck{Verdict: verdictWaiting, Reason: "Awaiting supervisor decision"}, nil)
-	if g, ok := pendingSuperviseSignal(s, todo.ID, sigIdle); !ok || defaultRelayTimings().routineSupervisionSuppressed(todo, g, work) {
+	if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle); !ok || routineSupervisionSuppressed(relay.New(relay.Hosts{}, nil, nil, nil).Timings(), todo, g, work) {
 		t.Fatalf("fresh work lost: %+v, %v", g, ok)
 	}
 	if cur := todoNow(s, todo.ID); cur.Supervision.State != todobook.ReviewUserCheck || cur.DoneAt != nil {
@@ -285,7 +287,7 @@ func TestAgentSendWithoutTaskWakesDuringUserCheck(t *testing.T) {
 	row.UpdatedAt = time.Now().Add(time.Second)
 	s.applyReplyWakes(nil, s.tasks.replyWaits.Observe(a.MachineID, row, row.UpdatedAt, s.logf))
 	wake := expectAgentSendWake(t, s, "conv1", todo.ID)
-	if defaultRelayTimings().routineSupervisionSuppressed(todo, wake, row.UpdatedAt) {
+	if routineSupervisionSuppressed(relay.New(relay.Hosts{}, nil, nil, nil).Timings(), todo, wake, row.UpdatedAt) {
 		t.Fatal("fresh reply muted by user_check")
 	}
 	current := todoNow(s, todo.ID)
@@ -302,7 +304,7 @@ func TestSupervisorWaitWithoutPriorReportOrFollowUp(t *testing.T) {
 	todo := Todo{ID: "todo_initial", Supervision: &Supervision{Supervisor: "parent"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "worker", LinkedAt: now.Add(-time.Hour)}}}
 	worker := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusDone, UpdatedAt: now.Add(-16 * time.Minute), LastText: "Awaiting your approval before changing anything."}
 	signals := watchSignals(todo, []proto.Session{worker}, now)
-	if len(signals) != 1 || !signals[0].supervisorFollowUp() {
+	if len(signals) != 1 || !signals[0].SupervisorFollowUp() {
 		t.Fatalf("initial stopped worker lost: %+v", signals)
 	}
 }

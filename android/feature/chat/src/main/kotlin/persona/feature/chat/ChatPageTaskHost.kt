@@ -93,8 +93,9 @@ internal fun rememberChatPageTaskHost(
     val manager = session?.manager
     val backgroundRecords = assistantPresentation.background
     val feedback = persona.core.designsystem.LocalAppFeedback.current
+    val archived by (tasks?.archivedAgents ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptySet()) }).collectAsStateWithLifecycle()
     val taskHost = remember(
-        tasks, key, namespace, hostSessions, hostMachines, machineDisplayNames, hostPending,
+        tasks, key, namespace, archived, hostSessions, hostMachines, machineDisplayNames, hostPending,
         manager, backgroundRecords, hasOpenSetup, hasOpenTerminal, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
         chrome.collaborationRolesEnabled, currentOnAskDecisionInChat,
     ) {
@@ -139,6 +140,7 @@ internal fun rememberChatPageTaskHost(
                 collaborationRolesEnabled = chrome.collaborationRolesEnabled,
                 onOpenTerminal = if (hasOpenTerminal) { k: SessionKey -> currentOnOpenTerminal?.invoke(GroupKeys.key(k, namespace)) } else null,
                 onAskDecisionInChat = currentOnAskDecisionInChat,
+                archived = archived,
             )
         }
     }

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -97,11 +99,9 @@ func TestReportingReportSourceUsesOwnerLanguage(t *testing.T) {
 			if res := s.agentTool(context.Background(), "box", "s1", "report_to_supervisor", report); res.IsError {
 				t.Fatalf("report: %+v", res)
 			}
-			queued := func() []relayMsg {
-				b := &s.relays
-				b.mu.Lock()
-				defer b.mu.Unlock()
-				return append([]relayMsg(nil), queueIn(b.st.Queue, "lark1")...)
+			queued := func() []relay.Message {
+				rs := relayNow(t, s)
+				return append([]relay.Message(nil), rs.Queue["lark1"]...)
 			}
 			waitFor(t, "the localized queued report", func() bool { return len(queued()) == 1 })
 			if got := queued()[0].FromTitle; got != tt.title {
@@ -151,13 +151,13 @@ func TestReportFromAReportingTodoHonoursReporterStop(t *testing.T) {
 		t.Fatalf("report: %+v", res)
 	}
 	waitFor(t, "the queued reporting report", func() bool {
-		q, _ := s.queuedRelays()
+		q, _ := s.relays.WaitingSenders(context.Background())
 		return len(q["lark1"]) > 0
 	})
 	if _, err := s.stopReporting(ctx, "lark1", "app"); err != nil {
 		t.Fatal(err)
 	}
-	if q, _ := s.queuedRelays(); len(q["lark1"]) != 0 {
+	if q, _ := s.relays.WaitingSenders(context.Background()); len(q["lark1"]) != 0 {
 		t.Fatalf("the stopped reporter still has a queued report: %q", q["lark1"])
 	}
 	before := strings.Count(feedKinds(s, "lark1"), "report")
@@ -177,11 +177,9 @@ func TestReportFromAReportingTodoSurvivesLaterQuietNotice(t *testing.T) {
 	if res := s.agentTool(ctx, "box", "s1", "report_to_supervisor", report); res.IsError {
 		t.Fatalf("report: %+v", res)
 	}
-	queued := func() []relayMsg {
-		b := &s.relays
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return append([]relayMsg(nil), queueIn(b.st.Queue, "lark1")...)
+	queued := func() []relay.Message {
+		rs := relayNow(t, s)
+		return append([]relay.Message(nil), rs.Queue["lark1"]...)
 	}
 	waitFor(t, "the queued reporting report", func() bool { return len(queued()) == 1 })
 	agentTurn(s, f, proto.StatusDone, "MR 提好了", 0)
@@ -258,7 +256,7 @@ func TestReportFromAReportingTodoDefersQuestionInItsConversation(t *testing.T) {
 		}
 		reports = append(reports, body)
 	}
-	if len(reports) != 1 || !reports[0].Later || reports[0].Kind != upReportQuestion || reports[0].Text != "哪个分支？" ||
+	if len(reports) != 1 || !reports[0].Later || reports[0].Kind != supervisequeue.UpReportQuestion || reports[0].Text != "哪个分支？" ||
 		len(reports[0].Evidence) != 1 {
 		t.Fatalf("reporting conversation's deferred report: %+v", reports)
 	}

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
@@ -107,9 +109,9 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 	}
 	// The existing durable relay can append to a live supervisor or queue
 	// the update for it. It does not start a task in another direction.
-	if _, err := s.queueRelayDurable(dest.Session, relayMsg{
+	if _, err := s.queueRelayDurable(dest.Session, relay.Message{
 		From: string(dest.Target.ID), FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.inbox_notice_source"),
-		Tool: noticeTool, Text: text,
+		Tool: relay.NoticeTool, Text: text,
 		At: work.ReceivedAt, OnceID: "external-inbox-" + work.Key,
 	}); err != nil {
 		// The queue write may have committed before its answer was lost.
@@ -284,7 +286,7 @@ func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) erro
 }
 
 // Recheck after any policy or task lookup that released the book lock.
-func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session string, in suggestIn, now time.Time) error {
+func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session string, in assist.SuggestIn, now time.Time) error {
 	if !it.Open() || it.ExternalRouteOf != it.Last || !it.ReviewPending() ||
 		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
 		return errStaleInboxTurn

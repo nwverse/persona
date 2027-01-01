@@ -204,7 +204,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
 	contextbudget.Step(ctx, "receipts and recovery")
 	if !cleanRound && p.MachineID != "" && p.SessionID != "" {
-		text = appendSnapshotSection(text, s.approvalDurable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.physicalAliases))
+		text = appendSnapshotSection(text, s.Durable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.PhysicalAliases))
 		text = appendSnapshotSection(text, askround.FormatOwnPendingAskUsers(ctx, s, &s.askLaters, p.MachineID, p.SessionID))
 	}
 	errs, receipts := s.viewErrors(ctx, p)
@@ -494,9 +494,9 @@ func (s *Service) snapshotMatterHealth(ctx context.Context, now time.Time, web s
 				facts := livesnapshot.TodoFacts{ID: assistantwire.RadarTodoID(t.ID), Title: t.Title, Origin: t.Origin,
 					Done: !scheduleTodoOpen(t), Supervisor: supervisorOf(t)}
 				if v := t.Supervision; v != nil {
-					facts.FollowedUpAt, facts.ResumedAt = v.FollowedUpAt, v.ResumedAt
+					facts.FollowedUpAt, facts.ResumedAt = assistantwire.OptionalTimeFromPtr(v.FollowedUpAt), assistantwire.OptionalTimeFromPtr(v.ResumedAt)
 					if v.Progress != nil {
-						facts.ProgressAt = &v.Progress.At
+						facts.ProgressAt = assistantwire.OptionalTimeOf(v.Progress.At)
 					}
 				}
 				return facts

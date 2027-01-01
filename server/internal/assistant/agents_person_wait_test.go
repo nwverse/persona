@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -185,7 +186,7 @@ func TestNeedsUserTurnKeepsTheOpenDecision(t *testing.T) {
 	}
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	if _, exists := s.supervise.pending[todo.ID+"|"+sigIdle]; exists {
+	if _, exists := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]; exists {
 		t.Fatal("the open decision generated another idle wake")
 	}
 }

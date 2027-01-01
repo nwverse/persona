@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // applyAttention fills the authoritative display and attention fields of a projected summary: whether the task dock
@@ -22,11 +24,17 @@ func applyAttention(sum *assistantwire.RolePipelineSummary, p *assistantwire.Rol
 	effective := sum.EffectiveState
 	attention, handler := attentionOf(p, facts, effective)
 	sum.AttentionState = attention
-	required := attention == assistantwire.RolePipelineAttentionStateOwnerActionRequired
-	sum.OwnerActionRequired = &required
+	if attention == assistantwire.RolePipelineAttentionStateOwnerActionRequired {
+		sum.OwnerActionRequired = assistantwire.RolePipelineOwnerActionRequiredTrue
+	} else {
+		sum.OwnerActionRequired = assistantwire.RolePipelineOwnerActionRequiredFalse
+	}
 	sum.Handler = handler
-	visible := visibleInDock(p, effective)
-	sum.VisibleInDock = &visible
+	if visibleInDock(p, effective) {
+		sum.VisibleInDock = assistantwire.RolePipelineVisibleInDockTrue
+	} else {
+		sum.VisibleInDock = assistantwire.RolePipelineVisibleInDockFalse
+	}
 	sum.SuggestedActions = suggestedActions(p, facts, effective)
 	sum.HumanReason = humanReason(p, facts, effective)
 	// Only controlled strings belong on compact rows, even for plain text with no path or flag.
@@ -85,14 +93,15 @@ func attentionOf(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 // retried handoff (including after a restart) addresses the same supervision signal.
 func SupervisorHandoffSignal(todoID, key, note string, p *assistantwire.RolePipeline, title, lang string) (string, string) {
 	stage := p.Stages[p.Current]
-	why, notStarted := "", handedOverByManager(p)
+	why, withheld := "", withheldWhy(p)
+	notStarted := handedOverByManager(p) && withheld == ""
 	if notStarted {
 		why = notStartedWhy(p)
 	}
 	detail := prompts.RenderRoleSupervisorHandoff(prompts.RoleSupervisorHandoffPrompt{
 		Language: answerlang.Of(lang), TaskID: todoID, Title: cmpOr(prompts.CleanPromptTitle(title), prompts.CleanPromptTitle(p.Title)),
 		Index: p.Current, Number: p.Current + 1, Total: len(p.Stages), StageID: string(stage.ID), Role: string(stage.Role), Note: note,
-		Round: p.ReworkRounds + 1, NotStarted: notStarted, Why: why, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
+		Round: p.ReworkRounds + 1, NotStarted: notStarted, Why: why, Withheld: withheld, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
 	})
 	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
 }
@@ -113,7 +122,7 @@ func ownerHandler() *assistantwire.RolePipelineHandler {
 
 func supervisorHandler(p *assistantwire.RolePipeline, facts TaskFacts) *assistantwire.RolePipelineHandler {
 	return &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindSupervisor,
-		SessionID: cmpOr(p.Supervisor, facts.SupervisorSession)}
+		SessionID: wireids.SessionID(cmpOr(p.Supervisor, facts.SupervisorSession))}
 }
 
 func stageHandler(p *assistantwire.RolePipeline) *assistantwire.RolePipelineHandler {
@@ -122,7 +131,7 @@ func stageHandler(p *assistantwire.RolePipeline) *assistantwire.RolePipelineHand
 		h.Role = p.Stages[p.Current].Role
 	}
 	if ss, ok := StageSessionFor(p, p.Current); ok {
-		h.MachineID, h.SessionID = string(ss.MachineID), string(ss.SessionID)
+		h.MachineID, h.SessionID = wireids.MachineID(ss.MachineID), wireids.SessionID(ss.SessionID)
 	}
 	if n := currentNudge(p); n != nil && !n.Escalated {
 		h.RetryCount, h.MaxRetries = n.Count, n.Max
@@ -244,6 +253,9 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 			return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", a)
 		}
 	}
+	if passWithheld(p) && (effective == assistantwire.RolePipelineEffectiveStateBlocked || effective == assistantwire.RolePipelineEffectiveStateNeedsUser) {
+		return i18n.T(lang, "assistant-role_pipeline.reason_pass_withheld", args())
+	}
 	switch effective {
 	case assistantwire.RolePipelineEffectiveStateReady:
 		return i18n.T(lang, "assistant-role_pipeline.reason_ready")
@@ -253,6 +265,9 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		}
 		if ss, ok := StageSessionFor(p, p.Current); ok && ss.InsteadOf != "" {
 			return i18n.T(lang, "assistant-role_pipeline.reason_running_instead", args("instead_of", ss.InsteadOf, "used", ss.Used))
+		}
+		if runsOnInstructions(p) {
+			return i18n.T(lang, "assistant-role_pipeline.reason_running_instructions", args())
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_running", args())
 	case assistantwire.RolePipelineEffectiveStateRework:
@@ -286,6 +301,18 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 	default:
 		return i18n.T(lang, "assistant-role_pipeline.reason_ready")
 	}
+}
+
+// runsOnInstructions reports a review at work that nothing but its instructions keeps from writing.
+func runsOnInstructions(p *assistantwire.RolePipeline) bool {
+	if p.Current < 0 || p.Current >= len(p.Stages) {
+		return false
+	}
+	ss, ok := StageSessionFor(p, p.Current)
+	return ok && ss.ReadonlyMode == assistantwire.ReadonlyModeInstructions ||
+		slices.ContainsFunc(p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool {
+			return seat.ReadonlyMode == assistantwire.ReadonlyModeInstructions
+		})
 }
 
 func technicalDetail(p *assistantwire.RolePipeline, effective assistantwire.RolePipelineEffectiveState, facts TaskFacts) string {
@@ -323,6 +350,8 @@ func technicalDetail(p *assistantwire.RolePipeline, effective assistantwire.Role
 			if detail != "" {
 				parts = append(parts, "last_receipt="+string(last.Kind)+": "+textfmt.ClipRunes(textfmt.OneLine(detail), 400))
 			}
+		} else if last.CheckoutNote != "" {
+			parts = append(parts, "checkout="+textfmt.ClipRunes(textfmt.OneLine(last.CheckoutNote), 400))
 		}
 	}
 	if detail := strings.TrimSpace(facts.TechnicalDetail); detail != "" {

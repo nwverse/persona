@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"encoding/json"
 	"os"
@@ -14,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +38,7 @@ func TestAssistantResumesTranscriptInItsUndiscoveredProfile(t *testing.T) {
 	}
 	blockDirProbeFor(t, n, profile)
 	writeProfileTranscript(t, profile, cwd, id)
-	if path := n.transcriptPath(id); path != "" {
+	if path := n.TranscriptPath(id); path != "" {
 		t.Fatalf("discovery unexpectedly found %q", path)
 	}
 	starts := f.file("cli-argv")
@@ -94,7 +94,7 @@ func TestAssistantSessionIDRefusal(t *testing.T) {
 			}
 			if tc.profile != "" {
 				writeProfileTranscript(t, profile, recordedCwd, id)
-				if path := f.n.transcriptPath(id); path != "" {
+				if path := f.n.TranscriptPath(id); path != "" {
 					t.Fatalf("discovery unexpectedly found %q", path)
 				}
 			}
@@ -189,14 +189,14 @@ func TestAssistantIgnoresARuntimeFromAnOlderHub(t *testing.T) {
 			}
 
 			rec := "0f8fad5b-d9cb-469f-a165-70867728950e"
-			out, err := f.n.assistantGuestPrepare(json.RawMessage(`{"dir":".persona/guest-meeting/` + rec + `","claude_md":"# room","kind":"meeting"}`))
+			out, err := f.n.guestPaths(nil).Prepare(json.RawMessage(`{"dir":".persona/guest-meeting/` + rec + `","claude_md":"# room","kind":"meeting"}`))
 			if err != nil {
 				t.Fatal(err)
 			}
 			roomDir, _ := out.(map[string]any)["cwd"].(string)
 			room := "7d4a3c1e-1111-4222-8333-444455556666"
 			if got := call("assistant.send", map[string]any{"launcher": "claude", "cwd": roomDir, "text": "the header",
-				"new_session_id": room, "guest": map[string]any{"tools": []string{"meeting_lines"}, "kind": guestMeeting}}); got != room {
+				"new_session_id": room, "guest": map[string]any{"tools": []string{"meeting_lines"}, "kind": sessionassistant.GuestMeeting}}); got != room {
 				t.Fatalf("the room started as %q, want %q", got, room)
 			}
 			onCLI("a meeting's room", f.proc(room))
@@ -262,15 +262,15 @@ func TestAssistantResumesAConversationAnOlderNodeRanOnAnotherRuntime(t *testing.
 				!strings.Contains(strings.Join(nowOf(p).Cmd.Args, " "), "command claude") {
 				t.Fatalf("not claude -p itself resuming %s: %q", id, nowOf(p).Cmd.Args)
 			}
-			if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); !sameScopePath(got, profile) {
+			if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); !nodeassistant.SameScopePath(got, profile) {
 				t.Fatalf("process profile %q, want %q", got, profile)
 			}
 			cliWait(t, "claude's profile", func() bool { return f.file("cli-profile") != "" })
-			if got := strings.TrimSuffix(f.file("cli-profile"), "\n"); !sameScopePath(strings.TrimPrefix(got, "set:"), profile) {
+			if got := strings.TrimSuffix(f.file("cli-profile"), "\n"); !nodeassistant.SameScopePath(strings.TrimPrefix(got, "set:"), profile) {
 				t.Fatalf("claude ran in profile %q, want %q", got, profile)
 			}
 			st, _ := recordtest.Get(n.state, id)
-			if !sameScopePath(st.ConfigDir, profile) || st.Launcher != "claude" {
+			if !nodeassistant.SameScopePath(st.ConfigDir, profile) || st.Launcher != "claude" {
 				t.Fatalf("state %+v", st)
 			}
 			if b, _ := json.Marshal(st); strings.Contains(string(b), `"runtime"`) {
@@ -306,7 +306,7 @@ func TestAssistantResumesAnAgentSDKConversationPastAClaudeWrapper(t *testing.T) 
 			switch c.wrapper {
 			case "alias":
 				writeFile(t, filepath.Join(n.home, ".zshrc"), `alias claude='CLAUDE_CONFIG_DIR=`+shellQuote(own)+` claude'`+"\n")
-				if got, err := n.assistantLauncherProfile(context.Background(), "claude"); err != nil || !sameScopePath(got, own) {
+				if got, err := n.profiles().Launcher(context.Background(), "claude"); err != nil || !nodeassistant.SameScopePath(got, own) {
 					t.Fatalf("the claude alias's own profile %q, want %q", got, own)
 				}
 			case "function": // the probe's own claude stands in for it: no profile of its own is seen
@@ -341,10 +341,10 @@ func TestAssistantResumesAnAgentSDKConversationPastAClaudeWrapper(t *testing.T) 
 					t.Fatalf("round %d: claude itself %v: %q", round, itself, nowOf(p).Cmd.Args)
 				}
 				cliWait(t, "claude's profile", func() bool { return f.file("cli-profile") != "" })
-				if got := strings.TrimSuffix(f.file("cli-profile"), "\n"); !sameScopePath(strings.TrimPrefix(got, "set:"), profile) {
+				if got := strings.TrimSuffix(f.file("cli-profile"), "\n"); !nodeassistant.SameScopePath(strings.TrimPrefix(got, "set:"), profile) {
 					t.Fatalf("round %d: claude ran in profile %q, want %q", round, got, profile)
 				}
-				if st, _ := recordtest.Get(n.state, id); !sameScopePath(st.ConfigDir, profile) {
+				if st, _ := recordtest.Get(n.state, id); !nodeassistant.SameScopePath(st.ConfigDir, profile) {
 					t.Fatalf("round %d: recorded profile %q", round, st.ConfigDir)
 				}
 				// The CLI's lines after the SDK's: the conversation is still the one the SDK started.

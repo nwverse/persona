@@ -57,8 +57,6 @@ func settleMessages(result string) []settleMsg {
 	return out
 }
 
-func positionAfter(a, b string) bool { return inboxcontext.PositionAfter(a, b) }
-
 // settleInbox looks, in the background, at up to source.SettlePerPass open "Needs you" events not looked at for the recheck
 // interval, the longest unasked first, and files those handled elsewhere: a Lark event (grouped, or an ungrouped migrated
 // direct chat) by reading its conversation, an item whose connector reported the user's reply or reaction by judging
@@ -115,7 +113,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 func (s *Service) settleOne(ctx context.Context, r ledger.Ref) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
-	allowed, visibilityErr := s.inboxRefModelAllowed(ctx, r)
+	allowed, visibilityErr := s.inboxAccess().RefAllowed(ctx, r)
 	if visibilityErr != nil || !allowed {
 		return nil, false
 	}
@@ -149,7 +147,7 @@ func (s *Service) settleOne(ctx context.Context, r ledger.Ref) (*ledger.Write, b
 	if !snap.Concerns(s.inbox.pace.ModelRead(snap.Connector(), snap.Thread()), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
 		return nil, false // nothing after it concerns the owner (a group's own talk): it keeps its grade, no model asked
 	}
-	allowed, visibilityErr = s.inboxRefModelAllowed(ctx, r)
+	allowed, visibilityErr = s.inboxAccess().RefAllowed(ctx, r)
 	if visibilityErr != nil || !allowed {
 		return nil, false
 	}
@@ -159,8 +157,6 @@ func (s *Service) settleOne(ctx context.Context, r ledger.Ref) (*ledger.Write, b
 	}
 	return snap.Read(how, why, todo, at, newest, time.Now())
 }
-
-const recalledText = inboxcontext.RecalledMessageText
 
 // settleIn is msgs as inboxcontext reads them.
 func settleIn(msgs []settleMsg) []inboxcontext.SettleMessage {

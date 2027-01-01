@@ -92,6 +92,8 @@ type refreshSlotHost struct {
 	stopped chan struct{}
 }
 
+func (host refreshSlotHost) Schedule() ScheduleRefresh { return host }
+
 func (host refreshSlotHost) RunTaskNow(context.Context, string, time.Time) (proto.Session, error) {
 	return proto.Session{MachineID: "server", SessionID: "slot-run"}, nil
 }
@@ -103,6 +105,8 @@ func (host refreshSlotHost) WaitTurnEndTracked(ctx context.Context, machine, ses
 	host.stopped <- struct{}{}
 	return true, false
 }
+
+func (host refreshSlotHost) LastTurnAPIError(context.Context, string, string) string { return "" }
 
 func TestPageSlotManualRefresh(t *testing.T) {
 	_, host, database := pagesTestService(t)

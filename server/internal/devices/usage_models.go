@@ -208,12 +208,13 @@ func (d *Devices) addModels(ctx context.Context, out *devicewire.UsageProjects, 
 		r.Models = w.models(r.Days, slots)
 	}
 	out.ModelDays = make([]devicewire.UsageModelDay, len(w.days))
+	dayDates := usageDayDates(now, loc, len(w.days))
 	for i, day := range w.days {
 		totals := make(map[string]int64, len(day))
 		for k, t := range day {
 			totals[k] = tokensTotal(t)
 		}
-		out.ModelDays[i] = devicewire.UsageModelDay{Date: dayBounds[i].Format(time.DateOnly), Slots: bySlot(totals, slots)}
+		out.ModelDays[i] = devicewire.UsageModelDay{Date: dayDates[i], Slots: bySlot(totals, slots)}
 	}
 	out.ModelHours = make([]devicewire.UsageModelHour, len(w.hours))
 	for i, hour := range w.hours {

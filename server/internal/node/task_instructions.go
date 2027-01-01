@@ -19,7 +19,7 @@ func (n *Node) taskInstructionFile(text string) (string, error) {
 // keep the same rules in their first message; unknown support must never silently drop them.
 func (n *Node) taskClaudeChannel(ctx context.Context, launcher string) bool {
 	const marker = "persona-task-instruction-file"
-	probe, err := n.launcherProbe(ctx, launcher, "--append-system-prompt-file", marker)
+	probe, err := n.launcherConfig().Probe(ctx, launcher, "--append-system-prompt-file", marker)
 	if err != nil {
 		return nativeClaudeFile(launcher, probe.File)
 	}
@@ -33,7 +33,7 @@ func (n *Node) taskCodexChannel(ctx context.Context, launcher, cwd string, argv,
 		return false
 	}
 	// The generic launcher probe stubs codex and can hide a same-name function.
-	exe, home, configDir := n.codexStartCLI(ctx, argv, pane, nil, cwd)
+	exe, home, configDir := n.CodexStartCLI(ctx, argv, pane, nil, cwd)
 	if exe == "" || !filepath.IsAbs(home) || filepath.Clean(home) != filepath.Clean(n.codexHome()) || configDir != "" {
 		return false
 	}

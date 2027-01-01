@@ -133,7 +133,7 @@ func TestUserWritingLeavesOtherCardsAlone(t *testing.T) {
 	t.Cleanup(cancel)
 	settings := proto.Interaction{ID: "ix_settings", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "persona_settings",
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-	go func() { _, _ = a.s.ask(ctx, settings) }() // as settings_tool.go asks
+	go func() { _, _ = a.s.Ask(ctx, settings) }() // as settings_tool.go asks
 	go func() { _, _ = a.s.toolAskUser(ctx, "mac", "s2", json.RawMessage(askUserArgs)) }()
 	agentQ := proto.Interaction{ID: "ix_agent_q", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
 		Questions: []proto.Question{{Question: "Which branch?"}}}

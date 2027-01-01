@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -61,19 +62,18 @@ func TestAgentStartTierResolvesAsAgentStart(t *testing.T) {
 	}
 }
 
-// A launch stored before tiers (no tier, no run) still decodes, matches its retry and starts on its own launcher in
-// plan; a launch without a tier is written as before, so an older manager reads it unchanged.
-func TestA2ALaunchRowsWithoutATierStillWork(t *testing.T) {
+// A pre-resolution row can be read and deduplicated, but has no grant to execute.
+func TestA2ALaunchWithoutResolvedAuthorityStops(t *testing.T) {
 	s, h, st, parent := presetsA2AFixture(t)
 	ctx := t.Context()
 	body := `{"wake":true,"events":[{"seq":1,"message_id":"old-1","kind":"message","text":"Inspect the build.","state":"submitted",` +
 		`"at":"2026-11-20T00:00:00Z","delivery":"queued"}],"launch":{"cwd":"/code/app","launcher":"codex","pending":true,"subagent":true}}`
 	if _, err := st.A2ACreate(ctx, db.A2ARow{ID: "t-old", Owner: parent.Owner, Request: "old-1", Context: "c-old",
 		TargetMachine: "box", TargetSession: newStartSessionID(), SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session,
-		State: a2aSubmitted, Body: json.RawMessage(body)}); err != nil {
+		State: "submitted", Body: json.RawMessage(body)}); err != nil {
 		t.Fatal(err)
 	}
-	task, err := decodeA2A(st.A2AGet(ctx, "t-old"))
+	task, err := a2ahop.DecodeA2A(st.A2AGet(ctx, "t-old"))
 	if err != nil || task == nil || task.Launch == nil || task.Launch.Launcher != "codex" || task.Launch.Tier != "" || task.Launch.Resolved != nil {
 		t.Fatalf("an old launch row: %+v %v", task, err)
 	}
@@ -85,9 +85,12 @@ func TestA2ALaunchRowsWithoutATierStillWork(t *testing.T) {
 	if id := presetsTaskID(t, retry); id != "t-old" {
 		t.Fatalf("the old launch's retry made task %s", id)
 	}
-	processMemA2A(t, s, st, s.a2aConfig(ctx), "t-old")
-	waitFor(t, "the old launch", func() bool { return len(startsOf(h.fakeHub)) == 1 })
-	if got := startsOf(h.fakeHub)[0]; got["launcher"] != "codex" || !unset(got["model"]) || !unset(got["speed"]) || got["permission_mode"] != "plan" {
-		t.Fatalf("an old launch row started %v", got)
+	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), "t-old")
+	waitFor(t, "refused old launch", func() bool {
+		task, _ = a2ahop.DecodeA2A(st.A2AGet(ctx, "t-old"))
+		return task != nil && !task.Launch.Pending
+	})
+	if len(h.started()) != 0 || task.State != "failed" || !strings.Contains(failedWith(task), "original admitted launch") || !strings.Contains(failedWith(task), "new message ID") {
+		t.Fatalf("unresolved launch started or gave no reason: %v %s", h.started(), failedWith(task))
 	}
 }

@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import PersonaWire
 import WebKit
 
 // Nothing in the app ends a live call by itself (docs/apple/calls.md, "Nothing in the app ends a call"): while a call to

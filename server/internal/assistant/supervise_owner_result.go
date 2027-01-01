@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
@@ -65,9 +66,9 @@ type ownerResultArchivedProof struct {
 
 // ownerResultRelayTurn correlates the delivered wake with the turn that raised its review.
 // A digest about multiple tasks can still deliver each explicitly in a review notice.
-func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relayMsg) proto.TaskResultTurnID {
-	signals, _ := decodeDigestSignals(msg.Signals)
-	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigReview || !turnSignalKind(signals[0]) {
+func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay.Message) proto.TaskResultTurnID {
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigReview || !signals[0].TurnSignalKind() {
 		return ""
 	}
 	g := signals[0]

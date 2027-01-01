@@ -471,7 +471,7 @@ func (a *Attempt) Switch(o *Owner, list proto.LauncherModels, fit assistantrecov
 	if !ok {
 		return Switch{}, false
 	}
-	a.execution = W122ExecutionForModel(a.execution, list, next)
+	a.execution = ExecutionForModel(a.execution, list, next)
 	a.execution.PersistedModel, a.execution.FromRecovery = false, true
 	assistantrecovery.MarkUsed(r.used, list, next)
 	r.tried = append(r.tried, next)

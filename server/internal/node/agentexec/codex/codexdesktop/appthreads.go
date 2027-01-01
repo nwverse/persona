@@ -170,3 +170,29 @@ func ParseAppRowOrigin(threadSource, source, originator string) Origin {
 	o.parent, o.guardian, o.sub = parent, guardian, o.sub || sub
 	return o
 }
+
+// AppRowOrigin classifies a cached App row. Rows read through the sidebar /
+// migrated discovery path keep their preparsed desktop origin; direct
+// threads-table reads use the raw column classification.
+func AppRowOrigin(t appdb.Thread) Origin {
+	if t.Discoverable() {
+		return NewAppThreadRow(t).Origin()
+	}
+	return AppThreadOriginParts(t.ThreadSource, t.Source, t.Originator)
+}
+
+// ChatFromDatabase identifies App-only threads after their rollout has gone.
+func ChatFromDatabase(row appdb.Thread, found bool) bool {
+	return found && !AppRowOrigin(row).Sub()
+}
+
+// Chat combines the rollout origin with the sidebar and the current App database.
+func (o Origin) Chat(listed bool, db appdb.Thread, found bool) bool {
+	origin := AppRowOrigin(db)
+	return ChatFacts{
+		exec: o.Exec(), sub: o.Sub(), parentSet: o.Parent() != "",
+		persona: o.Persona(), userChat: o.UserChat(), desktop: o.Desktop(), sharedStamp: o.SharedStamp(),
+		originVSCode: o.Source() == "vscode", listed: listed,
+		dbFound: found, dbSub: found && origin.Sub(), dbExec: found && origin.Exec(), dbSource: db.Source, dbOriginator: db.Originator,
+	}.Eligible()
+}

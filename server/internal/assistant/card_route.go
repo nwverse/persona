@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
@@ -378,7 +378,7 @@ func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
 	if shown, ok := s.fleet.cards.UnroutePrivate(ix); ok {
-		s.show(shown)
+		s.ShowCard(shown)
 	}
 	return true
 }
@@ -459,11 +459,11 @@ func (s *Service) chainLadder(ctx context.Context, chain custody.Chain, machine,
 	// An agent between the asker and its conversation is a rung of its own, asked on the A2A task by which it started
 	// the agent below it (chainCardToAgent); one with no such task cannot be asked and is passed over.
 	var agents []string
-	below := a2aRef{machine, asker}
+	below := a2ahop.Ref{machine, asker}
 	for _, r := range custodyadapt.Rungs(chain, machine, asker) {
 		task := ""
 		if r.Machine != "" { // an agent's rung
-			if task, below = s.chainA2ATask(ctx, below, a2aRef{r.Machine, r.Session}), (a2aRef{r.Machine, r.Session}); task == "" {
+			if task, below = s.chainA2ATask(ctx, below, a2ahop.Ref{r.Machine, r.Session}), (a2ahop.Ref{r.Machine, r.Session}); task == "" {
 				continue
 			}
 		}
@@ -537,14 +537,12 @@ func (s *Service) chainDeclines(ctx context.Context, ix proto.Interaction, self 
 		t.Supervision.StateOf(t) != todobook.ReviewAccepted && t.Supervision.StateOf(t) != todobook.ReviewCancelled
 }
 
-// custodyReleaseTools are the tools that stop or close an agent: within the caller's own custody they are the
-// caller's to use (section 3.3.4), not an irreversible step the owner must allow.
-var custodyReleaseTools = []string{"agent_archive", "agent_interrupt"}
-
 // releaseWithinCustody says whether permission ix stops or closes an agent the asking agent answers for (it started
-// it, directly or through agents it started).
+// it, directly or through agents it started). The custody domain recognizes the operation; the chain check below is
+// unchanged and never bypassed by a tool or client declaration.
 func (s *Service) releaseWithinCustody(ctx context.Context, ix proto.Interaction) bool {
-	if ix.Kind != proto.IxPermission || !slices.Contains(custodyReleaseTools, compat.MCPToolIdentity(ix.ToolName)) {
+	release := custodyadapt.ReleaseForTool(compat.MCPToolIdentity(ix.ToolName))
+	if ix.Kind != proto.IxPermission || !release.Valid() {
 		return false
 	}
 	var target struct {
@@ -594,7 +592,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 	if routed != cardbook.RouteAttached {
 		return true // a stale announcement never falls through to the owner
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_chain", map[string]any{
 		"to": ladder[0], "kind": ix.Kind, "id": ix.ID, "chain": strings.Join(ladder, " > "),
 	})
@@ -612,7 +610,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 // so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably marks this rung failed:
 // its hold runs even while the rung looks busy and then hands the card up.
 func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, machine string, held time.Time) {
-	if s.relays.setup.Unreachable().Has(to) { // it takes no message: the card moves on now instead (askTick, #38697)
+	if s.relays.IsUnreachable(to) { // it takes no message: the card moves on now instead (askTick, #38697)
 		s.tellCardsRefused(ctx, machine, to, proto.CodeAgyChannelRequired, []proto.Interaction{ix})
 		go s.askTick(time.Now())
 		return
@@ -633,15 +631,15 @@ func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, 
 		return
 	}
 	// A rung on a turn sees it in its next tool call (a2aAttachInTurn), rather than once the turn ends.
-	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{Card: ix.ID, At: msg.At, Text: msg.Text, Relayed: true})
-	s.signalInTurn(ctx, machine, to)
-	s.drainAfter(machine, to, 0)
+	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), a2ahop.Note{Card: ix.ID, At: msg.At, Text: msg.Text, Relayed: true})
+	s.a2aHop.SignalInTurn(ctx, machine, to)
+	s.relays.ArmDrain(machine, to, 0)
 	s.publish(ctx)
 }
 
 // chainA2ATask is the open A2A task by which agent above started agent below (a2a_send with a cwd); "" when none.
-func (s *Service) chainA2ATask(ctx context.Context, below, above a2aRef) string {
-	st, err := s.a2aStore()
+func (s *Service) chainA2ATask(ctx context.Context, below, above a2ahop.Ref) string {
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		return ""
 	}
@@ -658,23 +656,23 @@ func (s *Service) chainA2ATask(ctx context.Context, below, above a2aRef) string 
 // agent answers it by replying on that task (answerChainCardOnA2A), and its rung's hold starts now.
 func (s *Service) chainCardToAgent(ctx context.Context, ix proto.Interaction, task, to string, held time.Time) {
 	text := routedCardRelay(ix, s.inputCardSource(ix, false), held, prompts.RoutedCard{Language: string(s.lang(ctx)), A2A: true}).Text
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	for range 5 {
-		var t *a2aTask
+		var t *a2ahop.Task
 		if err != nil {
 			break
 		}
-		if t, err = decodeA2A(st.A2AGet(ctx, task)); err == nil && t == nil {
-			err = errA2ANotFound
+		if t, err = a2ahop.DecodeA2A(st.A2AGet(ctx, task)); err == nil && t == nil {
+			err = a2ahop.ErrA2ANotFound
 		}
 		if err != nil {
 			break
 		}
-		if changed, e := a2aAppendOnce(t, a2aEvent{ID: "card-" + ix.ID, Kind: "status", State: a2aInput, Text: text, Delivery: a2aQueued}); e != nil || !changed {
+		if changed, e := a2ahop.AppendOnce(t, a2ahop.Event{ID: "card-" + ix.ID, Kind: "status", State: a2ahop.Input, Text: text, Delivery: relaypriority.A2AQueued}); e != nil || !changed {
 			err = e
 			break
 		}
-		if err = s.a2aSave(ctx, st, t); !errors.Is(err, errA2AConflict) {
+		if err = s.a2aHop.A2ASave(ctx, st, t); !errors.Is(err, a2ahop.ErrA2AConflict) {
 			break
 		}
 	}
@@ -683,7 +681,7 @@ func (s *Service) chainCardToAgent(ctx context.Context, ix proto.Interaction, ta
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_chain_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": err.Error()})
 		return
 	}
-	s.a2aSignal()
+	s.a2aHop.A2ASignal()
 	s.fleet.cards.NoteDelivered(cardbook.NewWake(ix.ID, to, time.Time{}, held, true), time.Now())
 }
 
@@ -691,9 +689,9 @@ func (s *Service) chainCardToAgent(ctx context.Context, ix proto.Interaction, ta
 // (chainCardToAgent): an approval's first word is allow or deny, then the reason; a one-question card's text is its
 // answer. It is answered as by interaction_answer, by a rung of the card's chain. False when the reply is not to such a
 // card, which then goes to the agent as any reply.
-func (s *Service) answerChainCardOnA2A(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id, msgID, text string) (any, bool, error) {
-	t, err := s.a2aGet(ctx, st, cfg, c, id)
-	if err != nil || t.Source() != c.Ref || t.State != a2aInput || len(t.Events) == 0 {
+func (s *Service) answerChainCardOnA2A(ctx context.Context, st a2ahop.Store, cfg assistantwire.A2AConfig, c a2ahop.Caller, id, msgID, text string) (any, bool, error) {
+	t, err := s.a2aHop.A2AGet(ctx, st, cfg, c, id)
+	if err != nil || t.Source() != c.Ref || t.State != a2ahop.Input || len(t.Events) == 0 {
 		return nil, false, nil
 	}
 	card, ok := strings.CutPrefix(t.Events[len(t.Events)-1].ID, "card-")
@@ -712,13 +710,13 @@ func (s *Service) answerChainCardOnA2A(ctx context.Context, st a2aStore, cfg ass
 			"answers": map[string]string{ix.Questions[0].Question: strings.TrimSpace(text)}})
 		out, err = s.toolInteractionAnswer(ctx, c.Ref.Session, raw)
 	default:
-		err = fmt.Errorf("%w: card %s waits for your decision: reply with allow or deny, then the reason", errA2AInvalid, ix.ID)
+		err = fmt.Errorf("%w: card %s waits for your decision: reply with allow or deny, then the reason", a2ahop.ErrA2AInvalid, ix.ID)
 	}
 	if err != nil {
 		return nil, true, err
 	}
-	_, _ = s.a2aMutate(ctx, st, cfg, c, id, func(t *a2aTask) (bool, error) {
-		return a2aAppendOnce(t, a2aEvent{ID: msgID, Kind: "status", State: a2aWorking})
+	_, _ = s.a2aHop.A2AMutate(ctx, st, cfg, c, id, func(t *a2ahop.Task) (bool, error) {
+		return a2ahop.AppendOnce(t, a2ahop.Event{ID: msgID, Kind: "status", State: a2ahop.Working})
 	})
 	return map[string]any{"task_id": id, "card": ix.ID, "answered": out}, true, nil
 }
@@ -769,6 +767,9 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 
 // reportHasSupervisor says whether the to-do of the agent that raised ix has a supervisor its report reaches.
 func (s *Service) reportHasSupervisor(ctx context.Context, ix proto.Interaction) bool {
+	if _, ok := s.manualReviewer(ctx, ix.MachineID, ix.SessionID); ok {
+		return true
+	}
 	todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID)
 	return ok && todo.Supervision != nil && todo.Supervision.Supervisor != ""
 }

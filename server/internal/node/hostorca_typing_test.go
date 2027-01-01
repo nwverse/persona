@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -51,7 +52,7 @@ func TestOrcaPromptToACLIInFront(t *testing.T) {
 			withOrcaShell(t, "-zsh")
 			n, o, _, _ := orcaPlainNode(t)
 			o.SetProcess("term_1", tc.process)
-			err := n.prompt(ctx, "orca:tab1:leaf1", "fix the build\nand test it")
+			err := n.terminalInput().Prompt(ctx, "orca:tab1:leaf1", "fix the build\nand test it")
 			got := orcaWrites(o, "term_1")
 			if !tc.types {
 				if err == nil || !errors.Is(err, host.ErrNotDelivered) || len(got) != 0 {
@@ -162,6 +163,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 			if ctrlC++; ctrlC == 2 { // claude quits to its shell
 				_ = os.Remove(filepath.Join(home, ".claude", "sessions", "4242.json"))
 				procs.set("tab1:leaf1")
+				staleScan(n.hosts.Get(host.Orca).(*orcaHost))
 				o.SetProcess("term_1", orcarttest.ShellAtRest(orcaShellPID))
 				o.SetScreen("term_1", "% ")
 			}
@@ -173,6 +175,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 			}
 			writeClaudePID(t, home, newPID, sidA)
 			procs.set("tab1:leaf1", orca.NewProc(newPID, "claude", "", time.Time{}, ""))
+			staleScan(n.hosts.Get(host.Orca).(*orcaHost))
 			o.SetProcess("term_1", orcarttest.Running("claude", orcaShellPID))
 			o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 		}
@@ -231,7 +234,7 @@ func TestOrcaStartContinueAnswersInTheKeptTab(t *testing.T) {
 	waitFor(t, "the new terminal", func() bool { return o.Count("terminal.create") == 1 })
 	handle := "term_fake_1"
 	o.SetScreen(handle, "Last login: today\n"+question+" ")
-	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n.starts.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	_, s := n.starts.failed(startID)
@@ -264,7 +267,7 @@ func TestOrcaStartContinueAnswersInTheKeptTab(t *testing.T) {
 		t.Fatalf("no answer typed: %v", o.Trace())
 	}
 	waitFor(t, "the start line in the kept tab", func() bool { return len(o.Params("terminal.send")) > 1 })
-	_ = n.starts.wait(t.Context(), startID) // claude never comes up in the fake: the start ends, the answer stays typed
+	_ = n.starts.Wait(t.Context(), startID) // claude never comes up in the fake: the start ends, the answer stays typed
 	sends := o.Params("terminal.send")
 	if len(sends) < 2 || sends[0]["text"] != "n" {
 		t.Fatalf("sends %v", sends)

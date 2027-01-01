@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,13 +84,13 @@ func TestExplicitCloseAfterExitRefusesUnsafeTarget(t *testing.T) {
 			case "missing token":
 				delete(p, "tokens")
 			case "changed token":
-				p["tokens"] = map[string]any{personaTabToken: sidB}
+				p["tokens"] = map[string]any{reclaim.TabToken: sidB}
 			case "detected agent":
 				p["agent"] = "claude"
 			case "agent inventory":
 				agents = []any{claudeAgent(sidB, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "")}
 			case "bound session":
-				n.bindPaneSeen("w1:p1", sidB, time.Now)
+				n.BindPaneSeen("w1:p1", sidB, time.Now)
 			case "node agent":
 				seedLiveAgent(n, sidB, host.Agent{PaneID: "w1:p1", Agent: "claude"})
 			case "moved directory":
@@ -137,9 +139,9 @@ func TestExplicitCloseAfterExitRechecksTarget(t *testing.T) {
 				case "token removed":
 					delete(p, "tokens")
 				case "rebound":
-					n.bindPaneSeen("w1:p1", sidB, time.Now)
+					n.BindPaneSeen("w1:p1", sidB, time.Now)
 				case "session moved":
-					n.bindPaneSeen("w1:p2", sidA, time.Now)
+					n.BindPaneSeen("w1:p2", sidA, time.Now)
 				case "session restarted":
 					seedLiveAgent(n, sidA, host.Agent{PaneID: "w1:p2", Agent: "claude"})
 				case "agent appeared":
@@ -183,7 +185,7 @@ func TestExplicitCloseAfterExitAlreadyGoneAndCloseFailure(t *testing.T) {
 		if _, err := request(t, n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 			t.Fatal(err)
 		}
-		if n.readonlyReports.Get().Has(tok) {
+		if n.reportGrants.Get().Has(tok) {
 			t.Fatal("confirmed close kept its reporting grant")
 		}
 		closesNothing(t, f)
@@ -206,7 +208,7 @@ func TestExplicitCloseAfterExitAlreadyGoneAndCloseFailure(t *testing.T) {
 		if _, err := request(t, n, "session.close", map[string]any{"session_id": sidA}); err == nil || !strings.Contains(err.Error(), "fixture close failed") {
 			t.Fatalf("lost close error: %v", err)
 		}
-		if !n.readonlyReports.Get().Has(tok) {
+		if !n.reportGrants.Get().Has(tok) {
 			t.Fatal("a failed close revoked its reporting grant")
 		}
 		if calls := f.trace("pane.close", "tab.close"); len(calls) != 1 {
@@ -226,7 +228,7 @@ func TestExplicitCloseAfterExitAlreadyGoneAndCloseFailure(t *testing.T) {
 	t.Run("legacy state without a terminal stays idempotent", func(t *testing.T) {
 		n, f, _ := closeAfterExitFixture(t)
 		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude"})
-		n.panes.RemoveHosts(seedGrants{n.paneGrants()}, []string{host.Herdr})
+		n.panes.RemoveHosts(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, []string{host.Herdr})
 		if _, err := request(t, n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 			t.Fatal(err)
 		}

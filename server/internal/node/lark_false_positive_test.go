@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,7 +31,7 @@ func TestLarkLeadingGlobalOptions(t *testing.T) {
 		{"auth", `lark-cli --as user auth login`, "read", "", "", "deny", 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := classifyLark(tc.command, nil, "", func([]string) string { return tc.risk })
+			v := larkgate.ClassifyLark(tc.command, nil, "", func([]string) string { return tc.risk })
 			if len(v.Calls) != tc.calls || v.Other != tc.other || v.CliWrite != tc.write || (v.Deny != "") != (tc.deny != "") {
 				t.Fatalf("verdict = %+v", v)
 			}
@@ -50,7 +51,7 @@ func TestLarkDefaultRiskLookup(t *testing.T) {
 			}
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			n := &Node{}
-			risk := n.larkCLI().Risk(proto.AssistantLark{})
+			risk := n.commands.Lookup(larkShellOutput).Risk(proto.AssistantLark{})
 			if risk == nil {
 				t.Fatal("risk lookup is nil")
 			}
@@ -130,13 +131,13 @@ func TestLarkLiteralGetWithShellVariables(t *testing.T) {
 		{"output substitutions", `ex GET /health; echo "$(jq -r '.data.title' /tmp/o.json | tr '\n' ' ') $(wc -c < /tmp/o.json)"`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := classifyLark(tc.command, olGate(""), t.TempDir(), nil)
+			v := larkgate.ClassifyLark(tc.command, olGate(""), t.TempDir(), nil)
 			if v.Deny != "" || v.Unparsed || v.Unknown || v.Unsure || len(v.Calls) != tc.calls {
 				t.Fatalf("verdict = %+v", v)
 			}
 			for _, call := range v.Calls {
-				if call.Method != "GET" || larkDecision(olCfg(), call) != "allow" || !larkBypassSafe(call) {
-					t.Fatalf("call = %+v, default decision = %q, bypass safe = %v", call, larkDecision(olCfg(), call), larkBypassSafe(call))
+				if call.Method != "GET" || larkgate.LarkDecision(olCfg(), call) != "allow" || !larkgate.LarkBypassSafe(call) {
+					t.Fatalf("call = %+v, default decision = %q, bypass safe = %v", call, larkgate.LarkDecision(olCfg(), call), larkgate.LarkBypassSafe(call))
 				}
 			}
 			assertAssistantBypassClassification(t, tc.command, 0)
@@ -174,10 +175,10 @@ func TestLarkLoopWritesStayBehindApproval(t *testing.T) {
 		{"quoted brace expansion becomes delete", `for route in ''; do ex GET "$route"{/health,"-X",DELETE}; done`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := classifyLark(tc.command, olGate(""), t.TempDir(), nil)
+			v := larkgate.ClassifyLark(tc.command, olGate(""), t.TempDir(), nil)
 			if v.Deny == "" && !v.Unknown {
 				for _, call := range v.Calls {
-					if larkDecision(olCfg(), call) == "allow" {
+					if larkgate.LarkDecision(olCfg(), call) == "allow" {
 						t.Fatalf("write unexpectedly allowed: %+v", call)
 					}
 				}
@@ -307,7 +308,7 @@ func TestLarkLiteralForLoopRoutes(t *testing.T) {
 		{"deletion remains visible", `for action in read delete; do ex GET "/documents/$action"; done`, []string{"/documents/read", "/documents/delete"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := classifyLark(tc.command, olGate(""), t.TempDir(), nil)
+			v := larkgate.ClassifyLark(tc.command, olGate(""), t.TempDir(), nil)
 			if len(v.Calls) != len(tc.paths) || v.Unknown != tc.unknown || v.Deny != "" || v.Unparsed || v.Unsure {
 				t.Fatalf("verdict = %+v", v)
 			}
@@ -321,12 +322,12 @@ func TestLarkLiteralForLoopRoutes(t *testing.T) {
 }
 
 func TestLarkLiteralForLoopCommandBoundaries(t *testing.T) {
-	for name := range commandWrappers {
+	for name := range larkgate.CommandWrappers {
 		t.Run(name, func(t *testing.T) {
 			assertAssistantBypassClassification(t, `for b in `+name+`; do "$b" version; done`, 1)
 		})
 	}
-	for name := range commandShells {
+	for name := range larkgate.CommandShells {
 		t.Run(name, func(t *testing.T) {
 			assertAssistantBypassClassification(t, `for b in /bin/`+name+`; do "$b" version; done`, 1)
 		})
@@ -384,7 +385,7 @@ func TestLarkReadsWithoutRiskDiscovery(t *testing.T) {
 // The fallback covers only an unknown risk: what lark-cli says wins.
 func TestLarkKnownReadsDoNotOverrideReportedRisk(t *testing.T) {
 	for _, tc := range []struct{ risk, want string }{{"", "read"}, {"read", "read"}, {"write", "write"}, {"high-risk-write", "high-risk-write"}} {
-		v := classifyLark(`lark-cli im +chat-messages-list --chat-id oc_a`, nil, "", func([]string) string { return tc.risk })
+		v := larkgate.ClassifyLark(`lark-cli im +chat-messages-list --chat-id oc_a`, nil, "", func([]string) string { return tc.risk })
 		if len(v.Calls) != 1 || v.Calls[0].Risk != tc.want {
 			t.Fatalf("risk %q: verdict = %+v", tc.risk, v)
 		}
@@ -441,7 +442,7 @@ func TestLarkRelativeBodyFileAfterCd(t *testing.T) {
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.noteModes(testThread, "default", "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
-			decision, _, err := n.larkCheck(context.Background(), testThread, cwd, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			decision, _, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,7 +475,7 @@ func TestLarkRelativeBodyFileAfterCd(t *testing.T) {
 			n.setPolicy(proxiedCfg, time.Now().Add(time.Hour))
 			n.noteModes(testThread, "default", "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
-			decision, _, err := n.larkCheck(context.Background(), testThread, cwd, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			decision, _, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -486,7 +487,7 @@ func TestLarkRelativeBodyFileAfterCd(t *testing.T) {
 }
 
 func larkCLIActor(args []string) string {
-	if r := larkGateRules(); r != nil {
+	if r := larkgate.LarkGateRules(); r != nil {
 		return r.ActorLabel(args)
 	}
 	return ""

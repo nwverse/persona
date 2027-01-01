@@ -6,11 +6,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// W122ModelSession is what a session's record says of its model, for the marks and the route failures.
-type W122ModelSession struct {
+// ModelSession is what a session's record says of its model, for the marks and the route failures.
+type ModelSession struct {
 	found             bool
 	protected         bool
 	launcher          string
@@ -18,25 +19,23 @@ type W122ModelSession struct {
 	recovery          *proto.ModelRecovery
 }
 
-// W122NewModelSession is the record of one session. main and followsSetting: whose conversation it is; the main one and
+// NewModelSession is the record of one session. main and followsSetting: whose conversation it is; the main one and
 // the leaders' are protected.
-func W122NewModelSession(found, main, followsSetting bool, launcher string, modelFromRecovery bool, recovery *proto.ModelRecovery) W122ModelSession {
-	return W122ModelSession{found: found, protected: W122ProtectedState(found, main, followsSetting), launcher: launcher,
+func NewModelSession(found, main, followsSetting bool, launcher string, modelFromRecovery bool, recovery *proto.ModelRecovery) ModelSession {
+	return ModelSession{found: found, protected: ProtectedState(found, main, followsSetting), launcher: launcher,
 		modelFromRecovery: modelFromRecovery, recovery: recovery}
 }
 
-func (s W122ModelSession) Found() bool                    { return s.found }
-func (s W122ModelSession) Launcher() string               { return s.launcher }
-func (s W122ModelSession) ModelFromRecovery() bool        { return s.modelFromRecovery }
-func (s W122ModelSession) Recovery() *proto.ModelRecovery { return s.recovery }
+func (s ModelSession) Found() bool                    { return s.found }
+func (s ModelSession) Launcher() string               { return s.launcher }
+func (s ModelSession) ModelFromRecovery() bool        { return s.modelFromRecovery }
+func (s ModelSession) Recovery() *proto.ModelRecovery { return s.recovery }
 
-// MarkRecords is what the marks need of the node: the sessions' records, which keep them over a restart, the launchers'
-// gateways, and the list that shows them.
+// MarkRecords is the persisted side of the owner's immutable recovery markers.
 type MarkRecords interface {
-	ModelSession(id string) W122ModelSession
-	ModelSessions() map[string]W122ModelSession
+	ModelSession(id string) ModelSession
+	ModelSessions() map[string]ModelSession
 	KeepMark(id string, r *proto.ModelRecovery)
-	ModelAnswers(ctx context.Context, launcher, model string) bool
 	MarksChanged()
 }
 
@@ -85,28 +84,31 @@ func (o *Owner) MarkExhausted(d MarkRecords, id, reason string, resets *time.Tim
 }
 
 // ReleaseMark ends conversation id's hold, what is known against its configured model, and its mark, and says whether it
-// had one: RecordMark is to follow then. The Node's mutex is held, so that whoever looks under it sees all of them or none.
+// had one: RecordMark follows outside the process and recovery locks.
 func (o *Owner) ReleaseMark(d MarkRecords, id, configured string) bool {
 	st := d.ModelSession(id)
-	marker, known := o.mark(id)
-	if !known {
-		marker = st.recovery
-	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.releaseMarkLocked(st, id, configured)
+}
+
+func (o *Owner) releaseMarkLocked(st ModelSession, id, configured string) bool {
+	marker := o.markerLocked(id, st.recovery)
 	launcher := st.launcher
 	if marker != nil && marker.Choice != nil && marker.Choice.Launcher != "" {
 		launcher = marker.Choice.Launcher
 	}
-	o.ServedAgain(id, launcher, configured, marker)
+	o.servedAgainLocked(id, launcher, configured, marker)
 	if marker == nil {
 		return false
 	}
-	o.setMark(id, nil)
+	o.setMarkLocked(id, nil)
 	return true
 }
 
 // ReturnFor puts a protected conversation's temporary model into its next ordinary message, which asked for askedModel and
 // runs on e. release: the configured model is back, and ReleaseMark is to follow for it.
-func (o *Owner) ReturnFor(ctx context.Context, d MarkRecords, id, askedModel string, e *modelswitch.Execution, holdExpired bool) (release bool) {
+func (o *Owner) ReturnFor(ctx context.Context, d MarkRecords, id, askedModel string, e *modelswitch.Execution, holdExpired bool, probe ModelProbe) (release bool) {
 	if e.NewModelChoice {
 		// An explicit choice wins even when it names marker.To. Its old marker and hold are committed only after delivery.
 		return false
@@ -125,7 +127,7 @@ func (o *Owner) ReturnFor(ctx context.Context, d MarkRecords, id, askedModel str
 	confirmed := assistantrecovery.ConfirmedReturn(marker.Returning, marker.ResetsAt, now)
 	probeAvailable := false
 	if !confirmed && !natural {
-		probeAvailable = o.ReturnDue(ctx, d, id, now)
+		probeAvailable = o.ReturnDue(ctx, d, id, now, probe)
 	}
 	// The two-hour sticky record must still skip a wasted same-model retry. A confirmed recovery/reset releases all
 	// recovery bookkeeping; the pure branch order lives in assistantrecovery.DecideReturn.
@@ -149,14 +151,14 @@ func (o *Owner) ReturnFor(ctx context.Context, d MarkRecords, id, askedModel str
 }
 
 // ReturnDue: conversation id's next message is to run on the configured model again.
-func (o *Owner) ReturnDue(ctx context.Context, d MarkRecords, id string, at time.Time) bool {
+func (o *Owner) ReturnDue(ctx context.Context, d MarkRecords, id string, at time.Time, probe ModelProbe) bool {
 	r := o.MarkOf(d, id)
 	if !assistantrecovery.Switched(r) || r.ResetsAt != nil && at.After(*r.ResetsAt) || r.Returning {
 		return true
 	}
 	// The concrete configured model is asked, never the record's: a recovery's send overwrites that with the fallback.
 	launcher, probeFrom := d.ModelSession(id).launcher, assistantrecovery.ProbeFrom(r)
-	return launcher != "" && probeFrom != "" && d.ModelAnswers(ctx, launcher, probeFrom)
+	return launcher != "" && probeFrom != "" && probe(ctx, launcher, probeFrom)
 }
 
 // ShowMark puts the mark on the session's row. The runtime's own ModelFallback always wins.
@@ -169,9 +171,9 @@ func (o *Owner) ShowMark(d MarkRecords, s *proto.Session) {
 	}
 }
 
-// W122ResolvedModel returns the concrete gateway identity of an alias for the
+// ResolvedModel returns the concrete gateway identity of an alias for the
 // launcher, or the model itself when the catalog does not resolve it.
-func W122ResolvedModel(list proto.LauncherModels, model string) string {
+func ResolvedModel(list proto.LauncherModels, model string) string {
 	if r := assistantrecovery.ResolvedDefault(list, model); r != "" {
 		return r
 	}
@@ -181,4 +183,18 @@ func W122ResolvedModel(list proto.LauncherModels, model string) string {
 		}
 	}
 	return model
+}
+
+// SessionMarker decorates a single already-read row with the live recovery state.
+func (o *Owner) SessionMarker(id string, row record.View) *proto.ModelRecovery {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.markerLocked(id, row.ModelRecovery())
+}
+
+func (o *Owner) markerLocked(id string, saved *proto.ModelRecovery) *proto.ModelRecovery {
+	if r, known := o.marks[id]; known {
+		return r
+	}
+	return saved
 }

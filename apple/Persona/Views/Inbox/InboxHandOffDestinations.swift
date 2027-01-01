@@ -1,5 +1,7 @@
 #if os(iOS)
 import Foundation
+import PersonaAssistant
+import PersonaWire
 
 /// Only the item's manager can offer an existing conversation. A search hit is never an offer.
 nonisolated struct InboxHandOffPage: Decodable, Sendable {

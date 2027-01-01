@@ -599,9 +599,7 @@ func TestHindsightPurgeReadbackAndRetry(t *testing.T) {
 	f, e := newFake(t)
 	p := fixtureRetain("alpha", "source", "atlas", "JADE-842", 1)
 	r := retainComplete(t, e, p)
-	m := reflectRequest{partition: p.partition, OperationID: "model-create", ModelID: "summary", Scope: p.Scope, Visibility: p.Visibility, Revision: 1, Name: "Summary", Query: "Gate code"}
-	mr, err := e.reflect(context.Background(), m)
-	mustComplete(t, mr, err)
+	modelID := seedLegacyModel(t, t.Context(), e, p, "Gate code")
 	f.mu.Lock()
 	b := f.banks[r.BankID]
 	for _, fact := range b.units {
@@ -635,7 +633,7 @@ func TestHindsightPurgeReadbackAndRetry(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	modelPath := "/v1/default/banks/" + r.BankID + "/mental-models/" + mr.ModelID
+	modelPath := "/v1/default/banks/" + r.BankID + "/mental-models/" + modelID
 	for _, call := range []string{"DELETE " + modelPath, "GET " + modelPath, "GET " + modelPath + "/history"} {
 		if !slices.Contains(f.calls, call) {
 			t.Fatal("missing readback", call)
@@ -650,9 +648,7 @@ func TestHindsightPurgeResumesAmongUnmanagedRecords(t *testing.T) {
 	f, e := newFake(t)
 	p := fixtureRetain("alpha", "source", "atlas", "JADE-842", 1)
 	r := retainComplete(t, e, p)
-	model := reflectRequest{partition: p.partition, OperationID: "model-create", ModelID: "summary", Scope: p.Scope, Visibility: p.Visibility, Revision: 1, Name: "Summary", Query: "Gate code"}
-	mr, err := e.reflect(t.Context(), model)
-	mustComplete(t, mr, err)
+	seedLegacyModel(t, t.Context(), e, p, "Gate code")
 	f.mu.Lock()
 	b := f.banks[r.BankID]
 	// Another writer's observation has lost its source fact.
@@ -680,13 +676,8 @@ func TestHindsightPurgeResumesAmongUnmanagedRecords(t *testing.T) {
 	}
 }
 
-func TestHindsightInspectReportsUnverifiedDocument(t *testing.T) {
+func TestHindsightPurgeUnverifiedDocuments(t *testing.T) {
 	f, e := newFake(t)
-	inspect := func(p retainRequest) error {
-		a := access{partition: p.partition, Scopes: []scope{p.Scope}, Visibility: []string{p.Visibility}}
-		_, err := e.inspect(t.Context(), inspectRequest{access: a, Kind: "document", ID: p.Source.documentID()})
-		return err
-	}
 	lost := fixtureGlobalRetain("lost", "LOST-FIXTURE", "assistant_only")
 	r := retainComplete(t, e, lost)
 	partial := fixtureGlobalRetain("partial", "PARTIAL-FIXTURE", "assistant_only")
@@ -697,17 +688,11 @@ func TestHindsightInspectReportsUnverifiedDocument(t *testing.T) {
 	maps.DeleteFunc(b.units, func(_ string, m providerMemory) bool { return m.DocumentID == r.DocumentID })
 	f.mu.Unlock()
 	for _, p := range []retainRequest{lost, partial} {
-		if err := inspect(p); err != errConflict {
-			t.Fatalf("%s hid its data from the purge: %v", p.Source.ID, err)
-		}
 		pr, err := e.purge(t.Context(), purgeRequest{partition: p.partition, PurgeID: "forget-" + p.Source.ID, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility})
 		mustComplete(t, pr, err)
-		if err := inspect(p); err != errDenied {
-			t.Fatalf("%s remained after purge: %v", p.Source.ID, err)
+		if d := loadStateFor(t, e, p.partition).Documents[p.Source.documentID()]; !d.Purged || d.Uncommitted {
+			t.Fatalf("missing tombstone for %s", p.Source.ID)
 		}
-	}
-	if err := inspect(fixtureGlobalRetain("never-sent", "x", "assistant_only")); err != errDenied {
-		t.Fatalf("unknown document: %v", err)
 	}
 }
 

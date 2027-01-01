@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -124,7 +125,7 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	startedAt := time.Now()
 	var newID string
 	if clean || briefing {
-		newID = c.host.NewGuestSessionID()
+		newID = newSessionUUID()
 		if clean {
 			c.NoteCleanRound(newID, task.ID)
 		}
@@ -138,7 +139,7 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	if err == nil && !matched {
 		c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, startedAt, snapshot)
 	}
-	return sess, err != nil && c.host.SendUnknown(err), err
+	return sess, err != nil && c.sendUnknown(err), err
 }
 
 func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
@@ -161,7 +162,7 @@ func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snap
 	c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, time.Now(), snapshot)
 	if err := c.resumeOwn(ctx, sess.MachineID, sess.SessionID, params, task.PromptSelections, dispatch); err != nil {
 		c.EndRound(sess.MachineID, sess.SessionID, task.ID)
-		return sess, c.host.SendUnknown(err), nativeThreadStartedError{err}
+		return sess, c.sendUnknown(err), nativeThreadStartedError{err}
 	}
 	sess.Status, sess.State = proto.StatusWorking, proto.StateWorking
 	return sess, false, nil
@@ -324,12 +325,22 @@ func (c *Component) failTaskRun(ctx context.Context, t Task, run ScheduleRun, er
 			c.SettleFailureNoticeFailure(ctx, t, run, run.Error, streak)
 		}
 		c.oneOffNotStarted(ctx, t, run, err)
-		canFallBack := !models.LocalNodeRefused(err) && !errors.Is(err, models.ErrScheduledLauncherUnsupported)
+		canFallBack := !models.LocalNodeRefused(err) &&
+			!errors.Is(err, models.ErrScheduledLauncherUnsupported) &&
+			!isAccountRestrictedPreDispatchError(err, run.Error)
 		if reran, escalated := c.fallBackOrEscalate(ctx, t, run, run.MachineID, run.Error, canFallBack); !reran && !escalated {
 			c.relayConclusion(ctx, t, run, run.MachineID, proto.Session{}, run.Error)
 		}
 	}
 	return proto.Session{}, err
+}
+
+func isAccountRestrictedPreDispatchError(err error, text string) bool {
+	if modelretry.AccountRestricted(text) {
+		return true
+	}
+	var re *rpc.Error
+	return errors.As(err, &re) && (re.Code == proto.TurnErrorAccountRestricted || modelretry.AccountRestricted(re.Message))
 }
 
 // Only structured parameter refusals stop the automatic retry. Provider configuration can change between

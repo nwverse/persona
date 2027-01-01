@@ -1125,8 +1125,13 @@ class SpatialAppController(
         override fun stopVoiceAndSend() = dictationCoordinator.stopVoiceListening(autoSend = true)
         override fun cancelVoice() = dictationCoordinator.cancelOrbVoiceListeningOnly()
         override fun dispatchPrompt(text: String, hubGen: Long?): Boolean = dispatchVoicePrompt(text, hubGen)
-        override fun resolve(interaction: Interaction, action: AnswerAction, hubGen: Long, spoken: Boolean) =
-            approvalCoordinator.resolveInteraction(interaction, action, AnswerDraft(), hubGen, spoken)
+        override fun resolve(
+            interaction: Interaction,
+            action: AnswerAction,
+            hubGen: Long,
+            spoken: Boolean,
+            entry: persona.core.domain.answer.AnswerEntry,
+        ) = approvalCoordinator.resolveInteraction(interaction, action, AnswerDraft(), hubGen, spoken, entry)
         override suspend fun fetchPending(hubGen: Long): List<Interaction>? =
             connectionCoordinator.fetchPendingInteractions(hubGen)
         override fun reconnectHub() = connectionCoordinator.reconnectHub()

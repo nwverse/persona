@@ -84,13 +84,14 @@ func (b *Book) readItemLocked(it *record.InboxItem) inboxreconcile.ReadItem {
 // ReconcileStage is the guarded change one inbox_reconcile request stages: the guard decision and, when it passes,
 // the settled write plus the fields the root needs to save and answer.
 type ReconcileStage struct {
-	write    *Write
-	ref      Ref
-	version  string
-	recID    string
-	tell     bool
-	doneBy   string
-	guardErr error
+	write     *Write
+	ref       Ref
+	version   string
+	recID     string
+	tell      bool
+	doneBy    string
+	replyOwed bool
+	guardErr  error
 }
 
 // Write is the settled write to save.
@@ -106,7 +107,11 @@ func (s ReconcileStage) Tell() bool { return s.tell }
 func (s ReconcileStage) Result(req inboxreconcile.ParsedRequest) (assistantwire.InboxReconcileResult, error) {
 	switch {
 	case errors.Is(s.guardErr, inboxreconcile.ErrAlreadyDone):
-		return inboxreconcile.DoneResult(req, false, s.doneBy, s.version, ""), nil
+		res := inboxreconcile.DoneResult(req, false, s.doneBy, s.version, "")
+		if s.replyOwed {
+			res.Warning = inboxreconcile.OwedReplyWarning
+		}
+		return res, nil
 	case errors.Is(s.guardErr, inboxreconcile.ErrAlreadyOpen):
 		return inboxreconcile.UndoResult(req, false, s.version), nil
 	case s.guardErr != nil:
@@ -114,7 +119,11 @@ func (s ReconcileStage) Result(req inboxreconcile.ParsedRequest) (assistantwire.
 	case req.Action() == assistantwire.InboxReconcileUndo:
 		return inboxreconcile.UndoResult(req, true, s.version), nil
 	default:
-		return inboxreconcile.DoneResult(req, true, s.doneBy, s.version, s.recID), nil
+		res := inboxreconcile.DoneResult(req, true, s.doneBy, s.version, s.recID)
+		if s.replyOwed {
+			res.Warning = inboxreconcile.OwedReplyWarning
+		}
+		return res, nil
 	}
 }
 
@@ -134,7 +143,13 @@ func (b *Book) ReconcileStage(req inboxreconcile.ParsedRequest, vis *assistantwi
 			doneBy = it.DoneBy
 			version = record.VersionOf(it)
 		}
-		return ReconcileStage{ref: b.ref(it), version: version, doneBy: doneBy, guardErr: err}
+		stage := ReconcileStage{ref: b.ref(it), version: version, doneBy: doneBy, guardErr: err}
+		// An idempotent replay of an already persisted closure must still report the reminder from
+		// the locked snapshot; after undo the item is open and takes the normal close path instead.
+		if errors.Is(err, inboxreconcile.ErrAlreadyDone) {
+			stage.replyOwed = inboxreconcile.OwesExternalReply(snap)
+		}
+		return stage
 	}
 	w := BeginWrite(it)
 	recID, tell := "", false
@@ -160,7 +175,8 @@ func (b *Book) ReconcileStage(req inboxreconcile.ParsedRequest, vis *assistantwi
 	}
 	ver := record.VersionOf(it)
 	b.Settle(w)
-	return ReconcileStage{write: w, ref: w.ref, version: ver, recID: recID, tell: tell, doneBy: record.DoneByManager}
+	return ReconcileStage{write: w, ref: w.ref, version: ver, recID: recID, tell: tell,
+		doneBy: record.DoneByManager, replyOwed: !undo && inboxreconcile.OwesExternalReply(snap)}
 }
 
 // ReconcileSnapshot builds the guard snapshot the inbox_reconcile tool evaluates for one item. The caller holds mu.

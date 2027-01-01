@@ -65,7 +65,7 @@ func NarrowsStandingAuthorizations(key, action string, value json.RawMessage) bo
 // RedLineSettings are the settings of Tier3HardRedLine beside those SensitiveKey tells, as BatchConflictGroup names them.
 func RedLineSettings() []string {
 	return append(AlwaysOwnersSettings(),
-		DeliveryGateKey, ParkWatchAutoApproveKey, permissions.OrchestrationPolicyKey, permissions.PermissionTierKey, RelayMaxHopsKey,
+		DeliveryGateKey, ParkWatchAutoApproveKey, permissions.OrchestrationPolicyKey, permissions.PermissionTierKey, permissions.PermissionPolicyKey, RelayMaxHopsKey,
 		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey, "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
 		"assistant.modules", db.ModulesSettingKey,
@@ -210,6 +210,7 @@ func fleetSetting(key string) bool {
 		"assistant.main_handoff_skips_background",
 		"assistant.background_supervisor_keeps_context",
 		"assistant.auto_review_focus_prompt",
+		"assistant.review_slot_gate",
 		"assistant.max_rework_rounds",
 		"assistant.review_sample_percent",
 		"assistant.agent_tasks",

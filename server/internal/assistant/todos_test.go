@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"slices"
@@ -935,7 +936,7 @@ func TestColdTodoProgressView(t *testing.T) {
 		t.Fatal("precondition: completed history was not kept cold")
 	}
 	read := func(text string) *TaskProgress {
-		p := &TaskProgress{Kind: upReportProgress, Text: text, Evidence: []string{"reference"}}
+		p := &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, Evidence: []string{"reference"}}
 		s.todos.mu.Lock()
 		s.todos.todos["history"].Supervision.Progress = p
 		s.todos.mu.Unlock()

@@ -98,6 +98,7 @@ type vault struct {
 func startTokens(t *testing.T, v *vault, src *tokenSource, appID string) *exttest.Host {
 	t.Helper()
 	h := exttest.StartWith(t, Manifest, exttest.Serve(t, program(src)), func(p *wire.InitializeParams) {
+		delete(p.Active, ext.ChannelNamespace)
 		p.Config = json.RawMessage(`{"app_id":"` + appID + `"}`)
 		p.Secrets = map[string]string{appSecretName: "synthetic-app-secret"}
 	})
@@ -259,7 +260,7 @@ func TestTokensFailures(t *testing.T) {
 			t.Errorf("%s: data %s", c.name, e.Data)
 		}
 	}
-	bare := exttest.StartWith(t, Manifest, exttest.Serve(t, Program()), nil)
+	bare := exttest.StartWith(t, Manifest, exttest.Serve(t, Program()), func(p *wire.InitializeParams) { delete(p.Active, ext.ChannelNamespace) })
 	var e *ext.Error
 	if err := bare.Call("lark_tokens.user", refreshCall(p, "x"), nil); !errors.As(err, &e) || e.Code != "unavailable" {
 		t.Errorf("without a secret: %v", err)

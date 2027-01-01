@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -367,7 +368,7 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			task.DoneWhen = len(t.Supervision.DoneWhen)
 			if p := t.Supervision.Progress; p != nil && !todobook.IsCodexRouteProgress(p) {
 				lead := taskLead(st, agents)
-				if livesnapshot.ShowProgressReport(st, t.Supervision.StateOf(t), todobook.ReviewUserCheck, taskStateSeenOpen, p.Kind, upReportProgress, task.Last, p.At, lead.UpdatedAt, t.DoneAt) {
+				if livesnapshot.ShowProgressReport(st, t.Supervision.StateOf(t), todobook.ReviewUserCheck, taskStateSeenOpen, p.Kind, supervisequeue.UpReportProgress, task.Last, p.At, lead.UpdatedAt, t.DoneAt) {
 					reported(&task, p, lead, loc)
 				}
 			}

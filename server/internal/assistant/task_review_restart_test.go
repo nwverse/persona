@@ -42,7 +42,7 @@ func TestRestoredTaskReviewBeforeFirstNodeList(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			old := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review@" + v.UpdatedAt.UTC().Format(time.RFC3339Nano), Detail: entry.Signal.Detail}
+			old := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review@" + v.UpdatedAt.UTC().Format(time.RFC3339Nano), Detail: entry.Signal.Detail}
 			s.signal(old)
 			if when == "delivered" {
 				setSuperviseTimingsForTest(s, shortSuperviseTimings)
@@ -81,12 +81,12 @@ func TestOrdinaryTaskReviewKeyKeepsDistinctEvents(t *testing.T) {
 		t.Fatal("review identity changed across SQL precision or merged the next review")
 	}
 	legacy := &turns.TurnSignal{Kind: supervisequeue.SigReview, Key: "review@" + at.Format(time.RFC3339Nano)}
-	for _, g := range []superviseSignal{
+	for _, g := range []supervisequeue.Signal{
 		{Kind: supervisequeue.SigReview, Key: key(stored.Add(time.Microsecond))},
 		{Kind: supervisequeue.SigReview, Key: "review@" + at.Add(time.Nanosecond).Format(time.RFC3339Nano)},
 		{Kind: supervisequeue.SigReview, Key: key(stored), Recipient: "new-supervisor"},
 		{Kind: supervisequeue.SigReview, Key: key(stored), To: "other-conversation"},
-		{Kind: supervisequeue.SigReview, Key: externalPRReviewPrefix + stored.Format(time.RFC3339Nano)},
+		{Kind: supervisequeue.SigReview, Key: supervisequeue.ExternalPRReviewPrefix + stored.Format(time.RFC3339Nano)},
 		{Kind: supervisequeue.SigUnjudged, Key: key(stored)},
 	} {
 		if taskapp.TurnSignalMatches(legacy.Kind, legacy.Key, legacy.Recipient, g.Kind, g.Key, g.Recipient, g.To) {

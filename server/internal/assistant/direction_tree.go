@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -264,7 +265,7 @@ func bgDeletionCacheTTL(ctx context.Context, base time.Duration) time.Duration {
 	return fleetinventory.DeletionCacheTTL(ctx, base)
 }
 func cachedDeletedConversationsFor(s *Service, ctx context.Context, machine string, ids []string, far map[string]string) (map[string]deletedConversation, bool) {
-	return fleetinventory.CachedDeletedByOrigin(ctx, s.deletedConversationsSnapshot, machine, ids, far, lookupRuntimeListID)
+	return fleetinventory.CachedDeletedByOrigin(ctx, s.deletedConversationsSnapshot, machine, ids, far, archiveread.LookupRuntimeListID)
 }
 
 // directionTreeSync rebuilds and broadcasts {"type":"directions"} when the digest changes after to-dos load.
@@ -502,11 +503,8 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 		groups = tb.directionLastSessions(s.todos.taskFollowers(s.canonical))
 		tb.result.partial = true
 	}
-	// A filed session may still have a saved title, including in the last good tree.
 	for id, rows := range groups {
-		groups[id] = fleetinventory.VisibleTitles(ctx, s.taskVisibility(), rows, func(r *directionSession) (string, string, *string) {
-			return r.MachineID, r.SessionID, &r.Title
-		})
+		groups[id] = s.taskVisibility().Directions(ctx, rows)
 	}
 	tb.directionTreeSessionRows(groups, out)
 	for i := range out.Directions {
@@ -1125,7 +1123,7 @@ func (tb *treeBuild) leaderOf(t Todo) (treeAttach, bool) {
 func (tb *treeBuild) agentHidden(machine, sid string) bool {
 	c, listed := tb.sessions[[2]string{machine, sid}]
 	canon := tb.s.canonical(machine)
-	_, archived := tb.s.agentArchives.snapshot.ArchivedAt(canon, sid)
+	_, archived := tb.s.agentArchives.Published().ArchivedAt(canon, sid)
 	return sidebar.TreeAgentHidden(c, listed, archived, tb.s.agentPrefs().HubSessionHidden(canon, sid, c, listed))
 }
 

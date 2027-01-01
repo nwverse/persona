@@ -312,6 +312,10 @@ type RepositoryProviderItem = wire.RepositoryProviderItem
 // (docs/extensions/extensions.md "Looking up a word").
 type TextLookupItem = wire.TextLookupItem
 
+// PeopleLookupItem is a contribution to people_lookup: a provider that resolves exact person identifiers in message
+// text into inline person pills and profile cards (docs/extensions/extensions.md "Looking up people").
+type PeopleLookupItem = wire.PeopleLookupItem
+
 // CodeIntelligenceItem is a contribution to code_intelligence: a provider the built-in file viewer asks where a name
 // is defined, implemented and used, what it is and what a file holds (docs/extensions/extensions.md "Code
 // intelligence for the file viewer").

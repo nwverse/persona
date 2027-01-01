@@ -27,12 +27,12 @@ func TestTaskScopeInvalidatesTerminalReview(t *testing.T) {
 			judgeError error
 			wantSignal string
 		}{
-			{name: "added criterion", change: "add", verdict: verdictNotDone, wantSignal: sigIdle},
+			{name: "added criterion", change: "add", verdict: verdictNotDone, wantSignal: supervisequeue.SigIdle},
 			{name: "replaced criteria", change: "replace", verdict: verdictUnsure, wantSignal: supervisequeue.SigUnjudged},
-			{name: "removed criterion", change: "remove", verdict: verdictNotDone, wantSignal: sigIdle},
+			{name: "removed criterion", change: "remove", verdict: verdictNotDone, wantSignal: supervisequeue.SigIdle},
 			{name: "judge unavailable", change: "add", judgeError: errors.New("judge unavailable"), wantSignal: supervisequeue.SigUnjudged},
 			{name: "completed follow-up", change: "add", verdict: verdictDone, wantSignal: supervisequeue.SigReview},
-			{name: "existing rework round", change: "add", round: 1, verdict: verdictNotDone, wantSignal: sigIdle},
+			{name: "existing rework round", change: "add", round: 1, verdict: verdictNotDone, wantSignal: supervisequeue.SigIdle},
 			{name: "same criteria", change: "same", verdict: verdictNotDone},
 			{name: "reordered criteria", change: "reorder", verdict: verdictNotDone},
 			{name: "expected time only", change: "time", verdict: verdictNotDone},
@@ -104,7 +104,7 @@ func TestTaskScopeInvalidatesTerminalReview(t *testing.T) {
 				s.superviseJudged(ctx, current, time.Now(), turns.TaskDoneCheck{Verdict: c.verdict, Reason: "Follow-up result"}, c.judgeError)
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
-				for _, kind := range []string{sigIdle, supervisequeue.SigUnjudged, supervisequeue.SigReview} {
+				for _, kind := range []string{supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigReview} {
 					_, pending := s.supervise.pending[todo.ID+"|"+kind]
 					_, sent := s.supervise.sent[todo.ID+"|"+kind]
 					if got, want := pending || sent, kind == c.wantSignal; got != want {

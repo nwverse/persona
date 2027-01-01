@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- Passing the token examples did not show that the readers disagreed at `1005` and `Int64.max` (#52479).
+  Send integer request text to every reader before parsing it in JavaScript: converting it to `Number` can move a
+  value across a decimal rounding boundary before the formatter runs. Check ties on both sides of zero.
+
 - In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
   If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
   preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
@@ -337,7 +341,7 @@
 
 - `@MainActor` does not serialize Swift Testing (2026-11-06, #2025). Async `@Test`s interleave at await; the old real-WebView suite lacked `.serialized`, and mixed execution with the security suite timed out loading the network-positive-control page. Declare resource suites `@Suite(.serialized)` and validate the two WebKit suites in separate batches. Preserve original page-wait bounds, network positive controls, and zero-connection assertions; no extra time or skipped controls to pass.
 
-- Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
+- Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/machineops/ports_rpc.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
@@ -551,6 +555,10 @@ Gradle then called the tests up to date and skipped them. A deliberately broken 
 
 **To check the setup**, break one rule on purpose and confirm the binding tests fail before trusting them.
 
+Run `scripts/ci/core.sh` and `:core:rustcore:test` serially in a checkout (#51759). The Gradle host build writes to
+the same Cargo debug directory. Cargo can finish linking the tests, then rustdoc can lose an `--extern` library
+while the other build replaces it. A missing JNI rlib at that point does not necessarily mean a missing dependency.
+
 ## Linux shows a child still in exec with an empty environment (2026-12-08, #25627)
 
 `exec.Cmd.Start` returns once the child has started its `exec`, not once it has finished: on Linux, for some
@@ -592,7 +600,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and the Office generator tests (now in `server/extensions/office`) failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
@@ -805,6 +813,37 @@ A new `schema/wire` definition's name must be new in every language the schema g
 Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture checks for new Go wire fields (#29753).
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
+
+## Compare the common contract and known policy differences separately (#52421)
+
+An offline link check needs the same fake resolver as the Go fixture. The node blocks more metadata addresses
+than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
+result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
+lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
+
+## Keep an ordinary message distinct from a failed native call (#52502)
+
+An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
+assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
+Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
+
+## Stream a large projection batch into Node (#52648)
+
+A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
+`readFileSync(0)` reader failed with `EAGAIN` between writes. Read the complete batch with
+`await json(process.stdin)` from `node:stream/consumers`, then compare the result count as well as every row.
+
+## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
+
+Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.
+Decode the string before matching the enum and test both forms. Otherwise a malformed interaction can gain actions.
+
+## Compare page identity separately from a Desktop route (#52246)
+
+A missing `route` in the deep-link fixture makes no assertion about Desktop. For example, a Live Activity row
+names a session without a route expectation, but Desktop still builds a route for it. Check the complete page
+first, then the pinned routes and refusals. Compare the other routes with Desktop itself, not a reconstructed
+hub path: the two query encoders disagree on `~` and `*`.
 
 ## Live-only Go tests need their own compile pass (2026-11-11, #4654)
 
@@ -1098,8 +1137,8 @@ Retain strict checks for the complete target set, existing modules, artifact pat
 ## Go tests requiring macOS built-in commands (2026-11-02)
 
 - The Messages reader needs SQLite with JSON output. For a portable run, install `sqlite3` on PATH and use the
-  synthetic home under `server/extensions/imessage/reader/testdata/home`. From `server/`, run
-  `go test -count=1 ./internal/connector/conformance/imessagetest`. The opt-in parity writer requires SQLite.
+  synthetic home under `extensions/imessage/testdata/home`. From `extensions/imessage/`, run
+  `go test -count=1 ./...` (and from `server/`, `go test -count=1 ./internal/connector/conformance/imessagetest`).
 - `sqlite3 -json` prints nothing for no rows, not `[]`; check empty before parsing.
 
 ## Go tests dependent on time of day (2026-11-03, #656, #664)
@@ -1565,6 +1604,20 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
 - Presence tests wait for the existing state notification or report-request counter before checking the result (#2820). A negative observation keeps its entire window and fails immediately on an early result; it does not prove an unobservable internal wait has started. A wall-clock-seeded connection number needs a bounded check of that actual clock boundary, not a fixed startup delay.
 
 - A hosted test can install its app and establish the test-manager session yet never receive a PID from the app-launch request (#2671). Keep that distinct from a test assertion or a later shutdown error. Compare launch options with a passing run before changing them: `wait_for_debugger=1` also occurs in successful XCTest launches. Capture only the owned synthetic app and simulator's launch metadata within the original readiness window, with bounded time and output. An empty or unavailable diagnostic does not establish a cause, and adding diagnostics does not prove the launch fault is repaired.
+
+## A byte differential can agree on two refusals (#52526)
+
+- Count successful generated requests separately for each projection. A missing session state made a whole
+  search corpus return the same empty buffer on both builds. Check original fixture answers independently,
+  distinguish empty buffers from valid empty JSON and URL refusals, and fail if too few generated inputs succeed.
+
+## Measuring a storage backlog on a worker thread (#52280)
+
+- A thread-local allocator on the dispatching thread misses the worker's allocations. Queue a fixed burst first and
+  run the real worker on the metered thread. Separately race live producers against a disk reader. Count actual
+  replacements and syncs, not requests: consecutive saves can replace a pending value even without group commit.
+  Check that competing writers really completed syncs. To reproduce slow storage, delay the real sync calls rather
+  than replacing them, and keep the original queue timeout.
 
 ## Warm allocation measurements need one processor (2026-11-10, #3390)
 

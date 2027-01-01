@@ -113,7 +113,7 @@ func (h *Manager) imessageSelection(row *extension.Extension) (machine string, l
 			return machine, false
 		}
 	}
-	if imessageExplicitlyDisabled(row) {
+	if imessageExplicitlyDisabled(row) || row != nil && h.extensions != nil && h.extensions.reg != nil && h.extensions.reg.BlocksLegacyConfigMigration(context.Background(), row.Record) {
 		return "", false
 	}
 	if row != nil && row.Record.Source != extension.SourceBuiltin || !h.cfg.IMessage.Configured() {
@@ -205,7 +205,7 @@ func (h *Manager) migrateIMessage(ctx context.Context) {
 	}
 	reg := h.extensions.reg
 	p := h.imessageRow()
-	if p == nil || p.Record.Source != extension.SourceBuiltin || p.Problem != "" {
+	if p == nil || p.Record.Source != extension.SourceBuiltin || p.Problem != "" || h.extensions.reg.BlocksLegacyConfigMigration(ctx, p.Record) {
 		return
 	}
 	if imessageRowPickedMac(p) != "" {

@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"sync"
@@ -656,7 +657,7 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 
 			// Simulate a late-arriving progress write carrying an older timestamp than the current stretch.
 			fx.s.noteProgress(ctx, fx.todo.ID, TaskProgress{
-				Kind: upReportDone, Text: "old turn done", At: reportAt, Machine: "box", Session: fx.sid,
+				Kind: supervisequeue.UpReportDone, Text: "old turn done", At: reportAt, Machine: "box", Session: fx.sid,
 			})
 			doneRow := fx.finishRow(2, "New stretch finished")
 			fx.f.setSessions("box", doneRow)
@@ -762,9 +763,9 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 				t.Fatalf("spawned subagent report fast-settled parent task: %d receipts", n)
 			}
 
-			// Defense in depth: even if Progress carried upReportDone from sub-1, canFastSettleDoneReport fails closed.
+			// Defense in depth: even if Progress carried supervisequeue.UpReportDone from sub-1, canFastSettleDoneReport fails closed.
 			fx.s.noteProgress(ctx, fx.todo.ID, TaskProgress{
-				Kind: upReportDone, Text: "forced subagent done", At: time.Now().UTC(), Machine: "box", Session: "sub-1",
+				Kind: supervisequeue.UpReportDone, Text: "forced subagent done", At: time.Now().UTC(), Machine: "box", Session: "sub-1",
 			})
 			if fx.s.canFastSettleDoneReport(ctx, "box", "sub-1", time.Now()) {
 				t.Fatal("canFastSettleDoneReport returned true for spawned subagent with active primary")

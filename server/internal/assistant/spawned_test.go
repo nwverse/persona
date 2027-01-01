@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -97,14 +98,9 @@ func TestSpawnedConversationSilentEndTellsParent(t *testing.T) {
 func TestSpawnedConversationNoticeKeepsHopLimit(t *testing.T) {
 	atLastHop := func(t *testing.T) (*spawnHarness, string) {
 		h := newSpawnHarness(t)
-		b := &h.s.relays
-		b.mu.Lock()
-		if !h.s.relayLocked(context.Background()) {
-			b.mu.Unlock()
-			t.Fatal("relay state")
-		}
-		b.st.Hops["parent-1"] = relayHop{Hop: relayMaxHops - 1, At: time.Now().UTC()} // the parent works on a relayed message
-		b.mu.Unlock()
+		editRelay(t, h.s, func(st *savedRelay) {
+			st.Hops = map[string]savedHop{"parent-1": {Hop: autonomy.DefaultRelayMaxHops - 1, At: time.Now().UTC()}} // the parent works on a relayed message
+		})
 		return h, h.spawn(t) // the child is at the last hop
 	}
 	failed := func(id string) proto.Session {

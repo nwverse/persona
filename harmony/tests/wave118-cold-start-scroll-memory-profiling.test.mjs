@@ -172,6 +172,7 @@ const hooks = registerHooks({
         assertFalse: () => assert.equal(actual, false), assertEqual: value => assert.equal(actual, value) });
     `);
     if (url.endsWith('.so')) return module('export default undefined;');
+    if (url === 'bench:@kit.CoreFileKit') return module('export const fileIo = {};');
     if (url.startsWith('bench:')) return module(`
       export const AbilityConstant = { MemoryLevel: { MEMORY_LEVEL_MODERATE: 0 } }, appMemoryOptimizer = {};
       export class FrameCallback {}

@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -37,13 +40,11 @@ func checkQuoteRefusal(t *testing.T, d *dispatchPolicyHarness, selector string, 
 		}
 	}
 	var book json.RawMessage
-	found, err := d.s.store().Setting(context.Background(), relayQuotesKey, &book)
+	found, err := d.s.store().Setting(context.Background(), relayfold.RelayQuotesKey, &book)
 	if err != nil || found || d.f.sent() != initial {
 		t.Errorf("refusal sent %d messages, saved quote book = %t, read error = %v", d.f.sent()-initial, found, err)
 	}
-	d.s.relays.mu.Lock()
-	defer d.s.relays.mu.Unlock()
-	if len(d.s.relays.sent) != 0 || len(d.s.relays.quoted) != 0 {
+	if m := relayMemoryOf(d.s); len(m.Sent) != 0 || len(m.Quoted) != 0 {
 		t.Error("refusal consumed a relay allowance")
 	}
 	return msg
@@ -235,12 +236,12 @@ func TestQuoteLongPartsSurviveQueueAndRestart(t *testing.T) {
 		}
 		d.s.keepQuote(ctx, d.mainID, *q)
 		// The relay queue persists in JSON until the receiver can take it.
-		msg := relayMsg{From: d.mainID, FromTitle: "Park", Tool: "conversation_send", Text: "update the map", Hop: 1, Quote: q}
+		msg := relay.Message{From: d.mainID, FromTitle: "Park", Tool: "conversation_send", Text: "update the map", Hop: 1, Quote: q}
 		data, err := json.Marshal(msg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var restored relayMsg
+		var restored relay.Message
 		if err := json.Unmarshal(data, &restored); err != nil {
 			t.Fatal(err)
 		}
@@ -257,7 +258,7 @@ func TestQuoteLongPartsSurviveQueueAndRestart(t *testing.T) {
 		}
 	}
 	// An old whole-message queue record has no part fields and still renders with its source message id.
-	var legacy relayMsg
+	var legacy relay.Message
 	if err := json.Unmarshal([]byte(`{"quote":{"text":"paint the bridge","message_id":"legacy-message","conversation":"park"}}`), &legacy); err != nil {
 		t.Fatal(err)
 	}
@@ -276,9 +277,7 @@ func TestQuotePartsShareOneRelayAllowance(t *testing.T) {
 			t.Fatal(res.Content[0].Text)
 		}
 	}
-	d.s.relays.mu.Lock()
-	defer d.s.relays.mu.Unlock()
-	if len(d.s.relays.quoted) != 1 || len(d.s.relays.sent[[2]string{d.mainID, d.sideID}]) != 1 {
+	if m := relayMemoryOf(d.s); len(m.Quoted) != 1 || len(m.Sent[writerlease.PackTuple(d.mainID, d.sideID)]) != 1 {
 		t.Fatal("only the first passage from a message to this target should go free")
 	}
 }

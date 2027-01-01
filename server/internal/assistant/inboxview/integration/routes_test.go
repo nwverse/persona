@@ -75,7 +75,9 @@ func newItem(id string, now time.Time) record.InboxItem {
 	return record.InboxItem{ID: id, Title: "Prepare the examples", Source: "mail", StartedAt: now, UpdatedAt: now, Tier: record.TierAction}
 }
 
-func seedItems(t *testing.T, st *observedStore, items ...record.InboxItem) {
+func seedItems(t *testing.T, st interface {
+	PutInboxItem(context.Context, string, []byte, time.Time, *time.Time) error
+}, items ...record.InboxItem) {
 	t.Helper()
 	for _, item := range items {
 		raw, err := json.Marshal(item)
@@ -380,7 +382,15 @@ func projectsLiveAssociations(t *testing.T, checklist bool) {
 		got.Items[0].LinkedTasks[0].SourceKind != w.TaskLinkSourceBinding {
 		t.Fatalf("history projection: %+v", got.Items)
 	}
-	if got := request[assistant.InboxTree](t, s, "GET", "/api/v1/inbox/tree/inbox/inbox-live", "", "", 200); got.Item == nil ||
+	if got := request[struct {
+		Node      record.InboxParent `json:"node"`
+		Ancestors []struct {
+			record.InboxParent
+			Item *record.InboxItem `json:"item,omitempty"`
+		} `json:"ancestors"`
+		Item     *record.InboxItem  `json:"item"`
+		Children []record.InboxItem `json:"children"`
+	}](t, s, "GET", "/api/v1/inbox/tree/inbox/inbox-live", "", "", 200); got.Item == nil ||
 		!reflect.DeepEqual(got.Item.LinkedTasks, want) || len(got.Children) != 1 || len(got.Children[0].LinkedTasks) != 1 ||
 		got.Children[0].LinkedTasks[0].LinkState != w.TaskLinkStateConfirmed {
 		t.Fatalf("tree projection: %+v", got)

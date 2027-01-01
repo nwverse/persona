@@ -70,34 +70,7 @@ type OwnerCancelRecoveryStore interface {
 // OwnPersonFullDevice reports whether r was relayed by the hub for one of the owner's own
 // signed-in full devices (matching the hub's PersonHeader contract: never a hub master token,
 // pairing code, extension, read-only/answer-only device, duplicated headers, or absent headers).
-func OwnPersonFullDevice(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	role, present, valid := assistantwire.SingleRoleHeader(r)
-	if !present || !valid || role != "full" {
-		return false
-	}
-	personCount := 0
-	for k, vals := range r.Header {
-		switch {
-		case strings.EqualFold(k, assistantwire.ExtensionHeader):
-			for _, v := range vals {
-				if strings.TrimSpace(v) != "" {
-					return false
-				}
-			}
-		case strings.EqualFold(k, assistantwire.PersonHeader):
-			for _, v := range vals {
-				if strings.TrimSpace(v) != "1" {
-					return false
-				}
-				personCount++
-			}
-		}
-	}
-	return personCount == 1
-}
+func OwnPersonFullDevice(r *http.Request) bool { return requestrole.OwnPersonFullDevice(r) }
 
 // DecisionOrigin sets row's source and provenance from the caller's role and extension identity:
 // a device writes manual (default) or outcome; an extension writes outcome only with optional ref.
@@ -348,15 +321,36 @@ func hasNonClosePatchEdits(e db.TodoEdit, project *string, partOf, after json.Ra
 }
 
 func parseDeleteOwnerCancel(w http.ResponseWriter, r *http.Request) (decisionID string, expectedVersion *int64, ok bool) {
-	qDecision := strings.TrimSpace(r.URL.Query().Get("owner_cancel_decision_id"))
+	query := r.URL.Query()
+	var qDecision string
+	for _, raw := range query["owner_cancel_decision_id"] {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if qDecision != "" && qDecision != id {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
+			return "", nil, false
+		}
+		qDecision = id
+	}
 	var qVersion *int64
-	if raw := strings.TrimSpace(r.URL.Query().Get("expected_version")); raw != "" {
+	for _, raw := range query["expected_version"] {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
 		v, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || v < 0 {
 			apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
 			return "", nil, false
 		}
-		qVersion = &v
+		if qVersion == nil {
+			qVersion = &v
+		} else if *qVersion != v {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
+			return "", nil, false
+		}
 	}
 	var body struct {
 		OwnerCancelDecisionID string `json:"owner_cancel_decision_id"`

@@ -55,12 +55,12 @@ func (e *BrowserEngine) resolveEntryNoFollow(asked, boundaryRoot string) (*brows
 		return nil, err
 	}
 
-	parentReal, err := e.host.RealPath(parentDisplay)
+	parentReal, err := e.guard.RealPath(parentDisplay)
 	if err != nil {
-		if e.host.IsPathGuardError(err) {
+		if e.guard.IsPathGuardError(err) {
 			return nil, browserBoundaryError(err.Error())
 		}
-		return nil, e.host.ExplainDenied(display, err)
+		return nil, e.guard.ExplainDenied(display, err)
 	}
 	parentReal = filepath.Clean(browserLongPath(parentReal))
 	canonicalLeaf := filepath.Clean(browserLongPath(filepath.Join(parentReal, leafName)))
@@ -68,13 +68,13 @@ func (e *BrowserEngine) resolveEntryNoFollow(asked, boundaryRoot string) (*brows
 	if realRoot != "" && !machinefile.WithinCanonicalRoot(canonicalLeaf, realRoot) {
 		return nil, browserBoundaryError("path escapes the allowed root boundary")
 	}
-	if err := e.host.OffLimitsResolved(canonicalLeaf); err != nil {
+	if err := e.guard.OffLimitsResolved(canonicalLeaf); err != nil {
 		return nil, browserBoundaryError(err.Error())
 	}
 	if e.machineProtectedEntry(canonicalLeaf) {
 		return nil, browserBoundaryError("cannot modify or delete protected directory or file path")
 	}
-	if canonicalLeaf == parentReal || (e.host.Home() != "" && e.host.IsHome(machinefile.Fold(canonicalLeaf))) {
+	if canonicalLeaf == parentReal || (e.guard.Home() != "" && browserIsHome(machinefile.Fold(canonicalLeaf), e.guard.Home())) {
 		return nil, browserBoundaryError("cannot modify or delete protected root directory")
 	}
 	if realRoot != "" && machinefile.Fold(canonicalLeaf) == machinefile.Fold(realRoot) {
@@ -114,7 +114,7 @@ func (e *BrowserEngine) buildEntry(displayPath, canonicalPath, rootPath string, 
 		if target, err := os.Readlink(canonicalPath); err == nil {
 			item.LinkTarget = target
 		}
-		if resolvedTarget, tst, err := e.host.StatSafe(canonicalPath); err == nil {
+		if resolvedTarget, tst, err := e.statSafe(canonicalPath); err == nil {
 			if rootPath != "" && !machinefile.WithinCanonicalRoot(resolvedTarget, rootPath) {
 				item.TargetKind = proto.MachineFileTargetKindOther
 			} else if tst.IsDir() {
@@ -125,7 +125,7 @@ func (e *BrowserEngine) buildEntry(displayPath, canonicalPath, rootPath string, 
 			} else {
 				item.TargetKind = proto.MachineFileTargetKindOther
 			}
-		} else if errors.Is(err, fs.ErrNotExist) || e.host.IsLinkLoopError(err) {
+		} else if errors.Is(err, fs.ErrNotExist) || browserIsLinkLoopError(err) {
 			item.LinkBroken = true
 		}
 	case info.IsDir():
@@ -137,7 +137,7 @@ func (e *BrowserEngine) buildEntry(displayPath, canonicalPath, rootPath string, 
 	}
 
 	sensitive, reason := machinefile.ClassifySensitivePath(displayPath, canonicalPath)
-	if !sensitive && e.host.OffLimitsResolved(canonicalPath) != nil {
+	if !sensitive && e.guard.OffLimitsResolved(canonicalPath) != nil {
 		sensitive = true
 		reason = "protected"
 	}

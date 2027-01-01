@@ -5,7 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,6 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -494,7 +497,7 @@ func TestAgyHoldResumeEnsuresAgyHooks(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	f.reply("pane.report_agent", map[string]any{})
 	file := n.agyHooksFile()
-	n.holdResume(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), "w1:p2", "agy-w1-p2", claudeLaunch{Agent: agyAgent, Launcher: agyAgent})
+	n.holdResume(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), "w1:p2", "agy-w1-p2", termherdr.Launch{Agent: agyAgent, Launcher: agyAgent})
 	if st, _ := agyHooksState(file, mustWanted(t, n)); st != "installed" {
 		t.Fatalf("agy-hooks state after holdResume = %q, want installed", st)
 	}
@@ -599,7 +602,9 @@ func TestAgyHookSubagentPreservesParentReport(t *testing.T) {
 		defer n.mu.Unlock()
 		return n.panes.View().AgyReport("w1:p1")
 	}
-	clearReport := func() { n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(n.paneGrants(), "w1:p1", "")...) }
+	clearReport := func() {
+		n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), "w1:p1", "")...)
+	}
 	send(nodeclient.AgyReport{Event: "PreInvocation", Conversation: parentID, PromptDigest: "d-main", InvocationSteps: 12, LoopbackAddr: "127.0.0.1:43210", PID: 1001})
 	for _, ev := range []string{"PreInvocation", "PostToolUse", "Stop"} {
 		got := send(nodeclient.AgyReport{Event: ev, Conversation: subA, PromptDigest: "d-sub", Settled: true, LoopbackAddr: "127.0.0.1:54321", PID: 2002})
@@ -643,11 +648,11 @@ func TestAgyScanRootsScansWhenHerdrAndHookDiffer(t *testing.T) {
 func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	paneReplies := map[string]map[string]any{
-		"w1:p1": {"pane_id": "w1:p1", "agent": "", "tokens": map[string]string{personaTabToken: "agent"}},
-		"w1:p2": {"pane_id": "w1:p2", "agent": agyAgent, "tokens": map[string]string{personaTabToken: "agy-w1-p2"}},
+		"w1:p1": {"pane_id": "w1:p1", "agent": "", "tokens": map[string]string{reclaim.TabToken: "agent"}},
+		"w1:p2": {"pane_id": "w1:p2", "agent": agyAgent, "tokens": map[string]string{reclaim.TabToken: "agy-w1-p2"}},
 		"w1:p3": {"pane_id": "w1:p3", "agent": agyAgent},
-		"w1:p4": {"pane_id": "w1:p4", "agent": "claude", "tokens": map[string]string{personaTabToken: "s1"}},
-		"w1:p5": {"pane_id": "w1:p5", "agent": agyAgent, "restore_error": "dead", "tokens": map[string]string{personaTabToken: "agy-w1-p5"}},
+		"w1:p4": {"pane_id": "w1:p4", "agent": "claude", "tokens": map[string]string{reclaim.TabToken: "s1"}},
+		"w1:p5": {"pane_id": "w1:p5", "agent": agyAgent, "restore_error": "dead", "tokens": map[string]string{reclaim.TabToken: "agy-w1-p5"}},
 	}
 	paneGetCalls := 0
 	f.handle("pane.get", func(p map[string]any) any {
@@ -676,7 +681,7 @@ func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 		t.Fatalf("expected 6 live pane.get probes, got %d", paneGetCalls)
 	}
 	// Cached layout pane with persona_tab authorizes without issuing a live pane.get RPC.
-	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "w1:p6", Agent: "", Tokens: map[string]string{personaTabToken: "agent"}}}, nil, time.Time{}))
+	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "w1:p6", Agent: "", Tokens: map[string]string{reclaim.TabToken: "agent"}}}, nil, time.Time{}))
 	if !n.authorizeAgyAgentMCP(t.Context(), nil, nil, sockRequest{Pane: "w1:p6", MCPScope: nodeclient.MCPScopeAgyAgent}, false) {
 		t.Fatal("cached layout pane with persona_tab was denied")
 	}
@@ -692,13 +697,13 @@ func TestAgyToolsAreNotLetInByTheHostsBeforeASwitch(t *testing.T) {
 	for name, switched := range map[string]bool{"the same hosts": false, "switched meanwhile": true} {
 		n := &Node{state: newRecords()}
 		row := agyRow(pane, "")
-		row.Tokens = map[string]string{personaTabToken: "agent"}
+		row.Tokens = map[string]string{reclaim.TabToken: "agent"}
 		seedHostAnswer(n, host.Herdr, 1, []host.Agent{row}, nil)
 		deps, probed := n.hooksOrchDeps(), false
 		deps.Starting = func(string) bool { // the first thing asked
 			if switched {
 				n.mu.Lock()
-				n.panes.SwitchHosts(seedGrants{n.paneGrants()})
+				n.panes.SwitchHosts(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)})
 				n.mu.Unlock()
 			}
 			return false

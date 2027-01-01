@@ -10,7 +10,7 @@ import (
 
 // A machine or terminal-host restart takes herdr's panes with it (#1879). A restart of personad alone (an update)
 // leaves the host and its panes running, so restart classification compares against the actual host/herdr boundary
-// (restartBoundaryForPane) rather than only n.boot.node, and exempts explicit clean stops.
+// (RestartBoundaryForPane) rather than only n.boot.node, and exempts explicit clean stops.
 
 func (n *Node) markInterruptedIn(rows []proto.Session, live map[string]bool, pass *claudeRound) {
 	var open map[string]bool
@@ -61,7 +61,7 @@ func (n *Node) paneHostStartTime(pane string) time.Time {
 	return time.Time{}
 }
 
-func (n *Node) restartBoundaryForPane(pane string) time.Time {
+func (n *Node) RestartBoundaryForPane(pane string) time.Time {
 	return record.RestartBoundary(n.boot.node, n.boot.host, n.paneHostStartTime(pane))
 }
 

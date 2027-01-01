@@ -106,7 +106,7 @@ func (h *Manager) sendGroupBot(ctx context.Context, p assistantwire.InboxOutboun
 	unavailable := assistantwire.InboxOutboundSendResult{Outcome: connectorwire.OutboundOutcomeUnavailable}
 	if p.Connector != cliwire.ConnectorID || !outboundvoice.GroupBotRequest(p.Channel, p.Target, "", p.ReplyTo, p.ReplyInThread) ||
 		p.AccountScope != "default" || p.ChatScope != connectorwire.OutboundChatScopeGroup || p.ResolvedTarget != p.Target ||
-		p.RequestKey == "" || callerKey(p.RequestKey, feishuMaxUUID) != p.RequestKey {
+		p.RequestKey == "" || callerKey(p.RequestKey, botguard.MaxUUID) != p.RequestKey {
 		return unavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, outboundSendTimeout)

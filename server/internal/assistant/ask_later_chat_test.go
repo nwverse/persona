@@ -14,6 +14,8 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -69,7 +71,7 @@ func TestAskUserNoWaitTakesNoDefaultAfterTheUserWroteInTheChat(t *testing.T) {
 			e.mustEnd(ix.ID, expiredAnswer)
 			_ = e.end(ix.ID, expiredAnswer) // handed over again: gone
 			// The owner is talking there: the system's word that the card ran out waits for them (#4925).
-			if q, sent := e.s.queuedFor("c1x1x1"), len(e.told("c1x1x1")); q != 1 || sent != 0 {
+			if q, sent := e.s.relays.QueueCount("c1x1x1"), len(e.told("c1x1x1")); q != 1 || sent != 0 {
 				t.Fatalf("while the owner talks: %d queued, %d sent", q, sent)
 			}
 			waitFor(t, "told once the owner is quiet", func() bool { return len(e.told("c1x1x1")) >= 1 })
@@ -348,8 +350,8 @@ func TestAskUserNoWaitAnswerIsNotHeldForTheOwnersPresence(t *testing.T) {
 	answered, _ := e.askLater(askLaterArgs)
 	closed, _ := e.askLater(strings.Replace(askLaterArgs, "Merge the release PR now?", "Tag it as well?", 1))
 	e.s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "c1x1x1"})
-	e.s.relayOrQueue(ctx, "c1x1x1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "from another chat", At: time.Now().UTC()})
-	if q, sent := e.s.queuedFor("c1x1x1"), len(e.told("c1x1x1")); q != 1 || sent != 0 {
+	e.s.relayOrQueue(ctx, "c1x1x1", relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "from another chat", At: time.Now().UTC()})
+	if q, sent := e.s.relays.QueueCount("c1x1x1"), len(e.told("c1x1x1")); q != 1 || sent != 0 {
 		t.Fatalf("the system's message while the owner talks: %d queued, %d sent", q, sent)
 	}
 	e.mustEnd(answered.ID, `{"answers":{"Merge the release PR now?":"Wait"}}`)
@@ -358,21 +360,16 @@ func TestAskUserNoWaitAnswerIsNotHeldForTheOwnersPresence(t *testing.T) {
 		t.Fatalf("delivered %q", got)
 	}
 	e.mustEnd(closed.ID, `{"dismiss":true}`)
-	waitFor(t, "the closed card held for the owner", func() bool { return e.s.queuedFor("c1x1x1") == 2 })
-	if q, sent := e.s.queuedFor("c1x1x1"), len(e.told("c1x1x1")); q != 2 || sent != 1 {
+	waitFor(t, "the closed card held for the owner", func() bool { return e.s.relays.QueueCount("c1x1x1") == 2 })
+	if q, sent := e.s.relays.QueueCount("c1x1x1"), len(e.told("c1x1x1")); q != 2 || sent != 1 {
 		t.Fatalf("after the answer: %d queued (want the other chat's message and the closed card), %d sent", q, sent)
 	}
 	// Among what waits, the answer is first by rank, and only it is free of the hold.
-	b := &e.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := time.Now()
-	own := relayMsg{Tool: askAnswerTool, Owner: true, At: now, QueuedAt: now}
-	if own.rank() != relayRankAnswer || b.holdLocked("c1x1x1", own, now, false) != 0 {
-		t.Fatalf("the owner's answer: rank %d, held %s", own.rank(), b.holdLocked("c1x1x1", own, now, false))
+	if own := (relay.Message{Tool: relay.AskAnswerTool, Owner: true}); own.Rank() != supervisequeue.RankAnswer || !e.s.relays.OwnerTurnActive("c1x1x1", time.Now()) {
+		t.Fatalf("the owner's answer: rank %d; or nothing holds what waits", own.Rank())
 	}
-	for _, m := range queueIn(b.st.Queue, "c1x1x1") {
-		if m.Owner || b.holdLocked("c1x1x1", m, now, false) == 0 {
+	for _, m := range queuedRelays(e.s, "c1x1x1") {
+		if m.Owner {
 			t.Fatalf("a message of the system is not held: %+v", m)
 		}
 	}

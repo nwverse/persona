@@ -25,6 +25,19 @@ export interface DesktopLaunchAtLogin {
   readonly requiresApproval?: boolean;
 }
 
+/** Skydive overlay mode and phase, mirrored from the foreground Hub page. */
+export type DesktopSkydiveMode = "copilot" | "autopilot" | "emergency_stop";
+export type DesktopSkydivePhase = "running" | "paused" | "stopped";
+export interface DesktopSkydiveState {
+  available: boolean;
+  mode: DesktopSkydiveMode;
+  phase: DesktopSkydivePhase;
+}
+export interface DesktopSkydivePreference {
+  supported: boolean;
+  enabled: boolean;
+}
+
 /** The island at the MacBook notch (#7669): whether this shell can draw it here (macOS) and whether it is on. */
 export interface DesktopIsland {
   readonly supported: boolean;
@@ -225,9 +238,12 @@ export interface DesktopPortTunnelRequest {
 /** Why a loopback port tunnel was not opened. No credential, signed URL or target URL is included. */
 export type DesktopPortTunnelError = "invalid" | "denied" | "unavailable" | "limit" | "failed";
 
-/** Result of opening a loopback port tunnel. `localPort` listens on 127.0.0.1 only. */
+/**
+ * Result of opening a loopback port tunnel. `localPort` listens on 127.0.0.1 only. `reused` is false only for the
+ * call that created the listener; older shells omit it, so the web treats an absent value as shared.
+ */
 export type DesktopPortTunnelResult =
-  | { readonly ok: true; readonly localPort: number }
+  | { readonly ok: true; readonly localPort: number; readonly reused?: boolean }
   | { readonly ok: false; readonly reason: DesktopPortTunnelError };
 
 /**
@@ -239,6 +255,11 @@ export interface DesktopPortTunnel {
   open(request: DesktopPortTunnelRequest): Promise<DesktopPortTunnelResult>;
   /** Stops the tunnel for this machine and port; repeated calls have no effect. */
   close(request: DesktopPortTunnelRequest): Promise<void>;
+  /**
+   * Stops the tunnel only when this open never got shared: no other caller reused it, no active local TCP connection
+   * holds it and no reuse refresh is in flight. Optional so the web keeps working with older shells.
+   */
+  closeIfUnused?(request: DesktopPortTunnelRequest): Promise<void>;
 }
 
 export interface DesktopTerminalLocal {
@@ -387,6 +408,13 @@ export interface DesktopBridge {
   setIslandEnabled?(enabled: boolean): Promise<DesktopIsland>;
   /** The island's state; the shell keeps the latest and ignores it while the island is off. */
   setIslandState?(state: DesktopIslandState): void;
+  /** The opt-in Skydive overlay; absent in shells before it. Off by default. */
+  getSkydive?(): Promise<DesktopSkydivePreference>;
+  setSkydiveEnabled?(enabled: boolean): Promise<DesktopSkydivePreference>;
+  /** The foreground page's latest Skydive state; null clears and hides the overlay. */
+  setSkydiveState?(state: DesktopSkydiveState | null): void;
+  /** The overlay's Emergency Stop action; the page performs the authenticated request. */
+  onSkydiveEmergencyStop?(callback: () => void): () => void;
   /** Developing Persona (#9675): the shell records its main process while the page's switch is on; off deletes what it
    *  kept. Absent in shells before it. */
   setDevDiagnostics?(on: boolean): Promise<{ on: boolean }>;

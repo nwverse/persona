@@ -84,6 +84,11 @@ func TestUpdateInstallsTheCheckedReleaseFromItsTag(t *testing.T) {
 	src := updatetest.NewReleases(t)
 	src.Publish("v0.6.1", pinRelease(t, "0.6.1", 202611160928, ""), true)
 	h, target, execs := releasesHub(t, src, src.GitHub())
+	m := h.reg().MachineByID("box") // a computer the node build is for
+	m.mu.Lock()
+	m.info.OS, m.info.Arch, _ = strings.Cut(pinNodePlatform, "-")
+	m.mu.Unlock()
+	h.cfg.Machines = []MachineConfig{{ID: "box", Kind: "ssh"}}
 	ctx := context.Background()
 	if _, err := h.upd.Check(ctx); err != nil {
 		t.Fatal(err)

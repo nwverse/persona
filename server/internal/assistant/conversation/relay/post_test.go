@@ -83,6 +83,7 @@ func (p *post) Load(context.Context) bool {
 func (p *post) Loaded() bool                   { return p.loaded }
 func (p *post) Lines() *Lines[note]            { return &p.now.queues }
 func (p *post) Entries() map[string]string     { return p.now.entries }
+func (p *post) Copy() map[string]string        { return maps.Clone(p.now.entries) }
 func (p *post) SetEntries(e map[string]string) { p.now.entries = e }
 func (p *post) Sending(to string) bool         { return p.sending[to] || p.going != nil && p.going.Sending(to) }
 func (p *post) Held(to string) bool            { return p.Sending(to) || p.held[to] }

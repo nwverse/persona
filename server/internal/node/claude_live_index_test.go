@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 
 	"context"
 	"os"
@@ -25,7 +26,7 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	usageTempRootsAre(t, home)
 	n := &Node{
 		home: home, dir: t.TempDir(), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), panePIDs: map[string]panePID{},
-		hooks: newHookTurns(), runtimes: newRuntimeRegistry(), state: newRecords(),
+		flow: hooks.NewState(hooks.NewTurns(canBypassHook)), runtimes: newRuntimeDir(), state: newRecords(),
 	}
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	var roots []string
@@ -60,8 +61,8 @@ func TestClaudeSessionFileIndexAndSessionOfPIDCache(t *testing.T) {
 	sf := writeFanoutSession(t, root, 4444, "sess-4444", old)
 	_ = os.Chtimes(filepath.Dir(sf), old, old)
 	n, _ := fanoutTestNode(t, root)
-	if got := n.sessionOfPID("herdr:p1", 4444); got != "sess-4444" {
-		t.Fatalf("sessionOfPID = %q, want sess-4444", got)
+	if got := n.SessionOfPID("herdr:p1", 4444); got != "sess-4444" {
+		t.Fatalf("SessionOfPID = %q, want sess-4444", got)
 	}
 	if got := n.claudeDirsOwner().SessionFile(999999); got != filepath.Join(n.claudeDirsOwner().DefaultDir(), "sessions", "999999.json") {
 		t.Fatalf("unknown pid fallback = %q", got)

@@ -131,7 +131,7 @@ func (s *Service) assistantRel() string {
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
 	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.Permissions.DefaultMode(), v.Fallbacks.SavedLaunchers(), v.Features.On(featurechannel.FeatureCollaborationRoles())).
-		WithPermissionTier(v.Permissions.SavedTier(), v.Permissions.Tier()).
+		WithPermissionTier(v.Permissions.SavedTier(), v.Permissions.Tier()).WithPermissionState(v.Permissions.State(v.ParkWatchAutoApprove)).
 		WithMainCompactWindow(v.MainCompact.Window()).
 		WithCompactTracked(func(machine, sid string) bool {
 			return s.compactRole(ctx, v, machine, sid) != "" || s.supervisionRoleOf(ctx, sid).IsLeader()
@@ -1218,15 +1218,14 @@ type assistantView struct {
 
 	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
-	StartRequestedTasks             bool     `json:"start_requested_tasks"`
-	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
-	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
-	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
-	AgentReplyWakeDefault           string   `json:"agent_reply_wake_default"`
-	ReadonlyMode                    string   `json:"readonly_mode"`
-	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
-	PermissionTier                  string   `json:"permission_tier"`
-	PermissionTierExplicit          bool     `json:"permission_tier_explicit,omitempty"`
+	StartRequestedTasks       bool   `json:"start_requested_tasks"`
+	HerdrTerminalReclaim      bool   `json:"herdr_terminal_reclaim"`
+	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
+	TaskWorkspacePreference   string `json:"task_workspace_preference"`
+	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
+	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
+	PermissionTier            string `json:"permission_tier"`
+	assistantwire.PermissionStateView
 	PermissionTiers                 []string `json:"permission_tiers,omitempty"`
 	OrchestrationPolicy             string   `json:"orchestration_policy"`
 	OrchestrationPolicyNotice       string   `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
@@ -1473,7 +1472,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
 		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
 		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
-		ApprovalMirrorTools:           approvalMirrorToolNames(v),
+		ApprovalMirrorTools:           settings.MirrorToolNames(s.settings(ctx).ApprovalMirrorTools),
 		StartRequestedTasks:           quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      v.Closing.Reclaims(),
 		HerdrTerminalGraceMinutes: v.Closing.GraceMinutes(),
@@ -1497,10 +1496,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
 		PermissionTier:                  v.Permissions.Tier(),
-		PermissionTierExplicit:          v.Permissions.SavedTier() != "",
+		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),
 		PermissionTiers:                 dispatchcap.PermissionTierStrings(),
 		OrchestrationPolicy:             v.Permissions.Policy(),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
@@ -1608,7 +1606,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:            parkWatchAutoApproveOn(v),
 		View:                            watchstall.Projection(v.WatchStall),
 		UrgentRelay:                     v.UrgentRelay,
-		RelayMaxHops:                    v.relayHopLimit(),
+		RelayMaxHops:                    autonomy.EffectiveRelayMaxHops(v.Permissions.SavedPolicy(), v.RelayMaxHops),
 		RelayQueueAlertMinutes:          relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
 		RelayNoInterruptOwnerTurn:       relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:         autoSupervisionOf(v),
@@ -1747,7 +1745,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 		},
 		convtags.RowTags,
 	).WithOfflineMetadata(
-		s.titleOf, s.titleMachine, s.physicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
+		s.titleOf, s.titleMachine, s.PhysicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
 	).WithOfflineDedupe(func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) })
 	return sidebar.PreserveOffline(ctx, machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor, v.normalizedPins(), existing, host)
 }

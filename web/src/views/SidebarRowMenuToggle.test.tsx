@@ -27,6 +27,12 @@ import { AgentRow, Sidebar, SessionRow } from "./shell/navigation/Sidebar";
 import { checkedGrouping } from "./sidebar-grouping.testkit";
 import { AgentRowMenu } from "./AgentMenus";
 import type { RowMenuFn } from "./SidebarParts";
+import { preloadSidebarTree } from "./SidebarTreeLazy";
+import { preloadSidebarDirections } from "./SidebarDirectionsLazy";
+
+beforeAll(async () => {
+  await Promise.all([preloadSidebarTree(), preloadSidebarDirections()]);
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

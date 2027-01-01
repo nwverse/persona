@@ -13,6 +13,7 @@ import (
 
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -65,6 +66,11 @@ func (c *Component) memoryRetainLane() *Lane {
 			return
 		}
 		store, ok := c.host.Store().(retainCheckpointStore)
+		if !ok {
+			if es := eventstore.StoreOf(c.host.Store()); es != nil {
+				store, ok = es, true
+			}
+		}
 		if !ok {
 			return
 		}
@@ -301,7 +307,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 		if pending.Project != project || pending.SharedWithWorkers != kb.SharedRemember(item) {
 			return nil, nil
 		}
-		if !pending.Ref.Equal(ref) || pending.ArchiveSource != kbwire.SourceRemember {
+		if !pending.Ref.Equal(ref) || pending.ArchiveSource != string(kbwire.SourceRemember) {
 			return nil, errRetainChanged
 		}
 		if !slices.Equal(pending.Categories, cats) {
@@ -325,7 +331,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	if item != nil && !kb.SharedRemember(item) {
 		title = item.Title
 	}
-	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), Project: project, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
+	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), Project: project, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: string(kbwire.SourceRemember), Categories: cats, Content: string(raw)}, nil
 }
 
 // Only opaque journal positions and fixed outcomes may enter diagnostics.

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -210,9 +211,9 @@ func TestPublishedListFoldsCrossMachineSubagent(t *testing.T) {
 	})
 
 	// Register durable subagent link in manager index (as a2aStart / a2aLaunched does).
-	ft.s.recordA2ASubagent(&a2aTask{
+	ft.s.recordA2ASubagent(&a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	child := proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"}
 	ft.sessions("box", child)
@@ -252,9 +253,9 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
 	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
-	ft.s.recordA2ASubagent(&a2aTask{
+	ft.s.recordA2ASubagent(&a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"})
 	waitFor(t, "mac parent rolls up box subagent", func() bool {
@@ -283,9 +284,9 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
-	ft.s.recordA2ASubagent(&a2aTask{
+	ft.s.recordA2ASubagent(&a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}},
 	})
 	// Child arrives BEFORE parent is listed, with an active pending interaction.
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusBlocked, Cwd: "/code/app", Agent: "codex"})

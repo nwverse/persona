@@ -1,9 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"bytes"
 	"cmp"
 	"context"
@@ -20,10 +17,13 @@ import (
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -137,7 +137,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 		WatchAgy: func(ctx context.Context, id, pane, fixedConv string, since int, clientHistory string) {
 			n.watchAgy(rpc.ConnContext(ctx), id, pane, fixedConv, since, clientHistory)
 		},
-		OKResult: okResult,
+		OKResult: runtimeextras.OKResult,
 
 		MediaImage: func(media agyMedia, brain *os.Root) (*proto.Image, error) {
 			return agytranscript.MediaImage(media, brain, localpath.OpenNoBlock, localpath.OpenNoBlockInRoot)
@@ -178,7 +178,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 			})
 		},
 		ExtractParentSubagents: extractAgyParentSubagents,
-		ValidUUID:              uuidRe.MatchString,
+		ValidUUID:              sessionassistant.UUIDPattern.MatchString,
 		SameFile:               sameAgyFile,
 	}
 }
@@ -329,14 +329,14 @@ func (n *Node) agySubagentCall(ctx context.Context, method, id string, raw json.
 			n.mu.Unlock()
 			if isAgyWatch {
 				n.unwatch(id)
-				return okResult(nil), nil, true
+				return runtimeextras.OKResult(nil), nil, true
 			}
 		}
 		return nil, nil, false
 	}
 	if method == "session.unwatch" {
 		n.unwatch(id)
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	}
 	switch method {
 	case "session.info", proto.MethodSessionSwarm, "session.items", "session.item", "session.image", "session.visualization", "session.watch", proto.MethodSessionInputPreviews, proto.MethodSessionItemsWindow:
@@ -365,7 +365,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 	switch method {
 	case "session.unwatch":
 		n.unwatch(id)
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.info":
 		return n.agyPaneSessionInfo(id, pane), nil, true
 	case proto.MethodSessionSwarm:
@@ -407,7 +407,7 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 				info["swarm"] = summary
 			}
 		}
-		if runtimeRow, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok {
+		if runtimeRow, _, ok := n.runtimes.RowOf(agyAgent + "-" + conversation); ok {
 			n.resolveAgyContextIn(&runtimeRow, conversation, nil)
 			agy.ApplyPaneRuntimeRow(sink, runtimeRow, runtimeRow.ContextBreakdown())
 		} else if u, ok := n.agyTranscriptMeta(conversation); ok {
@@ -519,10 +519,10 @@ func (c agyCLI) fillWindow(s *proto.Session, pass *agyRound) {
 
 func (c agyCLI) runtimeRow(s *proto.Session, rows []proto.Session, remote, assistant bool, now time.Time, pass *listRound) {
 	n, facts := c.n, pass.agyFacts()
-	h := n.runtimes.ownerOf(s.SessionID)
+	h := n.runtimes.OwnerOf(s.SessionID)
 	localAgy := localAgyCompactionRuntime(h)
 	if localAgy {
-		n.rememberAgyRoot(h.agyDataDir())
+		n.rememberAgyRoot(h.AgyDataDir())
 	}
 	if !s.IsSubagent {
 		n.refreshAgyCompactions(s.SessionID, assistant, facts)
@@ -539,7 +539,7 @@ func (c agyCLI) runtimeRow(s *proto.Session, rows []proto.Session, remote, assis
 		if ok {
 			n.agyRuntimeTaskLogs(s, conversation, facts)
 			if u, readable := n.agyTranscriptMetaForList(conversation, facts); readable {
-				if u.Turn().Activity() != "" && !n.live.agyOff.Load() {
+				if u.Turn().Activity() != "" && !n.liveBook.AgyOff() {
 					n.applyAgyActivity(s, u.Turn())
 				}
 				if len(s.Subagents) == 0 && len(u.subagents.Subagents()) > 0 {
@@ -631,9 +631,11 @@ func (r *agyPaneRow) merge() {
 	if caps := r.drivenByHost(); caps != nil {
 		caps.QueueEdit, caps.QueueSendNow = proto.Bool(false), proto.Bool(true)
 	}
-	preview, listed := r.mergeCompanion(facts)
-	if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(r.conversation, n.agyRootKnownFor(r.conversation), n.agyDataRoot()) != nil {
-		s.Capabilities.Rename = proto.Bool(true)
+	preview, compAt, listed := r.mergeCompanion()
+	if s.Capabilities != nil && s.Capabilities.Send {
+		if h, _ := n.runtimes.AgyPaneRenameConn(r.conversation, n.agyRootKnownFor(r.conversation), n.agyDataRoot()); h != nil {
+			s.Capabilities.Rename = proto.Bool(true)
+		}
 	}
 	u, readable := n.agyTranscriptMetaForList(r.conversation, facts)
 	if readable {
@@ -641,8 +643,7 @@ func (r *agyPaneRow) merge() {
 		// (agyscreenerror.go), read once for that input.
 		turn := u.Turn()
 		n.agyReadScreenError(r.id, r.a.PaneID, r.conversation, s.Status, turn, u.completeRead, now)
-		var screenErrs int64
-		turn, screenErrs = n.agyTurnScreenError(r.conversation, turn)
+		turn, screenErrs := n.agyTurnScreenError(r.conversation, turn)
 		u.SetTurn(turn)
 		// Rev changes whenever the transcript does (its size): the apps pull new items from the light revs event, which
 		// carries only changed rows (proto.Session.Rev, revsChanged). A pane whose transcript is not on this computer
@@ -667,6 +668,8 @@ func (r *agyPaneRow) merge() {
 		s.LastText = preview.Text()
 	}
 	if listed {
+		agy.MergeNewerBackground(s, compAt, u.ModTime(), u.background)
+		n.agyRuntimeTaskLogs(s, r.conversation, facts)
 		n.resolveAgyContextIn(s, r.conversation, facts)
 	} else {
 		n.mergeAgyTranscriptIn(s, r.conversation, facts)
@@ -676,7 +679,7 @@ func (r *agyPaneRow) merge() {
 	n.agyPaneTitleIn(s, r.conversation, facts) // its conversation's title, not the terminal's (agytitle.go)
 	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 		r.busy = true
-		s.Queued = n.agyQueuedFor(r.id, r.a.PaneID)
+		s.SetQueue(n.agyQueuedFor(r.id, r.a.PaneID), 0)
 	} else {
 		n.agyQueues.Clear(r.id, r.a.PaneID)
 	}
@@ -684,18 +687,17 @@ func (r *agyPaneRow) merge() {
 }
 
 // mergeCompanion fills the row with what the companion lists for the same conversation, whose own row goes.
-func (r *agyPaneRow) mergeCompanion(facts *agyRound) (preview agyPreview, listed bool) {
+func (r *agyPaneRow) mergeCompanion() (preview agyPreview, updatedAt time.Time, listed bool) {
 	if r.runtimeID == "" {
-		return preview, false
+		return preview, time.Time{}, false
 	}
 	r.covers = r.runtimeID
-	row, preview, listed := r.n.runtimes.agyPaneRuntimeRow(r.runtimeID)
+	row, preview, listed := r.n.runtimes.AgyPaneRuntimeRow(r.runtimeID)
 	if !listed {
-		return agyPreview{}, false
+		return agyPreview{}, time.Time{}, false
 	}
 	agy.FillFromCompanion(&r.s, &row)
-	r.n.agyRuntimeTaskLogs(&r.s, r.conversation, facts)
-	return preview, true
+	return preview, row.UpdatedAt, true
 }
 
 func (r *agyPaneRow) decorated() {

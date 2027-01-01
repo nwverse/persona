@@ -496,7 +496,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 						}
 						return false
 					}
-					s.reroutePlanTask(ctx, t, from, alt, i18n.T(s.lang(ctx), "placement_auto_selected_bare"))
+					s.reroutePlanTask(ctx, t, from, alt, i18n.T(s.lang(ctx), "assistant-tasks.placement_auto_selected_bare"))
 					s.notePlacedPoolTask(ctx, t)
 					proactiveRelease = release
 					return true

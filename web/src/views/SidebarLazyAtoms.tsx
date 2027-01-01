@@ -15,7 +15,8 @@ import { SECTION_ADD_BASE } from "./SectionAdd";
 import { SIDEBAR_FOOTER_ROW_BASE, SIDEBAR_HEADER_BTN_BASE, SIDEBAR_HEADER_LABELED_BASE } from "./SidebarAtoms";
 import { SIDEBAR_ROW_DISPLAY_BASE } from "./SidebarDisplayControls";
 import { CURRENT_ROW } from "./SidebarParts";
-import { TREE_BRANCH_ROW_BASE } from "./SidebarTree";
+
+const TREE_BRANCH_ROW_BASE = "relative z-10 flex w-full min-w-0 select-none items-center rounded-control py-1 text-label text-ink-2 hover:bg-hover [@media(pointer:coarse)]:min-h-11";
 
 export const RAIL_ITEM = "touch-hit relative flex size-9 shrink-0 items-center justify-center rounded-control transition-[background-color,color,transform] duration-150 active:scale-[0.94]";
 

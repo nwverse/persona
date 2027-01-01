@@ -43,11 +43,11 @@ func (g guardedStore) MarkInteractionResumable(ctx context.Context, id string) (
 	return m.MarkInteractionResumable(ctx, id)
 }
 
-// releaseHeldAsks: a message waits for conversation session (queueRelay), or a question was just asked in it (ask).
+// ReleaseHeldAsks: a message waits for conversation session (queueRelay), or a question was just asked in it (ask).
 // Each ask_user it waits on that has waited askReleaseAfter lets go of the turn; a younger one is looked at again
 // once it is that old, if a message still waits then.
-func (s *Service) releaseHeldAsks(session string) {
-	if session == "" || s.queuedFor(session) == 0 {
+func (s *Service) ReleaseHeldAsks(session string) {
+	if session == "" || s.relays.QueueCount(session) == 0 {
 		return
 	}
 	now := time.Now()
@@ -59,7 +59,7 @@ func (s *Service) releaseHeldAsks(session string) {
 		}
 		if wait := q.ix.CreatedAt.Add(askReleaseAfter).Sub(now); wait > 0 {
 			if q.releaseCheck == nil {
-				q.releaseCheck = time.AfterFunc(wait, func() { s.releaseHeldAsks(session) })
+				q.releaseCheck = time.AfterFunc(wait, func() { s.ReleaseHeldAsks(session) })
 			}
 			continue
 		}
@@ -132,7 +132,7 @@ func (s *Service) releaseAsk(ctx context.Context, q *question) bool {
 	kept = true
 	s.questions.mu.Unlock()
 	if pending {
-		s.show(shown) // the apps and the hub learn it is resumable now; no second push
+		s.ShowCard(shown) // the apps and the hub learn it is resumable now; no second push
 	}
 	s.publish(context.WithoutCancel(ctx))
 	s.logf("ask_user %s: no longer holds the turn of %s; its answer comes as a message", ix.ID, short(ix.SessionID))

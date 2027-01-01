@@ -78,17 +78,20 @@ type Hearing[M any] interface {
 }
 
 // Settled is what an outcome came to.
-type Settled struct{ left, moved, absent, more, turnEnded, lookAgain bool }
+type Settled struct {
+	left, moved, absent, more, turnEnded, lookAgain, noted bool
+}
 
 // Left: the message left the queue, and that is saved. Moved: the head was another one by then, or is it again. Absent: it
 // is not in the queue, whoever took it out. More: others wait. TurnEnded: the turn it started is over already. LookAgain:
-// its origin is to be looked at, this once.
+// its origin is to be looked at, this once. Noted: the sender's update of the head was adopted in this settlement.
 func (s Settled) Left() bool      { return s.left }
 func (s Settled) Moved() bool     { return s.moved }
 func (s Settled) Absent() bool    { return s.absent }
 func (s Settled) More() bool      { return s.more }
 func (s Settled) TurnEnded() bool { return s.turnEnded }
 func (s Settled) LookAgain() bool { return s.lookAgain }
+func (s Settled) Noted() bool     { return s.noted }
 
 const (
 	// reloadWithin bounds reading the state again when an answer committed while the message was on its way.
@@ -139,7 +142,8 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 		}
 		again, look = ResaveAfter, err != nil || s.moved
 	} else {
-		if Note(queueOf(shelf), o.was, o.now, from.Unchanged) {
+		s.noted = Note(queueOf(shelf), o.was, o.now, from.Unchanged)
+		if s.noted {
 			shelf.SaveSoon()
 		}
 		if !o.untried {

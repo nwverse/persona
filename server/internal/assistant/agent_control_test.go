@@ -13,7 +13,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -338,15 +340,15 @@ func TestAgentSuperviseAndReport(t *testing.T) {
 
 // A newer report replaces only a waiting one of its own kind: a progress report does not push a question out.
 func TestReportSignalIDs(t *testing.T) {
-	q := superviseSignal{Todo: "todo_1", Kind: sigReport, Report: upReportQuestion}
-	p := superviseSignal{Todo: "todo_1", Kind: sigReport, Report: upReportProgress}
-	if q.id() == p.id() {
+	q := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion}
+	p := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportProgress}
+	if q.ID() == p.ID() {
 		t.Fatal("a progress report replaces a question")
 	}
-	if !q.immediate() || p.immediate() {
+	if !relay.SignalClass(q).AtOnce() || relay.SignalClass(p).AtOnce() {
 		t.Fatal("urgency")
 	}
-	if (superviseSignal{Todo: "todo_1", Kind: sigIdle}).id() != "todo_1|idle" || (superviseSignal{Todo: "todo_1", Kind: sigParkedDue, Key: "k" + wakeRefusalSuffix}).id() != "todo_1|parked_due@k"+wakeRefusalSuffix {
+	if (supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigIdle}).ID() != "todo_1|idle" || (supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigParkedDue, Key: "k" + supervisequeue.WakeRefusalSuffix}).ID() != "todo_1|parked_due@k"+supervisequeue.WakeRefusalSuffix {
 		t.Fatal("other signals' ids changed")
 	}
 }
@@ -354,14 +356,14 @@ func TestReportSignalIDs(t *testing.T) {
 // Two questions before the Supervision message goes are both in it, with both reports' evidence; a progress report beside
 // them is its own entry.
 func TestReportsOfAKindAreJoined(t *testing.T) {
-	a := superviseSignal{Todo: "todo_1", Kind: sigReport, Report: upReportQuestion, Key: "1", Detail: "用哪个分支？", Evidence: []string{"pr/1"},
+	a := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "1", Detail: "用哪个分支？", Evidence: []string{"pr/1"},
 		Step: 2, Steps: 5}
-	b := superviseSignal{Todo: "todo_1", Kind: sigReport, Report: upReportQuestion, Key: "2", Detail: "要不要先停写？", Evidence: []string{"pr/1", "log"}}
-	g := joinReports(a, b)
+	b := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "2", Detail: "要不要先停写？", Evidence: []string{"pr/1", "log"}}
+	g := supervisequeue.JoinReports(a, b)
 	if !strings.Contains(g.Detail, "用哪个分支？") || !strings.Contains(g.Detail, "要不要先停写？") || len(g.Evidence) != 2 || g.Step != 2 || g.Key != "2" {
 		t.Fatalf("joined: %+v", g)
 	}
-	merged := mergeSignals([]superviseSignal{a}, []superviseSignal{b, {Todo: "todo_1", Kind: sigReport, Report: upReportProgress, Key: "3", Detail: "跑测试"}})
+	merged := supervisequeue.MergeSignals([]supervisequeue.Signal{a}, []supervisequeue.Signal{b, {Todo: "todo_1", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportProgress, Key: "3", Detail: "跑测试"}})
 	if len(merged) != 2 || !strings.Contains(merged[0].Detail, "用哪个分支？") || !strings.Contains(merged[0].Detail, "要不要先停写？") {
 		t.Fatalf("merged: %+v", merged)
 	}

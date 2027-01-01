@@ -417,8 +417,15 @@ const (
 	// Keep the retryable start code for older managers. The reason distinguishes an unattested resume.
 	ReasonOriginUnavailable  = "origin_attestation_unavailable"
 	OriginUnavailableMessage = "manager origin attestation unavailable; resume refused"
+	// ReasonCodexHomeMismatch is sent on CodeAssistantStartFailed so older managers keep the refusal
+	// non-terminal and preserve undelivered inputs while newer managers pause background retries.
+	ReasonCodexHomeMismatch = "codex_home_mismatch"
 	// CodeCodexWriterBusy means Codex refused to open a thread that has a writer. No input was delivered.
 	CodeCodexWriterBusy = "codex_writer_busy"
+	// CodeCodexHomeMismatch is the normalized refusal code for a Codex resume CODEX_HOME mismatch.
+	// Nodes emit CodeAssistantStartFailed with ReasonCodexHomeMismatch for rolling-upgrade compatibility;
+	// managers also recognize a direct CodeCodexHomeMismatch refusal.
+	CodeCodexHomeMismatch = "codex_home_mismatch"
 	// CodeTaskDirectoryMissing distinguishes a missing directory from permission and validation failures.
 	CodeTaskDirectoryMissing = "task_directory_missing"
 	// CodeSupervisionModelIncompatible means the dedicated model cannot run in the receiving conversation.

@@ -49,7 +49,7 @@ func NewReceipt(todo, kind, key, recipient, to string) Receipt {
 }
 
 // Said is the facts of one supervision signal the ledger reads, projected by the root package without judging whether
-// it is suppressed. Stop is the original sigIdle kind; At is the signal's turn time; Scope is the root's turn-scoped
+// it is suppressed. Stop is the original supervisequeue.SigIdle kind; At is the signal's turn time; Scope is the root's turn-scoped
 // view before its agent and directive cutoff are attached under the ledger lock.
 type Said struct {
 	receipt Receipt
@@ -505,7 +505,7 @@ func (b *Ledger) ToldStartUnknownIDs(ctx context.Context) ([]string, bool) {
 // newer ledger entry. covered reports an active outage hold; the deferred ResultID/Outcome and unlinked panes are carried
 // as the original queue call did. enqueue receives the notice value, TaskResultID, delivery To and an independent
 // unlinked-pane slice; it only registers locally, never sends.
-func (b *Ledger) Replay(id string, expected TaskTurn, covered func(string, string, string) bool, enqueue func(TurnSignal, string, string, []UnlinkedPane)) {
+func (b *Ledger) Replay(id string, expected TaskTurn, covered func(string, string, string) bool, enqueue func(TurnSignal, string, string, []supervisequeue.UnlinkedPane)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	current, ok := b.doc.Turns[id]
@@ -528,9 +528,9 @@ func (b *Ledger) Replay(id string, expected TaskTurn, covered func(string, strin
 		}
 		resultID, to = string(d.ResultID), d.Parent
 	}
-	var unlinked []UnlinkedPane
+	var unlinked []supervisequeue.UnlinkedPane
 	if sig.Unlinked && current.Judged != nil {
-		unlinked = append([]UnlinkedPane(nil), current.Judged.Unlinked...)
+		unlinked = append([]supervisequeue.UnlinkedPane(nil), current.Judged.Unlinked...)
 	}
 	if enqueue != nil {
 		enqueue(*sig, resultID, to, unlinked)

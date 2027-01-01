@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
@@ -115,8 +116,8 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		s, todoID, since := newPending(t)
 		setSLA(t, s, 0)
 		s.superviseWatch(ctx, since.Add(3*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=0 should suppress %s, got %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=0 should suppress %s, got %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 
@@ -125,18 +126,18 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		setSLA(t, s, 12)
 		// Before min(2h, 6h) = 2h -> no nudge.
 		s.superviseWatch(ctx, since.Add(2*time.Hour-time.Minute))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=12 emitted %s early: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=12 emitted %s early: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 		// At/past 12h ceiling -> no nudge (already escalated to needs_you).
 		s.superviseWatch(ctx, since.Add(12*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=12 emitted %s at ceiling: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=12 emitted %s at ceiling: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 		// Between 2h and 12h -> emits nudge.
 		s.superviseWatch(ctx, since.Add(3*time.Hour))
-		if !slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=12 did not emit %s inside [2h,12h): %v", sigReviewNudge, pendingKinds(s, todoID))
+		if !slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=12 did not emit %s inside [2h,12h): %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 
@@ -145,8 +146,8 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		setSLA(t, s, 48)
 		// Past legacy hardcoded 24h, still < 48h -> must still emit nudge.
 		s.superviseWatch(ctx, since.Add(30*time.Hour))
-		if !slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=48 did not emit %s at 30h: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if !slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=48 did not emit %s at 30h: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 
@@ -154,8 +155,8 @@ func TestTodosV2ConsistencyPackReviewNudgeSLA(t *testing.T) {
 		s, todoID, since := newPending(t)
 		setSLA(t, s, 48)
 		s.superviseWatch(ctx, since.Add(48*time.Hour))
-		if slices.Contains(pendingKinds(s, todoID), sigReviewNudge) {
-			t.Fatalf("sla=48 emitted %s at 48h ceiling: %v", sigReviewNudge, pendingKinds(s, todoID))
+		if slices.Contains(pendingKinds(s, todoID), supervisequeue.SigReviewNudge) {
+			t.Fatalf("sla=48 emitted %s at 48h ceiling: %v", supervisequeue.SigReviewNudge, pendingKinds(s, todoID))
 		}
 	})
 }

@@ -21,7 +21,9 @@ type prevRecorder struct {
 	requests []string
 }
 
-func (h *prevRecorder) TimelineImportancePurposeModel() *ai.Client {
+func (h *prevRecorder) TimelineModels() TimelineModels { return h }
+
+func (h *prevRecorder) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, func(ctx context.Context, r ai.Request) (ai.Reply, error) {
 		h.requests = append(h.requests, r.Messages[0].Content)
 		return h.Chat(ctx, r)

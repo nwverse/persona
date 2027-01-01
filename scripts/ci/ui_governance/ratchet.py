@@ -26,7 +26,7 @@ LEGACY_CONSTANTS = {
     "web/src/lib/personal-todos-address.ts": "PERSONAL_TODOS_PAGE",
 }
 EXTENSIONS = "server/extensions"
-CACHE_MONITOR = f"{EXTENSIONS}/cache-monitor/manifest.json"
+CACHE_MONITOR = "extensions/cache-monitor/persona-extension.json"
 GO_ROOT = "server/internal"
 MANIFEST_ROOT = "integrations"
 MANIFEST_NAMES = {"persona-extension.json", "persona-plugin.json"}
@@ -64,7 +64,7 @@ def legacy_list(source, path, name, shape):
 
 
 def legacy_source(path):
-    if path in LEGACY_LISTS or path in LEGACY_CONSTANTS or path == SIDEBAR_CATALOG:
+    if path in LEGACY_LISTS or path in LEGACY_CONSTANTS or path in (SIDEBAR_CATALOG, CACHE_MONITOR):
         return True
     file = Path(path)
     if {"testdata", "vendor", "node_modules"}.intersection(file.parts):

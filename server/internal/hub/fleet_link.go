@@ -64,6 +64,13 @@ func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.Int
 }
 
 func init() {
+	handleTypedBus(assistantwire.FleetSessionsPageMethod, "fleet.sessions_page: ", func(h *Hub, _ context.Context, c *busConn, page assistantwire.FleetSessionsPage) (ack assistantwire.FleetSessionsProgress, err error) {
+		err = errBusOffline
+		h.withOwnedFleetMachine(c, page.MachineID, func(m *Machine, epoch *byte) {
+			ack, err = m.fleetList.Page(epoch, c.managerID(), page, h.fleetPublisher(c, m, epoch))
+		})
+		return ack, err
+	})
 	handleBusEvent(assistantwire.EventFleetSessions, (*Hub).busFleetSessions)
 	handleBusEvent(assistantwire.EventFleetSessionsPatch, (*Hub).busFleetSessionsPatch)
 	handleBusEvent(assistantwire.EventFleetArchived, (*Hub).busFleetArchived)
@@ -152,7 +159,7 @@ func init() {
 
 // takeFleetSessions keeps a machine's list as the manager reported it and sends it to the apps.
 func (h *Hub) takeFleetSessions(p assistantwire.FleetSessions) {
-	if m := h.localMachine(string(p.MachineID)); m != nil {
+	if m := h.reg().MachineByID(string(p.MachineID)); m != nil {
 		h.takeFleetSessionsFrom(m, p, nil)
 	}
 }
@@ -248,7 +255,7 @@ func (h *Hub) decorated(m *Machine) []proto.Session {
 
 // stampSessions puts on each of m's sessions the manager it belongs to: its machine's (ownership.go).
 func (h *Hub) stampSessions(m *Machine, list []proto.Session) {
-	owner := h.machineOwner(m.cfg.ID)
+	owner := h.reg().MachineOwner(m.cfg.ID)
 	for i := range list {
 		list[i].Manager = owner
 	}
@@ -273,7 +280,7 @@ func stamped(list []proto.Session, manager string) []proto.Session {
 func (h *Hub) decoratedSession(m *Machine, sid string) (proto.Session, bool) {
 	s, ok := m.session(sid)
 	if ok {
-		s.Manager = h.machineOwner(m.cfg.ID)
+		s.Manager = h.reg().MachineOwner(m.cfg.ID)
 	}
 	return s, ok
 }
@@ -331,11 +338,6 @@ func (h *Hub) fleetLiveOf() (FleetState, FleetStats, string) {
 	return live.State, live.Stats, from
 }
 
-// cardAnswerGrace is how much longer than a card's expiry the hub waits for the manager's answer about it. The manager
-// ends an expired card itself and records how it ended; its answer should not lose to the hub's deadline over a slow
-// write or two clocks a little apart.
-const cardAnswerGrace = 30 * time.Second
-
 // callAssistantAsIs uses the caller's deadline, if any, for a typed assistant call.
 func callAssistantAsIs[P, R any](ctx context.Context, a assistantRemote, method buswire.Method[P, R], params P) (R, error) {
 	caller := managerBusCaller{id: a.to(ctx), call: a.h.callBusAsIs}
@@ -348,7 +350,7 @@ func callAssistantAsIs[P, R any](ctx context.Context, a assistantRemote, method 
 // nothing can be asked: a dismiss.
 //
 // The hub waits as long as the card lives, not callBus's two minutes, which withdrew a card good for fifteen (#5907):
-// until its expiry and cardAnswerGrace more, or, with no expiry given, for the manager's own wait for a card (its
+// until its expiry and httpauth.CardAnswerGrace more, or, with no expiry given, for the manager's own wait for a card (its
 // manager.json hook_timeout_minutes). When the hub stops first (its caller went away, the grace ran out), the manager
 // withdraws the card (serveBus's Cancels).
 func (h *Hub) waitInteraction(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -357,10 +359,10 @@ func (h *Hub) waitInteraction(ctx context.Context, ix proto.Interaction) (proto.
 	}
 	if !ix.ExpiresAt.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, ix.ExpiresAt.Add(cardAnswerGrace))
+		ctx, cancel = context.WithDeadline(ctx, ix.ExpiresAt.Add(httpauth.CardAnswerGrace))
 		defer cancel()
 	}
-	r, err := callAssistantAsIs(ctx, h.asstOf(h.machineOwner(ix.MachineID)), assistantwire.FleetAskMethod,
+	r, err := callAssistantAsIs(ctx, h.asstOf(h.reg().MachineOwner(ix.MachineID)), assistantwire.FleetAskMethod,
 		assistantwire.FleetAskParams{Interaction: ix})
 	if err != nil {
 		h.logf("[%s] ask %s: %v", ix.MachineID, ix.ToolName, err)
@@ -592,7 +594,7 @@ func (h *Hub) mutesFor(id string, m assistantwire.FleetMutes) assistantwire.Flee
 		}
 		out := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if mid, _, _ := strings.Cut(k, "/"); h.machineOwner(mid) == id {
+			if mid, _, _ := strings.Cut(k, "/"); h.reg().MachineOwner(mid) == id {
 				out = append(out, k)
 			}
 		}
@@ -689,7 +691,7 @@ func (h *Hub) pinsFor(id string, p assistantwire.FleetPins) assistantwire.FleetP
 		}
 		out := make([]string, 0, len(keys))
 		for _, k := range keys {
-			if mid, _, _ := strings.Cut(k, "/"); h.machineOwner(mid) == id {
+			if mid, _, _ := strings.Cut(k, "/"); h.reg().MachineOwner(mid) == id {
 				out = append(out, k)
 			}
 		}
@@ -754,7 +756,7 @@ func (h *Hub) deletedSessionsFor(id string, d assistantwire.FleetDeletedSessions
 	}
 	out := make([]assistantwire.DeletedSession, 0, len(d.Deleted.Sessions))
 	for _, entry := range d.Deleted.Sessions {
-		if h.machineOwner(string(entry.MachineID)) == id {
+		if h.reg().MachineOwner(string(entry.MachineID)) == id {
 			out = append(out, entry)
 		}
 	}
@@ -775,12 +777,12 @@ func (h *Hub) deletedSessionsRetry(id string) {
 func (h *Hub) deletedSessionsEvent() (assistantwire.FleetDeletedSessions, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	snap, ok := h.deletedSnapshot(ctx)
+	snap, ok := h.deletions().Snapshot(ctx)
 	if !ok {
 		return assistantwire.FleetDeletedSessions{}, false
 	}
 	var slashMachines []string
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		if strings.Contains(m.cfg.ID, "/") {
 			slashMachines = append(slashMachines, m.cfg.ID)
 		}
@@ -838,7 +840,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		WithNormalizedDisplayMirror: h.withNormalizedDisplayMirror,
 		WithClientOp:                h.withClientOp,
 		WithReplyReceipt:            h.withReplyReceipt,
-		PostSeen:                    h.extensionControllable(h.withMachine(h.postSeen)),
+		PostSeen:                    h.privateSessions().Controllable(h.withMachine(h.postSeen)),
 		Principal: func(r *http.Request) httpauth.Principal {
 			p := principalOf(r.Context())
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
@@ -853,14 +855,14 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		},
 		PendingInteraction:              h.reported.cards.Find,
 		ScopedQuestion:                  h.scopedQuestion,
-		ScopedPermissionDenied:          scopedPermissionDenied,
-		PendingCardHiddenFromExtensions: h.pendingCardHiddenFromExtensions,
-		ActionCardHiddenFromExtensions:  h.actionCardHiddenFromExtensions,
+		ScopedPermissionDenied:          httpauth.ScopedPermissionDenied,
+		PendingCardHiddenFromExtensions: extsocket.SessionSpace(h.extensionSessionSpace).PendingAction(h.reported.cards.Find),
+		ActionCardHiddenFromExtensions:  extsocket.SessionSpace(h.extensionSessionSpace).ActionHidden,
 		ExtensionResolveRefused: func(r *http.Request, id string, res proto.Resolution) (why, mode, mid, sid string) {
-			return h.extensionResolveRefused(principalOf(r.Context()), id, res)
+			return h.modeAccess().ExtensionResolveRefused(principalOf(r.Context()).facts(), id, res)
 		},
 		RefuseExtensionMode: func(w http.ResponseWriter, r *http.Request, mid, sid, mode, why string) {
-			h.refuseExtensionMode(w, r, principalOf(r.Context()), mid, sid, mode, why)
+			h.modeAccess().RefuseExtensionMode(w, r, principalOf(r.Context()).facts(), mid, sid, mode, why)
 		},
 		CaptureOwnerAnswer: func(r *http.Request) *http.Request {
 			return h.captureOwnerAnswer(r)
@@ -893,7 +895,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		Owner: func(w http.ResponseWriter, r *http.Request, by func(*http.Request) (string, error)) (string, bool) {
 			return h.owner(w, r, ownerOf(by))
 		},
-		ExtensionsOwn: h.extensionsOwn,
+		ExtensionsOwn: h.managerSelector().Own,
 		ForwardSendRecorded: func(fwd *http.Request, manager string) (int, http.Header, []byte) {
 			got := &clientOpWriter{header: make(http.Header)}
 			h.forwardSend(routeLanguageWriter{ResponseWriter: got, language: h.requestLang(fwd)}, fwd, manager)
@@ -944,13 +946,13 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 	case assistantwire.AppPhone + " " + assistantwire.PhoneTools:
 		out = map[string]any{"tools": h.phoneToolList()}
 	case assistantwire.AppPhone + " " + assistantwire.PhoneCall:
-		if a.Name == runtimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
+		if a.Name == httpauth.RuntimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
 			out = proto.TextResult("unknown tool "+a.Name, true)
 		} else {
 			out = h.callPhoneWithWaitAutonomous(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)
 		}
 	case assistantwire.AppPhone + " " + assistantwire.PhoneCallV2:
-		if a.Name == runtimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
+		if a.Name == httpauth.RuntimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
 			out = assistantwire.PhoneCallResponse{Result: proto.TextResult("unknown tool "+a.Name, true)}
 		} else {
 			out = h.callPhoneWithWaitAutonomousV2(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)
@@ -980,9 +982,9 @@ func (h *Hub) mutedPushRef(owner, machineID, sessionID string) bool {
 			return true
 		}
 	}
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		s, ok := m.session(sessionID)
-		if !ok || h.machineOwner(m.cfg.ID) != owner {
+		if !ok || h.reg().MachineOwner(m.cfg.ID) != owner {
 			continue
 		}
 		if h.mutedAs(m.cfg.ID, sessionID, s.SpaceName) {

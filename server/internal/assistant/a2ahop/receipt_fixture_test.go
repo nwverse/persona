@@ -20,7 +20,8 @@ import (
 // Read the real logical index with one spelling per machine and no physical aliases.
 type receiptHistory struct {
 	logicalhistory.Host
-	logicalhistory.WritePort
+	logicalhistory.DeviceServices
+	logicalhistory.HistoryFeedServices
 	st *db.DB
 }
 
@@ -93,7 +94,7 @@ type ReceiptFixture struct {
 func NewReceiptFixture(t *testing.T, st *db.DB, host Host, rows map[Ref]proto.Session, parent, child Ref) *ReceiptFixture {
 	t.Helper()
 	h := receiptHistory{st: st}
-	d := &receiptDeliveryDeps{newAdmissionTestDeps(nil, 1), host, logicalhistory.New(h, h), rows}
+	d := &receiptDeliveryDeps{newAdmissionTestDeps(nil, 1), host, logicalhistory.New(h, logicalhistory.WithDeviceServices(h), logicalhistory.WithHistoryFeedServices(h)), rows}
 	f := &ReceiptFixture{
 		Engine: New(d, &WakeBook{NowFn: time.Now}, nil), deps: d, st: st,
 		cfg: assistantwire.A2AConfig{Machines: []string{parent.Machine, child.Machine}, PublicURL: "https://persona.example.com"},
@@ -103,11 +104,11 @@ func NewReceiptFixture(t *testing.T, st *db.DB, host Host, rows map[Ref]proto.Se
 		t.Fatal(err)
 	}
 	f.task = task
-	if started := f.process(t, f.cfg); started.State != a2aWorking || started.Events[0].Delivery != a2aDelivered {
+	if started := f.process(t, f.cfg); started.State != Working || started.Events[0].Delivery != a2aDelivered {
 		t.Fatalf("request did not reach child: %+v", started)
 	}
 	f.task, err = f.A2AMutate(t.Context(), st, f.cfg, a2aSessionCaller(child), task.ID, func(task *Task) (bool, error) {
-		return Report(task, child, "done", a2aComplete, "Finished.")
+		return Report(task, child, "done", Complete, "Finished.")
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +152,7 @@ func (f *ReceiptFixture) CheckRefused(t *testing.T, aged bool) {
 		if err := f.A2ASave(t.Context(), f.st, task); err != nil {
 			t.Fatal(err)
 		}
-		if task = f.process(t, refused); task.Events[i].Delivery != a2aExpired || task.State != a2aComplete {
+		if task = f.process(t, refused); task.Events[i].Delivery != a2aExpired || task.State != Complete {
 			t.Fatalf("aged receipt for a refused sender stayed active: %+v", task)
 		}
 		return

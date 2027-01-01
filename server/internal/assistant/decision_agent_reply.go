@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -306,7 +307,7 @@ func (s *Service) signalAgentDecisionReply(id string, a acceptance.Ask) {
 	if r == nil || !r.ToldAt.IsZero() || !r.Handled && !a.AcceptedAt.IsZero() {
 		return
 	}
-	s.signal(superviseSignal{Todo: id, Kind: sigDecisionReply, Key: a.ReplyKey(),
+	s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigDecisionReply, Key: a.ReplyKey(),
 		At: r.At, Machine: r.MachineID, Session: r.SessionID})
 }
 
@@ -321,7 +322,7 @@ func (s *Service) signalSupervisorDecisionReply(ctx context.Context, id string, 
 	if r == nil || !r.ToldAt.IsZero() || !r.Handled && !a.AcceptedAt.IsZero() {
 		return
 	}
-	g := superviseSignal{Todo: id, Kind: sigDecisionReply, Key: a.ReplyKey(),
+	g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigDecisionReply, Key: a.ReplyKey(),
 		At: r.At, Machine: r.MachineID, Session: r.SessionID}
 	if t, ok := s.todoNow(id); ok && t.Supervision != nil {
 		lead := t.Supervision.Supervisor
@@ -350,9 +351,9 @@ func (s *Service) sweepAgentDecisionReplies() {
 	}
 }
 
-func (s *Service) agentDecisionRepliesTold(ctx context.Context, signals []superviseSignal) {
+func (s *Service) agentDecisionRepliesTold(ctx context.Context, signals []supervisequeue.Signal) {
 	for _, g := range signals {
-		if g.Kind != sigDecisionReply {
+		if g.Kind != supervisequeue.SigDecisionReply {
 			continue
 		}
 		if err := s.accept.ReplyTold(ctx, g.Todo, g.Key); err != nil {

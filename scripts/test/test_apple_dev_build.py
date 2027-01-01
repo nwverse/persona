@@ -102,6 +102,9 @@ class LeanDevBuildTests(unittest.TestCase):
 
     def test_package_consumers_do_not_depend_on_optional_modules_or_lean_builds(self):
         consumers = {
+            'PersonaWire': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
+                            'PersonaWidgets', 'PersonaWatchWidgets', 'PersonaVisionWidgets', 'PersonaTests',
+                            'PersonaNotify', 'PersonaVisionNotify'},
             'PersonaClientInfo': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
                                   'PersonaWidgets', 'PersonaWatchWidgets', 'PersonaVisionWidgets', 'PersonaTests'},
             'PersonaAppCore': {'Persona', 'PersonaVision', 'PersonaTests'},
@@ -117,8 +120,9 @@ class LeanDevBuildTests(unittest.TestCase):
                     linked = {name for name, target in project['targets'].items()
                               if {'package': package} in target.get('dependencies', [])}
                     self.assertEqual(linked, expected, package)
-                # The chart views use the wire types directly, even though Settings also depends on them.
-                for name in consumers['PersonaSettings']:
+                # Identity never comes through a re-export of the extension product.
+                for name in consumers['PersonaWire']:
+                    self.assertEqual(dependencies(project, name).count('PersonaWire'), 1, name)
                     self.assertEqual(dependencies(project, name).count('PersonaWire/PersonaExtensionWire'), 1, name)
                 if 'PERSONA_CORE_ONLY' in switches:
                     for name in ('Persona', 'PersonaVision'):
@@ -433,6 +437,9 @@ class LeanBuildNoteTests(unittest.TestCase):
 
     def test_assistant_logic_is_not_skipped_by_the_lean_build(self):
         self.write('apple/Packages/PersonaAssistant/Sources/PersonaAssistant/AssistantStartDecision.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+        self.write('apple/Packages/PersonaAssistant/Sources/PersonaAssistant/ConversationOrder.swift', 'new\n')
+        self.commit('conversation order')
         self.assertEqual(self.note(), '')
 
     def test_a_client_info_package_change_names_the_whole_build(self):

@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "new_hub_old_node",
+      "hub_supports_rtc": true,
+      "node_capabilities": ["sessions", "preview", "preview_url_v1"],
+      "signal_route": "present",
+      "legacy_preview_route": true,
+      "signal": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      },
+      "negotiated_transport": "cdp",
+      "fallback": "capability_absent",
+      "routed": false,
+      "http_status": 200,
+      "node_calls": 0
+    },
+    {
+      "name": "new_hub_very_old_node_without_preview",
+      "hub_supports_rtc": true,
+      "node_capabilities": ["sessions"],
+      "signal_route": "present",
+      "legacy_preview_route": false,
+      "signal": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      },
+      "negotiated_transport": "cdp",
+      "fallback": "capability_absent",
+      "routed": false,
+      "http_status": 200,
+      "node_calls": 0
+    },
+    {
+      "name": "old_hub_new_node",
+      "hub_supports_rtc": false,
+      "node_capabilities": ["sessions", "preview", "preview_webrtc_v1"],
+      "signal_route": "absent",
+      "legacy_preview_route": true,
+      "signal": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      },
+      "negotiated_transport": "cdp",
+      "fallback": "hub_legacy",
+      "routed": false,
+      "http_status": 404,
+      "node_calls": 0
+    },
+    {
+      "name": "new_hub_new_node",
+      "hub_supports_rtc": true,
+      "node_capabilities": ["sessions", "preview", "preview_webrtc_v1"],
+      "signal_route": "present",
+      "legacy_preview_route": true,
+      "signal": {
+        "version": 1,
+        "kind": "offer",
+        "session": "v1",
+        "tab": "tab-1",
+        "epoch": 1,
+        "generation": 1,
+        "sdp": "v=0\r\n"
+      },
+      "negotiated_transport": "webrtc",
+      "fallback": "",
+      "routed": true,
+      "http_status": 200,
+      "node_calls": 1
+    }
+  ]
+}

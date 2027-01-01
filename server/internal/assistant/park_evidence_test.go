@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -246,7 +247,7 @@ func TestParkEvidenceReadsLegacyTypedWaitWithoutNextActor(t *testing.T) {
 func TestParkEvidenceMechanicalWaitDoesNotInventReceipt(t *testing.T) {
 	s, _, todo, c, now := mechanicalFixture(t)
 	handled, retry := s.mechanicalSignal(context.Background(),
-		superviseSignal{Todo: todo.ID, Kind: sigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}, now)
+		supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}, now)
 	v := todoNow(s, todo.ID).Supervision
 	if handled || !retry.IsZero() || v.State != "" || len(v.Reviews) != 0 {
 		t.Fatalf("a PR alone silently parked the task without a contact receipt: handled=%v retry=%v ledger=%+v", handled, retry, v)

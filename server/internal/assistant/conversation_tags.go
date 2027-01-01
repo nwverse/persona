@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -75,8 +76,8 @@ func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, prof
 			return s.directionMachineNow(ctx, id)
 		}
 		return s.directionMachine(ctx, s.effective(ctx, profile.Value()), id)
-	}, validSessionID, s.conversationAvailable, s.physicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
-		_, deleted := lookupRuntimeListID(rows, alias, id)
+	}, validSessionID, s.conversationAvailable, s.PhysicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
+		_, deleted := archiveread.LookupRuntimeListID(rows, alias, id)
 		return deleted
 	}, s.conversationDeletedError)
 }
@@ -260,6 +261,20 @@ func (h convProjectHost) Conversation(ctx context.Context, id string) (string, [
 	}
 	machine := h.s.directionMachineNow(ctx, id)
 	return machine, words, h.s.conversationAvailable(ctx, machine, id)
+}
+
+// ProjectChanged synchronizes the direction record for id when one exists (#32649): the conversation-project book is
+// the explicit binding, and direction.Project is its projection for policy/memory reads. A conversation without a
+// direction record is left alone.
+func (h convProjectHost) ProjectChanged(ctx context.Context, id, slug string) {
+	if h.s.directions().Of(id) == nil {
+		return
+	}
+	if _, err := h.s.directions().SetProject(ctx, id, slug); err != nil {
+		h.s.logf("sync direction project for %s: %v", id, err)
+		return
+	}
+	h.s.directionsSoon()
 }
 
 // A space default applies only after an explicit or conversation project.

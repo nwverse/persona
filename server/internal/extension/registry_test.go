@@ -109,6 +109,10 @@ func (s *memStore) Extensions(context.Context) ([]Record, error) {
 	return out, nil
 }
 
+func (s *memStore) HasUninstallStopShell(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (s *memStore) PutExtension(ctx context.Context, r Record) error {
 	return s.PutExtensionPlan(ctx, []Record{r})
 }

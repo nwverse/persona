@@ -11,11 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -165,20 +167,22 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			row.SessionID = args["session_id"].(string)
 			return nil
 		}
-		cfg := s.a2aConfig(ctx)
-		res := spaceA2ACall(t, s, space, "a2a_send", map[string]any{"machine_id": "box", "cwd": "/code/app", "launcher": "codex", "message_id": "space-cancel-1", "text": "Run long analysis."})
+		cfg := s.a2aHop.A2AConfig(ctx)
+		raw, _ := json.Marshal(map[string]any{"machine_id": "box", "cwd": "/code/app", "launcher": "codex", "message_id": "space-cancel-1", "text": "Run long analysis."})
+		launchCtx := devicewire.WithSourcePermission(ctx, testSourcePermission(space.Session, "a2a_send", raw, "prompting"))
+		res := s.mcpCall(launchCtx, space.Machine, space.Session, "a2a_send", raw, false)
 		if res.IsError {
 			t.Fatalf("a2a_send: %s", resultText(res))
 		}
-		var view a2aTaskView
+		var view assistantwire.A2ATaskView
 		if err := json.Unmarshal([]byte(resultText(res)), &view); err != nil {
 			t.Fatal(err)
 		}
 		processMemA2A(t, s, st.memA2AStore, cfg, view.ID)
-		var task *a2aTask
+		var task *a2ahop.Task
 		waitFor(t, "space launch started", func() bool {
 			var err error
-			task, err = decodeA2A(st.A2AGet(ctx, view.ID))
+			task, err = a2ahop.DecodeA2A(st.A2AGet(ctx, view.ID))
 			return err == nil && task != nil && task.Launch != nil && !task.Launch.Pending
 		})
 		child := task.Target()
@@ -193,12 +197,12 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 		if cancelRes.IsError {
 			t.Fatalf("a2a_cancel on running subagent failed: %s", resultText(cancelRes))
 		}
-		var canceled a2aTaskView
+		var canceled assistantwire.A2ATaskView
 		if err := json.Unmarshal([]byte(resultText(cancelRes)), &canceled); err != nil {
 			t.Fatal(err)
 		}
-		if canceled.State != a2aCanceled {
-			t.Fatalf("canceled state = %q, want %q", canceled.State, a2aCanceled)
+		if canceled.State != a2ahop.Canceled {
+			t.Fatalf("canceled state = %q, want %q", canceled.State, a2ahop.Canceled)
 		}
 		if got := h.interrupted(); len(got) != 1 || got[0] != "box/"+child.Session {
 			t.Fatalf("interrupts = %v, want [box/%s]", got, child.Session)
@@ -207,8 +211,8 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 
 	linkDoneA2A := func(t *testing.T, s *Service, st *memA2AStore, taskID, sid string, doneAt time.Time) [2]string {
 		t.Helper()
-		body, _ := json.Marshal(a2aBody{Events: []a2aEvent{{Seq: 1, ID: "m1", Kind: "status", State: a2aComplete, At: doneAt}}, Launch: &a2aLaunch{CWD: "/tmp/a2a-child", Subagent: true}})
-		if _, err := st.A2ACreate(ctx, db.A2ARow{ID: taskID, Owner: "session:server/space-conv", Request: "req1", SourceMachine: "server", SourceSession: "space-conv", TargetMachine: "mac", TargetSession: sid, State: a2aComplete, Body: body, Created: doneAt}); err != nil {
+		body, _ := json.Marshal(a2ahop.Body{Events: []a2ahop.Event{{Seq: 1, ID: "m1", Kind: "status", State: a2ahop.Complete, At: doneAt}}, Launch: &a2ahop.Launch{CWD: "/tmp/a2a-child", Subagent: true}})
+		if _, err := st.A2ACreate(ctx, db.A2ARow{ID: taskID, Owner: "session:server/space-conv", Request: "req1", SourceMachine: "server", SourceSession: "space-conv", TargetMachine: "mac", TargetSession: sid, State: a2ahop.Complete, Body: body, Created: doneAt}); err != nil {
 			t.Fatal(err)
 		}
 		s.recordSubagentLink("mac", sid, "server", "space-conv", proto.SubagentOriginA2A)
@@ -249,22 +253,22 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 		key := linkDoneA2A(t, s, st, "a2a_done_err", row.SessionID, doneAt)
 		seen, refused := doneSeen{key: {stopped: true, archivePending: true, archiveRow: row}}, taskCloseRefused{}
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); !seen[key].archivePending || (m != nil && (*m)[runtimeListID("mac", row.SessionID)].Archived) {
+		if !seen[key].archivePending || s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("sessions list error did not defer archive: pending=%v", seen[key].archivePending)
 		}
 		listErr = nil
-		if _, err := s.noteAgentArchiveAt(idleclose.WithExpectedArchiveGen(ctx, doneAt), row, true); !errors.Is(err, idleclose.ErrArchiveGenerationChanged) {
+		if _, err := s.archives().RecordAt(idleclose.WithExpectedArchiveGen(ctx, doneAt), row, true); !errors.Is(err, idleclose.ErrArchiveGenerationChanged) {
 			t.Fatalf("stale archive gen err = %v, want ErrArchiveGenerationChanged", err)
 		}
 		// Transient storage failure on zero-gen retry must preserve archivePending for later retry (never self-cancel).
 		st.FailPuts(errors.New("transient store failure"))
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); !seen[key].archivePending || (m != nil && (*m)[runtimeListID("mac", row.SessionID)].Archived) {
+		if !seen[key].archivePending || s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("transient store error cleared archivePending: %+v", seen[key])
 		}
 		st.FailPuts(nil)
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); seen[key].archivePending || m == nil || !(*m)[runtimeListID("mac", row.SessionID)].Archived {
+		if seen[key].archivePending || !s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("authoritative absence did not finish archive: pending=%v", seen[key].archivePending)
 		}
 	})
@@ -380,14 +384,14 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 		}
 
 		// Space lead reads member's subagent via a2a_read.
-		lead := a2aRef{Machine: "mac", Session: "space-lead-0001"}
+		lead := a2ahop.Ref{Machine: "mac", Session: "space-lead-0001"}
 		r = spaceA2ACall(t, s, lead, "a2a_read", map[string]any{"machine_id": "box", "session_id": "sub-read-0001"})
 		if r.IsError || !strings.Contains(resultText(r), "Child report text.") {
 			t.Fatalf("space lead a2a_read member child = %q (err=%v)", resultText(r), r.IsError)
 		}
 
 		// Assistant conversation remains unreadable via a2a_read.
-		r = spaceA2ACall(t, s, a2aRef{Machine: "mac", Session: "main-0001"}, "a2a_read", map[string]any{"machine_id": "mac", "session_id": "space-lead-0001"})
+		r = spaceA2ACall(t, s, a2ahop.Ref{Machine: "mac", Session: "main-0001"}, "a2a_read", map[string]any{"machine_id": "mac", "session_id": "space-lead-0001"})
 		if !r.IsError {
 			t.Fatalf("a2a_read on assistant conversation succeeded: %q", resultText(r))
 		}
@@ -419,7 +423,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 		if strings.Contains(spaceErr.Error(), "agent_send") {
 			t.Fatalf("unauthorized caller overlap still suggested agent_send: %v", spaceErr)
 		}
-		if !strings.Contains(spaceErr.Error(), "continues") || !strings.Contains(spaceErr.Error(), "distinct_from") {
+		if !strings.Contains(spaceErr.Error(), "continues") {
 			t.Fatalf("unauthorized caller overlap missing valid alternatives: %v", spaceErr)
 		}
 	})

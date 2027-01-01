@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -83,6 +84,104 @@ func requireNoRow(t *testing.T, store *extensionStore) {
 	defer store.mu.Unlock()
 	if row, saved := store.rows[standardID]; saved {
 		t.Fatalf("reading the list saved a row: %+v", row)
+	}
+}
+
+type stopShellReviewStore struct{ *standardStore }
+
+type stopShellUpgradeStore struct {
+	stopShellReviewStore
+	upgradeWrites chan struct{}
+}
+
+func (s stopShellUpgradeStore) PutSetting(ctx context.Context, key string, value any) error {
+	if err := s.stopShellReviewStore.PutSetting(ctx, key, value); err != nil {
+		return err
+	}
+	if key == extensionUpgradesKey {
+		select {
+		case s.upgradeWrites <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (s stopShellReviewStore) DeleteExtensionRecordRetainingData(ctx context.Context, row extension.Record, _ bool) error {
+	if err := s.extensionStore.DeleteExtension(ctx, row.StorageKey()); err != nil {
+		return err
+	}
+	return s.extensionStore.PutSetting(ctx, "migrations.builtin_stop_shell."+row.ID, true)
+}
+
+func (stopShellReviewStore) PrepareExtensionReinstall(context.Context, *extension.Record) error {
+	return nil
+}
+
+func TestDefaultOffStopShellReinstallThroughUpgradeRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		restart bool
+	}{{"same_process", false}, {"after_restart", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			h, phone, _, _ := autoHandoffHub(t, false, false)
+			store := stopShellUpgradeStore{stopShellReviewStore{h.store.(*standardStore)}, make(chan struct{}, 4)}
+			h.store, h.opts.Store = store, store
+			desc := standardFixture()
+			desc.EnabledByDefault = false
+			reg := restartWithBuiltin(t, h, standardID, desc)
+			marketID, _, _ := publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+
+			upgrade := func() {
+				t.Helper()
+				for len(store.upgradeWrites) > 0 {
+					<-store.upgradeWrites
+				}
+				code, preview := call(t, h.routes(), "POST", "/api/v1/extensions/-/catalog/preview", phone, fmt.Sprintf(`{"market":%q,"extension":%q}`, marketID, standardID))
+				digest, _ := preview["permissions_digest"].(string)
+				if code != 200 || digest == "" {
+					t.Fatalf("preview: %d %v", code, preview)
+				}
+				code, out := call(t, h.routes(), "POST", "/api/v1/extensions/"+standardID+"/-/upgrade", phone, fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, preview["preview_id"], digest))
+				if op, _ := out["operation_id"].(string); code == 200 && op != "" {
+					waitOp(t, h, op, opSucceeded, opFailed)
+				}
+				if code != 200 {
+					t.Fatalf("upgrade: %d %v", code, out)
+				}
+				select {
+				case <-store.upgradeWrites:
+				case <-time.After(15 * time.Second):
+					t.Fatal("upgrade watch did not finish")
+				}
+				upgrades := h.extensionUpgrades()
+				eventually(t, 15*time.Second, "upgrade watch lock release", func() bool {
+					if !upgrades.save.TryLock() {
+						return false
+					}
+					upgrades.save.Unlock()
+					return true
+				})
+			}
+
+			upgrade()
+			if err := reg.Uninstall(ctx, standardID, true, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.restart {
+				reg = restartWithBuiltin(t, h, standardID, desc)
+			}
+			shell := reg.SnapshotExact(standardID).Record
+			if shell.Source != extension.SourceBuiltin || shell.Enabled || shell.LegacyDataOwner {
+				t.Fatalf("uninstall did not leave a clean disabled shell: %+v", shell)
+			}
+			upgrade()
+			got := reg.SnapshotExact(standardID).Record
+			if got.Source != extension.SourceInstalled || got.LegacyDataOwner || got.VerifiedLegacyDataOwner() {
+				t.Fatalf("route reinstall inherited old ownership: %+v", got)
+			}
+		})
 	}
 }
 

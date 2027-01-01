@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -217,7 +219,7 @@ func testAntigravityHeldPromptDelivery(t *testing.T, dir string) {
 		})
 	}
 
-	relay := relayMsg{From: sender, Tool: "conversation_send", FromTitle: "Checks", Text: ordinary, At: time.Now()}
+	relay := relay.Message{From: sender, Tool: "conversation_send", FromTitle: "Checks", Text: ordinary, At: time.Now()}
 	s.queueRelay(id, relay)
 	task, err := s.createTodo(ctx, "Fixture task", "Complete the checks", id, "")
 	if err != nil {
@@ -226,12 +228,12 @@ func testAntigravityHeldPromptDelivery(t *testing.T, dir string) {
 	if err := s.superviseTodo(ctx, task.ID, id, []string{"Complete"}, 0); err != nil {
 		t.Fatal(err)
 	}
-	report := superviseSignal{Todo: task.ID, Kind: sigReport, Report: upReportDone, Key: "done", Detail: evidence, At: time.Now()}
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[report.id()] = report })
-	if !s.deliverDigest(ctx, s.settings(ctx), id, []superviseSignal{report}, "", time.Now(), time.Time{}) {
+	report := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone, Key: "done", Detail: evidence, At: time.Now()}
+	keepPending(s, report)
+	if !s.deliverDigest(ctx, s.settings(ctx), id, []supervisequeue.Signal{report}, "", time.Now(), time.Time{}) {
 		t.Fatal("supervision digest was not accepted into the queue")
 	}
-	if got := s.queuedFor(id); got != 2 {
+	if got := s.relays.QueueCount(id); got != 2 {
 		t.Fatalf("queued messages while Working = %d, want 2", got)
 	}
 
@@ -255,7 +257,7 @@ func testAntigravityHeldPromptDelivery(t *testing.T, dir string) {
 		rows := sessions()
 		f.setSessions("server", rows...)
 		s.drainRelays("server", rows)
-		return s.queuedFor(id) == 0
+		return s.relays.QueueCount(id) == 0
 	})
 	before := len(read(healthy))
 	var transcript struct{ Items []proto.Item }

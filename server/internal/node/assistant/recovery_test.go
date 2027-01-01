@@ -463,13 +463,13 @@ type sessionRecord struct {
 	answers func() // while the configured model is asked
 }
 
-func (r *sessionRecord) session() W122ModelSession {
+func (r *sessionRecord) session() ModelSession {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return W122NewModelSession(true, true, false, "claude", false, r.mark)
+	return NewModelSession(true, true, false, "claude", false, r.mark)
 }
 
-func (r *sessionRecord) ModelSession(string) W122ModelSession {
+func (r *sessionRecord) ModelSession(string) ModelSession {
 	st := r.session()
 	r.mu.Lock()
 	reads := r.reads
@@ -481,8 +481,8 @@ func (r *sessionRecord) ModelSession(string) W122ModelSession {
 	return st
 }
 
-func (r *sessionRecord) ModelSessions() map[string]W122ModelSession {
-	return map[string]W122ModelSession{"conv": r.session()}
+func (r *sessionRecord) ModelSessions() map[string]ModelSession {
+	return map[string]ModelSession{"conv": r.session()}
 }
 
 func (r *sessionRecord) KeepMark(_ string, mark *proto.ModelRecovery) {
@@ -549,7 +549,7 @@ func TestAProbeDoesNotBringAClearedMarkBack(t *testing.T) {
 				var o Owner
 				r, after := &sessionRecord{mark: &proto.ModelRecovery{From: "primary-model", To: "fallback-model"}}, func() {}
 				r.answers = func() { after = meanwhile(&o, r) }
-				o.ProbeMarks(t.Context(), r)
+				o.ProbeMarks(t.Context(), r, r.ModelAnswers)
 				after()
 				shown, kept := o.MarkOf(r, "conv"), r.session().Recovery()
 				if name == "nothing" {

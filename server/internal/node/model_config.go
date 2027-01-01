@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"time"
@@ -13,9 +11,11 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -68,11 +68,11 @@ func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
 	// Use an existing inventory only. A refusal must not start engines or shell discovery.
 	list := mprobe.DefaultDiscovery.List()
 	if n.runtimes != nil {
-		list = n.runtimes.withShell(n.runtimes.launchers(), list)
+		list = n.runtimes.WithShell(n.runtimes.Launchers(), list)
 	}
-	list = append(list, n.managedInferLaunchers()...)
+	list = append(list, n.managed.Infer()...)
 	names := proto.SupervisionLauncherNames(list)
-	return refusal(assistantwire.CodeSupervisionRuntime, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_runtime",
+	return sessionexec.Refusal(assistantwire.CodeSupervisionRuntime, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_runtime",
 		nodeassistant.SupervisionNamesArgs(i18n.From(ctx), names)), map[string]any{"launchers": names})
 }
 
@@ -99,10 +99,6 @@ func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) strin
 	m = fingerprintFields(m, turn)
 	l, ok := n.managed.Catalog(launcher)
 	return modelswitch.FingerprintBytes(m.Execution, model, l, ok)
-}
-func (n *Node) catalogFingerprint(launcher string) string {
-	l, ok := n.managed.Catalog(launcher)
-	return modelswitch.CatalogFingerprintBytes(l, ok)
 }
 func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
 	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
@@ -167,11 +163,6 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	}
 	n.setSessionCategories(id, exec.Categories, exec.CategoriesUnknown)
 	return launcher, modelExecution{Execution: exec}, true
-}
-
-// strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
-func strictProtectedExecution(m modelExecution) bool {
-	return m.Supervision || modelswitch.StrictProtectedExecution(m.Execution)
 }
 
 // --- modelswitch compatibility aliases ---

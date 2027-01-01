@@ -169,7 +169,7 @@ class TrayNeedsYouTest {
         val askers = listOf(Session("box", "hidden", hiddenByDirectory = true), Session("box", "yard", spaceName = "yard"), Session("box", "helper"),
             Session("box", "put-away", sessionHidden = true))
         fun listed(askers: List<Session>, window: List<Session> = emptyList()) =
-            passedUpFrom(setOf("lead"), window, main, mutes, askers).let { from -> cards.filter { it.isPassedUpFrom(from) }.map { it.id } }
+            passedUpFrom(setOf("lead"), window, main, mutes, askers.associate { it.key to Asker.of(it) }).let { from -> cards.filter { it.isPassedUpFrom(from) }.map { it.id } }
         assertEquals(listOf("shown", "elsewhere"), listed(askers))
         // the row read for it is newer than the window's
         val stale = Session("box~$namespace", "helper", hiddenByDirectory = true)

@@ -43,9 +43,6 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if t.hasModuleOwner() {
 		return taskAttemptResult{task: t, handled: true}
 	}
-	if t.owned() {
-		return c.runOwnedSlotOnce(t, due, now, manual, retried, dispatch)
-	}
 	if t.scriptMode() {
 		return c.runScriptTaskOnce(t, due, now, manual, retried, dispatch)
 	}
@@ -292,7 +289,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			params, err := c.taskSourceParams(ctx, t, c.directionTaskPrompt(ctx, t, due, now, loc, manual, kb), sourceCwd, c.host.Lang(ctx))
 			if err == nil {
 				params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
-				if err := c.host.ValidateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
+				if err := c.validateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
 					return taskAttemptResult{task: t, run: run, err: err}
 				}
 			}
@@ -311,7 +308,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 					}
 				}
 				c.noteRunRound(m.ID, t.SessionID, t.ID, t.RunGrantBasis, run.ID, time.Now(), briefingSnapshot) // before sending, so the turn may plan at once
-				c.host.ClearConversationOriginDevice(t.SessionID)
+				c.clearOriginDevice(t.SessionID)
 				dispatch.baseline = c.scheduledRunBaseline(ctx, t.MachineID, t.SessionID)
 				if err = dispatch.check(ctx); err != nil {
 					c.EndRound(m.ID, t.SessionID, t.ID)
@@ -334,7 +331,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				run.MachineID, run.SessionID = t.MachineID, t.SessionID
 				run.Conversation = "source"
 				run.Execution = c.sourceTaskExecution(ctx, t, params)
-				c.host.ScheduledWake(t.SessionID, time.Now()) // a new chain of messages between conversations (#10099)
+				c.scheduledWake(t.SessionID, time.Now()) // a new chain of messages between conversations (#10099)
 				c.host.Logf("task %s ran %s after its time", t.ID, lateness(due, time.Now()))
 				startRun(&m)
 				return taskAttemptResult{sess: proto.Session{MachineID: t.MachineID, SessionID: t.SessionID}, handled: true}
@@ -425,7 +422,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			resumed := ex
 			// Older snapshots without provenance may have started with explicit choices.
 			resumed.LegacyCompatible = ex.LegacyCompatible && (t.RunExecution == nil || t.RunExecution.LegacyCompatible) &&
-				c.host.TaskOwnOrigin(ctx, t) && !c.MayBeMain(ctx, t.RunSessionID)
+				c.taskOwnOrigin(ctx, t) && !c.MayBeMain(ctx, t.RunSessionID)
 			params := TaskResumeParamsFor(t, TaskPrompt(t, due, now, loc, manual, kb, true), resumed, c.followupCompact(ctx, t.RunMachineID, t.RunSessionID))
 			params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
 			err := c.host.Models().FinishModel(ctx, "task."+t.ID, params, scheduledrun.ResumeBinding(ctx, c.host.Models(), t.RunMachineID, t.RunSessionID, ex.Launcher, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort}, model.override))
@@ -443,7 +440,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				model.releaseProbe = nil // the node accepted the turn
 				run.Conversation = "resumed"
 				run.Execution = &resumed
-				c.host.ScheduledWake(t.RunSessionID, time.Now()) // a new chain of messages between conversations (#10099)
+				c.scheduledWake(t.RunSessionID, time.Now()) // a new chain of messages between conversations (#10099)
 				c.host.Logf("task %s ran %s after its time (its conversation %s)", t.ID, lateness(due, time.Now()), textfmt.Short(t.RunSessionID))
 				startRun(&m)
 				return taskAttemptResult{sess: proto.Session{MachineID: t.RunMachineID, SessionID: t.RunSessionID}, handled: true}
@@ -455,7 +452,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				return taskAttemptResult{err: errScheduledBusyDeferred, handled: true}
 			}
 			if !taskConversationUnavailable(err, t.RunSessionID) {
-				unknown := !preparationFailed && c.host.SendUnknown(err)
+				unknown := !preparationFailed && c.sendUnknown(err)
 				if unknown {
 					run.OriginMachineID, run.OriginSessionID = t.RunMachineID, t.RunSessionID
 				}
@@ -485,7 +482,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		c.AdoptConversation(t.ID, t.Visitor, sess.MachineID, sess.SessionID, sess.Launcher, ex)
 	}
 	workout.Keep(assistantwire.SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}, run.ConversationReason == "source_unavailable")
-	c.host.TitleFixed(sess.MachineID, sess.SessionID, time.Now(), t.Label()) // "MMDD | scheduled | task name", the same for every run in it
+	c.titleFixed(sess.MachineID, sess.SessionID, time.Now(), t.Label()) // "MMDD | scheduled | task name", the same for every run in it
 	var m *assistantwire.Device
 	if d, ok := c.host.Device(ctx, sess.MachineID); ok {
 		m = &d

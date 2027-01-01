@@ -108,12 +108,11 @@ func program(client *http.Client) ext.Program {
 			}
 			e.mu.Lock()
 			prevClient := e.client
-			if e.conversations != nil {
-				e.conversations.cancel()
-				e.conversations = nil
+			if e.cfg.conversations != nil {
+				e.cfg.conversations.cancel()
 			}
 			if nextClient != nil && slices.Contains(in.Granted.Hub, "assistant.read") && key == "" {
-				e.conversations = startConversations(ctx, cfg, nextClient.base, nextDir, hub)
+				cfg.conversations = startConversations(ctx, cfg, nextClient.base, nextDir, hub)
 			}
 			e.cfg = cfg
 			e.dir = nextDir
@@ -302,10 +301,6 @@ func (e *engine) forgetRPC(ctx context.Context, p forgetEnvelope) (ext.MemoryFor
 		p.SpaceID = "main"
 	}
 	return e.forgetScoped(ctx, p.MemoryForgetParams, p.Project, p.Topic)
-}
-
-func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.MemoryForgetResult, error) {
-	return e.forgetScoped(ctx, p, "", "")
 }
 
 // forget translates a portable source coordinate into provider-specific

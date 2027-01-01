@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -130,7 +131,7 @@ func TestRuntimeSessionInATranscript(t *testing.T) {
 		t.Fatal("the send did not reach the runtime")
 	}
 	runtimeSessionCall(t, hub, "session.unwatch", map[string]any{"session_id": "paseo-a1"})
-	if _, watched := n.runtimes.watches.Load().Watched("paseo-a1"); len(host.got("session.unwatch")) != 1 || watched {
+	if _, watched := n.runtimes.Book().Watched("paseo-a1"); len(host.got("session.unwatch")) != 1 || watched {
 		t.Fatal("unwatch not passed on")
 	}
 }
@@ -430,7 +431,7 @@ func TestRuntimeTranscriptWrittenLater(t *testing.T) {
 	list := map[string]any{"sessions": []map[string]any{{"session_id": "paseo-a5", "transcript": sdkSession, "status": "working"}}}
 	_ = host.peer.Notify("runtime.sessions", list)
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["paseo-a5"]; return ok })
-	if n.runtimes.transcriptOf("paseo-a5") != "" {
+	if n.runtimes.TranscriptOf("paseo-a5") != "" {
 		t.Fatal("a transcript not written yet counts")
 	}
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": "paseo-a5", "since_seq": 0})
@@ -441,7 +442,7 @@ func TestRuntimeTranscriptWrittenLater(t *testing.T) {
 	}
 	path := sdkTranscript(t, n, sdkSession, "written now")
 	_ = host.peer.Notify("runtime.sessions", list)
-	waitFor(t, "moved to the transcript", func() bool { return n.runtimes.transcriptOf("paseo-a5") == sdkSession })
+	waitFor(t, "moved to the transcript", func() bool { return n.runtimes.TranscriptOf("paseo-a5") == sdkSession })
 	waitFor(t, "the runtime told to stream only", func() bool {
 		for _, raw := range host.got("session.watch") {
 			if strings.Contains(string(raw), `"transcript":true`) {
@@ -473,7 +474,7 @@ func TestRuntimeTranscriptEcho(t *testing.T) {
 	host := dialRuntime(t, n, paseoHello())
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": "paseo-a6", "transcript": sdkSession, "agent": "claude", "status": "idle"}}})
-	waitFor(t, "listed", func() bool { return n.runtimes.transcriptOf("paseo-a6") == sdkSession })
+	waitFor(t, "listed", func() bool { return n.runtimes.TranscriptOf("paseo-a6") == sdkSession })
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": "paseo-a6", "since_seq": 3})
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "paseo-a6", "text": "run the tests please", "client_msg_id": "cm-echo"}); err != nil {
 		t.Fatal(err)
@@ -535,7 +536,7 @@ func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": "paseo-a7", "since_seq": 0})
 	_ = host.peer.Notify("session.items", map[string]any{"session_id": "paseo-a7", "to_seq": 40, "items": []proto.Item{
 		{ID: "40#0", Seq: 40, Role: "assistant", Kind: proto.KindText, Text: "ready"}}})
-	waitFor(t, "the runtime's items pushed", func() bool { return n.runtimes.watches.Load().Cursor("paseo-a7") == 40 })
+	waitFor(t, "the runtime's items pushed", func() bool { return n.runtimes.Book().Cursor("paseo-a7") == 40 })
 	send := func(cm, text string) {
 		t.Helper()
 		if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "paseo-a7", "text": text, "client_msg_id": cm}); err != nil {
@@ -545,7 +546,7 @@ func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 	send("cm-tied", "run the tests please")
 	_ = host.peer.Notify("session.items", map[string]any{"session_id": "paseo-a7", "to_seq": 41, "items": []proto.Item{
 		{ID: "41#0", Seq: 41, Role: "user", Kind: proto.KindText, Text: "run the tests please", ClientMsgID: "cm-tied", TS: time.Now()}}})
-	waitFor(t, "the runtime's line pushed", func() bool { return n.runtimes.watches.Load().Cursor("paseo-a7") == 41 })
+	waitFor(t, "the runtime's line pushed", func() bool { return n.runtimes.Book().Cursor("paseo-a7") == 41 })
 	send("cm-late", "and then deploy")
 	// Claude Code has written both into the transcript, and the runtime's list names it now.
 	now := time.Now()
@@ -553,7 +554,7 @@ func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 		assistantLine("a1", now, "running them"), userLine("u2", now, "and then deploy"))
 	row["transcript"] = sdkSession
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
-	waitFor(t, "moved to the transcript", func() bool { return n.runtimes.transcriptOf("paseo-a7") == sdkSession })
+	waitFor(t, "moved to the transcript", func() bool { return n.runtimes.TranscriptOf("paseo-a7") == sdkSession })
 	if got := pageTags(t, n, "paseo-a7"); got["run the tests please"] != "cm-tied" || got["and then deploy"] != "cm-late" {
 		t.Fatalf("the transcript's lines carry %v", got)
 	}
@@ -614,12 +615,12 @@ func TestRuntimeSessionForksFromItsTranscript(t *testing.T) {
 		t.Fatalf("its state: %+v %v", st, ok)
 	}
 	waitFor(t, "the branch listed", func() bool { s, ok := listed(t, n)[id]; return ok && s.Status == proto.StatusOffline })
-	if _, err := n.fork(context.Background(), "paseo-g1", ""); rpcCode(err) != "fork_unsupported" {
+	if _, err := n.fork(context.Background(), "paseo-g1", ""); runtimeextras.RPCCode(err) != "fork_unsupported" {
 		t.Fatalf("a session without a transcript: %v", err)
 	}
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row("working")}})
 	waitFor(t, "working", func() bool { return listed(t, n)["paseo-a1"].Status == proto.StatusWorking })
-	if _, err := n.fork(context.Background(), "paseo-a1", ""); rpcCode(err) != "fork_turn_running" {
+	if _, err := n.fork(context.Background(), "paseo-a1", ""); runtimeextras.RPCCode(err) != "fork_turn_running" {
 		t.Fatalf("its turn still being written: %v", err)
 	}
 }
@@ -706,12 +707,12 @@ func TestRuntimeNativeForkListsAgentAndAssistantBranches(t *testing.T) {
 		if rows[id].CanFork || (rows[id].Capabilities != nil && rows[id].Capabilities.Fork) {
 			t.Fatalf("%s is forkable: can_fork=%v caps=%+v", id, rows[id].CanFork, rows[id].Capabilities)
 		}
-		if _, err := nodeCall(t, n, "session.fork", map[string]string{"session_id": id}); rpcCode(err) != "fork_unsupported" {
+		if _, err := nodeCall(t, n, "session.fork", map[string]string{"session_id": id}); runtimeextras.RPCCode(err) != "fork_unsupported" {
 			t.Fatalf("fork %s: %v", id, err)
 		}
 	}
 	for id, code := range map[string]string{agent: "fork_mismatch", "agy-missing": "not_found"} {
-		if _, err := nodeCall(t, n, "session.fork", map[string]string{"session_id": id, "at_item_id": "stale"}); rpcCode(err) != code {
+		if _, err := nodeCall(t, n, "session.fork", map[string]string{"session_id": id, "at_item_id": "stale"}); runtimeextras.RPCCode(err) != code {
 			t.Fatalf("fork %s: %v, want %s", id, err, code)
 		}
 	}
@@ -772,7 +773,7 @@ func TestRuntimeForkCapabilitiesHideNonForkableGuestAndInboxRows(t *testing.T) {
 		}
 	}
 	// Per-row capabilities.fork=false also refuses session.fork early without calling the runtime.
-	if _, err := nodeCall(t, n, "session.fork", map[string]string{"session_id": deniedID}); rpcCode(err) != "fork_unsupported" {
+	if _, err := nodeCall(t, n, "session.fork", map[string]string{"session_id": deniedID}); runtimeextras.RPCCode(err) != "fork_unsupported" {
 		t.Fatalf("fork %s: %v, want fork_unsupported", deniedID, err)
 	}
 }

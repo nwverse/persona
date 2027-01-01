@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
@@ -197,7 +198,7 @@ func TestTaskCompletionDoneReportFreshness(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			work := at.Add(-time.Second)
 			todo := Todo{Title: "Fix login", CreatedAt: at.Add(-time.Hour), Supervision: &Supervision{
-				DoneWhen: []string{"Login test passes"}, Progress: &TaskProgress{Kind: upReportDone, Text: "Fix login complete", At: at.Add(time.Second)},
+				DoneWhen: []string{"Login test passes"}, Progress: &TaskProgress{Kind: supervisequeue.UpReportDone, Text: "Fix login complete", At: at.Add(time.Second)},
 			}}
 			items := []proto.Item{
 				{Kind: proto.KindText, Role: "user", From: "peer", TS: at},
@@ -234,7 +235,7 @@ func TestTaskCompletionDoneReportFreshness(t *testing.T) {
 			case "untrusted tool namespace":
 				items[1].ToolName = "mcp__extension__report_to_supervisor"
 			case "report is not a verdict":
-				todo.Supervision.Progress.Kind = upReportProgress
+				todo.Supervision.Progress.Kind = supervisequeue.UpReportProgress
 			}
 			if _, _, got := freshTaskDoneReport(todo, items, work); got != want {
 				t.Fatalf("eligible=%v, want %v", got, want)

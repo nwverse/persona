@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -94,9 +95,7 @@ func (rh *RuntimeHost) cindyBridgeLoop(ctx context.Context, done chan struct{}) 
 func (rh *RuntimeHost) runCindyBridge(ctx context.Context, ep *cindy.Endpoint) error {
 	// If an external runtime connection already owns "cindy", yield until it leaves.
 	if rh.reg != nil {
-		rh.reg.mu.Lock()
-		existing := rh.reg.byRuntime(cindyRuntimeID)
-		rh.reg.mu.Unlock()
+		existing := rh.reg.Runtime(cindyRuntimeID)
 		if existing != nil {
 			return nil
 		}
@@ -124,18 +123,14 @@ func (rh *RuntimeHost) runCindyBridge(ctx context.Context, ep *cindy.Endpoint) e
 // connected, its host / desktop endpoint or database is present, or the `cindy` application is installed.
 func (n *Node) cindyEngine(ctx context.Context) proto.Engine {
 	e := proto.Engine{ID: proto.EngineCindy, Name: proto.EngineNames[proto.EngineCindy]}
-	var h *runtimeConn
+	var h *runtimeowner.Conn
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(cindyRuntimeID)
-		n.runtimes.mu.Unlock()
+		h = n.runtimes.Runtime(cindyRuntimeID)
 	}
 	dirs := cindy.DataDirs()
 	bin := cindyBin()
 	if h != nil {
-		h.mu.Lock()
-		e.Version = h.hello.Version
-		h.mu.Unlock()
+		e.Version = h.Facts().Hello().Version
 		if e.Version == "" {
 			e.Version = cindy.InstalledVersion(bin, dirs)
 		}

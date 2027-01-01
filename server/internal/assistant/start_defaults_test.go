@@ -18,9 +18,9 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -1141,26 +1141,24 @@ func codexFallsBack(f *fakeHub, failure error) {
 // The terminal fallback is said once on the task that can ask for approval, never in a conversation.
 func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name, permission, readonlyMode string
-		readonly                       bool
-		starts, notes                  int
-		fallback                       any // what the start that ran said of the fallback
+		name, permission string
+		readonly         bool
+		starts, notes    int
+		fallback         any // what the start that ran said of the fallback
 	}{
 		{name: "default", permission: "default", starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 		{name: "plan", permission: "plan", starts: 1},
 		{name: "bypassPermissions", permission: "bypassPermissions", starts: 1, fallback: proto.CodexFallbackAnnounced},
-		{name: "read-only sandbox", readonly: true, readonlyMode: permissions.ReadonlySandbox, starts: 1},
-		// Instructions only: the launcher's own approval policy stays, so Codex can still ask.
-		{name: "read-only prompt", readonly: true, readonlyMode: permissions.ReadonlyPrompt, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
+		// Prompt-constrained read-only keeps normal launcher permissions, so Codex can still ask.
+		{name: "read-only", readonly: true, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 			note := i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)
 			codexFallsBack(f, nil)
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
-			task.normalizeReadonlyPermission(tc.readonlyMode)
+			task.normalizeReadonlyPermission()
 			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
 			// The second start is a retry of the same task: it adds no second note.
 			for range 2 {
@@ -1321,7 +1319,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	// reaches the owner's verification, an older progress report yields to the final reply.
 	const progress = "Checking the export."
 	f.sessions["box"][0].State = proto.StateWorking
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportProgress, Text: progress, At: at.Add(10 * time.Second)})
+	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: progress, At: at.Add(10 * time.Second)})
 	assertSnapshot(progress)
 	f.sessions["box"][0].State = proto.StateUnread
 	todo, _ = s.todoNow(todo.ID)
@@ -1332,7 +1330,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 
 	// A real progress report that arrives after the session's last reply is not hidden by the stale text.
 	const laterProgress = "Rechecking the export checksums."
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportProgress, Text: laterProgress, At: replyAt.Add(15 * time.Second)})
+	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: laterProgress, At: replyAt.Add(15 * time.Second)})
 	assertSnapshot(laterProgress)
 
 	// Once a newer session reply lands after that progress report, the reply wins again.
@@ -1340,7 +1338,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	assertSnapshot("")
 
 	const conclusion = "Verified the export against the source."
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: upReportDone, Text: conclusion, At: replyAt.Add(40 * time.Second)})
+	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, Text: conclusion, At: replyAt.Add(40 * time.Second)})
 	assertSnapshot(conclusion)
 }
 
@@ -1356,7 +1354,7 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 				Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}},
 				Supervision: &Supervision{
 					Supervisor: "owner",
-					Progress:   &TaskProgress{Kind: upReportProgress, Text: text, At: at.Add(30 * time.Second)},
+					Progress:   &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(30 * time.Second)},
 				},
 			}
 			// Even while working with empty LastText and a newer progress timestamp, the legacy startup notice
@@ -1373,7 +1371,7 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 			if len(rows) != 1 || rows[0].Reported != nil {
 				t.Fatalf("snapshotTasks surfaced legacy startup progress: %+v", rows)
 			}
-			if s.noteProgress(ctx, legacy.ID, TaskProgress{Kind: upReportProgress, Text: text, At: at.Add(40 * time.Second)}) {
+			if s.noteProgress(ctx, legacy.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(40 * time.Second)}) {
 				t.Fatal("noteProgress accepted legacy startup notice")
 			}
 			if got, _ := s.todoNow(legacy.ID); got.Supervision.Progress != nil {
@@ -1391,13 +1389,13 @@ func TestStoredCodexFallbackRowsLeaveConversation(t *testing.T) {
 			todo := Todo{ID: "todo_effort", Origin: "owner"}
 			putTodo(s, todo)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}, time.Now())
+			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: supervisequeue.UpReportProgress, Text: text}, time.Now())
 			keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}, time.Now())
 			if _, err := s.appendFeedOnce(ctx, "feed_codex_effort_0011", todo.Origin, feedNotice, todo.ID, noticeBody{Text: "An earlier wording"}); err != nil {
 				t.Fatal(err)
 			}
 			other := keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."}, time.Now())
-			done := keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Export verified."}, time.Now())
+			done := keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "Export verified."}, time.Now())
 			check := func(items []assistantwire.FeedItem, err error) {
 				t.Helper()
 				if err != nil {
@@ -1427,8 +1425,8 @@ func TestLegacyCodexFallbackTimelineStoreFiltersNotice(t *testing.T) {
 		t.Run(string(lang), func(t *testing.T) {
 			ctx := t.Context()
 			at := time.Now().UTC().Add(-time.Minute)
-			legacyBody, _ := json.Marshal(reportBody{Kind: upReportProgress, Text: i18n.T(lang, "assistant-tasks.codex_effort_terminal")})
-			doneBody, _ := json.Marshal(reportBody{Kind: upReportDone, Text: "Export verified."})
+			legacyBody, _ := json.Marshal(reportBody{Kind: supervisequeue.UpReportProgress, Text: i18n.T(lang, "assistant-tasks.codex_effort_terminal")})
+			doneBody, _ := json.Marshal(reportBody{Kind: supervisequeue.UpReportDone, Text: "Export verified."})
 			rows := []db.FeedRow{
 				{ID: "done", Conversation: "owner", At: at.Add(time.Second), Kind: feedReport, Ref: "todo_effort", Body: doneBody},
 				{ID: "legacy", Conversation: "owner", At: at, Kind: feedReport, Body: legacyBody},

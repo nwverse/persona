@@ -7,6 +7,7 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 @testable import Persona
+import PersonaWire
 
 /// The call is the assistant's, and nothing in the app ends it (#9290 follow-up, docs/apple/calls.md): the system call
 /// and the pages carry the assistant's name, the call screen shows its look, the call's window shows the bar and the

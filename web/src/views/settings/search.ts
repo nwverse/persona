@@ -1,4 +1,5 @@
 import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR, ROLE_PERMISSIONS_ANCHOR } from "../../lib/agent-permission-copy";
+import { isDesktopApp } from "../../lib/desktop-runtime";
 import { mailReading } from "../../lib/mail";
 import { MEMORY_QUALITY_KEYS } from "../../lib/memory-quality";
 import { REPLY_HIGHLIGHTS } from "../../ui/look";
@@ -11,6 +12,7 @@ import { registeredModules } from "../../core/module-host";
 import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
 import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { HOME_FEATURE } from "../../lib/shell-entry";
+import { HUB_CHANGELOG_FEATURE } from "./hub-changelog";
 import { tabInfo, TABS, type Tab } from "./nav";
 import { resolveNamedSettingsLocation, type NamedFeatureSettingsTargetId } from "../../lib/settings/feature-targets";
 import type { FeatureDecision } from "../../lib/types";
@@ -46,7 +48,7 @@ const AGENT_SETTINGS: { name: string; anchor: string; keys: string[] }[] = [
 ];
 
 /** Builds the curated static index in the active language so dynamic language switches refresh every label and hint. */
-function buildSharedIndex(): SearchGroup[] {
+function buildSharedIndex(desktop: boolean): SearchGroup[] {
   return [
   // General
   { tab: "general", group: t("settings-nav.tab_general"), anchor: "general-basics" },
@@ -139,13 +141,13 @@ function buildSharedIndex(): SearchGroup[] {
   { tab: "agents", group: t("settings-agents.sidebar_shell"), hint: words(t("settings-agents.sidebar_shell_hint"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint")), anchor: "sidebar-shell" },
   { tab: "agents", group: t("settings.put_in_terminal"), hint: t("settings.put_in_terminal_hint"), anchor: "put-in-terminal" },
   { tab: "general", group: t("context.details"), hint: t("context.details_hint"), anchor: "agent-details" },
-  // Legacy General bookmarks for linked hubs and browser settings resolve to Hub and Devices.
+  // Legacy General bookmarks for linked hubs and client connection settings resolve to Hub and Devices.
   { tab: "general", group: t("hubs.group_title"), hint: t("hubs.add_hub"), anchor: "hubs" },
-  { tab: "general", group: t("settings.this_browser"), hint: words(t("settings.hub"), t("settings.linked_hubs")), anchor: "this-browser" },
+  { tab: "general", group: t(desktop ? "settings.this_app" : "settings.this_browser"), hint: words(t("settings.hub"), t("settings.linked_hubs")), anchor: "this-browser" },
   { tab: "general", group: t("settings.hub_address"), anchor: "hub-address" },
   { tab: "general", group: t("settings.computers"), anchor: "computers" },
-  { tab: "general", group: t("settings.install_app"), anchor: "install-app" },
-  { tab: "general", group: t("settings.disconnect_browser"), hint: t("disconnect.sign_out"), anchor: "disconnect" },
+  ...(desktop ? [] : [{ tab: "general" as const, group: t("settings.install_app"), anchor: "install-app" }]),
+  { tab: "general", group: t(desktop ? "settings.disconnect_app" : "settings.disconnect_browser"), hint: t("disconnect.sign_out"), anchor: "disconnect" },
   // General owns About Persona and its source link.
   { tab: "general", group: t("settings.source_code"), hint: t("settings.about_persona"), anchor: "about-persona" },
   // Advanced
@@ -321,7 +323,6 @@ function buildSharedIndex(): SearchGroup[] {
   { tab: "persona", group: t("settings-agent-approval-routing.title"), hint: t("settings-assistantsettings.agent_card_supervision"), anchor: "agent-approval-routing" },
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-v2.cli_write_boundary_title"), hint: t("settings-v2.cli_write_boundary_owner"), anchor: "assistant-write-boundary" },
-  { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview"), hint: t("settings-assistantsettings.approval_inline_preview_hint"), anchor: "approval-inline-preview" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview_max_chars"), hint: t("settings-assistantsettings.approval_inline_preview_max_chars_hint"), anchor: "approval-inline-preview" },
@@ -472,13 +473,14 @@ function buildSharedIndex(): SearchGroup[] {
   // This hub
   { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
-  { tab: "hub", group: t("settings-hubsettings.version"), hint: t("settings-hubsettings.last_check"), anchor: "hub-version" },
-  { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-channel" },
-  { tab: "hub", group: t("settings-hubsettings.check_interval"), hint: t("settings-hubsettings.source"), anchor: "hub-check-interval" },
-  { tab: "hub", group: t("settings-hubsettings.update"), hint: words(t("settings-hubsettings.update_version"), t("settings-hubsettings.target_commit"), t("settings-hubsettings.backup_created_at")), anchor: "hub-update" },
+  { tab: "hub", group: t("settings-hubsettings.version"), hint: words(t("settings-hubsettings.current_version"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.last_check")), anchor: "hub-version" },
+  { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.update_settings"), t("settings-hubsettings.web_dev"), t("settings-hubsettings.branch")), anchor: "hub-channel" },
+  { tab: "hub", group: t("settings-hubsettings.check_interval"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.update_settings")), anchor: "hub-check-interval" },
+  { tab: "hub", group: t("settings-hubsettings.update"), hint: words(t("settings-hubsettings.version_and_updates"), t("settings-hubsettings.update_to"), t("settings-hubsettings.update_version"), t("settings-hubsettings.latest_commit"), t("settings-hubsettings.target_commit"), t("settings-hubsettings.backup_created_at")), anchor: "hub-update" },
   { tab: "hub", group: t("settings-hubsettings.auto_update"), anchor: "hub-auto-update" },
   { tab: "hub", group: t("settings-hubsettings.computer_auto"), anchor: "hub-computer-auto-update" },
   { tab: "hub", group: t("settings-hubsettings.hide_update_notice"), anchor: "hub-hide-update-notice" },
+  { tab: "hub", group: t("whats-new.auto_popup"), anchor: "changelog-auto-popup" },
   { tab: "hub", group: t("settings-hubsettings.dev_backup"), hint: words(t("settings-hubsettings.backup_folder"), t("settings-hubsettings.backup_retain"), t("settings-hubsettings.backup_contents")), anchor: "hub-dev-backup" },
   { tab: "agents", group: t("settings.turn_changes_card"), hint: t("settings.turn_changes_card_hint"), anchor: "turn-changes-card" },
   { tab: "agents", group: t("settings.show_botmux"), hint: t("settings.show_botmux_hint"), anchor: "botmux-display" },
@@ -522,12 +524,13 @@ function buildSharedIndex(): SearchGroup[] {
 let cachedIndexKey = "";
 let cachedIndex: SearchGroup[] = [];
 
-/** Live curated Settings index cached per active language and catalog snapshot. */
+/** Live curated Settings index cached per active language, catalog snapshot, and runtime surface. */
 export function getSearchIndex(): SearchGroup[] {
-  const key = `${currentLanguage()}:${catalogSnapshot()}`;
+  const desktop = isDesktopApp();
+  const key = `${currentLanguage()}:${catalogSnapshot()}:${desktop ? "desktop" : "browser"}`;
   if (key !== cachedIndexKey) {
     cachedIndexKey = key;
-    cachedIndex = [...buildSharedIndex(), ...integrationSearchGroups()];
+    cachedIndex = [...buildSharedIndex(desktop), ...integrationSearchGroups()];
   }
   return cachedIndex;
 }
@@ -617,6 +620,7 @@ export interface SettingsSearchOptions {
   features?: readonly FeatureDecision[] | null;
   hasDirectionDecisionsWait?: boolean;
   hubFeatures?: readonly string[] | null;
+  readOnlySession?: boolean;
 }
 
 /** Collects every Settings search entry available in the active configuration, without legacy-tab prefiltering. */
@@ -627,11 +631,16 @@ export function collectSearchableGroups(opts: SettingsSearchOptions = {}): Searc
     features,
     hasDirectionDecisionsWait = true,
     hubFeatures,
+    readOnlySession = false,
   } = opts;
   const baseIndexed = getSearchIndex().filter((g) => {
     if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
     if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
     if (g.anchor === "direction-decisions-wait") return hasDirectionDecisionsWait;
+    if (g.anchor === "changelog-auto-popup") {
+      if (readOnlySession) return false;
+      if (hubFeatures) return hubFeatures.includes(HUB_CHANGELOG_FEATURE);
+    }
     if (hubFeatures) {
       if (g.anchor === "terminal-mode") return hubFeatures.includes("herdr_client");
       if (g.anchor === "sidebar-terminals") return !hubFeatures.includes("sessions_dimensions");

@@ -7,7 +7,7 @@ import (
 
 func TestOrcaBridgeIdleProbeReadsNativeChildren(t *testing.T) {
 	f := orcaisotest.NewChats(t).Fake
-	b := NewBridge(&Runtime{MetaPath: f.MetaPath}, nil, startLocal{}, t.Logf)
+	b := NewBridge(&Runtime{MetaPath: f.MetaPath}, nil, startDeps(), t.Logf)
 	for _, tc := range []struct {
 		state string
 		idle  bool

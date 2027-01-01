@@ -11,6 +11,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/hub/setupservice"
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 // emptyHome points the home and state directories at a new, empty directory.
@@ -46,7 +49,7 @@ func TestRunningHubCommandsNeedHubJSON(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			home := emptyHome(t)
 			err := c.run()
-			if !errors.Is(err, errNoHubJSON) || !strings.Contains(err.Error(), "setup") {
+			if !errors.Is(err, setupservice.ErrNoHubJSON) || !strings.Contains(err.Error(), "setup") {
 				t.Fatalf("want the no-hub.json error, got %v", err)
 			}
 			if _, err := os.Lstat(filepath.Join(home, ".persona")); !os.IsNotExist(err) {
@@ -64,7 +67,7 @@ func TestRunningHubCommandsTightenATokenlessHubJSON(t *testing.T) {
 			home := emptyHome(t)
 			path := writeHubJSON(t, home, `{"database_url":"postgres://x"}`, 0o644)
 			err := c.run()
-			if !errors.Is(err, errNoHubToken) || !strings.Contains(err.Error(), "setup") {
+			if !errors.Is(err, setupservice.ErrNoHubToken) || !strings.Contains(err.Error(), "setup") {
 				t.Fatalf("want the no-token error, got %v", err)
 			}
 			b, _ := os.ReadFile(path)
@@ -92,7 +95,7 @@ func TestLoadConfigAddsTheTokenAsAnEdit(t *testing.T) {
 		}
 	}
 	b, _ := os.ReadFile(path)
-	o, err := parseJSONObject(b)
+	o, err := managerconf.ParseObject(b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,6 +121,21 @@ func TestLoadConfigAddsTheTokenAsAnEdit(t *testing.T) {
 	}
 }
 
+// JSON field matching is case-insensitive and document order wins: a later empty "Token" empties the effective
+// token even when the lowercase "token" key was non-empty. Startup must refuse that file as the old reader did.
+func TestLoadConfigRejectsEmptyEffectiveTokenAfterCaseVariantKey(t *testing.T) {
+	home := emptyHome(t)
+	path := writeHubJSON(t, home, `{"token":"abc","Token":""}`, 0o600)
+	_, err := LoadConfig()
+	if err == nil || !strings.Contains(err.Error(), "token is empty") {
+		t.Fatalf("LoadConfig error = %v, want the effective empty token to be rejected", err)
+	}
+	b, readErr := os.ReadFile(path)
+	if readErr != nil || string(b) != `{"token":"abc","Token":""}` {
+		t.Fatalf("the rejected file was changed: %s, %v", b, readErr)
+	}
+}
+
 // A hub.json that is there but empty gets only the token, as before: written out, the defaults would turn "no machines
 // key" (the hub's default computer at every start) into a list of its own.
 func TestLoadConfigAddsOnlyTheTokenToAnEmptyObject(t *testing.T) {
@@ -127,7 +145,7 @@ func TestLoadConfigAddsOnlyTheTokenToAnEmptyObject(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
-	if o, err := parseJSONObject(b); err != nil || strings.Join(o.Keys(), ",") != "token" {
+	if o, err := managerconf.ParseObject(b); err != nil || strings.Join(o.Keys(), ",") != "token" {
 		t.Fatalf("hub.json %s (%v)", b, err)
 	}
 }
@@ -136,7 +154,7 @@ func TestLoadConfigAddsOnlyTheTokenToAnEmptyObject(t *testing.T) {
 func TestInitConfigFileKeepsAToken(t *testing.T) {
 	home := emptyHome(t)
 	path := writeHubJSON(t, home, `{"token":"t"}`, 0o644)
-	if err := initConfigFile(filepath.Dir(path)); err != nil {
+	if err := setupservice.InitConfigFile(filepath.Dir(path), defaultConfig()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)

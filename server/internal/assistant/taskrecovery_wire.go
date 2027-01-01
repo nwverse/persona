@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -118,8 +119,8 @@ func (h taskRecoveryHost) SessionReceipt(ctx context.Context, to todoruntime.Tra
 }
 
 func (h taskRecoveryHost) ReportToSupervisor(ctx context.Context, rec db.TodoRecoveryState) error {
-	return h.s.enqueueTodoWake(ctx, superviseSignal{
-		Todo: rec.TodoID, Kind: sigRecovered, Key: rec.OperationID,
+	return h.s.enqueueTodoWake(ctx, supervisequeue.Signal{
+		Todo: rec.TodoID, Kind: supervisequeue.SigRecovered, Key: rec.OperationID,
 		Machine: rec.MachineID, Session: rec.SessionID, Detail: rec.ReportReason,
 	})
 }

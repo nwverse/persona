@@ -44,9 +44,9 @@ Stay within the issue. List other worthwhile work at the end of the PR and leave
      add a `builtin_standard` allowlist entry and use the same public SDK.
      - Next, before 4: a built-in module, `server/internal/modules/<id>`, only on [three conditions](docs/architecture/core-and-modules.md#how-to-add-a-module).
   4. Core is the last resort. Keep vertical features out of Core files and any other new `server/internal/` package. Never add `internal_temp` code.
-- **Core review.** Any non-test change in the `core` tier of `schema/core-paths.txt` requires the `core-change` label and falsifiable
-  Q1–Q3 answers under `## Why this must change the core`. Module directories are unaffected, but registering a module is a Core change.
-  `ma-review` / `ma-merge` enforce this (`CONTRIBUTING.md`, "Changing Persona Core").
+- **Core review.** Non-test changes in the `core` tier of `schema/core-paths.txt` require the `core-change` label and falsifiable Q1–Q3 answers under
+  `## Why this must change the core`, enforced by `ma-review` / `ma-merge`. For tests on `guard` paths, add both and ask the Core owners to review.
+  PR Fast Guards only posts a notice. Module directories are unaffected, but registering a module is a Core change (`CONTRIBUTING.md`, "Changing Persona Core").
 - Leave old tracker references (`#N` through 2026-11-07 by `git blame`) intact. Cite current issue numbers in new text
   (`docs/operations/collaboration.md`, "Rules"). For crash reports or tester feedback, scrub the issue, include a dedupe
   marker and add `testflight` or, without label permission, a `[TestFlight]` title prefix ("TestFlight feedback").
@@ -67,8 +67,7 @@ Stay within the issue. List other worthwhile work at the end of the PR and leave
 ### Language
 
 - Use natural English throughout, including comments, docs (`scripts/ci/docs_english_ratchet.py`), commits, PR titles and bodies,
-  issues and discussions. Keep `README.md` and `README.zh-CN.md` equivalent in the same PR. Generate both sets of images with
-  `scripts/assets/make_readme_assets.py`.
+  issues and discussions. Keep `README.md` and `README.zh-CN.md` equivalent in the same PR, without committing images under `docs/`.
 - All user-facing strings ship together in `en`, `zh-Hans` and `ja` through [localization resources](docs/protocol/i18n.md).
   Use `apple/Shared/Localization/Localizable.xcstrings`, `web/src/i18n/locales/`, Android `res/values*/strings.xml`
   and `server/internal/i18n/locales/`. On Apple use `String(localized:)` / `Text`, run

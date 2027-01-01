@@ -12,6 +12,7 @@ import (
 	"weak"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -305,7 +306,7 @@ func (s *Service) observeBlockerRows(ctx context.Context, st todoBlockerStore, t
 	summary.failedDependents = s.failedTodoDependents(remaining)
 	var wakes []todoBlockerWake
 	for _, last := range lastByTodo {
-		ready, err := s.blockerUnblockStillHolds(ctx, superviseSignal{Todo: last.TodoID, Key: topology.ResolutionKey(last)})
+		ready, err := s.blockerUnblockStillHolds(ctx, supervisequeue.Signal{Todo: last.TodoID, Key: topology.ResolutionKey(last)})
 		writeErr = errors.Join(writeErr, err)
 		if ready {
 			summary.UnblockedTodoIDs = append(summary.UnblockedTodoIDs, last.TodoID)
@@ -381,7 +382,7 @@ func (s *Service) observeBlocker(ctx context.Context, edge db.TodoBlockerRow, at
 }
 
 // collectUpstreamPRURLs gathers deduplicated upstream PR URLs observed on prerequisite to-dos and resolved
-// external_pr blockers so sigTodoReady wakeups immediately expose upstream deliverable links.
+// external_pr blockers so supervisequeue.SigTodoReady wakeups immediately expose upstream deliverable links.
 func (s *Service) collectUpstreamPRURLs(ctx context.Context, todoID string, extraPRs []string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -493,7 +494,7 @@ func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake
 	if todo.DoneAt != nil || todo.Cancelled() {
 		return true, nil
 	}
-	unblocked := superviseSignal{Todo: todo.ID, Kind: sigBlockersUnblocked, Key: topology.ResolutionKey(last)}
+	unblocked := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigBlockersUnblocked, Key: topology.ResolutionKey(last)}
 	ready, err := s.blockerUnblockStillHolds(ctx, unblocked)
 	if !ready || err != nil {
 		return err == nil, err // an obsolete or intermediate transition owes no wake
@@ -506,9 +507,9 @@ func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake
 		return true, nil
 	}
 	if g.Kind == "" {
-		g = superviseSignal{
+		g = supervisequeue.Signal{
 			Todo:       todo.ID,
-			Kind:       sigBlockersUnblocked,
+			Kind:       supervisequeue.SigBlockersUnblocked,
 			Key:        unblocked.Key,
 			To:         s.todoReadySupervisor(ctx, s.settings(ctx), todo),
 			BlockerPRs: s.collectUpstreamPRURLs(ctx, todo.ID, nil),
@@ -532,7 +533,7 @@ func (s *Service) queueTodoBlockerWake(ctx context.Context, wake todoBlockerWake
 }
 
 // blockerUnblockStillHolds checks both the current wait and the persisted resolution that ended this round.
-func (s *Service) blockerUnblockStillHolds(ctx context.Context, g superviseSignal) (bool, error) {
+func (s *Service) blockerUnblockStillHolds(ctx context.Context, g supervisequeue.Signal) (bool, error) {
 	st := s.todoBlockerDB()
 	todo, ok := s.todoNow(g.Todo)
 	if st == nil || !ok || todo.DoneAt != nil || todo.Cancelled() {

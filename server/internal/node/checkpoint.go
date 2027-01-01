@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,7 +30,7 @@ func (p checkpointPort) SessionCwd(session string) string {
 	return ""
 }
 func (p checkpointPort) WorktreeBase(root string) string {
-	h, _ := p.n.hostOfKind("")
+	h, _ := p.n.browser().HostOfKind("", p.n.defaultKind)
 	return filepath.Join(p.n.localWorkspace().CheckoutsDir(h, filepath.Base(filepath.Clean(root))), "forks")
 }
 
@@ -45,8 +46,8 @@ func (n *Node) checkpointSessionGuard(ctx context.Context, session, action strin
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
-	if n.isVisitorSession(session) {
-		return refusal("visitor_unsupported", "Visitor sessions cannot "+action+" checkpoints.", nil)
+	if n.sessionFlags().Visitor(session) {
+		return sessionexec.Refusal("visitor_unsupported", "Visitor sessions cannot "+action+" checkpoints.", nil)
 	}
 	return nil
 }

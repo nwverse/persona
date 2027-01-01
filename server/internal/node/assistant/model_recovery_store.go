@@ -3,6 +3,7 @@ package assistant
 import (
 	"maps"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -59,8 +60,43 @@ func (o *Owner) RecordMark(d MarkRecords, id string) {
 	d.KeepMark(id, r)
 }
 
-// W122ProtectedState is the owner predicate for the main and leader/supervisor
+// ProtectedState is the owner predicate for the main and leader/supervisor
 // conversations.
-func W122ProtectedState(found, main, followsSetting bool) bool {
+func ProtectedState(found, main, followsSetting bool) bool {
 	return found && (main || followsSetting)
+}
+
+// ModelRecords projects the session store for one connection. The owner alone
+// decides when to persist a marker and when to refresh the displayed list.
+type ModelRecords struct {
+	rows    *record.Store
+	changed func()
+}
+
+func NewModelRecords(rows *record.Store, changed func()) ModelRecords {
+	return ModelRecords{rows: rows, changed: changed}
+}
+
+func (d ModelRecords) ModelSession(id string) ModelSession {
+	st, ok := d.rows.Get(id)
+	return NewModelSession(ok, st.IsMain(), st.FollowsSetting(), st.Launcher(), st.ModelFromRecovery(), st.ModelRecovery())
+}
+
+func (d ModelRecords) ModelSessions() map[string]ModelSession {
+	sessions := d.rows.ModelSessions()
+	out := make(map[string]ModelSession, len(sessions))
+	for id, s := range sessions {
+		out[id] = NewModelSession(true, s.Main, s.FollowsSetting, s.Launcher, s.FromRecovery, s.Recovery)
+	}
+	return out
+}
+
+func (d ModelRecords) KeepMark(id string, r *proto.ModelRecovery) {
+	d.rows.SaveModelRecovery(id, r)
+}
+
+func (d ModelRecords) MarksChanged() { d.changed() }
+
+func (d ModelRecords) Protected(id string) bool {
+	return d.ModelSession(id).protected
 }

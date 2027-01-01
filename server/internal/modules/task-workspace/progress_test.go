@@ -30,8 +30,8 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 	}
 	var names []string
 	for _, tool := range h.tools {
-		if strings.HasPrefix(tool.Name, "workspace_okr_") {
-			continue // The OKR tools are registered independently of the progress port.
+		if strings.HasPrefix(tool.Name, "workspace_okr_") || strings.HasPrefix(tool.Name, "workspace_metrics_") {
+			continue // The OKR/metrics tools are registered independently of the progress port.
 		}
 		names = append(names, tool.Name)
 		if !slices.Contains(info.MCPTools, tool.Name) {
@@ -41,6 +41,18 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 	if want := []string{"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
 		"workspace_sorting_items", "workspace_sorting_apply", "workspace_sorting_done"}; !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
+	}
+	var metricsTools []string
+	for _, tool := range h.tools {
+		if strings.HasPrefix(tool.Name, "workspace_metrics_") {
+			metricsTools = append(metricsTools, tool.Name)
+			if !slices.Contains(info.MCPTools, tool.Name) {
+				t.Errorf("metrics tool %s is not in the manifest", tool.Name)
+			}
+		}
+	}
+	if wantMetrics := []string{"workspace_metrics_save", "workspace_metrics_record"}; !slices.Equal(metricsTools, wantMetrics) {
+		t.Fatalf("metrics tools %v, want %v", metricsTools, wantMetrics)
 	}
 
 	if err := h.jobs[ownerWordsProgressJob](t.Context()); err != nil || words.progress.away == nil {

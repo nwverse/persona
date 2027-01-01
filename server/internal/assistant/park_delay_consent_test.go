@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
@@ -101,7 +102,7 @@ func TestParkDelayConsentAgreeParksOnlyAfterAnswer(t *testing.T) {
 	if r.ParkDelay == nil || r.ParkDelay.ConsumedAt == nil || !r.ParkDelay.DidPark {
 		t.Fatalf("consent was not recorded: %+v", r.ParkDelay)
 	}
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigCheck) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigCheck) {
 		t.Fatalf("agree woke the supervisor as if work should continue: %v", got)
 	}
 	if ask := askOf(s, todo.ID); ask != nil && ask.AcceptedAt.IsZero() {
@@ -128,7 +129,7 @@ func TestParkDelayConsentNowDoesNotParkAndWakesSupervisor(t *testing.T) {
 	if r.ParkDelay == nil || r.ParkDelay.ConsumedAt == nil || r.ParkDelay.DidPark {
 		t.Fatalf("now answer did not consume consent without parking: %+v", r.ParkDelay)
 	}
-	if !hasPendingKindPrefix(s, todo.ID, sigCheck+":"+checkDecidedReport) {
+	if !hasPendingKindPrefix(s, todo.ID, supervisequeue.SigCheck+":"+supervisequeue.CheckDecidedReport) {
 		t.Fatalf("do-it-now did not wake the supervisor: %v", pendingKinds(s, todo.ID))
 	}
 	if len(sentToAgent(f)) != beforeSends {

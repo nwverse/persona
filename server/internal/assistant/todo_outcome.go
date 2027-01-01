@@ -14,9 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
@@ -201,7 +201,7 @@ func (s *Service) outcomeRecorded(ctx context.Context, todoID, key string) bool 
 // outcomeAgents are t's agents that said something last, the most recently linked first: their whole last reply
 // from the transcript (the turn's last text, turnExchange's), else the session list's clipped last_text. The task's
 // lessons read them so (task_lessons.go); only the outcome passes over lead-ins (recordTaskOutcome).
-func (s *Service) outcomeAgents(ctx context.Context, t Todo) ([]outcomeAgent, []turns.UnlinkedPane) {
+func (s *Service) outcomeAgents(ctx context.Context, t Todo) ([]outcomeAgent, []supervisequeue.UnlinkedPane) {
 	all, unlinked := s.taskOutcomeAgents(ctx, t, false)
 	return repliedAgents(all), unlinked
 }
@@ -214,7 +214,7 @@ func repliedAgents(agents []outcomeAgent) []outcomeAgent {
 // taskOutcomeAgents are t's agents still linked, the most recently linked first, each with its last reply ("" when it
 // has none to read): outcomeAgents' and, for where the work was done, those that said nothing usable too. skipLeadIn:
 // the reply is the outcome's (turnread.OutcomeReply), else the turn's last text (turnread.Exchange's).
-func (s *Service) taskOutcomeAgents(ctx context.Context, t Todo, skipLeadIn bool) (out []outcomeAgent, unlinked []turns.UnlinkedPane) {
+func (s *Service) taskOutcomeAgents(ctx context.Context, t Todo, skipLeadIn bool) (out []outcomeAgent, unlinked []supervisequeue.UnlinkedPane) {
 	awaitingAnswer := false
 	for i := len(t.Agents) - 1; i >= 0; i-- {
 		a := t.Agents[i]
@@ -228,7 +228,7 @@ func (s *Service) taskOutcomeAgents(ctx context.Context, t Todo, skipLeadIn bool
 		resolved, sid, listed := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
 		items, _ := s.lastTurnItems(ctx, a.MachineID, sid)
 		if listed && isUnlinkedAgyPane(resolved, items) {
-			unlinked = append(unlinked, turns.UnlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			unlinked = append(unlinked, supervisequeue.UnlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
 			continue
 		}
 		awaitingAnswer = awaitingAnswer || taskapp.TaskTurnAwaitingAnswer(items)
@@ -286,7 +286,7 @@ func (s *Service) outcomeClose(t Todo, doneAt time.Time) outcomeClose {
 		return out
 	}
 	current := func(at time.Time) bool { return t.ReopenedAt == nil || at.After(*t.ReopenedAt) }
-	if p := v.Progress; p != nil && p.Kind == upReportDone && current(p.At) {
+	if p := v.Progress; p != nil && p.Kind == supervisequeue.UpReportDone && current(p.At) {
 		out.Report = strings.TrimSpace(p.Text) // never Detail: it is the apps' only, no prompt reads it (TaskProgress, #3181)
 	}
 	if len(v.Reviews) == 0 {
@@ -794,13 +794,11 @@ func outcomeLogLine(o taskOutcome) string {
 	return prefix + text + " " + strings.Join(links, " ")
 }
 
-// projectDecisionsMost and projectPitfallsMost bound leader memory reads; projectContextMost bounds the projects in
-// one prompt; projectSummaryLongRunes is the full-mode rune ceiling for long projects.
+// projectDecisionsMost and projectPitfallsMost bound leader memory reads; projectContextMost bounds the projects in one prompt.
 const (
-	projectDecisionsMost    = 5
-	projectPitfallsMost     = 3
-	projectContextMost      = 2
-	projectSummaryLongRunes = 2500
+	projectDecisionsMost = 5
+	projectPitfallsMost  = 3
+	projectContextMost   = 2
 )
 
 // projectContext is the <persona-context> a new agent working in dir on machine gets before its first prompt: each of

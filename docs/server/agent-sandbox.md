@@ -68,7 +68,7 @@ namespace, so the node-started bwrap pid is the agent's `PPID` and both remain v
 | Start | Started by | Code |
 | --- | --- | --- |
 | The assistant's Claude on the CLI with plain `claude` or a `~/.zshrc` launcher, guests included | the node | `assistantCLICommand`, `server/internal/node/assistant_start.go` |
-| A managed launcher, `personad launch <name>`: in herdr, for the assistant, and when the node checks a launcher | a pane's shell, or the node | `launchExec`, `server/internal/node/managed.go` |
+| A managed launcher, `personad launch <name>`: in herdr, for the assistant, and when the node checks a launcher | a pane's shell, or the node | `launchExec`, `server/internal/node/machineops/launchers/managed.go` |
 | A Codex started from the phone, `personad codex-start` | the pane's shell | `codexStartExec`, `server/internal/node/codex_start.go` |
 
 `personad launch` itself stays outside the sandbox: it reads `launch.key` and fetches the launcher's settings from the
@@ -133,7 +133,7 @@ data directory goes by is resolved and written once.
 | Write | The data directory itself, every folder above it, its other names (the `~/.persona` link), every folder in it that holds a closed folder (`extensions/`), `agent-sandbox.on` |
 | Allow read | This start's own files in `launcher-settings/` (what it passes with `--settings`) |
 
-The node's path guard (`server/internal/node/pathguard.go`, which decides what a phone or web client may read by path)
+The node's path guard (`server/internal/node/secgate/paths/pathguard.go`, which decides what a phone or web client may read by path)
 takes the same list from `server/internal/identity/secrets.go`. They differ here, and `TestAgentSandboxCoversPathGuard`
 pins each difference:
 

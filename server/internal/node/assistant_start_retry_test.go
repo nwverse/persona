@@ -34,9 +34,9 @@ func TestAssistantSendRetriesWhileClaudeIsMissing(t *testing.T) {
 		back <- os.Rename(moved, claude)
 	}()
 	n := codexTestNode(t)
-	n.startTries = nodeassistant.NewStartTries(3, 300*time.Millisecond)
+	tries := nodeassistant.NewStartTries(3, 300*time.Millisecond)
 	withFakeHub(t, n)
-	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"})
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", startTries: tries})
 	if err := <-back; err != nil {
 		t.Fatal(err)
 	}
@@ -61,10 +61,10 @@ func TestAssistantSendSaysTheCommandIsMissing(t *testing.T) {
 	}
 	onlyTheFakesFolderOnPath(t, bin)
 	n := codexTestNode(t)
-	n.startTries = nodeassistant.NewStartTries(3, 100*time.Millisecond)
+	tries := nodeassistant.NewStartTries(3, 100*time.Millisecond)
 	withFakeHub(t, n)
 	start := time.Now()
-	_, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"})
+	_, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", startTries: tries})
 	if err == nil {
 		t.Fatal("a launcher whose command is missing answered ok")
 	}

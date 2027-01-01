@@ -1,0 +1,52 @@
+package persona.android
+
+import java.io.File
+import java.net.JarURLConnection
+import org.junit.Assert.assertFalse
+import org.junit.Test
+
+class ProjectionReleaseCallSitesTest {
+    @Test fun compileTimeStubsContainNoSyntheticCallbacks() {
+        for (name in listOf("persona.core.data.ProjectionAdapters", "persona.android.ui.ShellLinkProjectionKt",
+            "persona.feature.chat.ChatProjectionsKt")) {
+            val stub = Class.forName(name, false, javaClass.classLoader)
+            assertFalse(name, stub.declaredMethods.any { it.isSynthetic || it.name.contains("\$lambda") })
+            assertFalse(name, stub.declaredFields.any { it.isSynthetic || !it.type.isPrimitive && it.type != stub })
+        }
+    }
+
+    @Test fun unshrunkReleaseContainsNoCallsToObservers() {
+        for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
+            "persona/feature/agents/AgentHistoryKt", "persona/feature/chat/ChatPageStateKt", "persona/feature/chat/ChildSessionCardsKt",
+            "persona/feature/chat/InteractionPanelKt", "persona/feature/chat/ChatModelPillKt", "persona/feature/chat/ReplyModelLabelKt",
+            "persona/core/data/CountsViewRepository", "persona/feature/chat/ChatLinks", "persona/feature/chat/ContentPresentationKt",
+            "persona/feature/chat/PermissionApprovalPresentationKt",
+            "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
+            val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
+            // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
+            val siblings = when (root.protocol) {
+                "jar" -> (root.openConnection() as JarURLConnection).jarFile.entries().asSequence().map { it.name }
+                "file" -> File(root.toURI()).parentFile.listFiles()!!.asSequence().map { "${name.substringBeforeLast('/')}/${it.name}" }
+                else -> error("Unexpected classpath protocol")
+            }
+            val classes = siblings.filter { it == "$name.class" || (it.startsWith("$name\$") && it.endsWith(".class")) }.toList()
+            check("$name.class" in classes)
+            for (file in classes) {
+                val code = checkNotNull(javaClass.getResourceAsStream("/$file")).use { it.readBytes().toString(Charsets.ISO_8859_1) }
+                for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
+                    "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
+                    "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
+                    "persona/core/data/ShadowSideFoldAdapter", "persona/core/data/ShadowCardActionsAdapter",
+                    "persona/core/data/ShadowModelNamesAdapter", "projectSideFold", "projectCardActions", "projectModelNames",
+                    "persona/core/data/ShadowCountsViewAdapter", "persona/core/data/ShadowToolNamesAdapter",
+                    "persona/core/data/ShadowLinkPermissionAdapter", "persona/core/data/ObservedLink", "persona/core/data/ObservedTitle",
+                    "projectCountsViews", "projectToolNames", "projectLinkRouting", "projectPermissionTitle",
+                    "persona/feature/chat/ChatProjectionsKt", "observeToolPresentation", "observeChatWebLink", "observePermissionTitle",
+                    "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision",
+                    "persona/android/ui/ShellLinkProjectionKt", "observeShellLink")) {
+                    assertFalse("$file -> $ref", code.contains(ref))
+                }
+            }
+        }
+    }
+}

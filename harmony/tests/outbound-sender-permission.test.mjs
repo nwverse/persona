@@ -116,7 +116,19 @@ const {
   interactionOutwardCard,
   TRUNCATED_REVIEW_ACK_KEY
 } = await import('../entry/src/main/ets/models/InteractionDecision.ets');
-const { interactionOutwardCard: wireInteractionOutwardCard, quickApprovalSnapshotFromWire, canQuickAnswerCard, guardQuickApproval, outwardMessageChannel } = await import('../entry/src/main/ets/core/QuickApprovalGuard.ts');
+const {
+  interactionOutwardCard: wireInteractionOutwardCard,
+  quickApprovalSnapshotFromWire,
+  canQuickAnswerCard,
+  guardQuickApproval,
+  outwardMessageChannel,
+  parseOutboundReviewState,
+  payloadOutboundReviewState,
+  payloadHasOutboundMessageIndicators,
+  payloadRequiresReview,
+  payloadEstablishesReviewState,
+  notificationCategoryForPayload
+} = await import('../entry/src/main/ets/core/QuickApprovalGuard.ts');
 
 const { AgentDecisionCard, AgentDecisionQueue } = await import('../entry/src/main/ets/models/AgentDecisionQueue.ets');
 const { InteractionHistoryModel } = await import('../entry/src/main/ets/models/InteractionHistory.ets');
@@ -1771,4 +1783,569 @@ test('fixed-seed occurrence-scoped approval state machine preserves reset, fail-
       checkInvariants(step, op);
     }
   }
+});
+
+test('outbound review state: closed-set exact decoding with legacy fallback and fail-closed unknown', () => {
+  const states = ['message', 'external_operation_complete', 'external_operation_incomplete', 'opaque_agent_proxy', 'unknown'];
+  for (const state of states) {
+    assert.equal(parseOutboundReviewState(state), state, state);
+    assert.equal(payloadOutboundReviewState({ outbound_review_state: state }), state, state);
+    assert.equal(payloadOutboundReviewState({ outboundReviewState: state }), state, state);
+  }
+  assert.equal(parseOutboundReviewState(''), '');
+  assert.equal(parseOutboundReviewState(undefined), '');
+  assert.equal(parseOutboundReviewState(null), 'unknown');
+  assert.equal(parseOutboundReviewState('Message'), 'unknown');
+  assert.equal(parseOutboundReviewState('MESSAGE'), 'unknown');
+  assert.equal(parseOutboundReviewState(' message'), 'unknown');
+  assert.equal(parseOutboundReviewState('message '), 'unknown');
+  assert.equal(parseOutboundReviewState('external_operation_complete '), 'unknown');
+  assert.equal(parseOutboundReviewState('vendor_heuristic'), 'unknown');
+  assert.equal(parseOutboundReviewState(1), 'unknown');
+  assert.equal(parseOutboundReviewState(true), 'unknown');
+  assert.equal(parseOutboundReviewState({}), 'unknown');
+  assert.equal(parseOutboundReviewState([]), 'unknown');
+
+  assert.equal(payloadOutboundReviewState({}), '');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: '' }), '');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: undefined }), '');
+  assert.equal(payloadOutboundReviewState({ outboundReviewState: '' }), '');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: null }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: 'Message' }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: ' message ' }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: 7 }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: false }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: {} }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ outbound_review_state: [] }), 'unknown');
+  assert.equal(payloadOutboundReviewState(null), '');
+  assert.equal(payloadOutboundReviewState(undefined), '');
+  assert.equal(payloadOutboundReviewState('message'), '');
+});
+
+test('outbound review state: all wire layers decode and conflicts merge fail-closed', () => {
+  assert.equal(payloadOutboundReviewState({ interaction: { outbound_review_state: 'message' } }), 'message');
+  assert.equal(payloadOutboundReviewState({ data: { outbound_review_state: 'opaque_agent_proxy' } }), 'opaque_agent_proxy');
+  assert.equal(payloadOutboundReviewState({ data: { interaction: { outbound_review_state: 'external_operation_incomplete' } } }), 'external_operation_incomplete');
+  assert.equal(payloadOutboundReviewState({ card: { outbound_review_state: 'unknown' } }), 'unknown');
+  assert.equal(payloadOutboundReviewState({ interaction: { card: { outbound_review_state: 'external_operation_complete' } } }), 'external_operation_complete');
+  assert.equal(payloadOutboundReviewState({ data: { card: { outbound_review_state: 'external_operation_incomplete' } } }), 'external_operation_incomplete');
+  assert.equal(payloadOutboundReviewState({ data: { interaction: { card: { outbound_review_state: 'message' } } } }), 'message');
+  assert.equal(payloadOutboundReviewState({ data: { interaction: { card: { outboundReviewState: 'opaque_agent_proxy' } } } }), 'opaque_agent_proxy');
+
+  // Conflicts never let an outer layer downgrade an inner stricter state.
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    interaction: { outbound_review_state: 'unknown' }
+  }), 'unknown');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    data: { interaction: { outbound_review_state: 'external_operation_incomplete' } }
+  }), 'external_operation_incomplete');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    data: { interaction: { card: { outbound_review_state: 'opaque_agent_proxy' } } }
+  }), 'opaque_agent_proxy');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    interaction: { outbound_review_state: 'message' }
+  }), 'message');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    data: { interaction: { outbound_review_state: 'message' } }
+  }), 'message');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'unknown',
+    data: { outbound_review_state: 'external_operation_complete' }
+  }), 'unknown');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    card: { outbound_review_state: 'external_operation_incomplete' }
+  }), 'external_operation_incomplete');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    outboundReviewState: 'unknown'
+  }), 'unknown');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    data: { outbound_review_state: null }
+  }), 'unknown');
+  assert.equal(payloadOutboundReviewState({
+    outbound_review_state: 'external_operation_complete',
+    interaction: { outbound_review_state: '' }
+  }), 'external_operation_complete');
+});
+
+test('outbound review state: Rule 1 message indicators override external_operation_complete', () => {
+  const channels = ['message_send', 'larkx_send', 'larkx_send_dm', 'larkx_edit', 'mail_send', 'collab_send', 'mcp_outward', 'larkcli'];
+  const base = {
+    tool_name: 'monday_create_item',
+    outward_write: true,
+    summary: 'Create item in board 7',
+    outbound_review_state: 'external_operation_complete'
+  };
+  assert.equal(interactionOutboundBodyReview(makePermissionDecision(base)), null);
+  assert.deepEqual(interactionResolution(makePermissionDecision(base), 'allow', {}), { allow: true });
+
+  const gated = makePermissionDecision({ ...base, gated_command: { risk: 'write' } });
+  const gatedReview = interactionOutboundBodyReview(gated);
+  assert.equal(gatedReview.blocked, true);
+  assert.equal(gatedReview.reasonKey, 'permission_body_missing');
+  assert.equal(gatedReview.missingPreview, true);
+  assert.equal(interactionOutboundBodyBlocked(gated), true);
+  assert.throws(() => interactionResolution(gated, 'allow', {}), /outbound_body_incomplete/);
+
+  // Local (non-outward) gated commands stay exempt from the outward message floor.
+  const localGated = makePermissionDecision({
+    tool_name: 'Bash', outward_write: false, summary: 'Run local command',
+    gated_command: { risk: 'write' }, outbound_review_state: 'external_operation_complete'
+  });
+  assert.equal(interactionOutboundBodyReview(localGated), null);
+
+  for (const channel of channels) {
+    const card = makePermissionDecision({ ...base, tool_name: channel });
+    const review = interactionOutboundBodyReview(card);
+    assert.equal(review.blocked, true, channel);
+    assert.equal(review.reasonKey, 'permission_body_missing', channel);
+    assert.equal(review.missingPreview, true, channel);
+    assert.throws(() => interactionResolution(card, 'allow', {}), /outbound_body_incomplete/, channel);
+  }
+
+  const previewCard = makePermissionDecision({ ...base, message_preview: { body: '' } });
+  assert.equal(interactionOutboundBodyReview(previewCard).blocked, true);
+  const fullPreview = makePermissionDecision({ ...base, message_preview: { body: 'Full body' } });
+  assert.equal(interactionOutboundBodyReview(fullPreview).blocked, false);
+
+  const blankEditable = makePermissionDecision({ ...base, editable_text: '   ' });
+  const blankReview = interactionOutboundBodyReview(blankEditable);
+  assert.equal(blankReview.blocked, true);
+  assert.equal(blankReview.reasonKey, 'permission_body_missing');
+  assert.equal(blankReview.missingPreview, true);
+  const fullEditable = makePermissionDecision({ ...base, editable_text: 'Full draft' });
+  assert.equal(interactionOutboundBodyReview(fullEditable).blocked, false);
+  assert.equal(interactionOutboundBodyReview(fullEditable).hasEditableDraft, true);
+
+  const metadataCases = [
+    { sender_options: [BOT_ENABLED], default_sender: 'bot:release' },
+    { default_sender: 'bot:release' },
+    { draft_sha256: 'a'.repeat(64) },
+    { lint_report: { lang: 'en', soft_hints: [] } }
+  ];
+  for (const extra of metadataCases) {
+    const card = makePermissionDecision({ ...base, ...extra });
+    const review = interactionOutboundBodyReview(card);
+    assert.equal(review.blocked, true, JSON.stringify(extra));
+    assert.equal(review.reasonKey, 'permission_body_missing', JSON.stringify(extra));
+    assert.equal(review.missingPreview, true, JSON.stringify(extra));
+  }
+  // An explicit null editable_text is not a message indicator.
+  const nullEditable = makePermissionDecision({ ...base, editable_text: null });
+  assert.equal(interactionOutboundBodyReview(nullEditable), null);
+});
+
+test('outbound review state: Rule 2 fail-closed states and Rule 3 legacy Hub fallback', () => {
+  const base = { tool_name: 'monday_create_item', outward_write: true, summary: 'Create item in board 7' };
+  for (const state of ['external_operation_incomplete', 'opaque_agent_proxy', 'unknown', 'message']) {
+    const card = makePermissionDecision({ ...base, outbound_review_state: state });
+    const review = interactionOutboundBodyReview(card);
+    assert.equal(review.blocked, true, state);
+    assert.equal(review.reasonKey, 'permission_body_missing', state);
+    assert.equal(review.missingPreview, true, state);
+    assert.equal(interactionOutboundBodyBlocked(card), true, state);
+    assert.throws(() => interactionResolution(card, 'allow', {}), /outbound_body_incomplete/, state);
+    assert.deepEqual(interactionResolution(card, 'deny', {}), { allow: false }, state);
+  }
+
+  for (const summary of ['', '   \n\t ']) {
+    const card = makePermissionDecision({ ...base, summary, outbound_review_state: 'external_operation_complete' });
+    const review = interactionOutboundBodyReview(card);
+    assert.equal(review.blocked, true, JSON.stringify(summary));
+    assert.equal(review.reasonKey, 'permission_body_missing', JSON.stringify(summary));
+    assert.equal(review.missingPreview, true, JSON.stringify(summary));
+    assert.throws(() => interactionResolution(card, 'allow', {}), /outbound_body_incomplete/, JSON.stringify(summary));
+  }
+  const trimmedSummary = makePermissionDecision({ ...base, summary: '  Create item  ', outbound_review_state: 'external_operation_complete' });
+  assert.equal(interactionOutboundBodyReview(trimmedSummary), null);
+
+  for (const raw of ['MESSAGE', ' external_operation_complete ', 'vendor_heuristic', 7, true, null, {}]) {
+    const card = makePermissionDecision({ ...base, outbound_review_state: raw });
+    const review = interactionOutboundBodyReview(card);
+    assert.equal(review.blocked, true, String(raw));
+    assert.equal(review.reasonKey, 'permission_body_missing', String(raw));
+    assert.equal(review.missingPreview, true, String(raw));
+  }
+
+  // Rule 3: absent or '' preserves the legacy Hub U1-V7 behavior unchanged.
+  for (const legacy of [{}, { outbound_review_state: '' }]) {
+    const plain = makePermissionDecision({ tool_name: 'Bash', summary: 'Read file', ...legacy });
+    assert.equal(interactionOutboundBodyReview(plain), null);
+    const outward = makePermissionDecision({ ...base, ...legacy });
+    const review = interactionOutboundBodyReview(outward);
+    assert.equal(review.blocked, true);
+    assert.equal(review.reasonKey, 'permission_body_missing');
+    assert.equal(review.missingPreview, true);
+    const editable = makePermissionDecision({ ...base, editable_text: 'Full draft', ...legacy });
+    assert.equal(interactionOutboundBodyReview(editable).blocked, false);
+  }
+
+  // New Hub owner proposals: absent state keeps legacy behavior; complete declared operations need a summary.
+  const ownerPlain = makePermissionDecision({ tool_name: 'monday_create_item', summary: 'Create item', owner_proposal: true, owner_approval_phrases: ['send it'] });
+  assert.equal(interactionOutboundBodyReview(ownerPlain), null);
+  const ownerOutward = makePermissionDecision({ ...base, owner_proposal: true, owner_approval_phrases: ['send it'] });
+  assert.equal(interactionOutboundBodyReview(ownerOutward).blocked, true);
+  const ownerComplete = makePermissionDecision({ ...base, owner_proposal: true, outbound_review_state: 'external_operation_complete' });
+  assert.equal(interactionOutboundBodyReview(ownerComplete), null);
+  const ownerCompleteBlank = makePermissionDecision({ ...base, summary: '  ', owner_proposal: true, outbound_review_state: 'external_operation_complete' });
+  assert.equal(interactionOutboundBodyReview(ownerCompleteBlank).blocked, true);
+});
+
+test('outbound review state: any declared state blocks quick approval and downgrades notifications even when requires_review is absent or false', async () => {
+  const states = ['message', 'external_operation_complete', 'external_operation_incomplete', 'opaque_agent_proxy', 'unknown'];
+  for (const state of states) {
+    for (const requiresReviewValue of [undefined, false, true]) {
+      const payload = {
+        id: 'ix-state', kind: 'permission', status: 'open', manager: 'work',
+        machine_id: 'm1', session_id: 's1', outbound_review_state: state
+      };
+      if (requiresReviewValue !== undefined) payload.requires_review = requiresReviewValue;
+      const label = `${state}/${String(requiresReviewValue)}`;
+      assert.equal(payloadRequiresReview(payload), true, label);
+      assert.equal(payloadEstablishesReviewState(payload), true, label);
+      assert.equal(notificationCategoryForPayload('INTERACTION_PERMISSION', payload), 'INTERACTION_INPUT', label);
+      assert.equal(notificationCategoryForPayload('INTERACTION_PLAN', payload), 'INTERACTION_INPUT', label);
+      assert.equal(notificationCategoryForPayload('', payload), 'INTERACTION_INPUT', label);
+
+      const snap = quickApprovalSnapshotFromWire(payload);
+      assert.ok(snap, label);
+      assert.equal(snap.requiresReview, true, label);
+      assert.equal(snap.requiresInput, true, label);
+      assert.equal(canQuickAnswerCard('ix-state', undefined, true, false, [snap]), false, label);
+      assert.equal(canQuickAnswerCard('ix-state', undefined, false, false, [snap]), true, label);
+
+      await assert.rejects(
+        () => guardQuickApproval({
+          id: 'ix-state', body: { allow: true }, payloadRequiresReview: payloadRequiresReview(payload),
+          payloadIsOutwardCard: false, fetchLiveCards: async () => [snap], resolve: async () => 'done'
+        }),
+        /needs_in_app_confirmation/,
+        label
+      );
+      await assert.rejects(
+        () => guardQuickApproval({
+          id: 'ix-state', body: { allow: true }, payloadRequiresReview: false,
+          payloadIsOutwardCard: false, payloadOutboundReviewState: state,
+          fetchLiveCards: async () => [snap], resolve: async () => 'done'
+        }),
+        /needs_in_app_confirmation/,
+        label
+      );
+      await assert.rejects(
+        () => guardQuickApproval({
+          id: 'ix-state', body: { allow: true }, payloadRequiresReview: false,
+          payloadIsOutwardCard: false, liveLoaded: [snap], fetchLiveCards: async () => [snap], resolve: async () => 'done'
+        }),
+        /needs_in_app_confirmation/,
+        label
+      );
+      assert.equal(await guardQuickApproval({
+        id: 'ix-state', body: { allow: false }, payloadRequiresReview: true,
+        payloadIsOutwardCard: false, fetchLiveCards: async () => [snap], resolve: async () => 'denied'
+      }), 'denied', label);
+    }
+  }
+
+  for (const payload of [
+    { interaction: { outbound_review_state: 'external_operation_complete' } },
+    { data: { outbound_review_state: 'message' } },
+    { data: { interaction: { outbound_review_state: 'opaque_agent_proxy' } } },
+    { card: { outbound_review_state: 'unknown' } },
+    { interaction: { card: { outbound_review_state: 'external_operation_incomplete' } } }
+  ]) {
+    assert.equal(payloadRequiresReview(payload), true, JSON.stringify(payload));
+    assert.equal(notificationCategoryForPayload('INTERACTION_PERMISSION', payload), 'INTERACTION_INPUT', JSON.stringify(payload));
+  }
+
+  assert.equal(payloadRequiresReview({ outbound_review_state: '' }), false);
+  assert.equal(notificationCategoryForPayload('INTERACTION_PERMISSION', { outbound_review_state: '' }), 'INTERACTION_PERMISSION');
+  assert.equal(notificationCategoryForPayload('INTERACTION_PERMISSION', {}), 'INTERACTION_PERMISSION');
+
+  const stubOwner = { scope: () => 'hub-1:work' };
+  const completeCard = new AgentDecisionCard(stubOwner, 'work', 'm1', 's1', {
+    id: 'perm-state', kind: 'permission', status: 'open', tool_name: 'monday_create_item',
+    summary: 'Create item in board 7', created_at: '2026-12-01T10:00:00Z',
+    outbound_review_state: 'external_operation_complete', requires_review: false
+  });
+  assert.deepEqual(completeCard.quickOptions(), ['deny']);
+  assert.equal(interactionRequiresCardInput(completeCard.request), true);
+});
+
+function nestedCompleteDecision(nested = {}, top = {}) {
+  const summary = top.summary === undefined ? 'Create item in board 7' : top.summary;
+  const interaction = {
+    id: 'perm-nested',
+    kind: 'permission',
+    status: 'open',
+    tool_name: 'monday_create_item',
+    summary,
+    ...nested
+  };
+  return decodeInteractionDecision({
+    id: 'perm-nested',
+    kind: 'permission',
+    status: 'open',
+    tool_name: 'monday_create_item',
+    summary,
+    outbound_review_state: 'external_operation_complete',
+    ...top,
+    interaction
+  });
+}
+
+function assertNestedOutboundReviewBlocked(decision, label) {
+  const raw = Wire.parse(decision.raw);
+  assert.equal(payloadHasOutboundMessageIndicators(raw), true, label);
+  const review = interactionOutboundBodyReview(decision);
+  assert.ok(review, label);
+  assert.equal(review.blocked, true, label);
+  assert.equal(review.reasonKey, 'permission_body_missing', label);
+  assert.equal(review.missingPreview, true, label);
+  assert.equal(interactionOutboundBodyBlocked(decision), true, label);
+  assert.throws(() => interactionResolution(decision, 'allow', {}), /outbound_body_incomplete/, label);
+}
+
+function assertNestedOutboundReviewAllowed(decision, label) {
+  const raw = Wire.parse(decision.raw);
+  assert.equal(payloadHasOutboundMessageIndicators(raw), false, label);
+  assert.equal(interactionOutboundBodyReview(decision), null, label);
+  assert.equal(interactionOutboundBodyBlocked(decision), false, label);
+  assert.deepEqual(interactionResolution(decision, 'allow', {}), { allow: true }, label);
+}
+
+test('outbound review state: nested and camelCase message indicators override external_operation_complete across all eight wire layers', () => {
+  const completeBase = { outbound_review_state: 'external_operation_complete' };
+
+  // P1 counterexamples: interaction.card.message_preview and its camelCase alias.
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ card: { message_preview: { body: 'Nested preview' } } }),
+    'interaction.card.message_preview'
+  );
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ card: { messagePreview: { body: 'Nested preview' } } }),
+    'interaction.card.messagePreview'
+  );
+
+  // root.card.message_preview and data.interaction.card.messagePreview.
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, card: { message_preview: { body: 'Root card preview' } } }),
+    'root.card.message_preview'
+  );
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, data: { interaction: { card: { messagePreview: { body: 'Deep preview' } } } } }),
+    'data.interaction.card.messagePreview'
+  );
+
+  // interaction.card.editable_text (non-blank and empty string) and data.card.editableText.
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ card: { editable_text: 'Nested draft' } }),
+    'interaction.card.editable_text non-blank'
+  );
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ card: { editable_text: '' } }),
+    'interaction.card.editable_text empty string'
+  );
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, data: { card: { editableText: 'Deep draft' } } }),
+    'data.card.editableText'
+  );
+
+  // Channel aliases across layers, including a non-message tool_name that must not mask camelCase toolName.
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ toolName: 'larkx_send' }),
+    'interaction.toolName'
+  );
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({}, { tool_name: 'larkx_send' }),
+    'root.tool_name with nested interaction'
+  );
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, data: { interaction: { card: { toolName: 'mail_send' } } } }),
+    'data.interaction.card.toolName'
+  );
+  const masked = makePermissionDecision({ ...completeBase, tool_name: 'monday_create_item', toolName: 'larkx_send' });
+  assertNestedOutboundReviewBlocked(masked, 'tool_name must not mask toolName');
+  assert.equal(interactionOutwardCard(masked), true, 'tool_name must not mask toolName in interactionOutwardCard');
+
+  // Cross-layer camelCase metadata.
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ card: { senderOptions: [{ key: 'bot:release', label: 'Release Bot' }] } }),
+    'interaction.card.senderOptions'
+  );
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, data: { defaultSender: 'bot:release' } }),
+    'data.defaultSender'
+  );
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, card: { draftSha256: 'b'.repeat(64) } }),
+    'card.draftSha256'
+  );
+  assertNestedOutboundReviewBlocked(
+    makePermissionDecision({ ...completeBase, data: { interaction: { lintReport: { lang: 'en', soft_hints: [] } } } }),
+    'data.interaction.lintReport'
+  );
+
+  // Cross-layer gated command plus outward write.
+  assertNestedOutboundReviewBlocked(
+    nestedCompleteDecision({ card: { outwardWrite: true } }, { data: { gatedCommand: { risk: 'write' } } }),
+    'data.gatedCommand with interaction.card.outwardWrite'
+  );
+  assertNestedOutboundReviewAllowed(
+    nestedCompleteDecision({}, { data: { gatedCommand: { risk: 'write' } } }),
+    'gated command without outward write stays exempt'
+  );
+});
+
+test('outbound review state: explicit null metadata stays non-indicator and pure external operations keep full-card approval', async () => {
+  const completeBase = { outbound_review_state: 'external_operation_complete' };
+
+  // Explicit null values are not message indicators.
+  assertNestedOutboundReviewAllowed(
+    nestedCompleteDecision({ card: { editableText: null } }),
+    'interaction.card.editableText null'
+  );
+  assertNestedOutboundReviewAllowed(
+    makePermissionDecision({ ...completeBase, data: { card: { messagePreview: null } } }),
+    'data.card.messagePreview null'
+  );
+  assertNestedOutboundReviewAllowed(
+    makePermissionDecision({ ...completeBase, card: { lintReport: null } }),
+    'card.lintReport null'
+  );
+
+  // Positive control: nested outwardWrite alone is not a message indicator; quick approval stays blocked.
+  const positive = nestedCompleteDecision({ card: { outwardWrite: true } });
+  const positiveRaw = Wire.parse(positive.raw);
+  assert.equal(interactionOutwardCard(positive), true);
+  assert.equal(payloadHasOutboundMessageIndicators(positiveRaw), false);
+  assert.equal(interactionOutboundBodyReview(positive), null);
+  assert.equal(payloadRequiresReview(positiveRaw), true);
+
+  const positiveRow = {
+    manager: 'work',
+    machine_id: 'm1',
+    session_id: 's1',
+    ...positiveRaw
+  };
+  const snap = quickApprovalSnapshotFromWire(positiveRow);
+  assert.ok(snap);
+  assert.equal(snap.requiresReview, true);
+  assert.equal(canQuickAnswerCard(positive.id, undefined, true, false, [snap]), false);
+  assert.equal(canQuickAnswerCard(positive.id, undefined, false, false, [snap]), true);
+  await assert.rejects(
+    () => guardQuickApproval({
+      id: positive.id,
+      body: { allow: true },
+      payloadRequiresReview: payloadRequiresReview(positiveRow),
+      payloadIsOutwardCard: true,
+      liveLoaded: [snap],
+      fetchLiveCards: async () => [snap],
+      resolve: async () => 'done'
+    }),
+    /needs_in_app_confirmation/
+  );
+  assert.equal(await guardQuickApproval({
+    id: positive.id,
+    body: { allow: false },
+    payloadRequiresReview: true,
+    payloadIsOutwardCard: true,
+    fetchLiveCards: async () => [snap],
+    resolve: async () => 'denied'
+  }), 'denied');
+});
+
+test('outbound review state: non-message declared states keep session approval off while full-card allow stays available', () => {
+  const states = ['external_operation_complete', 'external_operation_incomplete', 'opaque_agent_proxy', 'unknown'];
+  for (const state of states) {
+    const card = makePermissionDecision({
+      session_id: 's1', always_honored: true, tool_name: 'monday_create_item',
+      outward_write: true, summary: 'Create item in board 7', outbound_review_state: state
+    });
+    assert.equal(interactionSessionAllowance(card), false, state);
+    assert.equal(interactionPermissionOffersAlways(card, undefined, ''), false, state);
+    assert.throws(() => interactionResolution(card, 'allow_session', {}), /unsupported/, state);
+  }
+
+  const complete = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'monday_create_item',
+    outward_write: true, summary: 'Create item in board 7', outbound_review_state: 'external_operation_complete'
+  });
+  assert.equal(interactionOutboundBodyReview(complete), null);
+  assert.equal(interactionSessionAllowance(complete), false);
+  assert.equal(interactionPermissionOffersAlways(complete, undefined, ''), false);
+  assert.throws(() => interactionResolution(complete, 'allow_session', {}), /unsupported/);
+  assert.deepEqual(interactionResolution(complete, 'allow', {}), { allow: true });
+  assert.deepEqual(interactionResolution(complete, 'deny', {}), { allow: false });
+  const completeRaw = Wire.parse(complete.raw);
+  assert.equal(payloadRequiresReview(completeRaw), true);
+  const completeSnap = quickApprovalSnapshotFromWire({ manager: 'work', machine_id: 'm1', session_id: 's1', ...completeRaw });
+  assert.equal(canQuickAnswerCard(complete.id, undefined, true, false, [completeSnap]), false);
+  assert.equal(canQuickAnswerCard(complete.id, undefined, false, false, [completeSnap]), true);
+
+  const completeBlank = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'monday_create_item',
+    outward_write: true, summary: '   ', outbound_review_state: 'external_operation_complete'
+  });
+  assert.equal(interactionSessionAllowance(completeBlank), false);
+  assert.equal(interactionPermissionOffersAlways(completeBlank, undefined, ''), false);
+  assert.throws(() => interactionResolution(completeBlank, 'allow_session', {}), /unsupported/);
+
+  // A declared message card with a complete preview keeps the legitimate session allowance.
+  const message = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'message_send', outward_write: true,
+    outbound_review_state: 'message', message_preview: { body: 'Full message body' }
+  });
+  assert.equal(interactionSessionAllowance(message), true);
+  assert.equal(interactionPermissionOffersAlways(message, undefined, ''), true);
+  assert.deepEqual(interactionResolution(message, 'allow_session', {}), { allow: true, always: true });
+
+  // An explicit requires_review on a message card keeps session approval off.
+  const messageReview = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'message_send', outward_write: true,
+    outbound_review_state: 'message', requires_review: true, message_preview: { body: 'Full message body' }
+  });
+  assert.equal(interactionSessionAllowance(messageReview), false);
+  assert.equal(interactionPermissionOffersAlways(messageReview, undefined, ''), false);
+  assert.throws(() => interactionResolution(messageReview, 'allow_session', {}), /unsupported/);
+  assert.deepEqual(interactionResolution(messageReview, 'allow', {}), { allow: true });
+
+  // Absent legacy state on an outward card fails session approval closed; local cards keep it.
+  const legacyOutward = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'message_send', outward_write: true,
+    message_preview: { body: 'Legacy full body' }
+  });
+  assert.equal(interactionSessionAllowance(legacyOutward), false);
+  assert.equal(interactionPermissionOffersAlways(legacyOutward, undefined, ''), false);
+  assert.throws(() => interactionResolution(legacyOutward, 'allow_session', {}), /unsupported/);
+  const legacyBlocked = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'larkx_send', outward_write: true, summary: 'Send'
+  });
+  assert.throws(() => interactionResolution(legacyBlocked, 'allow_session', {}), /outbound_body_incomplete/);
+  const legacyLocal = makePermissionDecision({ session_id: 's1', always_honored: true, tool_name: 'Bash', summary: 'Run tests' });
+  assert.equal(interactionSessionAllowance(legacyLocal), true);
+  assert.deepEqual(interactionResolution(legacyLocal, 'allow_session', {}), { allow: true, always: true });
+
+  // Nested and camelCase declared states also disable session approval.
+  const nestedExternal = nestedCompleteDecision({ card: { outwardWrite: true } }, { session_id: 's1', always_honored: true });
+  assert.equal(interactionOutboundBodyReview(nestedExternal), null);
+  assert.equal(interactionSessionAllowance(nestedExternal), false);
+  assert.equal(interactionPermissionOffersAlways(nestedExternal, undefined, ''), false);
+  assert.throws(() => interactionResolution(nestedExternal, 'allow_session', {}), /unsupported/);
+  assert.deepEqual(interactionResolution(nestedExternal, 'allow', {}), { allow: true });
+  const nestedCardState = makePermissionDecision({
+    session_id: 's1', always_honored: true, tool_name: 'monday_create_item',
+    outward_write: true, summary: 'Create item in board 7',
+    data: { interaction: { card: { outboundReviewState: 'external_operation_complete' } } }
+  });
+  assert.equal(interactionOutboundBodyReview(nestedCardState), null);
+  assert.equal(interactionSessionAllowance(nestedCardState), false);
+  assert.equal(interactionPermissionOffersAlways(nestedCardState, undefined, ''), false);
+  assert.throws(() => interactionResolution(nestedCardState, 'allow_session', {}), /unsupported/);
 });

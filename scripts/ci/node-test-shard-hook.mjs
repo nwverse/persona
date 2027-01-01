@@ -13,10 +13,15 @@ import { registerHooks } from 'node:module'
 import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const targetFile = (process.env.PERSONA_NODE_TEST_SPLIT_FILE || '').trim()
+const targetFiles = new Set(
+  (process.env.PERSONA_NODE_TEST_SPLIT_FILE || '')
+    .split(',')
+    .map(name => name.trim())
+    .filter(Boolean)
+)
 const shardSpec = (process.env.PERSONA_NODE_TEST_SPLIT_SHARD || '').trim()
 
-if (targetFile && shardSpec) {
+if (targetFiles.size > 0 && shardSpec) {
   const match = /^(\d+)\/(\d+)$/.exec(shardSpec)
   if (!match) {
     throw new Error(`Invalid PERSONA_NODE_TEST_SPLIT_SHARD=${shardSpec}; expected <index>/<total>`)
@@ -33,15 +38,17 @@ if (targetFile && shardSpec) {
       if (
         (specifier === 'node:test' || specifier === 'test') &&
         context.parentURL &&
-        context.parentURL.startsWith('file:') &&
-        basename(fileURLToPath(context.parentURL)) === targetFile
+        context.parentURL.startsWith('file:')
       ) {
-        return { shortCircuit: true, url: wrapperUrl }
+        const name = basename(fileURLToPath(context.parentURL))
+        if (targetFiles.has(name)) {
+          return { shortCircuit: true, url: `${wrapperUrl}?file=${encodeURIComponent(name)}` }
+        }
       }
       return nextResolve(specifier, context)
     },
     load(url, context, nextLoad) {
-      if (url === wrapperUrl) {
+      if (url === wrapperUrl || url.startsWith(`${wrapperUrl}?`)) {
         return {
           shortCircuit: true,
           format: 'module',

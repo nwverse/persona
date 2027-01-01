@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -29,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -382,17 +384,17 @@ func TestAutopullOutcomesSupervisionMode(t *testing.T) {
 				rep.AutopullStatus.Directions[0].LastOutcome != assistantwire.SelfCheckAutopullWoken {
 				t.Fatalf("HTTP self-check = code %d status=%+v", w.Code, rep.AutopullStatus)
 			}
-			for _, g := range []superviseSignal{{Kind: sigStalled}, {Kind: sigNoProgress}, {Kind: sigEstimateDue}, {Kind: sigReviewNudge}} {
+			for _, g := range []supervisequeue.Signal{{Kind: supervisequeue.SigStalled}, {Kind: supervisequeue.SigNoProgress}, {Kind: supervisequeue.SigEstimateDue}, {Kind: supervisequeue.SigReviewNudge}} {
 				if s.supervisionAllowed(ctx, g) {
 					t.Fatalf("outcomes must suppress routine signal %s", g.Kind)
 				}
 			}
-			routineMsg := relayMsg{From: superviseTool, Tool: superviseTool, Text: "routine", Signals: encodeDigestSignals([]superviseSignal{{Kind: sigStalled}})}
+			routineMsg := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "routine", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{{Kind: supervisequeue.SigStalled}})}
 			if !relaySuppressed(s.tryDirectRelay(ctx, "server", "lead1", &routineMsg)) {
 				t.Fatal("routine digest relay must remain suppressed under outcomes")
 			}
 			setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOff })
-			autopullMsg := relayMsg{From: superviseTool, Tool: superviseTool, Text: "autopull wake", Internal: true}
+			autopullMsg := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "autopull wake", Internal: true}
 			if !relaySuppressed(s.tryDirectRelay(ctx, "server", "lead1", &autopullMsg)) || s.autopullIdleDirectionsTick(ctx) != 0 || f.sent() != 1 {
 				t.Fatalf("off mode must suppress autopull relay and tick (sends=%d)", f.sent())
 			}
@@ -558,10 +560,9 @@ func TestAutopullDirectionCapAndLeaderBusyOrPendingCard(t *testing.T) {
 				st.plans = append(st.plans, db.TaskPlanRow{ID: "plan1", Conversation: "lead1", State: planOpen, CreatedAt: base, UpdatedAt: base})
 			}},
 			{"owner_present", func(s *Service, _ *autopullTestStore) {
-				s.relays.mu.Lock()
-				s.relays.loaded = true
-				s.relays.st.Spoke = map[string]time.Time{"lead1": base.Add(-30 * time.Second)}
-				s.relays.mu.Unlock()
+				editRelay(t, s, func(rs *savedRelay) {
+					rs.Spoke = map[string]time.Time{"lead1": base.Add(-30 * time.Second)}
+				})
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1895,7 +1896,7 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 			strings.Contains(w.Body.String(), "secret-private-path") {
 			t.Fatalf("unexpected self-check HTTP response: code=%d rep=%+v", w.Code, rep.AutopullStatus)
 		}
-		if quiet := rs.selfCheckAtOpts(ctx, *now, time.UTC, i18n.En, 24, false); quiet.AutopullStatus != nil || quiet.Throughput != nil {
+		if quiet := rs.selfCheck().AtOpts(ctx, *now, time.UTC, i18n.En, 24, false); quiet.AutopullStatus != nil || quiet.Throughput != nil {
 			t.Fatalf("includeThroughput=false should omit observational blocks")
 		}
 		// Landed task recovers naturally; deleting old cancelled todos preserves c1/c2 (P2-1) without re-triggering backoff.

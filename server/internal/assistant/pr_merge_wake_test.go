@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -49,7 +50,7 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	if !ok {
 		t.Fatal("unparked PR transition to merged did not queue sigPRMerged")
 	}
-	if !g.immediate() {
+	if !relay.SignalClass(g).AtOnce() {
 		t.Fatalf("sigPRMerged should be urgent and batch-immediate: %+v", g)
 	}
 
@@ -58,13 +59,13 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("got %d notices, want 1: %q", len(notices), notices)
 	}
-	for _, want := range []string{"signal=" + sigPRMerged, task.PRURL, "done_when", "task_review(accepted)"} {
+	for _, want := range []string{"signal=" + supervisequeue.SigPRMerged, task.PRURL, "done_when", "task_review(accepted)"} {
 		if !strings.Contains(notices[0], want) {
 			t.Errorf("delivered pr_merged notice missing %q:\n%s", want, notices[0])
 		}
 	}
 
-	key := wakeDeliveryKey(superviseSignal{Todo: task.ID, Kind: sigPRMerged, Key: prMergeSignalKey(task.PRURL)})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigPRMerged, Key: prMergeSignalKey(task.PRURL)})
 	requireTodoDeliveryState(t, s, key, todoruntime.Acked())
 }
 
@@ -100,7 +101,7 @@ func TestPRMergedWakeUnparkedStageMergeAndNeedsUser(t *testing.T) {
 				t.Fatalf("%s: did not queue sigPRMerged", mode)
 			}
 			sendPendingPRConflicts(t, s)
-			if notices := f.notices(); len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigPRMerged) {
+			if notices := f.notices(); len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigPRMerged) {
 				t.Fatalf("%s: expected 1 sigPRMerged notice, got %q", mode, notices)
 			}
 		})
@@ -267,7 +268,7 @@ func TestPRMergedWakeIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	forge.status.State = "merged"
 	s1.sweepPRStatuses(ctx, now.Add(deployRecheck))
 	sendPendingPRConflicts(t, s1)
-	if len(f1.notices()) != 1 || !strings.Contains(f1.notices()[0], "signal="+sigPRMerged) {
+	if len(f1.notices()) != 1 || !strings.Contains(f1.notices()[0], "signal="+supervisequeue.SigPRMerged) {
 		t.Fatalf("initial merge wake failed: %q", f1.notices())
 	}
 

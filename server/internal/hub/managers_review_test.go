@@ -310,7 +310,7 @@ func TestManagersCallOffWinsOverAJoin(t *testing.T) {
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "临时"}, &made)
 	// The join lands between DELETE's look at the roster (installing) and its delete.
-	id, _, tok, err := h.redeemInstallCode(context.Background(), made.Code)
+	id, _, tok, err := h.installCodeService().Redeem(context.Background(), made.Code)
 	if err != nil || id != made.Manager.ID {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ type slowSetting struct {
 }
 
 func (s *slowSetting) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		if s.reading != nil {
 			close(s.reading)
 			s.reading = nil
@@ -395,7 +395,7 @@ var errStoreDown = errors.New("connection refused")
 func TestDefaultOwnerCache(t *testing.T) {
 	h, _, store := managersHub(t)
 	busToken(t, h, "m-abc123", "家")
-	if err := store.PutSetting(context.Background(), managerDefaultKey, "m-abc123"); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, "m-abc123"); err != nil {
 		t.Fatal(err)
 	}
 	slow := &slowSetting{managerStore: store, gate: make(chan struct{}), reading: make(chan struct{})}
@@ -443,7 +443,7 @@ type rosterSettings struct {
 }
 
 func (r *rosterSettings) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		r.settings.Add(1)
 	}
 	return r.DB.Setting(ctx, key, out)
@@ -478,7 +478,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 		if code, ids := managers(); code != 200 || !slices.Contains(ids, "m-0b0b0b") {
 			t.Fatalf("%d %v", code, ids)
 		}
-		if ids, err := h.retainedListManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
+		if ids, err := h.lists().RetainedManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
 			t.Fatalf("%v %v", ids, err)
 		}
 	}
@@ -496,7 +496,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 	if _, ids := managers(); slices.Contains(ids, "m-0b0b0b") {
 		t.Fatalf("a revoked token: %v", ids)
 	}
-	if ids, _ := h.retainedListManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
+	if ids, _ := h.lists().RetainedManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
 		t.Fatalf("a revoked token in the kept lists: %v", ids)
 	}
 
@@ -505,7 +505,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 	if code, _ := managers(); code != http.StatusServiceUnavailable {
 		t.Fatalf("the roster unreadable: %d", code)
 	}
-	if _, err := h.retainedListManagers(t.Context()); err == nil {
+	if _, err := h.lists().RetainedManagers(t.Context()); err == nil {
 		t.Fatal("the roster unreadable, yet the kept lists' managers")
 	}
 	reads.away.Store(false)

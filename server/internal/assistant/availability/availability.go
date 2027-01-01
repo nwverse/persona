@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Availability metrics (#4924, docs/assistant/assistant.md "Availability metrics"; step M1 of
@@ -448,7 +449,7 @@ func (c *Component) AvailSeen(machine string, sess *proto.Session, wasStatus, wa
 	// have been resumed from offline).
 	began := sess.Status == proto.StatusWorking && wasStatus != proto.StatusWorking &&
 		(wait.state == WaitIdle || wasStatus == proto.StatusDone || wasStatus == proto.StatusIdle || wasStatus == proto.StatusInterrupted)
-	what := wait.look(sess.Status, began, sess.LastText != "" && sess.LastText != wasText, len(sess.Queued), now)
+	what := wait.look(sess.Status, began, sess.LastText != "" && sess.LastText != wasText, len(sess.Queued)+sess.QueuedInternal(), now)
 	if what == waitOn {
 		b.waits[k] = wait
 	} else {
@@ -533,7 +534,7 @@ func (c *Component) AvailAskEnded(r assistantwire.InteractionResolved, now time.
 		by = askByAssistant
 	}
 	kind := ix.Kind
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		kind = "ask_user"
 	}
 	detail := map[string]any{"interaction": ix.ID, "kind": kind, "by": by, "status": r.Status, "after": max(now.Sub(ix.CreatedAt).Seconds(), 0)}

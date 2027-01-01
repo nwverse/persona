@@ -29,10 +29,11 @@ import (
 )
 
 type fleetLookupBus struct {
-	ctx  context.Context
-	peer *rpc.Peer
-	told *fleetTold
-	svc  *assistant.Service
+	ctx   context.Context
+	peer  *rpc.Peer
+	told  *fleetTold
+	svc   *assistant.Service
+	store assistant.Store
 }
 
 func fleetLookupPeer(t *testing.T, store assistant.Store, devs assistant.Devices, deleted ...assistantwire.DeletedSession) fleetLookupBus {
@@ -89,7 +90,7 @@ func fleetLookupPeer(t *testing.T, store assistant.Store, devs assistant.Devices
 	if err := link.WaitConnected(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return fleetLookupBus{ctx, <-up, told, svc}
+	return fleetLookupBus{ctx, <-up, told, svc, store}
 }
 
 func (b fleetLookupBus) lookup(t *testing.T, machine wireids.MachineID, id wireids.SessionID) *proto.Session {

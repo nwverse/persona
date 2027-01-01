@@ -517,3 +517,58 @@ func TestResumeProfileAllowedConcurrentSetBlockedNoRace(t *testing.T) {
 	}
 	<-done
 }
+
+// Every short-lived claude with a CLAUDE_CONFIG_DIR of its own is a new directory. Live temporary roots stay discovered
+// and are listed as disposable, unless another source or the user names them or they only link to a lasting directory.
+func TestDisposableDirsAreTemporaryRootsKnownOnlyFromProcesses(t *testing.T) {
+	home := t.TempDir()
+	tempRoot := filepath.Join(home, "tmp")
+	oldRoots := usageledger.TempRoots
+	usageledger.TempRoots = func() []string { return []string{tempRoot} }
+	t.Cleanup(func() { usageledger.TempRoots = oldRoots })
+	mk := func(parts ...string) string {
+		dir := filepath.Join(append([]string{home}, parts...)...)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		real, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resolved, err := filepath.EvalSymlinks(tempRoot); err == nil {
+			usageledger.TempRoots = func() []string { return []string{tempRoot, resolved} }
+		}
+		return real
+	}
+	live := map[int]claude.ProcEnv{}
+	run := func(dir string) { live[4000+len(live)] = claude.ProcEnv{ConfigDir: dir} }
+	var disposable []string
+	for i := range 16 {
+		dir := mk("tmp", "run-"+strconv.Itoa(i), "claude-config")
+		disposable = append(disposable, dir)
+		run(dir)
+	}
+	slices.Sort(disposable)
+	explicit, session, work := mk("tmp", "explicit"), mk("tmp", "session"), mk("work", "claude")
+	for _, dir := range []string{explicit, session, work} {
+		run(dir)
+	}
+	if link := filepath.Join(tempRoot, "link"); os.Symlink(mk("linked"), link) == nil {
+		run(link)
+	}
+	h := &testDirHost{home: home, dirs: []string{session}}
+	c := NewClaudeDirs(h, h, h, h, &fakeSource{
+		normal: func() (map[int]claude.ProcEnv, bool) { return live, true }, complete: true})
+	// The hub sends found directories back as remembered ones.
+	c.SetKnown(append(slices.Clone(disposable), explicit), &[]string{explicit})
+
+	discovered := c.ConfigDirs()
+	for _, dir := range disposable {
+		if !slices.Contains(discovered, dir) {
+			t.Fatalf("live temporary root %s not discovered in %v", dir, discovered)
+		}
+	}
+	if got := c.DisposableDirs(); !slices.Equal(got, disposable) {
+		t.Fatalf("disposable = %v, want %v", got, disposable)
+	}
+}

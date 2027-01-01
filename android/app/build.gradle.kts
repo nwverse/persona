@@ -1,5 +1,7 @@
 import com.android.build.api.variant.HasUnitTestBuilder
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+import persona.buildlogic.registerDebugUnitTestShotsShards
+import persona.buildlogic.registerReleaseUnitTestShotsShards
 
 plugins {
     id("persona.android.application")
@@ -220,4 +222,18 @@ tasks.matching { it.name == "compileDebugKotlin" || it.name == "compileDebugUnit
     val compile = this as KotlinJvmCompile
     compile.dependsOn(":core:domain:domainShadowJar")
     compile.friendPaths.from(answerFriend)
+}
+
+// Complementary, build-cacheable debug unit-test shards for CI (#52100):
+//   - testDebugUnitTestShots: include("**/*Shots*.class") (~14 classes / ~69 tests)
+//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~198 classes / ~1,066 tests)
+// Used by both full-module (`test-app-debug-{shots,core}`) and empty-module-list (`core-alone-test-{shots,core}`) lanes.
+registerDebugUnitTestShotsShards()
+
+// Complementary, build-cacheable release unit-test shards for CI (#52195), registered only when
+// `-Ppersona.releaseUnitTests=true` enables `:app:testReleaseUnitTest`:
+//   - testReleaseUnitTestShots: include("**/*Shots*.class")
+//   - testReleaseUnitTestCore:  exclude("**/*Shots*.class")
+if (releaseUnitTests) {
+    registerReleaseUnitTestShotsShards()
 }

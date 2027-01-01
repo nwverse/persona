@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -76,7 +77,7 @@ func TestGoldenInboxMigrationModelRoutes(t *testing.T) {
 			h.Service.inbox.SetPathCfg(ledger.NewPathConfig(true, "既存のルール"))
 			it = &record.InboxItem{ID: "mail:1", Kind: record.KindMail, Title: "原題 #42", Context: "original", Summary: "元の要約", Preview: "原文", Last: "9", UpdatedAt: time.Now()}
 			h.Service.inbox.look().Items()[it.ID] = it
-			if err := h.Service.fileBatch(ctx, []string{it.ID}); err != nil {
+			if err := assist.FileBatch(ctx, h.Service.inbox.Book, organizerHost{h.Service}, []string{it.ID}); err != nil {
 				t.Fatal(err)
 			}
 			save("folders", onlyCall(t, calls()))
@@ -84,7 +85,7 @@ func TestGoldenInboxMigrationModelRoutes(t *testing.T) {
 			h, calls = makeHub(`{"title":"result"}`)
 			it = &record.InboxItem{ID: "mail:1", Kind: record.KindMail, Title: "原題 #42", Summary: "元の要約", Preview: "原文", Last: "9", MergedFrom: []InboxMergeRef{{ID: "mail:2"}}}
 			h.Service.inbox.look().Items()[it.ID] = it
-			h.Service.rewriteMergedTitle(ctx, it.ID)
+			assist.RewriteMergedTitle(ctx, h.Service.inbox.Book, organizerHost{h.Service}, it.ID)
 			save("merge_title", onlyCall(t, calls()))
 		})
 	}
@@ -104,7 +105,7 @@ func TestGoldenInboxMigrationProcessingAndNotes(t *testing.T) {
 			it.Recap = "保存済みの要約 #42"
 			it.Agent.Lost = []string{"lost-session"}
 			it.Agent.Pending = []record.InboxNote{{Name: prompts.NoteHandback, Text: "元の確定指示", Edited: true}}
-			a := h.Service.inbox.inboxAgentForIn(it, "Example owner", &prompts.InboxTask{ID: "todo_1", Title: "Original task", State: "active"}, 1, time.UTC, language)
+			a := h.Service.inbox.sorter.AgentFor(it, "Example owner", &prompts.InboxTask{ID: "todo_1", Title: "Original task", State: "active"}, 1, time.UTC, language)
 			a.KB = &prompts.KBContext{ChatName: "元の名前", ChatID: "chat_1", Summary: "Original <source>summary</source>"}
 			golden(t, "inbox_migration.processing."+name, prompts.RenderInboxAgent(a))
 			for _, n := range []record.InboxNote{

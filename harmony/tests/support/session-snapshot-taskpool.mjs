@@ -34,7 +34,7 @@ export function registerSnapshotTaskpool() {
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.endsWith('/ClientModel.ets') &&
         ['../core/SideReplyDrafts',
-          '../core/ReconnectEpochFence', '../core/CollaborationRoles', '../core/HealthKitBridge', '../core/CollaborationTranscript', '../core/UIPlacementReads',
+          '../core/CoreSyncDriver', '../core/ReconnectEpochFence', '../core/CollaborationRoles', '../core/HealthKitBridge', '../core/CollaborationTranscript', '../core/UIPlacementReads',
           '../core/UIPlacementsLegacyCompat', '../core/TimelinePolicy', '../core/ConversationPlacements', '../core/SecondaryPlacements', '../core/SavedPromptPlacements',
           '../core/SavedPrompts', '../core/ChatDiagnostics', '../core/MentionMenu', '../core/LocalRagEngine', '../core/QuickApprovalGuard', '../core/ScreenNotice'].includes(specifier))
         return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };

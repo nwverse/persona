@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST = "web/src/views/ConversationActions.tsx"
 PUBLISHER = "server/internal/extmgr/builtin_ui.go"
 MANIFEST = "integrations/example/persona-extension.json"
-CACHE_MONITOR = "server/extensions/cache-monitor/manifest.json"
+CACHE_MONITOR = "extensions/cache-monitor/persona-extension.json"
 CATALOG = parity.CATALOG
 
 

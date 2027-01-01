@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 )
 
 // boxProbeHost is a host that can pin one terminal for the probe: orcaHost, whose screens have no colors, and herdrHost,
@@ -112,10 +113,10 @@ func (b herdrBox) Type(ctx context.Context, text string) error {
 // holdsSuggestion asks the box itself whether the text it shows is Claude's suggestion, which a message typed over it
 // replaces (#46483): for a box whose colors cannot tell. False when the text is typed, or may be, and with nothing typed
 // for a check that is not a message's: one that retries in the background would type into a box its owner may be using.
-func (n *Node) holdsSuggestion(ctx context.Context, pane string, opts sendOpts) bool {
+func (n *Node) holdsSuggestion(ctx context.Context, pane string, opts inputwire.SendOptions) bool {
 	h, ref, _ := n.paneHost(pane)
 	p, ok := h.(boxProbeHost)
-	if !ok || opts.lockedSession == "" {
+	if !ok || opts.LockedSession == "" {
 		return false
 	}
 	if b, err := p.PinBox(ctx, ref); err == nil {

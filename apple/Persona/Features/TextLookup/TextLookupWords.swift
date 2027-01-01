@@ -72,8 +72,11 @@ nonisolated enum TextLookupWords {
         if hi - NSMaxRange(range) > half { hi = NSMaxRange(range) + half }
         // Never cut a surrogate pair in half.
         let sub = s.rangeOfComposedCharacterSequences(for: NSRange(location: lo, length: hi - lo))
-        // The room of a linked file's icon is no part of what was written.
-        return s.substring(with: sub).replacingOccurrences(of: PathMarkdown.mark, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // The room of a linked file's icon or inline person pill avatar is no part of what was written.
+        return s.substring(with: sub)
+            .replacingOccurrences(of: PersonRefs.pillMark, with: "")
+            .replacingOccurrences(of: PathMarkdown.mark, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
     }
 

@@ -6,7 +6,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -22,8 +24,8 @@ func (s *Service) relayCanExpandEvent(ctx context.Context, machine, to string) b
 
 // A conversation_new start has no receiver ID yet. Any non-ordinary or session rule
 // keeps the opening inline, bounded by the normal relay budget.
-func (s *Service) conversationOpeningEvent(ctx context.Context, msg relayMsg) systemEvent {
-	event := s.relaySystemEvent(ctx, relayMsgID(relayNewKey, msg), msg)
+func (s *Service) conversationOpeningEvent(ctx context.Context, msg relay.Message) systemEvent {
+	event := s.relaySystemEvent(ctx, relay.MessageID(relay.NewKey, msg), msg)
 	policy, ready := s.toolVisibilityPolicies(ctx)
 	_, reserve := s.store().(systemEventLaunchStore)
 	_, read := s.store().(systemEventStore)
@@ -34,7 +36,7 @@ func (s *Service) conversationOpeningEvent(ctx context.Context, msg relayMsg) sy
 	return event
 }
 
-func (s *Service) budgetRelayEvent(ctx context.Context, machine, to, onceID string, msg relayMsg) (text string, spilled bool, err error) {
+func (s *Service) budgetRelayEvent(ctx context.Context, machine, to, onceID string, msg relay.Message) (text string, spilled bool, err error) {
 	words := s.quoteWords(ctx, msg.Quote)
 	text = relayDeliveryText(msg, words)
 	if msg.Owner || msg.ApprovalResultMarker != "" || msg.Card != "" || msg.Interject {
@@ -56,7 +58,7 @@ func (s *Service) budgetRelayEvent(ctx context.Context, machine, to, onceID stri
 		}
 		msg.Text = body
 		return relayDeliveryText(msg, words), true, nil
-	case superviseTool, noticeTool:
+	case relay.SuperviseTool, relay.NoticeTool:
 		if len(text) <= eventFYIBytes {
 			return text, false, nil
 		}
@@ -66,7 +68,7 @@ func (s *Service) budgetRelayEvent(ctx context.Context, machine, to, onceID stri
 	}
 }
 
-func (s *Service) relaySystemEvent(ctx context.Context, key string, msg relayMsg) systemEvent {
+func (s *Service) relaySystemEvent(ctx context.Context, key string, msg relay.Message) systemEvent {
 	budget := eventRelayBytes
 	if msg.Quote != nil {
 		budget = eventActionBytes // The separately verified quote is rendered in full.
@@ -78,22 +80,22 @@ func (s *Service) relaySystemEvent(ctx context.Context, key string, msg relayMsg
 	return event
 }
 
-func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceID string, msg relayMsg, text, header string) (string, bool, error) {
+func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceID string, msg relay.Message, text, header string) (string, bool, error) {
 	if header == "" {
 		return text, false, nil
 	}
 	budget := eventSupervisionBytes
-	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisionInfo {
+	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisequeue.SupervisionInfo {
 		budget = eventFYIBytes
 	}
 	if len(text) <= budget {
 		return text, false, nil
 	}
-	signals, known := decodeDigestSignals(msg.Signals)
+	signals, known := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	// A question, choice or owner answer can occur anywhere in the digest.
 	// Keep the entire actionable digest inline, including older queued text
 	// whose signals do not identify which parts are required.
-	if msg.ReportKind == upReportQuestion || msg.ReportKind == upReportBlocked || slices.ContainsFunc(signals, supervisionEventActionable) ||
+	if msg.ReportKind == supervisequeue.UpReportQuestion || msg.ReportKind == supervisequeue.UpReportBlocked || slices.ContainsFunc(signals, supervisionEventActionable) ||
 		!known && msg.ReportKind == "" {
 		return text, false, nil
 	}
@@ -121,15 +123,15 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	return header + "\n\n" + body, true, nil
 }
 
-func supervisionEventActionable(g superviseSignal) bool {
+func supervisionEventActionable(g supervisequeue.Signal) bool {
 	switch g.Kind {
-	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait,
-		sigDecisionReply, sigOwnerPresent, sigDeliveryHold, sigParkDecided, sigOwnerWords:
+	case supervisequeue.SigNeedsYou, supervisequeue.SigAsk, supervisequeue.SigEscalated, supervisequeue.SigDecide, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigOwnerCannot, supervisequeue.SigCardlessWait,
+		supervisequeue.SigDecisionReply, supervisequeue.SigOwnerPresent, supervisequeue.SigDeliveryHold, supervisequeue.SigParkDecided, supervisequeue.SigOwnerWords:
 		return true
-	case sigCheck:
-		return g.Report == checkDecidedReport
-	case sigReport:
-		return g.Report == upReportQuestion || g.Report == upReportBlocked
+	case supervisequeue.SigCheck:
+		return g.Report == supervisequeue.CheckDecidedReport
+	case supervisequeue.SigReport:
+		return g.Report == supervisequeue.UpReportQuestion || g.Report == supervisequeue.UpReportBlocked
 	}
 	return false
 }

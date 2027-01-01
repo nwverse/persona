@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
@@ -253,8 +255,8 @@ func TestFleetLogicalIndexUnknownRead(t *testing.T) {
 				s := ft.s
 				if mode.apart {
 					old := proto.Session{MachineID: "mac", SessionID: "archived", Agent: "claude"}
-					if err := store.PutSetting(context.Background(), agentArchivesKey, map[string]agentArchive{
-						runtimeListID("mac", "archived"): {Session: archiveread.KeepSession(archiveread.Snapshot(old)), Archived: true},
+					if err := store.PutSetting(context.Background(), agentarchive.SettingKey, map[string]archiveread.Record{
+						archiveread.RuntimeListID("mac", "archived"): {Session: archiveread.KeepSession(archiveread.Snapshot(old)), Archived: true},
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -286,7 +288,7 @@ func TestFleetLogicalIndexUnknownRead(t *testing.T) {
 					t.Fatalf("listedSessions returned %v for an unknown list", err)
 				}
 				checkMarks("listedSessions")
-				if _, _, err := s.archivedInventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
+				if _, _, err := s.archives().Inventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
 					t.Fatalf("archivedInventory returned %v for an unknown list", err)
 				}
 				checkMarks("archivedInventory")
@@ -690,7 +692,7 @@ func TestNodeEventProjectionKeepsApprovalTurnState(t *testing.T) {
 	ix := permission("node-event-approval")
 	ix.CanClarify, ix.ExpiresAt = true, time.Now().Add(time.Hour)
 	pendCard(ft.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(t.Context(), approvalops.Operation{}, false)})
-	cardbooktest.Pause(t, &ft.s.fleet.cards, ix.ID, &ft.s.fleet.list, ft.s.approvalWindows())
+	cardbooktest.Pause(t, &ft.s.fleet.cards, ix.ID, &ft.s.fleet.list, approvaldurable.Windows(resolvePortFor(ft.s), approvalInitialWait, approvalStaleNoticeAfter))
 	if _, waits := ft.s.fleet.cards.NudgeBefore(ix); waits {
 		t.Fatal("the approval goes on while its question is unanswered")
 	}
@@ -699,7 +701,7 @@ func TestNodeEventProjectionKeepsApprovalTurnState(t *testing.T) {
 	logicalhistorytest.NewEvents(ft.s.logicalHistory().InOrder, ft.sessions).Turn(t, row, true)
 	deadline, ok := ft.s.fleet.cards.NudgeBefore(ix)
 	if card, _ := ft.s.fleet.cards.PinNamed(ix.ID); card != nil {
-		defer resolveFlow.End(resolvePortFor(ft.s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
+		defer (approvaldurable.ResolveFlow{}).End(resolvePortFor(ft.s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
 	}
 	if left := time.Until(deadline); !ok || left <= 55*time.Minute || left > time.Hour { // the turn answered it: the hour goes on
 		t.Fatalf("waits=%v deadline=%v, want the hour the approval had left", ok, deadline)

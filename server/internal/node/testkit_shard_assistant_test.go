@@ -4,12 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit"
-	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"io"
 	"log"
 	"os"
@@ -23,6 +17,16 @@ import (
 	"testing"
 	"time"
 	"weak"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // Universal assistant helpers for every node compile shard. Mechanically split from the former
@@ -417,7 +421,7 @@ func (f *cliFixture) idle(t *testing.T, id string) {
 // turnOver: conversation id has a registered process that is not busy, and no recovery holds its turn.
 func (f *cliFixture) turnOver(id string) bool {
 	f.n.mu.Lock()
-	p, recovering := f.n.processes.Session(id), f.n.recoveries().Of(id) != nil
+	p, recovering := f.n.processes.Session(id), f.n.processes.Recoveries().Of(id) != nil
 	f.n.mu.Unlock()
 	if p == nil || recovering {
 		return false
@@ -850,7 +854,7 @@ func writtenSettings(t *testing.T, n *Node, cwd, settings, profile string) map[s
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := readLauncherSettings(path, cwd, n.home)
+	s, err := launchers.ReadSettings(path, cwd, n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,10 +925,11 @@ func scopedTestNode(t *testing.T) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.claudeDirs, n.codices = newTestClaudeDirs(n), newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{})
+	n.claudeDirs = newTestClaudeDirs(n)
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	setFatalClaudeScan(n, t)
-	n.codices.scan = func() []codexProcess { t.Fatal("scoped node scanned the user's Codex processes"); return nil }
+	setProcesses(n, func() []codexdiscovery.Process { t.Fatal("scoped node scanned the user's Codex processes"); return nil })
 	return n
 }
 

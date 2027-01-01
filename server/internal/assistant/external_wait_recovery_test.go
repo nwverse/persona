@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -90,7 +91,7 @@ func TestProgressExternalWaitDefaultsDeadline(t *testing.T) {
 				{MachineID: a.MachineID, SessionID: "peer", Status: proto.StatusIdle, State: proto.StateWorking},
 			}
 			signals := watchSignals(current, agents, time.Now().Add(2*time.Hour))
-			if !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.reportedBlock() && g.Session == a.SessionID }) {
+			if !slices.ContainsFunc(signals, func(g supervisequeue.Signal) bool { return g.ReportedBlock() && g.Session == a.SessionID }) {
 				t.Fatalf("progress deadline lost its reporter among multiple Agents: %+v", signals)
 			}
 		})
@@ -121,9 +122,9 @@ func TestLegacyProgressWaitDeadlineProducesStableSupervisorSignal(t *testing.T) 
 			if tc.edit != nil {
 				tc.edit(&task, &c)
 			}
-			find := func(todo Todo) *superviseSignal {
+			find := func(todo Todo) *supervisequeue.Signal {
 				signals := watchSignals(todo, []proto.Session{c}, now)
-				i := slices.IndexFunc(signals, func(g superviseSignal) bool { return g.reportedBlock() })
+				i := slices.IndexFunc(signals, func(g supervisequeue.Signal) bool { return g.ReportedBlock() })
 				if i < 0 {
 					return nil
 				}

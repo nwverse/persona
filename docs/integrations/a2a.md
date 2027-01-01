@@ -96,7 +96,7 @@ ping-pong loops without adding an approval gate, concurrent or short-burst wakes
 for the same target assistant conversation are coalesced (15-second window),
 cold-start wakes are rate-limited (up to 6 per target and 10 per sender in 10
 minutes), and peer A2A exchanges share the conversation relay hop and round-trip
-limits (`relayMaxHops` / `relayRoundsMax`, reset when the owner speaks).
+limits (`relayMaxHops` / `relay.RoundsMax`, reset when the owner speaks).
 If a request still cannot be delivered after ten minutes of active waiting, it
 fails with an explanation and the next queued task is released. Time spent behind
 another task in the FIFO does not consume this delivery budget. The deadline

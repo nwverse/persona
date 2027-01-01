@@ -37,7 +37,7 @@ func TestHandedOverAgentDoesNotHoldTheTaskOrStall(t *testing.T) {
 	}
 	// Unchanged for a lone offline agent: it is still the task's agent, and its silence is told.
 	lone := Todo{ID: "t", Supervision: todo.Supervision, Agents: todo.Agents[:1]}
-	if got := watchSignals(lone, []proto.Session{old}, now); len(got) != 1 || got[0].Kind != sigStalled {
+	if got := watchSignals(lone, []proto.Session{old}, now); len(got) != 1 || got[0].Kind != supervisequeue.SigStalled {
 		t.Fatalf("a lone offline agent: %+v", got)
 	}
 	failSupervisionIf(t, taskAgentsSettled(lone, []proto.Session{old}), "a lone offline agent settles")

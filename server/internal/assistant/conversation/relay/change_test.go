@@ -169,8 +169,7 @@ func TestPlace(t *testing.T) {
 func TestClear(t *testing.T) {
 	s := newSends(two())
 	counts, ctx := map[string]int{}, context.Background()
-	refs := NewRefCounts(s, &counts)
-	if s.sending["a"] = true; !s.out().Vacate(ctx, "a", refs, func(queue []note, sending bool) {
+	if s.sending["a"] = true; !s.out().vacate(ctx, "a", func(to string) { countUp(&counts, to) }, func(queue []note, sending bool) {
 		defer spoil(queue)
 		if ids(queue) != "one two" || !sending {
 			t.Errorf("saw %q, sending %v", ids(queue), sending)
@@ -185,7 +184,7 @@ func TestClear(t *testing.T) {
 		t.Fatal("moved though it was not ready")
 	}
 	s.fault = refused
-	if !s.out().Clear("a", func() bool { return true }, where, func() { refs.ReleaseLocked("a") }) || len(counts) != 0 || s.later != 1 {
+	if !s.out().Clear("a", func() bool { return true }, where, func() { countDown(counts, "a") }) || len(counts) != 0 || s.later != 1 {
 		t.Fatalf("held %v, %d saves later", counts, s.later)
 	}
 	s.want(t, "a:one(x) b:two(y) b:more() x=1", "a:one(x) a:two(y) x=1")

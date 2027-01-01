@@ -176,6 +176,9 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	if !caller.Allowed() && !taintedLowRisk && !(caller.CanAudit() && (runtimePatch || len(prepared) == 0 && displayChange(ix))) {
 		return denyGate(caller.Reason())
 	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
+	}
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
 	}
@@ -286,6 +289,9 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	taintedLowRisk := caller.AllowedForInternalLowRisk() && !caller.Allowed() && isLowRiskInternalInteraction(ix)
 	if !caller.Allowed() && !taintedLowRisk && !(caller.CanAudit() && displayChange(ix)) {
 		return denyGate(caller.Reason())
+	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
 	}
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
@@ -558,6 +564,9 @@ func EvaluateAgentCard(
 	if !caller.Allowed() && !taintedLowRisk {
 		return denyGate(caller.Reason())
 	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
+	}
 	if ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan {
 		return denyGate("not_agent_permission_or_plan")
 	}
@@ -647,11 +656,15 @@ func AutonomousCardResolutionForMode(kind, planMode string) proto.Resolution {
 // EvaluateTaskPlan decides whether task_plan may launch directly in any valid directory without a
 // directory or plan confirmation card under autonomous mode (including owner_step == "outward").
 //
-// Irreversible work, privacy-space cross-boundary confirmations and explicit RequireAcceptedAfter
-// prerequisites always wait for the owner.
+// Money, irreversible and unknown non-empty owner steps, privacy-space cross-boundary confirmations and
+// explicit RequireAcceptedAfter prerequisites always wait for the owner.
 func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep string, hasRequestGate bool) GateDecision {
-	if !caller.Allowed() && !(caller.CanAudit() && ownerStep == "") {
+	step := strings.ToLower(strings.TrimSpace(ownerStep))
+	if !caller.Allowed() && !(caller.CanAudit() && step == "") {
 		return denyGate(caller.Reason())
+	}
+	if denied, ok := caller.untrustedToolDenial(proto.Interaction{Kind: proto.IxPermission, ToolName: "task_plan"}); ok {
+		return denied
 	}
 	if confirmsOutbound {
 		return denyGate("privacy_outbound_confirmation_required")
@@ -659,9 +672,14 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 	if hasRequestGate {
 		return denyGate("request_prerequisite_gate_required")
 	}
-	step := strings.TrimSpace(ownerStep)
-	if step == "irreversible" {
+	switch step {
+	case "", "outward":
+	case "money":
+		return denyGate("money_plan_owner_start_required")
+	case "irreversible":
 		return denyGate("irreversible_plan_owner_start_required")
+	default:
+		return denyGate("unknown_owner_step_owner_start_required")
 	}
 	target := "task_plan"
 	if step != "" {

@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -68,7 +69,7 @@ type assistantState struct {
 
 // authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
 func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, bool, error) {
-	v, id, err := httpauth.PTCAsk(ctx, tok, h.listManagers, h.busConnOf, func(err error) bool { return errors.Is(err, errBusOffline) })
+	v, id, err := httpauth.PTCAsk(ctx, tok, h.lists().Managers, h.busConnOf, func(err error) bool { return errors.Is(err, errBusOffline) })
 	if v == nil {
 		return principal{}, false, err
 	}
@@ -82,7 +83,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(assistantwire.ReactionRoutes, pattern) {
 			api.HandleFunc(pattern, httpauth.ReactionHandler(func(r *http.Request) (string, bool) {
 				p := principalOf(r.Context())
-				return p.Role, userDeviceWrite(p)
+				return p.Role, p.facts().UserDeviceWrite()
 			}, h.scopedPublicSession, h.sessionOwner, h.forwardHTTP))
 			continue
 		}
@@ -100,7 +101,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			continue
 		case assistantwire.RouteCapabilityInspect, assistantwire.RouteWorkspaceReclaimSummary, assistantwire.RouteWorkspaceReclaimRun:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !h.requireStorageFullRole(w, r) {
+				if !httpauth.RequireStorageFullRole(w, requestRole(r)) {
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -150,7 +151,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !userDeviceWrite(principalOf(r.Context())) {
+				if !principalOf(r.Context()).facts().UserDeviceWrite() {
 					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
@@ -158,16 +159,16 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			})
 			continue
 		}
-		if pattern == todoRevisionRoute { // the pushed read's cheap validator, merged over every manager
-			api.HandleFunc(pattern, h.mergeTodoRevision)
+		if pattern == lists.TodoRevisionRoute { // the pushed read's cheap validator, merged over every manager
+			api.HandleFunc(pattern, h.lists().TodoRevision)
 			continue
 		}
 		if key, ok := mergedLists[pattern]; ok { // the todos: every manager's
-			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardHTTP) })
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.lists().Merge(w, r, key, h.forwardHTTP) })
 			continue
 		}
-		if pattern == todoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
-			api.HandleFunc(pattern, h.mergeTodoPlaces)
+		if pattern == lists.TodoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
+			api.HandleFunc(pattern, h.lists().TodoPlaces)
 			continue
 		}
 		if pattern == "POST /api/v1/assistant/conversations" {
@@ -193,7 +194,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		case strings.Contains(pattern, "/assistant/conversations/{id}"):
 			by = h.byConversation
 		case routeowner.TodoOwnerRoute(pattern):
-			by = h.byTodo
+			by = h.managerSelector().ByTodo
 		}
 		if kind := clientop.GroupKind(pattern); kind != "" {
 			api.HandleFunc(pattern, h.conversationGroupWrite(kind, by))
@@ -212,28 +213,13 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			}
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/unread-promote" {
-			next := relay
-			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
-				if restrictedAgentData(r) {
-					if m := h.localMachine(r.PathValue("mid")); m != nil {
-						if s, ok := m.session(r.PathValue("sid")); !ok || s.Archived {
-							writeErr(w, http.StatusNotFound, errDeleteUnknown)
-							return
-						}
-					}
-				}
-				next(w, r)
-			})
+			relay = h.privateSessions().Promote(relay)
 		}
 		if pattern == "GET /api/v1/machines/{mid}/launchers/{name}/start-options" {
 			next := relay
 			relay = h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
-				if h.isRevokedID(m.cfg.ID) {
-					writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
-					return
-				}
-				if h.machineUntrusted(m.cfg.ID) {
-					writeErrCode(w, http.StatusConflict, "machine_pending", errors.New("Confirm this computer before starting a session."))
+				if err := h.machineAccess().StartError(m.cfg.ID, errors.New("Confirm this computer before starting a session.")); err != nil {
+					writeErrCode(w, err.Status(), err.Code(), err.Unwrap())
 					return
 				}
 				next(w, r)
@@ -351,7 +337,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
-		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+		SessionsPageBytes: h.busMaxMessage(), SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
 		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
@@ -415,8 +401,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		case assistantwire.DeviceDevicesList:
 			list := []assistantwire.Device{}
 			others := []string{} // ids the hub knows that are not listed: untrusted for now, or absorbed by another entry
-			for _, m := range h.machinesNow() {
-				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.machineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
+			for _, m := range h.reg().MachinesNow() {
+				if h.machineAccess().Blocked(m.cfg.ID) || h.reg().MachineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
 					others = append(others, m.cfg.ID)
 					continue
 				}
@@ -434,16 +420,13 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
 					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID), BoundaryConstraints: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.BoundaryConstraints)})
 			}
-			d := &h.devices
-			d.mu.Lock()
-			for from := range d.absorbed {
+			for from := range h.reg().AbsorbedSnapshot() {
 				others = append(others, from)
 			}
-			d.mu.Unlock()
 			// complete: the list is every machine there is (from reported its own and the pending computers were
 			// read), so an id in neither it nor others was removed.
 			return json.Marshal(map[string]any{"devices": list, "phone_online": h.phoneClient() != nil,
-				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
+				"complete": h.devicesUpFor(from) && !h.trust.Unknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
 			cards, _ := h.reported.cards.Snapshot()
@@ -456,8 +439,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return json.Marshal(map[string]any{"interactions": list})
 		}
 	}
-	m := h.localMachine(p.Device)
-	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
+	m := h.reg().MachineByID(p.Device)
+	if m == nil || h.machineAccess().Blocked(m.cfg.ID) {
 		return nil, rpc.NotSent(noDevice(p.Device))
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move
@@ -468,7 +451,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 	}
 	switch p.Method {
 	case assistantwire.DeviceInteractionsList:
-		if h.machineOwner(m.cfg.ID) != from {
+		if h.reg().MachineOwner(m.cfg.ID) != from {
 			return nil, noDevice(p.Device)
 		}
 		list := []proto.Interaction{}
@@ -482,7 +465,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		return json.Marshal(map[string]any{"interactions": list})
 	case assistantwire.DeviceSessionsList:
 		list := h.decorated(m)
-		if h.machineOwner(m.cfg.ID) != from { // moved while it was read
+		if h.reg().MachineOwner(m.cfg.ID) != from { // moved while it was read
 			return nil, noDevice(p.Device)
 		}
 		return json.Marshal(map[string]any{"sessions": list, "muted": h.mutedSessions(m.cfg.ID, list)})
@@ -494,7 +477,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, err
 		}
 		s, ok := m.session(a.SessionID)
-		if h.machineOwner(m.cfg.ID) != from { // moved while it was read
+		if h.reg().MachineOwner(m.cfg.ID) != from { // moved while it was read
 			return nil, noDevice(p.Device)
 		}
 		if ok {
@@ -528,12 +511,15 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, rpc.NotSent(&rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"})
 		}
 	}
-	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
+	if isBackfillDeviceCall(p.Method, p.Backfill) {
 		release, err := h.acquireBackfillRead(ctx, m)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
+		ctx = devicewire.WithBackfillRead(ctx)
+	} else if isForegroundDeviceCallRead(p.Method, p.Params) {
+		defer h.enterForegroundRead(m)()
 	}
 	if devicewire.IsSessionStart(p.Method) {
 		m.mu.Lock()
@@ -565,7 +551,7 @@ func (l assistantLink) appCallFrom(ctx context.Context, from string, p assistant
 		MachineID string `json:"machine_id"`
 	}
 	_ = json.Unmarshal(p.Params, &named)
-	if named.MachineID != "" && h.machineOwner(named.MachineID) != from {
+	if named.MachineID != "" && h.reg().MachineOwner(named.MachineID) != from {
 		return nil, h.otherManagersMachine(named.MachineID, fmt.Sprintf("%s on machine %q: another manager's",
 			clip(p.Method, 64), clip(named.MachineID, 64)))
 	}
@@ -606,11 +592,11 @@ func (h *Hub) appTool(ctx context.Context, from, app string, params json.RawMess
 	var err error
 	switch app + " " + compat.Tool(a.Name) {
 	case assistantwire.AppSettings + " persona_settings":
-		m := h.localMachine(a.MachineID)
+		m := h.reg().MachineByID(a.MachineID)
 		if m == nil {
 			return nil, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, a.MachineID)
 		}
-		res, err = h.toolPersonaSettings(ctx, from, m, a.SessionID, a.Arguments, h.mcpWaitReporter(from, a.MachineID, callID))
+		res, err = h.selfSettings().Run(ctx, from, m.cfg.ID, a.SessionID, a.Arguments, h.mcpWaitReporter(from, a.MachineID, callID))
 	default:
 		return nil, fmt.Errorf("app %s has no tool %s", app, a.Name)
 	}
@@ -834,7 +820,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hello {
 	own := []string{}
 	for _, mid := range hello.Assistant.Machines {
-		if h.machineOwner(mid) == id {
+		if h.reg().MachineOwner(mid) == id {
 			own = append(own, mid)
 		}
 	}
@@ -842,7 +828,7 @@ func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hell
 	hello.Assistant.WorkMachines = nil
 	if !slices.Contains(own, hello.Assistant.MachineID) {
 		hello.Assistant.MachineID = ""
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			if slices.Contains(own, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
 				hello.Assistant.MachineID = m.cfg.ID
 				if m.cfg.Kind == "local" {

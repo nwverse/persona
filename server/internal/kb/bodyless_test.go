@@ -145,7 +145,7 @@ func TestObservedSinceRepeatedLinkAndBatch(t *testing.T) {
 	ingest := func(want ingestItemsResult) {
 		t.Helper()
 		got, err := e.IngestItems(ctx, chat.Connector, []kbwire.Item{doc})
-		if err != nil || got != want {
+		if err != nil || !sameItemWriteAck(got, want) {
 			t.Fatalf("ingest = %+v, %v, want %+v", got, err, want)
 		}
 	}

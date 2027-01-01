@@ -46,7 +46,11 @@ build)
     mkdir -p "$stage"
     targets=()
     for p in "${programs[@]}"; do targets+=("./cmd/$p"); done
-    (cd server && GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -tags "$tags" -trimpath -ldflags "${LDFLAGS:?}" \
+    build_procs_args=()
+    if [ -n "${PERSONA_CORE_BUILD_PROCS:-}" ]; then
+      build_procs_args=(-p "$PERSONA_CORE_BUILD_PROCS")
+    fi
+    (cd server && GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build ${build_procs_args[@]+"${build_procs_args[@]}"} -tags "$tags" -trimpath -ldflags "${LDFLAGS:?}" \
       -o "$stage/" "${targets[@]}")
     for p in "${programs[@]}"; do
       mv "$stage/$p$ext" "$out/bin/$p-$os-$arch$ext"

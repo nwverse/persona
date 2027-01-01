@@ -15,9 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Validate the packaged Manager and Node together against the host policy.
+// Validate the standalone packaged Manager and Node manifest against the host policy.
 func TestIMessageDarwinNodeManifest(t *testing.T) {
-	raw, err := os.ReadFile("../../extensions/imessage/manifest.json")
+	raw, err := os.ReadFile("../../../extensions/imessage/persona-extension.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,11 +30,11 @@ func TestIMessageDarwinNodeManifest(t *testing.T) {
 		t.Fatal("reader does not meet the single-Mac handoff policy")
 	}
 	n := m.NodeProgram()
-	if n.KeepRunning != extension.KeepLease || len(n.Env) != 0 || len(n.Args) != 0 {
+	if n.KeepRunning != extension.KeepLease || len(n.Env) != 0 || !slices.Equal(n.Args, []string{"node"}) {
 		t.Fatalf("unexpected reader launch settings: %+v", n)
 	}
 	for _, platform := range []string{"darwin-arm64", "darwin-amd64"} {
-		if cmd, ok := n.Command.For(platform); !ok || cmd != "node/imessage-node-"+platform {
+		if cmd, ok := n.Command.For(platform); !ok || cmd != "bin/imessage-"+platform {
 			t.Fatalf("%s command = %q", platform, cmd)
 		}
 	}

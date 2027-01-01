@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -40,7 +41,6 @@ func approvalRetryManager(t *testing.T, f *fakeHub, d *fleetDevs, st *fleetMem) 
 		mu.Unlock()
 		logf(format, args...)
 	}})
-	s.approvals.RetryDelay = 20 * time.Millisecond
 	run, end := context.WithCancel(context.Background())
 	s.running.Store(&run)
 	t.Cleanup(end)
@@ -56,57 +56,57 @@ func approvalRetryManager(t *testing.T, f *fakeHub, d *fleetDevs, st *fleetMem) 
 // the run ended it does nothing, and the next manager delivers the result from the durable journal, once.
 func TestApprovalResultRetryEndsWithItsRun(t *testing.T) {
 	t.Run("within the run the retry delivers", func(t *testing.T) {
-		d := newFleetDevs()
-		d.add("mac", "Mac")
-		a, _, _ := approvalRetryManager(t, newFakeHub(), d, newFleetMem())
-		id := "ix_retry_live_run"
-		putApprovalJournal(t, a, approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1",
-			Result: "Approval " + id + " is denied and is no longer pending.", UpdatedAt: time.Now().UTC()})
-		a.s.approvals.DeliverResults(journalPort(a.s)) // s1 is not listed: a transient failure arms the retry
-		preparedTestConversation(a)
-		waitApprovalResult(t, a, id)
-		waitFor(t, "the delivered result to leave the journal", func() bool { return len(storedApprovalJournal(t, a)) == 0 })
+		synctest.Test(t, func(t *testing.T) {
+			d := newFleetDevs()
+			d.add("mac", "Mac")
+			a, _, _ := approvalRetryManager(t, newFakeHub(), d, newFleetMem())
+			id := "ix_retry_live_run"
+			putApprovalJournal(t, a, approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1",
+				Result: "Approval " + id + " is denied and is no longer pending.", UpdatedAt: time.Now().UTC()})
+			a.s.approvals.DeliverResults(journalPort(a.s)) // s1 is not listed: a transient failure arms the retry
+			preparedTestConversation(a)
+			elapse(time.Minute)
+			waitApprovalResult(t, a, id)
+			waitFor(t, "the delivered result to leave the journal", func() bool { return len(storedApprovalJournal(t, a)) == 0 })
+		})
 	})
 
 	t.Run("after the run the next manager delivers it once", func(t *testing.T) {
-		st := newFleetMem()
-		dA := newFleetDevs()
-		dA.add("mac", "Mac")
-		a, endA, loggedA := approvalRetryManager(t, newFakeHub(), dA, st)
-		id := "ix_retry_run_ended"
-		putApprovalJournal(t, a, approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1",
-			Result: "Approval " + id + " is denied and is no longer pending.", UpdatedAt: time.Now().UTC()})
-		a.s.approvals.DeliverResults(journalPort(a.s)) // s1 is not listed: a transient failure arms the retry
-		endA()
-		// The conversation is listed again, on the stopped manager's hub too: a retry that outlived its run would
-		// deliver through it, beside the next manager.
-		preparedTestConversation(a)
-		waitFor(t, "the stopped manager's retry to end with its run", func() bool { return loggedA("retry skipped, the manager's run ended") })
-		if got := approvalResultSends(a.f, id); got != 0 {
-			t.Fatalf("the stopped manager delivered %d results after its run ended", got)
-		}
-		a.s.approvals.Mu.Lock()
-		rearmed := a.s.approvals.Retry
-		a.s.approvals.Mu.Unlock()
-		if rearmed {
-			t.Fatal("the stopped manager armed another retry")
-		}
-		if got := storedApprovalJournal(t, a); len(got) != 1 || got[0].ID != id || got[0].Result == "" {
-			t.Fatalf("the undelivered result left the durable journal: %+v", got)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			st := newFleetMem()
+			dA := newFleetDevs()
+			dA.add("mac", "Mac")
+			a, endA, loggedA := approvalRetryManager(t, newFakeHub(), dA, st)
+			id := "ix_retry_run_ended"
+			putApprovalJournal(t, a, approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1",
+				Result: "Approval " + id + " is denied and is no longer pending.", UpdatedAt: time.Now().UTC()})
+			a.s.approvals.DeliverResults(journalPort(a.s)) // s1 is not listed: a transient failure arms the retry
+			endA()
+			// The conversation is listed again, on the stopped manager's hub too: a retry that outlived its run would
+			// deliver through it, beside the next manager.
+			preparedTestConversation(a)
+			elapse(time.Minute)
+			waitFor(t, "the stopped manager's retry to end with its run", func() bool { return loggedA("retry skipped, the manager's run ended") })
+			if got := approvalResultSends(a.f, id); got != 0 {
+				t.Fatalf("the stopped manager delivered %d results after its run ended", got)
+			}
+			if got := storedApprovalJournal(t, a); len(got) != 1 || got[0].ID != id || got[0].Result == "" {
+				t.Fatalf("the undelivered result left the durable journal: %+v", got)
+			}
 
-		dB := newFleetDevs()
-		dB.add("mac", "Mac")
-		b, _, _ := approvalRetryManager(t, newFakeHub(), dB, st)
-		preparedTestConversation(b)
-		b.s.approvals.Recover(journalPort(b.s), context.Background()) // what the next manager's Run does first
-		waitApprovalResult(t, b, id)                                  // fails on a second delivery
-		waitFor(t, "the delivered result to leave the journal", func() bool { return len(storedApprovalJournal(t, b)) == 0 })
-		if got := approvalResultSends(b.f, id); got != 1 {
-			t.Fatalf("the next manager delivered %d results, want 1", got)
-		}
-		if got := approvalResultSends(a.f, id); got != 0 {
-			t.Fatalf("the stopped manager delivered %d results", got)
-		}
+			dB := newFleetDevs()
+			dB.add("mac", "Mac")
+			b, _, _ := approvalRetryManager(t, newFakeHub(), dB, st)
+			preparedTestConversation(b)
+			b.s.approvals.RecoverManager(journalPort(b.s), taskFailTimeout) // what the next manager's Run does first
+			waitApprovalResult(t, b, id)                                    // fails on a second delivery
+			waitFor(t, "the delivered result to leave the journal", func() bool { return len(storedApprovalJournal(t, b)) == 0 })
+			if got := approvalResultSends(b.f, id); got != 1 {
+				t.Fatalf("the next manager delivered %d results, want 1", got)
+			}
+			if got := approvalResultSends(a.f, id); got != 0 {
+				t.Fatalf("the stopped manager delivered %d results", got)
+			}
+		})
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -47,7 +48,7 @@ func doneReportOf(v *Supervision, since time.Time) (string, string) {
 	if n := len(v.Reviews); n > 0 {
 		lastReview = v.Reviews[n-1].At
 	}
-	return deliveryverify.DoneReportContext(v.Progress.Kind == upReportDone, v.Progress.Text, v.Progress.Detail, v.Progress.Evidence, v.Progress.At, since, lastReview)
+	return deliveryverify.DoneReportContext(v.Progress.Kind == supervisequeue.UpReportDone, v.Progress.Text, v.Progress.Detail, v.Progress.Evidence, v.Progress.At, since, lastReview)
 }
 
 func verifyDeliveryForTodo(ctx context.Context, s *Service, t Todo, primary string, current, previous []string, freshGate bool) *assistantwire.DeliveryVerification {

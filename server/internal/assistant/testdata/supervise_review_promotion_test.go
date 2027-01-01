@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
@@ -17,7 +18,7 @@ import (
 
 func startPromotionHeldSupervision(t testing.TB, s *Service, f *fakeHub, machine, session string) proto.Item {
 	t.Helper()
-	msg := relayMsg{Tool: superviseTool, Text: "Check the example task.", At: time.Now()}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "Check the example task.", At: time.Now()}
 	_, _, err := s.sendRelay(t.Context(), machine, session, msg)
 	requireSupervisionOK(t, err)
 	f.mu.Lock()

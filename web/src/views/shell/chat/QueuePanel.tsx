@@ -34,6 +34,7 @@ import { matchesQueuedEntry, useQueueEntries, type QueueCandidate, type QueueEnt
 import { ownQueuedSlice } from "../../chat/queue-handoff";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
 import { readQueueSession, sendQueuedNow } from "../../chat/queue-send-now";
+import { isAccountRestrictedSession, startRelayDeliverFlight, useRelayDeliverInFlight } from "../../chat/relay-deliver-flight";
 import { previewExcerpt, QuotePreview } from "../../chat/QuotePreview";
 import "./QueuePanel.css";
 
@@ -98,6 +99,8 @@ export interface QueuePanelProps {
   onOpenBackgroundTask?: (task: BackgroundTask) => void;
   /** Controlled clipboard copy handler for background task commands. */
   onCopyCommand?: (command: string) => void | Promise<void>;
+  /** Whether the active conversation is blocked by an account restriction (including trailing transcript errors). */
+  accountRestricted?: boolean;
 }
 
 /** cindy's: four rows or fewer show in full; past that the first three and "N more". */
@@ -212,6 +215,7 @@ function QueuePanelBody({
   stoppingWait,
   onOpenBackgroundTask,
   onCopyCommand,
+  accountRestricted: accountRestrictedProp,
   sessionGen,
 }: QueuePanelProps & { sessionGen: RefObject<number> }) {
   const canEdit = allowEdit && !session.capabilities?.queue_unverified;
@@ -322,6 +326,7 @@ function QueuePanelBody({
     controlledOffline ? neverOffline : offlineNow,
   );
   const isOffline = offline ?? storeOffline;
+  const resumeInFlight = useRelayDeliverInFlight(session.session_id, "resume");
   const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && !isEchoedRow(row) && !isOffline && (
     row.i >= 0 || row.queued === true || session.agent === "codex"
   );
@@ -881,27 +886,36 @@ function QueuePanelBody({
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
   const compacting = session.compaction?.state === "running";
+  const updatesPaused = Boolean(session.updates_paused);
+  const accountRestricted = Boolean(accountRestrictedProp || isAccountRestrictedSession(session));
   const showRelayTiming = !compacting && !mixedRelays;
   const relaySummaryKey = allQuiet ? "chat-queuepanel.relayed_summary_quiet" : "chat-queuepanel.relayed_summary";
-  const deliverRelays = () => void run(DELIVER_RELAYS, async (ctx) => {
-    const isCurrent = () => ctx.isSameSession() && (isChatActive?.() ?? mounted.current);
-    try {
-      const { queued_count: count } = await api<{ queued_count: number }>(
-        `/assistant/conversations/${enc(session.session_id)}/relays/deliver`,
-        { method: "POST", isAuthContextCurrent: isCurrent },
-      );
-      if (!Number.isInteger(count) || count < 0) throw new Error("Invalid relay delivery count");
-      // Admission isn't delivery. Keep the rows until the hub projects the updated queue.
-      if (isCurrent()) {
-        ctx.notifyIfSameSession(count > 0
-          ? t("chat-queuepanel.delivery_queued", { count })
-          : t("chat-queuepanel.delivery_empty"), "ok");
+  const deliverRelays = () => {
+    if (updatesPaused || accountRestricted || resumeInFlight) return;
+    void run(DELIVER_RELAYS, async (ctx) => {
+      const releaseFlight = startRelayDeliverFlight(session.session_id, "queue");
+      if (!releaseFlight) return;
+      const isCurrent = () => ctx.isSameSession() && (isChatActive?.() ?? mounted.current);
+      try {
+        const { queued_count: count } = await api<{ queued_count: number }>(
+          `/assistant/conversations/${enc(session.session_id)}/relays/deliver`,
+          { method: "POST", isAuthContextCurrent: isCurrent },
+        );
+        if (!Number.isInteger(count) || count < 0) throw new Error("Invalid relay delivery count");
+        // Admission isn't delivery. Keep the rows until the hub projects the updated queue.
+        if (isCurrent()) {
+          ctx.notifyIfSameSession(count > 0
+            ? t("chat-queuepanel.delivery_queued", { count })
+            : t("chat-queuepanel.delivery_empty"), "ok");
+        }
+      } catch {
+        if (isCurrent()) ctx.notifyIfSameSession(t("chat-queuepanel.delivery_failed"), "error");
+        return false;
+      } finally {
+        releaseFlight();
       }
-    } catch {
-      if (isCurrent()) ctx.notifyIfSameSession(t("chat-queuepanel.delivery_failed"), "error");
-      return false;
-    }
-  });
+    });
+  };
   const relayedLine = relayedRows.length > 0 && (
     <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <div className="flex min-w-0 items-center">
@@ -923,15 +937,15 @@ function QueuePanelBody({
           </span>
           <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
         </button>
-        {deliverableCount > 0 && canEdit && !compacting && (
+        {deliverableCount > 0 && canEdit && !compacting && !updatesPaused && !accountRestricted && (
           <ResolveOffline offline={offline}>
             {(isOffline) => !isOffline && (
               <Button
                 data-queue-deliver-now
                 className="touch-hit"
                 tone={allQuiet ? "quiet" : undefined}
-                disabled={locked}
-                busy={busy === DELIVER_RELAYS}
+                disabled={locked || resumeInFlight}
+                busy={busy === DELIVER_RELAYS || resumeInFlight}
                 onClick={deliverRelays}
               >
                 {t("chat-queuepanel.deliver_now")}

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
@@ -276,7 +277,7 @@ func TestMainAutoCompactBusyAndActiveGuards(t *testing.T) {
 		{"usage limit error", func(_ *Service, s *proto.Session) { s.TurnErrorKind = proto.TurnErrorUsageLimit }},
 		{"terminal pane session", func(_ *Service, s *proto.Session) { s.PaneID = "pane-1" }},
 		{"queued hub relay", func(svc *Service, _ *proto.Session) {
-			svc.queueRelay(mainID, relayMsg{From: "conv2", Tool: "conversation_send", Text: "waiting", At: time.Now().UTC()})
+			svc.queueRelay(mainID, relay.Message{From: "conv2", Tool: "conversation_send", Text: "waiting", At: time.Now().UTC()})
 		}},
 		{"recent user input after turn end", func(svc *Service, _ *proto.Session) {
 			svc.noteMainAutoCompactTurnEnded(ctx, "server", mainID)
@@ -569,7 +570,7 @@ func TestMainAutoCompactTurnEndDefaultOffPreservesExistingBehavior(t *testing.T)
 	}
 
 	// Default off: queued supervision blocks post-turn compaction and drains directly without compacting.
-	s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "pending supervise", At: time.Now().UTC()})
+	s.queueRelay(mainID, relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "pending supervise", At: time.Now().UTC()})
 	s.mainAutoCompactTurnSettled(ctx, "server", mainID)
 	if compacts.Load() != 0 {
 		t.Fatalf("default-off compacted while supervision relay was queued: %d", compacts.Load())
@@ -581,7 +582,7 @@ func TestMainAutoCompactTurnEndDefaultOffPreservesExistingBehavior(t *testing.T)
 	}
 
 	// Direct supervision relay also sends directly when switch is off.
-	direct := relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "direct supervise", At: time.Now().UTC()}
+	direct := relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "direct supervise", At: time.Now().UTC()}
 	if err := s.tryDirectRelay(ctx, "server", mainID, &direct); err != nil {
 		t.Fatalf("default-off tryDirectRelay failed: %v", err)
 	}
@@ -662,7 +663,7 @@ func TestMainAutoCompactTurnEndPreemptsQueuedSupervisionAndDrainsAfterDone(t *te
 	overRow := workingRow
 	overRow.Status, overRow.Rev, overRow.ContextTokens = proto.StatusDone, 20, 70_000
 	f.setSessions("server", overRow)
-	s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "supervise after compact", At: time.Now().UTC()})
+	s.queueRelay(mainID, relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "supervise after compact", At: time.Now().UTC()})
 
 	s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{overRow}})
 	waitFor(t, "pre-relay compaction started", func() bool {
@@ -670,13 +671,11 @@ func TestMainAutoCompactTurnEndPreemptsQueuedSupervisionAndDrainsAfterDone(t *te
 		return len(got) == 1 && got[0] == "compact"
 	})
 	waitFor(t, "drain goroutine finished deferring", func() bool { return drainFinished(s, mainID) })
-	if s.queuedFor(mainID) != 1 {
-		t.Fatalf("queued relays during compaction = %d, want 1", s.queuedFor(mainID))
+	if s.relays.QueueCount(mainID) != 1 {
+		t.Fatalf("queued relays during compaction = %d, want 1", s.relays.QueueCount(mainID))
 	}
-	s.relays.mu.Lock()
 	isStuck := len(relayFacts(s).MsgFail[mainID]) != 0
 	_, hasFailed := relayFacts(s).Failed[mainID]
-	s.relays.mu.Unlock()
 	if isStuck || hasFailed {
 		t.Fatalf("compaction-deferred relay must not record stuck=%v or failedAt=%v", isStuck, hasFailed)
 	}
@@ -703,7 +702,7 @@ func TestMainAutoCompactTurnEndPreemptsQueuedSupervisionAndDrainsAfterDone(t *te
 		got := events()
 		return len(got) == 2 && got[0] == "compact" && got[1] == "send"
 	})
-	waitFor(t, "queue empty after supervision delivered", func() bool { return s.queuedFor(mainID) == 0 })
+	waitFor(t, "queue empty after supervision delivered", func() bool { return s.relays.QueueCount(mainID) == 0 })
 }
 
 func TestMainAutoCompactTurnEndPreemptsDirectSupervisionAndSparesNonPreemptible(t *testing.T) {
@@ -733,18 +732,18 @@ func TestMainAutoCompactTurnEndPreemptsDirectSupervisionAndSparesNonPreemptible(
 
 	nonPreemptible := []struct {
 		name    string
-		msg     relayMsg
+		msg     relay.Message
 		wantErr error
 	}{
-		{"ask_answer", relayMsg{From: "card1", FromTitle: "Owner", Tool: askAnswerTool, Text: "yes", At: time.Now().UTC()}, nil},
-		{"owner_flag", relayMsg{From: "card2", FromTitle: "Owner", Tool: noticeTool, Owner: true, Text: "owner action", At: time.Now().UTC()}, nil},
-		{"interject", relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Interject: true, Text: "decision reply", At: time.Now().UTC()}, nil},
-		{"continuation", relayMsg{From: "approval", FromTitle: "Approval", Tool: noticeTool, Continuation: true, Text: "continue", At: time.Now().UTC()}, nil},
-		{"standalone_permission", relayMsg{From: "perm", FromTitle: "Perm", Tool: "agent_permission", Card: "ix-1", Text: "approve?", At: time.Now().UTC()}, errStandalonePermissionStale},
-		{"already_tried", relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, TriedAt: time.Now().UTC(), Text: "retried", At: time.Now().UTC()}, nil},
-		{"in_doubt", relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, DoubtedAt: time.Now().UTC(), Text: "doubted", At: time.Now().UTC()}, nil},
-		{"direct_conversation_send", relayMsg{From: "conv-other", FromTitle: "Other", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()}, nil},
-		{"direct_conversation_new", relayMsg{From: "conv-other", FromTitle: "Other", Tool: "conversation_new", Text: "spawned", At: time.Now().UTC()}, nil},
+		{"ask_answer", relay.Message{From: "card1", FromTitle: "Owner", Tool: relay.AskAnswerTool, Text: "yes", At: time.Now().UTC()}, nil},
+		{"owner_flag", relay.Message{From: "card2", FromTitle: "Owner", Tool: relay.NoticeTool, Owner: true, Text: "owner action", At: time.Now().UTC()}, nil},
+		{"interject", relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Interject: true, Text: "decision reply", At: time.Now().UTC()}, nil},
+		{"continuation", relay.Message{From: "approval", FromTitle: "Approval", Tool: relay.NoticeTool, Continuation: true, Text: "continue", At: time.Now().UTC()}, nil},
+		{"standalone_permission", relay.Message{From: "perm", FromTitle: "Perm", Tool: "agent_permission", Card: "ix-1", Text: "approve?", At: time.Now().UTC()}, errStandalonePermissionStale},
+		{"already_tried", relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, TriedAt: time.Now().UTC(), Text: "retried", At: time.Now().UTC()}, nil},
+		{"in_doubt", relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, DoubtedAt: time.Now().UTC(), Text: "doubted", At: time.Now().UTC()}, nil},
+		{"direct_conversation_send", relay.Message{From: "conv-other", FromTitle: "Other", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()}, nil},
+		{"direct_conversation_new", relay.Message{From: "conv-other", FromTitle: "Other", Tool: "conversation_new", Text: "spawned", At: time.Now().UTC()}, nil},
 	}
 	var wantSends int32
 	for _, tc := range nonPreemptible {
@@ -767,7 +766,7 @@ func TestMainAutoCompactTurnEndPreemptsDirectSupervisionAndSparesNonPreemptible(
 	advance(maincompact.DefaultInputQuiet + time.Second)
 
 	// Direct supervision and routine notice wakes are preempted with CodeConversationCompacting.
-	sup := relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "direct supervise wake", At: time.Now().UTC()}
+	sup := relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "direct supervise wake", At: time.Now().UTC()}
 	var re *rpc.Error
 	if err := s.tryDirectRelay(ctx, "server", mainID, &sup); !errors.As(err, &re) || re.Code != assistantwire.CodeConversationCompacting {
 		t.Fatalf("direct supervision err = %v, want rpc.Error{%s}", err, assistantwire.CodeConversationCompacting)
@@ -789,22 +788,22 @@ func TestMainAutoCompactTurnEndPreemptsDirectSupervisionAndSparesNonPreemptible(
 	}
 
 	finishCompact(31, 35, 80_000)
-	notice := relayMsg{From: "todo-1", FromTitle: "Task", Tool: noticeTool, State: "done", Text: "routine notice", At: time.Now().UTC()}
+	notice := relay.Message{From: "todo-1", FromTitle: "Task", Tool: relay.NoticeTool, State: "done", Text: "routine notice", At: time.Now().UTC()}
 	if err := s.tryDirectRelay(ctx, "server", mainID, &notice); !errors.As(err, &re) || re.Code != assistantwire.CodeConversationCompacting || compacts.Load() != 2 {
 		t.Fatalf("direct routine notice err=%v compacts=%d", err, compacts.Load())
 	}
 
 	// Post-turn settled skips when a non-preemptible relay is queued, and proceeds when only preemptible relays wait.
 	finishCompact(36, 40, 82_000)
-	s.queueRelay(mainID, relayMsg{From: "card-q", FromTitle: "Owner", Tool: askAnswerTool, Owner: true, Text: "answer", At: time.Now().UTC()})
+	s.queueRelay(mainID, relay.Message{From: "card-q", FromTitle: "Owner", Tool: relay.AskAnswerTool, Owner: true, Text: "answer", At: time.Now().UTC()})
 	s.mainAutoCompactTurnSettled(ctx, "server", mainID)
 	if compacts.Load() != 2 {
 		t.Fatalf("post-turn settled compacted with queued ask_answer relay: %d", compacts.Load())
 	}
-	s.relays.mu.Lock()
-	delete(s.relays.st.Queue, mainID)
-	s.relays.mu.Unlock()
-	s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "queued routine", At: time.Now().UTC()})
+	editRelay(t, s, func(rs *savedRelay) {
+		delete(rs.Queue, mainID)
+	})
+	s.queueRelay(mainID, relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "queued routine", At: time.Now().UTC()})
 	s.mainAutoCompactTurnSettled(ctx, "server", mainID)
 	if compacts.Load() != 3 {
 		t.Fatalf("post-turn settled did not compact with only preemptible relay queued: %d", compacts.Load())
@@ -829,7 +828,7 @@ func TestMainAutoCompactTurnEndFailOpenAndFastCompletionRace(t *testing.T) {
 			Status: proto.StatusDone, Rev: 40, ContextTokens: 70_000, ContextWindow: 1_048_576,
 		}
 		f.setSessions("server", row)
-		s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "must still deliver", At: time.Now().UTC()})
+		s.queueRelay(mainID, relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "must still deliver", At: time.Now().UTC()})
 		s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{row}})
 		waitFor(t, "supervision delivered after compaction error", func() bool { return sends.Load() == 1 })
 		if compacts.Load() != 1 {
@@ -864,7 +863,7 @@ func TestMainAutoCompactTurnEndFailOpenAndFastCompletionRace(t *testing.T) {
 			s.mainAutoCompactSessions(ctx, "server", []proto.Session{doneRow})
 		})
 		events, _, _ := wireCompactAndSendRecorder(f, nil)
-		s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "fast complete supervise", At: time.Now().UTC()})
+		s.queueRelay(mainID, relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "fast complete supervise", At: time.Now().UTC()})
 		s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{overRow}})
 		waitFor(t, "supervision sent immediately after fast compaction", func() bool {
 			got := events()
@@ -899,7 +898,7 @@ func TestMainAutoCompactTurnEndFailOpenAndFastCompletionRace(t *testing.T) {
 			SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
 			Status: proto.StatusDone, Rev: 60, ContextTokens: 80_000, ContextWindow: 1_048_576,
 		})
-		msg := relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "wake", At: now}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "Supervision", Tool: relay.SuperviseTool, Text: "wake", At: now}
 		done1 := make(chan bool, 1)
 		go func() {
 			_, hold, tracked := s.maybeCompactMainBeforeRelay(ctx, "server", mainID, msg, true)

@@ -35,13 +35,12 @@ HEAVY_SUITE_SECONDS = {
     "scripts/ci/test_changed_ratchets.py": 184,
     "scripts/ci/test_merge_verify.py": 141,
     "scripts/ci/test_web_host_guard.py": 129,
-    "scripts/ci/test_affected_drift.py": 125,
+    "scripts/operations/test_autorelease.py": 124,
     "scripts/test/test_external_service_refs.py": 116,
     "scripts/test/test_merge_pr_sh.py": 109,
     "scripts/test/test_persona_install.py": 108,
+    "scripts/test/test_new_component.py": 105,
     "scripts/test/test_apple_readiness_results.py": 94,
-    "scripts/ci/test_sleep_ratchet.py": 92,
-    "scripts/test/test_compatibility_identifiers.py": 91,
     "scripts/test/test_go_test_partitioned.py": 89,
     "scripts/test/test_check_fast_inputs.py": 85,
     "scripts/deploy/test_deploy_hardening.py": 85,
@@ -49,9 +48,16 @@ HEAVY_SUITE_SECONDS = {
     "scripts/ci/test_ci.py": 83,
     "scripts/test/test_deployment_rolling_compat.py": 80,
     "scripts/test/test_apple_readiness.py": 72,
-    "scripts/test/test_new_component.py": 70,
     "scripts/test/test_apple_module_refs.py": 70,
+    "scripts/ci/test_affected_drift.py": 45,
 }
+
+# Suites whose cost is dominated by a single class's setUpClass() (e.g. DriftTests in test_affected_drift.py
+# plans ~1,300 check-fast probes once per process). Splitting their methods across multiple processes would repeat
+# setUpClass() N times in parallel and multiply CPU/wall time instead of reducing it; keep them single-process.
+NO_METHOD_SPLIT_SUITES = frozenset({
+    "scripts/ci/test_affected_drift.py",
+})
 
 
 def suite_weight(path):
@@ -114,6 +120,8 @@ def split_suite_targets(suite, parts=SPLIT_PARTS):
         rel = suite.relative_to(ROOT).as_posix()
     except ValueError:
         rel = str(suite)
+    if rel in NO_METHOD_SPLIT_SUITES:
+        return None
     try:
         if suite.stat().st_size < SPLIT_MIN_BYTES and rel not in HEAVY_SUITE_SECONDS:
             return None

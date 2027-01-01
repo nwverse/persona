@@ -1,6 +1,7 @@
-Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work. task-plan.md Speed:standard/fast/ultrafast.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply{{template "shared/mcp_language" .}}
+wait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;
+No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -23,7 +24,6 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
       "type": "array",
       "minItems": 1,
       "maxItems": 8,
-      "description": "{{if eq .Lang "ja"}}日本語でタイトル（20文字未満）、ディレクトリとモデルの理由、読み取り専用なら目標も記入。{{else}}{{if eq .Lang "en"}}en{{else}}zh{{end}} title≤19,why(dir/model),goal(readonly){{end}}",
       "items": {
         "type": "object",
         "required": [
@@ -35,6 +35,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
           "why"
         ],
         "properties": {
+          "review_scope": {"type":"string","enum":["external_or_untracked"]},
           "task_type": {
             "type": "string",
             "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"]
@@ -47,9 +48,10 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
             "description": "{{if eq .Lang "en"}}Match the role's `brief` granularity; see persona-work task-plan.{{else if eq .Lang "ja"}}ロールの `brief` 粒度に合わせる（詳細は task-plan）。{{else}}按角色 `brief` 粒度写，细则见 task-plan。{{end}}"{{end}}
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
+          "project_memory_mode": {"type": "string", "enum": ["index", "full", "none"]},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; no project/direction memory in prompt"
+            "description": "default false;no project/direction memory prompt"
           },
 {{if .ExecutionPools}}          "pool": {
             "type": "string",
@@ -95,7 +97,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
           },
           "runtime": {"type": "string"},
 {{if not .CollaborationRoles}}          "channel": {"type": "string"},
-{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit;narrow:permission=acceptEdits"},
+{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit;permission=acceptEdits"},
 {{if not .CollaborationRoles}}          "launcher": {
             "type": "string"
           },
@@ -159,11 +161,12 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Advice. See boundary_constraints{{end}}"
+            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Advisory{{end}}"
           },
           "boundary_constraints": {
             "type": "object",
             "additionalProperties": false,
+            "description": "untrusted/restricted/readonly;no auto Full access",
             "properties": {
               "no_file_writes": {"type": "boolean"},
               "no_git_push_merge": {"type": "boolean"},
@@ -184,19 +187,11 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
             "type": "array",
             "items": {
               "type": "object",
-              "required": [
-                "todo_id",
-                "reason"
-              ],
+              "required": ["todo_id", "reason"],
               "additionalProperties": false,
               "properties": {
-                "todo_id": {
-                  "type": "string"
-                },
-                "reason": {
-                  "type": "string",
-                  "minLength": 1
-                }
+                "todo_id": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1}
               }
             }
           },
@@ -231,8 +226,8 @@ wait_seconds observes only one immediate task dispatch inline ≤50s:completed(t
             "type": "string"
           },
           "tier": {
-            "type": "string",
-            "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset;speed wins{{end}}"
+            "type": "string"{{if .CollaborationRoles}},
+            "description": "Worker collaboration role handle. Omit to use the default role."{{end}}
           },
           "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
           "effort": {

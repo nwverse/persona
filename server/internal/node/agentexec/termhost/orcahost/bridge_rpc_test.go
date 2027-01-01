@@ -20,8 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// rpcBridgeLocal extends bookBridgeLocal with Bash tool summary extraction and StartID validation, matching the
-// production bridge local adapter without needing *Node.
+// rpcBridgeLocal extends bookBridgeLocal to store published BotHomes on the rpcBridge harness.
 type rpcBridgeLocal struct {
 	bookBridgeLocal
 	h *rpcBridge
@@ -29,20 +28,21 @@ type rpcBridgeLocal struct {
 
 func (l *rpcBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) { l.h.homes.Store(homes) }
 
-func (l *rpcBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
-	if name == "Bash" {
-		var p struct {
-			Command string `json:"command"`
-		}
-		if json.Unmarshal(input, &p) == nil && p.Command != "" {
-			return p.Command
-		}
-	}
-	return ""
-}
-
 func (l *rpcBridgeLocal) StartID(requested string) string {
 	return orca.StartID(requested, func() string { return "generatedstartid" })
+}
+
+func (l *rpcBridgeLocal) deps() orcahost.BridgeDeps {
+	return orcahost.WithImagesForTest(
+		orcahost.NewBridgeDeps(l, l, func(img *proto.Image, _ int) (*proto.Image, error) { return img, nil }),
+		func([]proto.Image) ([]string, error) { return nil, nil },
+		func(paths []string) (out []proto.Image) {
+			for _, p := range paths {
+				out = append(out, proto.Image{Mime: "image/png", Data: p})
+			}
+			return out
+		},
+	)
 }
 
 // rpcBridge runs orcahost.NewBridge over an in-memory net.Pipe directly against a fake Orca, recording every session
@@ -72,7 +72,7 @@ func (h *rpcBridge) folded() []proto.Session {
 func (h *rpcBridge) foldedLocked() []proto.Session {
 	list := make([]proto.Session, 0, len(h.rows))
 	for _, row := range h.rows {
-		s := proto.Session{SessionID: string(row.SessionID), Title: row.Title, Cwd: row.Cwd, Status: row.Status, Host: proto.EngineOrca, UpdatedAt: row.UpdatedAt}
+		s := proto.Session{SessionID: string(row.SessionID), Title: row.Title, Cwd: row.Cwd, Status: string(row.Status), Host: proto.EngineOrca, UpdatedAt: row.UpdatedAt}
 		if row.Bot != nil {
 			s.SetBot(&proto.BotRef{ID: proto.BotID(row.Bot.ID), Name: row.Bot.Name, Home: row.Bot.Home, Untitled: row.Bot.Untitled})
 		}
@@ -176,7 +176,7 @@ func startRPCBridge(t *testing.T, client *orcart.Client, bookPath string, poll, 
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- h.peer.Serve(ctx, nodeEnd) }()
 	local := &rpcBridgeLocal{bookBridgeLocal: bookBridgeLocal{book: orca.OpenBook(bookPath)}, h: h}
-	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
+	bridge := orcahost.NewBridge(client, bridgeEnd, local.deps(), t.Logf)
 	h.bridge, h.local = bridge, local
 	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", poll, tabs, bots) }()
 	t.Cleanup(func() {

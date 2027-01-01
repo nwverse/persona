@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -116,7 +117,7 @@ func TestLongPrerequisiteQueueNoticeUsesOneEpisodeKey(t *testing.T) {
 	defer b.mu.Unlock()
 	var keys []string
 	for _, signal := range b.pending {
-		if signal.Todo == todo.ID && signal.Kind == sigAdmissionWait {
+		if signal.Todo == todo.ID && signal.Kind == supervisequeue.SigAdmissionWait {
 			keys = append(keys, signal.Key)
 			if !strings.Contains(signal.Detail, "queued: waiting for") || !strings.Contains(signal.Detail, "dep_1") {
 				t.Fatalf("notice detail = %q", signal.Detail)

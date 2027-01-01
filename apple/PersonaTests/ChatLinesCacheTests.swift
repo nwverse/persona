@@ -451,6 +451,7 @@ struct ChatLinesCacheTests {
                             takeoverCoordinator: takeover,
                             findCardSources: { findCardSourcesCalls += 1 },
                             openNext: { _ in },
+                            openBotChat: { _ in },
                             requestMode: { _ in },
                             openTerminal: {},
                             resumeHere: nil,

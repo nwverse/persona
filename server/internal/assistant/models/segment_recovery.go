@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -228,7 +229,7 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		if switching, segment := c.conversationMoving(t.machine, t.sid); switching {
 			return nil, nil
 		} else if segment != "" && segment != name {
-			return nil, c.host.LogicalRefusal(ctx, "segment_clear_epoch_changed")
+			return nil, conversationhistory.LogicalRefusal(ctx, "segment_clear_epoch_changed")
 		}
 	}
 	if r.Fit == MainChatFits || r.DiscoveryErr != nil || LocalNodeRefused(r.refusal) {
@@ -366,7 +367,7 @@ func (c *Component) conversationMoving(machine, sid string) (switching bool, lau
 		return false, ""
 	}
 	for _, lc := range rows {
-		if lc.SessionID != sid || lc.Deleted || !c.host.SameMachine(lc.MachineID, machine) {
+		if lc.SessionID != sid || lc.Deleted || !c.samePhysicalMachine(lc.MachineID, machine) {
 			continue
 		}
 		if a, ok := lc.Active(); ok && a.Ordinal > 1 {

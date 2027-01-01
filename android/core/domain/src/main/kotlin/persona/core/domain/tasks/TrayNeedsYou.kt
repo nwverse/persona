@@ -93,32 +93,55 @@ fun otherConversations(
 
 /**
  * Whose passed-up cards the main conversation shows ([isPassedUpFrom]): the other Persona [conversations]' and their
- * folded Agents', but not one asked by a [silenced] session (`machine/session`).
+ * folded Agents', but not one asked by a [silenced] session (`machine/session`). A card of an [unsettled] one, of which
+ * nothing says yet whether it is silenced, is listed and counted without its words ([withholds]) until the user opens it:
+ * [opened] are the ids of those cards.
  */
-data class PassedUpFrom(val conversations: Set<String> = emptySet(), val silenced: Set<String> = emptySet())
+data class PassedUpFrom(
+    val conversations: Set<String> = emptySet(), val silenced: Set<String> = emptySet(),
+    val unsettled: Set<String> = emptySet(), val opened: Set<String> = emptySet(),
+) {
+    fun withholds(card: Interaction): Boolean = card.sessionKey.path in unsettled && card.id !in opened
+}
 
 /**
  * [PassedUpFrom] for [main] and its [otherConversations] ([conversations]). A session is silenced when it or its space is
  * muted ([mutes]), or when it is hidden, by an Agent-folder rule or by hand. The hub's `persona_cards` leaves the same
  * cards out (docs/protocol/counts.md), and like it this goes by the session that asked, never the one it folds under.
  *
- * [askers] are the rows of [passedUpAskers], read one by one: a paged [sessions] window may leave an asking session out,
- * and never holds a hidden one. They keep the ids of [main]'s own hub.
+ * [askers] is what is known of the sessions that were read one by one ([TasksStore.askers]): a paged [sessions] window may
+ * leave an asking session out, and never holds a hidden one. They keep the ids of [main]'s own hub. What an earlier run knew
+ * can only silence one. Of [asked] ([passedUpAskers]), those neither has are unsettled: having no row proves nothing. While
+ * [askers] is null, for the moment it takes to read what was kept, they stay out: one of them may be known to be hidden.
  */
 fun passedUpFrom(
     conversations: Set<String>, sessions: List<Session>, main: SessionKey, mutes: AgentPreferences,
-    askers: Collection<Session> = emptyList(),
+    askers: Map<SessionKey, Asker>? = emptyMap(), asked: Set<SessionKey> = emptySet(), opened: Set<String> = emptySet(),
 ): PassedUpFrom {
     if (conversations.isEmpty()) return PassedUpFrom()
     val namespace = GroupKeys.namespaceOf(main.machineId)
-    val read = askers.associateBy({ GroupKeys.key(it.key, namespace) }) { it.copy(machineId = GroupKeys.machine(it.machineId, namespace)) }
-    return PassedUpFrom(
-        conversations = conversations,
-        silenced = (sessions.asSequence().filter { it.key !in read } + read.values)
-            .filter { it.hiddenByDirectory || it.sessionHidden || mutes.mutes(AgentSession(it)) }
-            .mapTo(mutes.sessions.toHashSet()) { it.key.path },
-    )
+    val silent = HashMap<String, Boolean>()
+    for (row in sessions) silent[row.key.path] = row.hiddenByDirectory || row.sessionHidden || mutes.mutes(AgentSession(row))
+    for ((raw, asker) in askers.orEmpty()) {
+        val key = GroupKeys.key(raw, namespace)
+        val silenced = asker.silencedBy(key, mutes)
+        if (asker.current || silenced) silent[key.path] = silenced
+    }
+    val asking = asked.mapTo(HashSet()) { GroupKeys.key(it, namespace).path }
+    val silenced = silent.filterValues { it }.keys + mutes.sessions
+    return if (askers == null) PassedUpFrom(conversations, silenced + asking)
+    else PassedUpFrom(conversations, silenced, unsettled = asking - silent.keys, opened = opened)
 }
+
+/**
+ * The card as it is listed while its asker is [PassedUpFrom.unsettled]: that a request of its kind waits, and which. Made from
+ * nothing but that, so that a field added later stays out by itself.
+ */
+fun Interaction.withoutWords(): Interaction = Interaction(
+    id = id, machineId = machineId, sessionId = sessionId, kind = kind, createdAt = createdAt, expiresAt = expiresAt,
+    foldedUnder = foldedUnder, foldedUnderMachineId = foldedUnderMachineId, foldedAs = foldedAs, foldedSide = foldedSide,
+    agent = agent, agentLabelHint = agentLabelHint, manager = manager,
+)
 
 /**
  * The sessions whose cards were passed up to the owner from [conversations] in [main]'s hub group, by the ids that hub
@@ -257,7 +280,7 @@ fun trayNeedsYou(
             (!it.isDisplayMirror && !it.isSupervisorHeld) &&
                 (it.sessionId == conversation || (includeSessionlessOwnerCards && it.isSessionlessOwnerDecision) ||
                     (it.isPassedUpFrom(passedUpFrom) && it.id !in inRows))
-        },
+        }.map { if (it.isPassedUpFrom(passedUpFrom) && passedUpFrom.withholds(it)) it.withoutWords() else it },
         plans = needs.filterIsInstance<NeedsYouEntry.Plan>(),
         deciding = needs.filterIsInstance<NeedsYouEntry.Task>().filter { it.key !in askingKeys },
         drafts = trayDrafts(inbox, needs.filterIsInstance<NeedsYouEntry.Message>().map { it.item }),

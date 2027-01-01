@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,11 +55,11 @@ func TestMatchLauncher(t *testing.T) {
 		{"unknown endpoint", "https://none.example.com", "model-a", ""},
 		{"default endpoint", "", "model-a", ""},
 	} {
-		if got := matchLauncher(list, c.url, c.model); got != c.want {
+		if got := launchers.MatchLauncher(list, c.url, c.model); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
 	}
-	if got := matchLauncher(nil, "https://gw.example.com", "model-a"); got != "" {
+	if got := launchers.MatchLauncher(nil, "https://gw.example.com", "model-a"); got != "" {
 		t.Errorf("no launcher list yet: got %q", got)
 	}
 }
@@ -77,7 +79,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			body := "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=" + wrapper.setting + "\nexec claude \"$@\"\n"
 			writeScript(t, filepath.Join(bin, wrapper.name), body, 0o755)
 		}
-		list, _, _ := scanPath(bin, nil).result(nil)
+		list, _, _ := launchers.ScanPath(bin, nil)
 		dirs := make(map[string]string, len(list))
 		for _, l := range list {
 			dirs[l.Name] = l.ConfigDir
@@ -114,7 +116,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			{"no dir", "", "", list},
 			{"shared dir", work, "", twins},
 		} {
-			if got := matchLauncher(tc.list, "", "", tc.dir); got != tc.want {
+			if got := launchers.MatchLauncher(tc.list, "", "", tc.dir); got != tc.want {
 				t.Errorf("%s: launcher = %q, want %q", tc.name, got, tc.want)
 			}
 		}
@@ -137,7 +139,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			{"unique dir with unknown model", "", dirC, "gw-c"},
 			{"model tie with no dir", "model-a", "", ""},
 		} {
-			if got := matchLauncher(list, gateway, tc.model, tc.dir); got != tc.want {
+			if got := launchers.MatchLauncher(list, gateway, tc.model, tc.dir); got != tc.want {
 				t.Errorf("%s: launcher = %q, want %q", tc.name, got, tc.want)
 			}
 		}
@@ -193,10 +195,10 @@ func TestTranscriptsInProfileDirs(t *testing.T) {
 	n, profile := claudeHome(t)
 	var reported []string
 	testReport(n, func(d []string) { reported = d })
-	if p := n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002"); p != filepath.Join(profile, "projects", "-src-app", "bbbbbbbb-0000-0000-0000-000000000002.jsonl") {
+	if p := n.TranscriptPath("bbbbbbbb-0000-0000-0000-000000000002"); p != filepath.Join(profile, "projects", "-src-app", "bbbbbbbb-0000-0000-0000-000000000002.jsonl") {
 		t.Fatalf("profile transcript at %q", p)
 	}
-	if p := n.transcriptPath("aaaaaaaa-0000-0000-0000-000000000001"); p == "" {
+	if p := n.TranscriptPath("aaaaaaaa-0000-0000-0000-000000000001"); p == "" {
 		t.Fatal("default transcript not found")
 	}
 	if len(n.globProjects("*", "*.jsonl")) != 2 {
@@ -214,12 +216,12 @@ func TestTranscriptsInProfileDirs(t *testing.T) {
 func TestKnownDirsWithoutRunningClaude(t *testing.T) {
 	n, profile := claudeHome(t)
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
-	if n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002") != "" {
+	if n.TranscriptPath("bbbbbbbb-0000-0000-0000-000000000002") != "" {
 		t.Fatal("an unknown profile cannot be found")
 	}
 	n.localTranscripts.Paths().Replace(map[string]string{}, nil)
 	testSetKnown(n, []string{"~/" + mustRel(t, n.home, profile)})
-	if n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002") == "" {
+	if n.TranscriptPath("bbbbbbbb-0000-0000-0000-000000000002") == "" {
 		t.Fatal("a directory from the hub (config or remembered) is searched")
 	}
 }
@@ -255,7 +257,7 @@ func TestSettingsWrittenToEveryDir(t *testing.T) {
 		}
 	}
 	// The page shows the directory the running claudes use.
-	if p := n.claudeSettingsPath(); p != filepath.Join(profile, "settings.json") {
+	if p := claude.ResolveSettingsFile(n.claudeDirsOwner().PrimaryDir()); p != filepath.Join(profile, "settings.json") {
 		real, _ := filepath.EvalSymlinks(filepath.Join(profile, "settings.json"))
 		if p != real {
 			t.Fatalf("settings shown from %q", p)
@@ -279,7 +281,7 @@ func TestTheNewestCopyOfATranscriptWins(t *testing.T) {
 	_ = os.WriteFile(old, []byte(line("旧的")+strings.Repeat(" ", 4096)+"\n"), 0o600)
 	_ = os.WriteFile(cur, []byte(line("新的")+strings.Repeat(" ", 4096)+"\n"), 0o600)
 	_ = os.Chtimes(old, time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour))
-	if p := n.transcriptPath(id); p != cur {
+	if p := n.TranscriptPath(id); p != cur {
 		t.Fatalf("read %s", p)
 	}
 	var listed []proto.Session
@@ -291,14 +293,14 @@ func TestTheNewestCopyOfATranscriptWins(t *testing.T) {
 	if len(listed) != 1 || !strings.Contains(listed[0].LastText, "新的") {
 		t.Fatalf("listed %+v", listed)
 	}
-	if p := n.transcriptPath(id); p != cur {
+	if p := n.TranscriptPath(id); p != cur {
 		t.Fatalf("after the scan: %s", p)
 	}
 	// The profile's copy goes quiet and the other is written again: looked for again, it is found.
 	_ = os.Chtimes(cur, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
 	_ = os.Chtimes(old, time.Now(), time.Now())
 	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute))
-	if p := n.transcriptPath(id); p != old {
+	if p := n.TranscriptPath(id); p != old {
 		t.Fatalf("after the move back: %s", p)
 	}
 }
@@ -325,7 +327,7 @@ func TestBlockedDirsAreLeftOut(t *testing.T) {
 	if slices.Contains(dirs, bot) || !slices.Contains(dirs, profile) {
 		t.Fatalf("config dirs %v", dirs)
 	}
-	if n.transcriptPath(botID) != "" {
+	if n.TranscriptPath(botID) != "" {
 		t.Fatal("a blocked directory's transcript is found")
 	}
 	if len(reports) != 1 || !slices.Equal(reports[0], []string{profile}) {
@@ -339,7 +341,7 @@ func TestBlockedDirsAreLeftOut(t *testing.T) {
 	}
 
 	testSetBlocked(n, nil)
-	if !slices.Contains(n.claudeDirsOwner().ConfigDirs(), bot) || n.transcriptPath(botID) == "" {
+	if !slices.Contains(n.claudeDirsOwner().ConfigDirs(), bot) || n.TranscriptPath(botID) == "" {
 		t.Fatal("unblocked, the directory is searched again")
 	}
 	if len(reports) != 2 || !slices.Contains(reports[1], bot) {
@@ -398,7 +400,7 @@ func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	cur := filepath.Join(projects, "-src-other", id+".jsonl")
 	_ = os.MkdirAll(filepath.Dir(cur), 0o700)
 	_ = os.WriteFile(old, []byte(lines("1", "before")), 0o600)
-	n.rememberTranscript(hookInput{SessionID: id, TranscriptPath: old})
+	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
 	f, err := n.file(id)
 	if err != nil {
 		t.Fatal(err)

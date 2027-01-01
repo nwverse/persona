@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,6 +191,7 @@ type LauncherHealth struct {
 	TerminalReviewNoticeActive bool      `json:"terminal_review_notice_active,omitempty"`
 	terminalReviewNotify       bool
 	terminalReviewReplies      map[string]terminalReviewReply
+	endpointSources            map[proto.WireProtocol]string
 }
 
 // SignedOut reports whether an explicit sign-in check found this native channel signed out within
@@ -233,6 +235,8 @@ type HealthStore struct {
 	Counted []countedStart `json:"counted_starts,omitempty"`
 	// TerminalReviewReplies is keyed by health record key, then session ID. It keeps digests only.
 	TerminalReviewReplies map[string]map[string]terminalReviewReply `json:"terminal_review_replies,omitempty"`
+	// Older hosts drop these on save. A channel's latest source cannot identify which endpoint it came from.
+	EndpointSources map[string]map[proto.WireProtocol]string `json:"endpoint_sources,omitempty"`
 }
 
 type healthBook struct {
@@ -456,6 +460,7 @@ func projectEndpointHealth(r LauncherHealth, target healthTarget) (LauncherHealt
 
 func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLauncher string) LauncherHealth {
 	r.Launcher = cmp.Or(ep.Launcher, fallbackLauncher, r.Launcher)
+	r.Source = r.endpointSources[ep.Protocol]
 	if ep.Runtime != "" {
 		r.Agent = ep.Runtime
 	}
@@ -765,6 +770,7 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 		}
 		channel := cmp.Or(r.Channel, r.Launcher)
 		key := ChannelHealthKey(r.Machine, channel)
+		r.endpointSources = stored.EndpointSources[key]
 		if replies, ok := stored.TerminalReviewReplies[key]; ok {
 			cleaned, changed := sanitizeTerminalReviewReplies(replies)
 			r.terminalReviewReplies = cleaned
@@ -887,6 +893,12 @@ func (c *Component) healthSaveLocked(ctx context.Context) {
 		rec, _ := sanitizeLauncherHealth(*r)
 		out.Records = append(out.Records, rec)
 		key := ChannelHealthKey(rec.Machine, cmp.Or(rec.Channel, rec.Launcher))
+		if len(r.endpointSources) > 0 {
+			if out.EndpointSources == nil {
+				out.EndpointSources = make(map[string]map[proto.WireProtocol]string)
+			}
+			out.EndpointSources[key] = r.endpointSources
+		}
 		if len(r.terminalReviewReplies) > 0 {
 			replies, _ := sanitizeTerminalReviewReplies(r.terminalReviewReplies)
 			if out.TerminalReviewReplies == nil {
@@ -948,7 +960,7 @@ type healthDeviceInventory struct {
 }
 
 func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceInventory {
-	if c.host.Standalone() || c.host.InRequestDeviceMemo(ctx) {
+	if c.host.Standalone() || devicelist.HasInventoryMemo(ctx) {
 		return healthDeviceInventory{}
 	}
 	var res struct {
@@ -969,7 +981,7 @@ func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceI
 		if d.ID != "" {
 			inv.paired[d.ID] = d
 		}
-		if canon := c.host.Canonical(d.ID); canon != "" {
+		if canon := c.canonicalMachine(d.ID); canon != "" {
 			inv.paired[canon] = d
 		}
 	}
@@ -977,7 +989,7 @@ func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceI
 		if id != "" {
 			inv.others[id] = true
 		}
-		if canon := c.host.Canonical(id); canon != "" {
+		if canon := c.canonicalMachine(id); canon != "" {
 			inv.others[canon] = true
 		}
 	}
@@ -988,13 +1000,13 @@ func (inv healthDeviceInventory) deviceOf(c *Component, machine string) (assista
 	if d, ok := inv.paired[machine]; ok {
 		return d, true
 	}
-	if canon := c.host.Canonical(machine); canon != "" {
+	if canon := c.canonicalMachine(machine); canon != "" {
 		if d, ok := inv.paired[canon]; ok {
 			return d, true
 		}
 	}
 	for _, d := range inv.devices {
-		if c.host.SameMachine(machine, d.ID) {
+		if c.samePhysicalMachine(machine, d.ID) {
 			return d, true
 		}
 	}
@@ -1005,7 +1017,7 @@ func (inv healthDeviceInventory) isOther(c *Component, machine string) bool {
 	if inv.others[machine] {
 		return true
 	}
-	if canon := c.host.Canonical(machine); canon != "" && inv.others[canon] {
+	if canon := c.canonicalMachine(machine); canon != "" && inv.others[canon] {
 		return true
 	}
 	return false
@@ -1334,6 +1346,19 @@ func (r LauncherHealth) UnusableForDispatch() bool {
 // Unusable reports whether this launcher/channel cannot be dispatched to right now (alias of unusableForDispatch).
 func (r LauncherHealth) Unusable() bool {
 	return r.UnusableForDispatch()
+}
+
+// BlocksExplicitStart reports whether a failing record is a current account, quota or setup problem that an
+// explicitly named launcher must not be retried past. Start-specific records (an old start failure, timeout or
+// terminal-shell state) are stale evidence for an explicit attempt: the real start is tried once and its result
+// updates the record.
+func (r LauncherHealth) BlocksExplicitStart() bool {
+	switch r.Kind {
+	case ErrKindAuth, ErrKindNotLoggedIn, ErrKindUsageLimit, ErrKindUpstream, ErrKindOnboarding, ErrKindCLIOutdated, ErrKindModelRoute:
+		return true
+	default:
+		return false
+	}
 }
 
 // familyResetAhead: r's usage limit has a family whose own reset is known and still ahead (and not past

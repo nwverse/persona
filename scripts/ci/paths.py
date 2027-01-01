@@ -43,6 +43,8 @@ WEB_CONFIGS = ("web/vite.config.ts", "web/vite.public.config.ts", "web/vite.revi
 _CONFIG_IMPORT = re.compile(r"""from\s+["'](\./src/[^"']+)["']""")
 # A config's test.setupFiles and test.globalSetup: one path or a list, relative to web/.
 _SETUP_OPTION = re.compile(r"""\b(?:setupFiles|globalSetup)\s*:\s*(\[[^\]]*\]|["'][^"']*["'])""")
+# TypeScript type-only imports/exports are erased before runtime: _setup_reach must not walk them into lazy module graphs.
+_TYPE_ONLY_IMPORT = re.compile(r"""^\s*(?:import|export)\s+type\b[^;]*?from\s+["'][^"']+["']\s*;?""", re.M)
 # How an import without its file's extension resolves (TypeScript's bundler resolution): the path as written, with
 # an extension, or the index of a directory; an import that names a .js file may mean the .ts or .tsx beside it.
 _MODULE_SUFFIXES = ("", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js")
@@ -65,14 +67,20 @@ class WebFile:
 
     def __init__(self, path, text):
         self.path = path
+        self._text = text
         self.test = bool(_WEB_TEST.search(path))
         refs = [match.group(0) for match in _RELATIVE.finditer(text)
-                if match.start() and text[match.start() - 1] in "\"'`"]
-        refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(text)]
+                if match.start() and text[match.start() - 1] in "\"'`"] if "./" in text else []
+        if '".."' in text or "'..'" in text:
+            refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(text)]
         self.fs = "readFileSync" in text or (any(end in text for end in _FS_ENDINGS) and bool(_FS_IMPORT.search(text)))
         self.vite = "import.meta.glob" in text or any("?" in ref for ref in refs)
         self.build = any(f"{quote}{name}{quote}" in text for name in _VITE_API for quote in "\"'")
-        base = posixpath.dirname(path)
+        self._base = posixpath.dirname(path)
+        self.named = self._resolve_refs(refs)
+
+    def _resolve_refs(self, refs):
+        base = self._base
         named = set()
         for ref in refs:
             ref = ref.split("?")[0]  # a Vite query (?raw) is not part of the file
@@ -80,7 +88,20 @@ class WebFile:
             if target in (".", "..") or target.startswith("../"):
                 continue  # the repository root, or outside the repository
             named.add(target + "/" if ref.endswith("/") else target)
-        self.named = sorted(named)
+        return sorted(named)
+
+    @cached_property
+    def value_named(self):
+        # Value-only references (excluding erased TypeScript `import type` / `export type` statements), used by _setup_reach.
+        text = self._text
+        if "type" not in text or not _TYPE_ONLY_IMPORT.search(text):
+            return self.named
+        value_text = _TYPE_ONLY_IMPORT.sub("", text)
+        value_refs = [match.group(0) for match in _RELATIVE.finditer(value_text)
+                      if match.start() and value_text[match.start() - 1] in "\"'`"] if "./" in value_text else []
+        if '".."' in value_text or "'..'" in value_text:
+            value_refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(value_text)]
+        return self._resolve_refs(value_refs)
 
 
 def _web_files(root):
@@ -243,7 +264,7 @@ def _setup_reach(root):
         seen.add(path)
         reach.add(path)
         file = scanned.get(path) or WebFile(path, (root / path).read_text(errors="replace"))
-        for target in file.named:
+        for target in file.value_named:
             module = _module(root, target)
             if module and _WEB_CODE.search(module):
                 todo.append(module)

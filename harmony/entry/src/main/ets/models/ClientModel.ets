@@ -291,7 +291,7 @@ export class ClientModel {
   retireHubConnections(id: string): void {
     const root = this.directoryParent || this;
     if (root.profile.id === id) {
-      root.stopReconnect(); root.connection.reconnectAttempt = 0; root.generation++; root.selectionGeneration++; root.connected = false;
+      root.connection.retireSync(); root.connection.reconnectAttempt = 0; root.generation++; root.selectionGeneration++; root.connected = false;
       root.privatePlacementReads.disconnect();
       root.closePendingRoute();
       root.transcript?.clearLive(); root.transcript?.pauseAutoRetry(); root.clearPendingDecisions();
@@ -1173,6 +1173,7 @@ export class ClientModel {
     this.messaging = new ClientMessagingController(this, this.messagingHost());
     this.sessionStore = new ClientSessionStore(this, this.sessionStoreHost());
     this.connection = new ClientConnectionController(this, this.connectionHost(), this.sessionStore);
+    this.registerBackgroundFlush((): Promise<void> => this.local.flushCoreStorage?.() ?? Promise.resolve());
   }
   private context: common.UIAbilityContext | undefined;
   widgetMeetings: Object[] = [];
@@ -1537,7 +1538,7 @@ export class ClientModel {
     if (root.forgettingProfiles.has(id) || !root.vault || !rejected) return true;
     const revision = root.pairingRevision(id), generation = this.generation, rootToken = root.sessionToken;
     const current = (): boolean => !root.retired && !root.forgettingProfiles.has(id) && root.pairingRevision(id) === revision;
-    this.stopReconnect();
+    this.connection.retireSync();
     root.vault.removeIfMatches(id, rejected, expectedGeneration, async (): Promise<void> => {
       if (!current()) return;
       if (root.profile.id === id && root.sessionToken && root.sessionToken !== rootToken && root.sessionToken !== rejected) return;
@@ -1549,7 +1550,7 @@ export class ClientModel {
       const parent = this.directoryParent;
       const owner = parent && parent.sideViews.has(this) ? parent : this;
       if (owner.profile.id !== id || owner.sessionToken !== rejected || owner.sessionGeneration !== expectedGeneration) return;
-      owner.stopReconnect(); owner.advanceConnection(); owner.connected = false;
+      owner.connection.retireSync(); owner.advanceConnection(); owner.connected = false;
       void owner.detachTranscript();
       owner.closePendingRoute(); owner.ssh.stop();
       if (owner.repository) owner.repository.close();
@@ -1570,7 +1571,7 @@ export class ClientModel {
     this.countsViews = reduceCountsViews(this.countsViews, { event: 'signedOut', hub: id }); this.countsRevision++;
     purgeFeedMemoryCacheForHub(this.local as Object, id);
     if (this.profile.id === id) {
-      this.pairingRequired = true; this.reconnectPaused = true; this.stopReconnect();
+      this.pairingRequired = true; this.reconnectPaused = true; this.connection.retireSync();
       if (this.draftTimer !== -1) cleanup.push(this.persistDraft());
       this.cancelDraftTimer(); this.clearPendingSeen(); cleanup.push(this.closeTranscript()); this.releaseTerminal();
       this.advanceConnection(); this.closePendingRoute(); this.ssh.stop(); this.repository?.close();
@@ -3320,7 +3321,8 @@ export class ClientModel {
     const generation = this.generation, scope = this.scope(), target = this.target(row), selection = this.selectionGeneration;
     try {
       const memCached = feedMemoryCacheFor(this.local as Object).get(target);
-      const saved = memCached ? memCached : await this.local.get('transcript:' + target);
+      const mode = transcriptFoldModeKey(this.backgroundFoldEnabled(), this.transcriptTimelineQueryFor(row));
+      const saved = memCached || await (this.local.readCached?.('transcript:' + target, mode) ?? this.local.get('transcript:' + target));
       if (!saved || !this.owns(generation, scope) || selection !== this.selectionGeneration || target !== this.target() || this.transcript) return;
       const reducer = new TranscriptReducer(); reducer.restore(JSON.parse(saved) as TranscriptSnapshot);
       this.publishTranscript(reducer.items, false, reducer.hasMore === false, false, reducer.history || ''); this.hasMoreMessages = false;
@@ -5176,7 +5178,7 @@ export class ClientModel {
     if (this.pendingContinuation !== this.demoContinuation) this.pendingContinuation = '';
     this.pendingXiaoYiRoute = ''; this.notificationTarget = '';
     if (this.pendingShareHandoff) { void this.pendingShareHandoff.release(); this.pendingShareHandoff = undefined; }
-    this.ssh.stop(); this.stopReconnect(); this.closePendingRoute(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch((): void => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
+    this.ssh.stop(); this.connection.retireSync(); this.closePendingRoute(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch((): void => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
     this.placementReads.disconnect();
     this.privatePlacementReads.disconnect();
     this.publicPlacementRead = undefined;

@@ -74,6 +74,11 @@ func TestConversationOfficialSourceContract(t *testing.T) {
 		t.Fatal("worker received another project")
 	}
 	in.Worker = []string{"atlas"}
+	in.IDs = []string{"different"}
+	if entries, err = run(t.Context(), in); err != nil || len(entries) != 0 {
+		t.Error("unselected source delivered")
+	}
+	in.IDs = nil
 	in.Forget = []string{"root"}
 	if entries, err = run(t.Context(), in); err != nil || len(entries) != 0 {
 		t.Fatal("revoked document delivered")

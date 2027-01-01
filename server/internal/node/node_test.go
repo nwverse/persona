@@ -1,136 +1,19 @@
 package node
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
-
-func TestParseLaunchersSimple(t *testing.T) {
-	// `_claude_launchers` pads the name to 26 columns and the base URL to 40.
-	out := "claude                     " + strings.Repeat(" ", 40) + "默认\n" +
-		"cc_ds                      " + strings.Repeat(" ", 40) + "deepseek\n"
-	got := parseLaunchers(out)
-	// An older helper's display placeholder reads as no model on the wire, not as a model ID.
-	want := []proto.Launcher{
-		{Name: "claude"},
-		{Name: "cc_ds", Model: "deepseek"},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestParseLaunchersWithBaseURL(t *testing.T) {
-	line := "cc_kimi"
-	if len(line) < 26 {
-		line += strings.Repeat(" ", 26-len(line))
-	}
-	base := "https://example.com/anthropic/api"
-	line += base + strings.Repeat(" ", 40-len(base)) + "kimi-latest"
-
-	got := parseLaunchers(line + "\n")
-	if len(got) != 1 {
-		t.Fatalf("got %+v", got)
-	}
-	if got[0].Name != "cc_kimi" || got[0].BaseURL != base || got[0].Model != "kimi-latest" {
-		t.Fatalf("unexpected launcher %+v", got[0])
-	}
-}
-
-// When the base URL overflows its 40-column field the two values run together; the parser keeps them as one string
-// rather than losing the line, and the name is still usable.
-func TestParseLaunchersBaseURLTooLong(t *testing.T) {
-	name := "cc_long" + strings.Repeat(" ", 26-len("cc_long"))
-	line := name + strings.Repeat("u", 50) + " model-x"
-	got := parseLaunchers(line + "\n")
-	if len(got) != 1 {
-		t.Fatalf("got %+v", got)
-	}
-	if got[0].Name != "cc_long" {
-		t.Fatalf("name = %q", got[0].Name)
-	}
-	if !strings.HasPrefix(got[0].BaseURL, "uuuu") {
-		t.Fatalf("base url = %q", got[0].BaseURL)
-	}
-	// Everything after column 66 is the model, including the tail of the overflowed URL.
-	if got[0].Model != "uuuuuuuuuu model-x" {
-		t.Fatalf("model = %q", got[0].Model)
-	}
-}
-
-func TestParseLaunchersDashMeansNoURL(t *testing.T) {
-	line := "claude"
-	if len(line) < 26 {
-		line += strings.Repeat(" ", 26-len(line))
-	}
-	line += "-" + strings.Repeat(" ", 39) + "sonnet"
-	got := parseLaunchers(line)
-	if len(got) != 1 || got[0].BaseURL != "" || got[0].Model != "sonnet" {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestParseLaunchersSkipsJunk(t *testing.T) {
-	out := "\n  \n_loading…\n123bad model\nok_1 \n"
-	got := parseLaunchers(out)
-	for _, l := range got {
-		if l.Name != "ok_1" && !shellcmd.NameRe.MatchString(l.Name) {
-			t.Fatalf("junk line accepted: %+v", l)
-		}
-	}
-	if len(got) != 1 || got[0].Name != "ok_1" {
-		t.Fatalf("got %+v", got)
-	}
-}
 
 // Pure Claude startup screen and key classifier tests live next to the
 // classifiers in agentexec/claude (trust_test.go, readyscreen_test.go).
-
-func TestToolSummary(t *testing.T) {
-	cases := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"Bash", `{"command":"ls -la","description":"list"}`, "ls -la"},
-		{"Read", `{"file_path":"/tmp/a.go"}`, "/tmp/a.go"},
-		{"Edit", `{"file_path":"/tmp/b.go","old_string":"x"}`, "/tmp/b.go"},
-		{"Write", `{"file_path":"/tmp/c.go","content":"..."}`, "/tmp/c.go"},
-		{"NotebookEdit", `{"notebook_path":"/tmp/n.ipynb"}`, "/tmp/n.ipynb"},
-		{"WebFetch", `{"url":"https://example.com","prompt":"hi"}`, "https://example.com"},
-		{"WebSearch", `{"query":"golang io.Pipe"}`, "golang io.Pipe"},
-		{"mcp__persona__mail_send", `{"description":"send mail"}`, "send mail"},
-		{"SomeTool", `{"description":"","path":"/p"}`, "/p"},
-		{"SomeTool", `{"other":"value"}`, "other: value"},
-		{"Bash", ``, ""},
-	}
-	for _, c := range cases {
-		if got := toolSummary(c.name, json.RawMessage([]byte(c.input))); got != c.want {
-			t.Fatalf("%s %s: got %q, want %q", c.name, c.input, got, c.want)
-		}
-	}
-}
-
-func TestToolSummaryTruncatesLongInput(t *testing.T) {
-	long := strings.Repeat("x", 1000)
-	got := toolSummary("SomeTool", json.RawMessage(`{"payload":"`+long+`"}`))
-	if len([]rune(got)) > 201 {
-		t.Fatalf("summary too long: %d runes", len([]rune(got)))
-	}
-	if !strings.HasSuffix(got, "…") {
-		t.Fatalf("expected an ellipsis, got %q", got[len(got)-10:])
-	}
-}
 
 func TestValidID(t *testing.T) {
 	for _, id := range []string{"0f5b2c1e-9a44-4b8f-9c31-2f4f1f4b8e11", "abcdef12", "ABCDEF0123"} {
@@ -340,28 +223,3 @@ func TestQuickMetaActivityWhileOnlyToolsRun(t *testing.T) {
 
 // The summary is a push's body, shown on the lock screen: an argument named like a credential never shows in it,
 // however deep it sits (#4734).
-func TestToolSummaryHidesCredentials(t *testing.T) {
-	cases := []struct {
-		input string
-		want  string
-	}{
-		{`{"api_key":"fake-key-123","repo":"demo"}`, "repo: demo"},
-		{`{"password":"fake-pass","user":"bob"}`, "user: bob"},
-		{`{"API_KEY":"fake-key-123","Repo":"demo"}`, "Repo: demo"},
-		{`{"zeta":"z","alpha":"a"}`, "zeta: z"},
-		{`{"token":"fake-token","count":3}`, `{"count":3,"token":"***"}`},
-		{`{"config":{"Authorization":"Bearer fake","region":"cn"},"n":1}`, `{"config":{"Authorization":"***","region":"cn"},"n":1}`},
-		{`{"items":[{"secret":"fake"},{"name":1}],"n":1}`, `{"items":[{"secret":"***"},{"name":1}],"n":1}`},
-		{`{"cookie":"fake-cookie"}`, `{"cookie":"***"}`},
-		{`{}`, "mcp__x__call"},
-	}
-	for _, c := range cases {
-		got := toolSummary("mcp__x__call", json.RawMessage(c.input))
-		if got != c.want {
-			t.Errorf("%s: got %q, want %q", c.input, got, c.want)
-		}
-		if strings.Contains(got, "fake") {
-			t.Errorf("%s: a credential shows: %q", c.input, got)
-		}
-	}
-}

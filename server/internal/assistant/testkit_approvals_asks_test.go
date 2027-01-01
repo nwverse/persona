@@ -17,6 +17,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
@@ -80,7 +81,7 @@ func startPreparedTest(t *testing.T, ft *fleetTest, id, replacement string, appl
 		ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: time.Now().Add(time.Hour)}
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{Replacement: replacement, Apply: apply})
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{Replacement: replacement, Apply: apply})
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
@@ -225,7 +226,7 @@ func startPreparedInteraction(t *testing.T, ft *fleetTest, ix proto.Interaction,
 	}
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, op)
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, op)
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
@@ -556,7 +557,7 @@ func (e *routeEnv) noticeWith(to, want string) string {
 func (e *routeEnv) noticeIn(to, want string) string {
 	e.t.Helper()
 	n := e.noticeWith(to, want)
-	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.queuedFor(to) == 0 })
+	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.relays.QueueCount(to) == 0 })
 	return n
 }
 
@@ -1062,9 +1063,8 @@ func claimAnswer(t testing.TB, s *Service, id string, r proto.Resolution, saving
 	return got.Card()
 }
 
-// cancelPrepared ends the approval pending under id, if there still is one, as a test that is over does.
 func cancelPrepared(s *Service, id string) {
 	if card, _ := s.fleet.cards.PinNamed(id); card != nil {
-		resolveFlow.EndApproval(resolvePortFor(s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
+		(approvaldurable.ResolveFlow{}).EndApproval(resolvePortFor(s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
 	}
 }

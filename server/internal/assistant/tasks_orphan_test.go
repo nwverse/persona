@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -205,8 +207,8 @@ func TestOrphanedTaskIsFlaggedAndToldOnce(t *testing.T) {
 		t.Fatalf("snapshot task = %+v", line)
 	}
 
-	id := todo.ID + "|" + sigOrphaned
-	pending := func() (superviseSignal, bool) {
+	id := todo.ID + "|" + supervisequeue.SigOrphaned
+	pending := func() (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
 		g, ok := s.supervise.pending[id]
@@ -337,9 +339,9 @@ func TestWaitingTaskWhoseAgentDiedIsToldStopped(t *testing.T) {
 	}
 	s.superviseWatch(ctx, now.Add(time.Minute))
 	s.supervise.mu.Lock()
-	g, ok := s.supervise.pending[todo.ID+"|"+sigOrphaned]
+	g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOrphaned]
 	s.supervise.mu.Unlock()
-	if !ok || g.Orphan != orphanClosed || g.Session != "s1" || !g.immediate() {
+	if !ok || g.Orphan != orphanClosed || g.Session != "s1" || !relay.SignalClass(g).AtOnce() {
 		t.Fatalf("supervision signal = %+v %v", g, ok)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
@@ -511,7 +513,7 @@ func TestOrphanWatchCoversStalledStartupQueues(t *testing.T) {
 			}
 			s.superviseWatch(ctx, now)
 			s.supervise.mu.Lock()
-			g := s.supervise.pending[todo.ID+"|"+sigOrphaned]
+			g := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOrphaned]
 			s.supervise.mu.Unlock()
 			if g.Orphan != orphanQueued || g.Detail != queue.Reason {
 				t.Fatalf("stalled queue not escalated: %+v", g)
@@ -592,7 +594,7 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 				_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = state; return true })
 				mustDo(t, err)
 				s.superviseWatch(ctx, now.Add(tc.after))
-				if g, ok := pendingSuperviseSignal(s, todo.ID, sigOrphaned); ok != (state == todobook.ReviewRework) || ok && g.Orphan != tc.want {
+				if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigOrphaned); ok != (state == todobook.ReviewRework) || ok && g.Orphan != tc.want {
 					t.Fatalf("supervisor signal in %s = %+v %v, want %q once the check is over", state, g, ok, tc.want)
 				}
 			}
@@ -619,7 +621,7 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 		s.orphanWatch(ctx, now)
 		s.superviseWatch(ctx, now)
 		s.supervise.mu.Lock()
-		g := s.supervise.pending[todo.ID+"|"+sigOrphaned]
+		g := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOrphaned]
 		s.supervise.mu.Unlock()
 		if g.Orphan != orphanQueued {
 			t.Fatalf("fixture: the stalled queue was not escalated before the owner's check: %+v", g)

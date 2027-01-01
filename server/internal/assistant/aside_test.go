@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/aside"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,10 +88,10 @@ func TestAsideUnknownSourceRefused(t *testing.T) {
 func TestAsideOriginAndSupervision(t *testing.T) {
 	s, _ := asideService(t)
 	ctx := t.Context()
-	if origin, known := s.managerOriginDecision(ctx, "server", "side1", "", false); origin != conversationhistory.OriginAside || !known {
+	if origin, known := s.inboxAccess().ManagerOriginDecision(ctx, "server", "side1", "", false); origin != conversationhistory.OriginAside || !known {
 		t.Fatalf("side chat origin decision = %q, %v", origin, known)
 	}
-	if origin, known := s.managerOriginDecision(ctx, "other", "side1", "", false); origin != "" || known {
+	if origin, known := s.inboxAccess().ManagerOriginDecision(ctx, "other", "side1", "", false); origin != "" || known {
 		t.Fatalf("side chat on another machine = %q, %v: want unknown", origin, known)
 	}
 	if s.liveSideSupervisor(ctx, "side1") {
@@ -204,9 +205,8 @@ func TestAsideCanWakeSource(t *testing.T) {
 			if res.IsError {
 				t.Fatalf("side send: %+v", res)
 			}
-			s.relays.mu.Lock()
-			q := append([]relayMsg(nil), queueIn(s.relays.st.Queue, "main1")...)
-			s.relays.mu.Unlock()
+			rs := relayNow(t, s)
+			q := append([]relay.Message(nil), rs.Queue["main1"]...)
 			if len(q) != 1 || q[0].From != "side1" || q[0].Text != "please take over" {
 				t.Fatalf("source queue = %+v", q)
 			}

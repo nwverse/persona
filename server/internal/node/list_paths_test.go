@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,13 +14,19 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
-	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: t.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	pass := newListRound()
 	calls := 0
 	pass.fs.evalPath = func(path string) (string, error) {
@@ -28,7 +35,7 @@ func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
 	}
 	for range 3 {
 		for _, home := range []string{n.codexHome(), filepath.Join(n.home, "other")} {
-			if n.codexDirBlockedIn(home, pass.files()) {
+			if n.codexPool.DirBlocked(home, pass.files().realPath) {
 				t.Fatalf("empty blocklist denied %q", home)
 			}
 		}
@@ -39,10 +46,11 @@ func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
 }
 
 func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
-	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: t.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	before, after, legacy := t.TempDir(), t.TempDir(), t.TempDir()
-	n.codices.config.LegacyHome = canonicalCodexHome(legacy, n.home)
-	n.codices.blockedDirs = []string{before, after, legacy}
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: canonicalCodexHome(legacy, n.home)})
+	n.codexPool.SetBlockedDirs([]string{before, after, legacy})
 	defaultHome := n.codexHome()
 	pointLink := func(target string) {
 		t.Helper()
@@ -69,7 +77,7 @@ func TestCodexListPassRefreshesDefaultHomeBetweenRounds(t *testing.T) {
 		for range 3 {
 			for _, dir := range []string{before, after, legacy} {
 				want := dir != target && dir != legacy
-				if got := n.codexDirBlockedIn(dir, pass.files()); got != want || got != n.codexDirBlockedIn(dir, nil) {
+				if got := n.codexPool.DirBlocked(dir, pass.files().realPath); got != want || got != n.codexPool.DirBlocked(dir, nil) {
 					t.Fatalf("block decision for %q with default %q = %t, want %t", dir, target, got, want)
 				}
 			}
@@ -108,10 +116,10 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 	}
 	pass := newPass()
 	for _, cwd := range []string{roomCwd, nestedCwd, roomCwd} {
-		if !n.roomFor("", cwd, pass) {
+		if !n.guestPaths(pass).RoomFor("", cwd) {
 			t.Fatalf("%q was not recognized as a room", cwd)
 		}
-		guest, room, _, _, _ := n.guestSessionInfoLookup("", cwd, false, pass)
+		guest, room, _, _, _ := n.guests(pass).Lookup("", cwd, false)
 		if !guest || !room {
 			t.Fatalf("guest lookup for %q returned guest=%t, room=%t", cwd, guest, room)
 		}
@@ -127,7 +135,7 @@ func TestListPassSharesGuestPathsAcrossSessionChecks(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), rootLink); err != nil {
 		t.Fatal(err)
 	}
-	if n.roomFor("", roomCwd, newPass()) || calls[rootLink] != 2 {
+	if n.guestPaths(newPass()).RoomFor("", roomCwd) || calls[rootLink] != 2 {
 		t.Fatalf("new pass did not follow the retargeted room root, resolutions: %d", calls[rootLink])
 	}
 }
@@ -156,10 +164,10 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 		return filepath.EvalSymlinks(path)
 	}
 	for range 3 {
-		if guest, room, _, _, _ := n.guestSessionInfoLookup(sidA, "", false, pass); !guest || !room {
+		if guest, room, _, _, _ := n.guests(pass).Lookup(sidA, "", false); !guest || !room {
 			t.Fatalf("room session = guest %t, room %t, want both", guest, room)
 		}
-		if guest, _, _, _, _ := n.guestSessionInfoLookup(sidB, "", false, pass); guest {
+		if guest, _, _, _, _ := n.guests(pass).Lookup(sidB, "", false); guest {
 			t.Fatal("an ordinary session was taken for a guest")
 		}
 	}
@@ -167,8 +175,8 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 		t.Fatalf("resolved the room root %d times in one pass, want one", resolved[rootLink])
 	}
 
-	allocs := testing.AllocsPerRun(20, func() { n.guestSessionInfoLookup(sidB, "", false, pass) })
-	fresh := testing.AllocsPerRun(20, func() { n.guestSessionInfoLookup(sidB, "", false, nil) })
+	allocs := testing.AllocsPerRun(20, func() { n.guests(pass).Lookup(sidB, "", false) })
+	fresh := testing.AllocsPerRun(20, func() { n.guests(nil).Lookup(sidB, "", false) })
 	if allocs*4 > fresh {
 		t.Fatalf("a lookup the pass has answered allocates %.0f times, %.0f without a pass: the session record is not using it", allocs, fresh)
 	}
@@ -186,7 +194,7 @@ func BenchmarkGuestLookupInListPass(b *testing.B) {
 	for b.Loop() {
 		pass := newListRound()
 		for range 300 {
-			n.guestSessionInfoLookup(sidB, cwd, false, pass)
+			n.guests(pass).Lookup(sidB, cwd, false)
 		}
 	}
 }
@@ -203,10 +211,9 @@ func TestListPassAssistantChecks(t *testing.T) {
 		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent})
 	}
 	n.settings.Note(recentID, proto.ModePlan, "", time.Now())
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
-	n.runtimes.setSessions(h, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
+	n.runtimes.SetSessions(h, []proto.Session{
 		{SessionID: oldID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now.Add(-2 * offlineWindow)},
 		{SessionID: recentID, Agent: agyAgent, SourceKind: proto.SourceRuntime, Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now, PermissionMode: proto.ModeBypass},
 	})
@@ -234,7 +241,7 @@ func TestListPassAssistantChecks(t *testing.T) {
 		return filepath.EvalSymlinks(path)
 	}
 	// Reverse the answer for the offline row so decorateIn leaves it eligible for markStoppedIn.
-	pass.guestDirs().seen[guestDirKey{name: "guest-meeting", cwd: room}] = false
+	pass.guests.Match("guest-meeting", room, pass.ownPersona(n).dirs, sessionassistant.DefaultPathResolver(), identity.NodePath, func(string, []string) bool { return false })
 	if n.runtimeAssistant(recentID) || !n.runtimeAssistantIn(recentID, pass) {
 		t.Fatal("the runtime row should only be an assistant with the pass")
 	}
@@ -267,9 +274,8 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 	if err := os.Symlink(before, n.dir); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	now := time.Now()
 	var runtimes, stopped []proto.Session
 	paths := []string{n.dir, filepath.Dir(legacy), legacy, filepath.Join(n.dir, "guest-meeting"), filepath.Join(before, "guest-meeting")}
@@ -283,7 +289,7 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 		runtimes = append(runtimes, proto.Session{SessionID: "agy-" + id, Agent: agyAgent, Status: proto.StatusDone, UpdatedAt: now})
 		stopped = append(stopped, proto.Session{SessionID: id, Agent: "claude", Status: proto.StatusOffline})
 	}
-	n.runtimes.setSessions(h, runtimes)
+	n.runtimes.SetSessions(h, runtimes)
 	calls := map[string]int{}
 	newPass := func() *listRound {
 		pass := newListRound()
@@ -338,20 +344,18 @@ func TestListPassAssistantChecksForkableRuntime(t *testing.T) {
 	path := writeTranscript(t, home, cwd, sidA, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
 	n.localTranscripts.Paths().SetNow(sidA, path)
 	recordtest.Put(n.state, id, recordtest.Row{Cwd: room})
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, proto.EnginePaseo
-	h.setTranscripts(map[string]string{id: sidA})
-	n.runtimes.setSessions(h, []proto.Session{
-		{SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now},
-	})
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(
+		[]proto.Session{{SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: cwd, Status: proto.StatusDone, UpdatedAt: now}},
+	).WithExtras(&runtimewire.RowExtras{Transcripts: map[string]string{id: sidA}}), nil)
 
 	if row := byID(n.sessionListIn(t.Context(), false, nil))[id]; row.SessionID != id || row.CanFork {
 		t.Fatalf("nil pass should list the room runtime without fork: %+v", row)
 	}
 	// Make the same pass-local answer visible to the assistant check and the later guest check.
 	pass := newListRound()
-	pass.guestDirs().seen[guestDirKey{name: "guest-meeting", cwd: room}] = false
+	pass.guests.Match("guest-meeting", room, pass.ownPersona(n).dirs, sessionassistant.DefaultPathResolver(), identity.NodePath, func(string, []string) bool { return false })
 	if row := byID(n.sessionListIn(t.Context(), false, pass))[id]; row.SessionID != id || !row.CanFork {
 		t.Fatalf("the pass's ordinary transcript-backed runtime should be forkable: %+v", row)
 	}
@@ -373,9 +377,8 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 	}
 	ordinary := mkdir(t, filepath.Join(home, "project"))
 
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, proto.EnginePaseo
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EnginePaseo})
 	now := time.Now()
 	transcripts := map[string]string{}
 	var sessions []proto.Session
@@ -394,8 +397,7 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 			SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: tc.cwd, Status: proto.StatusDone, UpdatedAt: now,
 		})
 	}
-	h.setTranscripts(transcripts)
-	n.runtimes.setSessions(h, sessions)
+	n.runtimes.TakeSessionList(h, runtimeowner.NewListPush(sessions).WithExtras(&runtimewire.RowExtras{Transcripts: transcripts}), nil)
 
 	plain := byID(n.sessionListIn(t.Context(), false, nil))
 	pass := newListRound()
@@ -482,8 +484,8 @@ func TestListPassRefreshesScopePathsBetweenRounds(t *testing.T) {
 		calls[path]++
 		return filepath.EvalSymlinks(path)
 	}
-	first := sessionScopePathIn(filepath.Join(before, "assistant"), nil)
-	if got := sessionScopePathIn(path, pass.files()); got != first {
+	first := nodeassistant.ScopePath(filepath.Join(before, "assistant"))
+	if got := nodeassistant.ScopePathIn(path, pass.files().evalSymlinks); got != first {
 		t.Fatalf("scope path = %q, want %q", got, first)
 	}
 	if err := os.Remove(link); err != nil {
@@ -492,14 +494,14 @@ func TestListPassRefreshesScopePathsBetweenRounds(t *testing.T) {
 	if err := os.Symlink(after, link); err != nil {
 		t.Fatal(err)
 	}
-	if got := sessionScopePathIn(path+string(filepath.Separator), pass.files()); got != first {
+	if got := nodeassistant.ScopePathIn(path+string(filepath.Separator), pass.files().evalSymlinks); got != first {
 		t.Fatalf("scope path in the same pass = %q, want %q", got, first)
 	}
 	if got := pass.files().realPath(path); got != first || calls[path] != 1 || calls[link] != 1 {
 		t.Fatalf("real path = %q, want %q with one lookup each of the path and its parent, got %d and %d", got, first, calls[path], calls[link])
 	}
-	second := sessionScopePathIn(filepath.Join(after, "assistant"), nil)
-	if got := sessionScopePathIn(path, newListRound().files()); got != second {
+	second := nodeassistant.ScopePath(filepath.Join(after, "assistant"))
+	if got := nodeassistant.ScopePathIn(path, newListRound().files().evalSymlinks); got != second {
 		t.Fatalf("scope path in a new pass = %q, want %q", got, second)
 	}
 }

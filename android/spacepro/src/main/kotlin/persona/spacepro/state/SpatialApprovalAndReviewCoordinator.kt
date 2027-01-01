@@ -23,9 +23,11 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerContext
 import persona.core.domain.answer.AnswerDraft
+import persona.core.domain.answer.AnswerEntry
 import persona.core.domain.answer.OutboundSenderRules
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.hub.HubFailure
+import persona.spacepro.ui.isResidentPopupApprovable
 
 /**
  * Coordinates Needs-You interaction resolutions with monotonic approval-receipt sequencing
@@ -408,9 +410,16 @@ internal class SpatialApprovalAndReviewCoordinator(
         draft: AnswerDraft = AnswerDraft(),
         expectedHubGen: Long? = null,
         spoken: Boolean = false,
+        entry: AnswerEntry = AnswerEntry.Conversation,
     ) {
+        // SpacePro fail-closed barrier for every non-Conversation (popup/quick) entry: a card the resident popup may
+        // not one-tap approve can never be allowed or always-allowed here, even if a stale popup item slipped through.
+        if (entry != AnswerEntry.Conversation &&
+            action in listOf(AnswerAction.Allow, AnswerAction.Always) &&
+            !isResidentPopupApprovable(interaction)) return
         val hasReviewedNonBlankPlan = !interaction.plan.isNullOrBlank() && interaction.id in state.value.reviewedPlanIds
         val context = AnswerContext(
+            entry = entry,
             fullPlanRead = interaction.kind != "plan" || hasReviewedNonBlankPlan,
         )
         val built = AnswerBuilder.build(interaction, action, draft, context)

@@ -1158,7 +1158,7 @@ live snapshot kept repeating them (#9427). State is the source's fact, so it com
 - **The chat's state.** A connector may report a chat's `state` (`open`, `merged`, `closed`) and `state_at` with any batch (`kbwire.SourceChat`, the extension schema's
   `ConnectorArchiveChat`). `Ingest` keeps them in the chat's `meta.json` (`state`, `state_at`), also from a batch without new lines, and only for a chat it already has.
   A change marks the chat's projects dirty, so they are rewritten. It is not the owner's `done` flag, and the selection does not read it.
-- **GitHub** (`server/extensions/github/archive_state.go`) sends every thread it reads with its state. A change since the state it last sent (the cursor keeps the ended ones per thread,
+- **GitHub** (`extensions/github/internal/archive/archive_state.go`) sends every thread it reads with its state. A change since the state it last sent (the cursor keeps the ended ones per thread,
   forgotten with the thread after 90 days) adds one system line, merged at the merge time, closed at the close time, reopened at the thread's update. The line's ID is the state and
   its time (`state-merged-<unix>`), so a replay or a cursor that starts over adds it once. The line is what compression reads, so the chat's summary follows. A cursor from before
   states were sent reads each thread it knows once (`recheck`, one request each, paused while the quota is low), so pull requests merged before then are recorded too.
@@ -1568,7 +1568,7 @@ original update behavior.
 - Historical associations and summaries remain on disk; linked-entity rosters and project deduplication member counts omit ignored/self accounts without deleting those records. `kb.list` for people omits ignored accounts before ranking and pagination, so totals and offsets count only listed people; self accounts remain listed. Ignored accounts can still be explicitly read by ID with `kb.get` and corrected with `kb.update`. This does not synchronize `self` into the separate encrypted `kb.owner` record.
 - Manual writes lock fields touched by default, including person `note` and `status`, summaries, project descriptions and associations. Background writes reread current protected fields at write time so corrections made during a model call cannot be overwritten by stale objects.
 - `lock: false` adds no locks in this update, letting extensions choose continued background maintenance; it does not remove existing locks. Legacy `locked` tag protection remains effective.
-- `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases` remove associations or project aliases, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` applies to projects. The user's removals also keep that one link out of automatic writes ("Removed links" below).
+- `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases`, `remove_dirs` remove associations, project aliases or project code directories, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` and `remove_dirs` apply to projects. `dirs` entries are `<machine>:<path>` in the machine's own path syntax, stored cleaned (`kb/project_dirs.go`): an entry naming no directory is left out, and `remove_dirs` takes one off however it is written (a trailing slash, `C:/` for `C:\`, Windows case), on the machine it names only. Without a machine, `C:\code`, `c:\code` and `C:/code` are Windows paths, while `c:/code` is `/code` on a machine named `c`. The user's removals also keep that one link out of automatic writes ("Removed links" below).
 - Automatic deduplication skips manually protected projects and associations. Explicit merging retains existing merge precedence, updates locked reverse associations and concatenates both pinned values; the source remains a merged record with its original protected metadata readable.
 
 For example, remove a project member while recording a confirmed fact:
@@ -1690,7 +1690,7 @@ Every write path (`kb.update`, HTTP `PUT`, the assistant's `kb_update`) takes on
 
 | Kind | Also takes |
 | --- | --- |
-| projects | `name`, `project_kind`, `status`, `goal`, `my_role`, `note`, `summary`, `log` (with `source`), `aliases` / `remove_aliases`, `chats` / `remove_chats`, `people` / `remove_people`, `dirs`, `merge_into`; on the user's paths also `parent`, `milestone`, `milestones` ("Project parents and milestones") |
+| projects | `name`, `project_kind`, `status`, `goal`, `my_role`, `note`, `summary`, `log` (with `source`), `aliases` / `remove_aliases`, `chats` / `remove_chats`, `people` / `remove_people`, `dirs` / `remove_dirs`, `merge_into`; on the user's paths also `parent`, `milestone`, `milestones` ("Project parents and milestones") |
 | chats | `name`, `summary`, `projects` / `remove_projects`, `remove_people` |
 | people | `note`, `status`, `profile`, `projects` / `remove_projects`, `remove_chats` |
 | docs, meetings, events | `note`, `projects` / `remove_projects` |
@@ -1755,10 +1755,16 @@ An extension that curates (a daily and weekly pass: triage, sourced summaries, d
 
 ### Placing Agent sessions in projects (#19980)
 
-By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. That
-cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land in the one
-project that owns the directory. An extension that can tell what a session works on (from its content, a to-do, a
-ticket) says so with a **placement**:
+By default an Agent session belongs to the projects whose code directories (`dirs`) hold its working directory. A
+directory above one Persona keeps for itself, such as the home directory above `~/.persona`, does not reach into it:
+neither the state directory (`~/.persona`, or the `PERSONA_HOME` configured on the knowledge base's computer, with the
+assistant's, the tracks' and the managers' directories), nor the knowledge base, nor `task-workspaces/` and to-do
+folders (`scratch/todo_…`) under another work root (`PERSONA_WORK_DIR`). Only an entry at or below such a directory
+holds what runs there.
+
+That default cannot tell sessions apart when many of them run in one directory for unrelated matters: all of them land
+in the one project that owns the directory. An extension that can tell what a session works on (from its content, a
+to-do, a ticket) says so with a **placement**:
 
 - `PUT /api/v1/kb/agent-projects/<machine>~<session>` with `{"projects": [...]}` (scope `kb.write`) names the projects,
   each by slug, else by name or alias the way every other reference to a project is resolved (a name beats an alias,

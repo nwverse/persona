@@ -3,7 +3,6 @@ package extmgr
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/skillrules"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -40,11 +40,12 @@ const promptSectionsTotalMost = 24 << 10
 // ExtensionSkill is one plugin skill as assistant.prepare carries it: Files only when the machine needs them.
 // Programs name the programs a skill with programs carries for the machine's platform (assistantskills.PluginSkill).
 type ExtensionSkill struct {
-	Name      string            `json:"name"`
-	Extension string            `json:"plugin"`
-	Digest    string            `json:"digest"`
-	Files     map[string][]byte `json:"files,omitempty"` // relative path → content
-	Programs  []string          `json:"programs,omitempty"`
+	Rule      *assistantwire.SkillRule `json:"operating_rule,omitempty"`
+	Name      string                   `json:"name"`
+	Extension string                   `json:"plugin"`
+	Digest    string                   `json:"digest"`
+	Files     map[string][]byte        `json:"files,omitempty"` // relative path → content
+	Programs  []string                 `json:"programs,omitempty"`
 	// Granted: the skill takes the place of the built-in skill of its name (skill_grants.go).
 	Granted bool `json:"granted,omitempty"`
 	// programFiles reads a program skill's files when the machine needs them (extension_skill_programs.go); nil for
@@ -109,30 +110,18 @@ func (ps *extensions) extensionSkills(platform string) []ExtensionSkill {
 					default:
 						ps.dataLogged.Delete(key)
 						total += b.size
-						add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: b.digest, Granted: granted,
+						add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: b.digest, Granted: granted, Rule: b.rules.Resolve(p),
 							Programs: slices.Sorted(maps.Keys(s.Programs)), programFiles: ps.programFilesLoader(p, s, platform, b.digest)})
 					}
 					continue
 				}
-				files := map[string][]byte{}
-				err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-					if err != nil || d.IsDir() || !d.Type().IsRegular() {
-						return err
-					}
-					b, err := os.ReadFile(path)
-					if err != nil {
-						return err
-					}
-					total += len(b)
-					rel, _ := filepath.Rel(root, path)
-					files[filepath.ToSlash(rel)] = b
-					return nil
-				})
+				files, size, err := skillrules.Files(root, extensionSkillMost-total)
+				total += size
 				if err != nil || total > extensionSkillMost {
 					ps.logf("plugin %s: skill %s: not sent (%v, %d bytes)", p.Record.ID, dir, err, total)
 					continue
 				}
-				add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: skillDigest(files), Files: files})
+				add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: skillDigest(files), Files: files, Rule: skillrules.Read(p.Record.ID, filepath.Base(root), files).Resolve(p)})
 			}
 		}
 	}
@@ -167,16 +156,25 @@ func (ps *extensions) extensionSkillsFor(machine, platform string) []ExtensionSk
 	sent := v.(*sync.Map)
 	out := make([]ExtensionSkill, 0, len(all))
 	for _, s := range all {
+		if r := s.Rule; r != nil {
+			if r.Command != "" {
+				if hp := ps.get(s.Extension); hp == nil || !slices.Contains(hp.gateCommands, r.Command) || ps.gateHolders(r.Command) != 1 {
+					s.Rule = nil
+				}
+			} else if ps.h == nil {
+				s.Rule = nil
+			} else if t, ok := ps.h.offered(context.Background(), r.Tool, true); !ok || t.ext.Record.ID != s.Extension {
+				s.Rule = nil
+			}
+		}
+		d, sentBefore := sent.Load(s.Name)
 		if s.programFiles != nil {
-			if d, _ := sent.Load(s.Name); d == (skillNeeded{}) {
+			if d == (skillNeeded{}) {
 				if s.Files = s.programFiles(); s.Files != nil {
 					sent.Store(s.Name, s.Digest)
 				}
 			}
-			out = append(out, s)
-			continue
-		}
-		if d, ok := sent.Load(s.Name); ok && d == s.Digest {
+		} else if sentBefore && d == s.Digest {
 			s.Files = nil
 		} else {
 			sent.Store(s.Name, s.Digest)
@@ -415,15 +413,8 @@ func (ps *extensions) gateCommands(connectorID string) []string {
 		if !p.Record.Enabled || p.Problem != "" || p.Dir == "" {
 			continue
 		}
-		for _, a := range p.Manifest.Assistants() {
-			if a.Gate == "" {
-				continue
-			}
-			raw, err := os.ReadFile(filepath.Join(p.Dir, filepath.FromSlash(a.Gate)))
-			if err != nil {
-				continue
-			}
-			if gf, err := extension.ParseGate(raw); err == nil && gf.Connector == connectorID {
+		for _, gf := range skillrules.Gates(p) {
+			if gf.Connector == connectorID {
 				out = append(out, gf.Command)
 			}
 		}

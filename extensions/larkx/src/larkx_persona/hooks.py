@@ -446,38 +446,50 @@ def post_json(url, body, headers, timeout):
         return e.code
 
 
+def _read_answer(answer, deadline):
+    """Read at most ANSWER_MOST + 1 bytes within the whole deadline, using the socket timeout per read. Raises
+    TimeoutError once the deadline passes and ValueError for a body shorter than its Content-Length."""
+    read = getattr(answer, "read1", answer.read)
+    data = b""
+    # A response closes its connection once it has the whole body (Python 3.13 and later, inside read1): the
+    # socket is then gone, so it is looked up again before each read.
+    while len(data) <= ANSWER_MOST and not answer.isclosed():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("answer")
+        sock = getattr(getattr(getattr(answer, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(left)
+        chunk = read(min(READ_CHUNK, ANSWER_MOST + 1 - len(data)))
+        if not chunk:
+            break
+        data += chunk
+    if time.monotonic() > deadline:
+        raise TimeoutError("answer")
+    length = (answer.headers.get("Content-Length") or "").strip()
+    if length.isdigit() and len(data) < int(length) and len(data) <= ANSWER_MOST:
+        raise ValueError("answer cut short")
+    return data
+
+
 def fetch_answer(url, body, headers, timeout):
     """POSTs body once and returns (status, content type, body bytes), reading at most ANSWER_MOST + 1 bytes within
-    timeout seconds in all. An error status comes back with an empty body; a redirect is an answer too. A body cut
-    short of its Content-Length raises ValueError."""
+    timeout seconds in all. An error status (including its body) is read with the same deadline; a redirect is an
+    answer too. A body cut short of its Content-Length raises ValueError."""
     deadline = time.monotonic() + timeout
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         answer = opener(url).open(request, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        e.close()
-        return e.code, "", b""
+    except urllib.error.HTTPError as error:
+        # Keep the error body: callers distinguish a definite platform refusal (extension_not_called) from an
+        # unknown proxy/upstream failure. It goes through the same bounded read as a successful response.
+        try:
+            data = _read_answer(error, deadline)
+        finally:
+            error.close()
+        return error.code, error.headers.get("Content-Type") or "", data
     with answer:
-        read = getattr(answer, "read1", answer.read)
-        data = b""
-        # A response closes its connection once it has the whole body (Python 3.13 and later, inside read1): the
-        # socket is then gone, so it is looked up again before each read.
-        while len(data) <= ANSWER_MOST and not answer.isclosed():
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("answer")
-            sock = getattr(getattr(getattr(answer, "fp", None), "raw", None), "_sock", None)
-            if sock is not None:
-                sock.settimeout(left)
-            chunk = read(min(READ_CHUNK, ANSWER_MOST + 1 - len(data)))
-            if not chunk:
-                break
-            data += chunk
-        if time.monotonic() > deadline:
-            raise TimeoutError("answer")
-        length = (answer.headers.get("Content-Length") or "").strip()
-        if length.isdigit() and len(data) < int(length) and len(data) <= ANSWER_MOST:
-            raise ValueError("answer cut short")
+        data = _read_answer(answer, deadline)
         return answer.status, answer.headers.get("Content-Type") or "", data
 
 

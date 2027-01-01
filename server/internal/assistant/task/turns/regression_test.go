@@ -124,7 +124,7 @@ func TestReplayCarriesSessionAndOnlyReleasesMatchingAgent(t *testing.T) {
 	}
 
 	var queued TurnSignal
-	b.Replay("todo", expected, nil, func(n TurnSignal, _ string, _ string, _ []UnlinkedPane) { queued = n })
+	b.Replay("todo", expected, nil, func(n TurnSignal, _ string, _ string, _ []supervisequeue.UnlinkedPane) { queued = n })
 	if queued.Session != "s1" || queued.Machine != "m" {
 		t.Fatalf("replayed signal lost source: %+v", queued)
 	}

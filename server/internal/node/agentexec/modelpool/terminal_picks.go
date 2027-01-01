@@ -2,123 +2,167 @@ package modelpool
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/keyqueue"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// TerminalPicks lives with the resident switch state. The lock protects only
-// snapshots; a write reservation and the pane lock serialize the actual input.
+// TerminalPicks are the choices made for running terminal agents that wait to
+// be typed. They live as long as the resident process. The lock protects only
+// snapshots; a write reservation and the input queue serialize the actual input.
 type TerminalPicks struct {
+	input       keyqueue.Queue
 	mu          sync.Mutex
+	queued      map[string]*recordwire.QueuedModel // model picks of sessions without a state record
+	retries     map[string]queuedRetry
 	permissions map[string]terminalPermission
 	efforts     map[string]effortChange
 	confirmed   map[string]terminalEffort
 	left        map[string]*leftMode // by pane
 }
 
-// TerminalPort supplies the process, input and storage effects for one node
-// connection. No connection or callback is retained in the resident book.
-type TerminalPort interface {
-	terminalHost
-	terminalModes
-	terminalInput
-	terminalEffortDriver
-	terminalQueue
-}
-
-type terminalHost interface {
+// TerminalPaneHost supplies live pane lookup, screen reads and process liveness
+// checks for one node connection. No connection or callback is retained in the
+// resident book.
+type TerminalPaneHost interface {
 	Agent(string) (host.Agent, bool)
 	AgentProcess(string) (int, string)
+	LiveProcess(context.Context, string) (int, string)
 	ProcessAlive(int, string) bool
-	ProcessUnknownError() error
-	ProbeWait() time.Duration
 	ReadPane(context.Context, string, string, int) (string, error)
 	PaneHost(string) (host.Host, host.PaneRef, error)
 	RefreshHost(context.Context, host.Host) error
 	Logf(string, ...any)
 }
 
-type terminalModes interface {
-	ReportModeRestart(id, mode, outcome, reason string)
+// TerminalSessionGate supplies session-level readiness, routing, access checks
+// and list notifications for queued terminal edits.
+type TerminalSessionGate interface {
 	IsGuest(string) bool
 	IsDispatchReadonly(string) bool
-	Refuse(string, string, json.RawMessage) error
-	RefuseI18n(context.Context, string, string, json.RawMessage) error
-	NoPaneForModes(string) error
-	NoteModes(id, mode, effort string)
-	ModesOf(string) (string, string)
-	TakeModesInput(string) func()
-	DriveModes(string) func()
-	TuiSetMode(context.Context, string, string, string) (bool, error)
-	PreservePlanThen(id, prevMode, newMode string)
-	FollowResumeMode(id, mode string)
-	SwitchingRefusal(string) error
-	ValidModes(mode, effort string) error
-}
-
-type terminalInput interface {
-	TerminalInputHeld(text string) bool
 	ModelQueuePane(id, pane, agent string) bool
 	AgentsListRefusal(string) error
 	AwaitingInput(string) bool
-	DialogRefusal(string) error
-	PaneGone(error) bool
-	Finished(error) bool
-	UnreadBox() error
-	TryWrite(string) (func(), bool)
-	TryModesInput(string) (func(), bool)
-	InFlight(string) bool
-	Restarting(string) bool
+	TerminalInputHeld(text string) bool
 	Driving(string) bool
-	NeedsRestart(id, mode string) bool
-	NotifySoon()
-	NotifyEffortChange()
-	HookProcess(string) (int, string)
 	ValidateRoute(context.Context, string, string) error
+	NotifySoon()
+	NotifyEffortChange(onlyOtherServing bool)
 }
 
-type terminalEffortDriver interface {
-	Launcher(string) string
+// TerminalModeOps drives permission-mode updates and reports mode-restart
+// outcomes back to the node.
+type TerminalModeOps interface {
+	ReportModeRestart(id, mode, outcome, reason string)
+	NoPaneForModes(string) error
+	NoteModes(id, mode, effort string)
+	ModesOf(string) (string, string)
+	NeedsRestart(id, mode string) bool
+	DriveModes(string) func()
+	TuiSetMode(context.Context, string, string, string) (bool, error)
+	FollowResumeMode(id, mode string)
+}
+
+// TerminalModelOps resolves models/efforts against launcher catalogs and drives
+// /effort and queued /model applications on the live pane.
+type TerminalModelOps interface {
 	CurrentModel(id string) (launcher, model string)
 	ResolveModel(context.Context, string, string) (string, error)
-	LiveProcess(context.Context, string) (int, string)
 	ModelArg(launcher, model string) string
 	ManagedLauncher(string) (proto.ManagedLauncher, bool)
 	CachedModels(string) (proto.LauncherModels, bool)
 	ProcessEffort(int) string
 	CheckEffortPane(context.Context, string) error
 	StrayPicker(context.Context, string) (bool, error)
-	PaneDialogRefusal(context.Context, string) error
 	DriveEffort(context.Context, string, string, string) error
-	ConfirmModelEffort(id, effort string)
+	ApplyModel(context.Context, string, string, string, *recordwire.QueuedModel) (bool, string, error)
 }
 
-type terminalQueue interface {
-	QueuedModel(string) *recordwire.QueuedModel
-	PutQueuedModel(string, *recordwire.QueuedModel)
-	StartRetry(id string, at time.Time, status string)
-	ClearRetry(string)
-	Backoff(string, *recordwire.QueuedModel)
-	ApplyModel(context.Context, string, string, string, *recordwire.QueuedModel) (bool, string, error)
+// Switches is what the agent waits with besides: being started again, and the switch a model pick takes the place of.
+type Switches interface {
+	// InFlight: it is being started again. UnderWay: that, or its checks run, or it starts by itself; Refusal refuses a
+	// change meanwhile.
+	InFlight(id string) bool
+	UnderWay(id string) bool
+	Refusal(id string) error
+	QueuedModel(id string) *recordwire.QueuedModel
+	QueueModel(id string, q *recordwire.QueuedModel)
 }
 
 // TerminalEdits coordinates the session's three interdependent choices.
 type TerminalEdits struct {
-	port   TerminalPort
-	picks  *TerminalPicks
-	maxAge time.Duration
+	panes    TerminalPaneHost
+	gate     TerminalSessionGate
+	modes    TerminalModeOps
+	models   TerminalModelOps
+	switches Switches
+	picks    *TerminalPicks
+	records  *record.Store
+	exec     *sessionexec.Directory
+	hooks    *hooks.Turns
+	maxAge   time.Duration
 }
 
-func NewTerminalEdits(port TerminalPort, picks *TerminalPicks, maxAge time.Duration) TerminalEdits {
-	return TerminalEdits{port, picks, maxAge}
+// NewTerminalEdits binds the narrow host ports and resident domain books for
+// one node connection. exec must be non-nil for background write-lock paths
+// (TryEffortChange, ProjectPermission); records and hookTurns tolerate nil.
+func NewTerminalEdits(
+	panes TerminalPaneHost,
+	gate TerminalSessionGate,
+	modes TerminalModeOps,
+	models TerminalModelOps,
+	switches Switches,
+	picks *TerminalPicks,
+	records *record.Store,
+	exec *sessionexec.Directory,
+	hookTurns *hooks.Turns,
+	maxAge time.Duration,
+) TerminalEdits {
+	return TerminalEdits{
+		panes:    panes,
+		gate:     gate,
+		modes:    modes,
+		models:   models,
+		switches: switches,
+		picks:    picks,
+		records:  records,
+		exec:     exec,
+		hooks:    hookTurns,
+		maxAge:   maxAge,
+	}
+}
+
+// ErrRestartProcessUnknown refuses Allow All by restart when Persona cannot
+// identify the running claude process so it could not tell when that process exits.
+var ErrRestartProcessUnknown = sessionexec.Refusal(
+	proto.CodeModesProcessUnknown,
+	"Persona cannot tell which Claude Code process runs this session, so it cannot restart it in Full access; check the terminal or stop and resume the session, then try again",
+	struct {
+		Retryable bool `json:"retryable"`
+	}{Retryable: true},
+)
+
+func terminalPaneGone(err error) bool {
+	return herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrTerminalFinished) || errors.Is(err, host.ErrNotRunning)
+}
+
+// InputTurn takes session id's turn at its terminal's settings.
+func (n TerminalEdits) InputTurn(id string) (release func()) { return n.picks.input.Take(id) }
+
+// EffortWaits says that an effort picked for session id is not typed yet.
+func (n TerminalEdits) EffortWaits(id string) bool {
+	c := n.picks.EffortChange(id)
+	return c.target != "" && !c.failed
 }
 
 func editErrorCode(err error) string {

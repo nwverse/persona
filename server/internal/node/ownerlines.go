@@ -68,7 +68,7 @@ func (p ownerLinePoll) of(id string) *listRound {
 
 func (p ownerLinePoll) OneShots() ownerlines.OneShots {
 	n := p.n
-	unlisted, projects := n.runtimes.unlistedTranscripts(), n.personaProjectDirs()
+	unlisted, projects := n.runtimes.UnlistedTranscripts(), n.personaProjectDirs()
 	n.mu.Lock()
 	forked := maps.Clone(n.forked)
 	n.mu.Unlock()

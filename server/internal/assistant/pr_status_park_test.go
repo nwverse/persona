@@ -51,7 +51,7 @@ func TestMaintenanceCompactionKeepsExternalPRPark(t *testing.T) {
 	nodeListed(s, f, row)
 	sweeps(t, s, task.ID, 1)
 	stillTurns(t, "maintenance compaction", turnCounts{}, s, task.ID, f)
-	if got := todoNow(s, task.ID); got.Supervision.Parking() == nil || got.WaitState == nil || slices.Contains(pendingKinds(s, task.ID), sigIdle) || pendingReviewSignal(s, task.ID) {
+	if got := todoNow(s, task.ID); got.Supervision.Parking() == nil || got.WaitState == nil || slices.Contains(pendingKinds(s, task.ID), supervisequeue.SigIdle) || pendingReviewSignal(s, task.ID) {
 		t.Fatal("compaction completion changed the park or queued a task signal")
 	}
 	s.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "merged"}}

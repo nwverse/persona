@@ -3,6 +3,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"runtime"
 	"syscall"
@@ -22,7 +23,7 @@ func BenchmarkScanProcesses(b *testing.B) {
 	for b.Loop() {
 		hostproc.InvalidateProcSnapshot()
 		machineops.ScanClaudeProcesses()
-		scanCodexProcesses()
+		codexdiscovery.Scan()
 	}
 	b.ReportMetric(float64(threadCPU(b)-start)/float64(b.N), "cpu-ns/op")
 }

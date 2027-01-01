@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"cmp"
 	"context"
 	"net/http"
 	"slices"
@@ -10,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -88,7 +88,7 @@ func (h *Hub) forwardTaskRead(w http.ResponseWriter, r *http.Request) {
 // taskReaders forwards a single requested manager directly, including its validators. The Hub owns the validators
 // for an aggregate, even with just one eligible manager, and asks each manager with its own (federation.Validators).
 func (h *Hub) taskReaders(w http.ResponseWriter, r *http.Request) []federation.Reader {
-	ids, body, ok := h.mergedAsk(w, r)
+	ids, body, ok := h.lists().Participants(w, r)
 	if !ok {
 		return nil
 	}
@@ -108,17 +108,17 @@ func (h *Hub) taskReaders(w http.ResponseWriter, r *http.Request) []federation.R
 		return nil
 	}
 	if len(ids) == 1 {
-		h.taskReadOn(w, withBody(r, body), targets[0])
+		h.taskReadOn(w, lists.WithBody(r, body), targets[0])
 		return nil
 	}
 	readers := make([]federation.Reader, len(targets))
 	for index, target := range targets {
 		readers[index] = func(ctx context.Context) (assistantwire.TaskManagerID, assistantwire.HTTPResponse) {
-			output := newBufferedWriter()
-			asked := withBody(r.WithContext(ctx), body)
+			output := lists.NewBuffer()
+			asked := lists.WithBody(r.WithContext(ctx), body)
 			federation.Ask(ctx, asked.Header, assistantwire.TaskManagerID(target.conn.ident.ID))
 			h.taskReadOn(output, asked, target)
-			return assistantwire.TaskManagerID(target.conn.ident.ID), assistantwire.HTTPResponse{Status: cmp.Or(output.status, http.StatusOK), Header: output.header, Body: output.body.Bytes()}
+			return assistantwire.TaskManagerID(target.conn.ident.ID), output.Reply()
 		}
 	}
 	return readers

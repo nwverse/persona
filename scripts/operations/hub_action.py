@@ -209,6 +209,12 @@ def write_json_private(path, value):
         temporary.unlink(missing_ok=True)
 
 
+def resolve_prebuilt_dir(path: Path) -> Path:
+    # Anchor relative paths to the caller's cwd before invoking deploy.sh with cwd=args.worktree,
+    # without dereferencing symlinks so prebuilt_artifacts.py still rejects symlinked bundle roots.
+    return path if path.is_absolute() else Path.cwd() / path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("notify", "status", "deploy", "web"))
@@ -219,6 +225,7 @@ def main():
     parser.add_argument("--worktree", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--prebuilt-dir", type=Path)
     args = parser.parse_args()
     if args.action == "notify":
         if not args.title:
@@ -247,6 +254,14 @@ def main():
     if os.environ.get("PERSONA_OPERATION_DEPLOY_LOCKED") != "1":
         return subprocess.call([sys.executable, str(ROOT / "scripts/operations/operation_lock.py"), "deploy", "--",
                                 sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    prebuilt_dir = args.prebuilt_dir
+    if prebuilt_dir is None:
+        env_prebuilt = os.environ.get("PERSONA_DEPLOY_PREBUILT_DIR", "").strip()
+        if env_prebuilt:
+            prebuilt_dir = Path(env_prebuilt)
+    if prebuilt_dir is not None:
+        prebuilt_dir = resolve_prebuilt_dir(prebuilt_dir)
+    prebuilt_args = ["--prebuilt-dir", str(prebuilt_dir)] if prebuilt_dir is not None else []
     built_web = args.worktree / "web/dist"
     installed_web = state_root() / "web"
     if args.action == "web":
@@ -254,14 +269,14 @@ def main():
         if bundled_web_matches(receipt, args.commit, built_web, installed_web):
             print("web deployment SUCCESS commit=" + args.commit + " matching bundled artifact", flush=True)
             return 0
-        result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", "web"], cwd=args.worktree)
+        result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", *prebuilt_args, "web"], cwd=args.worktree)
         if result:
             return result
         if not installed_web_matches(built_web, installed_web):
             raise RuntimeError("installed web artifact does not match the built tree")
         print("web deployment SUCCESS commit=" + args.commit, flush=True)
         return 0
-    result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", args.machine], cwd=args.worktree)
+    result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", *prebuilt_args, args.machine], cwd=args.worktree)
     if result:
         return result
     evidence = verify(args.commit, args.worktree)

@@ -17,28 +17,33 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// TestCursorProbeWireConnectsNodeInboxPolicy verifies that cursor_probe_wire.go wires the
-// read-only path and command probes to the node inbox policy without importing node in cursor.
+// TestCursorProbeWireConnectsNodeInboxPolicy verifies that the bridge host supplies the node inbox read-only
+// path and command policy without making cursor import node.
 func TestCursorProbeWireConnectsNodeInboxPolicy(t *testing.T) {
 	home := t.TempDir()
 	workDir := filepath.Join(home, "repo")
 	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if !cursor.PathAllowedProbe(home, filepath.Join(workDir, "pkg", "main.go"), workDir, false) {
-		t.Fatal("PathAllowedProbe rejected normal workspace path")
+	policy := cursorInboxPolicy{}
+	if !policy.PathAllowed(home, filepath.Join(workDir, "pkg", "main.go"), workDir, false) {
+		t.Fatal("PathAllowed rejected normal workspace path")
 	}
-	if !cursor.LocalBashProbe(home, "git status --short", workDir, workDir) {
-		t.Fatal("LocalBashProbe rejected read-only git status")
+	if !policy.LocalBashAllowed(home, "git status --short", workDir, workDir) {
+		t.Fatal("LocalBashAllowed rejected read-only git status")
 	}
-	if cursor.LocalBashProbe(home, "rm -rf pkg", workDir, workDir) {
-		t.Fatal("LocalBashProbe allowed mutating bash command")
+	if policy.LocalBashAllowed(home, "rm -rf pkg", workDir, workDir) {
+		t.Fatal("LocalBashAllowed allowed mutating bash command")
 	}
-	if !cursor.LocalCommandProbe(home, "pwd", nil, workDir, false) {
-		t.Fatal("LocalCommandProbe rejected read-only pwd")
+	if !policy.LocalCommandAllowed(home, "pwd", nil, workDir, false) {
+		t.Fatal("LocalCommandAllowed rejected read-only pwd")
 	}
-	if cursor.LocalCommandProbe(home, "rm", []string{"-rf", "pkg"}, workDir, false) {
-		t.Fatal("LocalCommandProbe allowed mutating rm")
+	if policy.LocalCommandAllowed(home, "rm", []string{"-rf", "pkg"}, workDir, false) {
+		t.Fatal("LocalCommandAllowed allowed mutating rm")
+	}
+	n := &Node{home: home}
+	if _, ok := n.cursorBridgeHost().(cursor.ReadonlyPolicyHost); !ok {
+		t.Fatal("cursor bridge host does not expose the explicit readonly policy")
 	}
 }
 

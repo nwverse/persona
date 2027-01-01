@@ -13,13 +13,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Right after a message starts a session, claude has not written its transcript yet: the phone's backlog request
 // must get an empty chat, not "transcript not found" (which flashed as an error on the chat page). So does every
-// session that may not have written its first line yet (startingSession): one that runs (a live agent, an assistant
+// session that may not have written its first line yet (StartingSession): one that runs (a live agent, an assistant
 // process, an external start under way), waits for its first message, has a start under way or one that failed a
 // moment ago, or was started within the start bound. A known session that is none of these is not_found
 // (TestReadsOfAGoneTranscriptAreNotFound), and so is an unknown id.
@@ -46,7 +47,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 	if err := n.starts.add(sessions["a start that just failed"], failed); err != nil {
 		t.Fatal(err)
 	}
-	_, done := n.beginExternalStartup(context.Background(), sessions["an external start under way"])
+	_, done := n.processes.BeginExternalStart(context.Background(), sessions["an external start under way"])
 	defer done()
 	for what, id := range sessions {
 		res, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
@@ -62,7 +63,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 		}
 	}
 	_, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"99999999-2222-3333-4444-555555555555"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
 		t.Fatalf("an unknown session should still fail, got %v", err)
 	}
 }
@@ -226,22 +227,21 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	}
 	gone := func(what, id string) {
 		t.Helper()
-		if _, err := items(id); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		if _, err := items(id); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 			t.Errorf("%s: want not_found no_transcript, got %v", what, err)
 		}
 	}
 
 	// A thread a ready app-server has loaded, with no rollout yet.
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	codexHome := canonicalCodexHome(filepath.Join(home, ".codex"), home)
-	n.codices.config.LegacyHome = codexHome
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: codexHome})
 	const thread = "019a0000-0000-7000-8000-000000000001"
-	if id := n.registerCodex(codexHome, thread, ""); id != thread {
+	if id := n.codexPool.Register(codexHome, thread, ""); id != thread {
 		t.Fatalf("registered as %q", id)
 	}
 	gone("a Codex thread no app-server has loaded", thread)
-	n.codices.remotes = map[string]*codexRemote{"app": {n: n, spec: proto.CodexServer{ID: "app", Home: codexHome}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, publicID: thread}}}}
+	fixtureOwner(t, n, codexHome, "app", thread, false)
 	empty("a Codex thread an app-server has loaded", thread)
 
 	// A Codex waiting row long open, which no host refresh has registered again yet; once it left its pane, gone.
@@ -296,7 +296,7 @@ func TestItemsOfASessionWhileItsResumeRuns(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("the Resume never typed its line")
 			}
-			if refused && n.transcriptPath(id) != "" {
+			if refused && n.TranscriptPath(id) != "" {
 				t.Error("the refused turn's file is still there")
 			}
 			if res, err := read(); err != nil {

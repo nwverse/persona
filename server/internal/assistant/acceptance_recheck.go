@@ -100,7 +100,7 @@ func (s *Service) finishAcceptanceAttestation(ctx context.Context, id string, as
 	if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt); err != nil {
 		return acceptResult{}, err
 	}
-	s.signal(superviseSignal{Todo: id, Kind: sigCheck, Report: checkDecidedReport, Key: "acceptance_attested@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: receipt.Choice, Decision: s.signalDecision(ctx, a)})
+	s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigCheck, Report: supervisequeue.CheckDecidedReport, Key: "acceptance_attested@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: receipt.Choice, Decision: s.signalDecision(ctx, a)})
 	return acceptSucceeded(), nil
 }
 
@@ -228,8 +228,6 @@ func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error
 	return s.enqueueAcceptanceRecheck(ctx, id)
 }
 
-const sigAcceptanceRecheck = "acceptance_recheck"
-
 func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error {
 	t, ok := s.todoNow(id)
 	if !ok || t.DoneAt != nil {
@@ -239,7 +237,7 @@ func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error
 	if pending == nil || t.Supervision.Supervisor == "" {
 		return nil
 	}
-	if !s.signalReplacing(nil, superviseSignal{Todo: id, Kind: sigAcceptanceRecheck, Key: pending.Key, At: pending.At, To: t.Supervision.Supervisor}) {
+	if !s.signalReplacing(nil, supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigAcceptanceRecheck, Key: pending.Key, At: pending.At, To: t.Supervision.Supervisor}) {
 		return nil
 	}
 	key := pending.Key
@@ -270,7 +268,7 @@ func (s *Service) sweepAcceptanceRechecks(ctx context.Context) {
 	}
 }
 
-func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false

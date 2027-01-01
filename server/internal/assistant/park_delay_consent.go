@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -242,13 +243,13 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptance.Ask
 	}
 	// "Do it now", another option, or free text: no park. The ordinary check-decided signal is the immediate handback
 	// to the supervisor (its prompt says the answer was not sent to the Agent).
-	g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkDecidedReport,
-		Key: checkDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: choice,
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigCheck, Report: supervisequeue.CheckDecidedReport,
+		Key: supervisequeue.CheckDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: choice,
 		Decision: s.signalDecision(ctx, a), Told: told}
 	if imgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx); len(imgs) > 0 {
 		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(a.AskedAt)
 	}
-	if ag := scheduleAgent(t); ag.SessionID != "" {
+	if ag := todobook.ScheduledAgent(t); ag.SessionID != "" {
 		g.Machine, g.Session = ag.MachineID, ag.SessionID
 	}
 	if s.agentSupervised(t) {

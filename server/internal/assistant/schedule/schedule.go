@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -91,10 +92,12 @@ type Task struct {
 	PageHeader     string `json:"-"`
 	DirectionTodos string `json:"-"`
 	AgedDecisions  string `json:"-"`
-	// Owner marks a task created through a built-in module schedule slot. It is
-	// persisted for the reverse binding but never projected to clients, and
-	// generic task APIs cannot change the task or its owner.
-	Owner *taskOwner `json:"owner,omitempty"`
+	// Owner is the retained top-level owner marker of a legacy module schedule
+	// task. It is an opaque raw object (including events_from and any future
+	// fields) preserved byte-for-byte across load, save and ordinary list
+	// write-back; its non-nil presence is the only isolation predicate, and it
+	// is distinct from Script.Owner, the string approval identity.
+	Owner *json.RawMessage `json:"owner,omitempty"`
 
 	WorkoutID        string                     `json:"workout_id,omitempty"`
 	ID               string                     `json:"id"`
@@ -165,6 +168,11 @@ type Task struct {
 	// The conversation it came from (on MachineID), runs go into it; empty = the task's own conversation.
 	MachineID string `json:"machine_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
+	// OriginMachineID/OriginSessionID are the immutable conversation that created the task. They survive clearing
+	// SessionID for fresh conversations, push, quiet runs, space moves and self-rescheduling. Old records fall back
+	// through run history and SessionID in TaskOriginForRun.
+	OriginMachineID string `json:"origin_machine_id,omitempty"`
+	OriginSessionID string `json:"origin_session_id,omitempty"`
 	// The task's own conversation, set by the hub (2026-11-01: each run used to start a new one, so "compare with yesterday" had
 	// nothing to compare with): the first run starts it on the assistant's machine with RunLauncher, later runs are
 	// sent into it. Empty = the next run starts one (the app's "New chat next time"); so does a conversation that is gone or
@@ -656,11 +664,13 @@ type Schedule struct {
 	deletedBy map[string]taskDeletion
 	// LimitWait: tests' wait before retrying a run a usage limit stopped (nil: until the reset, limitRetryWait).
 	LimitWait func(reset, now time.Time) time.Duration `json:"-"`
-	// RetryWait, RecoveryWait: tests' delays before this schedule tries again a usage-limit retry it could not check
-	// (0: DelayedWaitRetryAt's 5 s), and a usage-limit retry or receipt recheck whose release or rearm failed (0:
-	// DelayedWaitRecoveryDelay). Per schedule: a package variable raced with the waits earlier tests left running.
+	// RetryWait, RecoveryWait, RunRetry: tests' delays before this schedule tries again a usage-limit retry it could not
+	// check (0: DelayedWaitRetryAt's 5 s), a usage-limit retry or receipt recheck whose release or rearm failed (0:
+	// DelayedWaitRecoveryDelay), and a failed run's automatic retry (0: RunRetryDelay). Per schedule: a package variable
+	// raced with the waits earlier tests left running.
 	RetryWait    time.Duration `json:"-"`
 	RecoveryWait time.Duration `json:"-"`
+	RunRetry     time.Duration `json:"-"`
 	// now: tests' clock override for scheduled-dispatch recovery (nil: time.Now).
 	now func() time.Time
 }
@@ -786,7 +796,7 @@ func (c *Component) LoadSchedule(ctx context.Context) *Schedule {
 		if hasCAS {
 			newRev, saved, err := cas.CompareSettingRevision(ctx, TasksKey, tasksRev, tasks)
 			if err != nil {
-				c.host.ObserveStoreWriteErr(err)
+				c.observeStoreWriteErr(err)
 				c.host.Logf("save tasks: %v", err)
 				return sc
 			}
@@ -801,7 +811,7 @@ func (c *Component) LoadSchedule(ctx context.Context) *Schedule {
 				}
 			}
 		} else if err := st.PutSetting(ctx, TasksKey, tasks); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks: %v", err)
 			return sc
 		}
@@ -928,7 +938,7 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 			return ErrScheduleSave
 		}
 		if err := st.PutSettings(ctx, map[string]any{TasksKey: tasks, RunsKey: runs}); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks and intentional skips: %v", err)
 			return wrapScheduleSaveErr(err)
 		}
@@ -936,7 +946,7 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 		sc.persistedRuns, sc.persistedRunsLoaded = cloneRuns(runs), true
 	} else if st := c.host.Store(); st != nil {
 		if err := st.PutSetting(ctx, TasksKey, tasks); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("save tasks: %v", err)
 			return wrapScheduleSaveErr(err)
 		}
@@ -1158,7 +1168,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	} else if requestrole.Visitor(ctx) != "" && (wakeOn != nil || a.Inbox != nil || a.taskInboxDestination.present() || hasDelivery) {
 		return "", errors.New("a visitor's follow-up cannot wake on, fill or post to the owner's chats or Inbox (wake_on, inbox, delivery)")
 	}
-	if err := c.validateScheduleTodo(ctx, sessionID, a.TodoID); err != nil {
+	if err := c.validateScheduleTodo(ctx, machine, sessionID, a.TodoID); err != nil {
 		return "", err
 	}
 	link, err := todoLinkArg(a.TodoID, a.StallPolicy)
@@ -1241,7 +1251,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	space, _ := c.host.SelfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Tags: tags, Prompt: prompt, Repeat: RepeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
+		MachineID: machine, OriginMachineID: machine, OriginSessionID: sessionID, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
 		Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
 	var end time.Time
 	var hasUntil, clearUntil bool
@@ -1634,12 +1644,22 @@ func (c *Component) ScheduleTaskAccess(ctx context.Context, machine, self, calle
 
 // DeleteTask removes a task (the app, or the hub undoing one it just made); false when there is none.
 func (c *Component) DeleteTask(ctx context.Context, id string) (bool, error) {
-	return c.DeleteTaskFrom(ctx, id, "")
+	return c.deleteTaskFrom(ctx, id, "", true)
 }
 
 // DeleteTaskFrom is deleteTask by conversation sessionID's cancel_followup / delete_routine ("": not a
 // conversation's), noting which conversation deleted it (deletedBy).
 func (c *Component) DeleteTaskFrom(ctx context.Context, id, sessionID string) (bool, error) {
+	return c.deleteTaskFrom(ctx, id, sessionID, true)
+}
+
+// DiscardTask removes a task that was never accepted, without storing the deletion receipt used to keep
+// an already accepted workout from being recreated.
+func (c *Component) DiscardTask(ctx context.Context, id string) (bool, error) {
+	return c.deleteTaskFrom(ctx, id, "", false)
+}
+
+func (c *Component) deleteTaskFrom(ctx context.Context, id, sessionID string, keepReceipt bool) (bool, error) {
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return false, err
@@ -1653,9 +1673,11 @@ func (c *Component) DeleteTaskFrom(ctx context.Context, id, sessionID string) (b
 			return false, nil
 		}
 		deletedPageID = sc.Tasks[i].PageID
-		if err := c.host.KeepWorkoutReceipt(ctx, sc.Tasks[i]); err != nil {
-			sc.Mu.Unlock()
-			return false, err
+		if keepReceipt {
+			if err := c.host.KeepWorkoutReceipt(ctx, sc.Tasks[i]); err != nil {
+				sc.Mu.Unlock()
+				return false, err
+			}
 		}
 		tasks := slices.Delete(slices.Clone(sc.Tasks), i, i+1)
 		if err := c.SaveLocked(sc, tasks); err != nil {
@@ -1694,7 +1716,7 @@ func (sc *Schedule) noteDeletionLocked(id, sessionID string, now time.Time) {
 }
 
 func (c *Component) scheduleSpaceVisible(ctx context.Context, caller string, scope spaceprofile.ListScope, task string) bool {
-	return c.host.ListScopeIncludes(scope, task) && !c.host.CrossSpaceDenied(ctx, caller, task)
+	return spaceprofileadapt.CheckListScope(scope, task) == nil && !c.host.CrossSpaceDenied(ctx, caller, task)
 }
 
 func (c *Component) DescribeSchedule(ctx context.Context, space string) string {
@@ -1786,40 +1808,75 @@ type RoutinePage interface {
 	Edited(ctx context.Context)
 }
 
+type routineEditArgs struct {
+	taskInboxDestination
+	ExecutionMachineID *string         `json:"execution_machine_id"`
+	TodoID             *string         `json:"todo_id"`
+	PageID             *string         `json:"page_id"`
+	FreshEachRun       *bool           `json:"fresh_each_run"`
+	ID                 string          `json:"id"`
+	Title              string          `json:"title"`
+	Tags               *[]string       `json:"tags"`
+	Prompt             string          `json:"prompt"`
+	Time               string          `json:"time"`
+	Weekdays           []int           `json:"weekdays"`
+	Cron               string          `json:"cron"`
+	Enabled            *bool           `json:"enabled"`
+	Report             *bool           `json:"report"`
+	CatchUp            *int            `json:"catch_up_window_minutes"`
+	Push               *string         `json:"push"`
+	Inbox              *string         `json:"inbox"`
+	Until              json.RawMessage `json:"until"`
+	RunIf              json.RawMessage `json:"run_if"`
+	Launcher           *string         `json:"launcher"`
+	Model              *string         `json:"model"`
+	Effort             *string         `json:"effort"`
+	Tier               *string         `json:"tier"`
+	Delivery           json.RawMessage `json:"delivery"`
+	UserRequested      bool            `json:"user_requested"`
+	AckAlert           string          `json:"ack_alert"`
+	AckNote            string          `json:"ack_note"`
+}
+
+// routineEditRequiresOrigin is the security whitelist: only pausing (Enabled=false) and/or changing tags may be
+// performed by a non-origin conversation without server-verified run provenance. Every other explicit update is
+// protected.
+func routineEditRequiresOrigin(a routineEditArgs, hasDelivery bool) bool {
+	if a.Enabled != nil && *a.Enabled {
+		return true
+	}
+	if a.Title != "" || a.Prompt != "" || len(a.RunIf) != 0 || a.Time != "" || a.Weekdays != nil || a.Cron != "" ||
+		len(a.Until) != 0 || a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.taskInboxDestination.present() ||
+		a.ExecutionMachineID != nil || a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil ||
+		a.TodoID != nil || a.Report != nil || a.CatchUp != nil || a.PageID != nil || hasDelivery || len(a.Delivery) != 0 {
+		return true
+	}
+	return false
+}
+
+func routineCallerMatchesOrigin(machine, self string, task Task, runVerified bool) bool {
+	machine = strings.TrimSpace(machine)
+	self = strings.TrimSpace(self)
+	if machine == "" || self == "" {
+		return false
+	}
+	if task.OriginSessionID != "" && task.OriginMachineID == machine && task.OriginSessionID == self {
+		return true
+	}
+	if runVerified {
+		return true
+	}
+	// Legacy records predate immutable origin fields. Their exact persisted source session is the only fallback;
+	// an unrelated same-space conversation must not inherit it.
+	if task.OriginSessionID == "" && task.SessionID != "" && task.MachineID == machine && task.SessionID == self {
+		return true
+	}
+	return false
+}
+
 // ToolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
 func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
-	var a struct {
-		taskInboxDestination
-		ExecutionMachineID *string `json:"execution_machine_id"`
-
-		TodoID       *string         `json:"todo_id"`
-		PageID       *string         `json:"page_id"`
-		FreshEachRun *bool           `json:"fresh_each_run"`
-		ID           string          `json:"id"`
-		Title        string          `json:"title"`
-		Tags         *[]string       `json:"tags"`
-		Prompt       string          `json:"prompt"`
-		Time         string          `json:"time"`
-		Weekdays     []int           `json:"weekdays"`
-		Cron         string          `json:"cron"`
-		Enabled      *bool           `json:"enabled"`
-		Report       *bool           `json:"report"` // left out: kept
-		CatchUp      *int            `json:"catch_up_window_minutes"`
-		Push         *string         `json:"push"`  // left out: a new routine defaults to asked, an existing one keeps its push
-		Inbox        *string         `json:"inbox"` // left out: a new routine puts nothing in the Inbox, an existing one keeps its setting
-		Until        json.RawMessage `json:"until"`
-		RunIf        json.RawMessage `json:"run_if"`
-		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string `json:"launcher"`
-		Model    *string `json:"model"`
-		Effort   *string `json:"effort"`
-		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
-		Tier          *string         `json:"tier"`
-		Delivery      json.RawMessage `json:"delivery"`
-		UserRequested bool            `json:"user_requested"`
-		AckAlert      string          `json:"ack_alert"`
-		AckNote       string          `json:"ack_note"`
-	}
+	var a routineEditArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
@@ -1843,7 +1900,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if err != nil {
 		return "", err
 	}
-	if err := s.validateScheduleTodo(ctx, self, a.TodoID); err != nil {
+	if err := s.validateScheduleTodo(ctx, machine, self, a.TodoID); err != nil {
 		return "", err
 	}
 	runIf, err := ParseRoutineCheck(a.RunIf)
@@ -2065,6 +2122,10 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	// Prepare and validate the candidate task before showing any confirmation card
 	// so invalid arguments, missing IDs, or owner-only restrictions fail immediately.
 	mayBeMain := s.mayBeMainNow(ctx)
+	runOriginVerified := false
+	if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
+		runOriginVerified = s.VerifiedRunTaskFor(ctx, machine, self, a.ID)
+	}
 	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return "", err
@@ -2093,6 +2154,10 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			sc.Mu.Unlock()
 			return "", ErrTaskSelectionsOwner
 		}
+		if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, old, runOriginVerified) {
+			sc.Mu.Unlock()
+			return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
+		}
 		candidate, err = applyRoutineArgs(ctx, old, false, now, mayBeMain)
 		sc.Mu.Unlock()
 		if err != nil {
@@ -2100,7 +2165,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 	} else {
 		newID = "rt_" + randomHex(4)
-		base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC()}
+		base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC(),
+			OriginMachineID: machine, OriginSessionID: self}
 		if pageTarget != nil {
 			base.PageID = pageTarget.ID()
 		}
@@ -2150,6 +2216,10 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	commitRoutine := func(applyCtx context.Context) (string, error) {
 		applyNow := time.Now()
 		applyMayBeMain := s.mayBeMainNow(applyCtx)
+		commitRunOriginVerified := false
+		if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
+			commitRunOriginVerified = s.VerifiedRunTaskFor(applyCtx, machine, self, a.ID)
+		}
 		sc, lockErr := s.LockedSchedule(applyCtx)
 		if lockErr != nil {
 			return "", lockErr
@@ -2182,6 +2252,10 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				sc.Mu.Unlock()
 				return "", ErrTaskSelectionsOwner
 			}
+			if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, prev, commitRunOriginVerified) {
+				sc.Mu.Unlock()
+				return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
+			}
 			if unchangedRunIf && !sameRoutineCheck(prev.RunIf, runIf) {
 				sc.Mu.Unlock()
 				return "", errors.New("run_if changed while the routine was being updated; retry the update")
@@ -2193,7 +2267,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", applyErr
 			}
 		} else {
-			base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: applyNow.UTC()}
+			base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: applyNow.UTC(),
+				OriginMachineID: machine, OriginSessionID: self}
 			if pageTarget != nil {
 				base.PageID = pageTarget.ID()
 			}
@@ -2318,7 +2393,7 @@ func (s *Component) askBriefingNotice(ctx context.Context, machine, self string,
 		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
 		ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
 		Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
-		CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
+		CreatedAt: askedAt, ExpiresAt: askedAt.Add(DefaultSettingCardWait),
 	})
 	return err == nil && answer.UserAllowed(), err
 }
@@ -2628,11 +2703,11 @@ func taskSpaceDisabled(host any, task Task) bool {
 var errTaskSpaceDisabled = errors.New("task space module is disabled")
 
 func (c *Component) RunDue(ctx context.Context, now time.Time) {
-	if ctx.Err() != nil || c.host.IsStopping() || schedulesPaused(ctx, c.host) {
+	if ctx.Err() != nil || c.isStopping() || schedulesPaused(ctx, c.host) {
 		return // before reading/planning due tasks: nothing is admitted, advanced, skipped or recorded
 	}
 	loc := c.host.Location(ctx)
-	ownerHold := c.host.OwnerHold(now) // read before schedule.mu
+	ownerHold := c.ownerHold(now) // read before schedule.mu
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return // this turn is skipped: a task run now could not be marked as run
@@ -2892,7 +2967,7 @@ func (c *Component) runTaskAttempt(t Task, due, now time.Time, manual, retried b
 	}
 	kernel := dispatchKernel{
 		state: &c.sched, verify: c.verifyDispatchLocked, executor: c,
-		stopped: c.host.IsStopping, logf: c.logf, retry: c.transientRetryPolicy(), jitter: c.transientJitterRand(),
+		stopped: c.isStopping, logf: c.logf, retry: c.transientRetryPolicy(), jitter: c.transientJitterRand(),
 	}
 	return kernel.run(t, due, now, manual, retried, initialAttempt, dispatch)
 }
@@ -2914,10 +2989,10 @@ func (s *Component) resumeOwn(ctx context.Context, machine, sid string, params m
 	if c, ok := s.host.Session(ctx, machine, sid); ok && models.SignedOut(c) && (c.Agent == "" || c.Agent == "claude") {
 		params["config_dir"] = meetingProfile
 	}
-	if err := s.host.ValidateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
+	if err := s.validateTaskSelections(ctx, machine, sid, params, promptSelections); err != nil {
 		return err
 	}
-	s.host.ClearConversationOriginDevice(sid)
+	s.clearOriginDevice(sid)
 	if err := dispatch.check(ctx); err != nil {
 		return err
 	}
@@ -2973,7 +3048,7 @@ func (c *Component) DeliverScheduleFailure(ctx context.Context, t Task, run Sche
 	if !t.Facts && !t.Report {
 		if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, run.ID, body)
-			if _, kept := c.host.KeepNoticeLater(to, src, title, text); kept {
+			if _, kept := c.keepNoticeLater(to, src, title, text); kept {
 				c.host.Publish(ctx)
 				return true, nil
 			}
@@ -3106,7 +3181,7 @@ func (c *Component) stateWithoutManagerCards(machine, id string) (state string, 
 		d.State = ""
 	}
 	d.PendingInteractions = 0
-	d.State, _ = c.host.StateWithBackground(c.host.AgentState(d, d.SeenAt), d)
+	d.State, _ = fleetstate.StateWithBackground(fleetstate.AgentState(d, d.SeenAt), d)
 	return logicalrow.DeliveryState(&d), true
 }
 
@@ -3268,7 +3343,7 @@ func (c *Component) startScheduledRunTracked(run ScheduleRun, t Task, m *assista
 		c.briefing.Sent(sent, t)
 	}
 	if !t.PushesOnlyAsked() {
-		c.host.NoteReportTurn(run.SessionID) // its answer is pushed however quick it was (#3438)
+		c.noteReportTurn(run.SessionID) // its answer is pushed however quick it was (#3438)
 	}
 	run.Phase = assistantwire.ScheduleAccepted
 	if m == nil {
@@ -3483,7 +3558,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		if device, ok := c.host.Device(checkCtx, m.ID); !ok || !device.Online {
 			return nil
 		}
-		items, read := c.host.LastTurnItems(checkCtx, m.ID, run.SessionID)
+		items, read := c.lastTurnItems(checkCtx, m.ID, run.SessionID)
 		if !read || checkCtx.Err() != nil {
 			return nil
 		}
@@ -3576,6 +3651,11 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			}
 			if len(turn) > 0 {
 				if failure == "" {
+					if !receiptOutput(turn) {
+						c.host.Logf("scheduled run confirmation rejected run_id=%s session_id=%s reason=missing_output", run.ID, run.SessionID)
+						unconfirmed()
+						return
+					}
 					var known bool
 					if failure, known = c.questionCheckFailure(baseCtx, run); !known {
 						unconfirmed()
@@ -3617,7 +3697,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		if text != "" && run.Phase != "" {
 			// Never replay the schedule for an error belonging to a later input.
-			if items, read := c.host.LastTurnItems(ctx, m.ID, run.SessionID); read && len(items) > 0 && items[0].Role == "user" && items[0].Kind == proto.KindText && !matchesRun(items, run, t.StateRunKey) {
+			if items, read := c.lastTurnItems(ctx, m.ID, run.SessionID); read && len(items) > 0 && items[0].Role == "user" && items[0].Kind == proto.KindText && !matchesRun(items, run, t.StateRunKey) {
 				unconfirmed()
 				cancelVerify()
 				return
@@ -3638,7 +3718,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			// WaitTurnEndTracked also serves page refreshes and retains its historical weak-terminal exits. A scheduled
 			// run additionally needs this run's own terminal output before it can fail as no_output or commit success. Every
 			// weak exit (working-to-idle, NeedsYou and bounded unknown reads) stays open here until the hard watch deadline.
-			if items, read := c.host.LastTurnItems(ctx, m.ID, run.SessionID); read {
+			if items, read := c.lastTurnItems(ctx, m.ID, run.SessionID); read {
 				turnItems = items
 				_, turn := splitLastTurn(items)
 				_, body := t.promptParts()
@@ -3652,7 +3732,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 				run.emptyAnswer = true
 				// Its failure is pushed below. NoteAsked holds back the conversation's finished pushes for the next three
 				// minutes (notifyFinished), so the turn's own "Morning briefing · done" does not go out next to it.
-				c.host.NoteAsked(run.SessionID)
+				c.noteAsked(run.SessionID)
 			}
 		}
 		if text == "" {
@@ -3860,7 +3940,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		finishWatch()
 		c.host.Logf("task %s run %s transient failure (%d/%d), retrying in %s: %s",
 			t.ID, run.ID, nextAttempt, retryPolicy.watchMaxRetries, delay.Round(time.Second), text)
-		if c.sched.waitRetry(baseCtx, t.ID, delay, nil) != nil || c.host.IsStopping() {
+		if c.sched.waitRetry(baseCtx, t.ID, delay, nil) != nil || c.isStopping() {
 			return
 		}
 		if c.hasPendingTransientWake(m.ID, run.SessionID) {
@@ -3869,7 +3949,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		cur, ok := c.RetryStillDue(rctx, t.ID, run)
 		rcancel()
-		if !ok || c.host.IsStopping() {
+		if !ok || c.isStopping() {
 			return
 		}
 		c.sched.startInflight()
@@ -3985,14 +4065,15 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		c.host.Logf("task %s run %s: the provider refused the turn on safeguards; not sent again", t.ID, run.ID)
 		return
 	}
+	if cmp.Or(sessionCode, textCode) == proto.TurnErrorAccountRestricted || modelretry.AccountRestricted(full) {
+		c.host.Logf("task %s run %s: explicit account restriction; skipping automatic retry", t.ID, run.ID)
+		return
+	}
 	if !briefing && (alreadyNotified || (!transientTurn && isNonRetryableTurnFailure(failedSession, sessionCode, textCode, full))) {
 		c.host.Logf("task %s run %s: non-retryable or already-notified failure; skipping automatic retry", t.ID, run.ID)
 		return
 	}
-	delay := RunRetryDelay
-	if c.host.RunRetry() > 0 {
-		delay = c.host.RunRetry()
-	}
+	delay := c.runRetryDelay()
 	if c.sched.waitRetry(baseCtx, t.ID, delay, nil) != nil {
 		return
 	}
@@ -4005,7 +4086,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cur, ok := c.RetryStillDue(rctx, t.ID, run)
 	rcancel()
-	if !ok || c.host.IsStopping() {
+	if !ok || c.isStopping() {
 		return
 	}
 	c.sched.startInflight()
@@ -4158,7 +4239,7 @@ func (h scheduledRunTurnHost) Session(ctx context.Context, machine, sid string) 
 }
 
 func scheduledTurnWorking(row proto.Session) bool {
-	return !row.Starting && len(row.Queued) == 0 && (row.Status == proto.StatusWorking || row.State == proto.StateWorking && !row.BackgroundWorking)
+	return !row.Starting && !proto.HasQueuedInput(row) && (row.Status == proto.StatusWorking || row.State == proto.StateWorking && !row.BackgroundWorking)
 }
 
 func (h scheduledRunTurnHost) MidTurnTail(ctx context.Context, machine, sid string) ([]proto.Item, bool) {
@@ -4429,15 +4510,7 @@ func lateness(due, at time.Time) string {
 }
 
 // HumanDuration: "25 minutes" / "3 hours" / "2 days" (in Chinese).
-func HumanDuration(d time.Duration) string {
-	switch {
-	case d < time.Hour:
-		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
-	case d < 48*time.Hour:
-		return fmt.Sprintf("%d 小时", int(d.Hours()))
-	}
-	return fmt.Sprintf("%d 天", int(d.Hours()/24))
-}
+func HumanDuration(d time.Duration) string { return textfmt.HumanDuration(d) }
 
 // BroadcastSchedule: the list changed. The scheduler re-reads it, the apps are told (event assistant_schedule) and
 // the hub gets the tasks in the snapshot.
@@ -4489,7 +4562,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	tasks := slices.Clone(sc.Tasks)
 	sc.Mu.Unlock()
 	collected(len(tasks))
-	ctx = c.host.WithTaskViewMemo(ctx)
+	ctx = withTaskViewMemo(ctx)
 	sctx, read := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseSettings)
 	loc, lang := c.host.Location(sctx), c.host.Models().RequestCtxLang(sctx)
 	machine := c.host.SettingsMachineID(sctx)
@@ -4503,6 +4576,8 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 			continue
 		}
 		t.Tags = append([]string{}, t.Tags...)
+		// Creator provenance is internal authority data, not part of the client task wire.
+		t.OriginMachineID, t.OriginSessionID = "", ""
 		t.NextRun = t.Next(now, loc)
 		t.NextRun = schedulebackoff.ClampNext(t.Enabled, t.NextRun, t.FailureBackoffUntil, now)
 		t.NextRun = c.nextAfterEmptyHoldOf(ctx, t, t.NextRun, now)
@@ -4738,7 +4813,7 @@ func (c *Component) ScheduleRoutes() {
 		}
 		t.SessionID, t.Push, t.Inbox, t.RunIf, t.Delivery = "", push, inbox, runIf, delivery
 		t.Facts = in.Facts
-		if hasPush && t.Push == PushEvery && c.host.OwnerFindingDropRequest(r) {
+		if hasPush && t.Push == PushEvery && requestrole.OwnPersonFullDevice(r) {
 			t.EveryRunNotice = true
 		}
 		t.InboxSource, t.InboxFolder = in.InboxSource, in.InboxFolder
@@ -4770,7 +4845,7 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Call(w, err)
 			return
 		}
-		if (t.EveryRunNotice || t.Facts) && c.host.OwnerFindingDropRequest(r) {
+		if (t.EveryRunNotice || t.Facts) && requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
 		if err := c.commitTaskExecutionEdit(r.Context(), nil, t, edit); err != nil {
@@ -4880,7 +4955,7 @@ func (c *Component) ScheduleRoutes() {
 		}
 		if has { // an app that does not know the field leaves it out: the task keeps its push
 			t.Push = push
-			t.EveryRunNotice = push == PushEvery && (t.EveryRunNotice || c.host.OwnerFindingDropRequest(r))
+			t.EveryRunNotice = push == PushEvery && (t.EveryRunNotice || requestrole.OwnPersonFullDevice(r))
 		}
 		if mode, has, err := inboxIn(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -4909,7 +4984,7 @@ func (c *Component) ScheduleRoutes() {
 				return
 			}
 		}
-		if t.NoticeGrant != "" && !c.host.OwnerFindingDropRequest(r) {
+		if t.NoticeGrant != "" && !requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = ""
 		}
 		applyUntil(&t, end, hasUntil, clearUntil)
@@ -4935,7 +5010,7 @@ func (c *Component) ScheduleRoutes() {
 				return
 			}
 		}
-		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && c.host.OwnerFindingDropRequest(r) {
+		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && requestrole.OwnPersonFullDevice(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {

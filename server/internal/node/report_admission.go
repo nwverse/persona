@@ -8,8 +8,12 @@ import (
 	"net"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,27 +22,27 @@ var reportRefused = nodeclient.ReportRefused
 // submitWorkerReport handles only a worker's report. A pane or thread supplied
 // by the client must agree with the caller identified from the socket peer.
 func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
-	if !nodeclient.ValidReportSubmitRequest(req) || n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) || n.guestCaller(c) {
+	if !nodeclient.ValidReportSubmitRequest(req) || n.awaitStateLoaded(ctx) != nil || n.assistantCallers().ClosedRuntimeWorkerCaller(c) || n.guestCaller(c) {
 		return reportRefused()
 	}
-	if res, handled := n.submitPlatformWorkerReport(ctx, c, req); handled {
+	if res, handled := readonlyreport.SubmitPlatform(ctx, c, req, n.reportProcesses, n); handled {
 		return res
 	}
-	if !peerSameUser(c) {
+	if !localrpc.SameUser(c) {
 		return reportRefused()
 	}
-	session := n.cliAgentCaller(req)
-	if line := n.peerLineage(c); len(line) > 0 {
-		if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+	session := n.agentCallers().CLIAgentCaller(req)
+	if line := toolgate.PeerLineage(c); len(line) > 0 {
+		if t3, inT3 := n.agentCallers().T3CodeCodexCaller(line, parentPID, req); inT3 {
 			session, req.Pane = t3, ""
 		} else if session == "" && req.CodexThreadID == "" {
-			session, req.Pane = n.runtimeClaudeCaller(line, true), ""
+			session, req.Pane = n.agentCallers().RuntimeClaudeCaller(line, true), ""
 		}
 	}
 	if session == "" {
 		return reportRefused()
 	}
-	verified, assistant := n.a2aCaller(ctx, c, req, session)
+	verified, assistant := n.agentCallers().A2ACaller(ctx, c, req, session)
 	if assistant || verified != session {
 		return reportRefused()
 	}
@@ -46,11 +50,11 @@ func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockReque
 	if req.CodexThreadID != "" {
 		req.Pane = ""
 	}
-	return n.acceptWorkerReport(ctx, session, req.Pane, req.CodexThreadID, req.OpID, req.Args)
+	return n.AcceptWorkerReport(ctx, session, req.Pane, req.CodexThreadID, req.OpID, req.Args)
 }
 
 // A scoped MCP grant and a verified local worker share the same queue, storing only the verified binding and args.
-func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
+func (n *Node) AcceptWorkerReport(ctx context.Context, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
 	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
 }
 
@@ -70,7 +74,7 @@ func (n *Node) queueCLIReport(ctx context.Context, session, thread string, req s
 	return fallback
 }
 
-func (n *Node) reportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
+func (n *Node) ReportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
 	if n.reportTodo(session) != "" && n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args).IsError {
 		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
 	}
@@ -101,7 +105,7 @@ func (n *Node) workerReportAllowed(session string) bool {
 	if session == "" || n.isAssistantSession(session) || n.assistantOrigin(session) != "" {
 		return false
 	}
-	guest, _, _, _, _ := n.guestSessionInfo(session, "")
+	guest, _, _, _, _ := n.guests(nil).Resolve(session, "")
 	return !guest
 }
 
@@ -135,8 +139,8 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	if !nodeclient.VerifyBoundReportTag(r.Input, expected) {
 		return json.Marshal(reportRefused())
 	}
-	session := n.cliAgentCaller(r)
-	if r.CodexThreadID != "" && runtimeSessionID(r.SessionID) {
+	session := n.agentCallers().CLIAgentCaller(r)
+	if r.CodexThreadID != "" && runtimeowner.SessionID(r.SessionID) {
 		session, _ = n.t3codeCodexRowOf(r.CodexThreadID)
 	}
 	todo, err := nodeclient.BoundReportTodo(r.Args)

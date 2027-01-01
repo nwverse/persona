@@ -95,11 +95,11 @@ func TestReportedWaitSurvivesMissedStartSettlement(t *testing.T) {
 						t.Fatalf("todo_get omitted %q: %s", field, readback)
 					}
 				}
-				if got := pendingKinds(s, task.ID); slices.Contains(got, supervisequeue.SigReview) || slices.Contains(got, sigCardlessWait) {
+				if got := pendingKinds(s, task.ID); slices.Contains(got, supervisequeue.SigReview) || slices.Contains(got, supervisequeue.SigCardlessWait) {
 					t.Fatalf("a reported wait became review/owner action: %v", got)
 				}
 				s.superviseWatch(ctx, deadline)
-				if got := pendingKinds(s, task.ID); !slices.Contains(got, sigParkedDue) || slices.Contains(got, sigCardlessWait) {
+				if got := pendingKinds(s, task.ID); !slices.Contains(got, supervisequeue.SigParkedDue) || slices.Contains(got, supervisequeue.SigCardlessWait) {
 					t.Fatalf("deadline signals=%v", got)
 				}
 			})

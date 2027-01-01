@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -203,8 +204,8 @@ func TestSupervisionDigestWaitsForIneligibleSideConversation(t *testing.T) {
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
-			for _, kind := range []string{sigAllStopped, sigOverdue, sigOwnerPresent} {
-				g := superviseSignal{Todo: "todo_side", Kind: kind, Key: "legacy-" + kind}
+			for _, kind := range []string{supervisequeue.SigAllStopped, supervisequeue.SigOverdue, supervisequeue.SigOwnerPresent} {
+				g := supervisequeue.Signal{Todo: "todo_side", Kind: kind, Key: "legacy-" + kind}
 				if got := s.digestTarget(ctx, cfg, g); got != tc.wantTarget {
 					t.Errorf("digestTarget(%s) = %q, want %q", kind, got, tc.wantTarget)
 				}
@@ -226,12 +227,12 @@ func TestMainRoutedDigestWaitsForUnknownSideOrigin(t *testing.T) {
 		kind          string
 		wantRecovered string
 	}{
-		{name: "assigned failed start", source: "plan", kind: sigFailed, wantRecovered: "side1"},
-		{name: "assigned started", source: "plan", kind: sigStarted, wantRecovered: "side1"},
-		{name: "legacy failed start", kind: sigFailed, wantRecovered: "conv1"},
-		{name: "legacy started", kind: sigStarted, wantRecovered: "conv1"},
-		{name: "legacy escalated", kind: sigEscalated, wantRecovered: "conv1"},
-		{name: "legacy leader stuck", kind: sigLeaderStuck, wantRecovered: "conv1"},
+		{name: "assigned failed start", source: "plan", kind: supervisequeue.SigFailed, wantRecovered: "side1"},
+		{name: "assigned started", source: "plan", kind: supervisequeue.SigStarted, wantRecovered: "side1"},
+		{name: "legacy failed start", kind: supervisequeue.SigFailed, wantRecovered: "conv1"},
+		{name: "legacy started", kind: supervisequeue.SigStarted, wantRecovered: "conv1"},
+		{name: "legacy escalated", kind: supervisequeue.SigEscalated, wantRecovered: "conv1"},
+		{name: "legacy leader stuck", kind: supervisequeue.SigLeaderStuck, wantRecovered: "conv1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &sideFeedStore{}
@@ -243,7 +244,7 @@ func TestMainRoutedDigestWaitsForUnknownSideOrigin(t *testing.T) {
 					SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}})
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
-			g := superviseSignal{Todo: "todo_side", Kind: tc.kind, Key: "main-routed"}
+			g := supervisequeue.Signal{Todo: "todo_side", Kind: tc.kind, Key: "main-routed"}
 			checks := []struct {
 				name  string
 				route func() string

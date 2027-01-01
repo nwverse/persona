@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## Compare the local snapshot, not the manager overlay (#52366)
+
+`Session` can fill an absent state from `status`. After decoding, an idle row with pending interactions
+cannot tell a triage replay whether the hub supplied that state. Likewise `Supervision` does not retain
+`parked` hold details. A shadow must report unsupported inputs separately from native failures and matches.
+Observe local entries before applying the manager tray. Test both the real Kotlin readers and the JNI bridge.
+
 ## An open chat can be folded under another one (#50240)
 
 A bot's old main chat and its closed chats become side sessions of the new main chat. `rememberChildSessionHome` reads the
@@ -295,6 +302,19 @@ keys match, a new worktree's test task can come `FROM-CACHE` with no pictures, a
 undeclared output is only safe where the task cannot be restored, so `--tests` runs (how screenshots are captured)
 skip the build cache (`android/build-logic/convention/src/main/kotlin/persona/buildlogic/TestRuns.kt`), and a
 whole-suite capture adds `--rerun`.
+
+## A missing export does not guarantee an unchanged Release dependency graph (#51974)
+
+A host-only projection can add a parser to Android even when its JNI and C symbols are absent. Check the
+normal and build dependencies with `cargo tree` for the actual target and feature set. Give each variant's
+notice task the same features as the library and track the Cargo manifests as inputs: enabling an optional
+dependency already in the lockfile need not change `Cargo.lock`. Test the export guard against debug too.
+
+## Inbox substring search is not whole-string lowercasing (#52084)
+
+Kotlin's `contains(ignoreCase = true)` compares one character at a time. Lowercasing the whole field and
+query separately can miss a Greek sigma at a word boundary. Full case folding can instead match two letters
+against a single sharp s. Compare both matches and nonmatches with `InboxList.kt` when sharing this predicate.
 
 ## Native libraries on a Windows host (#32355)
 
@@ -1292,6 +1312,12 @@ warnings separate from the lines actually acknowledged with OK, and queue a noti
 after the current OK and while no newer operation is running. Test early success on first start and retry, historical
 success/failure/cancellation followed by old running packets, and two successful operations whose late warnings overlap.
 
+## Compare before resolving old-hub views (#52150)
+
+By the time the shell sees a session, `withAgentViews` has already filled missing views. Rejecting every viewed
+row there skips even old hubs. Stripping every view instead compares a different contract. Capture the original
+and resolved lists together at `agentViewedSessions`, and count skips separately from matches and mismatches.
+
 ## Shadow comparisons require equivalent contracts (#7448)
 
 A shared field name does not imply shared semantics: Kotlin continuity's per-input `verified` can be true for restored
@@ -1506,6 +1532,18 @@ list: keep "none yet" apart from an empty one. Run a race test often enough to c
 The card of a bot's chat says `bot.blocked` and names the bot, and the app locked the whole bot. The server says it of one chat as well,
 when only the folder that chat works in is blocked. Widening a word because it carries a bigger name takes messages off the queue and
 notices off the shade that have nothing to do with it. Hold what the word is about, and ask the one who speaks for the rest.
+
+## An answer without a row settles nothing (#51926)
+
+The main chat reads the row of a session whose card was passed up, to learn whether it is hidden. No row was taken for "not hidden", so
+the card showed its question, opened the answer stack and was counted: on every opening until the first answer, and for good once an
+empty 200 came while the session's manager was away. The read had even moved its revision on, so no later hint or reconnect asked again,
+and a task whose working Agent lost its row in the same read said "Stopped".
+
+Four outcomes need four names: a row, an archived row, no row, a failure. Keep what the last row said of a restriction until another row
+lifts it, and let time, silence and an older answer lift nothing. What is not known is a state of its own to draw: the card stays counted
+and can be opened, but says nothing and opens nothing by itself. Hiding every card without a row would lose the ordinary ones.
+Asking again needs a bound that does not depend on being right: 1, 2, 4, ... hints apart costs a deleted session a handful of reads.
 
 ## A click is not always a touch (#50669)
 

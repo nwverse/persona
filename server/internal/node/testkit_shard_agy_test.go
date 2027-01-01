@@ -19,7 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -227,7 +229,7 @@ func sameAgyIdleThresholds(n *Node) {
 }
 
 // agyIdleReadyNow is a sweep's look at row with the thresholds the node holds its session to.
-func agyIdleReadyNow(n *Node, h *runtimeConn, row proto.Session, now time.Time) (time.Duration, bool) {
+func agyIdleReadyNow(n *Node, h *runtimeowner.Conn, row proto.Session, now time.Time) (time.Duration, bool) {
 	match := n.agyIdleReady(h, row, n.agyIdleLimits(row.SessionID), now, true)
 	return match.IdleFor(), match.Threshold() != 0
 }
@@ -239,7 +241,7 @@ func pushAgyRow(t *testing.T, n *Node, host *fakeRuntime, rows ...proto.Session)
 	}
 	for _, want := range rows {
 		waitFor(t, "agy row updated", func() bool {
-			got, _, ok := n.runtimes.rowOf(want.SessionID)
+			got, _, ok := n.runtimes.RowOf(want.SessionID)
 			return ok && got.Status == want.Status && got.Rev == want.Rev &&
 				got.ContextTokens == want.ContextTokens && got.TurnError == want.TurnError
 		})
@@ -301,13 +303,13 @@ func dialAgyCompanionForStoppedTest(t *testing.T, n *Node, convRow string, updat
 		t.Fatal(err)
 	}
 	waitFor(t, "agy companion session listed", func() bool {
-		return n.runtimes.ownerOf(convRow) != nil
+		return n.runtimes.OwnerOf(convRow) != nil
 	})
 	return host
 }
 
 func builtinAgyRemoteRow() proto.Launcher {
-	return proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true}
+	return proto.Launcher{Name: launchers.AgyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: launchers.AgyRemoteCLIDisplayName, RemoteAgent: true}
 }
 
 // agyNoticeScreen is agy's input box under its start notice, which swallows typed input until Esc (#11437).

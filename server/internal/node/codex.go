@@ -11,12 +11,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/usagezst"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -103,6 +104,12 @@ func (c *rolloutCache) publishCompleted(snapshot *rolloutSnapshot) {
 }
 
 // The slice and index are built anew each scan. Segments also include older files of a continued thread.
+func (s *rolloutSnapshot) EachRollout(visit func(id, path string)) {
+	for _, f := range s.rollouts {
+		visit(f.id, f.path)
+	}
+}
+
 type rolloutSnapshot struct {
 	rollouts     []codexRollout
 	byID         map[string]string
@@ -114,7 +121,7 @@ type rolloutRefresh struct {
 	started  time.Time
 	previous *rolloutSnapshot
 	titles   *codexhistory.TitleSnapshot
-	indexRun *codexHomeRun // the home index run performing this refresh, if any
+	indexRun *codexhome.ScanRun // the home index run performing this refresh, if any
 }
 
 var rolloutCaches = struct {
@@ -133,10 +140,8 @@ func (n *Node) codexHome() string {
 }
 
 func (n *Node) legacyCodexHome() string {
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		home := n.codices.config.LegacyHome
-		n.codices.mu.Unlock()
+	if n.codexPool != nil {
+		home := n.codexPool.LegacyHome()
 		if home != "" {
 			return home
 		}
@@ -148,14 +153,14 @@ func (n *Node) codexPath(id string) string {
 	return n.codexPathIn(id, nil)
 }
 func (n *Node) codexPathIn(id string, pass *rolloutRound) string {
-	if s, ok := n.codexSource(id); ok {
-		return rolloutPathIn(s.home, s.thread, pass)
+	if s, ok := n.codexPool.Source(id); ok {
+		return rolloutPathIn(s.Home(), s.Thread(), pass)
 	}
 	return rolloutPathIn(n.legacyCodexHome(), id, pass)
 }
 func (n *Node) codexTitleIn(id string, pass *rolloutRound) (string, bool) {
-	if s, ok := n.codexSource(id); ok {
-		return threadTitleIn(s.home, s.thread, pass)
+	if s, ok := n.codexPool.Source(id); ok {
+		return threadTitleIn(s.Home(), s.Thread(), pass)
 	}
 	return threadTitleIn(n.codexHome(), id, pass)
 }
@@ -202,17 +207,17 @@ func (c *rolloutCache) useRolloutSnapshotOnContention(home string, pass *rollout
 	holder, held := c.lockHolder()
 	refresh := c.refresh.Load()
 	failure := pass.useRolloutRefresh(home, refresh)
-	if failure.reason == "" {
+	if failure.Reason() == "" {
 		return refresh.previous
 	}
 	// The mutex can be held before its holder is recorded or after the record is cleared.
 	if refresh == nil {
-		if snapshot := c.published.Load(); snapshot != nil && pass.index.canUseRolloutSnapshotForBusyCache(home, held) {
+		if snapshot := c.published.Load(); snapshot != nil && pass.index.CanUseSnapshotForBusyCache(home, held) {
 			pass.pinRolloutSnapshot(home, snapshot, c.titles.Published())
 			return snapshot
 		}
 	}
-	failure.holder, failure.held = holder, held
+	failure = failure.WithLock(holder, held)
 	pass.markHomeUnavailable(home, failure)
 	return nil
 }
@@ -232,7 +237,7 @@ func rolloutsIn(home string, pass *rolloutRound) ([]codexRollout, bool) {
 	return list, ok
 }
 
-func scanRollouts(home string, pass *rolloutRound, indexRun *codexHomeRun) ([]codexRollout, map[string]string, bool) {
+func scanRollouts(home string, pass *rolloutRound, indexRun *codexhome.ScanRun) ([]codexRollout, map[string]string, bool) {
 	snap, ok := scanRolloutsSnapshot(home, pass, indexRun)
 	if !ok || snap == nil {
 		return nil, nil, false
@@ -240,7 +245,7 @@ func scanRollouts(home string, pass *rolloutRound, indexRun *codexHomeRun) ([]co
 	return snap.rollouts, snap.byID, true
 }
 
-func scanRolloutsSnapshot(home string, pass *rolloutRound, indexRun *codexHomeRun) (*rolloutSnapshot, bool) {
+func scanRolloutsSnapshot(home string, pass *rolloutRound, indexRun *codexhome.ScanRun) (*rolloutSnapshot, bool) {
 	c, snapshot := rolloutCacheFor(home).tryLockRolloutCache(home, pass, "scanRollouts")
 	if snapshot != nil {
 		return snapshot, true
@@ -264,7 +269,7 @@ func scanRolloutsSnapshot(home string, pass *rolloutRound, indexRun *codexHomeRu
 		func() { look = newMissLookIn(home, nil, false) }, // before listing: a rollout written meanwhile moves a directory past this stamp
 		func(all []string, olderDirs map[string]bool) {
 			c.olderStaleZst.Prune(olderDirs)
-			c.lookups.Relist(all, look.at, look.stamp, look.settled(), rolloutID)
+			c.lookups.Relist(all, look.at, codexhistory.UnchangedStamp(look.stamp, dirStampsIn(look.dirs, nil)), look.settled(), rolloutID)
 		},
 	)
 	out := make([]codexRollout, 0, len(index.Rollouts))
@@ -297,7 +302,7 @@ func rolloutSegments(home string) []codexRollout {
 	return slices.Clone(c.completed.segments)
 }
 
-func codexRolloutReader(f *os.File) (io.Reader, func(), error) { return usagezst.OpenFile(f) }
+func codexRolloutReader(f *os.File) (io.Reader, func(), error) { return transcript.OpenRollout(f) }
 
 // readRolloutMeta reads a rollout's first line (session_meta, tens of KB of instructions); whole says that line was all
 // written, and only then is what it says worth keeping. Codex 0.167 creates the file empty and writes the line 8–19 ms
@@ -431,10 +436,10 @@ func rolloutPathIn(home, id string, pass *rolloutRound) string {
 	if c == nil {
 		return ""
 	}
-	hit, hitOK, missStamp, missOK := c.lookups.Lookup(id, look.at)
+	cached := c.lookups.Lookup(id, look.at)
 	c.unlock()
 	return codexhistory.ResolvePath(
-		home, id, look.stamp, hit, hitOK, missStamp, missOK,
+		home, id, look.stamp, cached,
 		func() bool { return pass.homeUnavailable(home) || pass.refreshingRollouts(home) },
 		func(dirs []string, usePass bool) []int64 {
 			if usePass {
@@ -609,7 +614,7 @@ func (n *Node) codexSessionWith(update codexhome.PaneUpdate, a host.Agent, taken
 	postStartup := !n.codexPanes.AppearedAtFrom(update, a.PaneID).IsZero()
 	matched := ""
 	for _, r := range rollouts(home) {
-		id := n.codexPublicID(home, r.id)
+		id := n.codexPool.PublicID(home, r.id)
 		if !n.codexPanes.AllowRolloutGuessWith(update, a.PaneID, id, r.started) {
 			continue
 		}
@@ -643,7 +648,7 @@ func (n *Node) codexByTitle(home string, a host.Agent, prefer string, taken map[
 			continue // a pane shows its conversation, never a subagent's thread
 		}
 		matches++
-		public := n.codexPublicID(home, id)
+		public := n.codexPool.PublicID(home, id)
 		if _, used := taken[public]; used {
 			claimed = true
 			continue

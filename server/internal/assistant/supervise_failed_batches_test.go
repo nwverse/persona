@@ -11,15 +11,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func failedBatchSignal(s *Service, todo Todo, at time.Time) superviseSignal {
-	g := superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "workspace was not created", Machine: "box", Launcher: "work",
+func failedBatchSignal(s *Service, todo Todo, at time.Time) supervisequeue.Signal {
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, Key: "workspace was not created", Machine: "box", Launcher: "work",
 		Detail: "workspace was not created", At: at, Generation: at}
 	// Direct deliverDigest callers must establish the same durable outbox entry that signal creates in production (#5732).
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
+	keepPending(s, g)
 	return g
 }
 
@@ -70,7 +72,7 @@ func newManualLeaderFailureServiceOn(t *testing.T, st Store) (*Service, *fakeHub
 
 func queuedFailedStart(s *Service, id string) bool {
 	for _, msg := range queuedRelays(s, id) {
-		if msg.Tool == superviseTool && strings.Contains(msg.Text, "signal=failed") {
+		if msg.Tool == relay.SuperviseTool && strings.Contains(msg.Text, "signal=failed") {
 			return true
 		}
 	}
@@ -83,14 +85,14 @@ func TestLeaderFailedStartGoesOnlyToThatLeader(t *testing.T) {
 	requireSupervisionOK(t, s.failTodo(ctx, todo.ID, "workspace was not created"))
 	todo = todoNow(s, todo.ID)
 	s.taskStartFailed(ctx, todo, "box", nil, "workspace was not created")
-	waitFor(t, "the leader's failed start", func() bool { return len(supervisionTo(f, "lead1", sigFailed)) == 1 })
-	if got := supervisionTo(f, "conv1", sigFailed); len(got) != 0 || queuedFailedStart(s, "conv1") {
+	waitFor(t, "the leader's failed start", func() bool { return len(supervisionTo(f, "lead1", supervisequeue.SigFailed)) == 1 })
+	if got := supervisionTo(f, "conv1", supervisequeue.SigFailed); len(got) != 0 || queuedFailedStart(s, "conv1") {
 		t.Fatalf("the main conversation got the leader's failed start: %q queued=%v", got, queuedFailedStart(s, "conv1"))
 	}
-	if got := supervisionTo(f, "lead2", sigFailed); len(got) != 0 || queuedFailedStart(s, "lead2") {
+	if got := supervisionTo(f, "lead2", supervisequeue.SigFailed); len(got) != 0 || queuedFailedStart(s, "lead2") {
 		t.Fatalf("another leader got the failed start: %q queued=%v", got, queuedFailedStart(s, "lead2"))
 	}
-	if text := supervisionTo(f, "lead1", sigFailed)[0]; !strings.Contains(text, todo.ID) || !strings.Contains(text, "workspace was not created") {
+	if text := supervisionTo(f, "lead1", supervisequeue.SigFailed)[0]; !strings.Contains(text, todo.ID) || !strings.Contains(text, "workspace was not created") {
 		t.Fatalf("the leader's message lacks the task or reason: %s", text)
 	}
 }
@@ -109,12 +111,12 @@ func TestFailedStartDrainsWhenAgySummaryLags(t *testing.T) {
 				Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}}
 			s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: lead.SessionID})
 			f.setSessions("server", main, lead)
-			s.ownerRoundsSeen([]proto.Session{lead})
+			s.relays.ObserveOwners([]proto.Session{lead})
 			now := time.Now()
-			s.deliverDigest(ctx, s.settings(ctx), lead.SessionID, []superviseSignal{
+			s.deliverDigest(ctx, s.settings(ctx), lead.SessionID, []supervisequeue.Signal{
 				failedBatchSignal(s, todos["todo_a"], now), failedBatchSignal(s, todos["todo_b"], now),
 			}, "", now, time.Time{})
-			if n := s.queuedFor(lead.SessionID); n != 1 || f.sentTo(lead.SessionID) != 0 {
+			if n := s.relays.QueueCount(lead.SessionID); n != 1 || f.sentTo(lead.SessionID) != 0 {
 				t.Fatalf("working leader: queue=%d sends=%d", n, f.sentTo(lead.SessionID))
 			}
 
@@ -122,9 +124,9 @@ func TestFailedStartDrainsWhenAgySummaryLags(t *testing.T) {
 			f.setSessions("server", main, lead)
 			s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{main, lead}})
 			waitFor(t, "the failure digest to leave the leader's queue", func() bool {
-				return s.queuedFor(lead.SessionID) == 0
+				return s.relays.QueueCount(lead.SessionID) == 0
 			})
-			got := supervisionTo(f, lead.SessionID, sigFailed)
+			got := supervisionTo(f, lead.SessionID, supervisequeue.SigFailed)
 			if len(got) != 1 || !strings.Contains(got[0], "todo_a") || !strings.Contains(got[0], "todo_b") || f.sentTo(main.SessionID) != 0 {
 				t.Fatalf("leader sends=%q, main sends=%d", got, f.sentTo(main.SessionID))
 			}
@@ -143,8 +145,8 @@ func TestMainFailedStartKeepsItsExistingRoute(t *testing.T) {
 	s.superviseTodo(context.Background(), todo.ID, "conv1", nil, 0)
 	requireSupervisionOK(t, s.failTodo(context.Background(), todo.ID, "workspace was not created"))
 	s.taskStartFailed(context.Background(), todoNow(s, todo.ID), "box", nil, "workspace was not created")
-	waitFor(t, "the main conversation's failed start", func() bool { return len(supervisionTo(f, "conv1", sigFailed)) == 1 })
-	if got := supervisionTo(f, "lead1", sigFailed); len(got) != 0 || queuedFailedStart(s, "lead1") {
+	waitFor(t, "the main conversation's failed start", func() bool { return len(supervisionTo(f, "conv1", supervisequeue.SigFailed)) == 1 })
+	if got := supervisionTo(f, "lead1", supervisequeue.SigFailed); len(got) != 0 || queuedFailedStart(s, "lead1") {
 		t.Fatalf("the leader got the main task's failed start: %q queued=%v", got, queuedFailedStart(s, "lead1"))
 	}
 }
@@ -155,10 +157,10 @@ func TestFailedStartBatchesShareOneRoundAndRecoverAfterRestart(t *testing.T) {
 	now := time.Now().UTC()
 	ctx := context.Background()
 	first := failedBatchSignal(s, todos["todo_a"], now)
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{first}, "", now, time.Time{}), "the first failure was not delivered")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{first}, "", now, time.Time{}), "the first failure was not delivered")
 	second := failedBatchSignal(s, todos["todo_b"], now.Add(10*time.Minute))
-	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{second}, "", now.Add(10*time.Minute), now), "a same-group second failure delivered during the cooldown")
-	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", sigFailed)), 1, "failed-start rounds during the cooldown = %d, want 1")
+	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{second}, "", now.Add(10*time.Minute), now), "a same-group second failure delivered during the cooldown")
+	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", supervisequeue.SigFailed)), 1, "failed-start rounds during the cooldown = %d, want 1")
 	var doc failedStartBatchDoc
 	if ok, err := st.Setting(ctx, failedStartBatchesKey, &doc); err != nil || !ok || len(doc.Batches) != 1 {
 		t.Fatalf("persisted batches = %+v, ok=%v err=%v", doc, ok, err)
@@ -173,10 +175,10 @@ func TestFailedStartBatchesShareOneRoundAndRecoverAfterRestart(t *testing.T) {
 	pending := restarted.supervise.pending["todo_b|failed"]
 	restarted.supervise.mu.Unlock()
 	failSupervisionIf(t, pending.Todo != "todo_b" || pending.NotBefore.IsZero(), "restart lost the deferred failure: %+v", pending)
-	failSupervisionIf(t, restarted.deliverDigest(ctx, restarted.settings(ctx), "lead1", []superviseSignal{pending}, "", now.Add(29*time.Minute+59*time.Second), now), "the deferred failure delivered before the exact boundary")
-	requireSupervisionEqual(t, len(supervisionTo(nextHub, "lead1", sigFailed)), 0, "early rounds after restart = %d, want 0")
-	failSupervisionIf(t, !restarted.deliverDigest(ctx, restarted.settings(ctx), "lead1", []superviseSignal{pending}, "", now.Add(30*time.Minute), now), "the deferred failure did not deliver at the boundary")
-	messages := supervisionTo(nextHub, "lead1", sigFailed)
+	failSupervisionIf(t, restarted.deliverDigest(ctx, restarted.settings(ctx), "lead1", []supervisequeue.Signal{pending}, "", now.Add(29*time.Minute+59*time.Second), now), "the deferred failure delivered before the exact boundary")
+	requireSupervisionEqual(t, len(supervisionTo(nextHub, "lead1", supervisequeue.SigFailed)), 0, "early rounds after restart = %d, want 0")
+	failSupervisionIf(t, !restarted.deliverDigest(ctx, restarted.settings(ctx), "lead1", []supervisequeue.Signal{pending}, "", now.Add(30*time.Minute), now), "the deferred failure did not deliver at the boundary")
+	messages := supervisionTo(nextHub, "lead1", supervisequeue.SigFailed)
 	failSupervisionIf(t, len(messages) != 1 || !strings.Contains(messages[0], "todo_b") || !strings.Contains(messages[0], "second task"), "boundary message = %q, want the affected second task", messages)
 }
 
@@ -185,28 +187,28 @@ func TestFailedStartBatchesKeepDifferentKeysAndRetriesImmediate(t *testing.T) {
 	s, f, todos := newFailedBatchService(t, st)
 	now := time.Now().UTC()
 	ctx := context.Background()
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
 	for _, tc := range []struct {
 		name   string
 		todo   string
 		to     string
-		mutate func(*superviseSignal)
+		mutate func(*supervisequeue.Signal)
 	}{
-		{"different machine", "todo_b", "lead1", func(g *superviseSignal) { g.Machine = "other" }},
-		{"different launcher", "todo_c", "lead1", func(g *superviseSignal) { g.Launcher = "other" }},
-		{"different reason", "todo_d", "lead1", func(g *superviseSignal) { g.Detail = "another cause" }},
-		{"unknown launcher fails open", "todo_e", "lead1", func(g *superviseSignal) { g.Launcher = "" }},
-		{"different recipient", "todo_other", "lead2", func(g *superviseSignal) {}},
-		{"new retry attempt", "todo_a", "lead1", func(g *superviseSignal) { g.Key = "retry 1: workspace was not created" }},
+		{"different machine", "todo_b", "lead1", func(g *supervisequeue.Signal) { g.Machine = "other" }},
+		{"different launcher", "todo_c", "lead1", func(g *supervisequeue.Signal) { g.Launcher = "other" }},
+		{"different reason", "todo_d", "lead1", func(g *supervisequeue.Signal) { g.Detail = "another cause" }},
+		{"unknown launcher fails open", "todo_e", "lead1", func(g *supervisequeue.Signal) { g.Launcher = "" }},
+		{"different recipient", "todo_other", "lead2", func(g *supervisequeue.Signal) {}},
+		{"new retry attempt", "todo_a", "lead1", func(g *supervisequeue.Signal) { g.Key = "retry 1: workspace was not created" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := failedBatchSignal(s, todos[tc.todo], now.Add(time.Minute))
 			tc.mutate(&g)
 			// The mutated retry key is a new durable stretch, not the base key registered by failedBatchSignal.
-			s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
-			before := len(supervisionTo(f, tc.to, sigFailed))
-			failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), tc.to, []superviseSignal{g}, "", now.Add(time.Minute), now), "an independent or immediate failure was deferred")
-			if got := len(supervisionTo(f, tc.to, sigFailed)); got != before+1 {
+			keepPending(s, g)
+			before := len(supervisionTo(f, tc.to, supervisequeue.SigFailed))
+			failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), tc.to, []supervisequeue.Signal{g}, "", now.Add(time.Minute), now), "an independent or immediate failure was deferred")
+			if got := len(supervisionTo(f, tc.to, supervisequeue.SigFailed)); got != before+1 {
 				t.Fatalf("rounds = %d, want %d", got, before+1)
 			}
 		})
@@ -216,9 +218,9 @@ func TestFailedStartBatchesKeepDifferentKeysAndRetriesImmediate(t *testing.T) {
 func TestFailedStartBatchesSameGatherListsAllTasks(t *testing.T) {
 	s, f, todos := newFailedBatchService(t, &memStore{})
 	now := time.Now().UTC()
-	list := []superviseSignal{failedBatchSignal(s, todos["todo_a"], now), failedBatchSignal(s, todos["todo_b"], now)}
+	list := []supervisequeue.Signal{failedBatchSignal(s, todos["todo_a"], now), failedBatchSignal(s, todos["todo_b"], now)}
 	failSupervisionIf(t, !s.deliverDigest(context.Background(), s.settings(context.Background()), "lead1", list, "", now, time.Time{}), "same-gather delivery failed")
-	messages := supervisionTo(f, "lead1", sigFailed)
+	messages := supervisionTo(f, "lead1", supervisequeue.SigFailed)
 	failSupervisionIf(t, len(messages) != 1 || !strings.Contains(messages[0], "todo_a") || !strings.Contains(messages[0], "todo_b"), "same-gather message = %q, want both affected tasks in one round", messages)
 }
 
@@ -318,9 +320,9 @@ func TestFailedStartBatchStoreFailureFailsOpen(t *testing.T) {
 	ctx := context.Background()
 	for _, id := range []string{"todo_a", "todo_b"} {
 		g := failedBatchSignal(s, todos[id], now)
-		failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{g}, "", now, time.Time{}), "%s was not delivered with the batch store unavailable", id)
+		failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{g}, "", now, time.Time{}), "%s was not delivered with the batch store unavailable", id)
 	}
-	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", sigFailed)), 2, "rounds with the batch store unavailable = %d, want fail-open 2")
+	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", supervisequeue.SigFailed)), 2, "rounds with the batch store unavailable = %d, want fail-open 2")
 }
 
 func readFailedBatchDoc(t *testing.T, st Store) failedStartBatchDoc {
@@ -336,12 +338,12 @@ func TestFailedStartBatchesBoundaryListsAllDeferredTasks(t *testing.T) {
 	s.superviseTimes.gather = time.Hour
 	ctx := context.Background()
 	now := time.Now().UTC()
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "A did not deliver immediately")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "A did not deliver immediately")
 	for _, step := range []struct {
 		id string
 		at time.Time
 	}{{"todo_b", now.Add(5 * time.Minute)}, {"todo_c", now.Add(12 * time.Minute)}} {
-		if s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos[step.id], step.at)}, "", step.at, now) {
+		if s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(s, todos[step.id], step.at)}, "", step.at, now) {
 			t.Fatalf("%s delivered during A's cooldown", step.id)
 		}
 	}
@@ -354,15 +356,15 @@ func TestFailedStartBatchesBoundaryListsAllDeferredTasks(t *testing.T) {
 			t.Fatalf("deferred = %+v, want B and C", batch.Deferred)
 		}
 	}
-	boundary := []superviseSignal{failedBatchSignal(s, todos["todo_b"], now.Add(5*time.Minute)), failedBatchSignal(s, todos["todo_c"], now.Add(12*time.Minute))}
+	boundary := []supervisequeue.Signal{failedBatchSignal(s, todos["todo_b"], now.Add(5*time.Minute)), failedBatchSignal(s, todos["todo_c"], now.Add(12*time.Minute))}
 	for i := range boundary {
 		boundary[i].NotBefore = now.Add(superviseDedupWindow)
 	}
 	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", boundary, "", now.Add(29*time.Minute+59*time.Second), now), "B/C delivered before the exact boundary")
-	messages := supervisionTo(f, "lead1", sigFailed)
+	messages := supervisionTo(f, "lead1", supervisequeue.SigFailed)
 	failSupervisionIf(t, len(messages) != 1 || !strings.Contains(messages[0], "todo_a"), "messages before boundary = %q, want only A", messages)
 	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", boundary, "", now.Add(superviseDedupWindow), now), "B/C did not deliver at the boundary")
-	messages = supervisionTo(f, "lead1", sigFailed)
+	messages = supervisionTo(f, "lead1", supervisequeue.SigFailed)
 	if len(messages) != 2 {
 		t.Fatalf("rounds = %d, want A plus one B/C round: %q", len(messages), messages)
 	}
@@ -428,11 +430,11 @@ func TestFailedStartBatchesFirstMessageCASAcrossManagers(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		results <- result{first.deliverDigest(ctx, first.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(first, firstTodos["todo_a"], now)}, "", now, time.Time{})}
+		results <- result{first.deliverDigest(ctx, first.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(first, firstTodos["todo_a"], now)}, "", now, time.Time{})}
 	}()
 	go func() {
 		defer wg.Done()
-		results <- result{second.deliverDigest(ctx, second.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(second, secondTodos["todo_b"], now)}, "", now, time.Time{})}
+		results <- result{second.deliverDigest(ctx, second.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(second, secondTodos["todo_b"], now)}, "", now, time.Time{})}
 	}()
 	wg.Wait()
 	close(results)
@@ -443,7 +445,7 @@ func TestFailedStartBatchesFirstMessageCASAcrossManagers(t *testing.T) {
 		}
 	}
 	failSupervisionIf(t, delivered != 1, "accepted first deliveries = %d, want exactly one CAS winner", delivered)
-	messages := append(supervisionTo(firstHub, "lead1", sigFailed), supervisionTo(secondHub, "lead1", sigFailed)...)
+	messages := append(supervisionTo(firstHub, "lead1", supervisequeue.SigFailed), supervisionTo(secondHub, "lead1", supervisequeue.SigFailed)...)
 	if len(messages) != 1 {
 		t.Fatalf("external first messages = %d, want 1: %q", len(messages), messages)
 	}
@@ -466,7 +468,7 @@ type failedBatchRelayFailStore struct {
 
 func (st *failedBatchRelayFailStore) PutSetting(ctx context.Context, key string, value any) error {
 	st.mu.Lock()
-	fail := st.fail && key == relayKey
+	fail := st.fail && key == relayStateKey
 	st.mu.Unlock()
 	if fail {
 		return errors.New("synthetic relay persistence failure")
@@ -486,15 +488,15 @@ func TestFailedStartBatchesRelaySaveFailureKeepsDeferred(t *testing.T) {
 	s.superviseTimes.gather = time.Hour
 	ctx := context.Background()
 	now := time.Now().UTC()
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
 	deferred := failedBatchSignal(s, todos["todo_b"], now.Add(time.Minute))
-	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{deferred}, "", now.Add(time.Minute), now), "B did not defer")
+	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{deferred}, "", now.Add(time.Minute), now), "B did not defer")
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusWorking},
 		proto.Session{SessionID: "lead2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	st.setFail(true)
 	deferred.NotBefore = now.Add(superviseDedupWindow)
-	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{deferred}, "", now.Add(superviseDedupWindow), now), "an unsaved relay was accepted")
+	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{deferred}, "", now.Add(superviseDedupWindow), now), "an unsaved relay was accepted")
 	doc := readFailedBatchDoc(t, st)
 	for _, batch := range doc.Batches {
 		if batch.Deferred["todo_b"].Todo != "todo_b" {
@@ -507,7 +509,7 @@ func TestFailedStartBatchesRelaySaveFailureKeepsDeferred(t *testing.T) {
 	failSupervisionIf(t, pending.Todo != "todo_b", "B was not restored to the ordinary scheduler: %+v", pending)
 	failSupervisionIf(t, queuedFailedStart(s, "lead1"), "the failed relay write remained visible in the in-memory queue")
 	st.setFail(false)
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{deferred}, "", now.Add(superviseDedupWindow), now), "B did not queue after relay persistence recovered")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{deferred}, "", now.Add(superviseDedupWindow), now), "B did not queue after relay persistence recovered")
 	doc = readFailedBatchDoc(t, st)
 	for _, batch := range doc.Batches {
 		if _, ok := batch.Deferred["todo_b"]; ok {
@@ -533,8 +535,8 @@ func TestFailedStartBatchesGenerationCleanupAndRestore(t *testing.T) {
 	newKey, _ := s.failedStartBatchKey(ctx, "lead1", newer)
 	seed := func() {
 		if err := st.PutSetting(ctx, failedStartBatchesKey, failedStartBatchDoc{Revision: 1, Batches: map[string]*failedStartBatch{
-			oldKey: {Recipient: "lead1", Deferred: map[string]superviseSignal{"todo_a": older}, Claims: map[string]string{"todo_a": "old-manager"}},
-			newKey: {Recipient: "lead1", Deferred: map[string]superviseSignal{"todo_a": newer}, Claims: map[string]string{"todo_a": s.epoch}},
+			oldKey: {Recipient: "lead1", Deferred: map[string]supervisequeue.Signal{"todo_a": older}, Claims: map[string]string{"todo_a": "old-manager"}},
+			newKey: {Recipient: "lead1", Deferred: map[string]supervisequeue.Signal{"todo_a": newer}, Claims: map[string]string{"todo_a": s.epoch}},
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -551,17 +553,17 @@ func TestFailedStartBatchesGenerationCleanupAndRestore(t *testing.T) {
 	}
 
 	seed()
-	older.failedClaim = "old-manager"
-	s.finishFailedStartBatches(ctx, "lead1", []superviseSignal{older}, nil, now.Add(2*time.Minute))
+	older.FailedClaim = "old-manager"
+	s.finishFailedStartBatches(ctx, "lead1", []supervisequeue.Signal{older}, nil, now.Add(2*time.Minute))
 	doc = readFailedBatchDoc(t, st)
 	failSupervisionIf(t, doc.Batches[newKey].Deferred["todo_a"].Key != newer.Key, "an old accepted attempt deleted the newer deferred attempt")
 	seed()
-	s.finishFailedStartBatches(ctx, "lead1", nil, []superviseSignal{older}, now.Add(2*time.Minute))
+	s.finishFailedStartBatches(ctx, "lead1", nil, []supervisequeue.Signal{older}, now.Add(2*time.Minute))
 	doc = readFailedBatchDoc(t, st)
 	failSupervisionIf(t, doc.Batches[newKey].Deferred["todo_a"].Key != newer.Key, "an old settled attempt deleted the newer deferred attempt")
 	seed()
-	newer.failedClaim = s.epoch
-	s.finishFailedStartBatches(ctx, "lead1", []superviseSignal{newer}, nil, now.Add(2*time.Minute))
+	newer.FailedClaim = s.epoch
+	s.finishFailedStartBatches(ctx, "lead1", []supervisequeue.Signal{newer}, nil, now.Add(2*time.Minute))
 	doc = readFailedBatchDoc(t, st)
 	for _, key := range []string{oldKey, newKey} {
 		if _, ok := doc.Batches[key].Deferred["todo_a"]; ok {
@@ -576,23 +578,23 @@ func TestFailedStartBatchesLeaderRemovalReleasesAndCleansDeferred(t *testing.T) 
 	s.superviseTimes.gather = time.Hour
 	ctx := context.Background()
 	now := time.Now().UTC()
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
 	deferred := failedBatchSignal(s, todos["todo_b"], now.Add(time.Minute))
-	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{deferred}, "", now.Add(time.Minute), now), "B did not defer")
+	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{deferred}, "", now.Add(time.Minute), now), "B did not defer")
 	setSettings(t, s, func(v *Settings) { v.Leaders = nil })
 	s.supervise.mu.Lock()
 	pending := s.supervise.pending["todo_b|failed"]
 	s.supervise.mu.Unlock()
 	failSupervisionIf(t, pending.Todo != "todo_b" || !pending.NotBefore.IsZero(), "removed leader's deferred signal was not released: %+v", pending)
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{pending}, "", now.Add(2*time.Minute), now), "the former leader's failure did not fall back to main")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{pending}, "", now.Add(2*time.Minute), now), "the former leader's failure did not fall back to main")
 	doc := readFailedBatchDoc(t, st)
 	for _, batch := range doc.Batches {
 		if _, ok := batch.Deferred["todo_b"]; ok {
 			t.Fatalf("the main fallback left B deferred with the removed leader: %+v", batch.Deferred)
 		}
 	}
-	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", sigFailed)), 1, "the removed leader got another message: %d")
-	if got := supervisionTo(f, "conv1", sigFailed); len(got) != 1 || !strings.Contains(got[0], "todo_b") {
+	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", supervisequeue.SigFailed)), 1, "the removed leader got another message: %d")
+	if got := supervisionTo(f, "conv1", supervisequeue.SigFailed); len(got) != 1 || !strings.Contains(got[0], "todo_b") {
 		t.Fatalf("main fallback = %q, want B", got)
 	}
 }
@@ -603,7 +605,7 @@ func TestFailedStartBatchesMixedImmediateKeepsLastDelivery(t *testing.T) {
 	s.superviseTimes.gather = time.Hour
 	ctx := context.Background()
 	now := time.Now().UTC()
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{failedBatchSignal(s, todos["todo_a"], now)}, "", now, time.Time{}), "first delivery failed")
 	deferred := failedBatchSignal(s, todos["todo_b"], now.Add(time.Minute))
 	immediate := failedBatchSignal(s, todos["todo_c"], now.Add(time.Minute))
 	immediate.Machine = "other"
@@ -612,12 +614,12 @@ func TestFailedStartBatchesMixedImmediateKeepsLastDelivery(t *testing.T) {
 	s.supervise.mu.Lock()
 	s.supervise.last = at
 	s.supervise.mu.Unlock()
-	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{deferred, immediate}, "", at, prev), "the immediate member of a mixed round did not deliver")
+	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{deferred, immediate}, "", at, prev), "the immediate member of a mixed round did not deliver")
 	s.supervise.mu.Lock()
 	last := s.supervise.last
 	s.supervise.mu.Unlock()
 	failSupervisionIf(t, !last.Equal(at), "mixed deferred+immediate rewound last to %v, want actual delivery at %v", last, at)
-	messages := supervisionTo(f, "lead1", sigFailed)
+	messages := supervisionTo(f, "lead1", supervisequeue.SigFailed)
 	failSupervisionIf(t, len(messages) != 2 || !strings.Contains(messages[1], "todo_c") || strings.Contains(messages[1], "todo_b"), "mixed round = %q, want only immediate C after A", messages)
 }
 
@@ -638,7 +640,7 @@ func TestFailedStartBatchRecoveryAtServiceStartup(t *testing.T) {
 	failSupervisionIf(t, !eligible, "the startup fixture is not batch-eligible")
 	if err := st.PutSetting(ctx, failedStartBatchesKey, failedStartBatchDoc{Revision: 1, Batches: map[string]*failedStartBatch{
 		key: {Recipient: "lead1", Machine: deferred.Machine, Launcher: deferred.Launcher, Reason: deferred.Detail,
-			NotifiedAt: now.Add(-superviseDedupWindow), Due: now.Add(-time.Second), Deferred: map[string]superviseSignal{"todo_b": deferred}},
+			NotifiedAt: now.Add(-superviseDedupWindow), Due: now.Add(-time.Second), Deferred: map[string]supervisequeue.Signal{"todo_b": deferred}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -648,10 +650,10 @@ func TestFailedStartBatchRecoveryAtServiceStartup(t *testing.T) {
 		close(done)
 	}()
 	waitFor(t, "the startup-restored failed start", func() bool {
-		messages := supervisionTo(f, "lead1", sigFailed)
+		messages := supervisionTo(f, "lead1", supervisequeue.SigFailed)
 		return len(messages) == 1 && strings.Contains(messages[0], "todo_b")
 	})
-	if got := supervisionTo(f, "conv1", sigFailed); len(got) != 0 {
+	if got := supervisionTo(f, "conv1", supervisequeue.SigFailed); len(got) != 0 {
 		t.Fatalf("startup recovery leaked the leader failure to main: %q", got)
 	}
 	cancel()
@@ -669,9 +671,9 @@ func TestRemediableFailedStartBatchesWithoutDelayingRetry(t *testing.T) {
 	reason := clip(oneLine(s.startFailureText(ctx, "box", "", keptRefusal(proto.CodeShellWaiting))), proto.CodedStartErrorMax)
 	requireSupervisionOK(t, s.failTodo(ctx, first.ID, reason))
 	s.taskStartFailed(ctx, todoNow(s, first.ID), "box", nil, reason)
-	waitFor(t, "the first final failure", func() bool { return len(supervisionTo(f, "lead1", sigFailed)) == 1 })
+	waitFor(t, "the first final failure", func() bool { return len(supervisionTo(f, "lead1", supervisequeue.SigFailed)) == 1 })
 	second, _ := remedyingTaskFrom(t, s, f, keptRefusal(proto.CodeShellWaiting), "conv1", "lead1", "plan_leader_remediable")
-	var deferred superviseSignal
+	var deferred supervisequeue.Signal
 	waitFor(t, "the remediable notification to join the same deferred batch", func() bool {
 		doc := readFailedBatchDoc(t, st)
 		if len(doc.Batches) != 1 {
@@ -686,7 +688,7 @@ func TestRemediableFailedStartBatchesWithoutDelayingRetry(t *testing.T) {
 		return false
 	})
 	failSupervisionIf(t, !deferred.Remedying, "the kept-tab fixture is not remediable: %+v", deferred)
-	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", sigFailed)), 1, "the remediable notification bypassed its batch: %d rounds")
+	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", supervisequeue.SigFailed)), 1, "the remediable notification bypassed its batch: %d rounds")
 	f.setFailStart(nil)
 	raw, _ := json.Marshal(map[string]any{"todo_id": second.ID, "reason": "the startup question is answered"})
 	res, err := s.runTool(ctx, "server", "lead1", "task_retry", raw)
@@ -695,27 +697,27 @@ func TestRemediableFailedStartBatchesWithoutDelayingRetry(t *testing.T) {
 		r := remedyState(t, s, "plan_leader_remediable")
 		return len(todoNow(s, second.ID).Agents) == 1 && (r == nil || r.State != remedying)
 	})
-	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", sigFailed)), 1, "the successful retry released an old failure early: %d rounds")
-	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []superviseSignal{deferred}, "", time.Now().Add(superviseDedupWindow), time.Now()), "the old remediable notification survived its successful retry")
+	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", supervisequeue.SigFailed)), 1, "the successful retry released an old failure early: %d rounds")
+	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "lead1", []supervisequeue.Signal{deferred}, "", time.Now().Add(superviseDedupWindow), time.Now()), "the old remediable notification survived its successful retry")
 	doc := readFailedBatchDoc(t, st)
 	for _, batch := range doc.Batches {
 		if _, ok := batch.Deferred[second.ID]; ok {
 			t.Fatalf("the successful retry left its old remediable notification deferred: %+v", batch.Deferred)
 		}
 	}
-	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", sigFailed)), 1, "the moot remediable notification was sent at the boundary: %d rounds")
+	requireSupervisionEqual(t, len(supervisionTo(f, "lead1", supervisequeue.SigFailed)), 1, "the moot remediable notification was sent at the boundary: %d rounds")
 }
 
 func TestFinalRetryTransitionIsNotRemedying(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, _ := newManualLeaderFailureServiceOn(t, st)
 	todo, _ := remedyingTaskFrom(t, s, f, keptRefusal(proto.CodeShellWaiting), "conv1", "lead1", "plan_leader_final_retry")
-	waitFor(t, "the initial remediable notification", func() bool { return len(supervisionTo(f, "lead1", sigFailed)) == 1 })
+	waitFor(t, "the initial remediable notification", func() bool { return len(supervisionTo(f, "lead1", supervisequeue.SigFailed)) == 1 })
 	s.superviseTimes.gather = time.Hour
 	f.setFailStart(errors.New("the kept tab closed before the agent started"))
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "try the kept tab once more"})
 	requireSupervisionOK(t, supervisionEditError(s.runTool(context.Background(), "server", "lead1", "task_retry", raw)))
-	var pending superviseSignal
+	var pending supervisequeue.Signal
 	waitFor(t, "the final retry failure signal", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()

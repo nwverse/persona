@@ -10,10 +10,11 @@ import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
 import {
   addressOf, buttonName, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand,
-  elementQuote, frameImageMime, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen, parseBinary,
-  parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE, previewOptions, previewPortKey,
-  previewProblems, previewSocketURL, previewURLOrigin, remotePreviewSocketURL, safeExternal, toPage, type PickedElement, type PreviewGrant, type PreviewMessage,
-  type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers,
+  elementQuote, frameImageMime, frameLogicalSize, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen,
+  parseBinary, parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE,
+  PREVIEW_RESIZE_DEBOUNCE_MS, previewOptions, previewPortKey, previewProblems, previewSocketURL, previewURLOrigin,
+  previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize, toPage, type PickedElement, type PreviewGrant,
+  type PreviewMessage, type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers, type PreviewSize,
 } from "../../lib/preview";
 import { classifyLinkURL } from "../../lib/link-routing-engine";
 import { sessionCan } from "../../lib/format";
@@ -33,9 +34,14 @@ import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
 import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
 import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
+import {
+  nodePreviewWebRTCAdvertised, PreviewRTCClient, RTC_CONNECT_TIMEOUT_MS, rtcSignalPath,
+  type RTCFallbackReason, type RTCSignal, type RTCState,
+} from "../../lib/preview-rtc";
 
-const MAX_DPR = 2;
 const RECOVERY_PROBE_MS = 4000;
+// Phone preview frame shape shared by the direct iframe, canvas and video surfaces.
+const PHONE_FRAME_CLASS = "rounded-[18px] shadow-overlay";
 
 /** The server last shown for a session, so the panel opens on it again (lib/panel-memory.ts, kept in this browser). */
 function remembered(mid: string, sid: string): { port: number; path: string } | null {
@@ -94,6 +100,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
   const machine = useStore((s) => s.machines.find((m) => m.id === mid));
   const hasPreviewOrigin = useStore((s) => hubHas(s.features, PREVIEW_ORIGIN_FEATURE));
   const machineName = machine?.name || mid;
+  const webrtcHint = nodePreviewWebRTCAdvertised(machine);
   const hostnames = useMemo(() => (machine?.hostname ? [machine.hostname] : []), [machine?.hostname]);
   const ports = session?.ports;
   // A server runs in a new tab of the session's terminal workspace; a runtime engine's session (Paseo's) names a workspace with none.
@@ -376,6 +383,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
           remotePendingNav={remotePendingNav}
           sourceMid={sourceMid}
           sourceSid={sourceSid}
+          webrtcHint={webrtcHint}
           onRemotePrivateRequired={requestRemotePrivate}
           onRemotePendingNavSent={clearRemotePendingNav}
           onPath={(p) => remember(mid, sid, live.port, p)}
@@ -638,7 +646,7 @@ type Bar =
 type Conn = { kind: "connecting" } | { kind: "open" } | { kind: "lost"; tries: number } | { kind: "error"; code: string; error: string } | { kind: "closed" };
 
 /** One server shown: isolated-origin direct iframe (when available) or headless-browser stream, with toolbar and fallback. */
-function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDirect, mode, initialNotice, onPath, onNavigatePort, onFallback, onSelectMode, onGone, remoteURL, allowPrivate, remotePendingNav, sourceMid, sourceSid, onRemotePrivateRequired, onRemotePendingNavSent }: {
+function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDirect, mode, initialNotice, onPath, onNavigatePort, onFallback, onSelectMode, onGone, remoteURL, allowPrivate, remotePendingNav, sourceMid, sourceSid, webrtcHint, onRemotePrivateRequired, onRemotePendingNavSent }: {
   mid: string;
   sid: string;
   cwd: string;
@@ -659,6 +667,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   remotePendingNav: string | null;
   sourceMid?: string;
   sourceSid?: string;
+  webrtcHint: boolean;
   onRemotePrivateRequired: (request: RemotePrivateNeed) => void;
   onRemotePendingNavSent: () => void;
 }) {
@@ -684,7 +693,6 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
   const [area, setArea] = useState<{ w: number; h: number } | null>(null);
   const [drawn, setDrawn] = useState(false);
-  const [frameMetrics, setFrameMetrics] = useState<{ page: { w: number; h: number }; backing: { w: number; h: number } } | null>(null);
   const [selectOpen, setSelectOpen] = useState<PreviewSelectState | null>(null);
   const selectOpenRef = useRef<PreviewSelectState | null>(null);
   const selectPopupRef = useRef<HTMLDivElement>(null);
@@ -708,6 +716,12 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const commentOwnerSid = sourceSid ?? sid;
   const key = commentKey(commentOwnerMid, commentOwnerSid);
   const [previewBounds, setPreviewBounds] = useState<PaneBounds | null>(null);
+  const [rtcSession, setRtcSession] = useState<{ session: string; tab: string } | null>(null);
+  const [rtcState, setRtcState] = useState<{ state: RTCState; fallback: RTCFallbackReason | "" }>({ state: "idle", fallback: "" });
+  const [videoStream, setVideoStream] = useState<MediaStream | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
+  const rtc = useRef<PreviewRTCClient | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     if (!picked || !key) return;
@@ -744,6 +758,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   }, [onFallback]);
 
   const send = useCallback((m: Record<string, unknown>) => {
+    if (rtc.current?.sendEvent(m)) return;
     const s = sock.current;
     if (s?.readyState === WebSocket.OPEN) s.send(JSON.stringify(m));
   }, []);
@@ -777,14 +792,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     focusKeys();
   }, [send, focusKeys]);
 
-  // the page's size: the panel's (desktop) or a phone's, in CSS pixels
-  const size = useMemo(() => {
-    if (!area) return null;
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    return phone ? { ...PHONE_SIZE, dpr, mobile: true } : { w: Math.max(200, Math.floor(area.w)), h: Math.max(200, Math.floor(area.h)), dpr, mobile: false };
-  }, [area, phone]);
+  // the page's size: the panel's (desktop) or a phone's, in CSS pixels; this logical viewport is the single source
+  // of truth for canvas layout, resize messages and stale-frame rejection
+  const size = useMemo(() => previewViewportSize(area, phone, window.devicePixelRatio || 1), [area, phone]);
   const sizeNow = useRef(size);
   sizeNow.current = size;
+  const requestedSize = useRef<PreviewSize | null>(null);
+  const viewportGen = useRef(0);
+  const viewportKey = size ? `${size.w}x${size.h}:${size.dpr}:${size.mobile ? 1 : 0}` : "";
+  useLayoutEffect(() => {
+    viewportGen.current++;
+  }, [viewportKey]);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -867,7 +885,12 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   // the socket: opened in stream mode once the panel's size is known, opened again after it drops (1, 2, 4, 8, 15 s)
   const ready = size !== null;
   useEffect(() => {
-    if (direct || !ready) return;
+    if (direct || !ready) {
+      setRtcSession((prev) => (prev === null ? prev : null));
+      return;
+    }
+    // A fresh socket connection starts signaling from scratch; ready below binds the new session and tab.
+    setRtcSession((prev) => (prev === null ? prev : null));
     let gone = false;
     let tries = 0;
     let timer: ReturnType<typeof setTimeout>;
@@ -914,11 +937,12 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       }
       if (gone) return;
       let wsURL = "";
+      const connectSize = sizeNow.current!;
       try {
         wsURL = await signSocketURL(
           remote
-            ? remotePreviewSocketURL(location, mid, at.current || remoteURL!, allowPrivate, sizeNow.current!)
-            : previewSocketURL(location, mid, port, at.current, sizeNow.current!),
+            ? remotePreviewSocketURL(location, mid, at.current || remoteURL!, allowPrivate, connectSize)
+            : previewSocketURL(location, mid, port, at.current, connectSize),
         );
       } catch (e) {
         if (gone) return;
@@ -929,6 +953,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         if (!gone) setConn({ kind: "error", code: "unreachable", error: t("preview.open_failed") });
         return;
       }
+      requestedSize.current = connectSize;
       const s = new WebSocket(wsURL);
       s.binaryType = "arraybuffer";
       sock.current = s;
@@ -980,6 +1005,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             }
           }
         }
+        if (m.t === "ready") {
+          const session = typeof m.session === "string" ? m.session : "";
+          const tabRaw = typeof m.tab === "string" ? m.tab : "";
+          const tab = tabRaw || "tab-1";
+          const binding = /^[A-Za-z0-9_.:-]{1,128}$/;
+          if (binding.test(session) && binding.test(tab)) {
+            setRtcSession((prev) => (prev && prev.session === session && prev.tab === tab ? prev : { session, tab }));
+          } else {
+            setRtcSession((prev) => (prev === null ? prev : null));
+          }
+        }
         if (m.t === "error") refused = true;
         onMessage(m);
       };
@@ -987,6 +1023,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         if (gone || sock.current !== s) return;
         stopProbe();
         sock.current = null;
+        setRtcSession((prev) => (prev === null ? prev : null));
         dismissSelect(false, false);
         if (refused) return;
         if (remote && !opened) {
@@ -1024,18 +1061,103 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     if (prev && area && (prev.w !== area.w || prev.h !== area.h)) dismissSelect(true, true);
   }, [area, dismissSelect]);
 
-  // a new size (the panel resized, Desktop ⇄ Phone) goes to the page, settled first
+  // A new size (the panel resized, Desktop ⇄ Phone) goes to the page after a debounce; the initial size was
+  // already sent in the socket URL, so it is not echoed as a size message.
   useEffect(() => {
-    if (direct || !size) return;
-    const id = setTimeout(() => send({ t: "size", ...size }), 150);
+    if (direct || !size || conn.kind !== "open") return;
+    const prev = requestedSize.current;
+    if (prev && samePreviewSize(prev, size)) return;
+    const id = setTimeout(() => {
+      requestedSize.current = size;
+      send({ t: "size", ...size });
+    }, PREVIEW_RESIZE_DEBOUNCE_MS);
     return () => clearTimeout(id);
-  }, [direct, size, send]);
+  }, [direct, size, send, conn.kind]);
+
+  // WebRTC media/DataChannel transport for the stream: starts once ready binds the node session and tab, and
+  // falls back one-way to the CDP stream on absent capability, legacy hub, timeout or transport error.
+  useEffect(() => {
+    if (direct || !rtcSession || !webrtcHint) {
+      setRtcState((prev) => (prev.state === "idle" && prev.fallback === "" ? prev : { state: "idle", fallback: "" }));
+      setVideoReady(false);
+      setVideoStream((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const client = new PreviewRTCClient({
+      session: rtcSession.session,
+      tab: rtcSession.tab,
+      capable: true,
+      sendSignal: (signal: RTCSignal, abortSignal: AbortSignal) => api<unknown>(rtcSignalPath(mid), {
+        method: "POST", json: signal, signal: abortSignal, timeout: RTC_CONNECT_TIMEOUT_MS,
+      }),
+      onState: (state, _reason, fallback) => {
+        setRtcState((prev) => (prev.state === state && prev.fallback === fallback ? prev : { state, fallback }));
+        if (state === "degraded_cdp" || state === "closed") {
+          setVideoReady(false);
+          setVideoStream((prev) => (prev === null ? prev : null));
+        }
+      },
+      onTrack: (stream) => {
+        // A newly attached track starts hidden until the <video> reports a decoded frame (loadeddata), so a stream
+        // without fresh frames never hides the existing CDP canvas or claims Live playback.
+        setVideoReady(false);
+        setVideoStream((prev) => (prev === stream ? prev : stream));
+      },
+    });
+    rtc.current = client;
+    client.start();
+    return () => {
+      if (rtc.current === client) rtc.current = null;
+      client.close();
+    };
+  }, [direct, rtcSession, mid, webrtcHint]);
+
+  // Attach the remote video track to the <video> surface; muted inline autoplay is allowed without a gesture.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      v.muted = true;
+      v.srcObject = videoStream;
+    } catch {
+      // A DOM without srcObject support leaves the element without a stream.
+    }
+    if (videoStream) {
+      if (v.readyState >= 2) setVideoReady(true);
+      try {
+        const played = v.play?.();
+        if (played && typeof played.catch === "function") played.catch(() => undefined);
+      } catch {
+        // Autoplay refusal leaves the first frame to the controls-free muted element.
+      }
+    }
+    return () => {
+      if (videoRef.current === v) {
+        try {
+          v.srcObject = null;
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [videoStream]);
+
+  // Input mapping and the select overlay follow the requested logical viewport; when WebRTC video is shown the
+  // CDP frame path may be idle, so keep the page size aligned with the requested viewport and DPR.
+  const videoVisible = videoStream !== null && videoReady;
+  useEffect(() => {
+    if (videoVisible && size) pageSize.current = { w: size.w, h: size.h };
+  }, [videoVisible, size]);
 
   const draw = async (seq: number, data: Uint8Array, w: number, h: number) => {
     const c = canvas.current;
     if (!c) return;
     const mime = frameImageMime(data);
     if (!mime) return;
+    const gen = viewportGen.current;
+    const expected = sizeNow.current;
+    const logical = frameLogicalSize({ w, h }, expected);
+    if (!logical) return;
     let bmp: ImageBitmap;
     try {
       bmp = await createImageBitmap(new Blob([data as BlobPart], { type: mime }));
@@ -1044,18 +1166,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     }
     try {
       if (canvas.current !== c || seq < lastDrawnSeq.current) return;
+      const current = frameLogicalSize({ w, h }, sizeNow.current);
+      if (gen !== viewportGen.current || !current) return;
       lastDrawnSeq.current = seq;
       if (c.width !== bmp.width || c.height !== bmp.height) {
         c.width = bmp.width;
         c.height = bmp.height;
       }
       c.getContext("2d")?.drawImage(bmp, 0, 0);
-      pageSize.current = { w, h };
-      setFrameMetrics((prev) =>
-        prev && prev.page.w === w && prev.page.h === h && prev.backing.w === bmp.width && prev.backing.h === bmp.height
-          ? prev
-          : { page: { w, h }, backing: { w: bmp.width, h: bmp.height } },
-      );
+      pageSize.current = current;
       setDrawn(true);
       if (pendingActionRef.current?.kind === "shot") {
         const { full } = pendingActionRef.current;
@@ -1168,11 +1287,13 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       case "error":
         pendingActionRef.current = null;
         dismissSelect(false, false);
+        setRtcSession((prev) => (prev === null ? prev : null));
         setConn({ kind: "error", code: m.code, error: m.error });
         break;
       case "closed":
         pendingActionRef.current = null;
         dismissSelect(false, false);
+        setRtcSession((prev) => (prev === null ? prev : null));
         setConn({ kind: "closed" });
         break;
     }
@@ -1429,16 +1550,29 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   useEffect(() => {
     if (needPrivateReconnect) onRemotePrivateRequired({ kind: "reconnect" });
   }, [needPrivateReconnect, onRemotePrivateRequired]);
-  // the picture, letterboxed into the panel at the page's proportions (a phone's is narrower than the panel)
+  // the picture, letterboxed into the panel at the requested viewport's proportions (a phone's is narrower than
+  // the panel). The CSS box depends only on the requested logical viewport and the panel area, never on a
+  // transient frame or backing size, so a late/mismatched frame cannot shrink or bounce the canvas.
   const fit = useMemo(() => {
     if (!area || !size) return null;
-    const css = frameMetrics?.page ?? size;
-    return canvasFit(area, css, { mobile: phone, dpr: window.devicePixelRatio || 1, backing: frameMetrics?.backing });
-  }, [area, size, frameMetrics, phone]);
+    return canvasFit(area, size, { mobile: phone, dpr: window.devicePixelRatio || 1 });
+  }, [area, size, phone]);
   const directPhoneFit = useMemo(() => {
     if (!area) return { w: PHONE_SIZE.w, h: PHONE_SIZE.h, scale: 1 };
     return canvasFit(area, PHONE_SIZE, { mobile: true, dpr: window.devicePixelRatio || 1 });
   }, [area]);
+  const transportKind: "webrtc" | "connecting" | "cdp" =
+    rtcState.state === "webrtc" && videoVisible
+      ? "webrtc"
+      : rtcState.state === "connecting" || rtcState.state === "webrtc"
+        ? "connecting"
+        : "cdp";
+  const transportLabel = transportKind === "webrtc"
+    ? t("preview.transport_webrtc")
+    : transportKind === "connecting"
+      ? t("preview.transport_connecting")
+      : t("preview.transport_cdp");
+  const pageLabel = page.title || (remote ? previewURLOrigin(remoteURL!) ?? remoteURL! : `localhost:${port}`);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -1498,6 +1632,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           />
         </form>
         {(direct ? !iframeLoaded : page.loading && conn.kind === "open") && <Spinner />}
+        {!direct && (
+          // shows the active preview transport (WebRTC media or CDP stream fallback)
+          <span
+            data-preview-transport={transportKind}
+            title={t("preview.transport_label", { transport: transportLabel })}
+            aria-label={t("preview.transport_label", { transport: transportLabel })}
+            className="shrink-0 rounded-full bg-inset px-2 py-0.5 text-meta font-medium text-ink-3"
+          >
+            {transportLabel}
+          </span>
+        )}
         {/* switches desktop vs phone viewport simulation */}
         <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone(!phone); keepPreview(mid, sid, { port, phone: !phone }); }} />
         {/* toggles element picker for preview comments */}
@@ -1589,7 +1734,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         {direct ? (
           <>
             <div
-              className={cx("relative overflow-hidden bg-white", phone ? "rounded-[18px] shadow-overlay" : "size-full")}
+              className={cx("relative overflow-hidden bg-white", phone ? PHONE_FRAME_CLASS : "size-full")}
               style={phone ? { width: directPhoneFit.w, height: directPhoneFit.h } : undefined}
               data-preview-phone-frame={phone ? "" : undefined}
             >
@@ -1630,7 +1775,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             <canvas
               ref={canvas}
               tabIndex={-1}
-              aria-label={t("preview.page_label", { title: page.title || (remote ? previewURLOrigin(remoteURL!) ?? remoteURL! : `localhost:${port}`) })}
+              aria-label={t("preview.page_label", { title: pageLabel })}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -1641,18 +1786,38 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
               onContextMenu={(e) => e.preventDefault()}
               className={cx(
                 "block touch-none bg-white transition-opacity duration-200 select-none",
-                phone && "rounded-[18px] shadow-overlay",
+                phone && PHONE_FRAME_CLASS,
                 picking ? "cursor-crosshair" : "cursor-default",
-                (lost || stopped) && drawn && "opacity-40",
-                !drawn && "opacity-0",
+                videoVisible ? "opacity-0" : cx((lost || stopped) && drawn && "opacity-40", !drawn && "opacity-0"),
               )}
               style={fit ? { width: fit.w, height: fit.h } : undefined}
               data-preview-canvas
             />
+            {videoStream && (
+              // WebRTC video track surface: same logical viewport box as the canvas, events fall through to it
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                aria-label={t("preview.page_label", { title: pageLabel })}
+                data-preview-video
+                data-preview-video-ready={videoReady ? "true" : "false"}
+                onLoadedData={() => setVideoReady(true)}
+                onEmptied={() => setVideoReady(false)}
+                onError={() => setVideoReady(false)}
+                className={cx(
+                  "pointer-events-none absolute bg-white object-fill transition-opacity duration-200",
+                  phone ? `top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${PHONE_FRAME_CLASS}` : "top-0 left-0",
+                  videoReady ? cx((lost || stopped) && "opacity-40") : "opacity-0",
+                )}
+                style={fit ? { width: fit.w, height: fit.h } : undefined}
+              />
+            )}
             {selectOpen && (
               <SelectListbox
                 select={selectOpen}
-                pageSize={frameMetrics?.page ?? pageSize.current}
+                pageSize={size ?? pageSize.current}
                 fit={fit}
                 area={area}
                 boxRef={box}
@@ -1702,7 +1867,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
                 el.value = "";
               }}
             />
-            {!drawn && !stopped && (
+            {!drawn && !videoVisible && !stopped && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-tree-row text-ink-3">
                 <Spinner />
                 {t("preview.connecting", { machine: machineName })}

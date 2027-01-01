@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -206,7 +207,7 @@ func TestInboxKeptAcrossRestarts(t *testing.T) {
 			t.Fatalf("%s %s before the inbox was read: %d %v", c.method, c.path, code, out)
 		}
 	}
-	if _, err := again.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{}}); !errors.Is(err, errInboxUnavailable) {
+	if _, err := again.inbox.organizer.InboxRepoMutes(ctx, assistantwire.InboxRepoMutes{Source: "github", Set: true, Repos: []string{}}); !errors.Is(err, errInboxUnavailable) {
 		t.Fatalf("the mutes set before they were read: %v", err)
 	}
 	again.inbox.Save(ctx, again.inbox.inboxRefs([]*record.InboxItem{{ID: "example:1", Title: "覆盖"}}))
@@ -215,8 +216,8 @@ func TestInboxKeptAcrossRestarts(t *testing.T) {
 	}
 	h.st.fail = nil
 	again.inboxReady(ctx)
-	if list := again.inboxList(true); len(list) != 1 || list[0].ID != "example:1" || len(again.listedMutes()) != 1 {
-		t.Fatalf("after the restart: %+v, mutes %+v", list, again.listedMutes())
+	if list := again.inboxList(true); len(list) != 1 || list[0].ID != "example:1" || len(again.inbox.organizer.ListedMutes()) != 1 {
+		t.Fatalf("after the restart: %+v, mutes %+v", list, again.inbox.organizer.ListedMutes())
 	}
 }
 
@@ -526,7 +527,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 		agent := it.Agent
 		before := stateOf(h, it)
 		st.failAll = true
-		if _, _, err := h.Service.suggest(ctx, "s1", suggestIn{Kind: record.SuggestReply, Text: "好的，周五前给"}); !errors.Is(err, ledger.ErrNotPersisted) {
+		if _, _, err := h.Service.suggest(ctx, "s1", assist.SuggestIn{Kind: record.SuggestReply, Text: "好的，周五前给"}); !errors.Is(err, ledger.ErrNotPersisted) {
 			t.Fatalf("the conversation was not told the suggestion failed: %v", err)
 		}
 		if stateOf(h, it) != before || it.Suggestion != nil || it.Handling.State != record.HandlingLooking || it.Agent != agent || changedTo(h, "a") {
@@ -538,7 +539,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 			t.Fatalf("inbox_draft with the store down: %v", err)
 		}
 		st.failAll = false
-		if _, _, err := h.Service.suggest(ctx, "s1", suggestIn{Kind: record.SuggestReply, Text: "好的，周五前给"}); err != nil || it.Suggestion == nil || !st.hasRow("a") {
+		if _, _, err := h.Service.suggest(ctx, "s1", assist.SuggestIn{Kind: record.SuggestReply, Text: "好的，周五前给"}); err != nil || it.Suggestion == nil || !st.hasRow("a") {
 			t.Fatalf("handing it in again: %v %+v", err, it.Suggestion)
 		}
 	})

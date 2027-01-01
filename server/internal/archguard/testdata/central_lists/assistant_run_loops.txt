@@ -6,7 +6,6 @@ healthtell.TellToClaim
 inboxrun.NewRunner(inboxRunHost{…}).LoopWithStore
 p.RunPurges
 placementusage.Retain
-s.a2aLoop
 s.acceptLoop
 s.admissionQueueLoop
 s.attentionLoop

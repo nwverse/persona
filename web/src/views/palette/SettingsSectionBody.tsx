@@ -12,6 +12,7 @@ import { resolveSettingsV2Route } from "../../lib/settings/compat-routes";
 import { integrationManager, SUB } from "../../lib/settings-href";
 import type { Bindings } from "../../lib/shortcuts";
 import { SCOPE_LABEL, SHORTCUTS } from "../../lib/shortcut-labels";
+import { getState as getStoreState } from "../../lib/store";
 import type { AssistantInfo, FeatureDecision, Machine } from "../../lib/types";
 import { agentDefaultView } from "../../lib/agent-default-view";
 import { setAgentDefaultView } from "../../lib/agent-default-view-write";
@@ -93,6 +94,7 @@ export interface PaletteSettingsContext {
   /** Optional location snapshot overriding `window.location` when inspecting active Settings scope. */
   location?: { pathname: string; search: string; hash: string } | null;
   controlledScope?: boolean;
+  readOnlySession?: boolean;
 }
 
 interface QuickSettingSpec {
@@ -380,6 +382,12 @@ export function searchPaletteSettings(
     ctx.hasDirectionDecisionsWait !== undefined
       ? ctx.hasDirectionDecisionsWait
       : typeof (shownAssistant as unknown as Record<string, unknown> | null)?.direction_decisions_wait === "boolean";
+  const readOnlySession =
+    ctx.readOnlySession !== undefined
+      ? ctx.readOnlySession
+      : ctx.controlledScope
+        ? false
+        : getStoreState().readOnlySession;
 
   const found = searchV2Settings(
     trimmed,
@@ -388,7 +396,7 @@ export function searchPaletteSettings(
     resolveTaskWorkspace(ctx, activeManager),
     assistantFeatures,
     hasDirectionDecisionsWait,
-    { limit: Infinity, hubFeatures: ctx.features, manager: activeManager },
+    { limit: Infinity, hubFeatures: ctx.features, manager: activeManager, readOnlySession },
   );
 
   const out: SettingRow[] = [];
@@ -471,12 +479,12 @@ export function SettingRowBody({ row }: { row: SettingRow }) {
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-meta font-medium text-ink">{row.title}</span>
-        <span className="block truncate text-submeta text-ink-3">{row.subtitle}</span>
+        <span className="block truncate text-label text-ink-3">{row.subtitle}</span>
       </span>
       {quick && (
         <span
           data-setting-state={quick.kind === "toggle" ? (quick.state.isOn ? "on" : "off") : "value"}
-          className={`shrink-0 rounded-chip px-1.5 py-0.5 text-submeta font-medium ${pillClass}`}
+          className={`shrink-0 rounded-chip px-1.5 py-0.5 text-label font-medium ${pillClass}`}
         >
           {quick.state.valueLabel}
         </span>

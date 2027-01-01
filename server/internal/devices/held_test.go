@@ -399,6 +399,8 @@ type heldNode struct {
 	bots    map[string]proto.Session // those of them that are a bot's chats
 	// whose answers proto.MethodSessionsBots; nil: an older node, which does not know it.
 	whose func(asked []wireids.SessionID) (proto.SessionsBots, error)
+	// says is what it answers to any other method named there.
+	says map[string]any
 	// items are what session.items answers, by session; reads counts those calls. itemsGate, when set, holds a read
 	// until it is closed (reading is told when one waits there); itemsErr fails the next read.
 	items     map[string][]proto.Item
@@ -450,6 +452,9 @@ func (n *heldNode) dial(context.Context) (net.Conn, error) {
 				return nil, err
 			}
 			return n.whose(req.Sessions)
+		}
+		if answer, ok := n.says[method]; ok {
+			return answer, nil
 		}
 		switch method {
 		case "node.info":
@@ -546,11 +551,19 @@ func heldDevices(t *testing.T, st *heldMem, tick time.Duration) (*Devices, *publ
 
 // heldDevicesAt is heldDevices on clock now (nil: the time), set before its loop first looks.
 func heldDevicesAt(t *testing.T, st *heldMem, tick time.Duration, now func() time.Time) (*Devices, *published) {
+	return heldDevicesConfigured(t, st, tick, now, nil)
+}
+
+// heldDevicesConfigured lets a test replace options before the held loop starts, avoiding a data race with it.
+func heldDevicesConfigured(t *testing.T, st *heldMem, tick time.Duration, now func() time.Time, configure func(*Devices)) (*Devices, *published) {
 	t.Helper()
 	oldTick := heldTick
 	heldTick = tick
 	d := newTestDevices(t)
 	d.opts.Store = st
+	if configure != nil {
+		configure(d)
+	}
 	d.held.now = now
 	pub := &published{n: map[string]int{}}
 	d.opts.HeldChanged = pub.add

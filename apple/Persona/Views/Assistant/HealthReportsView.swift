@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Health Reports (docs/assistant/health.md「Checkup reports」, #4998): what was uploaded to the health space's reports/. A report opens as the

@@ -203,7 +203,7 @@ func TestAppRejectsReservedDeliveryIDs(t *testing.T) {
 	h := newTestHub(t)
 	var sends atomic.Int32
 	pipeNode(t, h, "box", func(context.Context) error { sends.Add(1); return nil })
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	m.sessions = []proto.Session{{SessionID: "s1", Capabilities: &proto.SessionCapabilities{Send: true}}}
 	m.mu.Unlock()

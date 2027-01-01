@@ -7,10 +7,10 @@ import (
 	"net/http"
 
 	larkext "github.com/nwverse/persona/server/extensions/lark"
+	"github.com/nwverse/persona/server/extensions/lark/inboxjob"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
-	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -72,11 +72,25 @@ func init() {
 			ExtensionID:    successorExtensionID,
 			ContributionID: capabilitywire.ContributionID(larksyncwire.ConnectorID),
 		},
-		BotSuccessor: capabilitywire.SuccessorDecl{
-			Capability:     larksyncwire.CapabilityBot,
-			Point:          "channel",
+		InboxSuccessor: capabilitywire.SuccessorDecl{
+			Capability:     larksyncwire.CapabilityInbox,
+			Point:          "connectors",
 			ExtensionID:    successorExtensionID,
-			ContributionID: capabilitywire.ContributionID(channel.Feishu),
+			ContributionID: inboxjob.ConnectorID,
+			Feeds:          cliwire.ConnectorID,
+		},
+		PrepareTransfer: func(ctx context.Context, meetings botport.MeetingService, probe func(context.Context) (string, error)) (string, botport.ChatLock, botport.ConvertChat, error) {
+			if svc, ok := meetings.(*meetingbot.Service); ok && meetingbot.InMeeting(svc) {
+				return "", nil, nil, botport.ErrUnavailable
+			}
+			id, err := probe(ctx)
+			return id, func(ctx context.Context, change func() error) error {
+				layer, ok := larkhost.LayerFrom(ctx).(*lark.Layer)
+				if !ok {
+					return botport.ErrUnavailable
+				}
+				return lark.WithChatTransfer(layer, change)
+			}, lark.ConvertBotChat, err
 		},
 		WakeConnectorID: "larkx",
 		NewMeetingService: func(h botport.MeetingHost) botport.MeetingService {

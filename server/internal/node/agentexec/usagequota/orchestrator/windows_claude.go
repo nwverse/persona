@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	// Embed IANA time zones so /usage reset lines parse on platforms without a system zone database.
@@ -47,6 +48,17 @@ func (w *Windows) collectClaudeCLIUsage(
 			continue
 		}
 		targets = append(targets, target{dir: dir, real: real, noPrintFallback: prev.noPrintFallback})
+	}
+	// Only the probes skip disposable directories: dirs still counts them where one directory makes a drop unambiguous.
+	// One deleted since dirs was read is not listed as disposable any more, and a probe would only create it again.
+	if len(targets) > 0 {
+		var disposable []string
+		if w.sources.claudeDisposableDirs != nil {
+			disposable = w.sources.claudeDisposableDirs()
+		}
+		targets = slices.DeleteFunc(targets, func(t target) bool {
+			return slices.Contains(disposable, t.real) || !w.sources.dirReadable(t.dir)
+		})
 	}
 	if len(targets) == 0 {
 		return nil

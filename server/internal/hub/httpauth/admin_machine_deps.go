@@ -55,11 +55,10 @@ type machineDeps struct {
 	IsMachineRevoked     func(wireids.MachineID, devicewire.NodeUID) bool
 
 	// Member hub refusal (devices page).
-	MemberRefuses func(http.ResponseWriter) bool
-	IsMember      func() bool
-	CenterID      func() string
-	HubNameOf     func(string) string
-	ShortID       func(string) string
+	IsMember  func() bool
+	CenterID  func() string
+	HubNameOf func(string) string
+	ShortID   func(string) string
 
 	// Device revocation fan-out.
 	Revoked         func(string)

@@ -1294,7 +1294,8 @@ if [ "$ALL" -eq 0 ]; then
     # plan was made. Each record still belongs to exactly one path.
     IFS= read -r -d '' _reader_path <&9 &&
       IFS= read -r -d '' _server_named <&9 &&
-      IFS= read -r -d '' _runtime_named <&9 || {
+      IFS= read -r -d '' _runtime_named <&9 &&
+      IFS= read -r -d '' _script_importers_named <&9 || {
       echo "check-fast: the per-path reader index ended before $_each; no plan made" >&2
       exit 2
     }
@@ -1676,8 +1677,12 @@ else
     # Through a file, not < <( ): a failed search must stop this shell, not a subshell.
     case "$f" in
       scripts/*.py)
-        script_importers "$f" > "$WORK/importers.txt"
-        while IFS= read -r _t; do script_test_add "$_t"; done < "$WORK/importers.txt" ;;
+        if [ "$EACH" -eq 1 ] && [ -f "$WORK/reader-plans.bin" ]; then
+          while IFS= read -r _t; do [ -n "$_t" ] && script_test_add "$_t"; done <<< "${_script_importers_named:-}"
+        else
+          script_importers "$f" > "$WORK/importers.txt"
+          while IFS= read -r _t; do script_test_add "$_t"; done < "$WORK/importers.txt"
+        fi ;;
     esac
     # The suites the table maps the path to, in its order (TABLE_SUITES from the first loop): the ones that guard
     # files outside scripts/, and the ones that run or read a script by its path rather than importing it.

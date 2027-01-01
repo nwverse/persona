@@ -1,5 +1,6 @@
 package persona.core.hub
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,7 +22,8 @@ import persona.core.contracts.generated.RolePipelineRecoveryKind
 
 /** "Retry" and "Remove" on a task (#1396): the hub's routes, the todo it answers, and its refusal kept for the user. */
 class HttpTasksApiTest {
-    private fun api(server: MockWebServer, lookup: Boolean = false): HttpTasksApi {
+    private fun api(server: MockWebServer, lookup: Boolean = false,
+        features: MutableStateFlow<Set<String>> = MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet())): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         // Use the 4-arg requestWithOptions constructor so the test double forwards
         // TasksRequestOptions.headers (e.g. X-Persona-Features from feed reads, #23057); the
@@ -31,7 +33,7 @@ class HttpTasksApiTest {
             val builder = Request.Builder().url(server.url(path)).method(method, rb)
             options.headers.forEach { (name, value) -> builder.header(name, value) }
             http.newCall(builder.build()).execute()
-        }, kotlinx.coroutines.flow.MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet()))
+        }, features)
     }
 
     /** A successful read-only Core detail used to resolve an unknown id before its first write. */
@@ -110,6 +112,24 @@ class HttpTasksApiTest {
             assertEquals("0", request.requestUrl?.queryParameter("summary"))
             server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"other"}]}"""))
             assertNull(api.taskAgent(key))
+        }
+    }
+
+    /** Put away is a row where the hub gives one; the visible agent's own read does not ask for it. */
+    @Test fun anArchivedAgentsRowIsAskedForWhereTheHubGivesIt() = runBlocking {
+        val key = persona.core.contracts.SessionKey("box", "a")
+        MockWebServer().use { server ->
+            val features = MutableStateFlow(setOf("sessions_lookup"))
+            val api = api(server, features = features)
+            for ((has, asked) in listOf(emptySet<String>() to null, setOf(persona.core.contracts.api.AgentArchives.FEATURE) to "1")) {
+                features.value = setOf("sessions_lookup") + has
+                server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"a","archived":true,"hidden_by_directory":true}]}"""))
+                assertEquals(true, api.knownAgent(key)?.archived)
+                assertEquals(asked, server.takeRequest().requestUrl?.queryParameter("include_archived"))
+            }
+            server.enqueue(MockResponse().setBody("""{"sessions":[],"total":0,"has_more":false,"revision":"r","remove":[]}"""))
+            assertNull("an empty answer is no failure and no row", api.taskAgent(key))
+            assertNull(server.takeRequest().requestUrl?.queryParameter("include_archived"))
         }
     }
 
@@ -523,7 +543,36 @@ class HttpTasksApiTest {
         } finally { choice.reset(); choice.forgetItems() }
     }
 
-    /** The hub sends null for the task cards of a page it could not work them out for, and names no open plans or says nothing of them. */
+    @Test fun feedReadsRequestTimelineMetaWhenOwnerAdvertisesAssistantTimelineV1() = runBlocking {
+        val choice = persona.core.contracts.api.AssistantManagerChoice
+        try {
+            MockWebServer().use { server ->
+                choice.choose(null, "assistant", "assistant")
+                val api = api(server, features = MutableStateFlow(setOf(persona.core.contracts.AssistantTimelineFeature)))
+                choice.noteRoster(persona.core.contracts.api.ManagerRoster(
+                    listOf(
+                        persona.core.contracts.api.HubManager("assistant", isDefault = true, online = true, feedTail = true, assistantTimelineV1 = true),
+                        persona.core.contracts.api.HubManager("legacy", online = true, feedTail = true, assistantTimelineV1 = false),
+                    ),
+                    "assistant",
+                ))
+                val metaJson = """{"items":[{"id":"r1","conversation":"c1","at":"2026-12-20T10:00:00Z","kind":"routed","body":{"from":"assistant","text":"PR update"}}],
+                    "older_cursor":"","watermark":"2026-12-20T10:00:01Z",
+                    "timeline_entries":[{"id":"feed:r1","class_id":"supervision","eligibility":"movable","anchor":{"source_kind":"feed","item_id":"r1"}}]}"""
+                server.enqueue(MockResponse().setBody(metaJson))
+                val tail = requireNotNull(api.feedPages("c1").tail()).page
+                assertEquals(1, tail.timelineEntries.size)
+                assertEquals("feed:r1", tail.timelineEntries.single().id.raw)
+                assertEquals("1", server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
+
+                // Legacy manager must not be asked for timeline_meta=1.
+                api.noteFeedOwner(persona.core.contracts.FeedItem("old", "c-legacy"), "legacy")
+                server.enqueue(MockResponse().setBody("""{"items":[],"older_cursor":"","watermark":"2026-12-20T10:00:01Z"}"""))
+                requireNotNull(api.feedPages("c-legacy").tail())
+                assertNull(server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
+            }
+        } finally { choice.reset(); choice.forgetItems() }
+    }
     @Test fun aTailPageTellsNoneFromNotSaid() = runBlocking {
         val choice = persona.core.contracts.api.AssistantManagerChoice
         try {

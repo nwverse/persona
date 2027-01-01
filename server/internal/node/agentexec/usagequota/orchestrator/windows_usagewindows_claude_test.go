@@ -5,13 +5,16 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -837,6 +840,40 @@ func TestCollectClaudeCLIUsageReadsLocalPlan(t *testing.T) {
 	workAcct, ok := found[usagequota.ClaudeUsagePrefix+usagequota.HashKey(realPath(workDir))]
 	if !ok || workAcct.Plan != "max 20x" || workAcct.Name != "Claude Max 20x" {
 		t.Fatalf("work dir account = %+v (ok=%v), want plan=max 20x name=Claude Max 20x", workAcct, ok)
+	}
+}
+
+// Disposable directories, and ones a short-lived claude deleted after the round read the list, start no probe. They
+// still count as directories a fresh status-line drop may come from, so the default one is probed beside the drop.
+func TestCollectClaudeCLIUsageSkipsDisposableAndDeletedDirs(t *testing.T) {
+	home := t.TempDir()
+	defaultDir, disposable := filepath.Join(home, ".claude"), filepath.Join(home, "run", "claude-config")
+	for _, dir := range []string{defaultDir, disposable} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu sync.Mutex
+	var polled []string
+	prev := claudeUsageCommand
+	claudeUsageCommand = func(_ context.Context, dir string, _ []string, _ []string, _ bool) (*exec.Cmd, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		polled = append(polled, dir)
+		return nil, errors.New("stub")
+	}
+	t.Cleanup(func() { claudeUsageCommand = prev })
+
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	n := &Node{home: home, dir: t.TempDir(), usageWin: usageWindowsState{now: func() time.Time { return now }}}
+	n.ensure()
+	n.usageWin.sources.claudeDisposableDirs = func() []string { return []string{realPath(disposable)} }
+	drop := proto.UsageNodeAccount{SourceKey: "claude:claude.json"}
+	drop.SampledAt, drop.Windows = now, []proto.UsageWindow{{WindowMinutes: 300, UsedPercent: 93}}
+	n.collectClaudeCLIUsage(t.Context(), []string{defaultDir, disposable, filepath.Join(home, "gone")}, nil,
+		map[string]proto.UsageNodeAccount{"claude:claude.json": drop})
+	if !slices.Equal(polled, []string{""}) {
+		t.Fatalf("polled = %q, want only the default directory", polled)
 	}
 }
 

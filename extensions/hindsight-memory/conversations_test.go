@@ -96,7 +96,7 @@ func TestConversationLegacyIsolation(t *testing.T) {
 		t.Fatal("empty legacy fixture")
 	}
 	c := &conversations{input: conversationInput{Projects: []string{"atlas"}}}
-	e.conversations = c
+	e.cfg.conversations = c
 	c.run = func(context.Context, conversationInput) ([]labeledEntry, error) {
 		return nil, errors.New("unavailable")
 	}
@@ -161,7 +161,7 @@ func TestConversationByteCursor(t *testing.T) {
 	for i := range rows {
 		rows[i] = labeledEntry{wire.MemoryEntry{ID: string(rune('a' + i)), Text: strings.Repeat("界", 4000)}, entryLabels{"main", "atlas", "private"}}
 	}
-	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) { return rows, nil }}
+	e.cfg.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) { return rows, nil }}
 	pages := readLikeHost(t, e, p)
 	if len(pages) != 2 || recallCount(f) != 1 {
 		t.Fatal("expected two pages from one recall")
@@ -186,7 +186,7 @@ func TestConversationDeadline(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	started := make(chan struct{})
-	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) {
+	e.cfg.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) {
 		close(started)
 		<-release
 		return nil, nil
@@ -197,7 +197,13 @@ func TestConversationDeadline(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.handleMemory(t.Context(), "entries", raw)
+		result, err := e.handleMemory(t.Context(), "entries", raw)
+		if err == nil {
+			page := result.(entriesAnswer)
+			if len(page.Entries) != 1 || page.Entries[0].Text != "standing" {
+				err = errors.New("blocked conversation lookup lost the legacy result")
+			}
+		}
 		done <- err
 	}()
 	select {
@@ -218,17 +224,17 @@ func TestConversationDeadline(t *testing.T) {
 func TestConversationSelectionAndRemoval(t *testing.T) {
 	h := conversationFixture{rows: []wire.AssistantConversation{
 		{ID: "root", Origin: "user", Project: "atlas"},
-		{ID: "unselected", Origin: "user", Project: "atlas"},
+		{ID: "unselected", Origin: "user", Project: "other"},
 		{ID: "home", Origin: "user", Main: true},
 	}, messages: []wire.AssistantMessage{{Role: "user", SenderKind: "human", Text: "card"}}}
 	var sent conversationInput
-	c := conversations{input: conversationInput{IDs: []string{"root", "home"}, Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in; return nil, nil }}
+	c := conversations{input: conversationInput{Excluded: []string{"other"}, Projects: []string{"atlas", "other"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in; return nil, nil }}
 	err := c.sync(t.Context(), h)
 	if err != nil || len(sent.Rows) != 2 || c.seen["home"].ID != "home" || c.seen["root"].ID != "root" {
 		t.Fatal("selection mismatch")
 	}
 	// A configuration change starts a fresh bridge with the new grants.
-	c = conversations{input: conversationInput{IDs: c.input.IDs}, run: c.run}
+	c = conversations{input: conversationInput{Excluded: c.input.Excluded}, run: c.run}
 	err = c.sync(t.Context(), h)
 	if err != nil || len(c.seen) != 1 || len(sent.Projects) != 0 || len(sent.Rows) != 1 || sent.Rows[0].ID != "home" {
 		t.Fatal("revocation was not forwarded")

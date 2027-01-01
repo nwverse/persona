@@ -65,7 +65,7 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			}
 			// A queued task is deliberately waiting for the admission queue loop: leave it for that loop, do not fail
 			// it as an interrupted start (#6909).
-			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil {
+			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil || pt.closedAdmission != nil {
 				continue
 			}
 			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartInFlight(pt.TodoID) {

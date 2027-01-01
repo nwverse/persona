@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
@@ -54,7 +55,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), exe: exe, bin: agentProgram(exe, home, filepath.Join(home, ".persona"))}
 	n.setManaged([]proto.ManagedLauncher{{Name: "gw", BaseURL: "http://gw.example.com", Model: "m1", APIKey: "k"},
 		{Name: "cx", Agent: "codex", BaseURL: "http://gw.example.com/v1", APIKey: "k"}})
-	if cmd := n.launcherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
+	if cmd := n.launcherConfig().LauncherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
 		t.Fatalf("managed launcher command %q names the resolved path (bin %q)", cmd, n.bin)
 	}
 	p := n.probeFor(t.Context(), probeID, "gw", []string{"/bin/bash"})
@@ -70,7 +71,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	if !ok || len(argv) != 3 || argv[0] != n.bin || argv[1] != "launch" || argv[2] != "cx" {
 		t.Fatalf("managed codex argv = %v", argv)
 	}
-	if n.codexOnSharedDaemon(argv) {
+	if codexdaemon.UsesSharedDaemon(argv, n.bin) {
 		t.Fatalf("the managed wrapper was taken for a codex on the shared daemon: %v", argv)
 	}
 }

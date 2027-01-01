@@ -46,9 +46,10 @@ func TestPromptFilesLocalBuiltinAgyUnixGuards(t *testing.T) {
 			{"peer PID zero when spawned PID is set", 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				rt.mu.Lock()
-				rt.pid = tc.peerPID
-				rt.mu.Unlock()
+				_ = host.conn.Close()
+				waitFor(t, "previous agy gone", func() bool { return runtimeGone(n, agyRuntimeID) })
+				host = dialRuntimeAs(t, n, "", tc.peerPID, true, builtinAgyInboxHello("pid-lineage-inst", nil))
+				waitFor(t, "agy reconnected", func() bool { return n.assistantRuntime("agy") != nil })
 
 				_, err := nodeCall(t, n, "assistant.content", map[string]any{"cwd": cwd, "launcher": "agy", "text": sel})
 				r := assertFileRefusalDelivery(t, err)

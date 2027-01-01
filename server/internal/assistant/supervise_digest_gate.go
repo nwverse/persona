@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
 	"time"
@@ -9,7 +10,7 @@ import (
 
 // Classify before taking the book lock. An urgent group can bypass
 // batching, while exact floors and writes still in flight remain binding.
-func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string, groups map[string][]superviseSignal, now time.Time, p supervisionDigestPolicy, cooldown time.Duration) []string {
+func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string, groups map[string][]supervisequeue.Signal, now time.Time, p supervisionDigestPolicy, cooldown time.Duration) []string {
 	if !p.Enabled && p.Batch <= 0 && cooldown <= 0 {
 		return order
 	}
@@ -17,7 +18,7 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 	b := &s.supervise
 	for _, to := range order {
 		list := groups[to]
-		urgent := slices.ContainsFunc(list, superviseSignal.immediate)
+		urgent := slices.ContainsFunc(list, func(g supervisequeue.Signal) bool { return relay.SignalClass(g).AtOnce() })
 		if p.Enabled {
 			urgent, list = s.supervisionDigestMustWake(ctx, list)
 		}
@@ -28,24 +29,24 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 			gap = p.TodoInterval
 		}
 		list = supervisequeue.GateReceiver(to, list, b.pending, b.sent, b.batch, now, b.told[to], p.Batch, gap, p.Enabled, urgent,
-			signalIdentity,
-			func(g superviseSignal) (time.Time, time.Time, time.Time) {
-				until := g.batchUntil
-				if g.batchTo != to {
+			supervisequeue.Signal.Identity,
+			func(g supervisequeue.Signal) (time.Time, time.Time, time.Time) {
+				until := g.BatchUntil
+				if g.BatchTo != to {
 					until = time.Time{}
 				}
 				return g.At, until, b.todoTold[supervisionTodoToldKey(to, g.Todo)]
 			},
-			func(g superviseSignal) (bool, time.Time) {
-				return g.batchTo == to && g.retrySave.IsZero() && !signalNotBeforePending(g, now), g.batchUntil
+			func(g supervisequeue.Signal) (bool, time.Time) {
+				return g.BatchTo == to && g.RetrySave.IsZero() && !g.NotBeforePending(now), g.BatchUntil
 			},
-			func(cur, g superviseSignal, recipient string, until time.Time) superviseSignal {
-				if p.Enabled && g.digestUrgency != "" {
-					cur.digestUrgency = g.digestUrgency
+			func(cur, g supervisequeue.Signal, recipient string, until time.Time) supervisequeue.Signal {
+				if p.Enabled && g.DigestUrgency != "" {
+					cur.DigestUrgency = g.DigestUrgency
 				}
-				cur.batchTo, cur.batchUntil = recipient, until
+				cur.BatchTo, cur.BatchUntil = recipient, until
 				return cur
-			}, mergeSignals)
+			}, supervisequeue.MergeSignals)
 		if len(list) > 0 {
 			groups[to] = list
 			out = append(out, to)
@@ -59,15 +60,15 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 
 func supervisionTodoToldKey(to, todo string) string { return to + "\x00" + todo }
 
-func (s *Service) noteDigestRoutineTodos(to string, signals []superviseSignal, now time.Time, policy supervisionDigestPolicy) {
+func (s *Service) noteDigestRoutineTodos(to string, signals []supervisequeue.Signal, now time.Time, policy supervisionDigestPolicy) {
 	if !policy.Enabled || policy.TodoInterval <= 0 {
 		return
 	}
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.todoTold = supervisequeue.MarkRoutine(b.todoTold, signals, now, func(g superviseSignal) string {
-		if g.Todo == "" || g.digestAtOnce() {
+	b.todoTold = supervisequeue.MarkRoutine(b.todoTold, signals, now, func(g supervisequeue.Signal) string {
+		if g.Todo == "" || relay.DigestAtOnce(g) {
 			return ""
 		}
 		return supervisionTodoToldKey(to, g.Todo)

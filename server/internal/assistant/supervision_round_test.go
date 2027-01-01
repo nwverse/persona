@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
@@ -99,7 +100,7 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 				}
 				// The new round stops short: its supervisor hears of it.
 				s.superviseJudged(ctx, got, time.Now(), turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "The report is half written"}, nil)
-				if !roundSignalled(s, todo.ID, sigIdle) {
+				if !roundSignalled(s, todo.ID, supervisequeue.SigIdle) {
 					t.Fatal("the continuation's stop short did not reach its supervisor")
 				}
 

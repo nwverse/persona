@@ -185,7 +185,6 @@ const fullAssistantProfile = {
   idle_auto_compact_tokens: 300_000,
   idle_release_minutes: 20,
   default_permission_mode: "default",
-  readonly_mode: "sandbox",
   approval_mirror_main: true,
   approval_inline_preview: true,
   rule_suggestions_enabled: true,
@@ -1280,9 +1279,8 @@ describe("Settings v2 PermissionsPage", () => {
     expect(globalSelect?.disabled).toBe(false);
     expect(globalSelect?.value).toBe("default");
 
-    // Protection & approval routing controls
-    const readonlySelect = host.querySelector<HTMLSelectElement>('[data-settings-row="readonly-mode"] select')!;
-    expect(readonlySelect.value).toBe("sandbox");
+    // Protection & approval routing controls (read-only task protection retired)
+    expect(host.querySelector('[data-settings-row="readonly-mode"]')).toBeNull();
     expect(host.querySelector('[data-settings-row="approval-mirror-main"]')).not.toBeNull();
 
     // Local device approval confirmation
@@ -1307,14 +1305,6 @@ describe("Settings v2 PermissionsPage", () => {
     expect(tocItems).toContain(t("settings-assistantsettings.owner_approval_title"));
     expect(tocItems).toContain(t("settings-outbound.title"));
     expect(tocItems).toContain(t("settings-standing.title"));
-
-    // Changing read-only protection sends confirmed PUT /assistant
-    await act(async () => {
-      readonlySelect.value = "prompt";
-      readonlySelect.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await flush();
-    expect(puts).toContainEqual({ readonly_mode: "prompt" });
 
     // Inline message preview max chars validates range and saves valid value via PUT /assistant
     const maxCharsInput = host.querySelector<HTMLInputElement>('[data-settings-row="approval-inline-preview-max-chars"] input')!;

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -94,7 +95,7 @@ func (n *Node) isAssistantShareSession(sessionID, runtimeTranscript, path string
 	if runtimeTranscript != "" && (n.isAssistantSession(runtimeTranscript) || n.ownedAssistantSource(runtimeTranscript)) {
 		return true
 	}
-	if s, _, ok := n.runtimes.rowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
+	if s, _, ok := n.runtimes.RowOf(sessionID); ok && (s.Assistant || identity.IsAssistantDir(s.Cwd)) {
 		return true
 	}
 	return path != "" && compat.IsAssistantTranscript(path)
@@ -118,7 +119,7 @@ func (n *Node) agyDesktopRootFor(conversation string) string {
 	if len(roots) == 0 {
 		return ""
 	}
-	if !uuidRe.MatchString(conversation) {
+	if !sessionassistant.UUIDPattern.MatchString(conversation) {
 		return roots[0]
 	}
 	for _, root := range roots {
@@ -167,11 +168,11 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 		return devicewire.ShareProjection{Reason: reason, Messages: []devicewire.ShareProjectionMessage{}}, nil
 	}
 	sessionID := string(p.SessionID)
-	runtimeTranscript := n.runtimes.transcriptOf(sessionID)
+	runtimeTranscript := n.runtimes.TranscriptOf(sessionID)
 	if n.isAssistantShareSession(sessionID, runtimeTranscript, "") {
 		return deny("source_unsupported")
 	}
-	_, codex := n.codexSource(sessionID)
+	_, codex := n.codexPool.Source(sessionID)
 	agyDir, agyConv, agySupported := n.agyShareSource(sessionID)
 	if p.Incarnation == "" || (!validID(sessionID) && !codex && runtimeTranscript == "" && !agySupported) {
 		return deny("source_unsupported")
@@ -200,7 +201,7 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	}
 	// Runtime-native Claude transcripts use the same complete schema-backed
 	// source. Runtime Item streams alone have no complete checkpoint contract.
-	path := n.transcriptPath(sessionID)
+	path := n.TranscriptPath(sessionID)
 	if path == "" {
 		return deny("source_incomplete")
 	}

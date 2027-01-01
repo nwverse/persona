@@ -11,8 +11,8 @@ package all
 // The four default-on programs left receipts once converted to standard
 // extensions. Full also restores the defaults older managers would have
 // received through a staged upgrade. Core never shipped those programs.
-// Mail and GitHub retain their own proofs. Recording has no transactional
-// proof here. See docs/architecture/core-and-modules.md.
+// Mail, GitHub and Recording retain their own proofs. See
+// docs/architecture/core-and-modules.md.
 
 import (
 	_ "embed"
@@ -39,6 +39,9 @@ var retiredMailManifest []byte
 //go:embed retired_manifests/github.json
 var retiredGitHubManifest []byte
 
+//go:embed retired_manifests/recording.json
+var retiredRecordingManifest []byte
+
 func retiredBuiltins(extra ...extension.RetiredEvidence) map[string]extension.RetiredBuiltin {
 	defaults := append([]extension.RetiredEvidence{
 		extension.NewRetiredEvidence(extension.RetiredEvidenceDefaultOnReceipt, ""),
@@ -56,6 +59,13 @@ func retiredBuiltins(extra ...extension.RetiredEvidence) map[string]extension.Re
 		"github": extension.NewRetiredBuiltin(retiredGitHubManifest,
 			extension.NewRetiredEvidence(extension.RetiredEvidenceSettingKey, "github_auth"),
 			extension.NewRetiredEvidence(extension.RetiredEvidenceConnectorSecret, "github")),
+		// Recording: active track recordings in Postgres prove prior recording use
+		// transactionally; an enabled modules choice proves the opt-in module ran
+		// even when its sessions wrote only files under ~/.persona/data/recordings,
+		// which the upgrade seed preserves in the same enabled list.
+		"recording": extension.NewRetiredBuiltin(retiredRecordingManifest,
+			extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "assistant_space_recordings"),
+			extension.NewRetiredEvidence(extension.RetiredEvidenceModuleEnabled, "recording")),
 	}
 }
 

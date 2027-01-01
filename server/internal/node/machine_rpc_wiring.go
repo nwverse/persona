@@ -26,12 +26,14 @@ func (n *Node) machineNodeInfo(ctx context.Context, params json.RawMessage) (any
 	}
 	if len(params) == 0 || parsed {
 		n.stopLoss.ObserveManagerSync(slices.Contains(q.ManagerFeatures, nodeproto.StopLossSync))
+		// Omitting params also counts as a first handshake without source opt-in.
+		n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
+		if n.inventory.SetQueuedInternal(parsed && slices.Contains(q.ManagerFeatures, nodeproto.QueuedInternal)) {
+			n.sent.Reset()
+		}
 	}
 	if parsed {
-		// Source evidence is opt-in on the very first handshake. An empty
-		// feature list cannot be upgraded by a subsequent info probe.
-		n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
-		resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait, n.hookOut.FirstTry())
+		resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait, n.flow.Outbox().FirstTry())
 		n.resident.ManagerEpochs().NoteHandshake(&n.mgrEpoch, q.ManagerScope, q.ManagerEpoch, rpc.CallerEpoch(ctx))
 		n.resident.HandoverHold().ObserveHandshake(ctx, &n.mgrEpoch, n.peer, q.ManagerEpoch, rpc.CallerEpoch(ctx), q.Probation)
 		if q.RouteEpochPrefix != "" {
@@ -43,13 +45,11 @@ func (n *Node) machineNodeInfo(ctx context.Context, params json.RawMessage) (any
 }
 
 func (n *Node) machineHerdrServerStart(ctx context.Context, params json.RawMessage) (any, error) {
-	return n.startHerdrServer(ctx)
+	return n.Server.StartServer(ctx, n.hosts, n.hostEnabled(proto.EngineHerdr))
 }
 
 func (n *Node) machineHerdrServerStatus(ctx context.Context, params json.RawMessage) (any, error) {
-	running, known := n.herdrRunning(ctx)
-	installing, installErr := n.herdrInstalling() // herdrinstall.go
-	return map[string]any{"running": running, "known": known, "installing": installing, "install_error": installErr}, nil
+	return n.Server.Status(ctx, n.hosts, params), nil
 }
 
 func (n *Node) machineCredentialGhToken(ctx context.Context, params json.RawMessage) (any, error) {

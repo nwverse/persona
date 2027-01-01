@@ -17,6 +17,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -540,7 +541,7 @@ func TestIrreversibleDecisionWaitsForFreshReviewAfterRecheck(t *testing.T) {
 			t.Fatalf("%s: told before a day passed: %v", why, pendingKinds(s, todo.ID))
 		}
 		s.sweepDecisionDeadlines(now.Add(24*time.Hour + time.Minute))
-		if !signalled(s, f, todo.ID, sigRecheck, "已交回督办") || len(decidePushes(t, f)) != pushes {
+		if !signalled(s, f, todo.ID, supervisequeue.SigRecheck, "已交回督办") || len(decidePushes(t, f)) != pushes {
 			t.Fatalf("%s: no recheck after a day, or the owner was raised it before the supervisor looked", why)
 		}
 		if ask := listedAsk(t, s, todo.ID); ask != nil {
@@ -613,7 +614,7 @@ func TestOldDecisionGoesBackToItsSupervisorOnce(t *testing.T) {
 	forgetSignals(t, s)
 	s.sweepDecisionAges(day.Add(time.Minute))
 	s.sweepDecisionAges(day.Add(72 * time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigRecheck) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigRecheck) {
 		t.Fatalf("handed back twice: %v", got)
 	}
 	// Re-issued, it is a new decision with a day of its own.
@@ -670,7 +671,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		forgetSignals(t, s)
 		s.superviseWatch(ctx, time.Now().Add(time.Hour))
 		s.superviseWatch(ctx, time.Now().Add(48*time.Hour))
-		if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+		if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 			t.Fatalf("%s: handed back twice: %v", tc.name, got)
 		}
 	}
@@ -681,7 +682,7 @@ func TestUndecidableTaskGoesBackToItsSupervisorOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseWatch(context.Background(), time.Now().Add(72*time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 		t.Fatalf("an answerable decision was handed back as undecidable: %v", got)
 	}
 }
@@ -887,7 +888,7 @@ func TestYouDecideHandsADecisionBackToTheSupervisor(t *testing.T) {
 	}
 	forgetSignals(t, s)
 	s.superviseWatch(context.Background(), time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) || slices.Contains(got, sigOwnerCannot) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) || slices.Contains(got, supervisequeue.SigOwnerCannot) {
 		t.Fatalf("told again: %v", got)
 	}
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err == nil || askOf(s, todo.ID).Response != "decide_yourself" {
@@ -1106,14 +1107,14 @@ func TestUndeliveredDecisionBypassesSupervisionBatchAndCooldown(t *testing.T) {
 		t.Fatalf("decision was not routed to supervision: %+v", g)
 	}
 	for _, batch := range []time.Duration{0, time.Hour} {
-		if wait, ok := digestWaitWithBatch(g.At, g.At, []superviseSignal{g}, s.superviseTimings(), batch); !ok || wait != 0 {
+		if wait, ok := digestWaitWithBatch(g.At, g.At, []supervisequeue.Signal{g}, s.superviseTimings(), batch); !ok || wait != 0 {
 			t.Fatalf("decision delayed by %s with batch %s", wait, batch)
 		}
 	}
 	s.supervise.mu.Lock()
 	s.supervise.told = map[string]time.Time{"conv1": g.At}
 	s.supervise.mu.Unlock()
-	groups := map[string][]superviseSignal{"conv1": {g}}
+	groups := map[string][]supervisequeue.Signal{"conv1": {g}}
 	if got := s.gateDigestBatches([]string{"conv1"}, groups, g.At, time.Hour, time.Hour); len(got) != 1 || got[0] != "conv1" {
 		t.Fatalf("the recipient's digest still waits: %v", got)
 	}

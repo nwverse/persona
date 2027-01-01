@@ -61,7 +61,7 @@ func (h *secretFillHost) HandoffUserTurn(ctx context.Context, machine, self stri
 
 // AskSecretForm asks on the manager's own secret or form card (card_layers.go's cardSecretForm).
 func (h *secretFillHost) AskSecretForm(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-	return h.s.ask(withCard(ctx, cardSecretForm), ix)
+	return h.s.Ask(withCard(ctx, cardSecretForm), ix)
 }
 
 func (h *secretFillHost) TakeHandoffClaim(id string) (deviceID string, always, ok bool) {

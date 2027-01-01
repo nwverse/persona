@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -112,7 +114,7 @@ func TestParentCloseoutHooksAndPartialCompletion(t *testing.T) {
 			}
 			complete(child2.ID)
 			g, ok := pendingParentCloseout(s, parent.ID)
-			if !ok || !g.immediate() {
+			if !ok || !relay.SignalClass(g).AtOnce() {
 				t.Fatalf("expected immediate sigParentCloseout, got ok=%v %+v", ok, g)
 			}
 			if current := todoNow(s, parent.ID); current.DoneAt != nil || current.Cancelled() {
@@ -124,7 +126,7 @@ func TestParentCloseoutHooksAndPartialCompletion(t *testing.T) {
 			if len(notices) != 1 {
 				t.Fatalf("got %d notices to main, want 1: %q", len(notices), notices)
 			}
-			for _, want := range []string{"signal=" + sigParentCloseout, parent.ID, child1.Title, child2.Title, pr1, pr2, "todo_complete"} {
+			for _, want := range []string{"signal=" + supervisequeue.SigParentCloseout, parent.ID, child1.Title, child2.Title, pr1, pr2, "todo_complete"} {
 				if !strings.Contains(notices[0], want) {
 					t.Errorf("all-done wake missing %q:\n%s", want, notices[0])
 				}
@@ -159,7 +161,7 @@ func TestParentCloseoutTerminalCancelledAndFailedChildren(t *testing.T) {
 				mustReview(t, s, c1.ID, "API shipped", true)
 				mustReview(t, s, c2.ID, "Scope dropped", false)
 			},
-			wants: []string{"signal=" + sigParentCloseout, "均已进入终态", "[已完成]", "API shipped", "[已取消]", "Scope dropped", "切勿回报为全部成功完成"},
+			wants: []string{"signal=" + supervisequeue.SigParentCloseout, "均已进入终态", "[已完成]", "API shipped", "[已取消]", "Scope dropped", "切勿回报为全部成功完成"},
 		},
 		{
 			name: "mixed done and start_failed",
@@ -169,7 +171,7 @@ func TestParentCloseoutTerminalCancelledAndFailedChildren(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wants: []string{"signal=" + sigParentCloseout, "均已进入终态", "[已完成]", "[启动失败]", "machine offline", "切勿回报为全部成功完成"},
+			wants: []string{"signal=" + supervisequeue.SigParentCloseout, "均已进入终态", "[已完成]", "[启动失败]", "machine offline", "切勿回报为全部成功完成"},
 		},
 		{
 			name: "all cancelled",
@@ -177,7 +179,7 @@ func TestParentCloseoutTerminalCancelledAndFailedChildren(t *testing.T) {
 				mustReview(t, s, c1.ID, "Duplicate", false)
 				mustReview(t, s, c2.ID, "Not needed", false)
 			},
-			wants: []string{"signal=" + sigParentCloseout, "已取消 2 个", "Duplicate", "Not needed", "切勿回报为全部成功完成"},
+			wants: []string{"signal=" + supervisequeue.SigParentCloseout, "已取消 2 个", "Duplicate", "Not needed", "切勿回报为全部成功完成"},
 		},
 		{
 			name: "open child blocks until terminal", openThird: true,
@@ -255,7 +257,7 @@ func TestParentCloseoutRoutingAndPersonalTodoBoundary(t *testing.T) {
 		child := createRequestAndPiece(t, s, "lead1", "Leader child", "", parent.ID, nil)
 		mustComplete(t, s, child.ID)
 		sendPendingPRConflicts(t, s)
-		if got := sendsToConversation(f, "lead1"); len(got) != 1 || !strings.Contains(got[0], "signal="+sigParentCloseout) {
+		if got := sendsToConversation(f, "lead1"); len(got) != 1 || !strings.Contains(got[0], "signal="+supervisequeue.SigParentCloseout) {
 			t.Fatalf("leader did not receive parent_closeout wake: %q", got)
 		}
 		if got := sendsToConversation(f, "bg1"); len(got) != 0 {
@@ -297,7 +299,7 @@ func TestParentCloseoutIdempotentAcrossSweepsRestartAndReopen(t *testing.T) {
 		t.Fatalf("expected 1 start_failed parent_closeout wake, got %q", got)
 	}
 	c1Failed := todoNow(s1, c1.ID)
-	key := wakeDeliveryKey(superviseSignal{Todo: parent.ID, Kind: sigParentCloseout, Key: parentCloseoutKey(parent, []Todo{c1Failed})})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: parent.ID, Kind: supervisequeue.SigParentCloseout, Key: parentCloseoutKey(parent, []Todo{c1Failed})})
 	requireTodoDeliveryState(t, s1, key, todoruntime.Acked())
 
 	s1.sweepParentCloseout(ctx)

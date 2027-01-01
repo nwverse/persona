@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// What the Agents search reads (#7443): the web's Filter › Search in (`SEARCH_SCOPES`), in its order. Chosen in the
 /// list's ⋯ menu (Search In) and kept, as the grouping is.

@@ -265,13 +265,13 @@ func TestRestoreModelWaitsOutPermissionRequest(t *testing.T) {
 		return proto.Resolution{Allow: &yes}
 	}
 	e.fh.mu.Unlock()
-	raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: rsID, ToolName: "Bash",
+	raw, _ := json.Marshal(hookwire.Input{HookEventName: "PermissionRequest", SessionID: rsID, ToolName: "Bash",
 		ToolUseID: "toolu_synthetic", ToolInput: hookwire.Payload(`{"command":"true"}`)})
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := e.n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+		_, err := e.n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 		done <- err
 	}()
 	select {
@@ -641,7 +641,7 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsReplyOld)
 			recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
-			e.n.processes.PutMark(markRecords{e.n}, rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
+			e.n.processes.PutMark(e.n.recoveryRecords(), rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
 			var p *nodeassistant.Process
 			var counter *stopCounter
 			if tc.withProc {
@@ -666,7 +666,7 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			if s := e.view(t); s.ModelRestore != nil {
 				t.Fatalf("unexpected ModelRestore during active recovery: %+v", s.ModelRestore)
 			}
-			e.n.recoveries().Drop(rsID)
+			e.n.processes.Recoveries().Drop(rsID)
 			if p != nil {
 				p.ReleaseTurn() // the turn it was delivered to is over too
 			}

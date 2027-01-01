@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -242,8 +244,8 @@ func TestLogicalDevicesOfflinePlaceholderSpaceIsolationAndFailClosed(t *testing.
 	// 5b. Direction-level notices (#35196): the unresolved placeholder is an unknown space, so its leader_down and
 	// direction_idle lines are masked (leader_stuck renders through the same noticePrivate); dir-7, noted main, is not.
 	for id, masked := range map[string]bool{"unknown-offline": true, "dir-7": false} {
-		for _, kind := range []string{sigLeaderDown, sigDirectionIdle} {
-			g := superviseSignal{To: "main", RaisedBy: id, Kind: kind, Key: kind, Detail: "Secret " + kind}
+		for _, kind := range []string{leaderdown.Kind, supervisequeue.SigDirectionIdle} {
+			g := supervisequeue.Signal{To: "main", RaisedBy: id, Kind: kind, Key: kind, Detail: "Secret " + kind}
 			if e, ok, _ := s.digestEntryRecheck(ctx, g, "", true); !ok || s.noticePrivate(ctx, "", id) != masked || strings.Contains(e.Detail, "Secret") == masked {
 				t.Fatalf("%s %s: masked %v, entry %+v", id, kind, s.noticePrivate(ctx, "", id), e)
 			}

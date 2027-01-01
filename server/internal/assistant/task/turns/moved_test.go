@@ -44,7 +44,7 @@ func TestCompletionReplayRejectsStaleLedger(t *testing.T) {
 			b := newTestLedger(st)
 			stored, _, _ := b.Lookup(t.Context(), "task")
 			n := 0
-			b.Replay("task", old, nil, func(TurnSignal, string, string, []UnlinkedPane) { n++ })
+			b.Replay("task", old, nil, func(TurnSignal, string, string, []supervisequeue.UnlinkedPane) { n++ })
 			got, exists, _ := b.Lookup(t.Context(), "task")
 			if change == "missing" {
 				if exists {

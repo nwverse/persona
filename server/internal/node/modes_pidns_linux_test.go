@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,7 +15,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -49,7 +51,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	t.Run("session-id launch translates container PID via NSpid and restarts into bypass", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusWorking, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			containerPID = 1802499
@@ -94,12 +96,12 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if str(ans["applied"]) != "restart" {
 			t.Fatalf("applied = %q, want restart", str(ans["applied"]))
 		}
-		if gotPID := n.switches().restartTicket(sidA).Proc().PID(); gotPID != hostPID {
+		if gotPID := n.books().Switches().Restarts().Ticket(sidA).Proc().PID(); gotPID != hostPID {
 			t.Fatalf("queued restart pid = %d, want host pid %d", gotPID, hostPID)
 		}
 
 		// While the agent is working, the first try puts itself off until the turn ends.
-		sh := n.switches()
+		sh := n.books().Switches().Restarts()
 		putOff(t, n, "first try backed off while working")
 
 		// Once the turn ends and the pane becomes idle, the node quits via herdr and resumes in bypassPermissions.
@@ -116,15 +118,15 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		})
 		f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
 		repick(sh, sidA, time.Now())
-		n.tryModeRestart(sidA)
-		waitFor(t, "restarted in bypass", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
-		waitFor(t, "restart settled", func() bool { return !n.switches().inFlight(sidA) })
+		n.switching().TryRestart(sidA)
+		waitFor(t, "restarted in bypass", func() bool { return restartTyped(f) != "" && n.books().Switches().Restarts().Ticket(sidA).Mode() == "" })
+		waitFor(t, "restart settled", func() bool { return !n.books().Switches().InFlight(sidA) })
 	})
 
 	t.Run("resume launch with colliding plain host claude translates via container namespace", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			containerPID = 1802500
@@ -191,13 +193,13 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if str(ans["applied"]) != "restart" {
 			t.Fatalf("applied = %q, want restart (colliding host PID must not fool bypass detection)", str(ans["applied"]))
 		}
-		waitFor(t, "restarted", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
-		waitFor(t, "settled", func() bool { return !n.switches().inFlight(sidA) })
+		waitFor(t, "restarted", func() bool { return restartTyped(f) != "" && n.books().Switches().Restarts().Ticket(sidA).Mode() == "" })
+		waitFor(t, "settled", func() bool { return !n.books().Switches().InFlight(sidA) })
 	})
 
 	t.Run("session-id launch already carrying bypass flag switches directly via shift+tab", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			containerPID = 1802510
@@ -254,7 +256,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	t.Run("sibling PID namespace invisible to host /proc still restarts through herdr", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const containerPID = 1802599
 		run := withProcesses(t)
@@ -297,14 +299,14 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if str(ans["applied"]) != "restart" {
 			t.Fatalf("applied = %q, want restart", str(ans["applied"]))
 		}
-		waitFor(t, "restarted via herdr pane identity", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
-		waitFor(t, "settled", func() bool { return !n.switches().inFlight(sidA) })
+		waitFor(t, "restarted via herdr pane identity", func() bool { return restartTyped(f) != "" && n.books().Switches().Restarts().Ticket(sidA).Mode() == "" })
+		waitFor(t, "settled", func() bool { return !n.books().Switches().InFlight(sidA) })
 	})
 
 	t.Run("unknown herdr PID namespace never looks up herdr PIDs as host PIDs", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const collidingPID = 1802700
 		run := withProcesses(t)
@@ -376,8 +378,8 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if err != nil || str(ans["applied"]) != "restart" {
 			t.Fatalf("unknown NS argv-verified bypass = %+v, %v; want applied=restart", ans, err)
 		}
-		waitFor(t, "restarted via herdr", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
-		waitFor(t, "settled", func() bool { return !n.switches().inFlight(sidA) })
+		waitFor(t, "restarted via herdr", func() bool { return restartTyped(f) != "" && n.books().Switches().Restarts().Ticket(sidA).Mode() == "" })
+		waitFor(t, "settled", func() bool { return !n.books().Switches().InFlight(sidA) })
 	})
 
 	t.Run("PaneShellAtRest treats untranslatable or unknown-namespace shell PID as unknown, not at rest", func(t *testing.T) {
@@ -477,7 +479,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if c, ok := n.liveClaudeForPID(hostPID); !ok || c.SessionID != sidB {
 			t.Fatalf("liveClaudeForPID(%d) = %+v, %v; want verified container session %s", hostPID, c, ok, sidB)
 		}
-		if gotPane, err := n.paneFor(context.Background(), sidA); err == nil {
+		if gotPane, err := n.terminalRoutes().PaneFor(context.Background(), sidA); err == nil {
 			t.Fatalf("paneFor(stopped sidA) = %q, want error (must not hijack B's pane w1:p1)", gotPane)
 		}
 		f.reset()
@@ -510,8 +512,8 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 			map[int]bool{hostPID: true},
 		)
 		sf := n.claudeDirsOwner().SessionFile(hostPID)
-		if readClaudeSessionID(sf) != sidA {
-			t.Fatalf("claudeSessionFile(%d) = %q (sid=%q), want session %s from container pid file", hostPID, sf, readClaudeSessionID(sf), sidA)
+		if nodeclient.ReadClaudeSessionID(sf) != sidA {
+			t.Fatalf("claudeSessionFile(%d) = %q (sid=%q), want session %s from container pid file", hostPID, sf, nodeclient.ReadClaudeSessionID(sf), sidA)
 		}
 		// Hook peer PID translation maps container AgentPID to host PID.
 		translated, _ := translatePeerPID(hostPID, containerPID, "linux:123")

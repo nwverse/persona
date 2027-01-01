@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"maps"
@@ -148,7 +149,7 @@ func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 	if _, err := reportHandoffTest(s, "receiver", "done", ra); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.digestEntry(ctx, superviseSignal{Todo: a.ID, Kind: sigIdle}, ""); ok {
+	if _, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: a.ID, Kind: supervisequeue.SigIdle}, ""); ok {
 		t.Fatal("a stale stopped signal survived a matching handoff result")
 	}
 	settleService(t, s)

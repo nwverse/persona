@@ -2,12 +2,12 @@ package node
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -60,12 +60,10 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	if ok && time.Since(cached.at) < 10*time.Minute {
 		return cached.agent, cached.err
 	}
-	probe, err := n.keptProbe(ctx, name, "--model", model) // kept and renewed with the message's other probes (#9097)
-	if err != nil {
-		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", name, err)
+	agent, answered, err := launchers.CheckForwarding(ctx, name, model, n.keptProbe)
+	if !answered {
+		return "", err
 	}
-	agent := probe.Agent
-	err = modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
 	modelProbeCache.Lock()
 	if len(modelProbeCache.results) > 256 {
 		modelProbeCache.results = map[string]modelProbeResult{}
@@ -78,17 +76,17 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 // launcherOrchestratorCheck queries the runtime that would run this Assistant binding.
 // An absent owner or an older companion leaves the configuration unverified.
 func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessionID string, roles *proto.OrchestratorConfig) (bool, error) {
-	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles, refusal); err != nil {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles); err != nil {
 		return false, err
 	}
-	if !assistantLauncherPurpose(ctx) {
+	if !launchers.AssistantPurpose(ctx) {
 		return false, nil
 	}
 	h := n.assistantRuntime(name)
-	if h == nil || h.agent() != agyAgent {
+	if h == nil || h.Agent() != agyAgent {
 		return false, nil
 	}
-	if sessionID != "" && !n.runtimes.owns(h, sessionID) {
+	if sessionID != "" && !n.runtimes.Owns(h, sessionID) {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -97,5 +95,5 @@ func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessi
 	if err != nil {
 		return false, nil
 	}
-	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
+	return runtimeextras.CheckAgyOrchestrator(ctx, h.Peer(), channel, model, sessionID, roles)
 }

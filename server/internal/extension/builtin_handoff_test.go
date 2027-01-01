@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 )
@@ -338,6 +340,54 @@ func TestBuiltinHandoffRejectsStaleOwnerSnapshot(t *testing.T) {
 }
 
 type handoffShellStore struct{ *identityStore }
+
+var errStopShellLookup = errors.New("synthetic stop-shell lookup failure")
+
+type stopShellFaultStore struct{ *identityStore }
+
+func (s *stopShellFaultStore) HasUninstallStopShell(context.Context, string) (bool, error) {
+	return false, errStopShellLookup
+}
+
+func TestBuiltinHandoffStopShellLookupFailureAborts(t *testing.T) {
+	id := "old-example"
+	at := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+	saved := Record{ID: id, Source: SourceBuiltin, Enabled: false, InstalledAt: at, UpdatedAt: at}
+	store := &identityStore{memStore: newMemStore()}
+	store.rows[id] = saved
+	r := NewRegistry(t.TempDir(), &stopShellFaultStore{store}, rot13{}, 202611100000)
+	old := &Extension{Record: saved}
+	row := Record{}
+	if err := r.guardHandoff(t.Context(), old, &row); !errors.Is(err, errStopShellLookup) {
+		t.Fatalf("stop-shell lookup failure did not abort handoff: %v", err)
+	}
+}
+
+func TestUntouchedStopShellRevision(t *testing.T) {
+	at := time.Date(2026, 12, 31, 1, 2, 3, 0, time.UTC)
+	base := Record{Enabled: false, InstalledAt: at, UpdatedAt: at, Config: json.RawMessage(`{}`)}
+	for _, tc := range []struct {
+		name   string
+		change func(*Record)
+		want   bool
+	}{
+		{name: "untouched", want: true},
+		{name: "enabled", change: func(row *Record) { row.Enabled = true }},
+		{name: "configured", change: func(row *Record) { row.Config = json.RawMessage(`{"proxy":"proxy.example"}`) }},
+		{name: "missing installation", change: func(row *Record) { row.InstalledAt = time.Time{} }},
+		{name: "newer revision", change: func(row *Record) { row.UpdatedAt = at.Add(time.Microsecond) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := base
+			if tc.change != nil {
+				tc.change(&row)
+			}
+			if got := untouchedStopShellRevision(row); got != tc.want {
+				t.Fatalf("untouchedStopShellRevision = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func (s *handoffShellStore) ReplaceExtensionWithBuiltin(_ context.Context, old Record, keep bool, shell Record) error {
 	if keep || old.ID != shell.ID || shell.Source != SourceBuiltin || shell.Enabled {

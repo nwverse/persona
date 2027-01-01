@@ -20,6 +20,7 @@ const openCodeSessionEnv = "PERSONA_OPENCODE_SESSION"
 const artifactsOff = "CLAUDE_CODE_DISABLE_ARTIFACT=1"
 const toolSearchEnv = "ENABLE_TOOL_SEARCH"
 const refusalFallbackEnv = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"
+const refusalRetryEnv = "CLAUDE_CODE_DISABLE_REFUSAL_RETRY"
 
 func mergeNoProxyLocal(a, b string) string {
 	var out []string
@@ -952,11 +953,13 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 	// up front; the provider's own environment, applied below, opts in with ENABLE_TOOL_SEARCH=true.
 	var ours map[string]string // what Persona worked out, for a tier alias in the launcher's own environment
 	if gateway {
-		// Disable Claude Code's built-in automatic refusal fallback behind any custom base URL or managed gateway:
-		// a refused turn must stop immediately instead of silently replaying the refused prompt against another model,
-		// even when the launcher's model list includes Claude Code's fallback IDs or declares no list at all.
-		// The launcher's own environment, applied below, still wins if it explicitly overrides the variable.
+		// Disable Claude Code's built-in automatic refusal fallback and its same-model retry behind any custom base
+		// URL or managed gateway: a refused turn must stop immediately instead of silently replaying the refused
+		// prompt against another model or retrying it on the same model, even when the launcher's model list includes
+		// Claude Code's fallback IDs or declares no list at all. The launcher's own environment, applied below, still
+		// wins if it explicitly overrides either variable (#51986).
 		env[refusalFallbackEnv] = "1"
+		env[refusalRetryEnv] = "1"
 		env[toolSearchEnv] = "false"
 		ours = maps.Clone(env)
 	}

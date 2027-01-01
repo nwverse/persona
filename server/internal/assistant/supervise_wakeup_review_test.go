@@ -21,7 +21,7 @@ func idleDigestSends(f *fakeHub, conversation string) []string {
 	var out []string
 	for _, send := range assistantSendsTo(f, conversation) {
 		text, _ := send["text"].(string)
-		if strings.Contains(text, "signal="+sigIdle) {
+		if strings.Contains(text, "signal="+supervisequeue.SigIdle) {
 			out = append(out, text)
 		}
 	}
@@ -36,11 +36,11 @@ func idleWakeSends(f *fakeHub, machine, session, detail string) []string {
 	}
 	return out
 }
-func queuedIdleWakeFixture(t *testing.T) (*Service, *fakeHub, Todo, superviseSignal, proto.Session) {
+func queuedIdleWakeFixture(t *testing.T) (*Service, *fakeHub, Todo, supervisequeue.Signal, proto.Session) {
 	t.Helper()
 	return queuedIdleWakeFixtureOn(t, nil)
 }
-func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, superviseSignal, proto.Session) {
+func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, supervisequeue.Signal, proto.Session) {
 	t.Helper()
 	ctx := context.Background()
 	s, f, todo := newSupervisedServiceOn(t, st)
@@ -52,7 +52,7 @@ func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, 
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}}
 	f.setSessions("box", agent)
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
-	idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-wake", Machine: "box", Session: sid,
+	idle := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "turn-wake", Machine: "box", Session: sid,
 		Detail: "synthetic idle after a failed turn", At: now.Add(-time.Minute)}
 	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
 		doc.Turns[todo.ID] = turns.TaskTurn{Machine: "box", Session: sid, Key: idle.Key, State: turns.Done, Seen: now,
@@ -60,11 +60,11 @@ func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, 
 	})
 
 	s.supervise.dedupMu.Lock()
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[idle.id()] = idle })
-	accepted := s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{idle}, s.webBase(ctx), now, time.Time{})
+	keepPending(s, idle)
+	accepted := s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{idle}, s.webBase(ctx), now, time.Time{})
 	s.supervise.dedupMu.Unlock()
-	if !accepted || s.queuedFor("conv1") != 1 {
-		t.Fatalf("real digest admission did not queue the idle: accepted=%v queue=%d", accepted, s.queuedFor("conv1"))
+	if !accepted || s.relays.QueueCount("conv1") != 1 {
+		t.Fatalf("real digest admission did not queue the idle: accepted=%v queue=%d", accepted, s.relays.QueueCount("conv1"))
 	}
 	ledgerDoc := ledgerDocForTest(t, s)
 	told := ledgerDoc.Turns[todo.ID].Signal != nil && ledgerDoc.Turns[todo.ID].Signal.Told != nil
@@ -79,7 +79,7 @@ func TestQueuedWakeDrainReleasesDeliveryReservations(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, f, todo, idle, agent := queuedIdleWakeFixtureOn(t, st)
 			drainQueuedDigest(t, s, f)
-			failSupervisionIf(t, s.queuedFor("conv1") != 0 || len(idleDigestSends(f, "conv1")) != 0, "future-wakeup idle was sent at the drain or not removed from the durable source queue: queue=%d sends=%q", s.queuedFor("conv1"), idleDigestSends(f, "conv1"))
+			failSupervisionIf(t, s.relays.QueueCount("conv1") != 0 || len(idleDigestSends(f, "conv1")) != 0, "future-wakeup idle was sent at the drain or not removed from the durable source queue: queue=%d sends=%q", s.relays.QueueCount("conv1"), idleDigestSends(f, "conv1"))
 
 			if restart {
 				simulateSupervisionRestart(t, s)
@@ -111,23 +111,21 @@ func TestQueuedWakeDrainKeepOrTriedDoesNotRestore(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, _, idle, _ := queuedIdleWakeFixture(t)
-			s.relays.mu.Lock()
-			queued := queueIn(s.relays.st.Queue, "conv1")[0]
 			if tc.tried {
-				queued.TriedAt = time.Now().Add(-time.Second)
-				queueIn(s.relays.st.Queue, "conv1")[0] = queued
-			} else {
+				editRelay(t, s, func(rs *savedRelay) { rs.Queue["conv1"][0].TriedAt = time.Now().Add(-time.Second) })
+			}
+			queued := queuedRelays(s, "conv1")[0]
+			if !tc.tried {
 				queued.Text += " stale copy"
 			}
-			s.relays.mu.Unlock()
 
 			_, _, keep := s.recheckQueuedDigest(context.Background(), "conv1", queued)
 			wantKeep := !tc.tried
 			failSupervisionIf(t, keep != wantKeep, "queue keep = %v, want %v (tried=%v)", keep, wantKeep, tc.tried)
 			s.supervise.mu.Lock()
-			_, restored := s.supervise.pending[idle.id()]
+			_, restored := s.supervise.pending[idle.ID()]
 			s.supervise.mu.Unlock()
-			failSupervisionIf(t, restored || s.queuedFor("conv1") != 1, "a kept queue entry was also restored to pending: restored=%v queue=%d", restored, s.queuedFor("conv1"))
+			failSupervisionIf(t, restored || s.relays.QueueCount("conv1") != 1, "a kept queue entry was also restored to pending: restored=%v queue=%d", restored, s.relays.QueueCount("conv1"))
 		})
 	}
 }
@@ -154,14 +152,14 @@ func TestQueuedWakeDrainPersistsDeferredIdleBeforeRestore(t *testing.T) {
 	// Holding dedupMu stops restoreDrainedWakeSignals after the queue checkpoint. The deferred idle must already
 	// have a durable outbox copy in that same checkpoint, before any in-memory restoration can run.
 	waitFor(t, "the source queue rewrite before restoration", func() bool {
-		var state relayState
-		if _, err := st.Setting(ctx, relayKey, &state); err != nil {
+		var state savedRelay
+		if _, err := st.Setting(ctx, relayStateKey, &state); err != nil {
 			return false
 		}
-		return len(queueIn(state.Queue, "conv1")) == 0
+		return len(state.Queue["conv1"]) == 0
 	})
 	persisted := storedSupervisePending(t, s)
-	restoredIdle := persisted[idle.id()]
+	restoredIdle := persisted[idle.ID()]
 	failSupervisionIf(t, restoredIdle.Key != idle.Key, "deferred idle is not durable between queue rewrite and restore: got=%+v all=%+v", restoredIdle, persisted)
 	s.supervise.dedupMu.Unlock()
 	locked = false
@@ -201,7 +199,7 @@ func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 	res, err := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
 	requireSupervisionOK(t, err)
 	failSupervisionIf(t, !res.taken || res.undelivered == nil, "decision failure was not handed off: %+v", res)
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "wake-turn-2", Machine: "box", Session: sid,
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "wake-turn-2", Machine: "box", Session: sid,
 		Detail: "synthetic ordinary idle", At: now})
 	s.superviseTimes = superviseTimings{gather: 1, every: 1, urgent: 1}
 	wakeRound(s)
@@ -213,19 +211,19 @@ func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 	}
 }
 func TestMergeSignalsPreservesUndeliveredDecision(t *testing.T) {
-	handoff := superviseSignal{Todo: "todo_1", Kind: sigIdle, Key: "undelivered-1", Handoff: true, Detail: "use the safe option"}
-	ordinary := superviseSignal{Todo: "todo_1", Kind: sigIdle, Key: "wake-turn-2", Detail: "synthetic ordinary idle"}
-	got := mergeSignals([]superviseSignal{handoff}, []superviseSignal{ordinary})
+	handoff := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigIdle, Key: "undelivered-1", Handoff: true, Detail: "use the safe option"}
+	ordinary := supervisequeue.Signal{Todo: "todo_1", Kind: supervisequeue.SigIdle, Key: "wake-turn-2", Detail: "synthetic ordinary idle"}
+	got := supervisequeue.MergeSignals([]supervisequeue.Signal{handoff}, []supervisequeue.Signal{ordinary})
 	failSupervisionIf(t, len(got) != 1 || !got[0].Handoff || !strings.Contains(got[0].Detail, handoff.Detail), "ordinary idle replaced handoff detail: %+v", got)
 }
 func TestForgetSupervisionKeepsNewerSignalKey(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
-	old := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "old-turn", Detail: "synthetic idle"}
+	old := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "old-turn", Detail: "synthetic idle"}
 	e, ok := s.digestEntry(context.Background(), old, testWeb)
 	failSupervisionIf(t, !ok, "the idle does not render")
 	fingerprint, _ := digestFingerprint(e, old)
 	s.supervise.dedup = map[string]superviseFingerprint{fingerprint: {Key: "new-turn"}}
-	requireSupervisionOK(t, s.forgetSupervision(context.Background(), []superviseSignal{old}, testWeb))
+	requireSupervisionOK(t, s.forgetSupervision(context.Background(), []supervisequeue.Signal{old}, testWeb))
 	remaining := s.supervise.dedup[fingerprint]
 	failSupervisionIf(t, remaining.Key != "new-turn", "releasing an old idle deleted a newer signal's fingerprint: %+v", remaining)
 }
@@ -241,21 +239,21 @@ func TestUndeliveredDecisionQueuedDrainIgnoresFutureWake(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 	s.decisionNotDelivered(ctx, todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
 	s.supervise.mu.Lock()
-	var handoff superviseSignal
+	var handoff supervisequeue.Signal
 	for _, g := range s.supervise.pending {
-		if g.Todo == todo.ID && g.Kind == sigIdle {
+		if g.Todo == todo.ID && g.Kind == supervisequeue.SigIdle {
 			handoff = g
 		}
 	}
 	s.supervise.mu.Unlock()
 	failSupervisionIf(t, handoff.Todo == "", "the failed decision did not queue its handoff")
 	s.supervise.dedupMu.Lock()
-	accepted := s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{handoff}, s.webBase(ctx), now, time.Time{})
+	accepted := s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{handoff}, s.webBase(ctx), now, time.Time{})
 	s.supervise.dedupMu.Unlock()
-	failSupervisionIf(t, !accepted || s.queuedFor("conv1") != 1, "the handoff was not admitted to the real queue: accepted=%v queue=%d", accepted, s.queuedFor("conv1"))
+	failSupervisionIf(t, !accepted || s.relays.QueueCount("conv1") != 1, "the handoff was not admitted to the real queue: accepted=%v queue=%d", accepted, s.relays.QueueCount("conv1"))
 	drainQueuedDigest(t, s, f)
 	if got := idleDigestSends(f, "conv1"); len(got) != 1 || !strings.Contains(got[0], "use the safe option") {
-		t.Fatalf("queued handoff was suppressed by the future wakeup: sends=%q queue=%d", got, s.queuedFor("conv1"))
+		t.Fatalf("queued handoff was suppressed by the future wakeup: sends=%q queue=%d", got, s.relays.QueueCount("conv1"))
 	}
 }
 
@@ -384,7 +382,7 @@ func TestFutureNativeWakeFailOpenBoundaries(t *testing.T) {
 			copy := copyTodoLocked(&todo)
 			s.todos.todos[todo.ID] = &copy
 			s.todos.mu.Unlock()
-			g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}
+			g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)
 			want := map[bool]time.Time{true: now.Add(time.Hour)}[tc.wake]
 			failSupervisionIf(t, handled || !retry.Equal(want), "handled=%v retry=%v, want retry %v", handled, retry, want)
@@ -422,7 +420,7 @@ func TestLeaderAgentFinalWakeScreen(t *testing.T) {
 		f.sessions["box"] = rows
 	}
 	f.mu.Unlock()
-	idle := superviseSignal{Todo: worker.ID, Kind: sigIdle, Key: "leader-turn-wake", Machine: "box", Session: sid,
+	idle := supervisequeue.Signal{Todo: worker.ID, Kind: supervisequeue.SigIdle, Key: "leader-turn-wake", Machine: "box", Session: sid,
 		Detail: "synthetic worker idle", At: now.Add(-time.Minute)}
 	s.superviseTimes = superviseTimings{}
 	wakeRound(s, idle)
@@ -432,7 +430,7 @@ func TestLeaderAgentFinalWakeScreen(t *testing.T) {
 	leaderWakes := idleWakeSends(f, "box", "s1", idle.Detail)
 	failSupervisionIf(t, len(leaderWakes) != 0, "the leader-agent final boundary released an idle beside a future wakeup: %q", leaderWakes)
 	s.supervise.mu.Lock()
-	_, pending := s.supervise.pending[idle.id()]
+	_, pending := s.supervise.pending[idle.ID()]
 	s.supervise.mu.Unlock()
 	failSupervisionIf(t, !pending, "the deferred leader idle was not restored")
 
@@ -453,7 +451,7 @@ func TestUndeliveredDecisionOutboxIsolatesOriginalAsksAndOtherHandoffs(t *testin
 			return s.handUndeliveredDecision(t.Context(), todo.ID, at, choice, errors.New("worker stopped"))
 		},
 		Other: func(key, detail string) bool {
-			return s.signalReplacing(nil, superviseSignal{Todo: todo.ID, Kind: sigIdle, Handoff: true, Key: key, Detail: detail})
+			return s.signalReplacing(nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Handoff: true, Key: key, Detail: detail})
 		},
 		Restart: func() { simulateSupervisionRestart(t, s); s.restoreSupervisePending(t.Context()) },
 		Wake:    func() { wakeRound(s) },

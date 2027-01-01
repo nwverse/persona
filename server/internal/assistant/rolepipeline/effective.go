@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -206,12 +205,21 @@ func HasActiveSession(p *assistantwire.RolePipeline, sessions []proto.Session, n
 	return false
 }
 
+func sessionWaits(c proto.Session) bool {
+	if c.State == proto.StateWorking {
+		return c.BackgroundWorking
+	}
+	w := c.Work
+	return c.State != proto.StateNeedsYou && c.State != proto.StateUnread && w != nil && w.Phase == proto.WorkBlocked &&
+		(w.On == proto.WaitAgent || w.On == proto.WaitExternal || w.On == proto.WaitTransient)
+}
+
 func sessionWorking(c proto.Session) bool {
-	return c.State == proto.StateWorking && c.PendingInteractions == 0 && !livesnapshot.AgentWaits(c)
+	return c.State == proto.StateWorking && c.PendingInteractions == 0 && !sessionWaits(c)
 }
 
 func sessionActive(c proto.Session) bool {
-	return sessionWorking(c) || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || livesnapshot.AgentWaits(c)
+	return sessionWorking(c) || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || sessionWaits(c)
 }
 
 // EffectiveState fuses the stored pipeline state with task facts and an observed bound-session state. A completed
@@ -407,10 +415,9 @@ func ReconcileProjectedSummaryIn(sum *assistantwire.RolePipelineSummary, view as
 	}
 	if ProjectedWait(view, wait) {
 		sum.EffectiveState = assistantwire.RolePipelineEffectiveStateTaskWaiting
-		no := false
 		sum.AttentionState = assistantwire.RolePipelineAttentionStateAutoProcessing
-		sum.OwnerActionRequired = &no
-		sum.VisibleInDock = &no
+		sum.OwnerActionRequired = assistantwire.RolePipelineOwnerActionRequiredFalse
+		sum.VisibleInDock = assistantwire.RolePipelineVisibleInDockFalse
 		sum.Handler = &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindExternalWait}
 		sum.SuggestedActions = nil
 		sum.HumanReason = i18n.T(i18n.Lang(lang), "assistant-role_pipeline.reason_task_waiting")

@@ -1,52 +1,76 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to twenty-three balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to thirty-four balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across twenty-three concurrent lanes to keep the critical path <=3m20s even on
-# partial/cold PR cache misses: five disjoint Android lint lanes, split APK assembly (`build-apk`) and
-# Python/build-logic guard checks (`build-guards`), twelve disjoint unit-test lanes splitting `:feature:chat` into
-# complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`), isolating `:feature:assistant`,
-# `:feature:agents`, `:feature:settings`, `:core:hub`, the remaining `:core:*` modules, `:module:*`, and `:app`
-# Debug/Release unit tests, split empty-module-list test and lint lanes, and two parallel disposable real-hub client
-# lanes (core-only and full).
+# balanced by measured task time across thirty-four lanes to keep the critical path <=3m30s even on
+# partial/cold PR cache misses: nine disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
+# `:feature:agents`, `:feature:assistant`, `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback
+# modules run in `lint-platform`), split
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), eighteen disjoint unit-test lanes
+# splitting `:feature:chat`, `:app` debug, and `:app` release into complementary Shots/Core
+# shards (`testDebugUnitTestShots` / `testDebugUnitTestCore` and `testReleaseUnitTestShots` /
+# `testReleaseUnitTestCore`), splitting `:feature:settings` and `:feature:assistant` into three strictly complementary
+# shards (`testDebugUnitTestShotsA`, `testDebugUnitTestShotsB`, and `testDebugUnitTestCore`), isolating `:feature:agents`,
+# `:core:hub`, the remaining `:core:*` modules, and `:module:*`, split empty-module-list test (Shots/Core) and lint
+# lanes, and two parallel disposable real-hub client lanes (core-only and full).
 PARTS = {
     "lint-core-module": ("lint-core", "lint-module"),
-    "lint-feature-heavy": ("lint-feature-heavy",),
+    "lint-feature-chat": ("lint-feature-chat",),
+    "lint-feature-settings": ("lint-feature-settings",),
+    "lint-feature-agents": ("lint-feature-agents",),
+    "lint-feature-assistant": ("lint-feature-assistant",),
     "lint-feature-other": ("lint-feature-other",),
     "lint-app": ("lint-app",),
-    "lint-platform-spacepro": ("lint-platform-other",),
+    "lint-platform": ("lint-platform",),
+    "lint-spacepro": ("lint-spacepro",),
     "build-apk": ("build",),
     "build-guards": (),
     "test-feature-chat-shots": ("feature-chat-shots",),
     "test-feature-chat-core": ("feature-chat-core",),
-    "test-feature-settings": ("feature-settings",),
-    "test-feature-assistant": ("feature-assistant",),
+    "test-feature-settings-shots-1": ("feature-settings-shots-1",),
+    "test-feature-settings-shots-2": ("feature-settings-shots-2",),
+    "test-feature-settings-core": ("feature-settings-core",),
+    "test-feature-assistant-shots-1": ("feature-assistant-shots-1",),
+    "test-feature-assistant-shots-2": ("feature-assistant-shots-2",),
+    "test-feature-assistant-core": ("feature-assistant-core",),
     "test-feature-agents": ("feature-agents",),
     "test-feature-other": ("feature-other",),
     "test-core-hub": ("core-hub",),
     "test-core-other": ("core-other",),
     "test-modules": ("module",),
-    "test-app-debug": ("app-debug",),
-    "test-app-release": ("app-release",),
+    "test-app-debug-shots": ("app-debug-shots",),
+    "test-app-debug-core": ("app-debug-core",),
+    "test-app-release-shots": ("app-release-shots",),
+    "test-app-release-core": ("app-release-core",),
     "test-platform-spacepro": ("platform-other",),
-    "core-alone-test": (),
+    "core-alone-test-shots": (),
+    "core-alone-test-core": (),
     "core-alone-lint": (),
     "hub-edition-core-only": (),
     "hub-edition-full": (),
 }
 LANES = ("full", *PARTS)
-HEAVY_LINT_FEATURES = (":feature:chat", ":feature:settings")
+DEDICATED_LINT_FEATURES = {
+    "lint-feature-chat": (":feature:chat",),
+    "lint-feature-settings": (":feature:settings",),
+    "lint-feature-agents": (":feature:agents",),
+    "lint-feature-assistant": (":feature:assistant",),
+}
 SHARDED_TEST_FEATURES = {
     "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),
     "feature-chat-core": (":feature:chat", ":feature:chat:testDebugUnitTestCore"),
+    "feature-settings-shots-1": (":feature:settings", ":feature:settings:testDebugUnitTestShotsA"),
+    "feature-settings-shots-2": (":feature:settings", ":feature:settings:testDebugUnitTestShotsB"),
+    "feature-settings-core": (":feature:settings", ":feature:settings:testDebugUnitTestCore"),
+    "feature-assistant-shots-1": (":feature:assistant", ":feature:assistant:testDebugUnitTestShotsA"),
+    "feature-assistant-shots-2": (":feature:assistant", ":feature:assistant:testDebugUnitTestShotsB"),
+    "feature-assistant-core": (":feature:assistant", ":feature:assistant:testDebugUnitTestCore"),
 }
 DEDICATED_TEST_FEATURES = {
-    "feature-settings": (":feature:settings",),
-    "feature-assistant": (":feature:assistant",),
     "feature-agents": (":feature:agents",),
 }
 DEDICATED_TEST_CORES = {
@@ -168,21 +192,25 @@ def test_part(project):
 def part_tasks(projects, part, *, lint_projects=None):
     if part.startswith("lint-"):
         targets = projects if lint_projects is None else lint_projects
-        if part == "lint-feature-heavy":
-            return [project + ":lint" for project in targets if project in HEAVY_LINT_FEATURES]
+        if part in DEDICATED_LINT_FEATURES:
+            wanted = set(DEDICATED_LINT_FEATURES[part])
+            return [project + ":lint" for project in targets if project in wanted]
         if part == "lint-feature-other":
+            dedicated = {project for group in DEDICATED_LINT_FEATURES.values() for project in group}
             return [
                 project + ":lint"
                 for project in targets
-                if test_part(project) == "feature" and project not in HEAVY_LINT_FEATURES
+                if test_part(project) == "feature" and project not in dedicated
             ]
         if part == "lint-app":
             return [":app:lint"] if ":app" in targets else []
-        if part == "lint-platform-other":
+        if part == "lint-spacepro":
+            return [":spacepro:lint"] if ":spacepro" in targets else []
+        if part == "lint-platform":
             return [
                 project + ":lint"
                 for project in targets
-                if test_part(project) == "platform-app" and project != ":app"
+                if test_part(project) == "platform-app" and project not in {":app", ":spacepro"}
             ]
         bucket = part[len("lint-"):]
         return [project + ":lint" for project in targets if test_part(project) == bucket]
@@ -215,10 +243,14 @@ def part_tasks(projects, part, *, lint_projects=None):
             for project in projects
             if test_part(project) == "core" and project not in dedicated
         ]
-    if part == "app-debug":
-        return [":app:testDebugUnitTest"] if ":app" in projects else []
-    if part == "app-release":
-        return [":app:testReleaseUnitTest"] if ":app" in projects else []
+    if part == "app-debug-shots":
+        return [":app:testDebugUnitTestShots"] if ":app" in projects else []
+    if part == "app-debug-core":
+        return [":app:testDebugUnitTestCore"] if ":app" in projects else []
+    if part == "app-release-shots":
+        return [":app:testReleaseUnitTestShots"] if ":app" in projects else []
+    if part == "app-release-core":
+        return [":app:testReleaseUnitTestCore"] if ":app" in projects else []
     if part == "platform-other":
         return [
             project + ":test"

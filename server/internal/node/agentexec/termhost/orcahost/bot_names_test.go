@@ -212,7 +212,7 @@ func namesBridge(t *testing.T, fake *orcarttest.Fake, book *orca.Book) (*rpc.Pee
 	}
 	done := make(chan struct{}, 2)
 	go func() { _ = peer.Serve(ctx, hostEnd); done <- struct{}{} }()
-	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, bridgeEnd, &bookBridgeLocal{book: book}, t.Logf)
+	bridge := orcahost.NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, bridgeEnd, (&bookBridgeLocal{book: book}).deps(), t.Logf)
 	go func() {
 		_ = bridge.Run(ctx, "test", "inst", 20*time.Millisecond, 20*time.Millisecond, 30*time.Millisecond)
 		done <- struct{}{}

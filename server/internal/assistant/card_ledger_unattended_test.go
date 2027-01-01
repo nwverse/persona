@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Tasks a conversation handed out that nothing works on are listed for the main chat to assign once a day via the card ledger; the owner's own to-dos and carried tasks are excluded.
@@ -86,7 +88,7 @@ func TestUnattendedReportSplitsOwnerlessFromQueued(t *testing.T) {
 			t.Errorf("the report lacks %q:\n%s", want, report)
 		}
 	}
-	if summary := s.collectSelfCheckStalled(ctx, now); summary.Unattended != 4 || summary.Unassigned != 1 {
+	if summary := s.selfCheck().AtOpts(ctx, now, time.UTC, i18n.En, 24, false).Hotspots.StalledTasks; summary.Unattended != 4 || summary.Unassigned != 1 {
 		t.Errorf("self-check counts unattended %d, unassigned %d, want 4 and 1", summary.Unattended, summary.Unassigned)
 	}
 	var many []Todo

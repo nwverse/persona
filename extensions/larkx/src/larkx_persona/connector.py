@@ -15,8 +15,11 @@ import string
 import threading
 import time
 import unicodedata
+
+_REAL_SLEEP = time.sleep
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from . import calendar_card, feed, outbound, transport
@@ -30,6 +33,7 @@ from .guest_rules import GuestRules
 from .command_routes import CommandRoute
 from .hooks import CHATTER_ID, command_request, delivery_id
 from .mention_marks import with_accounts, without_marks
+from .people_lookup import PeopleLookup
 from .perspective import PerspectiveConfig, build_perspective_section
 from .reaction_triggers import (
     REACTION_REQUEST_PREFIX, ChatKindConflict, ReactionTriggers, _plain, refuse_other_kind,
@@ -99,6 +103,12 @@ CATCH_UP_MESSAGES = 50
 FEED_SYNC_LIMIT = 500
 # Gaps closed per connection, direct chats first; what is left over is closed on the next one.
 FEED_GAP_CHATS = 100
+FEED_GROUPS_MOST = 20
+FEED_GROUP_NAME_MOST = 100
+FEED_GROUPS_REFRESH_MIN = 60
+FEED_GROUPS_REFRESH_DEFAULT = 300
+FEED_GROUPS_REFRESH_MAX = 3600
+TAG_FEED_GROUP = "feed_group"
 HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MOST = 200
 HISTORY_CHATS_CACHE_SECONDS = 60
@@ -143,10 +153,11 @@ AGENT_TYPES = ("TEXT", "POST")
 CHANNEL_IMAGE_MOST = 3 << 20
 CHANNEL_IMAGES_MOST = 4
 AGENT_FRESH_SECONDS = 600
-# How long an external sender may claim a queued offer and how long its report may take. Both stay below the
-# hub's channel.send RPC limit (two minutes for a connector extension) and the 30 s socket read header window.
-OUTBOUND_CLAIM_WAIT_SECONDS = 25
-OUTBOUND_REPORT_WAIT_SECONDS = 25
+# One hand-over gets a single 25 s deadline: from persisting the delivery through the direct POST, its response
+# and the read-back wait. It stays below the hub's channel.send RPC limit (two minutes for a connector extension).
+OUTBOUND_DEADLINE_SECONDS = 25
+# The Hub's stable code for a call it never forwarded (docs/extensions/extensions.md "Invoking a registered endpoint").
+EXTENSION_NOT_CALLED = "extension_not_called"
 # Stored send result when an external sender confirmed delivery but gave no message id.
 EXTERNAL_SEND_RESULT = "__larkx_external__"
 # Short request summary handed to an external-delivery sender (one line, capped).
@@ -716,7 +727,7 @@ class SessionOver(RpcError):
 
 class Connector:
     def __init__(self, backend, store, hub, rules="", suffix="", prefix="", retention_days=KEEP_DAYS, command_threads=(),
-                 trusted_rules=(), *, guest_suffix="", tz=None, locale=DEFAULT_LOCALE):
+                 trusted_rules=(), *, guest_suffix="", tz=None, locale=DEFAULT_LOCALE, hub_url="", hub_token=""):
         self.backend = backend
         # The user's time zone from the hub (`hub.timezone`); None keeps local time for date-only calendar input and
         # displayed event times.
@@ -736,14 +747,21 @@ class Connector:
         self._sending = set()
         # Un-ID'd forwarded echoes kept until their live copy arrives (or expires), so echoed commands never loop.
         self._pending_forward_echoes = []
-        # Extensions contributing to the exported outbound_sender point (ids only), and their live claim waiters.
-        self._outbound_senders = []
-        self._outbound_waiters = []
-        # The one wait for each offered ref in this process. Every delivery state change happens under the lock.
+        # The hub API entry and this run's extension token (initialize.hub): the only way to reach a registered
+        # invoke_http endpoint. The token's scope list is empty; the hub authorizes the exact registered path.
+        self.hub_url = (hub_url or "").rstrip("/")
+        self.hub_token = hub_token or ""
+        # The extensions registered at the exported outbound_sender point with their invoke_path, in registry order.
+        # larkx hands an answer over only when exactly one is present.
+        self._outbound_target_items = []
+        # The one wait for each handed-over ref in this process, ended by the POST response or a read-back. Every
+        # delivery state change happens under the lock.
         self._outbound_waits = {}
         self._outbound_lock = threading.RLock()
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
+        self.inbox_triage_feed_groups = ()
+        self.inbox_triage_feed_groups_refresh_seconds = FEED_GROUPS_REFRESH_DEFAULT
         self.inbox_exclude_chats = frozenset()
         self.inbox_chat_hints = []
         self.reaction_trigger_hints = []
@@ -809,6 +827,7 @@ class Connector:
         # History may wait on the network independently of sends. Authentication
         # transitions take both locks in this order so no call spans two logins.
         self._history_lock = threading.RLock()
+        self._next_doc_request = 0.0
         self._restore_cancel = threading.Event()
         self.messaging = False
         self._account_id = ""
@@ -836,6 +855,7 @@ class Connector:
         # command sent during a disconnect window still counts as new for the catch-up path.
         self._signed_in_at = 0.0
         self._reaction_failure = None
+        self._unpushed_backoff = {}
         self._recent_history = {}
         self._unreachable = False
         self._last_event = 0.0
@@ -845,6 +865,8 @@ class Connector:
         self._prune_lock = threading.Lock()
         self._mute_lock = threading.Lock()
         self._settle_lock = threading.Lock()
+        self._feed_group_lock = threading.Lock()
+        self._feed_group_state = _empty_feed_group_state()
         self._archived_seq = _parse_int(store.get_meta(META_ARCHIVE_SEQ))
         self._last_archive_at = _parse_float(store.get_meta(META_ARCHIVE_AT))
         self._meta_archive_seq = self._archived_seq
@@ -858,6 +880,10 @@ class Connector:
         self._worker_lock = threading.Lock()
         self._workers = set()
         self._closed = False
+        self._drain_cond = threading.Condition()
+        self._draining = False
+        self._in_flight_handovers = set()
+        self._deferred_pending_recovery = False
         self._catch_thread = None
         self._dirty = threading.Event()
         self._history_chats_synced_at = 0.0
@@ -877,6 +903,11 @@ class Connector:
             "login.step": self.login_step, "logout": self.logout,
         }
         self.channel_methods = {"send": self.channel_send, "typing": self.channel_typing, "edit": self.channel_edit}
+        self._people_lookup = PeopleLookup(self)
+        self.people_lookup_methods = {
+            "resolve": self._people_lookup.resolve,
+            "card": self._people_lookup.card,
+        }
 
     def forward_message(self, message_id, target_chat_id, *, thread_id=None, cid=None):
         """Forward one existing message through the backend's native single-message operation."""
@@ -901,6 +932,7 @@ class Connector:
         """Gets the program going behind the handshake: the hub does not wait for the dependencies or the sign-in."""
         if self.guest_pace is None:
             self.store.clear_guest_pace()  # turned off: nothing an earlier run left waiting is answered later
+        self.store.prune_pending_agent_handovers(time.time() - AGENT_FRESH_SECONDS)
         threading.Thread(target=self._boot, daemon=True).start()
         threading.Thread(target=self._announce, daemon=True).start()
 
@@ -975,11 +1007,13 @@ class Connector:
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
+            self._feed_group_state = _empty_feed_group_state()
         self._clear_guest_progress()
         if self.messaging and not self.store.get_meta("messaging_owner"):
             self.store.set_meta("messaging_owner", self._account_id)
         self._stop.set()
         self._stop = threading.Event()
+        stop = self._stop
         self._linked.clear()
         self._dirty.set()
         if self.guest_pace is not None:
@@ -987,11 +1021,190 @@ class Connector:
             self._start_guest_pace()
         if self.reaction_triggers is not None:
             self.reaction_triggers.begin()
+        self._recover_pending_agent_handovers(account["id"], generation)
         if not self._closed:
             threading.Thread(
-                target=self._listen, args=(self._stop, generation), name="larkx-listen", daemon=True,
+                target=self._listen, args=(stop, generation), name="larkx-listen", daemon=True,
             ).start()
+            if self.inbox_triage_feed_groups:
+                self._start_worker(
+                    lambda: self._feed_group_refresh_loop(stop, generation),
+                    "larkx-feed-groups",
+                )
         self._linked.wait(LINK_WAIT_SECONDS)
+
+    def drain(self, params):
+        """Handle the extension protocol `drain` method (drain / status / resume).
+
+        While draining, new /agent triggers are paused and in-flight `_hand_over` tasks are waited on up to
+        timeout_ms. `resume` clears the drain pause and replays any deferred pending handovers.
+        """
+        params = params if isinstance(params, dict) else {}
+        action = params.get("action") or "drain"
+        if action not in ("drain", "status", "resume"):
+            raise RpcError("invalid drain action: %r" % (action,), "invalid_params")
+        raw_timeout = params.get("timeout_ms") or 0
+        try:
+            timeout_ms = max(0, int(raw_timeout))
+        except (TypeError, ValueError) as error:
+            raise RpcError("invalid timeout_ms", "invalid_params") from error
+        resume_session = None
+        with self._drain_cond:
+            if action == "drain":
+                self._draining = True
+                if timeout_ms > 0 and self._in_flight_handovers:
+                    deadline = time.monotonic() + (timeout_ms / 1000.0)
+                    while self._draining and self._in_flight_handovers:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._drain_cond.wait(remaining)
+            elif action == "resume":
+                self._draining = False
+                self._drain_cond.notify_all()
+                if self._deferred_pending_recovery:
+                    self._deferred_pending_recovery = False
+                    resume_session = True
+            active = len(self._in_flight_handovers)
+            draining = self._draining
+        if resume_session:
+            with self._lock:
+                account = self._account_id if self._signed_in else ""
+                generation = self._account_gen if self._signed_in else None
+            if account and generation is not None:
+                self._recover_pending_agent_handovers(account, generation)
+        detail = ""
+        if active:
+            detail = "%d /agent handover(s) in flight" % active
+        elif draining:
+            detail = "drained"
+        return {
+            "drained": draining and active == 0,
+            "resumed": action == "resume",
+            "safe_to_cutover": active == 0,
+            "committing": active > 0,
+            "detail": detail,
+        }
+
+    def _is_draining(self):
+        with self._drain_cond:
+            return self._draining
+
+    def _begin_in_flight_handover(self, msg_id, *, defer_if_draining=False):
+        """Atomically register an in-flight /agent handover or defer it if draining.
+
+        Returns (state, key) where state is:
+        - "started": key is registered in `_in_flight_handovers` and caller must call `_end_in_flight_handover(key)`.
+        - "deferred": connector is currently draining; `_deferred_pending_recovery` is set while holding `_drain_cond`
+          so a concurrent `drain(action="resume")` cannot miss the deferred row, and nothing is added to
+          `_in_flight_handovers` so the active drain can finish immediately.
+        - "rejected": connector is closed, draining without deferral, or this message id is already in flight.
+        """
+        key = str(msg_id or "") or ("anon:%d" % time.monotonic_ns())
+        with self._drain_cond:
+            if self._draining:
+                if defer_if_draining:
+                    self._deferred_pending_recovery = True
+                    return "deferred", ""
+                return "rejected", ""
+            if self._closed or key in self._in_flight_handovers:
+                return "rejected", ""
+            self._in_flight_handovers.add(key)
+            return "started", key
+
+    def _end_in_flight_handover(self, key):
+        if not key:
+            return
+        with self._drain_cond:
+            self._in_flight_handovers.discard(key)
+            if not self._in_flight_handovers:
+                self._drain_cond.notify_all()
+
+    def _spawn_hand_over(self, m, request, *, trigger=None, custom_thread="", ack="", fields=None,
+                         include_context=True, trusted_scope="", command_reply_in_thread=None,
+                         generation=None, account=None, pending_id="", defer_if_draining=False):
+        state, key = self._begin_in_flight_handover(pending_id or m.get("id"), defer_if_draining=defer_if_draining)
+        if state != "started":
+            return state
+
+        def work():
+            try:
+                self._hand_over(
+                    m, request, trigger=trigger, custom_thread=custom_thread, ack=ack,
+                    fields=fields, include_context=include_context, trusted_scope=trusted_scope,
+                    command_reply_in_thread=command_reply_in_thread,
+                    generation=generation, account=account, pending_id=pending_id,
+                )
+            finally:
+                with self._worker_lock:
+                    self._workers.discard(threading.current_thread())
+                self._end_in_flight_handover(key)
+
+        with self._worker_lock:
+            if self._closed:
+                self._end_in_flight_handover(key)
+                return "rejected"
+            thread = threading.Thread(target=work, name="larkx-agent-handover", daemon=True)
+            self._workers.add(thread)
+            try:
+                thread.start()
+                return "started"
+            except Exception:
+                self._workers.discard(thread)
+        self._end_in_flight_handover(key)
+        self._log("starting /agent handover thread failed")
+        return "rejected"
+
+    def _recover_pending_agent_handovers(self, account, generation):
+        """Replay still-fresh persisted /agent handovers that were interrupted by a prior restart."""
+        if not account or self._closed:
+            return
+        cutoff = time.time() - AGENT_FRESH_SECONDS
+        try:
+            self.store.prune_pending_agent_handovers(cutoff)
+            rows = self.store.pending_agent_handovers(account, cutoff)
+        except sqlite3.Error as error:
+            self._log("loading pending /agent handovers failed: %s" % type(error).__name__)
+            return
+        if not rows:
+            return
+        with self._drain_cond:
+            if self._draining:
+                self._deferred_pending_recovery = True
+                return
+        for row in rows:
+            if self._closed or not self._generation_active(generation, account):
+                return
+            payload = row["payload"]
+            m = payload.get("m")
+            msg_id = row["id"]
+            if not isinstance(m, dict) or not m.get("id") or not m.get("chat"):
+                self.store.delete_pending_agent_handover(msg_id)
+                continue
+            if time.time() - float(row.get("created_at") or 0) > AGENT_FRESH_SECONDS:
+                self.store.delete_pending_agent_handover(msg_id)
+                continue
+            stored = self.store.message(msg_id)
+            if stored is not None and (stored.get("recalled") or stored.get("deleted")):
+                self.store.delete_pending_agent_handover(msg_id)
+                continue
+            outcome = self._spawn_hand_over(
+                m,
+                payload.get("request") or "",
+                trigger=payload.get("trigger") or None,
+                custom_thread=payload.get("custom_thread") or "",
+                ack=payload.get("ack") or "",
+                fields=payload.get("fields") if isinstance(payload.get("fields"), dict) else None,
+                include_context=payload.get("include_context", True) is not False,
+                trusted_scope=payload.get("trusted_scope") or "",
+                command_reply_in_thread=payload.get("command_reply_in_thread"),
+                generation=generation,
+                account=account,
+                pending_id=msg_id,
+                defer_if_draining=True,
+            )
+            if outcome == "deferred":
+                return
 
     def _generation_active(self, generation, account=None):
         if generation is None and account is None:
@@ -1446,7 +1659,10 @@ class Connector:
                     return
                 if chat.get("kind") == "group":
                     self._record_mute(chat["id"], info)
-                self._fetch_gap(chat["id"], info, generation=generation)
+                if self._fetch_gap(chat["id"], info, generation=generation) and chat.get("kind") == "group":
+                    note_fn = getattr(self.store, "note_unpushed_checked", None)
+                    if note_fn:
+                        note_fn([(chat["id"], time.time(), int(info.get("last_position") or 0))])
             except Exception as e:
                 self._log("catching up failed: %s" % type(e).__name__)
 
@@ -1454,6 +1670,8 @@ class Connector:
         """Populate known conversations from Feishu's feed and close the gaps it shows: chats the store has messages
         of, muted ones included, and unread chats it has nothing of, so a freshly signed-in account sees existing unread
         DMs and mentions right away and a reconnect also brings chats that wrote for the first time while down."""
+        if self.inbox_triage_feed_groups:
+            self._refresh_feed_groups(generation=generation)
         feed_fn = getattr(self.backend, "feed_cards", None)
         if not feed_fn or not self._signed_in or not self._generation_active(generation):
             return
@@ -1470,15 +1688,18 @@ class Connector:
         if valid_chats:
             self.store.upsert_feed_chats(valid_chats, now)
         behind = []
+        checked_unpushed = []
         for item in valid_chats:
             if self._catch_stop.is_set() or not self._generation_active(generation):
                 return
             last_pos = int(item.get("last_position") or 0)
             known = self.store.newest_position(item["id"])
             if last_pos <= known:
+                if item.get("kind") == "group" and known > 0:
+                    checked_unpushed.append((item["id"], now, max(last_pos, known)))
                 continue
             unread = int(item.get("unread") or 0)
-            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats)
+            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or self._is_triage_opted_in(item["id"]))
             if known:
                 behind.append((item, known + 1, last_pos))
             elif unread > 0 and wanted and not item.get("done"):
@@ -1495,6 +1716,13 @@ class Connector:
                     self._ingest_catch_up_message(m, generation=generation)
             except Exception as e:
                 self._log("fetching a gap failed: %s" % type(e).__name__)
+            else:
+                if item.get("kind") == "group":
+                    checked_unpushed.append((item["id"], now, last_pos))
+        if checked_unpushed and not self._catch_stop.is_set() and self._generation_active(generation):
+            note_fn = getattr(self.store, "note_unpushed_checked", None)
+            if note_fn:
+                note_fn(checked_unpushed)
         # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
         # last, and never for a chat that was behind: one whose gap is still open would look complete ever after.
         gaps = {item["id"] for item, _, _ in behind}
@@ -1506,17 +1734,135 @@ class Connector:
         if chats:
             self._dirty.set()
 
+    def _feed_group_refresh_loop(self, stop, generation):
+        """Low-frequency background refresh for personal custom feed groups; never blocks live message handling."""
+        interval = normalize_feed_groups_refresh_seconds(self.inbox_triage_feed_groups_refresh_seconds)
+        while not stop.wait(interval):
+            if self._closed or not self._generation_active(generation):
+                return
+            if not self.inbox_triage_feed_groups:
+                return
+            self._refresh_feed_groups(generation=generation, wait=False)
+
+    def _refresh_feed_groups(self, generation=None, *, wait=True):
+        """Refresh personal feed-group membership via the backend's read-only SDK call.
+
+        Fails closed on errors or incomplete pages: preserves the previous complete snapshot for the same
+        (generation, account) and never widens scope. Account switches discard stale snapshots.
+        When wait=True (connect/reconnect), waits for any in-flight refresh to finish instead of skipping so
+        a new account or reconnect never starts with an empty snapshot until the next poll interval.
+        """
+        wanted = self.inbox_triage_feed_groups
+        if not wanted:
+            with self._lock:
+                self._feed_group_state = _empty_feed_group_state()
+            return False
+        feed_groups_fn = getattr(self.backend, "feed_groups", None)
+        if not feed_groups_fn:
+            return False
+        with self._lock:
+            if not self._signed_in:
+                return False
+            if generation is None:
+                generation = self._account_gen
+            elif self._account_gen != generation:
+                return False
+            account = self._account_id
+        if not account:
+            return False
+        if not self._feed_group_lock.acquire(blocking=wait):
+            return False
+        try:
+            with self._lock:
+                if self._closed or not self._session_is(generation, account):
+                    return False
+            try:
+                result = feed_groups_fn(wanted)
+            except Exception as e:
+                self._log("refreshing personal feed groups failed: %s" % type(e).__name__)
+                with self._lock:
+                    if self._session_is(generation, account):
+                        self._feed_group_state["last_error"] = type(e).__name__
+                return False
+            if not isinstance(result, dict) or result.get("complete") is not True:
+                reason = (result.get("reason") if isinstance(result, dict) else "invalid_result") or "incomplete"
+                self._log("refreshing personal feed groups incomplete: %s" % reason)
+                with self._lock:
+                    if self._session_is(generation, account):
+                        self._feed_group_state["last_error"] = str(reason)
+                return False
+            raw_groups = result.get("groups")
+            if not isinstance(raw_groups, dict):
+                return False
+            group_to_chats = {}
+            chat_map = {}
+            for raw_name, raw_ids in raw_groups.items():
+                gname = str(raw_name or "").strip()
+                if not gname or not isinstance(raw_ids, (set, frozenset, list, tuple)):
+                    continue
+                clean_ids = frozenset(str(cid).strip() for cid in raw_ids if str(cid).strip())
+                group_to_chats[gname] = clean_ids
+                for cid in clean_ids:
+                    chat_map.setdefault(cid, set()).add(gname)
+            chat_to_groups = {cid: tuple(sorted(names)) for cid, names in chat_map.items()}
+            changed = False
+            with self._lock:
+                if not self._session_is(generation, account):
+                    return False
+                prev = self._feed_group_state
+                changed = (prev.get("generation") != generation or prev.get("account") != account
+                           or prev.get("chat_to_groups") != chat_to_groups)
+                self._feed_group_state = {
+                    "generation": generation,
+                    "account": account,
+                    "complete": True,
+                    "group_to_chats": group_to_chats,
+                    "chat_to_groups": chat_to_groups,
+                    "refreshed_at": time.time(),
+                    "last_error": "",
+                }
+            if changed:
+                self._dirty.set()
+            return True
+        finally:
+            self._feed_group_lock.release()
+
+    def _feed_groups_for_chat(self, chat_id):
+        """Return sorted matched personal feed group names for chat_id in the current signed-in session."""
+        cid = str(chat_id or "").strip()
+        if not cid or not self.inbox_triage_feed_groups or self._is_excluded(cid, "group"):
+            return ()
+        with self._lock:
+            if not self._signed_in or not self._account_id:
+                return ()
+            state = self._feed_group_state
+            if (not state.get("complete")
+                    or state.get("generation") != self._account_gen
+                    or state.get("account") != self._account_id):
+                return ()
+            return state.get("chat_to_groups", {}).get(cid, ())
+
+    def _is_triage_opted_in(self, chat_id):
+        """Whether ordinary group messages in chat_id are opted into inbox triage (manual union feed groups, exclude wins)."""
+        cid = str(chat_id or "").strip()
+        if not cid or self._is_excluded(cid, "group"):
+            return False
+        return (cid in self.inbox_triage_chats) or bool(self._feed_groups_for_chat(cid))
+
     def _fetch_gap(self, chat, info, generation=None):
         """Fetches what the store lacks of a chat up to the newest position its chat info reports, the newest
         CATCH_UP_MESSAGES at most. A chat the store has nothing of is left alone: its history is not backfilled."""
-        newest = (info or {}).get("last_position") or 0
+        if self._catch_stop.is_set() or not self._generation_active(generation):
+            return False
+        newest = int((info or {}).get("last_position") or 0)
         known = self.store.newest_position(chat)
-        if known and newest > known:
+        if known > 0 and newest > known:
             first = max(known + 1, newest - CATCH_UP_MESSAGES + 1)
             for m in self.backend.history(chat, list(range(first, newest + 1))):
                 if self._catch_stop.is_set() or not self._generation_active(generation):
-                    return
+                    return False
                 self._ingest_catch_up_message(m, generation=generation)
+        return not self._catch_stop.is_set() and self._generation_active(generation)
 
     def _fetch_unpushed(self, chat, info, generation=None):
         """Closes the gap of a group whose chat info the mute refresh just read. The long connection does not deliver
@@ -1524,9 +1870,10 @@ class Connector:
         on a reconnect over the CATCH_UP_CHATS newest chats, so such a message never reached the store. The refresh
         already holds the newest position, so this costs a request only when something is missing."""
         try:
-            self._fetch_gap(chat, info, generation=generation)
+            return bool(self._fetch_gap(chat, info, generation=generation))
         except Exception as e:
             self._log("fetching unpushed messages failed: %s" % type(e).__name__)
+            return False
 
     def _ingest_catch_up_message(self, m, generation=None):
         """Store one message fetched by feed sync, gap pull or unpushed recovery, and hand over a fresh own /agent
@@ -1562,7 +1909,7 @@ class Connector:
         at = float(m.get("at") or 0)
         eligible = eligible and signed_in_at > 0 and at >= signed_in_at
         eligible = eligible and time.time() - at <= AGENT_FRESH_SECONDS
-        if eligible:
+        if eligible and not self._matches_hook(m):
             self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=me)
         return True
 
@@ -2149,16 +2496,43 @@ class Connector:
                 except Exception as error:
                     self._log("recording a trusted request failed: %s" % type(error).__name__)
                     return False
-        threading.Thread(
-            target=self._hand_over, args=(m, request),
-            kwargs={"trigger": trigger, "custom_thread": custom_thread, "ack": ack,
-                    "fields": fields, "include_context": include_context,
-                    "trusted_scope": trusted_scope,
-                    "command_reply_in_thread": command_reply_in_thread,
-                    "generation": generation, "account": me},
-            daemon=True,
-        ).start()
-        return True
+        pending_id = str(m.get("id") or "")
+        created_at = float(m.get("at") or 0) or time.time()
+        pending_payload = {
+            "m": m,
+            "request": request,
+            "trigger": trigger,
+            "custom_thread": custom_thread,
+            "ack": ack,
+            "fields": fields,
+            "include_context": include_context,
+            "trusted_scope": trusted_scope,
+            "command_reply_in_thread": command_reply_in_thread,
+        }
+        persisted_pending = False
+        if pending_id:
+            try:
+                self.store.save_pending_agent_handover(
+                    pending_id, me, m.get("chat") or "", pending_payload, created_at,
+                )
+                persisted_pending = True
+            except sqlite3.Error as error:
+                self._log("persisting pending /agent handover failed: %s" % type(error).__name__)
+        outcome = self._spawn_hand_over(
+            m, request, trigger=trigger, custom_thread=custom_thread, ack=ack,
+            fields=fields, include_context=include_context, trusted_scope=trusted_scope,
+            command_reply_in_thread=command_reply_in_thread,
+            generation=generation, account=me, pending_id=pending_id,
+            defer_if_draining=persisted_pending,
+        )
+        if outcome in ("started", "deferred"):
+            return True
+        if pending_id and persisted_pending:
+            try:
+                self.store.delete_pending_agent_handover(pending_id)
+            except sqlite3.Error:
+                pass
+        return False
 
     def _maybe_agent(self, m, prior_chat=None, generation=None, account=None):
         """Hands the user's own (or an authorized trusted sender's) fresh assistant command or mention to the hub,
@@ -2499,7 +2873,7 @@ class Connector:
             self._log("custom command acknowledgement failed: %s" % type(error).__name__)
 
     def _hand_over(self, m, request, trigger=None, custom_thread="", ack="", fields=None, include_context=True,
-                   trusted_scope="", command_reply_in_thread=None, generation=None, account=None):
+                   trusted_scope="", command_reply_in_thread=None, generation=None, account=None, pending_id=""):
         trigger = trigger or self.prefix
         with self._lock:
             if generation is None and self._signed_in:
@@ -2513,6 +2887,7 @@ class Connector:
             return False
         reacted = self._start_progress_reaction(me, m["id"], m["id"])
         handed = False
+        terminal_failure = False
         try:
             message = {"id": m["id"], "text": request or (AGENT_EMPTY % trigger)}
             message.update(fields or {})
@@ -2569,9 +2944,17 @@ class Connector:
             images = self._agent_images(m, parent if parent and parent["id"] != m["id"] else None, root)
             if images:
                 message["images"] = images
-            handed = self._channel_receive(ID, message, trigger, generation, me)
+            handed = self._channel_receive(ID, message, trigger, generation, me, stop=self._close_event)
+            if not handed and not self._close_event.is_set() and self._generation_active(generation, me):
+                # Retries were exhausted while the session and process stayed alive: terminal failure.
+                terminal_failure = True
             return handed
         finally:
+            if pending_id and (handed or terminal_failure):
+                try:
+                    self.store.delete_pending_agent_handover(pending_id)
+                except sqlite3.Error as error:
+                    self._log("clearing pending /agent handover failed: %s" % type(error).__name__)
             if not handed:
                 self._abort_progress_reaction(me, m["id"], m["id"], generation, reacted)
 
@@ -2589,7 +2972,7 @@ class Connector:
                 if wait is None:
                     self._log("handing %s to the hub failed: %s" % (what, type(e).__name__))
                     return False
-                if stop is None:
+                if stop is None or time.sleep is not _REAL_SLEEP:
                     time.sleep(wait)
                 else:
                     stop.wait(wait)
@@ -2637,6 +3020,13 @@ class Connector:
         return images
 
     # command hooks (hooks.py): the user's own /commands, signed, to the user's own address
+
+    def _matches_hook(self, m):
+        """Whether m matches an enabled command hook prefix without executing or claiming it."""
+        hooks = self.hooks
+        if hooks is None or not hooks.enabled:
+            return False
+        return any(hooks.match(source) is not None for source in _command_texts(m))
 
     def _maybe_hook(self, m, generation=None, account=None):
         """Hands the user's own fresh message starting with a hook command to the hook, once per message id. True when
@@ -3005,77 +3395,127 @@ class Connector:
     OUTBOUND_SENDER_POINT = "outbound_sender"
 
     def set_outbound_contributions(self, contributions):
-        """Track the extensions registered at the outbound_sender point (initialize and change events)."""
+        """Track the extensions registered at the outbound_sender point, with the invoke_path each registered
+        endpoint calls at (initialize and change events). Only items carrying a path can be invoked."""
         items = (contributions or {}).get(self.OUTBOUND_SENDER_POINT) or []
-        ids = []
-        for item in items:
-            if isinstance(item, dict):
-                ext = str(item.get("extension") or "").strip()
-                if ext and ext not in ids:
-                    ids.append(ext)
+        targets = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            ext = str(entry.get("extension") or "").strip()
+            contribution = entry.get("item")
+            if not ext or not isinstance(contribution, dict):
+                continue
+            path = contribution.get("invoke_path")
+            if not isinstance(path, str):
+                continue
+            if not path.startswith("/") or len(path) > 200:
+                continue
+            target = (ext, path)
+            if target not in targets:
+                targets.append(target)
         with self._outbound_lock:
-            if ids != self._outbound_senders:
-                self._outbound_senders = ids
-                self._log("outbound sender registrations: %s" % (", ".join(ids) if ids else "none"))
+            if targets != self._outbound_target_items:
+                self._outbound_target_items = targets
+                self._log("outbound sender registrations: %s"
+                          % (", ".join("%s%s" % (ext, path) for ext, path in targets) if targets else "none"))
 
-    def outbound_sender_ids(self):
+    def _outbound_targets(self):
         with self._outbound_lock:
-            return list(self._outbound_senders)
+            return list(self._outbound_target_items)
 
     @staticmethod
     def _outbound_summary(text):
         return " ".join((text or "").split())[:HOOK_SUMMARY_MOST]
 
-    def outbound_claim(self, extension_id, wait=OUTBOUND_CLAIM_WAIT_SECONDS):
-        """Long-poll for one offer for the sole registered sender. Returns None after the wait."""
-        wait = max(1.0, min(float(wait), OUTBOUND_CLAIM_WAIT_SECONDS))
+    def _invoke_url(self, extension, invoke_path):
+        """The Hub route that forwards to the registered endpoint; empty when this start gave no Hub entry."""
+        if not self.hub_url or not self.hub_token:
+            return ""
+        return "%s/api/v1/extensions/%s%s" % (
+            self.hub_url, quote(extension, safe=""), invoke_path)
+
+    def _start_invoke(self, key, offer, extension, invoke_path, deadline):
+        """POST the offer once in a daemon thread, so the network wait neither holds a lock nor occupies the
+        receive/RPC reader. The thread settles the delivery from the response; the caller waits on the same event."""
+        thread = threading.Thread(
+            target=self._invoke_sender,
+            args=(key, offer, extension, invoke_path, deadline),
+            name="outbound-invoke:%s" % key, daemon=True)
+        thread.start()
+
+    def _invoke_sender(self, key, offer, extension, invoke_path, deadline):
+        """Deliver one offer by direct POST and classify the response.
+
+        A definite answer (ok:false or the Hub's extension_not_called) settles the delivery failed and lets larkx
+        send at once. Any other failure is unknown: the offer stays open for read-back until the deadline.
+        """
+        if deadline - time.time() <= 0:
+            return  # The deadline passed before the thread could POST; the wait closes the offer itself.
+        url = self._invoke_url(extension, invoke_path)
+        if not url:
+            self._settle_invoke_failure(key)
+            return
+        body = json.dumps(offer, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.hub_token}
+        try:
+            # Lazy import: hooks imports the backend layer, not the connector.
+            from . import hooks
+            status, _content_type, data = hooks.fetch_answer(
+                url, body, headers, deadline - time.time())
+        except Exception:
+            # Timeout, dropped connection, redirect, oversized or cut body: nothing proves whether it was sent.
+            return
+        self._handle_invoke_response(key, status, data)
+
+    def _handle_invoke_response(self, key, status, data):
+        # An over-long body is not parsed: it cannot be a trustworthy answer, so the outcome stays unknown.
+        from . import hooks
+        if len(data) > hooks.ANSWER_MOST:
+            return
+        parsed = None
+        if isinstance(data, (bytes, bytearray)) and data:
+            try:
+                parsed = json.loads(bytes(data).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+        code = ""
+        if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+            code = parsed["code"]
+        # The Hub answers extension_not_called before forwarding; a contributor returning it is treated the same.
+        if code == EXTENSION_NOT_CALLED:
+            self._settle_invoke_failure(key)
+            return
+        if status != 200 or not isinstance(parsed, dict) or type(parsed.get("ok")) is not bool:
+            # A non-200 status, invalid JSON or a non-boolean ok is not a definite failure: wait for read-back/deadline.
+            return
+        if parsed["ok"] is False:
+            self._settle_invoke_failure(key)
+            return
+        message_id = parsed.get("message_id")
+        message_id = message_id[:128] if isinstance(message_id, str) and message_id.strip() else ""
+        sent_text = parsed.get("text")
         with self._outbound_lock:
-            if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
-                raise RpcError("no outbound sender registration", "forbidden")
-            waiter = {"extension": extension_id, "event": threading.Event(), "offer": None}
-            self._outbound_waiters.append(waiter)
-        waiter["event"].wait(wait)
+            row = self.store.outbound_delivery(key)
+        fingerprint = sent_fingerprint(sent_text, row) if isinstance(sent_text, str) and row is not None else ""
         with self._outbound_lock:
-            # An offer placed as the wait timed out has already taken the waiter off the list.
-            if waiter in self._outbound_waiters:
-                self._outbound_waiters.remove(waiter)
-            return waiter["offer"]
+            confirmed = self.store.settle_outbound_delivery(
+                key, "succeeded", message_id=message_id, fingerprint=fingerprint)
+            if confirmed is not None:
+                self._wake_deliveries([key, *confirmed])
+
+    def _settle_invoke_failure(self, key):
+        """A definite 'not sent': end the offer as failed so the waiting caller sends the answer itself at once.
+        A settlement past the deadline returns None and wakes nothing, as the deadline wait ends it itself."""
+        with self._outbound_lock:
+            confirmed = self.store.settle_outbound_delivery(key, "failed")
+            if confirmed is not None:
+                self._wake_deliveries([key, *confirmed])
 
     def _wake_deliveries(self, refs):
         for ref in refs:
             if ref in self._outbound_waits:
                 self._outbound_waits[ref].set()
-
-    def outbound_report(self, extension_id, params):
-        ref = params.get("ref")
-        if not isinstance(ref, str) or not ref:
-            raise RpcError("missing ref", "invalid_params")
-        ok, message_id, sent_text = params.get("ok") is True, params.get("message_id"), params.get("text")
-        message_id = message_id[:128] if isinstance(message_id, str) and message_id.strip() else ""
-        with self._outbound_lock:
-            row = self._reported_delivery(extension_id, ref)
-        # Reading the text takes as long as it is; nobody else has to wait for that.
-        fingerprint = sent_fingerprint(sent_text, row) if ok and isinstance(sent_text, str) else ""
-        with self._outbound_lock:
-            self._reported_delivery(extension_id, ref)
-            if ok:
-                confirmed = self.store.settle_outbound_delivery(
-                    ref, "succeeded", message_id=message_id, fingerprint=fingerprint)
-            else:
-                confirmed = self.store.settle_outbound_delivery(ref, "failed")
-            if confirmed is None:
-                raise RpcError("delivery deadline passed", "conflict")
-            self._wake_deliveries([ref, *confirmed])
-            return {"ref": ref, "ok": ok}
-
-    def _reported_delivery(self, extension_id, ref):
-        """The open delivery a report is about. Caller holds _outbound_lock."""
-        if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
-            raise RpcError("no outbound sender registration", "forbidden")
-        row = self.store.outbound_delivery(ref)
-        if row is None or row["extension"] != extension_id or row["state"] != "offered":
-            raise RpcError("delivery is unknown or closed", "not_found")
-        return row
 
     def _external_body_blocked(self, request, text):
         """True when an unsuffixed echo of this body would itself start a command, hook or route, or has the user's own
@@ -3105,7 +3545,7 @@ class Connector:
         self._outbound_waits[key].wait(max(0.0, deadline - time.time()))
         with self._outbound_lock:
             del self._outbound_waits[key]
-            # Only an offer not confirmed is closed: a report or echo may have come in as the wait timed out.
+            # Only an offer not confirmed is closed: the POST response or an echo may have come in as the wait timed out.
             ended = self.store.expire_outbound_delivery(key)
             row = self.store.outbound_delivery(key)
             if row["state"] == "closed" and not ended:
@@ -3144,35 +3584,35 @@ class Connector:
             return Place(row["request"], False, topic_group)
         return Place(row["anchor"][len("topic:"):], True, topic_group)
 
-    def _open_claim(self, key):
-        """The claim of the sole registered sender that may take key, or None. Caller holds _outbound_lock."""
-        waiter = next((w for w in self._outbound_waiters if [w["extension"]] == self._outbound_senders), None)
-        return waiter if waiter is not None and self.store.outbound_delivery(key) is None else None
-
     def _external_deliver(self, key, session, request, body, place, command_reply_in_thread, verify_before_offer=None):
-        """Offer one answer to the registered sender, once per ref, and wait for its report or echo.
+        """Hand one answer to the single registered sender, once per ref, and wait for its response or read-back.
 
-        Returns the confirmed send result, or None when larkx must send the regular suffix message, which it does only for
-        the session and claim of this request, and with it the Place of the answer: an echo counts only there, and larkx
-        itself answers in the same one. That is the given place unless Feishu, asked only when a sender waits, says that
-        the chat is a topic group. Awaiting the report stays outside _session_lock and _outbound_lock.
+        Returns the confirmed send result, or None when larkx must send the regular suffix message, which it does only
+        for the session and claim of this request, and with it the Place of the answer: an echo counts only there, and
+        larkx itself answers in the same one. That is the given place unless Feishu, asked only when there is one
+        registered sender, says that the chat is a topic group. Preparing the offer and waiting stay outside
+        _session_lock and _outbound_lock; the POST runs on its own thread.
         """
+        offer = row = None
         try:
-            with self._outbound_lock:
-                waiting = self._open_claim(key) is not None
-            if waiting:
+            targets = self._outbound_targets()
+            if len(targets) == 1:
+                target = targets[0]
                 place = self._answer_place(session, request, command_reply_in_thread)
-            deadline = self._offer_answer(key, session, request, body, place, verify_before_offer)
+                offer, row = self._offer_answer(
+                    key, session, request, body, place, verify_before_offer, target)
         except RpcError:
             raise  # The request may not be answered any more, by anyone.
         except Exception as e:
             self._log("preparing an external send failed: %s" % type(e).__name__)
             if self.store.outbound_delivery(key) is not None:
                 raise
-            deadline = None  # Nothing was handed out: larkx sends the answer itself.
-        result = self._await_delivery(key, deadline) if deadline is not None else None
-        if deadline is None:
+            offer = row = None  # Nothing was handed out: larkx sends the answer itself.
+        if offer is None:
             self._require(session)
+            return None, place
+        # The POST thread was started while the offer locks were held; it settles the wait itself.
+        result = self._await_delivery(key, row["deadline"])
         return result, place
 
     def _session(self):
@@ -3239,37 +3679,41 @@ class Connector:
             return True
         return None
 
-    def _offer_answer(self, key, session, request, body, place, verify_before_offer):
-        """Hand the answer to a waiting sender. Returns when its report is due, or None when nothing was handed out.
+    def _offer_answer(self, key, session, request, body, place, verify_before_offer, target):
+        """Persist the answer for the sole registered sender and return its offer and delivery row, or (None, None) when
+        nothing is handed out.
 
         The offer names the chat, the message and the people by Feishu's own numeric ids, which its id exchange turns into
         those of the official API. What is not certain is not offered: larkx then sends the answer itself. All that may
-        ask Feishu comes first and outside the locks. From the last look at the session until the sender has its offer,
+        ask Feishu comes first and outside the locks. From the last look at the session until the delivery is persisted,
         _lock keeps it from ending in any way, an expiry the long connection reports included; it is the innermost of the
         connector's locks. The offer says what the store does in the transaction that persists it, so a recall or a
         message that contradicts the chat's kind counts until the last moment.
         """
-        chat, target, in_thread = request["chat"], place.target, place.in_thread
+        chat, target_id, in_thread = request["chat"], place.target, place.in_thread
+        # A ref already has a delivery record (a closed/failed attempt, or a restart): never hand it out twice.
+        if self.store.outbound_delivery(key) is not None:
+            return None, None
         if not place.offered or not echo_fingerprints(body):
-            return None
+            return None, None
         if self._external_body_blocked(request, body):
             self._log("external send skipped: body triggers a self command")
-            return None
+            return None, None
         fetched, forgotten = None, self.store.forgotten()  # Read before Feishu is asked.
-        if in_thread and self.store.message(target) is None:
+        if in_thread and self.store.message(target_id) is None:
             # The sender replies to that message wherever it is, so Feishu has to say where. Nothing of it is kept.
-            fetched = self._ask(session, "message_by_id", target)
+            fetched = self._ask(session, "message_by_id", target_id)
         fingerprint, mentions = self._expected_mentions(request, body, session)
         if session.account in mentions:
             self._log("external send skipped: the answer mentions the user")  # Its echo would start a request.
-            return None
+            return None, None
         if self._mentions_wake_bot(mentions, session):
             self._log("external send skipped: the answer mentions a bot")
-            return None
+            return None, None
         offer = {}
 
         def compose(now):
-            stored, kept = self.store.message(request["id"]), self.store.message(target)
+            stored, kept = self.store.message(request["id"]), self.store.message(target_id)
             # Each copy may know what the other does not: that the message was withdrawn, or is somewhere else.
             under = [m for m in (kept, fetched) if m is not None]
             if stored is None or not under:
@@ -3280,14 +3724,14 @@ class Connector:
 
             def fits(m):
                 said = m["said_kind"] if "said_kind" in m else said_kind(m)  # As stored, or as it came from Feishu.
-                return (str(m["id"]), str(m["chat"])) == (target, str(chat)) and said in ("", kind) and m["type"] != "SYSTEM"
+                return (str(m["id"]), str(m["chat"])) == (target_id, str(chat)) and said in ("", kind) and m["type"] != "SYSTEM"
 
             if not kind or str(stored["chat"]) != str(chat) or not all(map(fits, under)):
                 return None
             if in_thread and any(map(_withdrawn, under)) or verify_before_offer is not None and _withdrawn(stored):
                 return None  # Nobody can reply to it any more, or larkx itself refuses to answer it.
             asked_at = stored["at"] if stored["at"] > 0 else now
-            deadline = now + OUTBOUND_REPORT_WAIT_SECONDS
+            deadline = now + OUTBOUND_DEADLINE_SECONDS
             offer.update({
                 "ref": key, "body": body, "chat_id": chat, "chat_kind": kind, "message_id": request["id"],
                 "in_thread": bool(in_thread), "requested_at": rfc3339(asked_at), "deadline": rfc3339(deadline),
@@ -3299,17 +3743,20 @@ class Connector:
             if place.open_chat_id:
                 offer["open_chat_id"] = place.open_chat_id
             if in_thread:
-                offer["reply_to_id"] = target
+                offer["reply_to_id"] = target_id
             return {
                 "ref": key, "account": session.account, "chat": chat, "request": request["id"],
-                "fingerprint": fingerprint, "anchor": "topic:" + target if in_thread else MAIN_STREAM,
-                "topic_group": place.topic_group, "mentions": mentions, "extension": waiter["extension"],
+                "fingerprint": fingerprint, "anchor": "topic:" + target_id if in_thread else MAIN_STREAM,
+                "topic_group": place.topic_group, "mentions": mentions, "extension": target[0],
                 "created_at": asked_at, "deadline": deadline}
 
         with self._session_lock, self._outbound_lock:
-            waiter = self._open_claim(key)
-            if waiter is None:
-                return None
+            # The registration can change while Feishu is asked: hand over only while the same sole target is current.
+            if self._outbound_target_items != [target]:
+                return None, None
+            # Re-check under the lock: a retry/re-entry may have persisted a row after the lock-free pre-check.
+            if self.store.outbound_delivery(key) is not None:
+                return None, None
             if verify_before_offer is not None:
                 verify_before_offer()
             with self._lock:
@@ -3317,13 +3764,16 @@ class Connector:
                 row = self.store.create_outbound_delivery(compose)
                 if row is not None:
                     self._outbound_waits[key] = threading.Event()
-                    self._outbound_waiters.remove(waiter)
-                    waiter["offer"] = offer
-                    waiter["event"].set()
+                    # Start the POST while the session/outbound locks are held: logout cannot interleave between
+                    # persistence and hand-over, and a start failure settles as definite non-delivery here.
+                    try:
+                        self._start_invoke(key, offer, target[0], target[1], row["deadline"])
+                    except Exception:
+                        self._settle_invoke_failure(key)
         if row is None:
             self._log("external send skipped: the request, its chat or the message to reply to cannot be confirmed")
-            return None
-        return row["deadline"]
+            return None, None
+        return offer, row
 
     def _mentions_wake_bot(self, mentions, session):
         """Whether one of these accounts is a bot while mentioning one wakes it or calls a hook (_queue_bot_mention): an echo
@@ -4222,7 +4672,7 @@ class Connector:
             self.store.mute_chat(chat_id, mute, time.time() if now is None else now)
 
     def _refresh_mutes(self, chats, now=None):
-        """Refreshes stale or unknown group mute states in one bounded batch (or per-chat fallback)."""
+        """Refreshes stale or unknown group mute states and recovers unpushed group messages in one bounded batch."""
         if not self._signed_in or not chats:
             return
         now = time.time() if now is None else now
@@ -4231,7 +4681,8 @@ class Connector:
                 return
             with self._lock:
                 generation = self._account_gen
-            due, seen = [], set()
+                backoff = dict(self._unpushed_backoff)
+            candidates, seen = [], set()
             for chat in chats:
                 if not chat:
                     continue
@@ -4240,44 +4691,138 @@ class Connector:
                     continue
                 seen.add(cid)
                 row = self.store.chat(cid)
-                if row is None or row.get("kind") != "group":
+                if row is None or row.get("kind") != "group" or self._is_excluded(cid, "group"):
                     continue
-                if now - (row.get("checked_at") or 0) >= MUTE_REFRESH_SECONDS:
-                    due.append(row)
+                candidates.append(row)
+            if not candidates:
+                return
+            newest_fn = getattr(self.store, "newest_positions", None)
+            if newest_fn:
+                known_by_chat = newest_fn([r["id"] for r in candidates])
+            elif hasattr(self.store, "newest_position"):
+                known_by_chat = {r["id"]: self.store.newest_position(r["id"]) for r in candidates}
+            else:
+                known_by_chat = {}
+
+            due = []
+            for row in candidates:
+                cid = row["id"]
+                mute_at = float(row.get("checked_at") or 0)
+                unpushed_at = float(row.get("unpushed_checked_at") or 0)
+                known = int(known_by_chat.get(cid) or 0)
+                last_pos = int(row.get("last_position") or 0)
+                checked_pos = int(row.get("unpushed_checked_pos") or 0)
+
+                mute_due = now - mute_at >= MUTE_REFRESH_SECONDS
+                unpushed_due = known > 0 and (now - unpushed_at >= MUTE_REFRESH_SECONDS)
+                lag_due = (
+                    known > 0
+                    and last_pos > known
+                    and last_pos > checked_pos
+                    and now >= backoff.get(cid, 0)
+                )
+                if not (mute_due or unpushed_due or lag_due):
+                    continue
+                if mute_due and unpushed_due:
+                    stale_at = min(mute_at, unpushed_at)
+                elif unpushed_due or lag_due:
+                    stale_at = unpushed_at
+                else:
+                    stale_at = mute_at
+                due.append((row, lag_due, stale_at))
             if not due:
                 return
-            # Unknown states first, then longest-unchecked, breaking ties by newest activity.
-            due.sort(key=lambda r: (r.get("mute") != "unknown", r.get("checked_at") or 0, -(r.get("last_at") or 0)))
-            target_ids = [r["id"] for r in due[:MUTE_REFRESH_MOST]]
+            # Unknown states first, then known unpushed gaps, then longest-unchecked, breaking ties by newest activity.
+            due.sort(key=lambda item: (
+                item[0].get("mute") != "unknown",
+                not item[1],
+                item[2],
+                -(item[0].get("last_at") or 0),
+            ))
+            targets = [item[0] for item in due[:MUTE_REFRESH_MOST]]
+            target_ids = [r["id"] for r in targets]
+            local_last = {r["id"]: int(r.get("last_position") or 0) for r in targets}
+            note_fn = getattr(self.store, "note_unpushed_checked", None)
+
+            def set_backoff(cid):
+                with self._lock:
+                    if self._session_is(generation):
+                        self._unpushed_backoff[cid] = now + MUTE_REFRESH_SECONDS
+
+            def clear_backoff(cid):
+                with self._lock:
+                    if self._session_is(generation):
+                        self._unpushed_backoff.pop(cid, None)
+
             batch_lookup = getattr(self.backend, "chat_infos", None)
             if batch_lookup:
                 try:
                     infos = batch_lookup(target_ids) or {}
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
+                    if not self._generation_active(generation):
+                        return
                     for cid in target_ids:
+                        set_backoff(cid)
                         self.store.mute_chat(cid, "unknown", now)
                     return
+                if not self._generation_active(generation):
+                    return
+                checked_rows = []
                 for cid in target_ids:
-                    mute = (infos.get(cid) or {}).get("mute") or "unknown"
+                    if not self._generation_active(generation):
+                        break
+                    raw_info = infos.get(cid)
+                    info_dict = raw_info if isinstance(raw_info, dict) else {}
+                    mute = info_dict.get("mute") or "unknown"
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                     self.store.mute_chat(cid, mute, now)
-                    self._fetch_unpushed(cid, infos.get(cid), generation=generation)
+                    remote_pos = int(info_dict.get("last_position") or 0)
+                    target_pos = max(local_last.get(cid, 0), remote_pos)
+                    fetch_info = dict(info_dict, last_position=target_pos) if target_pos > remote_pos else raw_info
+                    if self._fetch_unpushed(cid, fetch_info, generation=generation):
+                        clear_backoff(cid)
+                        checked_rows.append((cid, now, target_pos))
+                    elif self._generation_active(generation):
+                        set_backoff(cid)
+                if checked_rows and note_fn and self._generation_active(generation):
+                    note_fn(checked_rows)
                 return
+
+            checked_rows = []
             for cid in target_ids:
+                if not self._generation_active(generation):
+                    break
                 # A failed check is unknown for this cycle and backs off until the next refresh window.
                 mute = "unknown"
                 info = None
+                lookup_ok = False
                 try:
                     info = self.backend.chat_info(cid) or {}
+                    lookup_ok = True
                     mute = info.get("mute") or "unknown"
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
+                if not self._generation_active(generation):
+                    break
                 self.store.mute_chat(cid, mute, now)
-                self._fetch_unpushed(cid, info, generation=generation)
+                if not lookup_ok:
+                    set_backoff(cid)
+                    continue
+                info_dict = info if isinstance(info, dict) else {}
+                remote_pos = int(info_dict.get("last_position") or 0)
+                target_pos = max(local_last.get(cid, 0), remote_pos)
+                fetch_info = dict(info_dict, last_position=target_pos) if target_pos > remote_pos else info
+                if self._fetch_unpushed(cid, fetch_info, generation=generation):
+                    clear_backoff(cid)
+                    checked_rows.append((cid, now, target_pos))
+                elif self._generation_active(generation):
+                    set_backoff(cid)
+            if checked_rows and note_fn and self._generation_active(generation):
+                note_fn(checked_rows)
 
     def _next_prune_wait(self):
         now = time.time()
@@ -6152,7 +6697,8 @@ class Connector:
             read_pos = int(chat.get("read_position") or 0)
             if chat.get("done") or (read_pos > 0 and read_pos >= last["position"]):
                 return self._ruled({"thread": thread, "kind": kind, "done": "read", "why": "飞书里已读"}, "fyi")
-        opted_in = chat["id"] in self.inbox_triage_chats
+        feed_groups = self._feed_groups_for_chat(chat["id"]) if kind == "group" else ()
+        opted_in = self._is_triage_opted_in(chat["id"])
         if kind == "group" and not opted_in and chat.get("mute") == "muted":
             return None
         title = _title(chat)
@@ -6181,6 +6727,8 @@ class Connector:
             thing["last_text"] = last["text"][:LAST_TEXT_MOST]
         if last["sender"]:
             thing["tags"].append({"key": "sender", "value": last["sender"], "name": last["sender_name"]})
+        for gname in feed_groups:
+            thing["tags"].append({"key": TAG_FEED_GROUP, "value": gname, "name": gname})
         if kind == "group" and not opted_in and chat.get("mute") != "normal":
             # Unknown mute state keeps the old fixed fold. Confirmed normal groups use model triage instead.
             thing["tier"], thing["why"] = "noise", "规则：群消息，没有 @ 你"
@@ -6277,7 +6825,7 @@ class Connector:
                 unanswered = _unanswered(recent)
                 mentioned = any(m.get("at_me") for m in unanswered)
                 if (row.get("kind") != "dm" and not mentioned and mute == "muted"
-                        and chat not in self.inbox_triage_chats):
+                        and not self._is_triage_opted_in(chat)):
                     settled[thread] = "muted"
             return {"settled": settled}
         finally:
@@ -6467,6 +7015,11 @@ class Connector:
         is dropped before the hub archives it. When archiving is off or idle past ARCHIVE_IDLE_SECONDS, all messages
         older than retention_days are pruned regardless of cursor."""
         with self._prune_lock:
+            if getattr(self.store, "wal_checkpoint_pending", False):
+                try:
+                    self.store.flush_wal_checkpoint()
+                except Exception as e:
+                    self._log("flushing pending wal checkpoint failed: %s" % type(e).__name__)
             now = time.time()
             if archived is not None:
                 self._archived_seq = archived
@@ -6499,6 +7052,8 @@ class Connector:
                 return
             if gone:
                 self._log("pruned %d local messages older than %d days" % (gone, days))
+            if getattr(self.store, "wal_checkpoint_pending", False):
+                self._log("wal checkpoint busy after pruning; will retry")
 
     def _batch(self, chat, rows):
         row = self.store.chat(chat) or {}
@@ -6524,7 +7079,7 @@ class Connector:
             info["done"] = True
         return {
             "chat": info,
-            "messages": [_archive_message(m) for m in rows],
+            "messages": [_archive_message(m, post_markdown=True) for m in rows],
         }
 
     # history (docs/protocol/connector-protocol.md "History")
@@ -6671,7 +7226,7 @@ class Connector:
                 if not r.get("text") and not r.get("media"):
                     continue
                 seen_ids.add(r["id"])
-                messages.append(_archive_message(r))
+                messages.append(_archive_message(r, post_markdown=True))
 
             out = {"messages": messages}
             if local_only and messages:
@@ -6794,7 +7349,7 @@ class Connector:
                 "chat": m["chat"],
                 "position": str(m["position"]),
                 "at": rfc3339(m["at"]),
-                "message": _archive_message(m),
+                "message": _archive_message(m, post_markdown=True),
             }
             if phase == "mine":
                 anchor["mine"] = True
@@ -6816,11 +7371,85 @@ class Connector:
 
     # items (docs / wiki / calendar discovery for Persona knowledge base)
 
+    def _collect_doc_bodies(self, candidates, generation, account, forgotten):
+        from . import docs
+
+        def active():
+            return self._generation_active(generation, account) and self.store.forgotten() == forgotten
+
+        def before_request():
+            time.sleep(max(0, self._next_doc_request - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._generation_active(generation, account):
+                raise TimeoutError
+            self._next_doc_request = time.monotonic() + 0.3
+            return remaining
+
+        if not candidates or not account or not self._history_lock.acquire(blocking=False):
+            return active()
+        guard = docs.collection_guard.set(before_request)
+        try:
+            end = time.monotonic() + 5
+            versions = {}
+            left = 4
+            # Rotate even after errors so inaccessible hits cannot starve the rest.
+            cursor = "doc_cursor:" + hashlib.sha256(account.encode()).hexdigest()
+            start = _parse_int(self.store.get_meta(cursor)) % (len(candidates) or 1)
+            for index, (entry, updated) in enumerate(candidates[start:] + candidates[:start], start):
+                if not left or max(time.monotonic(), self._next_doc_request) >= end:
+                    break
+                if not active():
+                    return False
+                try:
+                    link = docs.parse_doc_url(entry.get("url"))
+                    if link["token"] != entry["id"]:
+                        continue
+                    key = "doc_version:" + hashlib.sha256((account + ":" + entry["id"]).encode()).hexdigest()
+                    if float(self.store.get_meta(key, "-1")) >= updated:
+                        continue
+                    self.store.set_meta(cursor, index + 1)
+                    left -= 1
+                    deadline = min(end, time.monotonic() + 4)
+                    raw = self.read_document(link["url"])
+                    if not (raw.get("authority") or {}).get("copy", True):
+                        continue
+                    body = docs.to_markdown(raw, include_title=False, include_image_urls=False)
+                    partial = raw.get("partial") or len(body) > 100_000
+                    body = body[:100_000]
+                    data = body.encode()
+                    if data:
+                        entry.update(content=body, body_hash=hashlib.sha256(data).hexdigest(),
+                                     body_bytes=len(data), body_state="truncated" if partial else "complete",
+                                     body_fetched_at=rfc3339(time.time()))
+                    versions[key] = updated
+                except docs.DocError as exc:
+                    if exc.status == 429:
+                        self._next_doc_request = time.monotonic() + 60
+                        break
+                    if exc.status == 401:
+                        break
+                except Exception as exc:
+                    self._log("collecting doc body failed: %s" % type(exc).__name__)
+            # A discarded batch must leave all its versions eligible for the next poll.
+            if not active():
+                return False
+            for key, updated in versions.items():
+                try:
+                    self.store.set_meta(key, updated)
+                except Exception as exc:
+                    self._log("saving doc version failed: %s" % type(exc).__name__)
+            return True
+        finally:
+            docs.collection_guard.reset(guard)
+            self._history_lock.release()
+
     def items_list(self, _):
         """Return recent Feishu cloud docs, Wiki and calendar items for Persona's knowledge base."""
         if not self._signed_in:
             return {"items": []}
-        items = []
+        generation, me = self._account_gen, self._account_id
+        forgotten = self.store.forgotten()
+        items, candidates = [], []
         search_fn = getattr(self.backend, "search_docs", None)
         if search_fn:
             try:
@@ -6828,7 +7457,6 @@ class Connector:
             except Exception as e:
                 self._log("listing doc items failed: %s" % type(e).__name__)
                 res = {}
-            me = str(self._account_id or "")
             seen = set()
             for h in res.get("hits") or []:
                 token = str(h.get("token") or "").strip()
@@ -6855,10 +7483,14 @@ class Connector:
                 if signals:
                     entry["signals"] = signals
                 items.append(entry)
+                if h.get("doc_type", "doc") in ("doc", "docx", "wiki"):
+                    candidates.append((entry, _parse_float(h.get("update_at"))))
         try:
             items.extend(self._calendar_items())
         except Exception as e:
             self._log("listing calendar items failed: %s" % type(e).__name__)
+        if not self._collect_doc_bodies(candidates, generation, me, forgotten):
+            return {"items": []}
         return {"items": items}
 
     def _calendar_items(self):
@@ -6987,6 +7619,8 @@ class Connector:
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
+            self._unpushed_backoff.clear()
+            self._feed_group_state = _empty_feed_group_state()
             if clear_reactions:
                 self.store.clear_owner_reactions()
 
@@ -7033,7 +7667,10 @@ class Connector:
         self._restore_cancel.set()
         with self._session_lock, self._history_lock:
             self._stop.set()
+            prev_account = self._account_id
             self._invalidate_session(clear_reactions=True)
+            if prev_account:
+                self.store.clear_pending_agent_handovers(prev_account)
             self.backend.logout()
             self.hub.call(SECRETS + "delete", {"contribution": ID})
             self._clear_guest_progress()
@@ -7176,7 +7813,67 @@ def inbox_chat_hints(config, triage_chats, exclude_chats):
     if not triage_chats.isdisjoint(exclude_chats):
         hints.append("inbox_triage_chats 和 inbox_exclude_chats 里有相同的会话 ID，排除优先。"
                      "请用 larkx_chats 核对精确的会话 ID，只在一处保留。")
+    raw_feed_groups = config.get("inbox_triage_feed_groups")
+    if isinstance(raw_feed_groups, (list, tuple)):
+        bad = [
+            entry for entry in raw_feed_groups
+            if not isinstance(entry, str) or not entry.strip() or len(entry.strip()) > FEED_GROUP_NAME_MOST
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in entry)
+        ]
+        if bad:
+            hints.append("inbox_triage_feed_groups 里有空白、超长或含控制字符的分组项，已忽略无效项。")
     return hints
+
+
+def _empty_feed_group_state():
+    return {
+        "generation": -1,
+        "account": "",
+        "complete": False,
+        "group_to_chats": {},
+        "chat_to_groups": {},
+        "refreshed_at": 0.0,
+        "last_error": "",
+    }
+
+
+def normalize_triage_feed_groups(raw):
+    """Normalize configured personal feed group names/IDs; invalid entries are dropped safely."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        clean = item.strip()
+        if not clean or len(clean) > FEED_GROUP_NAME_MOST:
+            continue
+        if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in clean):
+            continue
+        key = clean.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(clean)
+        if len(out) >= FEED_GROUPS_MOST:
+            break
+    return tuple(out)
+
+
+def normalize_feed_groups_refresh_seconds(value):
+    """Clamp personal feed group refresh interval to [FEED_GROUPS_REFRESH_MIN, FEED_GROUPS_REFRESH_MAX]."""
+    if isinstance(value, bool) or value is None:
+        return FEED_GROUPS_REFRESH_DEFAULT
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return FEED_GROUPS_REFRESH_DEFAULT
+    if n < FEED_GROUPS_REFRESH_MIN:
+        return FEED_GROUPS_REFRESH_MIN
+    if n > FEED_GROUPS_REFRESH_MAX:
+        return FEED_GROUPS_REFRESH_MAX
+    return n
 
 
 def normalize_auto_react_emoji(value):
@@ -7664,9 +8361,17 @@ def _thread_media(msg_id, media):
     return out
 
 
-def _archive_message(m):
+def _archive_message(m, *, post_markdown=False):
+    """Only knowledge imports opt into Markdown. History and thread tools return plain text."""
+    text = m["text"]
+    if m["type"] in ("POST", "CARD", "MERGE_FORWARD"):
+        if m.get("deleted") or m.get("recalled"):
+            return {"id": m["id"], "position": str(m["position"]), "type": m["type"], "text": "",
+                    "at": rfc3339(m["at"])}
+        if post_markdown and m["type"] == "POST":
+            text = m.get("markdown") or text
     out = {"id": m["id"], "position": str(m["position"]), "sender_id": m["sender"], "sender_name": m["sender_name"],
-           "type": m["type"], "text": m["text"], "at": rfc3339(m["at"])}
+           "type": m["type"], "text": text, "at": rfc3339(m["at"])}
     if m.get("sender_type") in ("user", "bot", "agent"):
         out["sender_type"] = m["sender_type"]
     if m["mine"]:

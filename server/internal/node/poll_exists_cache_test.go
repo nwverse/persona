@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,7 +103,7 @@ func TestSubagentMetaPathsMatchGlob(t *testing.T) {
 	for _, path := range []string{dir, filepath.Join(dir, "agent-*"), filepath.Join(dir, "["), dir + string(filepath.Separator) + "."} {
 		want, _ := filepath.Glob(filepath.Join(path, "agent-*.meta.json"))
 		for _, pass := range []*listRound{nil, newListRound(), cold, warm} {
-			if got := subagentMetaPaths(path, pass.files()); !slices.Equal(got, want) {
+			if got := subagentlife.MetaPaths(path, pass.files().dirNames); !slices.Equal(got, want) {
 				t.Errorf("meta paths in %q = %q, want Glob order %q", path, got, want)
 			}
 		}
@@ -168,7 +171,7 @@ func BenchmarkSubagentsListPass(b *testing.B) {
 				if i < sessionCount {
 					want = agentsPerSession
 				}
-				got := subagentsInPass(s.parent, s.dir, pass.files(), nil)
+				got := subagentlife.List(s.parent, s.dir, pass.files().dirNames, nil)
 				if len(got) != want {
 					b.Fatalf("%s: listed %d subagents, want %d", s.dir, len(got), want)
 				}
@@ -188,7 +191,7 @@ func BenchmarkSubagentsListPass(b *testing.B) {
 			for b.Loop() {
 				pass := newPass(base.Add(time.Duration(round%50+1) * time.Second))
 				for _, s := range sessions {
-					subagentsInPass(s.parent, s.dir, pass.files(), nil)
+					subagentlife.List(s.parent, s.dir, pass.files().dirNames, nil)
 				}
 				round++
 			}
@@ -774,8 +777,8 @@ func TestSessionListPollExistsCache(t *testing.T) {
 	now := time.Now()
 	at := now.Add(time.Hour)
 	const count = 300
-	sources := make([]codexSource, 0, count)
-	paginated := make(map[string]codexAppThread, count)
+	sources := make([]codexdaemon.Source, 0, count)
+	paginated := make(map[string]appdb.Thread, count)
 	historyDir := n.codexAppHistoryDir()
 	dirs := map[string]bool{historyDir: true}
 	for i := range count {
@@ -785,15 +788,13 @@ func TestSessionListPollExistsCache(t *testing.T) {
 		writeRollout(t, n.home, id, cwd, day, written)
 		dir := filepath.Join(home, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
 		path := filepath.Join(dir, "rollout-"+day.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
-		n.registerCanonicalCodex(home, id, path)
-		sources = append(sources, codexSource{home: home, thread: id, path: path})
-		paginated[id] = codexAppThread{ID: id, RolloutPath: path, Paginated: true}
+		n.codexPool.RegisterCanonical(home, id, path)
+		sources = append(sources, codexdaemon.NewSource(home, id, path))
+		paginated[id] = appdb.Thread{ID: id, RolloutPath: path, Paginated: true}
 		dirs[dir] = true
 	}
 	// Keep the fixture on the per-row list path. Each paginated App history projection is absent on disk.
-	n.codices.index.mu.Lock()
-	n.codices.index.homes = map[string]*codexHomeScan{home: {fresh: at, ok: true}}
-	n.codices.index.mu.Unlock()
+	primeCodexHome(n.codexPool.Index(), home, true, false, time.Hour)
 	list := func(pass *listRound) []proto.Session {
 		pass.rollouts.paginated[home] = paginated
 		return n.sessionListIn(context.Background(), false, pass)
@@ -812,7 +813,7 @@ func TestSessionListPollExistsCache(t *testing.T) {
 		}
 		for _, src := range sources {
 			if got := calls[n.codexAppHistoryFile(src)]; got != 0 {
-				t.Fatalf("thread %s made %d history file probes under a missing directory, want zero", src.thread, got)
+				t.Fatalf("thread %s made %d history file probes under a missing directory, want zero", src.Thread(), got)
 			}
 		}
 	})
@@ -836,10 +837,10 @@ func TestSessionListPollExistsCache(t *testing.T) {
 			wantHistory = 0
 		}
 		for _, src := range sources {
-			if row := byThread[src.thread]; row.Status != proto.StatusOffline || row.Rev == 0 {
-				t.Fatalf("round %d: thread %s has status %q and revision %d", round, src.thread, row.Status, row.Rev)
+			if row := byThread[src.Thread()]; row.Status != proto.StatusOffline || row.Rev == 0 {
+				t.Fatalf("round %d: thread %s has status %q and revision %d", round, src.Thread(), row.Status, row.Rev)
 			}
-			if rollout, history := calls[src.path], calls[n.codexAppHistoryFile(src)]; rollout != 1 || history != wantHistory {
+			if rollout, history := calls[src.Path()], calls[n.codexAppHistoryFile(src)]; rollout != 1 || history != wantHistory {
 				t.Fatalf("round %d: rollout and App-history stats = %d and %d per thread, want 1 and %d", round, rollout, history, wantHistory)
 			}
 		}
@@ -864,13 +865,13 @@ func TestSessionListPollExistsCache(t *testing.T) {
 		}
 		pass.rollouts.paginated[home] = paginated
 		for _, src := range sources {
-			if got, err := resolveCodexRolloutPath(src.path, pass.files()); got != src.path || err != nil {
-				t.Fatalf("rollout = (%q, %v), want %q", got, err, src.path)
+			if got, err := resolveCodexRolloutPath(src.Path(), pass.files()); got != src.Path() || err != nil {
+				t.Fatalf("rollout = (%q, %v), want %q", got, err, src.Path())
 			}
 			if got := n.codexAppHistoryPath(src, pass.rolloutFacts()); got != "" {
 				t.Fatalf("found an unprojected App history: %q", got)
 			}
-			if rollout, history := calls[src.path], calls[n.codexAppHistoryFile(src)]; rollout != wantFiles || history != wantFiles {
+			if rollout, history := calls[src.Path()], calls[n.codexAppHistoryFile(src)]; rollout != wantFiles || history != wantFiles {
 				t.Fatalf("warm=%t: rollout and App-history probes = %d and %d per thread, want %d each", warm, rollout, history, wantFiles)
 			}
 		}
@@ -886,20 +887,20 @@ func TestSessionListPollExistsCache(t *testing.T) {
 	t.Run("rollout_growth", func(t *testing.T) {
 		src := sources[0]
 		pass, _ := countedPollExistsPass(t, n, at)
-		before := rowsByThread(list(pass))[src.thread].Rev
+		before := rowsByThread(list(pass))[src.Thread()].Rev
 		if before == 0 {
 			t.Fatal("the original rollout revision is missing")
 		}
 		line := event("task_complete") + "\n"
-		appendFile(t, src.path, line)
+		appendFile(t, src.Path(), line)
 
 		pass, calls := countedPollExistsPass(t, n, at.Add(time.Second))
-		if got, err := resolveCodexRolloutPath(src.path, pass.files()); got != src.path || err != nil || calls[src.path] != 0 {
-			t.Fatalf("appended rollout lookup = (%q, %v) with %d file probes, want a cache hit", got, err, calls[src.path])
+		if got, err := resolveCodexRolloutPath(src.Path(), pass.files()); got != src.Path() || err != nil || calls[src.Path()] != 0 {
+			t.Fatalf("appended rollout lookup = (%q, %v) with %d file probes, want a cache hit", got, err, calls[src.Path()])
 		}
-		after := rowsByThread(list(pass))[src.thread].Rev
-		if want := before + int64(len(line)); after != want || calls[src.path] != 1 {
-			t.Fatalf("appended rollout revision = %d with %d file stats, want %d with one stat", after, calls[src.path], want)
+		after := rowsByThread(list(pass))[src.Thread()].Rev
+		if want := before + int64(len(line)); after != want || calls[src.Path()] != 1 {
+			t.Fatalf("appended rollout revision = %d with %d file stats, want %d with one stat", after, calls[src.Path()], want)
 		}
 	})
 

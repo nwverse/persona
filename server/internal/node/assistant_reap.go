@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -41,12 +43,12 @@ type assistantStopEffects struct{ n *Node }
 func (e assistantStopEffects) StopAsked(id string, hubAt time.Time) error {
 	at, _ := e.n.state.Stopped(id, proto.StopUser)
 	at = cmp.Or(at, time.Now().UnixNano())
-	if err := tuisubmit.StopInputsAtHub(e.n.tuiInputPath(id), time.Unix(0, at), hubAt); err != nil {
+	if err := tuisubmit.StopInputsAtHub(tui.InputPath(e.n.dir, id), time.Unix(0, at), hubAt); err != nil {
 		return err
 	}
 	// An explicit Stop wins over any queued same-model or fallback continuation: cancelled before the session lock, a
 	// recovery send that has not started gives up at once instead of holding Stop behind it (#3495).
-	e.n.cancelExternalStartups(id)
+	e.n.processes.CancelExternalStarts(id)
 	e.n.cancelAssistantRecovery(id)
 	return nil
 }
@@ -54,7 +56,7 @@ func (e assistantStopEffects) StopAsked(id string, hubAt time.Time) error {
 func (e assistantStopEffects) RecoveryCancelled(id string) { e.n.cancelAssistantRecovery(id) }
 
 func (e assistantStopEffects) InputsClosed(id string) error {
-	if err := e.n.stopTUIInputs(id); err != nil {
+	if err := tui.StopInputs(e.n.dir, id); err != nil {
 		return err
 	}
 	e.n.forgetCacheWarm(id)
@@ -175,7 +177,7 @@ func (n *Node) takeAssistant(id string) *nodeassistant.Process {
 // takeUnlessTurningLocked is takeAssistant for a process that is to go only while no turn runs in it (busy).
 func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, busy bool) {
 	if p, busy = n.processes.TakeUnlessTurning(id); p != nil {
-		p.KeepLaunch(&n.policy)
+		p.KeepLaunch(n.commands.Policy())
 		n.seat().Forget(p, false)
 		if p.Codex() != nil {
 			p.InvalidateUpdateTasks()
@@ -186,7 +188,7 @@ func (n *Node) takeUnlessTurningLocked(id string) (p *nodeassistant.Process, bus
 
 func (n *Node) takeAssistantLocked(id string) *nodeassistant.Process {
 	p := n.processes.Session(id)
-	p.KeepLaunch(&n.policy) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
+	p.KeepLaunch(n.commands.Policy()) // for its replacement while there is no policy to go by; before the table forgets it, since launch policy is read without n.mu
 	return n.processes.Take(id)
 }
 
@@ -285,19 +287,9 @@ func (n *Node) compactIdle(p *nodeassistant.Process) {
 		n.recycleTrippedCacheWarm(p)
 		return
 	}
-	// The life lock is already held. Recheck activity before releasing without a compact.
-	if !state.CompactProfile().Known() && !state.IsMain() && !state.IsLeader() && state.TaskID() == "" {
-		n.reapIdleHeld(id, p, true)
-		return
-	}
-	command := n.assistantCompactCommand(id)
-	fresh, _ := n.state.Get(id)
-	if fresh.CompactProfile() == compaction.Discussion() {
-		if !n.captureCompactEvidence(context.Background(), id, fresh) {
-			n.reapIdleHeld(id, p, true)
-			return
-		}
-	} else if !fresh.CompactProfile().Known() && !fresh.IsMain() && !fresh.IsLeader() && fresh.TaskID() == "" {
+	checkpoints := nodeassistant.NewCheckpoints(n.state, n.dir, n.logger)
+	command := checkpoints.IdleSummary(context.Background(), id, state, n, n.checkpointPath)
+	if command == "" {
 		n.reapIdleHeld(id, p, true)
 		return
 	}
@@ -316,23 +308,14 @@ func (n *Node) compactIdle(p *nodeassistant.Process) {
 	if !begun {
 		return
 	}
-	if state.IsMain() || state.IsLeader() {
-		n.beginAutomaticCompact(id)
-	}
-	n.state.StartIdleCompaction(id, startedAt)
-	n.notifySessions()
-	if err := p.WriteCompact(command); err != nil {
-		n.logger.Printf("assistant %s: compact: %v", id[:8], err)
-		n.compactionEnded(id, "\u6ca1\u80fd\u5f00\u59cb\u538b\u7f29\uff1a"+err.Error())
+	if err := n.compactions().SendIdle(p, state, startedAt, command, tokens); err != nil {
 		n.stopAssistant(id)
-		return
 	}
-	n.logger.Printf("assistant %s: idle with %d tokens in context, compacting before letting it go", id[:8], tokens)
 }
 
 // recoversOrHooks: a recovery of id's turn or a hook of its CLI is under way.
 func (n *Node) recoversOrHooks(id string) bool {
-	return n.recoveries().Of(id) != nil || n.hookFlights.active(id)
+	return n.processes.Recoveries().Of(id) != nil || n.flow.InFlight(id)
 }
 
 // subagentUnder: a subagent works under p.
@@ -355,7 +338,7 @@ func (n *Node) reapAssistants(ctx context.Context) {
 			ids := n.assistantIDsLocked()
 			spare := n.processes.TakeSpare()
 			n.mu.Unlock()
-			if n.handsOn != nil { // a resident node: the next connection takes them over (assistant_keep.go)
+			if n.processes.Resident() != nil { // a resident node: the next connection takes them over (assistant_keep.go)
 				if spare != nil {
 					spare.Stop()
 				}
@@ -418,9 +401,9 @@ func (n *Node) sweepAssistants() {
 	}
 	n.mu.Unlock()
 	for _, id := range timedOut {
-		n.compactionEnded(id, i18n.T("", "node-assistant-compact.timeout"))
+		n.compactions().EndCompaction(id, i18n.T("", "node-assistant-compact.timeout"))
 	}
-	n.sweepCompactions()
+	n.processes.SweepCompactions(n.compactions(), n.state.CompactingIDs())
 	for _, p := range compact {
 		n.compactIdle(p)
 	}

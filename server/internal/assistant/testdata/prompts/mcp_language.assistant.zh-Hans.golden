@@ -1235,7 +1235,7 @@
   },
   {
     "name": "agent_start",
-    "description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
+    "description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Similar matches are hints only. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2477,7 +2477,7 @@
   },
   {
     "name": "kb_update",
-    "description": "dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).",
+    "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2565,7 +2565,7 @@
             },
             "target": {
               "type": "string",
-              "description": "YYYY-MM-DD"
+              "format": "date"
             },
             "state": {
               "type": "string",
@@ -2609,7 +2609,7 @@
           "items": {
             "type": "string"
           },
-          "description": "replace; [] clears"
+          "description": "replace"
         },
         "status": {
           "type": "string",
@@ -2630,7 +2630,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people; \"\" clears"
+          "description": "\"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2693,6 +2693,12 @@
           }
         },
         "dirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_dirs": {
           "type": "array",
           "items": {
             "type": "string"
@@ -3688,7 +3694,7 @@
   },
   {
     "name": "conversation_send",
-    "description": "Default wake:true wakes idle; queues behind busy turns, no interrupt. wake:false: no reply/action, never wakes idle. Deadline: wake_by. Hop cap: main free; wake resets; 1st reply free. Refused: no retry. quote user words once free; main starts verbatim. Task titles.",
+    "description": "Wakes idle, queues behind busy turns. wake:false never wakes. wake_by sets a deadline. Hop cap: main free; wake resets; 1st reply free. Refused: no retry. quote user words once free; main starts verbatim. Task titles.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3709,7 +3715,7 @@
         },
         "wake": {
           "type": "boolean",
-          "description": "Ack/FYI only"
+          "description": "Default true. False for ack/FYI only, never for answers."
         },
         "wake_by": {
           "type": "string",
@@ -3733,7 +3739,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work. task-plan.md Speed:standard/fast/ultrafast.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply",
+    "description": "Explicit repo URL/path wins. Optional lookup only for repo work. task_type=review + todo_id starts a new read-only session. External only: review_scope.\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3754,7 +3760,6 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
-          "description": "zh title≤19,why(dir/model),goal(readonly)",
           "items": {
             "type": "object",
             "required": [
@@ -3766,6 +3771,12 @@
               "why"
             ],
             "properties": {
+              "review_scope": {
+                "type": "string",
+                "enum": [
+                  "external_or_untracked"
+                ]
+              },
               "task_type": {
                 "type": "string",
                 "enum": [
@@ -3826,9 +3837,17 @@
                 },
                 "description": "Full-text rule slugs"
               },
+              "project_memory_mode": {
+                "type": "string",
+                "enum": [
+                  "index",
+                  "full",
+                  "none"
+                ]
+              },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no project/direction memory prompt"
               },
               "pool": {
                 "type": "string",
@@ -4057,7 +4076,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "Omit to inherit;narrow:permission=acceptEdits"
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -4157,11 +4176,12 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "Advisory"
               },
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
+                "description": "untrusted/restricted/readonly;no auto Full access",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -4263,8 +4283,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset;speed wins"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -4978,7 +4997,7 @@
   },
   {
     "name": "task_scope",
-    "description": "Revise title, criteria, modes or estimate. The owner digest keeps the original brief, edits (incl. agent_supervise/agent_send) and reasons. Removed criteria appear at completion. For owner-only steps, use ask_user or task_review needs_user; retry in the owner's reply turn. Tell the Agent via agent_send. Scope resets overdue; estimates reset estimate_due. After the settle window, use task_review first if done without an owner card. Use needs_user or accepted with user_check if the owner must act.",
+    "description": "Revise title, criteria, modes or estimate. The owner digest keeps the original brief, edits (incl. agent_supervise/agent_send) and reasons. Removed criteria appear at completion. Scope edits are not blocked by wording or review age; privilege expansion needs the recorded `decision_id`, and outward, money and irreversible actions keep their own confirmation. Tell the Agent via agent_send. Scope resets overdue; estimates reset estimate_due.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5150,7 +5169,7 @@
   },
   {
     "name": "task_retry",
-    "description": "Retry a failed task in its kept tab after clearing the blocker, or reopen it in a new tab. An optional launcher uses the same computer and workspace. The main conversation may retry any task. Other conversations may retry only tasks they supervise. Up to 3 manual retries. Returns at once. Look for the result in supervision. The task history records the reason.",
+    "description": "Retry a failed task in its kept tab after clearing the blocker, or reopen it in a new tab. An optional launcher uses the same computer and workspace. The main conversation may retry any task. Other conversations may retry only tasks they supervise. Auto retries capped. Returns at once. Look for the result in supervision. The task history records the reason.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -7351,7 +7370,7 @@
   },
   {
     "name": "inbox_reconcile",
-    "description": "Reconcile (mark done) or undo an Inbox item with optimistic version locking, auditable evidence, a follow-up watermark check, and reply-obligation safety guards. Use `action: \"done\"` (default) only when the underlying matter is already resolved and no external reply is still owed: supply `item_id`, the item's current `version`, a concise `reason`, an `http(s)` `evidence_url` or `evidence_ref`, and an RFC 3339 `resolved_at` timestamp at or after the item's latest message time. Reconciliation fails closed if the item changed, newer messages arrived after `resolved_at`, a handling turn or suggestion is active, or an external reply is still owed. Use `action: \"undo\"` with `item_id` (and optional `reconcile_id` from the `undo` handle) to reopen a reconciled item.",
+    "description": "Reconcile (mark done) or undo an Inbox item with optimistic version locking, an optional audit trail, a follow-up watermark check, and safety guards. Use `action: \"done\"` (default) when the matter is finished enough to close: supply `item_id`, the item's current `version`, and a concise `reason`. `evidence_url` or `evidence_ref` and an RFC 3339 `resolved_at` are optional; omit `resolved_at` to record the closure time now. When supplied, `resolved_at` must not be in the future and must be at or after the item's latest message time. Reconciliation fails closed if the item changed, an explicit `resolved_at` predates a newer update, a handling turn is active, a suggestion awaits confirmation, or the owner's response is still unjudged. If an external reply or promised follow-up is still owed, closure still succeeds and the result includes a `warning`; pass that reminder to the owner instead of claiming the conversation was fully answered. Use `action: \"undo\"` with `item_id` (and optional `reconcile_id` from the `undo` handle) to reopen a reconciled item.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -7380,15 +7399,15 @@
         },
         "evidence_url": {
           "type": "string",
-          "description": "Auditable http(s) evidence URL proving resolution (evidence_url or evidence_ref is required for done)"
+          "description": "Optional auditable http(s) evidence URL proving resolution"
         },
         "evidence_ref": {
           "type": "string",
-          "description": "Auditable single-line external reference proving resolution (evidence_url or evidence_ref is required for done)"
+          "description": "Optional auditable single-line external reference proving resolution"
         },
         "resolved_at": {
           "type": "string",
-          "description": "RFC 3339 timestamp when resolution occurred; must be at or after the item's latest message timestamp (required for done)"
+          "description": "Optional RFC 3339 timestamp when resolution occurred; defaults to now and, when supplied, must be at or after the item's latest message timestamp"
         },
         "reconcile_id": {
           "type": "string",

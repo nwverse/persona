@@ -34,7 +34,7 @@ func TestOverflowHealClearsTheCaches(t *testing.T) {
 	if hasPath || hasMeta {
 		t.Fatalf("the caches still hold the removed transcript: path=%v meta=%v", hasPath, hasMeta)
 	}
-	if got := n.transcriptPath(pruneID); got != "" {
+	if got := n.TranscriptPath(pruneID); got != "" {
 		t.Fatalf("the removed transcript still resolves to %q", got)
 	}
 	if _, err := os.Stat(path + overflowBackupSuffix); err != nil {

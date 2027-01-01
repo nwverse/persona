@@ -103,6 +103,18 @@ class FixtureBackend:
         items = [x for x in self._feed_items() if (include_done or not x["done"]) and (include_box or not x["collapsed"])]
         return {"chats": items[:limit], "messages": []}
 
+    def feed_groups(self, wanted_groups, *, page_size=100, max_pages=20):
+        specs = {str(x).strip().casefold() for x in (wanted_groups or ()) if isinstance(x, str) and str(x).strip()}
+        configured = getattr(self, "_feed_groups_data", None) or {}
+        groups = {}
+        group_ids = {}
+        for idx, (name, chat_ids) in enumerate(configured.items(), start=1):
+            clean = str(name).strip()
+            if clean and clean.casefold() in specs:
+                groups[clean] = frozenset(str(cid).strip() for cid in (chat_ids or ()) if str(cid).strip())
+                group_ids[clean] = str(idx)
+        return {"complete": True, "groups": groups, "group_ids": group_ids}
+
     def chat_read_states(self, chat_ids):
         by_id = {x["id"]: dict(x, unreadable=False) for x in self._feed_items()}
         return {cid: by_id.get(cid, {"id": cid, "unreadable": False}) for cid in chat_ids}
@@ -174,7 +186,32 @@ class FixtureBackend:
         return "c_me"
 
     def search(self, query):
-        return [{"type": "user", "id": "u_a", "title": "示例联系人"}]
+        people = [
+            {
+                "type": "user",
+                "id": "u_a",
+                "title": "示例联系人",
+                "handle": "example_contact",
+                "email": "example_contact@example.com",
+                "department": "产品研发",
+                "description": "负责核心协作体验",
+            },
+            {
+                "type": "user",
+                "id": "u_b",
+                "title": "示例同事",
+                "handle": "example_peer",
+                "email": "example_peer@example.com",
+                "department": "平台工程",
+            },
+        ]
+        q = (query or "").strip().lower()
+        if not q:
+            return people
+        return [
+            p for p in people
+            if q in p["id"].lower() or q in p["title"].lower() or q in p["handle"].lower() or q in p["email"].lower()
+        ]
 
     def search_messages(self, query="", *, chat="", sender="", at_user="", since=0, until=0,
                         cursor="", limit=20, all_history=False):

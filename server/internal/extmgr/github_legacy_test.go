@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -72,6 +73,9 @@ func TestGitHubLegacyPackageRequiresVerifiedMarket(t *testing.T) {
 }
 
 func TestGitHubLegacyMarketUpgradePostgres(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	ctx := t.Context()
 	const id = githubwire.ID
 	h := newTestManagerWithModules(t, moduleswitch.Off(mailID))
@@ -223,7 +227,7 @@ func TestGitHubLegacyMarketUpgradePostgres(t *testing.T) {
 
 	// A later approved standard package can still take over and roll back.
 	must(reg.SetEnabled(ctx, id, false, "owner"))
-	successor, err := extension.Parse(githubMarketManifest())
+	successor, err := extension.Parse(githubMarketManifest(t))
 	must(err)
 	successor.Runtime.Command = extension.Command{Path: id}
 	raw, err := json.Marshal(successor)
@@ -243,6 +247,9 @@ func TestGitHubLegacyMarketUpgradePostgres(t *testing.T) {
 }
 
 func TestGitHubPreexistingMarketConflict(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	ctx := t.Context()
 	const id = githubwire.ID
 	h := newTestManagerWithModules(t, moduleswitch.Off(mailID))

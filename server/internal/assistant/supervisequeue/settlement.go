@@ -766,8 +766,10 @@ func MergePending[S any](base, target, fresh, out map[string]S, evidence func(S)
 
 // SettlementBook changes only receipt tokens under the relay lock.
 type SettlementBook[M any] interface {
-	ReadWithin(context.Context, func(map[string][]M, map[string]bool)) bool
-	RegisterWithin(context.Context, func(map[string]bool) bool) error
+	// ReadWithin is copies of the queues and the tokens, taken together; false: they cannot be had within ctx.
+	ReadWithin(ctx context.Context) (queues map[string][]M, entries map[string]bool, ok bool)
+	// RetireWithin takes tokens off.
+	RetireWithin(ctx context.Context, tokens []string) error
 }
 
 // Reconcile probes a snapshot without the reservation lock. Revalidate the
@@ -776,11 +778,11 @@ type SettlementBook[M any] interface {
 func Reconcile[M, F any](ctx context.Context, mu, scheduler *sync.Mutex, scans *StopScans, book SettlementBook[M], queued func(map[string][]M) StopSnapshot, scan StopProbe, decode func(map[string]bool) OpenReceipts,
 	update func(func(map[string]F)) error, read func(F) (string, string, time.Time), stamp func(string, string, string, time.Time) F,
 	release func(todo, key string, generation time.Time, deferred bool) bool) (bool, error) {
-	var open OpenReceipts
-	snapshot := func(_ map[string][]M, entries map[string]bool) { open = decode(entries) }
-	if !book.ReadWithin(ctx, snapshot) {
+	_, entries, ok := book.ReadWithin(ctx)
+	if !ok {
 		return false, errors.New("read stop settlements")
 	}
+	open := decode(entries)
 	if len(open) == 0 {
 		return true, nil
 	}
@@ -792,17 +794,17 @@ func Reconcile[M, F any](ctx context.Context, mu, scheduler *sync.Mutex, scans *
 			return false, nil
 		}
 		defer mu.Unlock()
-		var routes StopSnapshot
-		if !book.ReadWithin(ctx, func(queues map[string][]M, entries map[string]bool) {
-			open = decode(entries)
-			for _, r := range open {
-				if r.action == MoveStop && r.chain == "" {
-					routes = queued(queues)
-					break
-				}
-			}
-		}) {
+		queues, entries, ok := book.ReadWithin(ctx)
+		if !ok {
 			return false, errors.New("reload stop settlements")
+		}
+		open = decode(entries)
+		var routes StopSnapshot
+		for _, r := range open {
+			if r.action == MoveStop && r.chain == "" {
+				routes = queued(queues)
+				break
+			}
 		}
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -832,12 +834,7 @@ func Reconcile[M, F any](ctx context.Context, mu, scheduler *sync.Mutex, scans *
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		err = book.RegisterWithin(ctx, func(records map[string]bool) bool {
-			for _, token := range resolved {
-				delete(records, token)
-			}
-			return true
-		})
+		err = book.RetireWithin(ctx, resolved)
 		if err == nil {
 			scans.mu.Lock()
 			for _, token := range resolved {
@@ -860,9 +857,10 @@ func Reconcile[M, F any](ctx context.Context, mu, scheduler *sync.Mutex, scans *
 			if err != nil || done {
 				return done, err
 			}
-			if !book.ReadWithin(ctx, snapshot) {
+			if _, entries, ok = book.ReadWithin(ctx); !ok {
 				return false, errors.New("reload stop probes")
 			}
+			open = decode(entries)
 			break
 		}
 	}

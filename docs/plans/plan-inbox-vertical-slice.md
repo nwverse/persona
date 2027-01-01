@@ -101,7 +101,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
   answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
-  comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
+  comments in `hub/routeowner/lists/inbox_answers.go`, `hub/routeowner/lists/inbox_delta.go` and `hub/routeowner/lists/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
 - **The task bridge** (`supervise_inbox.go`, `tasks_inbox.go`, `inbox_no_output.go`, `inbox_task_*.go`,
   `inbox_todo.go`): To-dos code that consumes Inbox events and writes task links onto items. It stays with tasks (D5).
@@ -390,7 +390,7 @@ repository and the facade; and the client steps wait for the client domain guard
 
 ### S3. Seams in quiet files
 - **Change:** pure moves in package assistant, in files no open PR touches. `clipRunesTo`
-  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
+  (`assistant/text.go`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
   also used by `assistant/tasks.go`) move to neutral files. The Inbox half of `assistant/extension_context.go`
   (`inboxExtensionCache`, `inboxExtensionContext`) moves to an inbox-prefixed file; `projectExtensionContext` stays for
   `assistant/todo_outcome.go:542`. `assistant/tasks_draft_decisions.go` reads the book through the first two Reader
@@ -453,7 +453,7 @@ repository and the facade; and the client steps wait for the client domain guard
 - **Change:** the five tools register as one block after ask_escalate, through the tool placement the registry stage
   shares with `Kernel.Tool`, and leave `toolNames` (`assistant/tools.go:38-39`) and `runTool` (221-230);
   `toolInboxDraft` moves out of `assistant/tools_apps.go`. The model-call gate (`assistant/tools.go:81`),
-  `inboxAgentStarted` after agent_start and the read-only lists in `assistant/inbox_policy.go` stay. A rebase note for
+  `inboxAgentStarted` after agent_start and the read-only lists stayed in the root at that step; the PR4 ownership slice moved them to `assistant/inbox/assist/access/policy.go`. A rebase note for
   #6539 and #9782: inbox_replay registers with the Inbox, message_send stays in `toolNames`. The order the models see
   does not change, because the block is inserted right after its anchor.
 - **Done when:** `go test ./internal/hub -run TestGoldenMCPTools` passes with every `mcp_tools.*.golden` unchanged, and
@@ -493,7 +493,7 @@ Every part waits for D3's gates, in this order.
   Decide that returns the next item with its events. Go cannot define methods on an alias of a non-local type, so
   package assistant could not keep calling the stored types' methods after a move, and they leave first: InboxItem's 11
   (open, tiered, listed, Listed, arrived, arrivedAfter and done in assistant/inbox.go; status and handled in
-  `assistant/inbox_events.go`; unfiled in `assistant/inbox_folders.go`; nowKey in `assistant/inbox_follow.go`), and
+  `assistant/inbox_events.go`; unfiled in `assistant/inbox/record/state.go`; nowKey in `assistant/inbox_follow.go`), and
   those of `InboxAgent` and `InboxMail`, become core behaviour or application functions, one file per PR when its file
   is quiet (X6).
 - **S8a, once the stored types have no methods:** the stored item moves unchanged, json tags kept, to

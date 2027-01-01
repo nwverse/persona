@@ -51,7 +51,7 @@ func TestUserCheckLeavesEverythingElseAlone(t *testing.T) {
 		"Agent at work":       {sessions: working, want: "running"},
 		"escalated, at work":  {doc: escalated, sessions: working, want: "running"},
 		"a real block": {doc: change(running, func(p *assistantwire.RolePipeline) {
-			if _, err := Decide(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "no access"}, now); err != nil {
+			if _, err := decideClean(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "no access"}, now); err != nil {
 				t.Fatal(err)
 			}
 		}), want: "blocked"},
@@ -250,7 +250,7 @@ func TestUserCheckHoldsAHandOverUnderWay(t *testing.T) {
 	now = h.sweeps(t, now.Add(time.Minute), time.Hour)
 	h.wasTold(t)
 	sum := SummaryWithFacts(h.doc(t), nil, now, h.facts)
-	if sum.EffectiveState == assistantwire.RolePipelineEffectiveStateNeedsUser || sum.OwnerActionRequired == nil || *sum.OwnerActionRequired {
+	if sum.EffectiveState == assistantwire.RolePipelineEffectiveStateNeedsUser || sum.OwnerActionRequired != assistantwire.RolePipelineOwnerActionRequiredFalse {
 		t.Fatalf("%+v", sum)
 	}
 	h.facts.UserCheck = false
@@ -343,7 +343,7 @@ func newUserCheckRun(t *testing.T, ft fataler, seats, rework bool) *userCheckRun
 		{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "notes.md"},
 		{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: devHead},
 	} {
-		if _, err := Decide(p, in, r.now); err != nil {
+		if _, err := decideClean(p, in, r.now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -424,7 +424,7 @@ func (r *userCheckRun) step(op string) {
 			in = assistantwire.RolePipelineReceipt{StageIndex: r.m.stage, Kind: assistantwire.RoleReceiptBlocked, Summary: "no access"}
 		}
 		r.edit(func(p *assistantwire.RolePipeline) {
-			if _, err := Decide(p, in, r.now); err != nil {
+			if _, err := decideClean(p, in, r.now); err != nil {
 				r.t.Fatal(err)
 			}
 			if kind == "produced" {
@@ -468,7 +468,7 @@ func (r *userCheckRun) check() {
 		if r.node.writes != r.wrote {
 			fail("reminded while the owner checks")
 		}
-		if slices.Contains(sum.SuggestedActions, assistantwire.RolePipelineRecoveryActionNudgeReceipt) || *sum.OwnerActionRequired && r.m.stored != "blocked" {
+		if slices.Contains(sum.SuggestedActions, assistantwire.RolePipelineRecoveryActionNudgeReceipt) || sum.OwnerActionRequired == assistantwire.RolePipelineOwnerActionRequiredTrue && r.m.stored != "blocked" {
 			fail("asks for something: %+v", sum)
 		}
 	}

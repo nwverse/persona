@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -29,8 +30,6 @@ import (
 //   - If still needed by the owner: supervision_finish(visibility="silent") leaves the original card untouched.
 //   - If resolved or superseded: task_review transitions the task, records the natural-language supersession reason,
 //     and automatically clears the stale needs_user card across clients (never fabricating an owner click).
-
-const sigNeedsUserExternalInfo = "needs_user_external_info"
 
 // needsUserWakeEligible reports whether t is an open supervised task currently waiting on an owner needs_user decision
 // (not already returned to supervision for recheck/restate).
@@ -84,11 +83,11 @@ func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
 
 // emitNeedsUserExternalInfo emits an idempotent, non-destructive wake to task t's supervisor when external
 // information arrives while t is in reviewNeedsUser. It never mutates the task's supervision state or ask card.
-func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...turns.UnlinkedPane) bool {
+func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source, summary, signalKey string, panes ...supervisequeue.UnlinkedPane) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
-	g := superviseSignal{
+	g := supervisequeue.Signal{
 		Key:            strings.TrimSpace(signalKey),
 		Unlinked:       panes,
 		ExternalSource: clip(oneLine(strings.TrimSpace(source)), 160),
@@ -97,8 +96,8 @@ func (s *Service) emitNeedsUserExternalInfo(ctx context.Context, t Todo, source,
 	return s.enqueueNeedsUserExternalInfo(ctx, t, g, s.needsUserRoundKey(t))
 }
 
-func (s *Service) needsUserPRFeedbackSignal(ctx context.Context, t Todo, ev prRoutedEvent, round string) (superviseSignal, bool) {
-	return s.needsUserExternalInfoSignal(ctx, t, superviseSignal{
+func (s *Service) needsUserPRFeedbackSignal(ctx context.Context, t Todo, ev prRoutedEvent, round string) (supervisequeue.Signal, bool) {
+	return s.needsUserExternalInfoSignal(ctx, t, supervisequeue.Signal{
 		Key:            ev.supervisorKey(),
 		PRURL:          ev.PRURL,
 		PREventID:      ev.EventID,
@@ -108,25 +107,25 @@ func (s *Service) needsUserPRFeedbackSignal(ctx context.Context, t Todo, ev prRo
 	}, round)
 }
 
-func (s *Service) enqueueNeedsUserExternalInfo(ctx context.Context, t Todo, g superviseSignal, round string) bool {
+func (s *Service) enqueueNeedsUserExternalInfo(ctx context.Context, t Todo, g supervisequeue.Signal, round string) bool {
 	g, ok := s.needsUserExternalInfoSignal(ctx, t, g, round)
 	return ok && s.signalReplacing(nil, g)
 }
 
-func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g superviseSignal, round string) (superviseSignal, bool) {
+func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g supervisequeue.Signal, round string) (supervisequeue.Signal, bool) {
 	if g.Detail == "" || g.Key == "" {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	if s.agentSupervised(t) {
 		// A coding task leader works without permission prompts and does not hold the owner's needs_user card;
 		// route external info to the supervising conversation above it.
 		up, _ := s.supervisorAboveTask(ctx, t)
 		if up == "" {
-			return superviseSignal{}, false
+			return supervisequeue.Signal{}, false
 		}
 		g.To = up
 	}
-	g.Todo, g.Kind = t.ID, sigNeedsUserExternalInfo
+	g.Todo, g.Kind = t.ID, supervisequeue.SigNeedsUserExternalInfo
 	g.Key += "@round:" + round
 	return g, true
 }
@@ -135,14 +134,14 @@ func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g sup
 // its caller could read them: the wake keeps the item, and its recheck reads them again (under the wake's own key).
 func (s *Service) emitNeedsUserInboxInfo(ctx context.Context, t Todo, in prompts.SuperviseInbox, key string) {
 	if source, summary := prompts.FormatInboxExternalInfo(in); needsUserWakeEligible(t) {
-		g := superviseSignal{Key: key, Inbox: &in, ExternalSource: clip(oneLine(source), 160), Detail: clip(oneLine(summary), 500)}
+		g := supervisequeue.Signal{Key: key, Inbox: &in, ExternalSource: clip(oneLine(source), 160), Detail: clip(oneLine(summary), 500)}
 		s.enqueueNeedsUserExternalInfo(ctx, t, g, s.needsUserRoundKey(t))
 	}
 }
 
 // needsUserExternalInfoStillHolds revalidates a queued external-info wake right before delivery: the task is still in
 // the same needs_user round and still delivers the PR the wake, or its Inbox item, is about (the error: roles unread).
-func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g superviseSignal) (bool, error) {
+func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g supervisequeue.Signal) (bool, error) {
 	delivers, err := needsUserWakeEligible(t), error(nil)
 	if delivers && g.PRURL != "" {
 		delivers, err = s.stageDelivery(ctx, t.ID, g.PRURL)
@@ -182,8 +181,8 @@ func (s *Service) hasOpenNeedsUserAsk(t Todo) bool {
 // maybeWakeNeedsUserForPR checks newly observed PR status facts for an open task in reviewNeedsUser and emits
 // idempotent wakes for meaningful external updates (merged, closed, approved, changes_requested, CI transitions,
 // conflicts) without touching the pending needs_user card. Returns true when a merged PR was owned by an open
-// needs_user ask card so applyPRStatus does not double-emit sigPRMerged for the same merge (#13100, #13112).
-func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *stages.TodoPRStatus, status stages.TodoPRStatus, wake func(superviseSignal)) bool {
+// needs_user ask card so applyPRStatus does not double-emit supervisequeue.SigPRMerged for the same merge (#13100, #13112).
+func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *stages.TodoPRStatus, status stages.TodoPRStatus, wake func(supervisequeue.Signal)) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
@@ -193,7 +192,7 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *sta
 	}
 	round := s.needsUserRoundKey(t)
 	emit := func(summary, key string) {
-		g := superviseSignal{Key: key, Detail: clip(oneLine(summary), 500), ExternalSource: clip(status.URL, 160), PRURL: status.URL}
+		g := supervisequeue.Signal{Key: key, Detail: clip(oneLine(summary), 500), ExternalSource: clip(status.URL, 160), PRURL: status.URL}
 		if g, ok := s.needsUserExternalInfoSignal(ctx, t, g, round); ok {
 			wake(g)
 		}
@@ -228,7 +227,7 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *sta
 
 // tellNeedsUserCI tells the supervisor of a failure the Inbox claim took while t waits on the owner, as its item in the
 // Inbox does not (superviseInbox), unless t was told of it before it asked. Told is what the outbox holds.
-func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRStatus, previous *stages.TodoPRStatus, wake func(superviseSignal) error) error {
+func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRStatus, previous *stages.TodoPRStatus, wake func(supervisequeue.Signal) error) error {
 	if !needsUserWakeEligible(t) {
 		return nil
 	}
@@ -249,7 +248,7 @@ func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRSt
 			return err
 		}
 		summary, id := p.CINews(taskapp.NormalizePRURL(p.URL), namedClientID(n.Failure()))
-		g, ok := s.needsUserExternalInfoSignal(ctx, t, superviseSignal{Key: id, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL,
+		g, ok := s.needsUserExternalInfoSignal(ctx, t, supervisequeue.Signal{Key: id, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL,
 			Telling: todoruntime.NewTelling(key, n.At(), "")}, s.needsUserRoundKey(t))
 		if !ok {
 			return todoruntime.ErrNotSent
@@ -301,7 +300,7 @@ func (s *Service) needsUserAgentTurn(ctx context.Context, t Todo, c turns.TaskDo
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return !slices.ContainsFunc(slices.Collect(maps.Values(b.pending)), func(g superviseSignal) bool {
-		return g.Todo == t.ID && g.Kind == sigNeedsUserExternalInfo && strings.HasPrefix(g.Key, key) // raised again, it is saved again
+	return !slices.ContainsFunc(slices.Collect(maps.Values(b.pending)), func(g supervisequeue.Signal) bool {
+		return g.Todo == t.ID && g.Kind == supervisequeue.SigNeedsUserExternalInfo && strings.HasPrefix(g.Key, key) // raised again, it is saved again
 	})
 }

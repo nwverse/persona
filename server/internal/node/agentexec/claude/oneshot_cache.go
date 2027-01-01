@@ -59,3 +59,19 @@ var defaultEntrypoints entrypointCache
 func CachedEntrypoints(p string, st os.FileInfo) (first, last string) {
 	return defaultEntrypoints.lookup(p, st)
 }
+
+// EntrypointCached reports whether transcript p currently has a cached entry in
+// the process-wide entrypointCache (used to verify lazy scan paths in tests).
+func EntrypointCached(p string) bool {
+	defaultEntrypoints.mu.Lock()
+	_, ok := defaultEntrypoints.byPath[p]
+	defaultEntrypoints.mu.Unlock()
+	return ok
+}
+
+// ClearEntrypointCache drops all entries from the process-wide entrypointCache.
+func ClearEntrypointCache() {
+	defaultEntrypoints.mu.Lock()
+	clear(defaultEntrypoints.byPath)
+	defaultEntrypoints.mu.Unlock()
+}

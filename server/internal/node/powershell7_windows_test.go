@@ -21,7 +21,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -143,7 +146,7 @@ func TestPowerShell7ScriptTargets(t *testing.T) {
 				t.Fatalf("exit: %v", err)
 			}
 			if ext == ".ps1" {
-				outer, _, err := writeStartScriptContent(t.TempDir(), "& "+powerShellQuote(path)+" 'exit'", "", windowsPowerShellPane)
+				outer, _, err := startfile.WriteStartScriptContent(t.TempDir(), "& "+powerShellQuote(path)+" 'exit'", "", agentUnsetNames(), windowsPowerShellPane)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -178,7 +181,7 @@ func TestWindowsHerdrRestorePowerShellUsesNativeScript(t *testing.T) {
 	}
 	withWindowsRestore(t, "bash.exe")
 	n, _ := testNode(t)
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, startID); ok {
+	if _, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, startID); ok {
 		t.Fatal("Windows Bash restore was registered")
 	}
 }
@@ -224,7 +227,7 @@ func TestPowerShell7ModelRunClaudePreservesPromptAndIsolation(t *testing.T) {
 	if i := slices.Index(got.Args, "--model"); i < 0 || got.Args[i+1] != "model ' $[]" {
 		t.Fatalf("model argument changed: %v", got.Args)
 	}
-	settings := readSettings(t, settingsArg(got.Args))
+	settings := readSettings(t, launchers.SettingsArg(got.Args))
 	if settings["disableAllHooks"] != true || settings["env"].(map[string]any)[claude.PowerShellToolEnv] != "1" {
 		t.Fatal("the actual child argv did not receive the model-run and PowerShell policies together")
 	}
@@ -261,7 +264,7 @@ func TestPowerShell7NativeArgumentsCwdAndStdin(t *testing.T) {
 	cmd := shellCLICommand(t.Context(), ps, command, want)
 	cmd.Dir, cmd.Stdin = dir, strings.NewReader("exact\r\n中文\n")
 	// No Bash or other CLI on PATH participates in this native round trip.
-	cmd.Env = append(withoutEnv(os.Environ(), []string{"PATH"}), "PATH=")
+	cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"PATH"}), "PATH=")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
@@ -322,7 +325,7 @@ func TestPowerShell7StartFileIsShortSelfRemovingAndRestoresEnvironment(t *testin
 	n := &Node{dir: filepath.Join(t.TempDir(), "node ' 中文 [x]")}
 	want := strings.Repeat("long $'`&[] 中文\n", 200)
 	command = n.agentStartCommand(command+localShellArgs([]string{want}), powerShellQuote, windowsPowerShellPane)
-	path, content, err := writeStartScriptContent(n.dir, command, "", windowsPowerShellPane)
+	path, content, err := startfile.WriteStartScriptContent(n.dir, command, "", agentUnsetNames(), windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +470,7 @@ func TestPowerShell7PinnedProfileAndPrivateEnvironment(t *testing.T) {
 	n := &Node{}
 	n.claudeStartDir.Store(&global)
 	for _, pinned := range []string{`C:\pinned ' 中文`, ""} {
-		command := "function claude { " + helper + " @args }; " + n.launcherCommandIn("claude", pinned, powerShellQuote) + " '--flag' 'value'"
+		command := "function claude { " + helper + " @args }; " + n.profiles().LauncherCommand("claude", pinned, powerShellQuote) + " '--flag' 'value'"
 		cmd := shellCLICommand(t.Context(), ps, command, nil)
 		cmd.Env = append(cmd.Environ(), powerShellManagedEnvironment([]string{"PERSONA_TEST_PROVIDER_KEY=private-test-value"}))
 		if strings.Contains(strings.Join(cmd.Args, " "), "private-test-value") {

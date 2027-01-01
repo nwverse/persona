@@ -73,8 +73,8 @@ func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail in
 	return found
 }
 
-func stuckSignals(list []superviseSignal, kind string) []superviseSignal {
-	var out []superviseSignal
+func stuckSignals(list []supervisequeue.Signal, kind string) []supervisequeue.Signal {
+	var out []supervisequeue.Signal
 	for _, g := range list {
 		if g.Kind == kind {
 			out = append(out, g)
@@ -188,7 +188,7 @@ func TestDefiniteStartFailureWakesTheSupervisorThenEscalatesToMain(t *testing.T)
 		t.Fatalf("escalated before the supervisor's time: %+v", got)
 	}
 	up := s.stuckWatch(ctx, now.Add(stuckEscalateAfter+time.Minute), nil)
-	failSupervisionIf(t, len(up) != 1 || up[0].Kind != sigStuckEscalated || up[0].To != "conv1" || up[0].Recipient != "conv_lead", "escalation = %+v", up)
+	failSupervisionIf(t, len(up) != 1 || up[0].Kind != supervisequeue.SigStuckEscalated || up[0].To != "conv1" || up[0].Recipient != "conv_lead", "escalation = %+v", up)
 	requireSupervisionEqual(t, s.digestTo(ctx, s.settings(ctx), up[0]), "conv1", "the escalation goes to %q, want the main conversation")
 	if got := s.stuckWatch(ctx, now.Add(stuckEscalateAfter+10*time.Minute), nil); len(got) != 0 {
 		t.Fatalf("escalated twice: %+v", got)
@@ -237,27 +237,27 @@ func TestStuckEscalationUsesOriginalWakeReceipt(t *testing.T) {
 			assignSupervisor(t, s, todo.ID, lead.SessionID)
 			wakeAt := time.Now().Add(-time.Minute)
 			setTodoDue(t, s, todo.ID, wakeAt.Add(-time.Minute))
-			if woke := s.stuckWatch(ctx, wakeAt, nil); len(woke) != 1 || woke[0].Kind != sigStuck {
+			if woke := s.stuckWatch(ctx, wakeAt, nil); len(woke) != 1 || woke[0].Kind != supervisequeue.SigStuck {
 				t.Fatalf("initial wake = %+v", woke)
 			}
 			s.sendDigest(ctx)
 			at := wakeAt.Add(stuckEscalateAfter + time.Minute)
 			up := s.stuckWatch(ctx, at, nil)
-			failSupervisionIf(t, len(up) != 1 || up[0].Kind != sigStuckEscalated || up[0].To != main.SessionID, "escalation = %+v", up)
+			failSupervisionIf(t, len(up) != 1 || up[0].Kind != supervisequeue.SigStuckEscalated || up[0].To != main.SessionID, "escalation = %+v", up)
 			wake := up[0].WakeDelivery
 			failSupervisionIf(t, wake == nil || wake.Phase != tc.phase || wake.QueueAgeSeconds <= 0 || !strings.Contains(wake.Blocker, tc.blocker), "wake delivery = %+v", wake)
 			entry, ok := s.digestEntry(ctx, up[0], "")
 			failSupervisionIf(t, !ok || !strings.Contains(s.renderQueuedDigest(ctx, main.SessionID, []prompts.SuperviseEntry{entry}), tc.wording), "main conversation escalation = %+v", entry)
 			if tc.name == "hub queue" {
-				g, _ := pendingSuperviseSignal(s, todo.ID, sigStuck)
+				g, _ := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigStuck)
 				lead.Status = proto.StatusIdle
 				integration.CheckDeadlineRelay(t, func() time.Time {
-					pending, ok := pendingSuperviseSignal(s, todo.ID, sigStuck)
-					stored := storedSupervisePending(t, s)[g.id()]
+					pending, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigStuck)
+					stored := storedSupervisePending(t, s)[g.ID()]
 					failSupervisionIf(t, !ok || !stored.NotBefore.Equal(pending.NotBefore), "pending deadline mismatch")
 					return pending.NotBefore
 				}, func() { s.releaseHolds([]proto.Session{lead}) }, func() {
-					s.restoreDeferred([]superviseSignal{g}, time.Now(), time.Time{}, lead.SessionID)
+					s.restoreDeferred([]supervisequeue.Signal{g}, time.Now(), time.Time{}, lead.SessionID)
 				}, func() {
 					simulateSupervisionRestart(t, s)
 					s.restoreSupervisePending(ctx)
@@ -275,7 +275,7 @@ func TestStuckEscalationUsesOriginalWakeReceipt(t *testing.T) {
 				f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: texts[0], TS: time.Now()})
 				advanceRelayLook(t, s, lead.SessionID, 0)
 				drainRelayTest(t, s, lead)
-				failSupervisionIf(t, s.queuedFor(lead.SessionID) != 0 || f.sentTo(lead.SessionID) != 1, "recovery did not confirm the original wake without resending")
+				failSupervisionIf(t, s.relays.QueueCount(lead.SessionID) != 0 || f.sentTo(lead.SessionID) != 1, "recovery did not confirm the original wake without resending")
 			}
 			s.stuck.mu.Lock()
 			s.stuck.loaded = false // read the incident from storage on the next pass
@@ -305,7 +305,7 @@ func TestStuckWakeHandledInTimeIsNotEscalated(t *testing.T) {
 		t.Fatalf("a handled wake was escalated or repeated: %+v", got)
 	}
 	// Handling the failed attempt retires it even if no replacement has started yet.
-	again := stuckSignals(s.stuckWatch(ctx, acted.Add(stuckAfter+time.Minute), nil), sigStuck)
+	again := stuckSignals(s.stuckWatch(ctx, acted.Add(stuckAfter+time.Minute), nil), supervisequeue.SigStuck)
 	failSupervisionIf(t, len(again) != 0, "handled failure woke again: %+v", again)
 }
 
@@ -395,10 +395,10 @@ func TestStuckWatchWakesForASilentOpenTaskThenEscalates(t *testing.T) {
 		t.Fatalf("woke before an hour without progress: %+v", got)
 	}
 	woke := s.stuckWatch(ctx, start.Add(stuckAfter+time.Minute), nil)
-	failSupervisionIf(t, len(woke) != 1 || woke[0].Kind != sigStuck || !strings.Contains(woke[0].Detail, "no Agent has started"), "wake = %+v", woke)
+	failSupervisionIf(t, len(woke) != 1 || woke[0].Kind != supervisequeue.SigStuck || !strings.Contains(woke[0].Detail, "no Agent has started"), "wake = %+v", woke)
 	requireSupervisionEqual(t, s.digestTo(ctx, s.settings(ctx), woke[0]), "conv_lead", "the wake goes to %q, want its supervisor")
 	up := s.stuckWatch(ctx, start.Add(stuckAfter+stuckEscalateAfter+2*time.Minute), nil)
-	failSupervisionIf(t, len(up) != 1 || up[0].Kind != sigStuckEscalated || up[0].To != "conv1", "escalation = %+v", up)
+	failSupervisionIf(t, len(up) != 1 || up[0].Kind != supervisequeue.SigStuckEscalated || up[0].To != "conv1", "escalation = %+v", up)
 
 	parked, err := s.createTodo(ctx, "sample parked task", "wait for the sample event", "conv1", "")
 	requireSupervisionOK(t, err)
@@ -426,7 +426,7 @@ func TestFailedStartSharesOneInitialWakeWithWatch(t *testing.T) {
 	var incident *stuckIncident
 	s.readStuckLedger(t.Context(), func(doc *stuckLedger) { incident = doc.Incidents[todo.ID] })
 	failSupervisionIf(t, incident == nil || incident.Cause != stuckFailed, "missing escalation backstop: %+v", incident)
-	if got := s.stuckWatch(t.Context(), now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 1 || got[0].Kind != sigStuckEscalated {
+	if got := s.stuckWatch(t.Context(), now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 1 || got[0].Kind != supervisequeue.SigStuckEscalated {
 		t.Fatalf("unhandled failure lost escalation: %+v", got)
 	}
 }
@@ -459,12 +459,12 @@ func TestQueuedStuckRechecksHandlingAndRestartBeforeWatch(t *testing.T) {
 				task.DoneAt = &now
 			}
 			s.todos.mu.Unlock()
-			for _, kind := range []string{sigStuck, sigStuckEscalated} {
+			for _, kind := range []string{supervisequeue.SigStuck, supervisequeue.SigStuckEscalated} {
 				key := "old"
-				if kind == sigStuckEscalated {
+				if kind == supervisequeue.SigStuckEscalated {
 					key = "escalated@old"
 				}
-				failSupervisionIf(t, s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: kind, Key: key}), "%s survived %s before watch reconciliation", kind, action)
+				failSupervisionIf(t, s.stuckSignalHolds(t.Context(), supervisequeue.Signal{Todo: todo.ID, Kind: kind, Key: key}), "%s survived %s before watch reconciliation", kind, action)
 			}
 		})
 	}
@@ -489,9 +489,9 @@ func TestUserCheckSuppressesQueuedAndFreshStuck(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			signals := []superviseSignal{
-				{Todo: todo.ID, Kind: sigStuck, Key: cause},
-				{Todo: todo.ID, Kind: sigStuckEscalated, Key: "escalated@" + cause},
+			signals := []supervisequeue.Signal{
+				{Todo: todo.ID, Kind: supervisequeue.SigStuck, Key: cause},
+				{Todo: todo.ID, Kind: supervisequeue.SigStuckEscalated, Key: "escalated@" + cause},
 			}
 			setState(todobook.ReviewRework)
 			failSupervisionIf(t, !s.stuckSignalHolds(t.Context(), signals[0]), "fixture must have a live stuck incident")
@@ -514,7 +514,7 @@ func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
 	var key string
 	s.readStuckLedger(t.Context(), func(doc *stuckLedger) { key = doc.Incidents[todo.ID].Key })
 	failedAt := time.Now()
-	failure := superviseSignal{Todo: todo.ID, Kind: sigFailed, At: failedAt, Generation: failedAt}
+	failure := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, At: failedAt, Generation: failedAt}
 	if _, ok := s.digestEntry(t.Context(), failure, ""); !ok {
 		t.Fatal("current failure was hidden")
 	}
@@ -527,7 +527,7 @@ func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
 	if _, ok := s.digestEntry(t.Context(), failure, ""); ok {
 		t.Fatal("old failure survived retry")
 	}
-	failSupervisionIf(t, s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: sigStuck, Key: key}), "old stuck survived retry")
+	failSupervisionIf(t, s.stuckSignalHolds(t.Context(), supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStuck, Key: key}), "old stuck survived retry")
 }
 
 func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
@@ -570,7 +570,7 @@ func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 func r3Check(t *testing.T, mode string) {
 	s, todo, at := r3Deadline(t, mode)
 	if mode == "resume" {
-		g := superviseSignal{Todo: todo.ID, Kind: sigStuck, Key: "overdue@previous"}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStuck, Key: "overdue@previous"}
 		s.updateStuckLedger(t.Context(), func(doc *stuckLedger) bool {
 			doc.Incidents = supervisequeue.Incidents{todo.ID: {Key: g.Key, Cause: stuckOverdue, WokeAt: time.Now().Add(-time.Minute)}}
 			return true
@@ -600,7 +600,7 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	failSupervisionIf(t, q.Supervision.QuietUntil == nil || q.Supervision.QuietSince == nil, "M5")
 	c.UpdatedAt = now.Add(-3 * time.Hour)
 	for _, g := range watchSignals(q, []proto.Session{c}, now) {
-		failSupervisionIf(t, g.Kind == sigStalled, "M3 %+v", g)
+		failSupervisionIf(t, g.Kind == supervisequeue.SigStalled, "M3 %+v", g)
 	}
 	u, si := now.Add(90*time.Minute), now.Add(-30*time.Minute)
 	qt := Todo{ID: "tq", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &u, QuietSince: &si}}

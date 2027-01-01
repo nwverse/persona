@@ -120,6 +120,41 @@ class ToDecideTest {
         assertTrue(cache.unshown(SESSION, listOf("two")).isEmpty())
     }
 
+    /** A card without words, of whose asker nothing is known yet (#51926), is there and neither opens the stack nor counts as shown. */
+    @Test fun aWithheldCardNeverOpensTheStackByItself() {
+        val session = SessionKey("box", "main")
+        val shown = MemoryDecisionShownCache()
+        val state = ToDecideState()
+        val auto = ToDecideAutoShow(session, state, shown)
+        auto.onCards(listOf("w"), setOf("w"))
+        assertFalse(state.isOpen(listOf("w"), setOf("w")))
+        assertEquals(emptyList<String>(), shown.shown(session))
+        // an ordinary one opens it at itself, beside the other
+        auto.onCards(listOf("w", "a"), setOf("w"))
+        assertTrue(state.isOpen(listOf("w", "a"), setOf("w")))
+        assertEquals(1, state.selected(listOf("w", "a")))
+        assertEquals(listOf("a"), shown.shown(session))
+        // that one is answered: what is left does not stay open for it
+        assertFalse(state.isOpen(listOf("w"), setOf("w")))
+        // it turns out to belong here
+        auto.onCards(listOf("w"))
+        assertTrue(state.isOpen(listOf("w"), emptySet()))
+        assertEquals(listOf("a", "w"), shown.shown(session))
+    }
+
+    @Test fun theUserOpensAWithheldCardAndAnotherOneLaterStaysClosed() {
+        val state = ToDecideState()
+        val auto = ToDecideAutoShow(SessionKey("box", "main"), state, MemoryDecisionShownCache())
+        auto.onCards(listOf("w"), setOf("w"))
+        state.show(listOf("w"))
+        assertTrue(state.isOpen(listOf("w"), setOf("w")))
+        state.collapse(listOf("w"))
+        assertFalse(state.isOpen(listOf("w"), setOf("w")))
+        state.show(listOf("w"))
+        auto.onCards(emptyList())
+        assertFalse("opened for what is gone", state.isOpen(listOf("next"), setOf("next")))
+    }
+
     @Test fun reconciliationWithThePreAutoShowIndexDoesNotReplaceTheNewCard() {
         val cache = MemoryDecisionShownCache()
         val ids = listOf("one", "two")

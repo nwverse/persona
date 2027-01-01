@@ -58,7 +58,7 @@ func (s *Service) isSupervisorDirectiveSender(ctx context.Context, self string, 
 }
 
 // noteSupervisorDirective records the directive timestamp for a confirmed supervisor agent_send to agent mid/sid
-// and retracts that agent's pending/queued sigIdle or sigReport signals belonging to the prior/same turn. Another
+// and retracts that agent's pending/queued supervisequeue.SigIdle or supervisequeue.SigReport signals belonging to the prior/same turn. Another
 // agent of the task keeps what it said (#48903); a task's only agent stands for the whole task.
 func (s *Service) noteSupervisorDirective(ctx context.Context, self, mid, sid string, sentAt time.Time) {
 	t, ok := s.taskOf(ctx, mid, sid)

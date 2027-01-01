@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -80,7 +82,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 		rows[0].Title != "Inspect the export" || rows[0].Status != proto.StatusOffline {
 		t.Fatalf("paginated conversation = %+v", rows)
 	}
-	if fileExists(n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})) {
+	if fileExists(n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadMain, ""))) {
 		t.Fatal("listing a cold conversation synchronously projected its history")
 	}
 	if got := n.traexSessionsIn(map[string]bool{threadMain: true}, nil); len(got) != 0 {
@@ -101,7 +103,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 1 || rows[0].LastText != "The export is correct." {
 		t.Fatalf("the summary did not use the already-read transcript: %+v", rows)
 	}
-	if p := n.transcriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
+	if p := n.TranscriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
 		t.Fatalf("history materialized outside the node state: %q", p)
 	}
 	// Reading Persona's copy never creates or modifies TRAE's legacy rollouts.
@@ -167,9 +169,9 @@ func TestTraexNonPaginatedRunningTurnCompletesInPlace(t *testing.T) {
 	turn := historyTurn{thread: threadMain, id: "turn-1", ordinal: 7, status: "inProgress",
 		items: [][2]string{userItem("u1", "Inspect the export")}}
 	writeCodexHistory(t, home, []historyTurn{turn})
-	db := codexHistoryDBPath(home)
+	db := codexhistory.HistoryDBPath(home, codexNumberedDBGlob)
 	path := filepath.Join(t.TempDir(), "history.jsonl")
-	row := codexAppThread{ID: threadMain, includeRunning: true, Paginated: false}
+	row := appdb.Thread{ID: threadMain, IncludeRunning: true, Paginated: false}
 	f := transcript.NewFile(path)
 	project := func(status string) string {
 		t.Helper()

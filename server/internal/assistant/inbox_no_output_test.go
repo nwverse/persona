@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
@@ -22,8 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func inboxRetryEvent(todo, key string) superviseSignal {
-	return superviseSignal{Todo: todo, Kind: sigInbox, Key: key, Inbox: &prompts.SuperviseInbox{
+func inboxRetryEvent(todo, key string) supervisequeue.Signal {
+	return supervisequeue.Signal{Todo: todo, Kind: supervisequeue.SigInbox, Key: key, Inbox: &prompts.SuperviseInbox{
 		Item: "github:pr12", Title: "Review", Sender: "reviewer", Preview: "Please fix the interleaved batch.",
 		Count: 1, URL: linkedPRURL + "#discussion_r123",
 	}}
@@ -55,12 +57,12 @@ func inboxRetryTurn(s *Service, f *fakeHub, turn, prompt, answer string, rev int
 	s.taskTurnSettled(ctx, "box", "s1")
 }
 
-func unhandledInboxSignals(s *Service) []superviseSignal {
+func unhandledInboxSignals(s *Service) []supervisequeue.Signal {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	var out []superviseSignal
+	var out []supervisequeue.Signal
 	for _, g := range s.supervise.pending {
-		if g.Kind == sigInbox && strings.Contains(g.Detail, "unhandled") {
+		if g.Kind == supervisequeue.SigInbox && strings.Contains(g.Detail, "unhandled") {
 			out = append(out, g)
 		}
 	}
@@ -96,7 +98,7 @@ func TestInboxNoOutputRetriesOnceThenNamesUnhandledEvent(t *testing.T) {
 		t.Fatalf("want one unhandled-event signal, got %+v", signals)
 	}
 	g := signals[0]
-	if g.immediate() || g.Inbox == nil || g.Inbox.URL != linkedPRURL+"#discussion_r123" ||
+	if relay.SignalClass(g).AtOnce() || g.Inbox == nil || g.Inbox.URL != linkedPRURL+"#discussion_r123" ||
 		g.Inbox.Sender != "reviewer" || g.Inbox.ToAgent == "sent" {
 		t.Fatalf("lost source or raised urgency on the failure signal: %+v", g)
 	}
@@ -394,7 +396,7 @@ func TestInboxNoOutputEscalationDedupPersistsPerSource(t *testing.T) {
 			} {
 				// Each pass restarts the manager after ordinary deduplication expires.
 				s, _ := newQuietServiceOn(t, st)
-				e := prompts.SuperviseEntry{ID: tc.todo, Kind: sigInbox,
+				e := prompts.SuperviseEntry{ID: tc.todo, Kind: supervisequeue.SigInbox,
 					Machine: fmt.Sprintf("machine-%d", i), AgentID: fmt.Sprintf("agent-%d", i),
 					Last: fmt.Sprintf("A later task reply %d.", i)}
 				g := inboxRetryEvent(tc.todo, tc.source)
@@ -402,7 +404,7 @@ func TestInboxNoOutputEscalationDedupPersistsPerSource(t *testing.T) {
 				g.Detail = fmt.Sprintf("External event unhandled: failure detail %d.", i)
 				g.To = fmt.Sprintf("supervisor-%d", i)
 				out, _, _, err := s.reserveSupervisionDelivery(ctx, []prompts.SuperviseEntry{e},
-					[]superviseSignal{g}, now.Add(time.Duration(i)*time.Hour), delivery)
+					[]supervisequeue.Signal{g}, now.Add(time.Duration(i)*time.Hour), delivery)
 				if err != nil || len(out) != tc.want {
 					t.Errorf("pass %d (%+v): %d entries, %v; want %d", i, tc, len(out), err, tc.want)
 				}
@@ -433,10 +435,10 @@ func TestInboxNoOutputEscalationReplayAfterRestartDoesNotNotifyTwice(t *testing.
 	inboxRetryTurn(s, f, "empty-1", prompt, "", 10)
 	inboxRetryTurn(s, f, "empty-2", prompt, "", 20)
 	failure := unhandledInboxSignals(s)[0]
-	if failure.immediate() || failure.level() != supervisionTriage {
+	if relay.SignalClass(failure).AtOnce() || failure.Level() != supervisequeue.SupervisionTriage {
 		t.Fatal("an unhandled external event must retain default supervision urgency")
 	}
-	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{failure}, "", now.Add(-2*time.Hour), time.Time{}) {
+	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{failure}, "", now.Add(-2*time.Hour), time.Time{}) {
 		t.Fatal("first escalation was not delivered")
 	}
 	if got := f.notices(); len(got) != 1 || !strings.Contains(got[0], failure.Inbox.URL) ||
@@ -444,8 +446,8 @@ func TestInboxNoOutputEscalationReplayAfterRestartDoesNotNotifyTwice(t *testing.
 		t.Fatalf("first escalation lost its source: %q", got)
 	}
 	ordinary := inboxRetryEvent(todo.ID, "ordinary-message")
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[ordinary.id()] = ordinary })
-	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{ordinary}, "", now.Add(-time.Hour), time.Time{}) {
+	keepPending(s, ordinary)
+	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{ordinary}, "", now.Add(-time.Hour), time.Time{}) {
 		t.Fatal("ordinary Inbox delivery was blocked")
 	}
 
@@ -499,12 +501,12 @@ func TestInboxNoOutputEscalationFailedDispatchDoesNotConsumeNotice(t *testing.T)
 	var queueDown atomic.Bool
 	base := todoTestDB(t)
 	st := &storeOver{Store: base, setting: func(ctx context.Context, key string, value any) (bool, error) {
-		if key == relayKey && queueDown.Load() {
+		if key == relayStateKey && queueDown.Load() {
 			return false, errors.New("synthetic queue admission failure")
 		}
 		return base.Setting(ctx, key, value)
 	}, putSetting: func(ctx context.Context, key string, value any) error {
-		if key == relayKey && queueDown.Load() {
+		if key == relayStateKey && queueDown.Load() {
 			return errors.New("synthetic queue admission failure")
 		}
 		return base.PutSetting(ctx, key, value)
@@ -521,14 +523,14 @@ func TestInboxNoOutputEscalationFailedDispatchDoesNotConsumeNotice(t *testing.T)
 	f.mu.Lock()
 	f.failAssistant = errors.New("synthetic supervisor dispatch failure")
 	f.mu.Unlock()
-	if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{failure}, "", now, time.Time{}) {
+	if s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{failure}, "", now, time.Time{}) {
 		t.Fatal("failed dispatch and queue admission consumed the escalation")
 	}
 	queueDown.Store(false)
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()
-	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{failure}, "", now.Add(time.Hour), time.Time{}) ||
+	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{failure}, "", now.Add(time.Hour), time.Time{}) ||
 		len(f.notices()) != 1 {
 		t.Fatalf("the failed escalation could not be delivered later: %q", f.notices())
 	}
@@ -537,7 +539,7 @@ func TestInboxNoOutputEscalationFailedDispatchDoesNotConsumeNotice(t *testing.T)
 		t.Fatal("failed event disappeared before acknowledgment")
 	}
 	s.supervise.dedup = nil
-	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{failure}, now.Add(2*time.Hour))
+	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{failure}, now.Add(2*time.Hour))
 	if err != nil || len(out) != 0 {
 		t.Fatalf("accepted retry of the supervisor notice was not durable: %d, %v", len(out), err)
 	}
@@ -556,19 +558,19 @@ func TestInboxNoOutputEscalationRechecksSourceInsteadOfQueuingStaleNotice(t *tes
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server",
 		Assistant: true, Status: proto.StatusWorking})
 	ordinary := inboxRetryEvent(todo.ID, "ordinary-message")
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[ordinary.id()] = ordinary })
-	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{ordinary}, "", time.Now(), time.Time{}) ||
-		s.queuedFor("conv1") != 1 {
+	keepPending(s, ordinary)
+	if !s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{ordinary}, "", time.Now(), time.Time{}) ||
+		s.relays.QueueCount("conv1") != 1 {
 		t.Fatal("ordinary Inbox notice did not queue behind the supervisor's turn")
 	}
-	if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{failure}, "", time.Now(), time.Time{}) ||
-		s.queuedFor("conv1") != 1 {
+	if s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{failure}, "", time.Now(), time.Time{}) ||
+		s.relays.QueueCount("conv1") != 1 {
 		t.Fatal("an unhandled source was consumed by a rendered queue instead of awaiting revalidation")
 	}
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", idle)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the ordinary notice to drain", func() bool { return s.queuedFor("conv1") == 0 })
+	waitFor(t, "the ordinary notice to drain", func() bool { return s.relays.QueueCount("conv1") == 0 })
 	restarted, again := newQuietServiceOn(t, st)
 	turnInboxSignalsOn(t, restarted)
 	restarted.superviseTimes.gather = time.Hour
@@ -591,7 +593,7 @@ func TestInboxNoOutputEscalationRechecksSourceInsteadOfQueuingStaleNotice(t *tes
 		delivered = restarted.deliverDigest(ctx, restarted.settings(ctx), "conv1", recovered, "", time.Now(), time.Time{})
 	}
 	if !delivered || len(again.notices()) != 1 {
-		t.Fatalf("a supervisor becoming available after restart did not deliver exactly one source-bearing notice: recovered=%d delivered=%v notices=%d queued=%d", len(recovered), delivered, len(again.notices()), restarted.queuedFor("conv1"))
+		t.Fatalf("a supervisor becoming available after restart did not deliver exactly one source-bearing notice: recovered=%d delivered=%v notices=%d queued=%d", len(recovered), delivered, len(again.notices()), restarted.relays.QueueCount("conv1"))
 	}
 }
 
@@ -600,8 +602,8 @@ func TestInboxNoOutputEscalationDedupPrunesClosedTasks(t *testing.T) {
 	ctx, now := context.Background(), time.Now()
 	failure := inboxRetryEvent("todo_closed", "review-1")
 	failure.Inbox.ToAgent = "unhandled"
-	e := prompts.SuperviseEntry{ID: failure.Todo, Kind: sigInbox}
-	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{failure}, now); err != nil || len(out) != 1 {
+	e := prompts.SuperviseEntry{ID: failure.Todo, Kind: supervisequeue.SigInbox}
+	if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{failure}, now); err != nil || len(out) != 1 {
 		t.Fatalf("initial escalation reservation = %d, %v", len(out), err)
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -741,7 +743,7 @@ func TestInboxNoOutputUnconfirmedNoticeSurvivesAnOwnerWait(t *testing.T) {
 	})
 	s.recoverTaskInboxEvents(ctx)
 	pending := unhandledInboxSignals(s)
-	if len(pending) != 1 || pending[0].immediate() {
+	if len(pending) != 1 || relay.SignalClass(pending[0]).AtOnce() {
 		t.Fatalf("the expired unconfirmed send lost its default-urgency source: %+v", pending)
 	}
 	failure := pending[0]
@@ -1086,22 +1088,22 @@ func TestInboxNoOutputFailureStaysSeparateFromOrdinaryInboxThroughRecovery(t *te
 	ordinary := inboxRetryEvent(todo.ID, "ordinary-message")
 	ordinary.Inbox.URL, ordinary.Inbox.Sender = linkedPRURL+"#issuecomment_456", "another-sender"
 	s.signal(ordinary)
-	for _, merged := range [][]superviseSignal{
-		mergeSignals([]superviseSignal{failure}, []superviseSignal{ordinary}),
-		mergeSignals([]superviseSignal{ordinary}, []superviseSignal{failure}),
+	for _, merged := range [][]supervisequeue.Signal{
+		supervisequeue.MergeSignals([]supervisequeue.Signal{failure}, []supervisequeue.Signal{ordinary}),
+		supervisequeue.MergeSignals([]supervisequeue.Signal{ordinary}, []supervisequeue.Signal{failure}),
 	} {
-		if len(merged) != 2 || merged[0].id() == merged[1].id() {
+		if len(merged) != 2 || merged[0].ID() == merged[1].ID() {
 			t.Fatalf("queued signal merge folded the unhandled event into ordinary Inbox: %+v", merged)
 		}
 	}
-	s.restoreDigest([]superviseSignal{failure, ordinary}, time.Now(), time.Time{})
+	s.restoreDigest([]supervisequeue.Signal{failure, ordinary}, time.Now(), time.Time{})
 	s.supervise.mu.Lock()
-	delete(s.supervise.pending, failure.id()) // lose the undelivered failure across recovery
-	s.supervise.sent[ordinary.id()] = failure.Key
+	delete(s.supervise.pending, failure.ID()) // lose the undelivered failure across recovery
+	s.supervise.sent[ordinary.ID()] = failure.Key
 	s.supervise.mu.Unlock()
 	s.tasks.turns = reloadTestTurnsLedger(s)
 	s.superviseWatch(ctx, time.Now())
-	if got := unhandledInboxSignals(s); len(got) != 1 || got[0].id() == ordinary.id() ||
+	if got := unhandledInboxSignals(s); len(got) != 1 || got[0].ID() == ordinary.ID() ||
 		got[0].Inbox.URL != failure.Inbox.URL || got[0].Inbox.Sender != failure.Inbox.Sender {
 		t.Fatalf("ordinary sent state suppressed or replaced recovered failure: %+v", got)
 	}
@@ -1144,7 +1146,7 @@ func TestInboxFirstSendFailureKeepsRetriedRecord(t *testing.T) {
 		t.Fatalf("the late first-send error deleted the retried record: %+v", e)
 	}
 	for _, p := range storedSupervisePending(t, s) {
-		if p.Kind == sigInbox && p.Key == g.Key {
+		if p.Kind == supervisequeue.SigInbox && p.Key == g.Key {
 			return
 		}
 	}

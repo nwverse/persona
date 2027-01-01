@@ -639,11 +639,11 @@ func TestParkWakesTagTheirReview(t *testing.T) {
 // The ParkWake marker survives digest merging (a wake coalesced with a sibling keeps its new-round identity) and the
 // durable relay and outbox JSON; a row an older hub wrote has none (rolling upgrade).
 func TestParkWakeMarkerSurvivesMergeAndJSON(t *testing.T) {
-	marked := superviseSignal{Todo: "todo_watch", Kind: supervisequeue.SigReview, Key: "review@old", ParkWake: true}
-	if got := mergeTwoSignals(marked, superviseSignal{Todo: "todo_watch", Kind: supervisequeue.SigReview, Key: "review@new"}); !got.ParkWake {
+	marked := supervisequeue.Signal{Todo: "todo_watch", Kind: supervisequeue.SigReview, Key: "review@old", ParkWake: true}
+	if got := supervisequeue.MergeTwoSignals(marked, supervisequeue.Signal{Todo: "todo_watch", Kind: supervisequeue.SigReview, Key: "review@new"}); !got.ParkWake {
 		t.Fatal("merge dropped the ParkWake marker")
 	}
-	var got, legacy superviseSignal
+	var got, legacy supervisequeue.Signal
 	if raw, err := json.Marshal(marked); err != nil || json.Unmarshal(raw, &got) != nil || !got.ParkWake {
 		t.Fatalf("park wake round trip: %s -> %+v, %v", raw, got, err)
 	}

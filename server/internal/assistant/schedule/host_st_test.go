@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -147,9 +146,9 @@ func (f *hubST) appCall(_ context.Context, app, method string, _ any) (any, erro
 }
 
 // hostST is the schedule's Host as the root's Service answered it on hub f for these tests: hostL4 with the
-// route-only answers (tagsTestHost) and the owner's requests (briefingOwnerHost), and the settings the test saved.
+// route-only answers (tagsTestHost) and the settings the test saved.
 type hostST struct {
-	*briefingOwnerHost
+	*tagsTestHost
 	f        *hubST
 	settings settingsST
 }
@@ -166,7 +165,9 @@ func newServiceOnST(t testing.TB, f *hubST, st platform.Store) *Component {
 	l4.models = models.New(mh)
 	// As the root's withSettings (fake_test.go): the fake hub's launchers are each taken as opted in.
 	l4.models.AllowAllDiscovered(true)
-	c.host = &hostST{briefingOwnerHost: &briefingOwnerHost{&tagsTestHost{l4}}, f: f}
+	hst := &hostST{tagsTestHost: &tagsTestHost{l4}, f: f}
+	c.host = hst
+	c.inventory = hst.skillInventory
 	c.ScheduleRoutes()
 	return c
 }
@@ -245,7 +246,7 @@ func (h *hostST) SettingsMachineID(ctx context.Context) string { return h.effect
 // SelfSpace is the root's selfSpace for a call that names no conversation: no space, known. None of these tests calls
 // from a conversation, whose space the root reads off its session, and panics here.
 func (h *hostST) SelfSpace(_ context.Context, self string) (string, bool) {
-	if self != "" {
+	if self != "" && self != "main" {
 		panic("hostST: no answer for the space of " + self + " (the root's selfSpace)")
 	}
 	return "", true
@@ -253,7 +254,7 @@ func (h *hostST) SelfSpace(_ context.Context, self string) (string, bool) {
 
 // ValidateScheduleTodo is the root's validateScheduleTodo (schedule_todo_evidence.go) for a call that names no to-do,
 // which it accepts. None of these tests names one: that needs the to-do book (#19908), and panics here.
-func (h *hostST) ValidateScheduleTodo(_ context.Context, _ string, id *string) error {
+func (h *hostST) ValidateScheduleTodo(_ context.Context, _, _ string, id *string) error {
 	if id == nil || strings.TrimSpace(*id) == "" {
 		return nil
 	}
@@ -266,20 +267,14 @@ func (h *hostST) SkillOwner() string { return assistantwire.AssistantID }
 
 func (h *hostST) SignalScheduledTodoSaveFailed(Task, ScheduleRun, string) {}
 
-// SkillCatalogFor is the root's skillCatalogFor: its tool inventory's SkillCatalog (tooltelemetry), over the
-// Service's machines and calls, and the assistant's directory on a machine (assistantCwd), which is none on a machine
-// that has not reported its home, as none of the hub's here has. What else the root gives the inventory (guests, the
-// profile, a send's model, the request's language, pinned skills, the write boundary) it reads only for a
-// conversation's own catalog or for its other routes, which no test here reaches: nil, so one that does panics.
-func (h *hostST) SkillCatalogFor(ctx context.Context, machine, sid string, params map[string]any) (assistantskills.Catalog, error) {
+func (h *hostST) skillInventory() tooltelemetry.Inventory {
 	assistantCwd := func(d assistantwire.Device) string {
 		if d.Home != "" {
 			panic("hostST: no answer for the assistant's directory on " + d.ID + " (the root's assistantCwd)")
 		}
 		return ""
 	}
-	inv := tooltelemetry.NewInventory(h.Device, h.Session, assistantCwd, nil, h.Call, nil, nil, nil, nil, h.SkillOwner, nil)
-	return inv.SkillCatalog(ctx, machine, sid, params)
+	return tooltelemetry.NewInventory(h.Device, h.Session, assistantCwd, nil, h.Call, nil, nil, nil, nil, h.SkillOwner, nil)
 }
 
 // modelsHostST is the models component's Host as the root's Service answered it (kernel/assembly/models.go's modelsHost) for
