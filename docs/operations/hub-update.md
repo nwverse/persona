@@ -441,8 +441,7 @@ can still overlap the restart. This path does not guarantee interruption-free se
 Link/connector node updates retain their own idle and commit checks; direct SSH deployment instead
 replaces the program and restarts the node, so it can interrupt work. See [node-update.md](node-update.md).
 
-The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
-then runs tagged `go build`. Package targets include the Hub's platform and the last known
+The compile gate runs `npm ci`, then runs the Web type check and Pake/Vite build with bounded parallelism, followed by the sub-app builds. It generates runtime packages while dependency installation and Web compilation run, then builds tagged `go build` targets with at most two program/platform workers; compression overlaps the next build. Every build stage and target writes an elapsed-time line to `build.log`. Package targets include the Hub's platform and the last known
 OS and architecture of registered computers and independent assistants across all owners.
 The Hub uses the last handshake for an offline assistant, even if no computer shares its platform.
 Machines on the same platform share `personad` and `persona-node` builds. The Hub builds
