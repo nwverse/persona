@@ -235,17 +235,17 @@ type Component struct {
 	stopping      *atomic.Bool
 	skillOwnerID  string
 	// Test-only overrides (nil / zero in production).
-	nextFanoutSlot   func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
-	lastTurnFn       func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
-	userOpenedFn     func(ctx context.Context, id string) bool
-	taskOriginFn     func(ctx context.Context, t Task) bool
-	sendUnknownFn    func(error) bool
-	keepNoticeFn     func(to, src, title, text string) (int, bool)
-	handedOverFn     func(string) bool
-	humanSentHasFn   func(session, id, text string, picture bool, line string) bool
-	humanSentFirstFn func(session, text, line string) bool
-	isGuestFn        func(ctx context.Context, machine, session string) bool
-	storeInstalledFn func() bool
+	nextFanoutSlot           func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
+	lastTurnFn               func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
+	userOpenedFn             func(ctx context.Context, id string) bool
+	taskOriginFn             func(ctx context.Context, t Task) bool
+	sendUnknownFn            func(error) bool
+	keepNoticeFn             func(to, src, title, text string) (int, bool)
+	handedOverFn             func(string) bool
+	humanSentHasFn           func(session, id, text string, picture bool, line string) bool
+	humanSentFirstFn         func(session, text, line string) bool
+	isGuestFn                func(ctx context.Context, machine, session string) bool
+	validateTaskSelectionsFn func(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog

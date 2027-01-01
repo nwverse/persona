@@ -237,9 +237,6 @@ func (c *Component) isGuest(ctx context.Context, machine, session string) bool {
 }
 
 func (c *Component) storeInstalled() bool {
-	if c.storeInstalledFn != nil {
-		return c.storeInstalledFn()
-	}
 	if c.storeFn != nil {
 		return c.storeFn.Load() != nil
 	}
@@ -265,6 +262,9 @@ func (c *Component) skillCatalogFor(ctx context.Context, machine, sid string, pa
 }
 
 func (c *Component) validateTaskSelections(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error {
+	if c.validateTaskSelectionsFn != nil {
+		return c.validateTaskSelectionsFn(ctx, machine, sid, params, promptSelections)
+	}
 	if c.inventory == nil {
 		return nil
 	}
