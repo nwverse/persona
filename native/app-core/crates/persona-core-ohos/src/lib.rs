@@ -108,6 +108,14 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_triage(input: String) -> Result<String> {
+        let snapshot =
+            serde_json::from_str(&input).map_err(|_| napi_ohos::Error::from_reason("triage: invalid input"))?;
+        let projection = persona_core::triage::project(&snapshot).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_session_search(input: String) -> Result<String> {
         let snapshot = serde_json::from_str(&input)
             .map_err(|_| napi_ohos::Error::from_reason("session_search: invalid snapshot"))?;

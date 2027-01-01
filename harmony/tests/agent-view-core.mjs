@@ -17,6 +17,10 @@ export function hostEntries(input) {
   return project(12, 'entries', input);
 }
 
+export function hostTriage(input) {
+  return project(12, 'triage', input);
+}
+
 export function hostSessionSearch(input) {
   return project(12, 'session_search', input);
 }
