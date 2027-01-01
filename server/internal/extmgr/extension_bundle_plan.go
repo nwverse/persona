@@ -21,12 +21,14 @@ import (
 type bundleRequirement struct {
 	version, spec, prefer string
 	depth                 int
+	member                bool // a pack lists it, rather than an extension depending on it
 }
 type bundleChoice struct {
 	manifest  *extension.Manifest
 	installed bool
 	market    extension.MarketRecord
 	entry     *extension.MarketEntry
+	cantRun   error // beside an error: a version in range exists, but this manager can't run it
 }
 
 const bundlePlanningRounds = 128
@@ -72,16 +74,35 @@ func bundleMarketSpec(requirements []bundleRequirement) (string, error) {
 	return spec, nil
 }
 
-func (h *Manager) chooseBundle(ctx context.Context, root *extension.Manifest, market string) (map[string]bundleChoice, []string) {
+// emptyPacks are the packs in choices that bring nothing: each member is in skipped or is such a pack itself.
+func emptyPacks(choices map[string]bundleChoice, skipped map[string]error) map[string]bool {
+	empty := map[string]bool{}
+	for found := true; found; {
+		found = false
+		for id, choice := range choices {
+			if empty[id] || !choice.manifest.IsPack() || slices.ContainsFunc(choice.manifest.ExtensionPack, func(m extension.PackMember) bool {
+				return skipped[m.ID] == nil && !empty[m.ID]
+			}) {
+				continue
+			}
+			empty[id], found = true, true
+		}
+	}
+	return empty
+}
+
+// chooseBundle picks what installs with root and says what is unresolved. skipped are the pack members left out because
+// this manager can't run them, with the reason (#52245). Only a member that is not installed and that no extension
+// depends on can be left out; any other is unresolved, and so is everything skipped when root would bring nothing.
+func (h *Manager) chooseBundle(ctx context.Context, root *extension.Manifest, market string) (_ map[string]bundleChoice, failures []string, skipped map[string]error) {
 	installed := map[string]*extension.Extension{}
 	for _, p := range h.extensions.reg.DependencyOrder() {
 		installed[p.Record.ID] = p
 	}
 	choices := map[string]bundleChoice{root.ID: {manifest: root}}
-	var failures []string
 	for round := 0; round < bundlePlanningRounds; round++ {
 		if err := ctx.Err(); err != nil {
-			return choices, []string{err.Error()}
+			return choices, []string{err.Error()}, nil
 		}
 		requirements := map[string][]bundleRequirement{}
 		visited := map[string]int{}
@@ -105,20 +126,27 @@ func (h *Manager) chooseBundle(ctx context.Context, root *extension.Manifest, ma
 			} else if choice.installed {
 				prefer = extension.FromMarket(installed[id].Record.Origin)
 			}
-			add := func(child, version, spec string) {
-				requirements[child] = append(requirements[child], bundleRequirement{version, spec, prefer, depth + 1})
+			add := func(child, version, spec string, member bool) {
+				requirements[child] = append(requirements[child], bundleRequirement{version, spec, prefer, depth + 1, member})
 				walk(child, depth+1)
 			}
 			for _, dep := range choice.manifest.Depends {
-				add(dep.ID, dep.Version, "")
+				add(dep.ID, dep.Version, "", false)
 			}
 			for _, member := range choice.manifest.ExtensionPack {
-				add(member.ID, member.Version, member.Market)
+				add(member.ID, member.Version, member.Market, true)
 			}
 		}
 		walk(root.ID, 0)
 		next := map[string]bundleChoice{root.ID: {manifest: root}}
-		failures = nil
+		failures, skipped = nil, map[string]error{}
+		leaveOut := func(id string, why error) {
+			if installed[id] != nil || slices.ContainsFunc(requirements[id], func(req bundleRequirement) bool { return !req.member }) {
+				failures = append(failures, h.bundleUnresolved(ctx, id, why))
+			} else {
+				skipped[id] = why
+			}
+		}
 		for _, id := range slices.Sorted(maps.Keys(requirements)) {
 			reqs := requirements[id]
 			if _, err := bundleMarketSpec(reqs); err != nil {
@@ -152,6 +180,10 @@ func (h *Manager) chooseBundle(ctx context.Context, root *extension.Manifest, ma
 				continue
 			}
 			choice, err := h.findBundleChoice(id, reqs, market)
+			if choice.cantRun != nil {
+				leaveOut(id, choice.cantRun)
+				continue
+			}
 			if err != nil {
 				failures = append(failures, h.bundleUnresolved(ctx, id, err))
 				continue
@@ -159,11 +191,24 @@ func (h *Manager) chooseBundle(ctx context.Context, root *extension.Manifest, ma
 			next[id] = choice
 		}
 		if choiceSignature(next) == choiceSignature(choices) {
-			return next, failures
+			empty := emptyPacks(next, skipped)
+			for _, id := range slices.Sorted(maps.Keys(empty)) {
+				if id != root.ID && !next[id].installed {
+					delete(next, id)
+					leaveOut(id, i18n.Err("hub-extension_model.empty_pack"))
+				}
+			}
+			if empty[root.ID] {
+				for _, id := range slices.Sorted(maps.Keys(skipped)) {
+					failures = append(failures, h.bundleUnresolved(ctx, id, skipped[id]))
+				}
+				skipped = nil
+			}
+			return next, failures, skipped
 		}
 		choices = next
 	}
-	return choices, append(failures, i18n.T(h.contextLang(ctx), "hub-extension_model.unstable_plan"))
+	return choices, append(failures, i18n.T(h.contextLang(ctx), "hub-extension_model.unstable_plan")), nil
 }
 
 func (h *Manager) findBundleChoice(id string, requirements []bundleRequirement, rootMarket string) (bundleChoice, error) {
@@ -211,14 +256,11 @@ func (h *Manager) findBundleChoice(id string, requirements []bundleRequirement, 
 		}
 		return bundleChoice{}, i18n.Err("hub-extension_model.not_in_markets")
 	}
-	var last error
+	var last, cantRun error
 	for _, mid := range order {
 		rec, entry, err := h.marketEntry(mid, id)
 		if err == nil {
 			err = entry.EngineProblem(h.build.Number)
-		}
-		if err == nil {
-			err = h.cantRunHere(entry.Parsed)
 		}
 		if err != nil {
 			last = err
@@ -228,18 +270,23 @@ func (h *Manager) findBundleChoice(id string, requirements []bundleRequirement, 
 		for _, req := range requirements {
 			allowed = allowed && (extension.Dependency{ID: id, Version: req.version}).Allows(entry.Parsed.Version)
 		}
-		if allowed {
-			return bundleChoice{manifest: entry.Parsed, market: rec, entry: entry}, nil
+		if !allowed {
+			continue
 		}
+		if err := h.cantRunHere(entry.Parsed); err != nil {
+			last, cantRun = err, err
+			continue
+		}
+		return bundleChoice{manifest: entry.Parsed, market: rec, entry: entry}, nil
 	}
-	return bundleChoice{}, errors.Join(i18n.Err("hub-extension_model.all_version_constraints", i18n.Args{"ranges": strings.Join(ranges, " / ")}), last)
+	return bundleChoice{cantRun: cantRun}, errors.Join(i18n.Err("hub-extension_model.all_version_constraints", i18n.Args{"ranges": strings.Join(ranges, " / ")}), last)
 }
 
 func (h *Manager) extensionPlanCandidates(ctx context.Context, root *extension.Manifest, market string) []*extension.Manifest {
 	if h.marketStore() == nil {
 		return nil
 	}
-	choices, unresolved := h.chooseBundle(ctx, root, market)
+	choices, unresolved, _ := h.chooseBundle(ctx, root, market)
 	if len(unresolved) > 0 {
 		return nil
 	}
@@ -329,17 +376,19 @@ type bundlePlan struct {
 	choices    map[string]bundleChoice
 	candidates []*extension.Manifest // what goes in, the package itself included
 	unresolved []string
+	skipped    map[string]error // pack members this manager can't run
 	graphErr   error
 }
 
-// alone reports whether the package goes in by itself: its preview will have no bundle and nothing unresolved.
+// alone reports whether the package goes in by itself: its preview will have no bundle, nothing unresolved and no member
+// left out.
 func (plan bundlePlan) alone() bool {
-	return len(plan.candidates) == 1 && len(plan.unresolved) == 0 && plan.graphErr == nil
+	return len(plan.candidates) == 1 && len(plan.unresolved) == 0 && len(plan.skipped) == 0 && plan.graphErr == nil
 }
 
 func (h *Manager) planBundle(ctx context.Context, root *extension.Manifest, market string) bundlePlan {
 	var plan bundlePlan
-	plan.choices, plan.unresolved = h.chooseBundle(ctx, root, market)
+	plan.choices, plan.unresolved, plan.skipped = h.chooseBundle(ctx, root, market)
 	for _, id := range slices.Sorted(maps.Keys(plan.choices)) {
 		if choice := plan.choices[id]; !choice.installed {
 			plan.candidates = append(plan.candidates, choice.manifest)
@@ -354,6 +403,11 @@ func (h *Manager) stageBundle(ctx context.Context, pv *extension.Preview, market
 	plan := h.planBundle(ctx, pv.Manifest, market)
 	choices, candidates, graphErr := plan.choices, plan.candidates, plan.graphErr
 	pv.Unresolved = append(pv.Unresolved, plan.unresolved...)
+	l := h.contextLang(ctx)
+	for _, id := range slices.Sorted(maps.Keys(plan.skipped)) {
+		pv.SkippedMembers = append(pv.SkippedMembers, id)
+		pv.Warnings = append(pv.Warnings, i18n.T(l, "hub-extension_model.skipped_member", i18n.Args{"id": id, "why": i18n.Localize(plan.skipped[id], l)}))
+	}
 	if graphErr != nil {
 		pv.Unresolved = append(pv.Unresolved, graphErr.Error())
 	}

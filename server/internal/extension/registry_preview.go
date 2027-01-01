@@ -52,6 +52,9 @@ type Preview struct {
 	Bundle  []*Preview        `json:"bundle,omitempty"`
 	// Unresolved are the dependencies or members no registered market has (it does not install while one is missing).
 	Unresolved []string `json:"unresolved,omitempty"`
+	// SkippedMembers are the pack members, not installed, left out because this hub can't run them, sorted; Warnings
+	// tells the user why, and the commit accepts only these, and only while not installed, as missing (#52245).
+	SkippedMembers []string `json:"-"`
 
 	// In-memory consent inputs. They never go to clients or installation records.
 	HandoffSettings map[string]uint64 `json:"-"`

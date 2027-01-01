@@ -501,8 +501,8 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	}
 	bundleConsent := false
 	if len(m.Depends) > 0 || len(m.ExtensionPack) > 0 {
-		choices, unresolved := u.h.chooseBundle(context.Background(), m, mid)
-		bundleConsent = len(unresolved) > 0
+		choices, unresolved, skipped := u.h.chooseBundle(context.Background(), m, mid)
+		bundleConsent = len(unresolved) > 0 || len(skipped) > 0 // the owner sees which members are left out
 		for child, choice := range choices {
 			if child != id && !choice.installed {
 				bundleConsent = true

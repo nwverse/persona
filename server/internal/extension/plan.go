@@ -779,7 +779,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			}
 			deps := slices.Clone(p.Full.Depends)
 			for _, member := range p.Full.ExtensionPack {
-				deps = append(deps, Dependency{ID: member.ID, Version: member.Version})
+				if combined[member.ID] != nil || !slices.Contains(main.SkippedMembers, member.ID) {
+					deps = append(deps, Dependency{ID: member.ID, Version: member.Version})
+				}
 			}
 			for _, dep := range deps {
 				child := combined[dep.ID]

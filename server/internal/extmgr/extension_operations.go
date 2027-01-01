@@ -122,6 +122,8 @@ type extOp struct {
 	// the consent goes on by itself when nothing it asks for changed.
 	consented       string
 	consentedBundle map[string]string
+	// consentedSkipped are the pack members that preview said would be left out (#52245).
+	consentedSkipped []string
 	// claimed is the preview one install took this operation over with (claimOpOfPreview).
 	claimed string
 	// bundlePreviewIDs are the staged bundle member preview IDs owned by this operation while it
