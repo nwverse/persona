@@ -239,7 +239,7 @@
     "region": "global",
     "kind": "api",
     "api": "responses",
-    "base_url": "https://api.x.ai",
+    "base_url": "https://api.x.ai/v1",
     "auth": "bearer",
     "model": "grok-4.7",
     "models": [

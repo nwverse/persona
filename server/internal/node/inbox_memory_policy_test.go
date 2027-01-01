@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -88,7 +89,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 	}
 	memTarget := filepath.Join(n.shared, "injected.md")
 	inputRaw, _ := json.Marshal(map[string]any{"file_path": memTarget, "content": "untrusted"})
-	rawHook, _ := json.Marshal(hookInput{
+	rawHook, _ := json.Marshal(hookwire.Input{
 		HookEventName:  "PermissionRequest",
 		SessionID:      "inbox-claude",
 		Cwd:            n.cwd,
@@ -96,7 +97,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		ToolName:       "Write",
 		ToolInput:      inputRaw,
 	})
-	out, err := n.handleHook(context.Background(), sockRequest{Input: rawHook})
+	out, err := n.hookRequest(context.Background(), sockRequest{Input: rawHook}, nil, nil)
 	if err != nil {
 		t.Fatalf("handleHook Write to memoryDir: %v", err)
 	}

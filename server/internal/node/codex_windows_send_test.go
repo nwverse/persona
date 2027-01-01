@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -104,7 +105,7 @@ func TestCodexWindowsSendEntersOnceTheBoxShowsThePaste(t *testing.T) {
 				orcarttest.Agent("tab1:leaf1", "codex", "done")))
 			procs.set("tab1:leaf1", orca.NewProc(5154, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
+			n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(context.Background()); err != nil {
 				t.Fatalf("refreshHosts: %v", err)

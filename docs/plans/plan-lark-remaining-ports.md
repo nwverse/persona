@@ -79,7 +79,7 @@ moved to the module through the assistant's `Service`; they stay until a later p
 | `internal/lark` | `config.go` 75 (+15 test) | `hub.json`'s `lark` block (classified `lark`, `schema/module-classification.txt:261`) | Unchanged |
 | `internal/modules/all` | `lark.go` 48 (+126 test) | The composition root's provider wiring | Unchanged, one line per new port |
 | `internal/extmgr` | `lark_avatars.go`, `lark_avatar_pages.go`, `lark_image.go`, `lark_reply.go`, `larkcli_profile.go`, `inbox_lark_default.go`: 1,097 src, 2,505 test | The extension manager's side of the Lark extension: avatar and image reads, the reply observation, the lark-cli profile recovery, the Inbox default account | **Not examined in depth.** They serve an extension through generic extension points, not the assistant; a separate plan, outside this series |
-| `internal/node` | `larkgate*.go`, `larkcligate.go`: 12 files, 5,349 src, 2,995 test | The node's write gate for gated commands and lark-cli in the assistant's Bash (`node/hooks.go:570`) | **Not examined in depth.** It is the assistant's command gate, with Lark rules; its home is a node-side question (`node_programs` slot, not served yet), a separate plan |
+| `internal/node` | `larkgate*.go`, `larkcligate.go`: 12 files, 5,349 src, 2,995 test | The node's write gate for gated commands and lark-cli in the assistant's Bash (`node/hooks/bash.go`) | **Not examined in depth.** It is the assistant's command gate, with Lark rules; its home is a node-side question (`node_programs` slot, not served yet), a separate plan |
 | `hub` | `hub` test files 2 (69 lines) | | No source |
 
 ## 2. Seams that exist today

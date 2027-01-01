@@ -121,7 +121,7 @@ func (n *Node) rewinds() nodeassistant.Rewinds {
 }
 
 func (n *Node) RewindActivity(p *nodeassistant.Process) bool {
-	return n.hasRunningSubagent(p.ID()) || n.hookFlights.active(p.ID())
+	return n.hasRunningSubagent(p.ID()) || n.flow.InFlight(p.ID())
 }
 
 func (n *Node) FreshClaudeVersion(ctx context.Context) string {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -89,7 +90,7 @@ func fakeAgent(t *testing.T) *atomic.Bool {
 
 // runHookAsync runs a hook in the background; its result arrives on the channel. The test waits for it before its
 // cleanups put the package variables back.
-func runHookAsync(t *testing.T, n *Node, in hookInput) <-chan any {
+func runHookAsync(t *testing.T, n *Node, in hookwire.Input) <-chan any {
 	t.Helper()
 	raw, _ := json.Marshal(in)
 	done := make(chan any, 1)
@@ -97,7 +98,7 @@ func runHookAsync(t *testing.T, n *Node, in hookInput) <-chan any {
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		defer close(finished)
-		out, _ := n.handleHook(ctx, sockRequest{Kind: "hook", Input: raw, Attempt: "a1", AgentPID: 4242, AgentStart: "linux:7"})
+		out, _ := n.hookRequest(ctx, sockRequest{Kind: "hook", Input: raw, Attempt: "a1", AgentPID: 4242, AgentStart: "linux:7"}, nil, nil)
 		done <- out
 	}()
 	t.Cleanup(func() { cancel(); <-finished })
@@ -107,11 +108,11 @@ func runHookAsync(t *testing.T, n *Node, in hookInput) <-chan any {
 // A claude killed while its hook waits on the phone leaves the hook running (Claude Code starts hooks in their own
 // process group): the node sees the claude gone and withdraws the card instead of holding it until nodeclient.HookTimeout (#4344).
 func TestHookCardEndsWithItsClaude(t *testing.T) {
-	question := hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion",
+	question := hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion",
 		ToolInput: hookFixturePayload(map[string]any{"questions": []any{map[string]any{"question": "Which?", "header": "Pick",
 			"options": []any{map[string]any{"label": "A"}, map[string]any{"label": "B"}}}}})}
-	permission := hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "Bash", ToolInput: hookFixturePayload(map[string]string{"command": "make deploy"})}
-	for name, in := range map[string]hookInput{"question": question, "permission": permission} {
+	permission := hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "Bash", ToolInput: hookFixturePayload(map[string]string{"command": "make deploy"})}
+	for name, in := range map[string]hookwire.Input{"question": question, "permission": permission} {
 		t.Run(name, func(t *testing.T) {
 			dead := fakeAgent(t)
 			n := codexTestNode(t)
@@ -153,7 +154,7 @@ func watchFor(t *testing.T, req sockRequest, gone func(int, string) bool) bool {
 	oldGone, oldWatch := agentGone, agentWatch
 	agentGone, agentWatch = gone, 5*time.Millisecond
 	defer func() { agentGone, agentWatch = oldGone, oldWatch }()
-	ctx, stop := codexTestNode(t).watchAgent(context.Background(), req)
+	ctx, stop := hooks.WatchAgent(context.Background(), req.AgentPID, req.AgentStart, agentWatch, agentGone)
 	time.Sleep(30 * agentWatch)
 	ended := ctx.Err() != nil // before stop, which ends ctx itself
 	stop()

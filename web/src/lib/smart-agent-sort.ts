@@ -11,6 +11,7 @@ import type { HerdrMachine, HerdrSpace } from "./herdr-tree";
 import type { RepoMachine, RepoWorktree } from "./agent-repos-core";
 import type { TreeAgent } from "./todo-tree";
 import { byWorkspacePin } from "./workspace-catalog";
+import { notifySmartFocusRevision } from "./sidebar-lazy-helpers";
 import { byTime, timeMs } from "./times";
 import { agentKey, type AgentPins } from "./pins";
 import type { Session } from "./types";
@@ -34,6 +35,7 @@ const focusListeners = new Set<() => void>();
 
 function notifyFocusListeners() {
   focusRevision += 1;
+  notifySmartFocusRevision(focusRevision);
   focusListeners.forEach((fn) => fn());
 }
 

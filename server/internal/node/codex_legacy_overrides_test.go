@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +37,7 @@ func TestCodexLegacyOverrides(t *testing.T) {
 		{"boundary", n.codexAssistantArgs("proc-test", true), `
 			hooks.PreToolUse.matcher hooks.PreToolUse.hooks.type hooks.PreToolUse.hooks.command
 			hooks.PreToolUse.hooks.onFailure hooks.PreToolUse.hooks.timeout`},
-		{"reports", readonlyReportArgs(n.bin), reportsWant},
+		{"reports", readonlyreport.Args(n.bin), reportsWant},
 		{"managed", launchers.ManagedLaunchArgv("codex", nil, nil, proto.CodexProviderOptions{}, "", managed, "https://models.example/v1/models"), `
 			model_provider model_providers.persona-launcher.name model_providers.persona-launcher.base_url
 			model_providers.persona-launcher.wire_api model_providers.persona-launcher.env_key

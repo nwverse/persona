@@ -31,8 +31,8 @@ func assertReadonlyStandbyClosed(t *testing.T, c net.Conn, request string) {
 }
 
 func TestReadonlyStandbyTokenGatePrecedesAllProtocols(t *testing.T) {
-	original := readonlyPeerRestrictedSIDs
-	t.Cleanup(func() { readonlyPeerRestrictedSIDs = original })
+	original := readonlyreport.RestrictedSIDs
+	t.Cleanup(func() { readonlyreport.RestrictedSIDs = original })
 	for _, tc := range []struct {
 		name string
 		sids []string
@@ -44,7 +44,7 @@ func TestReadonlyStandbyTokenGatePrecedesAllProtocols(t *testing.T) {
 		{"token query failed", nil, errors.New("token unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			readonlyPeerRestrictedSIDs = func(int) ([]string, error) { return tc.sids, tc.err }
+			readonlyreport.RestrictedSIDs = func(int) ([]string, error) { return tc.sids, tc.err }
 			s := newStandby(nil, t.Logf)
 			ln, err := net.Listen("unix", filepath.Join(readonlySocketTestDir(t), "standby.sock"))
 			if err != nil {
@@ -113,15 +113,15 @@ func TestReadonlyStandbyRetainedSocketDeniesRestrictedToken(t *testing.T) {
 	if err := readonlyreport.GrantReadonlySocketData(path, cap, group); err != nil {
 		t.Fatal(err)
 	}
-	original := readonlyPeerRestrictedSIDs
-	t.Cleanup(func() { readonlyPeerRestrictedSIDs = original })
-	readonlyPeerRestrictedSIDs = func(int) ([]string, error) { return []string{cap.String()}, nil }
+	original := readonlyreport.RestrictedSIDs
+	t.Cleanup(func() { readonlyreport.RestrictedSIDs = original })
+	readonlyreport.RestrictedSIDs = func(int) ([]string, error) { return []string{cap.String()}, nil }
 	c, err := net.Dial("unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertReadonlyStandbyClosed(t, c, `{"kind":"bundle_update.prepare"}`)
-	readonlyPeerRestrictedSIDs = original
+	readonlyreport.RestrictedSIDs = original
 	c, err = net.Dial("unix", path)
 	if err != nil {
 		t.Fatal(err)

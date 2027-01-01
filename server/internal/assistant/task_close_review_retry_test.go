@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -207,7 +208,7 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						setTaskViewer(t, s, agent.MachineID, agent.SessionID, false)
 					}
 					s.taskActivity.mu.Lock()
-					s.taskActivity.times[runtimeListID(agent.MachineID, agent.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
+					s.taskActivity.times[archiveread.RuntimeListID(agent.MachineID, agent.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
 					s.taskActivity.mu.Unlock()
 					sweeps(t, s, todo.ID, 2)
 					resumed := todoNow(s, todo.ID)

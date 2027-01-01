@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import { parseInjected } from "../../lib/injected";
 import { segments } from "../../lib/turns";
 import type { Item } from "../../lib/types";
+import { preloadAfterPaint } from "../after-paint";
 import { SegmentView } from "./SegmentView";
+
+beforeAll(async () => {
+  await preloadAfterPaint();
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

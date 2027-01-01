@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"net"
 	"os"
 	"path/filepath"
@@ -743,9 +744,9 @@ func TestCheckAgentSandbox(t *testing.T) {
 			agentSandboxFakes(t, c.sup)
 			n := agentNode(t, c.on)
 			if c.record != nil {
-				recordAgentSandbox(n.dir, "launch claude", *c.record)
+				secgate.RecordAgentSandbox(n.dir, "launch claude", *c.record)
 			}
-			got := doctor.CheckAgentSandbox(n.dir, i18n.Default, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
+			got := doctor.CheckAgentSandbox(n.dir, i18n.Default, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus)
 			if got.Name != "agent-sandbox" || got.Status != c.status {
 				t.Errorf("%+v", got)
 			}
@@ -759,8 +760,8 @@ func TestCheckAgentSandbox(t *testing.T) {
 	t.Run("active on linux", func(t *testing.T) {
 		agentSandboxFakes(t, sandbox.Support{OS: "linux", Bwrap: "/usr/bin/bwrap"})
 		n := agentNode(t, true)
-		recordAgentSandbox(n.dir, "launch claude", sandbox.AgentStatus{State: sandbox.AgentActive})
-		got := doctor.CheckAgentSandbox(n.dir, i18n.Default, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
+		secgate.RecordAgentSandbox(n.dir, "launch claude", sandbox.AgentStatus{State: sandbox.AgentActive})
+		got := doctor.CheckAgentSandbox(n.dir, i18n.Default, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus)
 		if got.Status != doctor.DoctorOK {
 			t.Fatalf("%+v", got)
 		}

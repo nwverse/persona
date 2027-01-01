@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,7 +22,7 @@ import (
 )
 
 func hookReq(event, tool string, mod func(*sockRequest)) sockRequest {
-	b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: reportSession, ToolName: tool, Cwd: "/work/project"})
+	b, _ := json.Marshal(hookwire.Input{HookEventName: event, SessionID: reportSession, ToolName: tool, Cwd: "/work/project"})
 	r := sockRequest{Kind: "hook", Input: b, Pane: "w1:p1", Attempt: "att-" + event + tool}
 	if mod != nil {
 		mod(&r)
@@ -92,7 +94,7 @@ func TestStandbyAnswers(t *testing.T) {
 
 	var kept []string
 	for _, e := range sb.sp.Load() {
-		var in hookInput
+		var in hookwire.Input
 		_ = json.Unmarshal(e.Request.Input, &in)
 		kept = append(kept, e.Kind+":"+in.HookEventName+in.ToolName)
 	}
@@ -213,7 +215,7 @@ func TestReplayHandsTheManagerWhatStandbyTookInOrderOnce(t *testing.T) {
 	add("hook", hookReq("UserPromptSubmit", "", nil), at)
 	add("notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"tests passed"}`)}, at)
 	add("hook", hookReq("Stop", "", nil), at)
-	n.panes.Bind(n.paneGrants(), "p1", "aaaaaaaa-0000-4000-8000-000000000001") // whose task is stopped: dropped
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "p1", "aaaaaaaa-0000-4000-8000-000000000001") // whose task is stopped: dropped
 	recordtest.Put(n.state, n.panes.View().Session("p1"), recordtest.Row{TodoCreationID: "todo_1"})
 	n.stopLoss.ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{ID: "sl-1", Revision: 1,
 		Scope: proto.StopLossScopeWorkflow, Target: "todo:todo_1", Action: proto.StopLossActionCancel, State: proto.StopLossStateActive}}})
@@ -222,7 +224,7 @@ func TestReplayHandsTheManagerWhatStandbyTookInOrderOnce(t *testing.T) {
 
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
-	n.replaySpool(context.Background(), sp)
+	n.replay().Run(context.Background(), sp, n.replayed, n.stateReady, n.stateMissed)
 	select {
 	case <-n.replayed:
 	default:
@@ -249,7 +251,7 @@ func TestReplayHandsTheManagerWhatStandbyTookInOrderOnce(t *testing.T) {
 		t.Fatalf("left in the spool: %+v", left)
 	}
 	n.replayed = make(chan struct{})
-	n.replaySpool(context.Background(), sp) // nothing again: nothing sent twice
+	n.replay().Run(context.Background(), sp, n.replayed, n.stateReady, n.stateMissed) // nothing again: nothing sent twice
 	time.Sleep(50 * time.Millisecond)
 	if rec.mu.Lock(); len(rec.got) != 3 {
 		t.Fatalf("a second replay sent %v", rec.got)
@@ -280,7 +282,7 @@ func TestReplayCutShortTakesOutWhatItHandedOver(t *testing.T) {
 	rec.mu.Unlock()
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
-	n.replaySpool(ctx, sp)
+	n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed)
 	left := sp.Load()
 	rec.mu.Lock()
 	defer rec.mu.Unlock()

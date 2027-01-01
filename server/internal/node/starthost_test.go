@@ -178,7 +178,7 @@ func TestResumeHostSelection(t *testing.T) {
 	}
 	n.runtimes = newRuntimeDir()
 	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "orca:t1:l1"})
-	n.bindPaneSeen("orca:t1:l1", sidB, time.Now) // the tab it left runs another session: it is still where it was last
+	n.BindPaneSeen("orca:t1:l1", sidB, time.Now) // the tab it left runs another session: it is still where it was last
 	if got := n.StartKind(n.WithResumeHost(context.Background(), sidA)); got != proto.EngineOrca {
 		t.Fatalf("recorded Orca host = %q", got)
 	}

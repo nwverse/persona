@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -88,7 +89,7 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 	spawnedAgents := doneSeen{}
 	a2aDoneAgents := doneSeen{}
 	idleSeen := idleSeen{}
-	endedSeen := endedSeen{}
+	ended := agentarchive.EndedSeen{}
 	var archived time.Time
 	for {
 		select {
@@ -100,13 +101,13 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 		s.closeDoneSpawnedAgents(ctx, refused, spawnedAgents)
 		s.closeDoneA2ASubagents(ctx, refused, a2aDoneAgents)
 		s.closeIdleAgents(ctx, refused, doneAgents, idleSeen)
-		s.closeEndedAgentTerminals(ctx, endedSeen) // Agents that quit, with close_ended_terminals on (agent_terminal_close.go)
-		s.orphanWatch(ctx, time.Now())             // open to-dos whose agents are all gone (tasks_orphan.go)
-		if now := time.Now(); now.Sub(archived) >= autoArchiveEvery {
+		s.archives().CloseEndedAgents(ctx, s.agentArchiveHost(), &ended) // Agents that quit, with close_ended_terminals on (agent_terminal_close.go)
+		s.orphanWatch(ctx, time.Now())                                   // open to-dos whose agents are all gone (tasks_orphan.go)
+		if now := time.Now(); now.Sub(archived) >= agentarchive.SweepEvery {
 			archived = now
 			s.todos.window.Schedule(ctx, now, s.sweepTodoHistory, s.logf)
 			s.agentPrefs().PruneExpiredSnoozes(ctx, now)
-			s.archiveClosedSessions(ctx, now) // closed sessions idle for days (agent_archive_auto.go)
+			s.archives().ArchiveClosed(ctx, s.agentArchiveHost(), now) // closed sessions idle for days (agent_archive_auto.go)
 		}
 	}
 }
@@ -141,7 +142,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 	if !s.todosLoaded() {
 		return
 	}
-	defer s.archiveSupersededTaskAgents(ctx, time.Now()) // the agents a later agent took a task over from (tasks_close_superseded.go)
+	defer s.archives().ArchiveSuperseded(ctx, s.agentArchiveHost(), time.Now(), taskCloseIdle) // the agents a later agent took a task over from (tasks_close_superseded.go)
 	if err := s.loadTaskCloseStops(ctx); err != nil {
 		s.logf("completed task agents: load stop evidence: %v", err)
 		return
@@ -175,7 +176,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 		if !ok {
 			continue
 		}
-		stopped := sameTaskCompletion(stops.Recorded(id), a.doneAt) || s.archivedStopAfterTaskDone(a)
+		stopped := sameTaskCompletion(stops.Recorded(id), a.doneAt) || s.agentArchives.Published().ClosedAfter(a.machine, a.session, a.doneAt)
 		w := seen.see(key, a.doneAt, c, now, stopped)
 		if w.stopped {
 			stops.Note(id, a.doneAt)
@@ -204,7 +205,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 		var expectArchiveGen time.Time
 		if !startupBlocked {
 			var gerr error
-			expectArchiveGen, gerr = s.agentArchiveChangedAt(ctx, a.machine, archiveread.SessionIDOf(c))
+			expectArchiveGen, gerr = s.archives().ChangedAt(ctx, a.machine, archiveread.SessionIDOf(c))
 			if gerr != nil {
 				continue
 			}
@@ -376,7 +377,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 		if archiveread.CloseBusy(c) || (c.Status != proto.StatusIdle && c.Status != proto.StatusDone) {
 			return false
 		}
-		gctx, gcancel := context.WithTimeout(cctx, agentArchiveCloseTimeout)
+		gctx, gcancel := context.WithTimeout(cctx, agentarchive.CloseTimeout)
 		defer gcancel()
 		var out struct {
 			Closed          bool   `json:"closed"`
@@ -402,7 +403,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 	if runtimeCanClose(c) {
 		return false
 	}
-	params := idleclose.StopIfIdleParams(c.SessionID, cause, !archiveread.CloseBusy(c) && s.closeEndedTerminals(ctx))
+	params := idleclose.StopIfIdleParams(c.SessionID, cause, !archiveread.CloseBusy(c) && s.archives().ClosesEnded(ctx, s.agentArchiveHost()))
 	if err := s.call(cctx, machine, nodeproto.StopIfIdle, params, &res); err != nil && !retirementPaneMissing(err) {
 		s.noteTaskCloseError(refused, who, machine, c, now, err)
 		return false
@@ -436,7 +437,7 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	expectGen, hasExpect := idleclose.ExpectedArchiveGen(ctx)
 	if !hasExpect {
 		var gerr error
-		if expectGen, gerr = s.agentArchiveChangedAt(ctx, mid, archiveread.SessionIDOf(c)); gerr != nil {
+		if expectGen, gerr = s.archives().ChangedAt(ctx, mid, archiveread.SessionIDOf(c)); gerr != nil {
 			return
 		}
 	}
@@ -454,7 +455,7 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	defer rcancel()
 	linked := s.doneTaskAgentStillLinked(a)
 	if a.superseded {
-		linked = s.supersededStillLinked(a)
+		linked = s.todos.supersededLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
 	}
 	if rctx.Err() != nil || !linked || s.sessionTodoProtection(mid, c).HasActiveOrUnknownTask() ||
 		idleclose.AnySessionID(c, func(sid string) bool { return s.sessionActivityReason(rctx, mid, sid, time.Now()) != "" }) {
@@ -463,6 +464,6 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	if !a.superseded {
 		c.ReadOnlyReason = i18n.T(s.lang(rctx), "hub-agent_archives.task_closed")
 	}
-	rctx = idleclose.WithAutoArchiveGuard(withArchiveSource(rctx, taskapp.TaskRetiredArchiveSource(a.todo)), expectGen, idleclose.RetirementToken(ctx))
-	_, _ = s.persistRetiredArchive(rctx, mid, c, "closed task agent", time.Time{})
+	rctx = idleclose.WithAutoArchiveGuard(idleclose.WithArchiveSource(rctx, taskapp.TaskRetiredArchiveSource(a.todo)), expectGen, idleclose.RetirementToken(ctx))
+	_, _ = s.archives().PersistRetired(rctx, mid, c, "closed task agent", time.Time{})
 }

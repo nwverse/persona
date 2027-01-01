@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -122,7 +123,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 	t.Run("recovers live process via --resume cmdline and rejects -p print process", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			printPID = 5101
@@ -169,7 +170,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 
 	t.Run("recovers live process via open transcript fd and ignores cleared session", func(t *testing.T) {
 		n, _, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 		transcriptPath := writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Minute),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
 
@@ -222,7 +223,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 
 	t.Run("recovers live process from descendant below pane wrapper", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			wrapperPID = 5301

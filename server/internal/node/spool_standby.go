@@ -12,7 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -69,7 +71,7 @@ func (s *standby) serve(ctx context.Context, c net.Conn) {
 	defer c.Close()
 	// A retained Windows socket can still admit a sandbox after its Node
 	// disconnects. Standby has no Agent identity to authorize its requests.
-	if restricted, err := readonlySocketRestricted(c); err != nil || restricted {
+	if restricted, err := readonlyreport.SocketRestricted(c); err != nil || restricted {
 		return
 	}
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
@@ -110,7 +112,7 @@ func (s *standby) answer(req sockRequest) any {
 	}
 	switch req.Kind {
 	case "hook":
-		var in hookInput
+		var in hookwire.Input
 		if json.Unmarshal(req.Input, &in) != nil {
 			return map[string]any{"output": nil, "standby": true}
 		}

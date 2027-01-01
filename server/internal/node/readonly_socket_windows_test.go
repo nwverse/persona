@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"net"
 	"os"
@@ -23,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"golang.org/x/sys/windows"
 )
 
 func readonlySocketTestDir(t *testing.T) string {
@@ -34,59 +34,6 @@ func readonlySocketTestDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
-}
-
-func TestReadonlyCodexSocketRejectsBroadSIDs(t *testing.T) {
-	for _, sid := range []string{"S-1-1-0", "S-1-5-32-545", "S-1-5-21-1-2-3", "S-1-5-21-1-2-3-4294967296", ""} {
-		home := t.TempDir()
-		body, _ := json.Marshal(map[string]string{"readonly": sid})
-		if err := os.WriteFile(filepath.Join(home, "cap_sid"), body, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readonlyreport.CodexSID(home); err == nil {
-			t.Fatalf("accepted broad or malformed capability %q", sid)
-		}
-	}
-	if _, err := readonlyreport.CodexSID(t.TempDir()); !os.IsNotExist(err) {
-		t.Fatalf("missing capability did not remain distinguishable: %v", err)
-	}
-}
-
-func TestReadonlyCodexSocketOnlyChangesSocketObject(t *testing.T) {
-	dir := readonlySocketTestDir(t)
-	path := filepath.Join(dir, "tools.sock")
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	sid, _ := windows.StringToSid("S-1-5-21-100-200-300-400")
-	group, _ := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
-	dacl := func(path string) string {
-		t.Helper()
-		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return sd.String()
-	}
-	beforeParent := dacl(dir)
-	regular := filepath.Join(dir, "project.txt")
-	if err := os.WriteFile(regular, []byte("unchanged"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	beforeFile := dacl(regular)
-	for _, target := range []string{dir, regular} {
-		if err := readonlyreport.GrantReadonlySocketData(target, sid, group); err == nil {
-			t.Fatalf("granted socket permissions to %s", target)
-		}
-	}
-	if err := readonlyreport.GrantReadonlySocketData(path, sid, group); err != nil {
-		t.Fatal(err)
-	}
-	if dacl(dir) != beforeParent || dacl(regular) != beforeFile {
-		t.Fatal("socket grant changed a directory or project file ACL")
-	}
 }
 
 func TestReadonlyToolSocketRejectsOtherProtocolsAndUnknownAgents(t *testing.T) {
@@ -182,23 +129,23 @@ func TestReadonlyToolProcessBindingRejectsSpoofedAndReusedIdentity(t *testing.T)
 	}
 	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": publicA, "w:p2": publicB})
-	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != publicA {
+	if got, _, _ := n.reportProcesses().Binding(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != publicA {
 		t.Fatalf("own session denied: %q", got)
 	}
 	for _, req := range []sockRequest{{CodexThreadID: threadB}, {Pane: "w:p2"}, {CodexThreadID: threadB, Pane: "w:p2"}} {
-		if got := n.readonlyAgentCaller(os.Getpid(), req); got != "" {
+		if got, _, _ := n.reportProcesses().Binding(os.Getpid(), req); got != "" {
 			t.Fatalf("spoofed identity admitted: %q", got)
 		}
 	}
 	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), "reused")
-	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
+	if got, _, _ := n.reportProcesses().Binding(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
 		t.Fatalf("reused PID admitted: %q", got)
 	}
 	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), "")
-	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
+	if got, _, _ := n.reportProcesses().Binding(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
 		t.Fatalf("missing PID start admitted: %q", got)
 	}
-	if _, err := peerRestrictedSIDs(os.Getpid()); err != nil {
+	if _, err := readonlyreport.PeerRestrictedSIDs(os.Getpid()); err != nil {
 		t.Fatalf("query real token: %v", err)
 	}
 }
@@ -225,7 +172,7 @@ func TestReadonlySocketNormalTokenKeepsGeneralProtocol(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		done <- n.restrictReadonlySocket(t.Context(), c)
+		done <- readonlyreport.RestrictSocket(t.Context(), c, n.serveReadonlyTool)
 	}()
 	c, err := net.Dial("unix", ln.Addr().String())
 	if err != nil {
@@ -244,9 +191,9 @@ func TestReadonlySocketNormalTokenKeepsGeneralProtocol(t *testing.T) {
 
 func TestReadonlySocketUnknownRestrictedTokenCannotUseGeneralProtocol(t *testing.T) {
 	n := codexTestNode(t)
-	old := readonlyPeerRestrictedSIDs
-	t.Cleanup(func() { readonlyPeerRestrictedSIDs = old })
-	readonlyPeerRestrictedSIDs = func(int) ([]string, error) { return []string{"S-1-5-21-9-8-7-6"}, nil }
+	old := readonlyreport.RestrictedSIDs
+	t.Cleanup(func() { readonlyreport.RestrictedSIDs = old })
+	readonlyreport.RestrictedSIDs = func(int) ([]string, error) { return []string{"S-1-5-21-9-8-7-6"}, nil }
 	ln, err := net.Listen("unix", filepath.Join(readonlySocketTestDir(t), "unknown.sock"))
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +206,7 @@ func TestReadonlySocketUnknownRestrictedTokenCannotUseGeneralProtocol(t *testing
 			return
 		}
 		defer c.Close()
-		done <- n.restrictReadonlySocket(t.Context(), c)
+		done <- readonlyreport.RestrictSocket(t.Context(), c, n.serveReadonlyTool)
 	}()
 	c, err := net.Dial("unix", ln.Addr().String())
 	if err != nil {
@@ -294,8 +241,8 @@ func TestReadonlyToolAuthenticatesRealWindowsDescendant(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	if got := n.readonlyAgentCaller(cmd.Process.Pid, sockRequest{CodexThreadID: thread}); got != public {
-		t.Fatalf("real Windows child lost verified parent: got %q lineage %v", got, readonlyProcessLineage(cmd.Process.Pid))
+	if got, _, _ := n.reportProcesses().Binding(cmd.Process.Pid, sockRequest{CodexThreadID: thread}); got != public {
+		t.Fatalf("real Windows child lost verified parent: got %q lineage %v", got, readonlyreport.ProcessLineage(cmd.Process.Pid, procStartMarkOf))
 	}
 }
 
@@ -372,7 +319,7 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 			i++
 		}
 	}
-	reason := codexSandboxModeReason(starts[0].Argv, []string{"CODEX_HOME=" + filepath.Join(home, ".codex")}, home)
+	reason := secgate.CodexSandboxModeReason(starts[0].Argv, []string{"CODEX_HOME=" + filepath.Join(home, ".codex")}, home)
 	if profileBits != codex.ReadOnlyNetworkConfigAllBits || reason == nil || reason.Args["mode"] != "read-only" {
 		t.Fatalf("clear lost its read-only profile: %q (%+v)", starts[0].Argv, reason)
 	}

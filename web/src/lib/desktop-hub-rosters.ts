@@ -1,7 +1,9 @@
 import { useMemo, useSyncExternalStore } from "react";
 import type { DesktopBridge, DesktopHubGroup, DesktopHubGroupAddress, DesktopHubRosterEntry } from "../../../spec/desktop-bridge";
-import { here } from "./hubs";
+import { BASE } from "./base";
 import { sameValue } from "./stable-lines";
+
+const here = () => (typeof location === "undefined" ? "" : location.origin + BASE);
 
 const EMPTY: readonly DesktopHubRosterEntry[] = Object.freeze([]);
 export function normalizedHubURL(value: string): string { return value.replace(/\/+$/, ""); }

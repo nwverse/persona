@@ -4,7 +4,12 @@
 // mobile NavGrid + More menu, ExtensionNavPage top bar, Settings › Sidebar pages, and ⌘K Palette.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
+
+beforeAll(async () => {
+  await preloadSidebarPageList();
+});
 import type { UIPlace } from "../lib/extension-ui";
 
 vi.hoisted(() => {
@@ -82,7 +87,7 @@ const waitForEl = async <T extends Element>(query: () => T | null): Promise<T> =
     });
     found = query();
     expect(found).not.toBeNull();
-  });
+  }, { timeout: 5000 });
   return found!;
 };
 
@@ -264,7 +269,7 @@ describe("nav_page monochrome template nav icons (#18267)", () => {
     localStorage.setItem("fold:pages:more", "0");
     // 1. Monochrome mode (default)
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
-    const brandRow = linkByLabel("Brand Home");
+    const brandRow = await waitForEl(() => [...host.querySelectorAll<HTMLAnchorElement>("a")].find((a) => a.textContent?.includes("Brand Home")) ?? null);
     const templateGlyph = await waitForEl(() => brandRow.querySelector<HTMLElement>("[data-nav-template-icon]"));
     expectTemplateGlyph(templateGlyph, 15);
     expect(brandRow.querySelector("img")).toBeNull();
