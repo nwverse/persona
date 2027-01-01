@@ -1,8 +1,9 @@
 name: Extensions Publish
 
-# Unified official extension publication from nwverse/persona. Source commits and icon URLs point at
-# this monorepo; OCI artifacts and the signed index stay under ghcr.io/nwverse/persona-extensions and
-# nwverse/persona-extensions so installed Hubs keep their existing trust and upgrade paths.
+# Unified official extension publication from nwverse/persona. Source commits, icon URLs, new OCI
+# artifacts (ghcr.io/nwverse/persona/extensions/<id>) and the primary signed index (branch `catalog`)
+# all live in this monorepo. During the transition window, signed catalog updates can also be mirrored
+# to nwverse/persona-extensions `main` so older Hubs keep receiving updates until the legacy repo is archived.
 on:
   push:
     branches: [main]
@@ -37,10 +38,22 @@ on:
         type: boolean
         description: Explicit operator confirmation required for manual OCI publication and catalog signing
         default: false
+      publish_catalog:
+        type: boolean
+        description: Push a changed signed catalog to nwverse/persona catalog branch on manual runs
+        default: false
       mirror_to_distribution_repo:
         type: boolean
-        description: Push a changed signed catalog to nwverse/persona-extensions on manual runs
+        description: Also mirror the signed catalog to the legacy nwverse/persona-extensions main branch on manual runs
         default: false
+
+env:
+  # Primary signed catalog branch in this monorepo.
+  CATALOG_BRANCH: catalog
+  # Transitional dual-write mirror to legacy nwverse/persona-extensions main. Set to 'false' to stop
+  # mirroring before archiving nwverse/persona-extensions (can also be overridden via repo variable
+  # EXTENSION_MIRROR_LEGACY_REPO=false without editing this workflow).
+  MIRROR_LEGACY_REPO_DEFAULT: 'true'
 
 permissions:
   contents: read
@@ -153,10 +166,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.11.1'
-      - name: Fetch current signed catalog from distribution repo
+      - &fetch-catalog
+        name: Fetch current signed catalog from monorepo catalog branch (or legacy fallback)
         run: |
-          curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
-            -o persona-extensions.json
+          set -euo pipefail
+          primary="https://raw.githubusercontent.com/nwverse/persona/${CATALOG_BRANCH}/persona-extensions.json"
+          legacy="https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json"
+          if curl -fsSL "$primary" -o persona-extensions.json; then
+            echo "Fetched current signed catalog from nwverse/persona@${CATALOG_BRANCH}."
+          else
+            echo "::warning::Could not fetch nwverse/persona@${CATALOG_BRANCH}; falling back to legacy nwverse/persona-extensions@main."
+            curl -fsSL "$legacy" -o persona-extensions.json
+          fi
       - name: Fetch last published source commit and deferred baselines for change detection
         run: |
           set -euo pipefail
@@ -235,10 +256,7 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Fetch current signed catalog from distribution repo
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
-            -o persona-extensions.json
+      - *fetch-catalog
       - &fetch-baselines
         name: Fetch last published source commit and deferred baselines for plan recomputation
         run: |
@@ -371,22 +389,21 @@ jobs:
             "$RUNNER_TEMP/unsigned/payload.json" "$RUNNER_TEMP/unsigned/plan.json" "$PLATFORM"
 
   sign:
-    name: Sign and mirror the verified catalog
+    name: Sign and publish the verified catalog
     needs: [gate, anonymous, programs]
     if: >-
       !cancelled() && needs.anonymous.result == 'success' && needs.programs.result == 'success'
     runs-on: persona-linux-fast
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
           persist-credentials: false
       - *download-payload
-      - name: Fetch the signed predecessor again for the independent signing check
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
-            -o persona-extensions.json
+      - *fetch-catalog
       - *fetch-baselines
       - name: Sign raw payload with the official market key
         env:
@@ -412,30 +429,100 @@ jobs:
           path: ${{ runner.temp }}/signed/
           if-no-files-found: error
           retention-days: 30
-      - name: Mirror signed catalog to the distribution repository
+      - name: Publish signed catalog to monorepo catalog branch
         if: >-
-          (github.event_name == 'push' || inputs.mirror_to_distribution_repo == true)
+          (github.event_name == 'push' || inputs.publish_catalog == true || inputs.mirror_to_distribution_repo == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth_header="Authorization: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          repo_url="https://github.com/nwverse/persona.git"
+          work="$RUNNER_TEMP/catalog-branch"
+          mkdir -p "$work"
+          git -C "$work" init -q
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git -C "$work" -c "http.https://github.com/.extraHeader=$auth_header" \
+               fetch --depth 1 "$repo_url" "refs/heads/${CATALOG_BRANCH}:refs/remotes/origin/${CATALOG_BRANCH}" 2>/dev/null; then
+            git -C "$work" checkout -q -B "$CATALOG_BRANCH" "refs/remotes/origin/${CATALOG_BRANCH}"
+            if [ ! -f "$work/persona-extensions.json" ]; then
+              echo "Monorepo ${CATALOG_BRANCH} branch exists without persona-extensions.json; refusing to overwrite." >&2
+              exit 1
+            fi
+            if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" "$work/persona-extensions.json"; then
+              echo "Monorepo ${CATALOG_BRANCH} catalog changed since signing; refusing to overwrite a concurrent update." >&2
+              exit 1
+            fi
+          else
+            # First-time bootstrap if the orphan catalog branch does not exist yet.
+            git -C "$work" checkout -q --orphan "$CATALOG_BRANCH"
+            git -C "$work" rm -rf --ignore-unmatch . >/dev/null 2>&1 || true
+          fi
+          cp "$RUNNER_TEMP/signed/persona-extensions.json" "$work/persona-extensions.json"
+          git -C "$work" add persona-extensions.json
+          git -C "$work" commit -q -m "chore(catalog): publish signed index from nwverse/persona@${GITHUB_SHA:0:10}"
+          git -C "$work" -c "http.https://github.com/.extraHeader=$auth_header" \
+            push "$repo_url" "HEAD:refs/heads/${CATALOG_BRANCH}"
+          echo "Signed catalog pushed to nwverse/persona@${CATALOG_BRANCH}."
+      - name: Mirror signed catalog to legacy distribution repository (transitional)
+        if: >-
+          (github.event_name == 'push' && (vars.EXTENSION_MIRROR_LEGACY_REPO || env.MIRROR_LEGACY_REPO_DEFAULT) == 'true') ||
+          inputs.mirror_to_distribution_repo == true
         env:
           EXTENSION_INDEX_DEPLOY_KEY: ${{ secrets.EXTENSION_INDEX_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           if [ -z "$EXTENSION_INDEX_DEPLOY_KEY" ]; then
-            echo "EXTENSION_INDEX_DEPLOY_KEY secret is not configured in nwverse/persona." >&2
-            exit 1
+            echo "::warning::EXTENSION_INDEX_DEPLOY_KEY is not configured; skipping transitional legacy mirror to nwverse/persona-extensions."
+            exit 0
           fi
           key_file="$RUNNER_TEMP/deploy_key"
           trap 'rm -f "$key_file"' EXIT
           printf '%s\n' "$EXTENSION_INDEX_DEPLOY_KEY" > "$key_file"
           chmod 600 "$key_file"
           export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          git clone --depth 1 "ssh://git@github.com/nwverse/persona-extensions.git" "$RUNNER_TEMP/dist-repo"
-          if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]; then
-            echo "Distribution repository has no persona-extensions.json; refusing to overwrite." >&2
-            exit 1
+          if ! git clone --depth 1 "ssh://git@github.com/nwverse/persona-extensions.git" "$RUNNER_TEMP/dist-repo"; then
+            echo "::warning::Failed to clone legacy nwverse/persona-extensions; primary nwverse/persona@${CATALOG_BRANCH} catalog is already published."
+            exit 0
           fi
+          if [ ! -f "$RUNNER_TEMP/dist-repo/persona-extensions.json" ]; then
+            echo "::warning::Legacy distribution repository has no persona-extensions.json; refusing to overwrite."
+            exit 0
+          fi
+          # Ensure full commit ancestry (blobless, no file blobs downloaded) is available whenever the
+          # legacy mirror lags behind the primary predecessor, so `git merge-base --is-ancestor` inside
+          # `check-mirror-advance` can prove monotonic ancestry from a shallow depth-1 checkout.
           if ! cmp -s "$GITHUB_WORKSPACE/persona-extensions.json" "$RUNNER_TEMP/dist-repo/persona-extensions.json"; then
-            echo "Distribution repository catalog changed since signing; refusing to overwrite a concurrent update." >&2
-            exit 1
+            git fetch --no-tags --filter=blob:none --unshallow origin 2>/dev/null || \
+              git fetch --no-tags --filter=blob:none origin main 2>/dev/null || true
+          fi
+          legacy_sha=$(python3 -I -c '
+          import json, sys
+          try:
+              w = json.load(open(sys.argv[1]))
+              gen = json.loads(w["payload"]).get("generation", {})
+              if gen.get("repository") == "nwverse/persona":
+                  print(gen.get("source_commit", ""))
+          except Exception:
+              pass' "$RUNNER_TEMP/dist-repo/persona-extensions.json")
+          if [ -n "$legacy_sha" ] && printf '%s\n' "$legacy_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            git fetch --no-tags --filter=blob:none origin "$legacy_sha" 2>/dev/null || true
+          fi
+          set +e
+          verdict=$(python3 -I scripts/extensions/sign-index.py check-mirror-advance \
+            --current "$RUNNER_TEMP/dist-repo/persona-extensions.json" \
+            --candidate "$RUNNER_TEMP/signed/persona-extensions.json" \
+            --predecessor "$GITHUB_WORKSPACE/persona-extensions.json" 2>"$RUNNER_TEMP/mirror-check.err")
+          check_status=$?
+          set -e
+          if [ "$check_status" -ne 0 ]; then
+            echo "::warning::Legacy distribution mirror check refused overwrite: $(cat "$RUNNER_TEMP/mirror-check.err")"
+            exit 0
+          fi
+          if [ "$verdict" = "mirror: unchanged" ]; then
+            echo "Legacy nwverse/persona-extensions main already matches the signed catalog."
+            exit 0
           fi
           cd "$RUNNER_TEMP/dist-repo"
           cp "$RUNNER_TEMP/signed/persona-extensions.json" persona-extensions.json
@@ -446,28 +533,31 @@ jobs:
 
           # A ruleset bypass for the deploy key makes this a direct fast-forward. Otherwise only a
           # recognized protected-branch/ruleset rejection falls back to a reviewable sync branch;
-          # SSH authentication, DNS and other failures remain fatal.
+          # transitional mirror errors warn without breaking the already-published monorepo catalog.
           set +e
           git push origin "HEAD:main" >"$RUNNER_TEMP/dist-push.log" 2>&1
           push_status=$?
           set -e
           if [ "$push_status" -eq 0 ]; then
-            echo "Signed catalog pushed directly to nwverse/persona-extensions main."
+            echo "Signed catalog mirrored to legacy nwverse/persona-extensions main."
             exit 0
           fi
           if grep -Eiq '(protected branch|repository rule|ruleset|required pull request|required review|changes must be made through a pull request|push declined|GH006|GH013)' \
                "$RUNNER_TEMP/dist-push.log"; then
             branch="catalog/sync-${GITHUB_SHA:0:10}-${GITHUB_RUN_ID}"
             git checkout -b "$branch"
-            git push origin "$branch"
-            echo "Distribution main requires a pull request; pushed $branch instead."
-            echo "Compare and create the catalog PR:"
-            echo "https://github.com/nwverse/persona-extensions/compare/main...${branch}?expand=1"
+            if git push origin "$branch"; then
+              echo "Legacy distribution main requires a pull request; pushed $branch instead."
+              echo "Compare and create the catalog PR:"
+              echo "https://github.com/nwverse/persona-extensions/compare/main...${branch}?expand=1"
+            else
+              echo "::warning::Legacy fallback branch push failed; primary nwverse/persona@${CATALOG_BRANCH} catalog is already published."
+            fi
             exit 0
           fi
-          echo "Direct distribution push failed for a non-ruleset reason:" >&2
+          echo "::warning::Legacy distribution mirror push failed (exit $push_status); primary nwverse/persona@${CATALOG_BRANCH} catalog is already published:"
           cat "$RUNNER_TEMP/dist-push.log" >&2
-          exit "$push_status"
+          exit 0
       # Healthy extensions have already been signed and mirrored above. Only now fail the run so
       # per-extension build/push failures are visible without blocking the healthy catalog sync.
       - name: Fail after catalog sync if any extension was skipped

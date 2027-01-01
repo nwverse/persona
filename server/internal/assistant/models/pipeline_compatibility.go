@@ -23,7 +23,7 @@ func (c *Component) recordPlacementHit(ctx context.Context, machine, key string,
 	if ctx.Value(suppressPlacementHitKey{}) == true {
 		return
 	}
-	c.host.PlacementHit(ctx, machine, key, args)
+	c.placementHit(ctx, machine, key, args)
 }
 
 type pipelineStageTarget struct {

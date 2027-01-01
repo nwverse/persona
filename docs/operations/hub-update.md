@@ -274,7 +274,8 @@ wins.
 
 ### Built-in writer pause
 
-Without hooks the Hub pauses its writers while capturing mutable data: request writes are
+Without hooks the Hub pauses its own writers when the helper asks, after most files are
+already copied, and resumes them as soon as one consistent point is fixed. During the pause request writes are
 refused with `503` until resume — the apps' API, signing in with a password or a browser, a
 manager trading its install code, and the admin pages — writes already under way finish, and
 the built-in child manager is stopped and kept stopped until resume. Background writers (app
@@ -291,7 +292,7 @@ runs on every failure path, including cancellation; a Hub process that dies mid-
 may leave a staging directory. The next preflight removes it under the backup lock. Snapshot JSON, SQL dumps and file history keep their existing privacy rules.
 
 The host needs Git with cone-mode sparse checkout, Python 3.11+, Node matching `web/package.json`, Go matching `server/go.mod`,
-and compatible `pg_dump`/`pg_restore` tools with access to every included database. The Hub runs the helper with `python3` when it is 3.11 or later, otherwise with the newest
+and compatible `pg_dump`/`pg_restore`/`psql` tools with access to every included database. The Hub runs the helper with `python3` when it is 3.11 or later, otherwise with the newest
 `python3.14` to `python3.11` on its `PATH`, and says so when there is none; a build tool that is
 not on the service's `PATH` is named in the failure. Their libpq
 shared library must be discoverable by Python. The helper parses URI and keyword connections
@@ -309,7 +310,8 @@ In Settings › Hub the development pipeline runs **Build → Waiting for idle �
 Build includes staging and verifying the programs. For a saved version, **Prepare backup** takes
 the place of Build. Before these stages, the hub checks the backup settings. Choose **Cancel update** and confirm to stop before binary adoption. Cancelling during this first check stops the attempt before the build.
 The hub interrupts resolution or a running build, or stops at a safe staging or idle boundary.
-During a snapshot it records the request in memory. Writers resume after data capture. Program
+During a snapshot it records the request in memory. A request made before writers pause, including while files are still being copied,
+interrupts the helper at once and discards its staging copies. After the pause, the export, compression, program
 packaging, verification and saving the backup receipt finish before cancellation takes effect. After cleanup the hub is idle, history shows **Cancelled**, and another
 update can start immediately.
 
@@ -323,13 +325,12 @@ snapshot backup or saved-version preparation. Build progress covers the pinned c
 `npm ci`, the Web development and public-share bundles, precompression and runtime assets,
 program/platform targets, and manifest checksum verification.
 
-The backup checks its settings and storage before pausing writers. Database progress shows completed dumps and the
-cumulative bytes written by `pg_dump`; the final dump size is unknown while it runs.
-At the same time, the file worker counts regular files and bytes under the archive exclusions
-and starts packing. The display stays on database progress until all dumps pass their checks,
-then shows the file worker's current count and uncompressed bytes read. If the archive finished
-first, the file step can already be complete. Writer resume, program and Node package archiving, and snapshot verification
-each have a step, in that order, for both writer coordination modes. Applying a saved version shows the snapshot
+The backup checks its settings and storage, then copies files (**Archive history files**), before
+pausing writers. That step counts regular files and bytes under the archive exclusions. Database progress shows
+completed dumps and the cumulative bytes written by `pg_dump`; the final dump size is unknown while it runs.
+The copied files are compressed at the same time. If that takes longer than the dumps, its
+counters appear under program archiving. Writer pause and resume, program and Node package archiving, and snapshot verification
+each have a step, for both writer coordination modes. Applying a saved version shows the snapshot
 checksum scan and the copy of compressed program and Node packages into staging. The byte
 totals describe each step's inputs. A percentage describes that step's bytes or completed build
 targets. The Web uses its standard file-size units and shows a smoothed rate in MB/s.
@@ -493,19 +494,48 @@ a recovery point in the configured backup folder (the recommended default is
   share one compressed file through a hard link. Stores without hard links receive a copy.
   Both artifact names work independently after copying.
 
-The helper runs the database dumps in order alongside one file archive. Both must finish
-under the same writer pause. A dump must have its PostgreSQL header and pass `pg_restore --list`.
-If either job fails, the helper stops the other before releasing writers. The helper probes
-`pg_dump --compress=zstd:1` with an empty schema selection and the `zstd` command with
-empty input before capture. It uses level-one zstd for custom dumps and six compression
+The helper works in three parts so that writers stop only while one consistent point is fixed:
+
+1. **Before the pause** it copies the selected regular files into the private staging directory,
+   then passes over them again. A file is copied again if its size, modification
+   time in nanoseconds, change time in nanoseconds or inode differs from the copy. A file changed within the last
+   two seconds is always left for the pause, because another write could share its timestamp. Linux file systems with reflink support
+   share the blocks instead of copying them. Hard links are not used: they would pick up later writes.
+2. **During the pause** it checks the inventory again, lists the final files, copies only new and
+   changed ones, and opens the selected program files. For each database, a `psql`
+   session takes `ACCESS SHARE` on every table and exports its snapshot (`pg_export_snapshot()`). The locks keep
+   `TRUNCATE` and schema changes out until `pg_dump` has read that point. Then writers resume.
+3. **After the pause** it runs `pg_dump --snapshot` for each database in order, alongside one
+   file archive made from the copies. Each copy is deleted once it is packed. Installation starts only after the
+   complete snapshot is verified and published.
+
+The staging copies and the archive that replaces them need at most the original size of the selected
+files. Before each of the two early passes the helper compares what is left to copy, plus the size of the previous dumps, with the
+free space. If it does not fit, the backup stops before the pause and reports how much space it needs and how much is free.
+Files that appear or grow after that check can still fill the volume. The backup then fails, and writers resume. There is no fallback to a longer pause.
+
+The copies before the pause and all work after it run at the same lower priority as the build. On Linux the disk priority follows
+that value where the I/O scheduler supports it. Other systems copy at normal priority, since they cannot lower one
+thread and keep the pause fast. PostgreSQL's own server processes keep their priority.
+
+A dump must have its PostgreSQL header and pass `pg_restore --list`. If the archive or a dump fails, the helper stops the other
+and removes the staging directory. Writers are already running by then. A session that waits for an exclusive table lock also holds up
+`pg_dump`, which queues behind it, while that session waits for the pinned one. PostgreSQL cannot
+see this as a deadlock, so the dump gives up after ten seconds (`--lock-wait-timeout`), the backup fails and all its locks are
+released. For the same reason, nothing that runs at Hub or assistant startup may take `ACCESS EXCLUSIVE` on an
+existing table when there is no migration to apply. `DROP TRIGGER IF EXISTS` and `ALTER TABLE ... IF NOT EXISTS` take it even
+when they change nothing.
+
+Sequence values are not part of a PostgreSQL snapshot. A restored sequence can be ahead of the
+rows, which skips numbers and never repeats one.
+
+The helper probes `pg_dump --compress=zstd:1` with an empty schema selection and the `zstd` command with
+empty input before the pause. It uses level-one zstd for custom dumps and six compression
 threads for `files.tar.zst`. Each unsupported codec falls back independently to level-one
 gzip. The helper never retries a failed capture with another codec.
 
-Once the helper saves the effective database
-connections and opens the selected program files, it runs the resume hook or requests and
-waits for the Hub's built-in resume acknowledgement. The open files preserve the selected
-binaries across atomic replacements. Only after writers resume does the backup helper request
-the same nice increment as the build. It then packs programs with level-one gzip. The helper
+The open program files preserve the selected
+binaries across atomic replacements. The helper packs them with level-one gzip. It
 hashes the file archive and compressed programs as it writes them and hashes the finalized
 custom dumps after writers resume. It syncs the private snapshot, fully verifies it once,
 publishes it and applies retention under the snapshot lock. Credentials
@@ -572,7 +602,10 @@ the package source when the assistant reports whether it used a Hub package or a
 Build, backup and known adoption failures leave the running build unchanged or restore it
 through the existing transaction. A stopped cutover past `may_commit` may need the offline data
 recovery below. Restoring database snapshots is an offline operator action. **Apply backup** restores
-programs only and checks the live database generations before replacing them. After a Hub or
+programs only and checks the live database generations before replacing them. An automatic
+rollback also replaces programs only. Neither touches a database, so neither loses data. A snapshot holds the state at the writer pause, and the export,
+compression and verification that follow can take several minutes before the new version starts. Restoring its databases by hand
+therefore loses everything written after that pause. After a Hub or
 built-in Manager database advances beyond generation 1,
 the installer refuses a saved program with no preflight declaration, even after the cutover is
 resolved. Generation 1 still accepts ordinary program restores.
@@ -752,8 +785,11 @@ the Hub's own version, so left in place it would put the previous version back o
 every computer that Redeploy reaches (#1825). Set aside, Redeploy fetches the Hub's
 version from the release (`docs/operations/node-update.md`, "Node packages"). A build
 with a `.version` file says which one it is and stays; the directory is never
-created. With the policy on, this happens too, before the release's builds go in:
-a platform the release does not carry would otherwise keep the old build. Releases
+created. With the policy on, this happens too: a platform the update does not
+bring would otherwise keep the old build. There it includes the builds that an
+earlier update published, whose `.version` is the version in `package-manifest.json`:
+once that index names the new version, the manager would take them for builds the
+owner pinned by hand (#52680). Releases
 up to v0.9.1 carry no Windows `personad` in `files`, so a Windows build stayed
 behind and every Redeploy to a Windows computer failed its self-check (#12958).
 
@@ -1293,12 +1329,12 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 ```
 
 1. **Download**:
-   - Download into `~/.persona/update/<build>/`: the archive for the hub's own platform, plus node binaries for **every platform** in the release (four platforms, for updating nodes along with the hub);
-     not just the platforms of machines currently connected or known to the hub at the moment of the update. Machines added after the update, or that had never connected when it happened,
-     need these for **Redeploy** too, and the manifest is only read during this self-update (#3186). The node binary for the hub's own platform is the hub binary itself,
+   - Download into `~/.persona/update/<build>/`: the archive for the hub's own platform, plus, with `auto_update_nodes` on, the packages for updating nodes along with the hub. Only **deployed platforms** are downloaded (#52680):
+     `personad`, `persona-node` and `persona-link` for the hub's own platform and the last known one of every registered computer, offline ones included; `persona-manager` for the hub's own platform and those of the independent managers, or `personad` for a manager's platform that the release has no `persona-manager` for.
+     A computer of another platform added after the update, or one that had never connected when it happened, gets its build from the release when it is needed ([node-update.md](node-update.md), "Node packages").
+     With `node_packages.url` set to `off` nothing is fetched then: put the build in `bin/nodes` by hand, or wait for a later hub update. That one brings it if the hub knows the platform by then, `auto_update_nodes` is on and the release has a build for it. The node binary for the hub's own platform is the hub binary itself,
      so reuse the copy already downloaded and verified rather than downloading it twice;
-   - If a node binary for any platform fails to download or verify, the self-update fails (just like programs below). Previously it downloaded only the platforms of the machines known at the time;
-     now a missing platform is one that should have been in the release, and installing cannot recover it later. The release script uploads every `.gz` first, then switches the site serving `latest.json`
+   - If one of these packages fails to download or verify, or the platforms of the independent managers cannot be read, the self-update fails (just like programs below). The release script uploads every `.gz` first, then switches the site serving `latest.json`
      (`scripts/release/publish.sh`), so "listed in the manifest but not uploaded yet" cannot happen;
    - Restart interrupted downloads, at most 3 attempts; rename the temporary file only after the download finishes.
    - Every file comes from where the release checked stays, its tag on GitHub, so a release published since the check cannot serve its files in its place; another source is read once more when a download does not match, to tell a newer release from a broken download ("Update source", #9263).

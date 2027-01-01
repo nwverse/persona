@@ -6,6 +6,7 @@
 package nodecmd
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	// A command started in a folder that does not answer: `tool` goes on from "/", the rest goes back to the folder
 	// (internal/startdir moves it before Go's os package would wait for the folder; settle decides once os has started).
 
@@ -126,7 +127,7 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	case nodeclient.CodexBoundaryCommand:
 		nodeclient.RunCodexBoundary(ctx, rest, os.Stdin, os.Stdout)
 	case codexhooks.Command:
-		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
+		codexhooks.Run(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
 		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secgate/secrets)
 		if err != nil || len(rest) < 1 {
@@ -139,9 +140,9 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	case "model-source": // final Codex provider attribution, after launcher expansion
 		return true, node.ModelSourceLaunch(rest)
 	case "codex-start": // a Codex launcher with the phone's first message, read from a file (node/codex_start.go)
-		return true, node.CodexStart(rest)
+		return true, codexterminal.CodexStart(rest, node.LocalCLI{})
 	case "tab-start": // a command a runtime gave to resume its session in a new tab (`pi --session …`, node/pi.go)
-		return true, node.TabStart(rest)
+		return true, codexterminal.TabStart(rest, node.LocalCLI{})
 	case "mcp":
 		return true, mcpserver.Serve(ctx, b.Version, os.Stdin, os.Stdout)
 	case "tool": // a connector's tools and command line from the assistant's shell (internal/toolcli)

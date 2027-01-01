@@ -923,7 +923,7 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 
 	// skipOwnSessionBusy returns the zero Session like the original inline branch did (the destination is carried
 	// by the recorded Run, not the return value); the ErrTaskBusy error is the skip signal.
-	_, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false)
+	_, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false, false)
 	if err == nil {
 		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
 	}
@@ -970,7 +970,7 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	h.pushRunArgs = nil
 	h.mu.Unlock()
 	run2 := ScheduleRun{ID: "run-own-2", Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK, Manual: true}
-	if _, err := c.skipOwnSessionBusy(t.Context(), task, run2, assistantwire.Device{ID: "mac", Name: "mac"}, true); err == nil {
+	if _, err := c.skipOwnSessionBusy(t.Context(), task, run2, assistantwire.Device{ID: "mac", Name: "mac"}, true, false); err == nil {
 		t.Fatal("manual own-session busy must still return the busy skip")
 	}
 	if h.pushCount() != 0 {
@@ -991,7 +991,7 @@ func TestSkipOwnSessionBusyThreadsAssignedRunID(t *testing.T) {
 	c.sched.Tasks = []Task{task}
 
 	run := ScheduleRun{Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK} // no ID, as runTaskOnce builds it
-	if _, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false); err == nil {
+	if _, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false, false); err == nil {
 		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
 	}
 	var recordedID string

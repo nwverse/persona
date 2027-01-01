@@ -30,7 +30,7 @@ func TestCodexGoalWakeCheckRefusesTerminalDialogsWithoutTyping(t *testing.T) {
 			f.setScreen(cxPane, tc.screen)
 			reply, err := n.codexPool.SyncGoal(context.Background(), assistantwire.GoalSyncParams{
 				SessionID: wireids.SessionID(cxID), Waiting: false, Generation: "wake-dialog", WakeCheck: true,
-			}, n, n.codexPath)
+			}, n, n.identityReader().Path)
 			if err != nil || reply.Action != assistantwire.GoalSyncFailed || reply.Error == "" {
 				t.Fatalf("dialog wake reply = %+v, err=%v", reply, err)
 			}

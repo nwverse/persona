@@ -102,6 +102,22 @@ export function hostReplyLanguage(input) {
   return project(12, 'reply_language', input);
 }
 
+export function hostForward(input) {
+  return project(12, 'forward', input);
+}
+
+export function hostTimeRule(input) {
+  return project(12, 'time_rule', input);
+}
+
+export function hostInputClip(input) {
+  return project(12, 'input_clip', input);
+}
+
+export function hostRewindEdit(input) {
+  return project(12, 'rewind_edit', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -117,6 +133,23 @@ export function hostUsageWindows(input) {
 
 export function hostAgentNames(input) {
   return project(12, 'agent_names', input);
+}
+
+export function hostTodoCounts(input) {
+  return project(12, 'todo_counts', input);
+}
+
+export function hostPrefScope(input) {
+  return project(12, 'pref_scope', input);
+}
+
+export function hostFileTypesExt(input) {
+  return project(12, 'file_types_ext', input);
+}
+
+export function hostFileTypes(head) {
+  if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
+  return send(16, head);
 }
 
 function project(command, kind, input) {

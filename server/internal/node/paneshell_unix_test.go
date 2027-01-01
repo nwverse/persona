@@ -126,7 +126,7 @@ func TestHerdrFreshPaneLaunchWaitsForFish(t *testing.T) {
 			case "claude":
 				_, err = requestCtx(t, ctx, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude"})
 			case "codex":
-				_, err = n.startCodex(ctx, launch, home, "codex", []string{"codex", "-m", "test-model"}, modelExecution{}, "", "w1", "", "")
+				_, err = n.codexStarter().Launch(ctx, launch, home, "codex", []string{"codex", "-m", "test-model"}, modelExecution{}, "", "w1", "", "")
 			case "codex resume":
 				err = n.resumeCodex(ctx, launch, startThread, codexResume{cwd: home}, []string{"codex"}, "", "w1", "")
 			case "pi resume":

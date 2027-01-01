@@ -1404,6 +1404,9 @@ func clipJSON(raw []byte) []byte {
 		if out, err := json.Marshal(r); err == nil && len(out) <= browserMost+200 {
 			return out
 		}
+		if out := clipJSONWithSemanticTree(r); out != nil {
+			return out
+		}
 	}
 	out, _ := json.Marshal(clipOutput(string(raw), browserMost)) // still JSON: the text as a string
 	return out

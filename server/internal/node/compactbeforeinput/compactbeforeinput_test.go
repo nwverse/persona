@@ -34,7 +34,6 @@ type fakeGate struct {
 	compacting bool
 	exited     chan struct{}
 	timeout    time.Duration
-	idleWait   time.Duration
 
 	startCount  int
 	startOrigin string
@@ -53,12 +52,11 @@ type fakeGate struct {
 
 func newFakeGate() *fakeGate {
 	return &fakeGate{
-		view:     fullView("claude"),
-		exited:   make(chan struct{}),
-		started:  make(chan struct{}, 8),
-		timeout:  5 * time.Second,
-		idleWait: compactbeforeinput.DeliveryWait,
-		claimOK:  true,
+		view:    fullView("claude"),
+		exited:  make(chan struct{}),
+		started: make(chan struct{}, 8),
+		timeout: 5 * time.Second,
+		claimOK: true,
 	}
 }
 
@@ -83,8 +81,6 @@ func (f *fakeGate) Logf(format string, args ...any) {
 	defer f.mu.Unlock()
 	f.logs = append(f.logs, format)
 }
-
-func (f *fakeGate) ShortID(id string) string { return id }
 
 func (f *fakeGate) ContextUse(string) (int, int) {
 	f.mu.Lock()
@@ -121,9 +117,6 @@ func (f *fakeGate) Refusal(code, msg string, data map[string]any) error {
 	f.refusals = append(f.refusals, recordedRefusal{code: code, msg: msg, data: data})
 	return recordedRefusal{code: code, msg: msg, data: data}
 }
-
-func (f *fakeGate) CompactionTimeout() time.Duration { return f.timeout }
-func (f *fakeGate) IdleWait() time.Duration          { return f.idleWait }
 
 func (f *fakeGate) RecordIdleContext(_ string, tokens int) {
 	f.mu.Lock()
@@ -178,8 +171,8 @@ func explicitCtx() context.Context {
 	return compactbeforeinput.WithExplicit(context.Background(), true)
 }
 
-func runExplicit(ctx context.Context, g compactbeforeinput.Gate, text string) (bool, error) {
-	return compactbeforeinput.RunExplicit(ctx, g, compactbeforeinput.NewRequest("sess-1", text, nil))
+func runExplicit(ctx context.Context, g *fakeGate, text string) (bool, error) {
+	return compactbeforeinput.RunExplicit(ctx, g, compactbeforeinput.NewRequest("sess-1", text, nil).WithTimeout(g.timeout))
 }
 
 func TestRunExplicitCompactsBeforeSend(t *testing.T) {
@@ -501,10 +494,9 @@ func TestRunIdleClaimDeniedSkips(t *testing.T) {
 
 func TestRunIdleTimeoutRefuses(t *testing.T) {
 	f := newFakeGate()
-	f.idleWait = 15 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := compactbeforeinput.RunIdle(ctx, f, f, "sess-1", idleInput())
+	err := compactbeforeinput.RunIdle(ctx, f, f, "sess-1", idleInput().WithWait(15*time.Millisecond))
 	if err == nil {
 		t.Fatal("expected a timeout refusal")
 	}

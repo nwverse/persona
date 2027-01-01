@@ -49,7 +49,7 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 	check(config.RuntimePath, false)
 	rh.start(ctx, wake)
 	hooks := &hookDispatch{offline: offline, started: make(chan struct{}), refresh: func(ctx context.Context, n *Node) {
-		readonlyreport.RefreshSocket(ctx, o, config.HookPath, codexHookSource{n}, n.codexPool, n.logger)
+		readonlyreport.RefreshSocket(ctx, o, config.HookPath, n.hookSource(), n.codexPool, n.logger)
 	}}
 	var workers sync.WaitGroup
 	workers.Go(func() {

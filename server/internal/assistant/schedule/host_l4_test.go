@@ -211,7 +211,9 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 	f.bases = append(f.bases, b)
 	f.mu.Unlock()
 	host := &hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})}
-	return NewWithFeatures(host, nil, nil, host.PushRoutine, WithTestPorts())
+	c := NewWithFeatures(host, nil, nil, host.PushRoutine, WithTestPorts())
+	c.keepNoticeFn = host.KeepNoticeLater
+	return c
 }
 
 // newStorelessL4 is the root's newStorelessService (and New on a hub with no settings): no database.
@@ -504,6 +506,8 @@ func routesL4(t *testing.T, f *hubL4, st platform.Store) (*Component, func(metho
 	c.ScheduleRoutes()
 	return c, func(method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set(assistantwire.RoleHeader, "full") // the owner's own signed-in device, as the hub relays it
+		r.Header.Set(assistantwire.PersonHeader, "1")
 		pattern := method + " " + path
 		if id, ok := strings.CutPrefix(path, "/api/v1/assistant/tasks/"); ok {
 			r.SetPathValue("id", id)

@@ -53,5 +53,19 @@
   "no_match": "未找到匹配「{query}」的网站。",
   "clear_sites_title_one": "清除 {count} 个网站的登录状态？",
   "clear_sites_title_other": "清除 {count} 个网站的登录状态？",
-  "clear_sites_body": "这些网站将在这台 Mac 的 ego lite 中退出登录，包括你自己在 ego 中的登录状态。"
+  "clear_sites_body": "这些网站将在这台 Mac 的 ego lite 中退出登录，包括你自己在 ego 中的登录状态。",
+  "profile_label": "浏览器配置",
+  "profile_default": "默认助手浏览器",
+  "profile_remote_strict": "远端浏览器 — 标准",
+  "profile_remote_private_allowed": "远端浏览器 — 私有网络",
+  "remote_hint_strict": "用于远端网页的独立浏览器。本地网络中的网站会被阻止。",
+  "remote_hint_private": "用于远端网页的独立浏览器。本地网络中的网站允许访问。",
+  "offline_remote": "需要这台电脑保持在线才能查看或导入。",
+  "empty_remote": "这个浏览器中尚无已登录的网站。导入从其他电脑或浏览器导出的 cookie 文件即可登录。",
+  "import_note_remote": "这些登录信息会导入到这台电脑上选中的浏览器中。不再需要时可随时在此清除。",
+  "privacy_remote": "仅列出网站名称和数量，不显示 cookie 内容。导入的文件会在本页面解析，只有你勾选的网站才会经 Persona 服务器直接发送至这台电脑；Persona 服务器不会保存，助手也无法查看或导出。",
+  "clear_site_body_remote": "该网站将在这台电脑上选中的浏览器中退出登录，不会影响你自己的浏览器。",
+  "clear_sites_body_remote": "这些网站将在这台电脑上选中的浏览器中退出登录，不会影响你自己的浏览器。",
+  "layout_item_preview_signins": "预览登录状态",
+  "layout_item_preview_signins_desc": "从远程网址预览打开此计算机的浏览器登录状态。"
 }

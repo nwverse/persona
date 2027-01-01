@@ -347,9 +347,9 @@ func (s *Service) probePlacementCandidate(probeCtx, parentCtx context.Context, p
 func (s *Service) devicePassesPlacementHardConstraints(ctx context.Context, pt PlanTask, d Device, checkPresence bool, pl *placement) (eligible, structurallyEligible bool) {
 	checkCtx := ctx
 	if pl == nil {
-		checkCtx = context.WithValue(ctx, placementKey{}, (*placement)(nil))
+		checkCtx = withPlacement(ctx, nil)
 	} else if placementOf(ctx) != pl {
-		checkCtx = context.WithValue(ctx, placementKey{}, pl)
+		checkCtx = withPlacement(ctx, pl)
 	}
 	dir, ok := s.devicePassesPlacementLocalChecks(checkCtx, pt, d, pl)
 	if !ok {
@@ -660,7 +660,7 @@ func (s *Service) recommendPlanMachine(ctx context.Context, pt PlanTask, pl *pla
 }
 
 func recommendPlanMachines(ctx context.Context, s *Service, pt PlanTask, pl *placement) []Device {
-	pctx := placementrank.WithManifestConstraints(context.WithValue(ctx, placementKey{}, pl), pt.PlacementConstraints)
+	pctx := placementrank.WithManifestConstraints(withPlacement(ctx, pl), pt.PlacementConstraints)
 	workload := placementrank.TaskWorkload(pt.PlacementConstraints)
 	now, allowForced := s.placementNow(), pt.placementForceReason() != ""
 	suitable := func(checkPresence bool, onlyMissing map[string]bool) func(context.Context, Device) bool {
@@ -732,7 +732,7 @@ func (s *Service) runPlacementFallback(ctx context.Context, p *TaskPlan, idx int
 
 	pl := newPlacement("auto", "enforce")
 	pl.TaskID = pt.TodoID
-	pctx := context.WithValue(s.withVisitorOrigin(ctx, p.Conversation), placementKey{}, pl)
+	pctx := withPlacement(s.withVisitorOrigin(ctx, p.Conversation), pl)
 
 	var failReason, lastMachine string
 	var assignErr error
@@ -1059,12 +1059,12 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 			lim = lim.WithResourceLock(candidate.PlacementConstraints.ResourceLock)
 		}
 		var violation *i18n.Message
-		release, violation = s.claimIfAllowed(context.WithValue(ctx, placementKey{}, pl), m.ID, direction, lim)
+		release, violation = s.claimIfAllowed(withPlacement(ctx, pl), m.ID, direction, lim)
 		if violation != nil {
 			if timeout := placementrank.AssignRPCError(ctx, m.ID, budget, nil); timeout != nil {
 				return stage2Fail(true, timeout)
 			}
-			return stage2Fail(false, placementrank.NewHTTPError(http.StatusUnprocessableEntity, "admission_refused", s.admissionRefused(context.WithValue(ctx, placementKey{}, pl), &candidate, direction, launcher, violation), nil))
+			return stage2Fail(false, placementrank.NewHTTPError(http.StatusUnprocessableEntity, "admission_refused", s.admissionRefused(withPlacement(ctx, pl), &candidate, direction, launcher, violation), nil))
 		}
 	}
 

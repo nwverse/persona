@@ -60,6 +60,12 @@ func (n Link) Proxy() *Proxy {
 // most once a minute (it may change). An ordinary refresh outage keeps the last good config; an explicit invalidation or
 // transport replacement instead leaves deny-only metadata until Refresh commits a fresh response.
 func (n Link) Config(ctx context.Context) proto.AssistantLark { return n.Snapshot(ctx).Config() }
+
+// HasCommandGates reports whether the active hub config defines any command gate or command-gate rule.
+func (n Link) HasCommandGates(ctx context.Context) bool {
+	cfg := n.Config(ctx)
+	return len(cfg.Gates) > 0 || len(cfg.Policy.Rules) > 0
+}
 func (n Link) Known(ctx context.Context) (proto.AssistantLark, bool) {
 	snap := n.Snapshot(ctx)
 	return snap.Config(), snap.Verified()

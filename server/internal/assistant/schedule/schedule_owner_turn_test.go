@@ -105,13 +105,20 @@ func checkOwnerTurn(t *testing.T, build func() *Component, vouched bool, words [
 	}
 }
 
+func wireOwnerTurnHost(c *Component, h *ownerTurnHost) *Component {
+	c.userOpenedFn = h.UserOpened
+	c.humanSentHasFn = h.HumanSentHas
+	c.humanSentFirstFn = h.HumanSentFirst
+	c.handedOverFn = h.HandedOver
+	c.isGuestFn = h.IsGuest
+	return c
+}
+
 // turnOf builds a component over a host with items as the latest turn.
 func turnOf(items ...proto.Item) func() *Component {
 	return func() *Component {
 		h := newOwnerTurnHost(items...)
-		c := New(h)
-		c.userOpenedFn = h.UserOpened
-		return c
+		return wireOwnerTurnHost(New(h), h)
 	}
 }
 
@@ -185,7 +192,6 @@ func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 		prepare func(*Component)
 	}{
 		{"a round under way", nil, func(c *Component) { c.NoteRound("mac", "chat-1", "patrol", "", time.Now()) }},
-		{"a clean round", nil, func(c *Component) { c.NoteCleanRound("chat-1", "patrol") }},
 		{"a watch's wake", func(h *ownerTurnHost) { h.watchWake = true }, nil},
 		{"handed over", func(h *ownerTurnHost) { h.handedOver = true }, nil},
 		{"the inbox", func(h *ownerTurnHost) { h.inbox = true }, nil},
@@ -203,8 +209,7 @@ func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 					if tc.edit != nil {
 						tc.edit(h)
 					}
-					c := NewWithFeatures(h, nil, ownerTurnPages{owner: h}, nil, WithTestPorts())
-					c.userOpenedFn = h.UserOpened
+					c := wireOwnerTurnHost(NewWithFeatures(h, nil, ownerTurnPages{owner: h}, nil, WithTestPorts()), h)
 					if tc.prepare != nil {
 						tc.prepare(c)
 					}

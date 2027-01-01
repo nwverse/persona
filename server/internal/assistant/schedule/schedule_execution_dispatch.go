@@ -31,7 +31,7 @@ type WorkoutRouting struct {
 }
 
 // nativeThreadStartedError is a briefing's failure to send its prompt after its native thread was made
-// (startBriefingInNativeSession): a retry of the run would make another empty thread, so the node's preparation timeout
+// (startEmptyThreadThenSend): a retry of the run would make another empty thread, so the node's preparation timeout
 // is not retried there (isTransientPreDeliveryError).
 type nativeThreadStartedError struct{ error }
 
@@ -116,39 +116,48 @@ func TaskResumeParamsFor(t Task, text string, ex TaskExecution, compactIfFull bo
 	return params
 }
 
-func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, clean, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+// startScheduledConversation starts task's run in a new conversation, manual or automatic alike. A round the owner
+// trusts is started so that its first turn provably carries no live snapshot where its Agent allows that
+// (startProofFor): Claude Code takes the id the hub registered, Codex opens an empty thread the hub registers before
+// the prompt. What was proven stays on the round, and the save that binds the conversation goes by it
+// (releaseUnprovenRunsLocked).
+func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, launcherAgent string, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
 	ctx = c.withDefaultLauncher(ctx, task)
-	briefing := snapshot.ScheduledBriefingAllowed()
-	if briefing && !canNameSession {
-		return c.startBriefingInNativeSession(ctx, task, snapshot, text, ex, dispatch)
+	proof := task.startProofFor(launcherAgent)
+	registerFirst := proof == runClean || snapshot.ScheduledBriefingAllowed()
+	if registerFirst && launcherAgent != "claude" {
+		return c.startEmptyThreadThenSend(ctx, task, snapshot, text, ex, launcherAgent, proof, dispatch)
 	}
 	startedAt := time.Now()
 	var newID string
-	if clean || briefing {
+	if registerFirst {
 		newID = newSessionUUID()
-		if clean {
-			c.NoteCleanRound(newID, task.ID)
-		}
-		c.noteRunRound(ex.MachineID, newID, task.ID, task.RunGrantBasis, task.promptRunID, startedAt, snapshot)
+		c.noteStartRound(ex.MachineID, newID, task, startedAt, snapshot, proof)
 	}
 	sess, err := c.host.StartTaskConversation(ctx, task, text, ex, newID)
-	matched := newID != "" && sess.SessionID == newID && sess.MachineID == ex.MachineID
-	if newID != "" && (err != nil || !matched) {
+	if newID != "" && (err != nil || sess.SessionID != newID || sess.MachineID != ex.MachineID || !proof.holds(sess, launcherAgent)) {
 		c.EndRound(ex.MachineID, newID, task.ID)
+		newID = ""
 	}
-	if err == nil && !matched {
-		c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, startedAt, snapshot)
+	if err == nil && newID == "" {
+		if proof == runClean {
+			proof = runUnproven // registered only now: the Agent may have read its first context already
+		}
+		c.noteStartRound(sess.MachineID, sess.SessionID, task, startedAt, snapshot, proof)
 	}
-	return sess, err != nil && c.host.SendUnknown(err), err
+	return sess, err != nil && c.sendUnknown(err), err
 }
 
-func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+func (c *Component) startEmptyThreadThenSend(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, launcherAgent string, proof runProof, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
 	sess, err := c.host.StartTaskConversation(ctx, task, "", ex, "")
 	if err != nil {
 		return sess, false, err
 	}
 	if sess.SessionID == "" || sess.MachineID != ex.MachineID {
 		return sess, false, errors.New("briefing startup did not identify a session on the selected machine")
+	}
+	if !proof.holds(sess, launcherAgent) {
+		proof = runUnproven
 	}
 	task.RunSessionID = sess.SessionID
 	params := TaskResumeParamsFor(task, text, ex, c.followupCompact(ctx, sess.MachineID, sess.SessionID))
@@ -159,10 +168,10 @@ func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snap
 	if err := c.host.Models().FinishModel(ctx, "task."+task.ID, params, launched); err != nil {
 		return sess, false, err
 	}
-	c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, time.Now(), snapshot)
+	c.noteStartRound(sess.MachineID, sess.SessionID, task, time.Now(), snapshot, proof)
 	if err := c.resumeOwn(ctx, sess.MachineID, sess.SessionID, params, task.PromptSelections, dispatch); err != nil {
 		c.EndRound(sess.MachineID, sess.SessionID, task.ID)
-		return sess, c.host.SendUnknown(err), nativeThreadStartedError{err}
+		return sess, c.sendUnknown(err), nativeThreadStartedError{err}
 	}
 	sess.Status, sess.State = proto.StatusWorking, proto.StateWorking
 	return sess, false, nil

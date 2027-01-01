@@ -334,7 +334,7 @@ var movedClusters = []struct {
 	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
 	{"node", "node/agentexec/codex/codexdesktop", nil, nil},
 	{"node", "node/codexrewrite", nil, nil},
-	{"node", "node/codexspare", nil, nil},
+	{"node", "node/agentexec/codex/codexspare", nil, nil},
 	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
 	// (#31362) and permission-mode runtime extras (#30756) each extracted from retained send/scan, git-tool, lark
 	// message, launch and runtimehost/runtimes root files. W8-1a (#33387) folded the flat node/githunk micro-package
@@ -388,6 +388,31 @@ var movedClusters = []struct {
 		"KBRetainCheckpoint", "KBRetainPurgeCandidates",
 		"SaveKBRetainProgress", "DiscardKBPurgeRetainProgress",
 	}},
+	// Token usage persistence (#34788, #52748): machine_usage, usage_dirs, usage_backfill, direction spans, and
+	// usage_session_shards extracted out of internal/db onto db.Executor / db.NewExecutor(d) and db.WriteBatches,
+	// removing internal/usagemeter from internal/db. usage_task_outcomes.go stays in internal/db solely for
+	// TodoSupervisionReviewsByIDs (todo_supervision), so only the three moved usage-table methods are locked there.
+	{"db", "devices/usagestore", []string{"usage.go", "usage_replay.go", "usage_directions.go"}, []string{
+		"UsageMinuteStep", "UsageRolledStep", "UsageHourStep",
+		"UsageWrite", "UsageRow", "UsageBy", "UsageSum", "UsageByMachine", "UsageByAgent", "UsageByModel",
+		"UsageSpan", "UsageDirRow", "UsageDirSpan", "UsageBackfill",
+		"UsageMeteredBefore", "UsageZstBackfillAgents", "UsageBackfillRecord", "UsageBackfillRecordFor",
+		"UsageDirectionSpan", "UsageBucketRow", "UsageSessionShardRow",
+		"AddUsage", "RecentRuntimeUsage", "PutUsage", "PutUsages",
+		"RollupUsage", "RollupUsageHours", "PruneUsage",
+		"UsageSeries", "UsageSpans", "UsageDirs", "PutUsageDirs", "UsageDirSpans",
+		"PutUsageBackfill", "PutUsageBackfillZst",
+		"UsageDirectionSpans", "UsageBucketsRange", "UsageSessionShardsRange", "DeleteUsageSessionShardsBefore",
+	}},
+	// L0 NodeGraph persistence (#34788, #52878): nodes, connections, and nodegraph_signals extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and db.BeginTxWithOptions, removing internal/nodegraphwire
+	// and (*DB).NodeGraph() from internal/db.
+	{"db", "nodegraph/pgstore", []string{"nodegraph"}, []string{
+		"NodeGraphStore", "NodeGraph",
+		"GetGraphNode", "ListGraphNodes", "UpsertGraphNode",
+		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
+		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
@@ -422,7 +447,7 @@ var movedClusters = []struct {
 	// availability and health files that stay too are named in scripts/assistant_extract/schedule.map.
 	{"assistant", "assistant/schedule", []string{"schedule.go", "schedule_briefing_preflight", "schedule_cas",
 		"schedule_check", "schedule_consent", "schedule_cron", "schedule_delivery", "schedule_dispatch", "schedule_execution",
-		"schedule_failure_notices", "schedule_grant", "schedule_input", "schedule_limit_retry", "schedule_model",
+		"schedule_failure_notices", "schedule_rounds", "schedule_input", "schedule_limit_retry", "schedule_model",
 		"schedule_push", "schedule_quiet", "schedule_skip_next", "schedule_space", "schedule_state", "schedule_streak",
 		"schedule_tier", "schedule_todo.go", "schedule_wake_on", "delayed_waits"}, nil},
 	// The availability component (#24055): the owner's wait for a reply, what the rounds are spent on, the queue

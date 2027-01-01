@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
@@ -399,7 +401,7 @@ func seedHostAnswer(n *Node, kind string, seq uint64, agents []host.Agent, agyRa
 
 // seedManualWait has a scan find a Codex of the user's in pane.
 func seedManualWait(n *Node, pane string) *panes.Wait {
-	w := panes.NewWait(codexWaitID(), pane, "/", time.Now(), true, "")
+	w := panes.NewWait(codexask.WaitID(), pane, "/", time.Now(), true, "")
 	rows := n.panes.View().AgentsSnapshot()
 	rows[w.ID()] = host.Agent{Agent: "codex", PaneID: pane}
 	n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, rows, n.panes.View().OnAgentsListSnapshot()).WithManualWait(w))
