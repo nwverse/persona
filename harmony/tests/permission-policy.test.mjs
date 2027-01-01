@@ -482,7 +482,11 @@ test('Permissions home renders the unified 4-block 3+1 policy with presets, migr
     'permission_policy_scope_launcher',
     'permission_policy_scope_legacy',
     'permission_policy_migration_reconfirm',
-    'permission_policy_migration_downgrade'
+    'permission_policy_migration_downgrade',
+    'settings.supervision_scope',
+    'settings.permission_policy.supervision',
+    'setAgentCardSupervision',
+    'supervisionScopeOf'
   ]) {
     assert.ok(src.includes(marker), `missing unified permissions home marker: ${marker}`);
   }

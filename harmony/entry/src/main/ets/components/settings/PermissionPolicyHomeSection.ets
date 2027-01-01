@@ -1,4 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { SUPERVISION_SCOPES, supervisionScopeKey, supervisionScopeOf } from '../../core/ExecutionPermission';
 import { PhoneStyle } from '../../design/PhoneStyle';
 import { Colors } from '../../design/Colors';
 import { ButtonStyles } from '../../design/Controls';
@@ -83,6 +84,20 @@ export struct PermissionPolicyHomeSection {
   }
   @Computed get policyCanReconfirm():boolean {
     return this.policyCanEdit && this.policyState.available && this.policyState.unknownFields.length === 0;
+  }
+  @Computed get supervisionScope():string { return supervisionScopeOf(this.form.data); }
+  @Builder supervisionMenu() {
+    Menu() {
+      ForEach(Wire.has(this.form.data,'agent_card_supervision') ? SUPERVISION_SCOPES : ['main_only','off'], (scope:string) => {
+        MenuItem({content:tr(supervisionScopeKey(scope))}).selectIcon(true).selected(this.supervisionScope===scope)
+          .onClick(()=>{ this.setSupervisionScope(scope); }).id('settings.supervision_scope.'+scope)
+      }, (scope:string)=>scope)
+    }
+  }
+  private setSupervisionScope(scope:string):void {
+    if (!this.policyCanEdit || this.form.savingAgentPermissions) return;
+    Haptics.tap();
+    this.form.setAgentCardSupervision(scope).catch(()=>undefined);
   }
 
   private policyValueLabel(field:string, knownKey:string):string {
@@ -807,6 +822,49 @@ export struct PermissionPolicyHomeSection {
                 .fontColor(PhoneStyle.settingsSecondary).width('100%')
             }.width('100%').padding({left:20,right:20,top:4,bottom:14}).alignItems(HorizontalAlign.Start)
               .id('settings.permission_policy.scope_notes')
+
+            if (this.supervisionScope) {
+              Divider().strokeWidth(Tokens.divider).color(PhoneStyle.settingsSeparator).margin({left:20,right:20})
+              Column({space:Tokens.spaceXs}) {
+                Text(tr('perm_settings_supervision_header'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(PhoneStyle.settingsLabel)
+                  .width('100%').textAlign(TextAlign.Start)
+                Button({type:ButtonType.Normal}) {
+                  Row({space:Tokens.spaceS}) {
+                    Column({space:Tokens.spaceXxs}) {
+                      Text(tr('perm_settings_supervision_row'))
+                        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('bodyUi'))
+                        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                        .fontColor(PhoneStyle.settingsLabel).width('100%').textAlign(TextAlign.Start)
+                      Text(tr(supervisionScopeKey(this.supervisionScope)))
+                        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('caption'))
+                        .maxFontScale(Tokens.typeMaxScale('caption'))
+                        .fontColor(PhoneStyle.settingsSecondary).width('100%').textAlign(TextAlign.Start)
+                    }.layoutWeight(1)
+                    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('14vp').fontColor([Colors.secondary])
+                  }.width('100%').constraintSize({minHeight:PhoneStyle.groupedRowHeight(this.environment.fontScale)})
+                    .padding({left:20,right:20,top:8,bottom:8})
+                }.width('100%').padding(0).backgroundColor(Color.Transparent)
+                  .enabled(!this.form.savingAgentPermissions && this.model.connected && !Wire.bool(this.form.data,'read_only'))
+                  .accessibilityText(tr('perm_settings_supervision_row') + ' · ' + tr(supervisionScopeKey(this.supervisionScope)))
+                  .bindMenu(this.supervisionMenu).id('settings.supervision_scope')
+                if (this.form.agentPermissionsNotice) {
+                  Text(tr(this.form.agentPermissionsNotice))
+                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.danger).width('100%')
+                    .id('settings.permission_policy.supervision_notice')
+                }
+              }.width('100%').padding({left:20,right:20,top:10,bottom:14}).alignItems(HorizontalAlign.Start)
+                .id('settings.permission_policy.supervision')
+            }
           }.width('100%').clip(true).alignItems(HorizontalAlign.Start).backgroundColor(Colors.card(this.elevated))
             .borderRadius(PhoneStyle.settingsGroupRadius)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.settingsGroupRadius})
