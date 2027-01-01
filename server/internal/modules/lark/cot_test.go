@@ -3,15 +3,20 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"pgregory.net/rapid"
 )
 
 // The words a turn says before a tool call go out as TEXT_MESSAGE_* narration outside any reasoning span;
@@ -265,6 +270,276 @@ func TestCotAlreadyTerminalMarksDoneWithoutOff(t *testing.T) {
 		})
 		if err := s.sink().cotEnd(context.Background(), "cot1", "om_cot", cotReasonDone); err != nil {
 			t.Fatalf("cotEnd returned error for already-terminal state: %v", err)
+		}
+	})
+}
+
+type cotStubHTTPStatusError struct {
+	status int
+	msg    string
+}
+
+func (e cotStubHTTPStatusError) Error() string   { return e.msg }
+func (e cotStubHTTPStatusError) HTTPStatus() int { return e.status }
+
+func TestCotPushTransientPreservesQueueAndRecovers(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"rpc_230429", feishuAPIError(230429)},
+		{"text_230429", errors.New("feishu cot append: 230429 operation rate limited")},
+		{"text_http400_nested_230429", errors.New("feishu cot append: HTTP 400: feishu cot append: 230429 operation rate limited")},
+		{"rpc_429", feishuAPIError(http.StatusTooManyRequests)},
+		{"text_http429", errors.New("feishu cot append: HTTP 429")},
+		{"rpc_502", feishuAPIError(http.StatusBadGateway)},
+		{"text_http502", errors.New("feishu cot append: HTTP 502 bad gateway")},
+		{"rpc_503", feishuAPIError(http.StatusServiceUnavailable)},
+		{"text_http503", errors.New("feishu cot append: HTTP 503 service unavailable")},
+		{"structured_http503", cotStubHTTPStatusError{status: http.StatusServiceUnavailable, msg: "upstream gateway unavailable"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := cotHub(t, false)
+			r, prog := cotRun(s)
+			withCot(s, r)
+			live := &runLive{cot: cotProgress{cot: "cot1", msg: "om_cot"}}
+			fail := true
+			var delivered []string
+			f := s.hub.(*fakeHub)
+			f.answerApp(AppFeishu, FeishuCotAppend, func(p json.RawMessage) (any, error) {
+				if fail {
+					return nil, tc.err
+				}
+				var m struct {
+					Events []botcard.CotEvent `json:"events"`
+				}
+				_ = json.Unmarshal(p, &m)
+				for _, e := range m.Events {
+					delivered = append(delivered, e.Type)
+				}
+				return map[string]any{}, nil
+			})
+
+			if !s.sink().cotPush(context.Background(), r, live, prog.items, nil) {
+				t.Fatalf("cotPush returned false on transient error %v", tc.err)
+			}
+			if live.cot.off || r.Ext["cot_off"] != "" {
+				t.Fatalf("transient error disabled CoT: off=%v ext=%v", live.cot.off, r.Ext)
+			}
+			if len(live.cot.queue) == 0 {
+				t.Fatal("transient error cleared pending event queue")
+			}
+			if got := len(f.appParams(AppFeishu, FeishuCotComplete)); got != 0 {
+				t.Fatalf("unexpected cot_complete calls on transient error: %d", got)
+			}
+
+			fail = false
+			if !s.sink().cotPush(context.Background(), r, live, prog.items, nil) {
+				t.Fatal("cotPush did not recover after transient error cleared")
+			}
+			if live.cot.off || r.Ext["cot_off"] != "" {
+				t.Fatalf("recovered cotPush disabled CoT: off=%v ext=%v", live.cot.off, r.Ext)
+			}
+			if len(live.cot.queue) != 0 {
+				t.Fatalf("queue still non-empty after recovery: %d", len(live.cot.queue))
+			}
+			if len(delivered) == 0 {
+				t.Fatal("expected queued events to be delivered on recovery push")
+			}
+		})
+	}
+}
+
+func TestCotEndRetriesTransientAndSucceeds(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"rpc_230429", feishuAPIError(230429)},
+		{"text_230429", errors.New("feishu cot complete: 230429 operation rate limited")},
+		{"rpc_429", feishuAPIError(http.StatusTooManyRequests)},
+		{"text_http429", errors.New("feishu cot complete: HTTP 429")},
+		{"rpc_502", feishuAPIError(http.StatusBadGateway)},
+		{"text_http502", errors.New("feishu cot complete: HTTP 502 bad gateway")},
+		{"rpc_503", feishuAPIError(http.StatusServiceUnavailable)},
+		{"text_http503", errors.New("feishu cot complete: HTTP 503 service unavailable")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := cotHub(t, false)
+			s.setLarkTimingList("cot_end_tries", []time.Duration{0, 0, 0})
+			attempts := 0
+			s.hub.(*fakeHub).answerApp(AppFeishu, FeishuCotComplete, func(json.RawMessage) (any, error) {
+				attempts++
+				if attempts < 3 {
+					return nil, tc.err
+				}
+				return map[string]any{}, nil
+			})
+			if err := s.sink().cotEnd(context.Background(), "cot1", "om_cot", cotReasonDone); err != nil {
+				t.Fatalf("cotEnd failed after transient retries: %v", err)
+			}
+			if attempts != 3 {
+				t.Fatalf("attempts = %d, want 3", attempts)
+			}
+		})
+	}
+}
+
+func TestCotPermanentErrorsDisablePushAndStopEndImmediately(t *testing.T) {
+	now := time.Unix(100, 0)
+	qp := botcodec.NewQuotaPause(func() time.Time { return now })
+	qp.RecordRefusal()
+	_, quotaPausedErr := qp.Allow()
+
+	cases := []struct {
+		name    string
+		err     error
+		refused bool
+	}{
+		{"rpc_99991672", feishuAPIError(99991672), true},
+		{"rpc_99991679", feishuAPIError(99991679), true},
+		{"rpc_99991403", feishuAPIError(botcodec.CodeMonthlyQuotaExceeded), false},
+		{"rpc_230002", feishuAPIError(230002), false},
+		{"rpc_230001", feishuAPIError(230001), false},
+		{"text_http429_99991403", errors.New("feishu cot append: HTTP 429: feishu cot append: 99991403 monthly quota exceeded"), false},
+		{"text_http500_99991403", errors.New("feishu cot append: HTTP 500: feishu cot append: 99991403 monthly quota exceeded"), false},
+		{"text_http429_99991672", errors.New("feishu cot append: HTTP 429: feishu cot append: 99991672 missing permission"), true},
+		{"text_http500_99991672", errors.New("feishu cot append: HTTP 500: feishu cot append: 99991672 missing permission"), true},
+		{"rpc_http500_99991403", &rpc.Error{Code: assistantwire.CodeFeishuAPI, Message: "feishu cot append: HTTP 500", Data: json.RawMessage(`{"code":99991403}`)}, false},
+		{"rpc_http429_99991672", &rpc.Error{Code: assistantwire.CodeFeishuAPI, Message: "feishu cot append: HTTP 429", Data: json.RawMessage(`{"code":99991672}`)}, true},
+		{"rpc_http500_230002", &rpc.Error{Code: assistantwire.CodeFeishuAPI, Message: "feishu cot append: HTTP 500", Data: json.RawMessage(`{"code":230002}`)}, false},
+		{"rpc_http503_230001", &rpc.Error{Code: assistantwire.CodeFeishuAPI, Message: "feishu cot append: HTTP 503", Data: json.RawMessage(`{"code":230001}`)}, false},
+		{"quota_paused_direct", quotaPausedErr, false},
+		{"quota_paused_rpc_transport_wrap", &rpc.Error{Code: assistantwire.CodeFeishuAPI, Message: quotaPausedErr.Error(), Data: json.RawMessage(`{"code":-1}`)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if cotPassing(tc.err) {
+				t.Fatalf("cotPassing(%v) = true, want false", tc.err)
+			}
+			if got := cotRefused(tc.err); got != tc.refused {
+				t.Fatalf("cotRefused(%v) = %v, want %v", tc.err, got, tc.refused)
+			}
+
+			s, _, _ := cotHub(t, false)
+			s.setLarkTimingList("cot_end_tries", []time.Duration{0, 0, 0})
+			r, prog := cotRun(s)
+			withCot(s, r)
+			live := &runLive{cot: cotProgress{cot: "cot1", msg: "om_cot"}}
+			f := s.hub.(*fakeHub)
+			f.answerApp(AppFeishu, FeishuCotAppend, func(json.RawMessage) (any, error) {
+				return nil, tc.err
+			})
+
+			if s.sink().cotPush(context.Background(), r, live, prog.items, nil) {
+				t.Fatalf("cotPush returned true on permanent error %v", tc.err)
+			}
+			if !live.cot.off || r.Ext["cot_off"] != "1" {
+				t.Fatalf("permanent error did not disable CoT: off=%v ext=%v", live.cot.off, r.Ext)
+			}
+			if len(live.cot.queue) != 0 {
+				t.Fatalf("permanent error left %d queued events", len(live.cot.queue))
+			}
+			completes := f.appParams(AppFeishu, FeishuCotComplete)
+			if len(completes) != 1 || completes[0]["reason"] != cotReasonError {
+				t.Fatalf("cot_complete calls = %v, want single reason=%q", completes, cotReasonError)
+			}
+
+			endAttempts := 0
+			f.answerApp(AppFeishu, FeishuCotComplete, func(json.RawMessage) (any, error) {
+				endAttempts++
+				return nil, tc.err
+			})
+			if err := s.sink().cotEnd(context.Background(), "cot1", "om_cot", cotReasonDone); err == nil {
+				t.Fatalf("cotEnd succeeded unexpectedly for permanent error %v", tc.err)
+			}
+			if endAttempts != 1 {
+				t.Fatalf("cotEnd attempts = %d, want 1 (must not retry permanent errors)", endAttempts)
+			}
+		})
+	}
+}
+
+func TestCotPassingClassificationProperties(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		rpcCode := rapid.SampledFrom([]int{
+			0,
+			99991672, 99991679,
+			botcodec.CodeMonthlyQuotaExceeded,
+			230001, 230002, 230006, 230013, 230099,
+			230020, 230429, 99991400, 99991500,
+			99991661, 99991662, 99991663,
+		}).Draw(rt, "rpcCode")
+		httpStatus := rapid.SampledFrom([]int{0, 200, 400, 403, 429, 500, 502, 503}).Draw(rt, "httpStatus")
+		format := rapid.SampledFrom([]string{"rpc", "canonical", "api_or_status"}).Draw(rt, "format")
+
+		var err error
+		switch {
+		case rpcCode > 0:
+			switch format {
+			case "rpc":
+				msg := fmt.Sprintf("feishu cot append: %d failure", rpcCode)
+				if httpStatus > 0 {
+					msg = fmt.Sprintf("feishu cot append: HTTP %d: %s", httpStatus, msg)
+				}
+				data, _ := json.Marshal(map[string]int{"code": rpcCode})
+				err = &rpc.Error{Code: assistantwire.CodeFeishuAPI, Message: msg, Data: data}
+			case "canonical":
+				if httpStatus > 0 {
+					err = fmt.Errorf("feishu cot append: HTTP %d: feishu cot append: %d failure", httpStatus, rpcCode)
+				} else {
+					err = fmt.Errorf("feishu cot append: %d failure", rpcCode)
+				}
+			default:
+				msg := "failure"
+				if httpStatus > 0 {
+					msg = fmt.Sprintf("HTTP %d failure", httpStatus)
+				}
+				err = &botcard.APIError{Op: "cot append", Code: rpcCode, Msg: msg}
+			}
+		case httpStatus > 0:
+			switch format {
+			case "rpc":
+				err = fmt.Errorf("feishu cot append: HTTP %d", httpStatus)
+			case "canonical":
+				err = fmt.Errorf("feishu cot complete: HTTP %d upstream error", httpStatus)
+			default:
+				err = cotStubHTTPStatusError{status: httpStatus, msg: "gateway status error"}
+			}
+		default:
+			err = errors.New("feishu cot append: uncoded failure")
+		}
+
+		passing := cotPassing(err)
+		refused := cotRefused(err)
+		if passing && refused {
+			rt.Fatalf("cotPassing and cotRefused must be mutually exclusive for %v", err)
+		}
+
+		switch rpcCode {
+		case 99991672, 99991679:
+			if !refused || passing {
+				rt.Fatalf("scope refusal %d (http=%d fmt=%s): refused=%v passing=%v, want true/false", rpcCode, httpStatus, format, refused, passing)
+			}
+		case botcodec.CodeMonthlyQuotaExceeded:
+			if passing {
+				rt.Fatalf("monthly quota %d (http=%d fmt=%s): passing=true, want false", rpcCode, httpStatus, format)
+			}
+		case 230001, 230002, 230006, 230013, 230099:
+			if passing {
+				rt.Fatalf("permanent code %d (http=%d fmt=%s): passing=true, want false", rpcCode, httpStatus, format)
+			}
+		case 230020, 230429, 99991400, 99991500, 99991661, 99991662, 99991663:
+			if !passing {
+				rt.Fatalf("transient code %d (http=%d fmt=%s): passing=false, want true", rpcCode, httpStatus, format)
+			}
+		case 0:
+			wantTransientHTTP := httpStatus == 429 || (httpStatus >= 500 && httpStatus < 600)
+			if passing != wantTransientHTTP {
+				rt.Fatalf("bare http=%d (fmt=%s): passing=%v, want %v", httpStatus, format, passing, wantTransientHTTP)
+			}
 		}
 	})
 }
