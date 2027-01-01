@@ -216,7 +216,7 @@ func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishC
 	if sess.OpenedBy != "" || isExternalOrigin(sess.Origin) {
 		return resolvedCaller{}, errors.New("web_publish: externally initiated sessions cannot publish web pages")
 	}
-	trust, terr := p.host.SessionOriginTrust(ctx, canonMachine, session, sess.Assistant, !sess.Assistant)
+	trust, terr := p.host.SessionOriginTrust(ctx, canonMachine, session, sess.Assistant, false, !sess.Assistant)
 	if terr != nil {
 		return resolvedCaller{}, errors.New("web_publish: cannot verify session origin; refusing fail-closed")
 	}
@@ -334,7 +334,7 @@ func (p *Port) checkOriginConversation(ctx context.Context, convID string) (from
 	if extwire.IsWebBundleReviewSession(convID) {
 		return false, errors.New("web_publish: restricted review sessions cannot publish web pages")
 	}
-	trust, terr := p.host.SessionOriginTrust(ctx, "", convID, true, false)
+	trust, terr := p.host.SessionOriginTrust(ctx, "", convID, true, false, false)
 	if terr != nil {
 		return false, errors.New("web_publish: cannot verify originating conversation; refusing fail-closed")
 	}
@@ -445,7 +445,7 @@ func (p *Port) walkAncestors(ctx context.Context, canonMachine string, root prot
 			return false, errors.New("web_publish: subagents of restricted review sessions cannot publish web pages")
 		}
 		ancSess, ancOK := p.host.Session(ctx, cur.machine, cur.session)
-		trust, terr := p.host.SessionOriginTrust(ctx, cur.machine, cur.session, ancOK && ancSess.Assistant, true)
+		trust, terr := p.host.SessionOriginTrust(ctx, cur.machine, cur.session, ancOK && ancSess.Assistant, true, true)
 		if terr != nil {
 			return false, errors.New("web_publish: cannot verify parent conversation origin; refusing fail-closed")
 		}

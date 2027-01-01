@@ -628,7 +628,7 @@ func (h webPublishHost) Session(ctx context.Context, machine, id string) (proto.
 	return proto.Session{}, false
 }
 
-func (h webPublishHost) SessionOriginTrust(ctx context.Context, machine, session string, assistant, checkExternalAgent bool) (webpublishadapt.SessionOriginTrust, error) {
+func (h webPublishHost) SessionOriginTrust(ctx context.Context, machine, session string, assistant, inferAssistant, checkExternalAgent bool) (webpublishadapt.SessionOriginTrust, error) {
 	o, err := h.s.origins().On(ctx, machine, session)
 	if err != nil {
 		return webpublishadapt.SessionOriginTrust{}, err
@@ -653,7 +653,7 @@ func (h webPublishHost) SessionOriginTrust(ctx context.Context, machine, session
 	if err != nil || guest {
 		return makeTrust(guest, false, false, false, false), err
 	}
-	if linked, ierr := h.s.inboxSessionLinked(ctx, effMachine, session, assistant || (checkExternalAgent && o.Noted())); ierr != nil || linked {
+	if linked, ierr := h.s.inboxSessionLinked(ctx, effMachine, session, assistant || (inferAssistant && o.Noted())); ierr != nil || linked {
 		return makeTrust(false, linked, false, false, false), ierr
 	}
 	if rep, rerr := h.s.isReporterChecked(ctx, session); rerr != nil || rep {

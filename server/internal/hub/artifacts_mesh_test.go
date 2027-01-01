@@ -403,7 +403,7 @@ func (h *memberBusWebPublishHost) Session(_ context.Context, _, id string) (prot
 	s, ok := h.sessions[id]
 	return s, ok
 }
-func (h *memberBusWebPublishHost) SessionOriginTrust(context.Context, string, string, bool, bool) (webpublishadapt.SessionOriginTrust, error) {
+func (h *memberBusWebPublishHost) SessionOriginTrust(context.Context, string, string, bool, bool, bool) (webpublishadapt.SessionOriginTrust, error) {
 	return webpublishadapt.SessionOriginTrust{}, nil
 }
 func (h *memberBusWebPublishHost) AssistantActivity(context.Context, string, string) (bool, bool, bool, error) {

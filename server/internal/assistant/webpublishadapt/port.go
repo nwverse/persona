@@ -52,7 +52,7 @@ type Host interface {
 	CanonicalMachine(machine string) string
 	ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string
 	Session(ctx context.Context, machine, id string) (proto.Session, bool)
-	SessionOriginTrust(ctx context.Context, machine, session string, assistant, checkExternalAgent bool) (SessionOriginTrust, error)
+	SessionOriginTrust(ctx context.Context, machine, session string, assistant, inferAssistant, checkExternalAgent bool) (SessionOriginTrust, error)
 	AssistantActivity(ctx context.Context, machine, session string) (outward, routine, background bool, err error)
 	AgentTodoLinks(ctx context.Context, machine, session, cwd string) ([]TodoOriginInfo, error)
 	AgentParentSession(ctx context.Context, machine, session string) (parentMachine, parentSession, origin string, found bool, err error)

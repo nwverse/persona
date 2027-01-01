@@ -358,7 +358,7 @@ func (h *fakeHost) Session(_ context.Context, m, id string) (proto.Session, bool
 	}
 	return proto.Session{MachineID: m, SessionID: id, Assistant: h.assistantSession}, true
 }
-func (h *fakeHost) SessionOriginTrust(_ context.Context, m, s string, _, checkExternalAgent bool) (webpublishadapt.SessionOriginTrust, error) {
+func (h *fakeHost) SessionOriginTrust(_ context.Context, m, s string, _, _, checkExternalAgent bool) (webpublishadapt.SessionOriginTrust, error) {
 	if h.originErr != nil {
 		return webpublishadapt.SessionOriginTrust{}, h.originErr
 	}
