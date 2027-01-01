@@ -50,8 +50,6 @@ SIGNATURES = {
     "coreProjectSort": [("input", "string")],
     "coreProjectAgentViews": [("input", "string")],
     "coreProjectNeedsYou": [("input", "string")],
-    "coreProjectAgentBots": [("input", "string")],
-    "coreProjectAttention": [("input", "string")],
     "coreProjectEntries": [("input", "string")],
     "coreProjectTriage": [("input", "string")],
     "coreProjectSidebarChats": [("input", "string")],
@@ -70,6 +68,7 @@ SIGNATURES = {
     "coreProjectFileKinds": [("input", "string")],
     "coreProjectCountsViews": [("input", "string")],
     "coreProjectTokenCount": [("input", "string")],
+    "coreProjectToolNames": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],
@@ -80,6 +79,8 @@ SIGNATURES = {
     "coreProjectTaskIndex": [("input", "string")],
     "coreProjectTurns": [("input", "string")],
     "coreProjectMarkdown": [("input", "string")],
+    "coreProjectAgentBots": [("input", "string")],
+    "coreProjectAttention": [("input", "string")],
 }
 
 

@@ -174,3 +174,144 @@ func TestUsageDayRoute(t *testing.T) {
 		}
 	}
 }
+
+// TestUsageDayMidnightDST verifies zones where local midnight does not exist (spring-forward
+// at 00:00, e.g. America/Santiago 2024-09-08), repeats on East-of-UTC fall-back (Asia/Amman
+// 2021-10-29), or is skipped across the date line (Pacific/Apia 2011-12-30).
+func TestUsageDayMidnightDST(t *testing.T) {
+	santiago, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatalf("load America/Santiago: %v", err)
+	}
+	now := time.Date(2024, 9, 9, 12, 0, 0, 0, santiago)
+	wantStart := time.Date(2024, 9, 8, 1, 0, 0, 0, santiago) // 2024-09-08T04:00:00Z
+	wantEnd := time.Date(2024, 9, 9, 0, 0, 0, 0, santiago)   // 2024-09-09T03:00:00Z
+
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"empty_yesterday", ""},
+		{"explicit_spring_forward_date", "2024-09-08"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			day, ok := usageDayDate(tc.in, now, santiago)
+			if !ok {
+				t.Fatalf("usageDayDate(%q) = ok=false, want true", tc.in)
+			}
+			if !day.Equal(wantStart) {
+				t.Fatalf("usageDayDate(%q) = %s, want %s", tc.in, day.Format(time.RFC3339), wantStart.Format(time.RFC3339))
+			}
+
+			st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
+			st.spans = []db.UsageDirSpan{{Span: 0, Machine: "a", Dir: "~/p", Model: "opus", Output: 42, Requests: 1}}
+			d := newTestDevices(t)
+			d.opts.Store, d.opts.Location = st, func() *time.Location { return santiago }
+
+			out, err := d.usageDay(context.Background(), day, santiago)
+			if err != nil {
+				t.Fatalf("usageDay: %v", err)
+			}
+			if out.Date != "2024-09-08" {
+				t.Fatalf("out.Date = %q, want %q", out.Date, "2024-09-08")
+			}
+			if len(st.bounds) != 2 || !st.bounds[0].Equal(wantStart) || !st.bounds[1].Equal(wantEnd) {
+				t.Fatalf("bounds = %v, want [%s, %s)", st.bounds, wantStart.Format(time.RFC3339), wantEnd.Format(time.RFC3339))
+			}
+			if got := st.bounds[1].Sub(st.bounds[0]); got != 23*time.Hour {
+				t.Fatalf("day duration = %v, want 23h", got)
+			}
+			if tokensTotal(out.Total) != 42 {
+				t.Fatalf("total = %d, want 42", tokensTotal(out.Total))
+			}
+		})
+	}
+
+	// The day before spring-forward (2024-09-07) must keep its full 24 hours up to 2024-09-08T04:00:00Z.
+	t.Run("day_before_spring_forward_keeps_23h_hour", func(t *testing.T) {
+		day7, ok := usageDayDate("2024-09-07", now, santiago)
+		if !ok {
+			t.Fatal("usageDayDate(2024-09-07) = false")
+		}
+		st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
+		d := newTestDevices(t)
+		d.opts.Store, d.opts.Location = st, func() *time.Location { return santiago }
+		out, err := d.usageDay(context.Background(), day7, santiago)
+		if err != nil {
+			t.Fatalf("usageDay: %v", err)
+		}
+		wantDay7Start := time.Date(2024, 9, 7, 0, 0, 0, 0, santiago)
+		if out.Date != "2024-09-07" || len(st.bounds) != 2 || !st.bounds[0].Equal(wantDay7Start) || !st.bounds[1].Equal(wantStart) {
+			t.Fatalf("day7 = %+v, bounds = %v, want [%s, %s)", out, st.bounds, wantDay7Start.Format(time.RFC3339), wantStart.Format(time.RFC3339))
+		}
+		if got := st.bounds[1].Sub(st.bounds[0]); got != 24*time.Hour {
+			t.Fatalf("day7 duration = %v, want 24h", got)
+		}
+	})
+
+	// Earliest selectable calendar boundary (371-day window) landing directly on 2024-09-08.
+	t.Run("earliest_window_boundary_on_spring_forward", func(t *testing.T) {
+		now371 := time.Date(2025, 9, 13, 12, 0, 0, 0, santiago) // 370 days after 2024-09-08
+		day, ok := usageDayDate("2024-09-08", now371, santiago)
+		if !ok || !day.Equal(wantStart) {
+			t.Fatalf("earliest 2024-09-08: got (%s, %v), want (%s, true)", day.Format(time.RFC3339), ok, wantStart.Format(time.RFC3339))
+		}
+		if _, ok := usageDayDate("2024-09-07", now371, santiago); ok {
+			t.Fatalf("2024-09-07 should be before the 371-day window")
+		}
+	})
+
+	// East-of-UTC repeated midnight on fall-back (Asia/Amman 2021-10-29: 00:00+03 -> 00:00+02, 25 hours).
+	amman, err := time.LoadLocation("Asia/Amman")
+	if err != nil {
+		t.Fatalf("load Asia/Amman: %v", err)
+	}
+	t.Run("east_of_utc_repeated_midnight_fallback", func(t *testing.T) {
+		nowAmman := time.Date(2021, 10, 30, 12, 0, 0, 0, amman)
+		day, ok := usageDayDate("2021-10-29", nowAmman, amman)
+		if !ok {
+			t.Fatal("usageDayDate(2021-10-29) = false")
+		}
+		wantFirstMidnight := time.Date(2021, 10, 28, 21, 0, 0, 0, time.UTC).In(amman) // 2021-10-29T00:00:00+03:00
+		if !day.Equal(wantFirstMidnight) {
+			t.Fatalf("amman day start = %s, want %s", day.Format(time.RFC3339), wantFirstMidnight.Format(time.RFC3339))
+		}
+		st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
+		d := newTestDevices(t)
+		d.opts.Store, d.opts.Location = st, func() *time.Location { return amman }
+		out, err := d.usageDay(context.Background(), day, amman)
+		if err != nil {
+			t.Fatalf("usageDay: %v", err)
+		}
+		if out.Date != "2021-10-29" || len(st.bounds) != 2 || st.bounds[1].Sub(st.bounds[0]) != 25*time.Hour {
+			t.Fatalf("amman out=%+v bounds=%v dur=%v", out, st.bounds, st.bounds[1].Sub(st.bounds[0]))
+		}
+	})
+
+	// Skipped date-line calendar day (Pacific/Apia 2011-12-30): calendar lookup accepts the date
+	// and usageDayFor returns an empty zero-token day labeled "2011-12-30" without querying 12-31.
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatalf("load Pacific/Apia: %v", err)
+	}
+	t.Run("skipped_dateline_day_returns_empty_with_own_label", func(t *testing.T) {
+		nowApia := time.Date(2011, 12, 31, 12, 0, 0, 0, apia)
+		for _, in := range []string{"", "2011-12-30"} {
+			cal, ok := usageDayCalendar(in, nowApia, apia)
+			if !ok || cal.Format(time.DateOnly) != "2011-12-30" {
+				t.Fatalf("usageDayCalendar(%q) = (%s, %v), want (2011-12-30, true)", in, cal.Format(time.DateOnly), ok)
+			}
+			st := &usageDayStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}}
+			st.spans = []db.UsageDirSpan{{Span: 0, Machine: "a", Dir: "~/p", Model: "opus", Output: 99, Requests: 1}}
+			d := newTestDevices(t)
+			d.opts.Store, d.opts.Location = st, func() *time.Location { return apia }
+			out, err := d.usageDayFor(context.Background(), cal, apia)
+			if err != nil {
+				t.Fatalf("usageDayFor(%q): %v", in, err)
+			}
+			if out.Date != "2011-12-30" || !out.Stored || tokensTotal(out.Total) != 0 || out.Machines == nil || out.Models == nil || len(st.bounds) != 0 {
+				t.Fatalf("skipped day (%q) = %+v, store bounds = %v", in, out, st.bounds)
+			}
+		}
+	})
+}

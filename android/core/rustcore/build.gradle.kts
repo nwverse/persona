@@ -113,8 +113,6 @@ tasks.withType<Test>().configureEach {
         jvmArgumentProviders.add(FileContentProperty("persona.core.library", files(buildHostCore.flatMap { it.library })))
     }
     if (name == "test") {
-        inputs.file(coreWorkspace.file("tests/agent_summaries_manifest.json"))
-            .withPropertyName("agentSummariesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/entries_manifest.json"))
             .withPropertyName("entriesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/triage_manifest.json"))
@@ -145,6 +143,10 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("cardActionsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/link_routing_permission_title_manifest.json"))
             .withPropertyName("linkRoutingPermissionTitleManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/tool_names_manifest.json"))
+            .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/agent_summaries_manifest.json"))
+            .withPropertyName("agentSummariesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

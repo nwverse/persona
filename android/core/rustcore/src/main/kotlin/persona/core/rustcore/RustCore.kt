@@ -106,11 +106,6 @@ internal object NativeBridge {
     /** Replays a complete Agents Needs You snapshot. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectNeedsYou(input: String): String
 
-    /** Off-thread bot and Persona Link replays. Empty on rejection; no Android Release exports. */
-    @JvmStatic external fun projectAgentBots(input: String): String
-
-    @JvmStatic external fun projectAttention(input: String): String
-
     /** Replays a caller-timed Assistant entries snapshot. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectEntries(input: String): String
 
@@ -162,6 +157,9 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectTokenCount(input: String): String
 
+    /** Host/debug tool replay only. Failure is empty, unlike JSON null, an empty subject or an empty list. */
+    @JvmStatic external fun projectToolNames(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 
@@ -188,4 +186,8 @@ internal object NativeBridge {
 
     /** Projects the viewed-image strip for the first represented work group in a lines input. Pure function. */
     @JvmStatic external fun projectViewedImages(input: String): String
+    /** Off-thread bot and Persona Link replays. Empty on rejection; no Android Release exports. */
+    @JvmStatic external fun projectAgentBots(input: String): String
+
+    @JvmStatic external fun projectAttention(input: String): String
 }

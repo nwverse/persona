@@ -64,7 +64,7 @@ spec/
     minutes-wait/     what the minutes line says while the minutes wait for the final pass, with its progress, checked by the hub, iOS and web
     speakers-align/   speaker timeline numbering, overlap pairing, trimming, two-layer alignment, eligibility, stats and quality checks, checked by the hub (web and mock later)
     speakers-names/   speaker display-name four-row table (including also) and roster edit rules (naming, auto-merge, undo, no chains, clear), checked by the hub (web and mock later)
-    tool-names/       tool names, subjects and arguments in words, checked by Android (iOS later)
+    tool-names/       tool names, subjects, command lines and structured arguments; Android and native host replays
     sidebar-chats/    ordered directions, pins, chat groups, Waiting and Recent in the Persona sidebar
     background-fold/  which settled background rounds stay visible, why, and which item is marked
     session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
@@ -129,7 +129,7 @@ spec/
 | sync-driver | [README](fixtures/sync-driver/README.md): single-group socket, retry, cursor and lifecycle decisions derived from iOS and replayed against the pure Rust driver (#9783) |
 | cache-window | [README](fixtures/cache-window/README.md): iOS-derived chat tails, replayed by Rust, Kotlin/JNI and the ArkTS host |
 | stream-chunks | [README](fixtures/stream-chunks/README.md): the pure Rust projection of iOS `StreamChunks.split`, with source-cited Apple cases (#8607) |
-| tool-names | [README](fixtures/tool-names/README.md): a tool no table names in words ("GitHub · Create issue"), what its call is about, a shell's command line and its arguments as a key/value list, checked by Android; iOS's own tests hold the same cases until it reads them (#4339) |
+| tool-names | [README](fixtures/tool-names/README.md): eight checks for names, MCP labels and matching, subjects, shell commands and ordered argument rows. Android and the [Rust projection](../native/app-core/README.md#tool-call-presentation-52404), C11, host JNI and the ArkTS host replay the same 81 cases. The [native manifest](../native/app-core/tests/tool_names_manifest.json) pins names and order only. Swift is the reference; HarmonyOS's existing TypeScript reader covers three naming checks. |
 | fold-changes | [Changed files](fixtures/fold-changes/README.md): 13 cases for successful edits, ordered paths, line counts and clipping (#5157). Go and Web share these with the [Rust projection](../native/app-core/README.md#transcript-fold-summaries-52259), C11, host JNI and the ArkTS host. |
 | fold-sources | [Web sources](fixtures/fold-sources/README.md): 11 cases for opened pages, search results, clipping, titles and order (#9132). Go, Web, Rust, C11, host JNI and the ArkTS host read the same cases. The [native manifest](../native/app-core/tests/fold_summary_manifest.json) pins names and order for both summaries. |
 | reply-language | [README](fixtures/reply-language/README.md): the language a reply is written in as the hub reads it off its words (`text_lang`), and whether the web and the iPhone offer Translate under it in each interface language (#21695) |

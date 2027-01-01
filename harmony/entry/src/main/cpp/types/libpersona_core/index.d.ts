@@ -17,8 +17,6 @@ export interface PersonaCoreNative {
   coreProjectSort(input: string): string;
   coreProjectAgentViews(input: string): string;
   coreProjectNeedsYou(input: string): string;
-  coreProjectAgentBots(input: string): string;
-  coreProjectAttention(input: string): string;
   coreProjectEntries(input: string): string;
   coreProjectTriage(input: string): string;
   coreProjectSidebarChats(input: string): string;
@@ -37,6 +35,7 @@ export interface PersonaCoreNative {
   coreProjectFileKinds(input: string): string;
   coreProjectCountsViews(input: string): string;
   coreProjectTokenCount(input: string): string;
+  coreProjectToolNames(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;
@@ -47,6 +46,8 @@ export interface PersonaCoreNative {
   coreProjectTaskIndex(input: string): string;
   coreProjectTurns(input: string): string;
   coreProjectMarkdown(input: string): string;
+  coreProjectAgentBots(input: string): string;
+  coreProjectAttention(input: string): string;
 }
 
 declare const native: PersonaCoreNative;

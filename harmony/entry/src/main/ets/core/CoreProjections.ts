@@ -10,9 +10,6 @@ export interface CoreProjectionHooks {
   coreProjectSort?: (input: string) => string;
   coreProjectAgentViews?: (input: string) => string;
   coreProjectNeedsYou?: (input: string) => string;
-  /** Optional off-thread replays. The manager still supplies live rows and counts. */
-  coreProjectAgentBots?: (input: string) => string;
-  coreProjectAttention?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
   /** Optional replay only. Never overrides the manager's To-do list or counts. */
@@ -46,6 +43,8 @@ export interface CoreProjectionHooks {
   /** Optional replays only. Keep the existing view store and token reader in production. */
   coreProjectCountsViews?: (input: string) => string;
   coreProjectTokenCount?: (input: string) => string;
+  /** Optional tool display replay only. An empty string signals unavailability. */
+  coreProjectToolNames?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -56,6 +55,9 @@ export interface CoreProjectionHooks {
   coreProjectTaskIndex?: (input: string) => string;
   coreProjectTurns?: (input: string) => string;
   coreProjectMarkdown?: (input: string) => string;
+  /** Optional off-thread replays. The manager still supplies live rows and counts. */
+  coreProjectAgentBots?: (input: string) => string;
+  coreProjectAttention?: (input: string) => string;
 }
 
 export type CoreProjectionHookName = keyof CoreProjectionHooks;
@@ -71,8 +73,6 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectSort) next.coreProjectSort = source.coreProjectSort;
   if (source.coreProjectAgentViews) next.coreProjectAgentViews = source.coreProjectAgentViews;
   if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
-  if (source.coreProjectAgentBots) next.coreProjectAgentBots = source.coreProjectAgentBots;
-  if (source.coreProjectAttention) next.coreProjectAttention = source.coreProjectAttention;
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
   if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
   if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
@@ -91,6 +91,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectFileKinds) next.coreProjectFileKinds = source.coreProjectFileKinds;
   if (source.coreProjectCountsViews) next.coreProjectCountsViews = source.coreProjectCountsViews;
   if (source.coreProjectTokenCount) next.coreProjectTokenCount = source.coreProjectTokenCount;
+  if (source.coreProjectToolNames) next.coreProjectToolNames = source.coreProjectToolNames;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -101,6 +102,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectTaskIndex) next.coreProjectTaskIndex = source.coreProjectTaskIndex;
   if (source.coreProjectTurns) next.coreProjectTurns = source.coreProjectTurns;
   if (source.coreProjectMarkdown) next.coreProjectMarkdown = source.coreProjectMarkdown;
+  if (source.coreProjectAgentBots) next.coreProjectAgentBots = source.coreProjectAgentBots;
+  if (source.coreProjectAttention) next.coreProjectAttention = source.coreProjectAttention;
   return next;
 }
 
@@ -128,8 +131,6 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectSort) merged.coreProjectSort = hooks.coreProjectSort;
   if (hooks.coreProjectAgentViews) merged.coreProjectAgentViews = hooks.coreProjectAgentViews;
   if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
-  if (hooks.coreProjectAgentBots) merged.coreProjectAgentBots = hooks.coreProjectAgentBots;
-  if (hooks.coreProjectAttention) merged.coreProjectAttention = hooks.coreProjectAttention;
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
   if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
   if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
@@ -148,6 +149,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
   if (hooks.coreProjectCountsViews) merged.coreProjectCountsViews = hooks.coreProjectCountsViews;
   if (hooks.coreProjectTokenCount) merged.coreProjectTokenCount = hooks.coreProjectTokenCount;
+  if (hooks.coreProjectToolNames) merged.coreProjectToolNames = hooks.coreProjectToolNames;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -158,6 +160,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectTaskIndex) merged.coreProjectTaskIndex = hooks.coreProjectTaskIndex;
   if (hooks.coreProjectTurns) merged.coreProjectTurns = hooks.coreProjectTurns;
   if (hooks.coreProjectMarkdown) merged.coreProjectMarkdown = hooks.coreProjectMarkdown;
+  if (hooks.coreProjectAgentBots) merged.coreProjectAgentBots = hooks.coreProjectAgentBots;
+  if (hooks.coreProjectAttention) merged.coreProjectAttention = hooks.coreProjectAttention;
   activeHooks = merged;
   clearCoreProjectionCaches();
   notifyConsumers();
@@ -208,6 +212,11 @@ export function projectCountsViewsOrFallback<T>(input: string, decode: (json: st
 
 export function projectTokenCountOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectTokenCount, input, decode, pureTS);
+}
+
+/** Replay only. A decoded null, empty subject or empty arguments array is a successful result. */
+export function projectToolNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectToolNames, input, decode, pureTS);
 }
 
 export type LinkUrlClass = 'public' | 'private' | 'metadata' | 'invalid';

@@ -285,7 +285,7 @@ func (c *CodexConn) ThreadGone(thread string) {
 }
 
 // SettingsChanged takes in settings someone else changed. A policy among them invalidates the thread acknowledgement.
-func (c *CodexConn) SettingsChanged(ev W123CodexNotification) {
+func (c *CodexConn) SettingsChanged(ev CodexNotification) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ev.Settings().HasPolicy() {

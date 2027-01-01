@@ -1046,7 +1046,7 @@ a field the user (or another extension) holds refuses the whole update with `con
 The locked fields it writes become its own with `evidence` (`[{chat, day, n?, note?}]`, at most 20, kept in the entity's `meta.provenance`, visible in `kb.get`); `lock: false` holds nothing; `unlock: [fields]` hands back fields it holds.
 `before` is each written field's previous value (`null` when unset, the old `summary` text), for the extension's undo. Rules and how this sits with the built-in pipeline: [Knowledge base](../assistant/knowledge.md#who-holds-a-field-6100).
 
-The update fields follow the existing knowledge base update API, plus `pinned`, `lock` and `remove_people/remove_chats/remove_aliases/remove_projects`.
+The update fields follow the existing knowledge base update API, plus `pinned`, `lock` and `remove_people/remove_chats/remove_aliases/remove_dirs/remove_projects`.
 A link the user removed (`excluded` in the entity's meta, `removed` in `kb.get`) is not made again: it is dropped from `people` / `chats` / `projects` and named in `ignored`, and the rest applies ("Removed links" in `docs/assistant/knowledge.md`).
 
 ### Writing recordings and minutes
@@ -1870,12 +1870,16 @@ The contribution (extension point `memory_sources`, version 1, namespace `memory
 
 | Method | Parameters → answer | Notes |
 | --- | --- | --- |
-| `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Read-only: answering changes nothing in the program's state. |
+| `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?, standing_first?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Optional `standing_first: true` on a page explicitly promises that all earlier pages contained only standing entries and that this page's standing rows precede its non-standing rows. Only with that declaration may the manager stop at the first non-standing row; omitted or false keeps full pagination, and older hubs ignore the unknown field. A zero-standing result without the promise is not a confirmed empty set: it neither replaces the last confirmed standing snapshot nor marks the source ready. Read-only: answering changes nothing in the program's state. |
 
 **Host configuration for scoped recall.** Without a primary in `extension_memory_engines` in `manager.json`, the
 manager discovers enabled memory sources as usual. Selecting a primary switches reads to scoped engines
 in primary and supplemental order. The owner can read the installation time and approved permission digest in the
-`memory_installation` object of the extension's existing detail response.
+`memory_installation` object of the extension's existing detail response. For a legacy standing source that object also
+carries `standing_ready`, `standing_entries`, `standing_age_ms` and `standing_refreshing`. Extension readiness and a
+detail poll start at most one detached standing-prefix preheat; a cut-over check can poll
+`memory_installation.standing_ready == true` on `GET /api/v1/extensions/{id}` before sending traffic. A change, restart,
+purge or TTL expiry makes it false until a newly fenced read completes.
 
 ```json
 {
@@ -2018,11 +2022,28 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
 - **Errors**: the base error codes, or `not_ready` (the entries are not loaded yet) and `failed` with a one-line
   message. A timeout, an answer that is too large, a page whose own fields (`entries` as an array, `tagged`, `has_more`,
   `after`, `standing_bytes`) do not hold to the schema, or a program that does not run fails that contribution.
-  The manager logs the failure and uses only providers that answered this read. It never substitutes an earlier batch.
+  The manager logs the failure and uses only providers that answered this read, except for the narrow standing-only
+  last-known-good reuse described below.
 - **Who calls**: the manager only, for the owner's personal assemblies; no other extension, device or token can.
 - **How often**: the manager reads standing entries on demand. An assembly may wait for the provider.
-  `memory.changed` is accepted for compatibility and does not cancel or schedule reads. An in-flight read
-  can return a snapshot taken before a concurrent withdrawal. The next read asks the provider again.
+  `memory.changed` does not cancel or schedule a provider call, but it immediately invalidates the previous snapshot
+  and prevents an in-flight read from publishing one. An in-flight read can still return a snapshot taken before a
+  concurrent withdrawal; the generation check makes the assistant discard a batch crossed by the notification. The
+  next read asks the provider again.
+  For a standing read whose source declares `standing_first: true` on the page, the manager stops following cursors
+  after the page that crosses from the ordered standing prefix into ranked non-standing rows; undeclared sources keep
+  full pagination. A complete healthy prefix read with `standing_first: true` and an active standing entry may be retained
+  in process memory for at most 15 minutes; an omitted/false declaration cannot publish, clear or mark that snapshot ready.
+  A later deadline, temporary transport failure or local read backoff may reuse those raw pages only with the same
+  process generation, settings/grant epoch and purge epoch. Every reuse still runs the conversation's current
+  applicability, visibility and permission filtering. If the foreground attempt fails, at most one detached
+  completion per source continues under the original page/total bounds and can publish for later turns; there is no
+  timer, polling loop or blocked wait for that completion. `memory.changed`, restart, disable or settings/grant
+  changes, purge, a confirmed empty read and TTL expiry discard the snapshot instead. Nothing is persisted or shared
+  across hub processes. During a context stand-in, the live resolver keeps its usual bounded pass; a miss gets one
+  cache-only render pass, and an unavailable or invalid snapshot leaves the old standing section stripped. The logs
+  report `standing_lkg_live`, `standing_lkg_served`, `standing_lkg_refresh_started`, `standing_lkg_refresh_stored` and
+  `standing_lkg_invalidated` with the invalidation reason, latency, age and entry counts, never entry text.
   Several memory extensions are merged: an untagged
   one's entries are in no track (the strictest rule), a tagged one's keep theirs, and an id another one gave first is
   dropped.

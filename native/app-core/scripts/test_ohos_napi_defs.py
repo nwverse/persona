@@ -27,8 +27,6 @@ RECORDS = [
     "function coreProjectSort(input: string): string",
     "function coreProjectAgentViews(input: string): string",
     "function coreProjectNeedsYou(input: string): string",
-    "function coreProjectAgentBots(input: string): string",
-    "function coreProjectAttention(input: string): string",
     "function coreProjectEntries(input: string): string",
     "function coreProjectTriage(input: string): string",
     "function coreProjectSidebarChats(input: string): string",
@@ -47,6 +45,7 @@ RECORDS = [
     "function coreProjectFileKinds(input: string): string",
     "function coreProjectCountsViews(input: string): string",
     "function coreProjectTokenCount(input: string): string",
+    "function coreProjectToolNames(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",
@@ -57,6 +56,8 @@ RECORDS = [
     "function coreProjectTaskIndex(input: string): string",
     "function coreProjectTurns(input: string): string",
     "function coreProjectMarkdown(input: string): string",
+    "function coreProjectAgentBots(input: string): string",
+    "function coreProjectAttention(input: string): string",
 ]
 
 

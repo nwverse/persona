@@ -95,8 +95,6 @@ class AndroidPackageReportTests(unittest.TestCase):
             self.assertEqual(run().returncode, 0)
             for lib in libs:
                 for symbol in ('Java_persona_core_rustcore_NativeBridge_sync', 'persona_core_sync',
-                               'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
-                               'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention',
                                'Java_persona_core_rustcore_NativeBridge_projectTriage', 'persona_core_project_triage',
                                'Java_persona_core_rustcore_NativeBridge_projectSidebarChats',
                                'persona_core_project_sidebar_chats',
@@ -119,7 +117,10 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectModelNames', 'persona_core_project_model_names',
                                'Java_persona_core_rustcore_NativeBridge_projectFileKinds', 'persona_core_project_file_kinds',
                                'Java_persona_core_rustcore_NativeBridge_projectCountsViews', 'persona_core_project_counts_views',
-                               'Java_persona_core_rustcore_NativeBridge_projectTokenCount', 'persona_core_project_token_count'):
+                               'Java_persona_core_rustcore_NativeBridge_projectTokenCount', 'persona_core_project_token_count',
+                               'Java_persona_core_rustcore_NativeBridge_projectToolNames', 'persona_core_project_tool_names',
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
+                               'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)

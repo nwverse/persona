@@ -54,12 +54,12 @@ func TestLauncherGatewayConfigDirAndEnvPrecedence(t *testing.T) {
 		t.Fatalf("explicit config dir = %q, want %q", got, custom)
 	}
 
-	base, key, hdrs := W122GatewayEnv(
+	base, key, hdrs := GatewayEnv(
 		map[string]string{"ANTHROPIC_BASE_URL": "https://env.example", "ANTHROPIC_API_KEY": "env-key", "ANTHROPIC_CUSTOM_HEADERS": "X-Env: 1"},
 		map[string]string{"ANTHROPIC_CUSTOM_HEADERS": ""}, // explicit empty flag clears lower headers
 		map[string]string{"ANTHROPIC_BASE_URL": "https://user.example", "ANTHROPIC_CUSTOM_HEADERS": "X-User: 1"},
 	)
 	if base != "https://user.example" || key != "env-key" || hdrs != "" {
-		t.Fatalf("W122GatewayEnv = (%q, %q, %q)", base, key, hdrs)
+		t.Fatalf("GatewayEnv = (%q, %q, %q)", base, key, hdrs)
 	}
 }

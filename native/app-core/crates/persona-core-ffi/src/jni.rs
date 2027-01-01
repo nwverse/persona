@@ -355,27 +355,6 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSidebarCha
     .unwrap_or_default()
 }
 
-/// Only the host and Android Debug export these replays. Empty means no decision.
-#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAgentBots<'a>(
-    env: JNIEnv<'a>,
-    _class: JClass<'a>,
-    input: JString<'a>,
-) -> JString<'a> {
-    replay_json(env, input, persona_core_domain::agent_bots::project_json)
-}
-
-#[cfg(not(feature = "release-android"))]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAttention<'a>(
-    env: JNIEnv<'a>,
-    _class: JClass<'a>,
-    input: JString<'a>,
-) -> JString<'a> {
-    replay_json(env, input, persona_core_domain::attention::project_json)
-}
-
 /// A rejected round returns no decision. Only the host and Android Debug export this replay.
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
@@ -643,6 +622,17 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTokenCount
     replay_json(env, input, persona_core_domain::token_count::project_json)
 }
 
+/// Off-thread tool display replay. The empty string signals failure, not JSON null or an empty subject.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::tool_names::project_json)
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]
@@ -879,4 +869,25 @@ pub extern "system" fn Java_persona_core_rustcore_NativeDiagnostics_diagnostics(
             Ok(array.into_raw())
         })
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Only the host and Android Debug export these replays. Empty means no decision.
+#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAgentBots<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::agent_bots::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAttention<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::attention::project_json)
 }

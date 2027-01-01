@@ -13,14 +13,6 @@ export function hostNeedsYou(input) {
   return project(12, 'needs_you', input);
 }
 
-export function hostAgentBots(input) {
-  return project(12, 'agent_bots', input);
-}
-
-export function hostAttention(input) {
-  return project(12, 'attention', input);
-}
-
 export function hostEntries(input) {
   return project(12, 'entries', input);
 }
@@ -94,6 +86,10 @@ export function hostTokenCount(input) {
   return project(12, 'token_count', input);
 }
 
+export function hostToolNames(input) {
+  return project(12, 'tool_names', input);
+}
+
 function project(command, kind, input) {
   if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.
@@ -109,4 +105,12 @@ function project(command, kind, input) {
   const body = result.stdout.subarray(5, 4 + size).toString('utf8');
   if (size < 1 || result.stdout[4] !== 1) throw new Error('core rejected the input: ' + body);
   return body;
+}
+
+export function hostAgentBots(input) {
+  return project(12, 'agent_bots', input);
+}
+
+export function hostAttention(input) {
+  return project(12, 'attention', input);
 }

@@ -234,7 +234,7 @@ func (s *storageMemory) RestoreExtensionStorage(context.Context, extension.Stora
 	return storage.ErrUnavailable
 }
 
-func TestWithMailNameRuntimeHoldsWriteLockAndReleasesIt(t *testing.T) {
+func TestWithExtensionStoppedHoldsWriteLockAndReleasesIt(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		hadProc    bool
@@ -280,7 +280,7 @@ func TestWithMailNameRuntimeHoldsWriteLockAndReleasesIt(t *testing.T) {
 				}
 				return tc.restoreErr
 			}
-			err := h.withMailNameRuntime(t.Context(), restore)
+			err := h.WithExtensionStopped(t.Context(), mailID, restore)
 			if !errors.Is(err, tc.restoreErr) {
 				t.Fatalf("restore error = %v, want %v", err, tc.restoreErr)
 			}

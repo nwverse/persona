@@ -1,12 +1,12 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package nodescreen
 
 import "context"
 
-// selectRTCVideoEncoder keeps the non-Linux preview video path on the CDP fallback. A platform implementation
-// (for example a macOS VideoToolbox bridge) replaces this file for its GOOS and returns an rtcVideoEncoder behind
-// the OS-agnostic interface in rtc_video.go.
+// selectRTCVideoEncoder keeps the non-Linux, non-macOS preview video path on the CDP fallback. Linux and macOS
+// replace this file with their fixed-path FFmpeg probes and return an rtcVideoEncoder behind the OS-agnostic
+// interface in rtc_video.go.
 func selectRTCVideoEncoder(context.Context, rtcVideoConfig) rtcVideoEncoderSelection {
 	return rtcVideoEncoderSelection{Kind: rtcVideoEncoderCDP}
 }

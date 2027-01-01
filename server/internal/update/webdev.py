@@ -4,6 +4,7 @@ Requests arrive on stdin; credentials and command output never go into the recei
 Run `python3 webdev.py verify BACKUP` to verify a retained recovery point offline.
 """
 from collections import defaultdict
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 import contextlib
 import ctypes
 import ctypes.util
@@ -97,6 +98,12 @@ class RuntimePathSpec(NamedTuple):
 
 
 BACKUP_POLICY_VERSION = 12
+HISTORY_GZIP = "files.tar.gz"
+HISTORY_ZSTD = "files.tar.zst"
+ZSTD = ("zstd", "-q", "-1", "-T6", "-c")
+DUMP_ZSTD = "--compress=zstd:1"
+# Stream mode copies its pending buffer on each tar header and file chunk.
+TAR_BUFFER = 128 * 1024
 SNAPSHOT_FILE_SPEC = RuntimePathSpec("stage1-snapshot.json.gz", "excluded", False, False, "snapshot_file",
                                      "The compressed snapshot is omitted while rollback files are kept.")
 PREVIOUS_WEB = "web.prev/"
@@ -394,7 +401,7 @@ def interrupt(*_):
     raise Cancelled()
 
 
-def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None, processes=None):
+def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None, processes=None, probe=False):
     # Do not echo argv: Git credentials, database URLs and hooks can be private.
     process = None
     # signal.signal is only available in the main thread. Parallel build workers are managed by
@@ -409,7 +416,8 @@ def run(argv, cwd=None, env=None, output=False, timeout=1800, on_tick=None, proc
                 try:
                     process = stack.enter_context(subprocess.Popen(
                         argv, cwd=cwd, env=env, start_new_session=True,
-                        stdout=subprocess.PIPE if output else None, text=output))
+                        stdin=subprocess.DEVNULL if probe else None,
+                        stdout=subprocess.DEVNULL if probe else subprocess.PIPE if output else None, text=output))
                     if processes is not None:
                         processes.add(process)
                 except FileNotFoundError as exc:
@@ -823,6 +831,17 @@ def stream_digest(stream, on_read=None):
     return h.hexdigest()
 
 
+class HashWriter:
+    def __init__(self, stream):
+        self.stream = stream
+        self.hash = hashlib.sha256()
+
+    def write(self, data):
+        written = self.stream.write(data)
+        self.hash.update(data)
+        return written
+
+
 def compress_program(source, archive):
     checksum = hashlib.sha256()
     with gzip.open(archive, "wb", compresslevel=zlib.Z_BEST_SPEED) as dst:
@@ -1177,8 +1196,8 @@ def read_manifest(path, *, directory=None):
         if path.is_symlink() or not path.is_dir():
             raise ValueError("not an owned snapshot directory")
         file = path / "manifest.json"
-        if file.is_symlink():
-            raise ValueError("linked snapshot manifest")
+        if not stat.S_ISREG(file.lstat().st_mode):
+            raise ValueError("invalid snapshot manifest file")
         m = json.loads(file.read_text())
     else:
         with browse_file(directory, "manifest.json") as stream:
@@ -1224,7 +1243,7 @@ def read_manifest(path, *, directory=None):
         raise ValueError("invalid snapshot file checksums")
     if m["databases"] > len(files):
         raise ValueError("snapshot database count exceeds its inventory")
-    expected = {"files.tar.gz", "effective-databases.json"} | {f"database-{i}.dump" for i in range(m["databases"])}
+    expected = {history_name(files), "effective-databases.json"} | {f"database-{i}.dump" for i in range(m["databases"])}
     for field, prefix in (("programs", "program-"), ("nodes", "node-")):
         entries = m[field]
         if not isinstance(entries, dict):
@@ -1244,6 +1263,12 @@ def read_manifest(path, *, directory=None):
     if set(files) != expected:
         raise ValueError("snapshot artifacts do not match their recovery inventory")
     return m
+
+
+def history_name(files):
+    # Older readers require the exact gzip inventory. The policy version
+    # describes the capture scope, not the codec, and cannot gate old readers.
+    return HISTORY_ZSTD if HISTORY_ZSTD in files else HISTORY_GZIP
 
 
 def declared_backup_scope():
@@ -1322,16 +1347,62 @@ def history_members(archive, roots):
     return members
 
 
-def verify(path, progress=None):
+@contextlib.contextmanager
+def zstd_pipe(argv, stdin):
+    # The main thread owns the child, even when a worker is blocked feeding
+    # its pipe. Kill it before joining workers on cancellation or a failed dump.
+    process = None
+    with contextlib.ExitStack() as stack:
+        try:
+            with defer_cancellation() as pending:
+                try:
+                    process = stack.enter_context(subprocess.Popen(
+                        argv, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True))
+                except FileNotFoundError as exc:
+                    raise MissingProgram("zstd") from exc
+            if pending:
+                signal.raise_signal(pending[0])
+            yield process
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, argv)
+        except BaseException:
+            if process is not None and process.returncode is None:
+                with defer_cancellation(), contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
+@contextlib.contextmanager
+def open_history(stream, name):
+    if name == HISTORY_GZIP:
+        with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+            yield archive
+        return
+    with zstd_pipe(["zstd", "-q", "-d", "-c"], stream) as process:
+        with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=TAR_BUFFER) as archive:
+            yield archive
+        # A tar end marker may precede the frame checksum and padding. Drain
+        # to EOF and require a successful decoder exit, even for header scans.
+        while process.stdout.read(1024 * 1024):
+            pass
+
+
+def snapshot_inventory(path):
     manifest = read_manifest(path)
     files = manifest["files"]
     if {p.name for p in path.iterdir()} != set(files) | {"manifest.json"}:
         raise ValueError("snapshot contains unowned entries")
-    items = [(path / name, expected) for name, expected in files.items()]
-    if any(item.is_symlink() or not item.is_file() for item, _ in items):
+    stats = {name: (path / name).lstat() for name in files}
+    if any(not stat.S_ISREG(info.st_mode) or not info.st_size for info in stats.values()):
         raise ValueError("snapshot checksum mismatch")
+    return manifest, stats
+
+
+def verify(path, progress=None, *, members=None):
+    manifest, stats = snapshot_inventory(path)
+    items = [(path / name, expected) for name, expected in manifest["files"].items()]
     if progress is not None:
-        progress.update(force=True, bytes_done=0, bytes_total=sum(item.stat().st_size for item, _ in items),
+        progress.update(force=True, bytes_done=0, bytes_total=sum(info.st_size for info in stats.values()),
                         item_done=0, item_total=len(items))
     for i, (item, expected) in enumerate(items, 1):
         if digest(item, progress.add_bytes if progress is not None else None) != expected:
@@ -1342,20 +1413,28 @@ def verify(path, progress=None):
         if native_digest(path / program["file"]) != program["sha256"]:
             raise ValueError("recovery program checksum mismatch")
     try:
-        with tarfile.open(path / "files.tar.gz", "r:gz") as archive:
-            history_members(archive, manifest["roots"])
-    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+        name = history_name(manifest["files"])
+        with (path / name).open("rb") as stream, open_history(stream, name) as archive:
+            checked = history_members(archive, manifest["roots"])
+            if members is not None:
+                members.extend(checked)
+    except MissingProgram:
+        raise
+    except (tarfile.TarError, OSError, EOFError, zlib.error, subprocess.CalledProcessError) as exc:
         raise ValueError("invalid history archive") from exc
     return manifest
 
 
 def extract_history(path, destination):
     # Operator-only, offline extraction. Apply backup never calls this path.
-    manifest = verify(path)
+    # Use only verified names, offsets and lengths. Regular members are
+    # already in stream order, so extraction never has to seek backwards.
+    members = []
+    manifest = verify(path, members=members)
     if destination.is_symlink() or (destination.exists() and (not destination.is_dir() or any(destination.iterdir()))):
         raise ValueError("recovery destination must be an empty directory")
-    with tarfile.open(path / "files.tar.gz", "r:gz") as archive:
-        members = history_members(archive, manifest["roots"])
+    name = history_name(manifest["files"])
+    with (path / name).open("rb") as stream, open_history(stream, name) as archive:
         destination.mkdir(mode=0o700, exist_ok=True)
         destination.chmod(0o700)
         # All supported Pythons use the same restricted writer. Do not delegate
@@ -1465,16 +1544,10 @@ def database_dump_baseline(store, database_count):
         if not NAME.fullmatch(path.name) or path.is_symlink():
             continue
         try:
-            manifest = read_manifest(path)
+            manifest, stats = snapshot_inventory(path)
             if manifest["databases"] != database_count:
                 continue
-            total = 0
-            for name in manifest["files"]:
-                info = (path / name).lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("snapshot artifact is not a regular file")
-                if name in dumps:
-                    total += info.st_size
+            total = sum(stats[name].st_size for name in dumps)
             if total > 0:
                 return total
         except (ValueError, OSError, KeyError, TypeError):
@@ -1740,8 +1813,26 @@ def database_environment(database):
     return env
 
 
-def dump_database(target, env, progress, before):
+def compression_options(env):
+    # Probe the actual tools before capture. Never retry a failed live dump
+    # or a failed compressor with another codec.
+    try:
+        run(["pg_dump", "--format=custom", DUMP_ZSTD, "--schema-only", "--exclude-schema=*",
+             "--no-password", "--no-sync", "--file", os.devnull], env=env, timeout=30, probe=True)
+        compression = DUMP_ZSTD
+    except subprocess.CalledProcessError:
+        compression = "--compress=1"
+    try:
+        run(ZSTD, timeout=10, probe=True)
+        history = HISTORY_ZSTD
+    except (MissingProgram, subprocess.CalledProcessError):
+        history = HISTORY_GZIP
+    return compression, history
+
+
+def dump_database(target, env, progress, before, compression, check_archive):
     def report_size():
+        check_archive()
         try:
             size = target.stat().st_size
         except FileNotFoundError:
@@ -1750,14 +1841,14 @@ def dump_database(target, env, progress, before):
 
     # pg_dump writes directly to disk. Sample the file while it runs without
     # reading its output or relying on a database size or compression estimate.
-    run(["pg_dump", "--format=custom", "--no-owner", "--no-acl", "--file", str(target)],
-        env=env, on_tick=report_size if progress.send is not None else None)
+    run(["pg_dump", "--format=custom", compression, "--no-owner", "--no-acl", "--file", str(target)],
+        env=env, on_tick=report_size)
     size = target.stat().st_size
     progress.update(bytes_done=before + size)
     with target.open("rb") as stream:
         if size < 5 or stream.read(5) != b"PGDMP":
             raise BackupValidationError("dump", "database dump is incomplete")
-    run(["pg_restore", "--list", str(target)], output=True)
+    run(["pg_restore", "--list", str(target)], output=True, on_tick=check_archive)
     return size
 
 
@@ -2165,7 +2256,8 @@ def backup_entries(request):
     with browse_directory(store.parent.resolve(), (store.name, ident)) as directory:
         manifest = read_manifest(store / ident, directory=directory)
         roots = manifest["roots"]
-        with browse_file(directory, "files.tar.gz") as stream, tarfile.open(fileobj=stream, mode="r:gz") as archive:
+        name = history_name(manifest["files"])
+        with browse_file(directory, name) as stream, open_history(stream, name) as archive:
             members = history_members(archive, roots)
         runtime = archived_runtime(request, roots, members)
         entries, labels = archived_browse_tree(parts, members, roots, runtime)
@@ -2184,10 +2276,12 @@ def backup_entries(request):
 
 
 class HistoryReader:
-    def __init__(self, source, progress):
-        self.source, self.progress = source, progress
+    def __init__(self, source, progress, stop):
+        self.source, self.progress, self.stop = source, progress, stop
 
     def read(self, size):
+        if self.stop.is_set():
+            raise Cancelled()
         chunk = self.source.read(size)
         self.progress.add_bytes(len(chunk))
         return chunk
@@ -2213,13 +2307,15 @@ def write_history_symlinks(archive, links, by_name):
         archive.addfile(info)
 
 
-def archive_history(scope, excluded, target, progress):
+def archive_history(scope, excluded, stream, progress, stop):
     # The metadata-only pass skips the same subtrees as the archive pass.
     # Counters track regular files and uncompressed bytes entering the archive.
     declared = declared_runtime_paths(scope.runtime) if scope.runtime is not None else {}
     size = count = 0
     linked_inodes = set()
     for _, _, info in history_entries(scope, excluded, declared):
+        if stop.is_set():
+            raise Cancelled()
         if stat.S_ISREG(info.st_mode):
             if info.st_nlink > 1:
                 inode = (info.st_dev, info.st_ino)
@@ -2233,8 +2329,11 @@ def archive_history(scope, excluded, target, progress):
     by_name = {}
     links = {}
     root_paths = {f"root-{i}": str(root).rstrip("/") + "/" for i, root in enumerate(scope.roots)}
-    with tarfile.open(target, "w:gz", compresslevel=zlib.Z_BEST_SPEED, dereference=False, copybufsize=1024 * 1024) as archive:
+    with tarfile.open(fileobj=stream, mode="w|", bufsize=TAR_BUFFER, dereference=False,
+                      copybufsize=TAR_BUFFER) as archive:
         for path, name, _ in history_entries(scope, excluded, declared):
+            if stop.is_set():
+                raise Cancelled()
             info = archive.gettarinfo(str(path), name)
             if info is None:
                 continue
@@ -2280,7 +2379,7 @@ def archive_history(scope, excluded, target, progress):
                 continue
             if info.isfile():
                 with path.open("rb") as source:
-                    archive.addfile(info, HistoryReader(source, progress))
+                    archive.addfile(info, HistoryReader(source, progress, stop))
                 written += 1
                 progress.update(item_done=written)
             else:
@@ -2397,14 +2496,81 @@ def archive_programs(sources, temporary, manifest):
         else:
             if compare_host:
                 source.seek(0)
-            native = compress_program(source, artifact)
-            manifest["files"][artifact.name] = digest(artifact)
+            with artifact.open("xb") as stream:
+                output = HashWriter(stream)
+                native = compress_program(source, output)
+            manifest["files"][artifact.name] = output.hash.hexdigest()
         if program_stamp(source) != stamp:
             raise ValueError("installed program changed during backup")
         entry = {"file": artifact.name, "sha256": native}
         if not node:
             entry["target"] = source.name
         manifest[field][name] = entry
+
+
+def capture(scope, excluded, temporary, database_envs, expected_dump_bytes, options, progress):
+    compression, name = options
+    stop = threading.Event()
+    show_files = threading.Event()
+
+    # Preserve the existing ordered progress contract. While dumps run the
+    # archive tracks its own counters, then reports its actual head start.
+    def report_files(event):
+        if show_files.is_set() and progress.send is not None:
+            progress.send(event)
+
+    files = Progress("backing_up", report_files)
+    files.started = progress.started
+    files.step("archive_files")
+    dump_total = {"bytes_total": expected_dump_bytes} if expected_dump_bytes else {}
+    progress.step("database_dump", item_done=0, item_total=len(database_envs), bytes_done=0, **dump_total)
+
+    def pack():
+        with (compressor.stdin if compressor else gzip.GzipFile(fileobj=output, mode="wb",
+                                                               compresslevel=zlib.Z_BEST_SPEED)) as stream:
+            archive_history(scope, excluded, stream, files, stop)
+
+    def drain():
+        with compressor.stdout as stream:
+            shutil.copyfileobj(stream, output, 1024 * 1024)
+
+    def check_archive():
+        try:
+            if compressor and compressor.poll():
+                raise subprocess.CalledProcessError(compressor.returncode, ZSTD)
+            for job in jobs:
+                if job.done():
+                    job.result()
+        except Exception:
+            if not show_files.is_set():
+                progress.step("archive_files")
+            raise
+
+    codec = zstd_pipe(ZSTD, subprocess.PIPE) if name == HISTORY_ZSTD else contextlib.nullcontext()
+    with (temporary / name).open("xb") as target, ThreadPoolExecutor(max_workers=2) as workers, codec as compressor:
+        output = HashWriter(target)
+        try:
+            print("development backup: configuration and history files", flush=True)
+            jobs = [workers.submit(drain)] if compressor else []
+            jobs.append(workers.submit(pack))
+            dumped = 0
+            for i, database_env in enumerate(database_envs):
+                check_archive()
+                print(f"development backup: database {i}", flush=True)
+                # Parsed libpq fields go in the environment, never argv or the receipt.
+                path = temporary / f"database-{i}.dump"
+                dumped += dump_database(path, database_env, progress, dumped, compression, check_archive)
+                if i + 1 < len(database_envs):
+                    progress.update(item_done=i + 1)
+            progress.update(force=True, item_done=len(database_envs), bytes_done=dumped, bytes_total=dumped)
+            progress.step("archive_files")
+            show_files.set()
+            wait(jobs, return_when=FIRST_EXCEPTION)
+            check_archive()
+            files.emit(force=True)
+        finally:
+            stop.set()
+    return name, output.hash.hexdigest()
 
 
 def snapshot(request, progress=None):
@@ -2416,6 +2582,7 @@ def snapshot(request, progress=None):
     # wait may have taken place since the early preflight released it.
     with backup_preflight(request) as (scope, databases, database_envs, store, resolved_store, retain):
         expected_dump_bytes = database_dump_baseline(store, len(database_envs))
+        options = compression_options(database_envs[0])
         coordination = store / "coordination-pending.json"
         ident = "snapshot-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S%f") + "-" + request["candidate"]["commit"][:12]
         if not NAME.fullmatch(ident):
@@ -2456,24 +2623,9 @@ def snapshot(request, progress=None):
                     refuse_store_around_roots(scope, resolved_store)
                 # Hooks must stop every DB/file writer in this snapshot's scope,
                 # including independent managers, before returning successfully.
-                dump_total = {"bytes_total": expected_dump_bytes} if expected_dump_bytes else {}
-                progress.step("database_dump", item_done=0, item_total=len(database_envs),
-                              bytes_done=0, **dump_total)
-                dumped = 0
-                for i, database_env in enumerate(database_envs):
-                    print(f"development backup: database {i}", flush=True)
-                    target = temporary / f"database-{i}.dump"
-                    # Parsed libpq fields go in the environment, never argv or the receipt.
-                    dumped += dump_database(target, database_env, progress, dumped)
-                    if i + 1 < len(database_envs):
-                        progress.update(item_done=i + 1)
-                # All dumps have passed pg_restore --list; report the real total.
-                progress.update(force=True, item_done=len(database_envs),
-                                bytes_done=dumped, bytes_total=dumped)
-                progress.step("archive_files")
-                # Exclude the store in either spelling, even within a collected tree.
-                print("development backup: configuration and history files", flush=True)
-                archive_history(scope, {store, resolved_store}, temporary / "files.tar.gz", progress)
+                name, checksum = capture(scope, {store, resolved_store}, temporary, database_envs,
+                                         expected_dump_bytes, options, progress)
+                manifest["files"][name] = checksum
                 # Effective environment overrides can differ from hub.json. Keep
                 # restore DSNs only in this private backup, never in its manifest/API.
                 write_json(temporary / "effective-databases.json", databases)
@@ -2519,10 +2671,10 @@ def snapshot(request, progress=None):
             archive_programs(sources, temporary, manifest)
             handles.close()
             progress.step("verify_snapshot")
-            # Hash the immutable dumps and history after releasing live writers.
-            for path in temporary.iterdir():
-                if path.name not in manifest["files"]:
-                    manifest["files"][path.name] = digest(path)
+            # pg_dump seeks back to fill the custom archive's table of contents.
+            # Hash those finalized bytes only after releasing live writers.
+            for name in ["effective-databases.json", *(f"database-{i}.dump" for i in range(len(databases)))]:
+                manifest["files"][name] = digest(temporary / name)
             write_json(temporary / "manifest.json", manifest)
             for member in temporary.iterdir():
                 sync_dir(member)
@@ -2533,13 +2685,18 @@ def snapshot(request, progress=None):
             progress.emit(force=True)
             print("development backup: verified " + ident, flush=True)
         pruned = []
-        owned = []
+        owned = [published]
         for path in store.iterdir():
-            if NAME.fullmatch(path.name) and not path.is_symlink():
+            if path != published and NAME.fullmatch(path.name):
                 try:
-                    verify(path)
-                    owned.append(path)
-                except (ValueError, OSError, json.JSONDecodeError):
+                    # Publication writes the manifest last and renames the
+                    # directory. Leave subsequently edited files for inspection.
+                    _, stats = snapshot_inventory(path)
+                    marker = (path / "manifest.json").stat()
+                    if (marker.st_ctime_ns <= path.stat().st_ctime_ns and
+                            all(info.st_ctime_ns <= marker.st_ctime_ns for info in stats.values())):
+                        owned.append(path)
+                except (ValueError, OSError):
                     pass  # Unknown/damaged data is retained for inspection.
         for old in sorted(owned)[:-retain]:
             print("development backup: cleaning " + old.name, flush=True)

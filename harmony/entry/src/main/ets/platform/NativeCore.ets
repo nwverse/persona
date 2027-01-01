@@ -151,10 +151,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
   hooks.coreProjectBackgroundFold = displayReplay(() => typeof native.coreProjectBackgroundFold === 'function',
     (input: string): string => native.coreProjectBackgroundFold(input));
-  hooks.coreProjectAgentBots = displayReplay(() => typeof native.coreProjectAgentBots === 'function',
-    (input: string): string => native.coreProjectAgentBots(input));
-  hooks.coreProjectAttention = displayReplay(() => typeof native.coreProjectAttention === 'function',
-    (input: string): string => native.coreProjectAttention(input));
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   bindPermissionTitle(hooks);
@@ -166,6 +162,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectCountsViews(input));
   hooks.coreProjectTokenCount = displayReplay(() => typeof native.coreProjectTokenCount === 'function',
     (input: string): string => native.coreProjectTokenCount(input));
+  hooks.coreProjectToolNames = displayReplay(() => typeof native.coreProjectToolNames === 'function',
+    (input: string): string => native.coreProjectToolNames(input));
+  hooks.coreProjectAgentBots = displayReplay(() => typeof native.coreProjectAgentBots === 'function',
+    (input: string): string => native.coreProjectAgentBots(input));
+  hooks.coreProjectAttention = displayReplay(() => typeof native.coreProjectAttention === 'function',
+    (input: string): string => native.coreProjectAttention(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -355,8 +357,6 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSort) names.push('coreProjectSort');
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
-  if (hooks.coreProjectAgentBots) names.push('coreProjectAgentBots');
-  if (hooks.coreProjectAttention) names.push('coreProjectAttention');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
@@ -375,6 +375,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
   if (hooks.coreProjectTokenCount) names.push('coreProjectTokenCount');
+  if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
@@ -385,6 +386,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectTaskIndex) names.push('coreProjectTaskIndex');
   if (hooks.coreProjectTurns) names.push('coreProjectTurns');
   if (hooks.coreProjectMarkdown) names.push('coreProjectMarkdown');
+  if (hooks.coreProjectAgentBots) names.push('coreProjectAgentBots');
+  if (hooks.coreProjectAttention) names.push('coreProjectAttention');
   return names;
 }
 

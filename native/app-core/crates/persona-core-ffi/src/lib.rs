@@ -444,26 +444,6 @@ pub unsafe extern "C" fn persona_core_project_sidebar_chats(input: *const u8, le
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
-/// Projects one bot row, order or chat list. Not exported by Android Release.
-///
-/// # Safety
-/// `input` is valid for `length` bytes, or null with length zero.
-#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn persona_core_project_agent_bots(input: *const u8, length: usize) -> PersonaCoreBytes {
-    unsafe { replay_json(input, length, persona_core_domain::agent_bots::project_json) }
-}
-
-/// Projects one Persona Link snapshot. Not exported by Android Release.
-///
-/// # Safety
-/// `input` is valid for `length` bytes, or null with length zero.
-#[cfg(not(feature = "release-android"))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn persona_core_project_attention(input: *const u8, length: usize) -> PersonaCoreBytes {
-    unsafe { replay_json(input, length, persona_core_domain::attention::project_json) }
-}
-
 /// Projects one settled background round. Not exported by Android Release.
 ///
 /// # Safety
@@ -682,6 +662,16 @@ pub unsafe extern "C" fn persona_core_project_token_count(input: *const u8, leng
     unsafe { replay_json(input, length, persona_core_domain::token_count::project_json) }
 }
 
+/// Replays one tool display request. Even a missing label has an owned JSON result (`null`).
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_tool_names(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::tool_names::project_json) }
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.
@@ -839,4 +829,24 @@ pub unsafe extern "C" fn persona_core_project_task_index(input: *const u8, lengt
         json_output(&persona_core_domain::task_index::project(&input))
     }))
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one bot row, order or chat list. Not exported by Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_agent_bots(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::agent_bots::project_json) }
+}
+
+/// Projects one Persona Link snapshot. Not exported by Android Release.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_attention(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::attention::project_json) }
 }

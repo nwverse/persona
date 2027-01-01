@@ -8,11 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["agent-bots", "chat-search", "link-routing", "session-search"]
-agent-bots = ["dep:comrak", "dep:regex-lite"]
+default = ["chat-search", "link-routing", "session-search", "tool-names", "agent-bots"]
 chat-search = ["dep:regex-lite"]
 link-routing = ["dep:idna"]
 session-search = ["dep:comrak"]
+tool-names = ["dep:unicode-normalization"]
+agent-bots = ["dep:comrak", "dep:regex-lite"]
 markdown = ["dep:comrak"]
 
 [[test]]
@@ -23,9 +24,14 @@ required-features = ["chat-search"]
 name = "session_search_projection"
 required-features = ["session-search"]
 
+[[test]]
+name = "tool_names_projection"
+required-features = ["tool-names"]
+
 [dependencies]
 comrak = { workspace = true, optional = true }
 idna = { version = "1.1", optional = true }
+unicode-normalization = { version = "0.1.26", optional = true }
 regex-lite = { version = "0.1.9", optional = true }
 serde.workspace = true
 serde_json.workspace = true

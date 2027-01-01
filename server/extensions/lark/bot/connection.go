@@ -774,14 +774,7 @@ func stripQueryTokens(s string) string {
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
+	return botcodec.TruncateUTF8Bytes(s, maxBytes)
 }
 
 // validateEndpoint ensures the WebSocket URL stays on the app's API origin: https requires wss and a host
