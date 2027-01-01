@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -926,29 +927,41 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 }
 
 func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
-	return d.projectSessionsStateFromPhysical(dst, machine, nil, rows, index, segments)
+	return d.projectSessionsStateFromPhysical(dst, machine, nil, rows, index, segments, nil)
 }
 
-func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, machine string, event *sessionListEvent, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, machine string, event *sessionListEvent, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations, keep func(*proto.Session) bool) ([]proto.Session, bool, bool, bool, bool) {
 	now := time.Now()
-	fleetVer := fleetinventory.FleetSessionsVersion(d.Devices)
 	var cacheKey projectionCacheKey
-	if event == nil && fleetVer != 0 {
-		if indexVer := d.s.logical.index.CurrentVersion(rows); indexVer != 0 {
+	var logical []db.LogicalConversation
+	if event == nil {
+		if version := fleetinventory.MachineSessionsVersion(d.Devices, machine); version != 0 {
 			cacheKey = projectionCacheKey{
-				machine:   machine,
-				fleetVer:  fleetVer,
-				indexVer:  indexVer,
-				recentVer: d.s.logical.recentStarts.Version(),
+				machine:    machine,
+				machineVer: version,
+				indexVer:   d.s.logical.index.CurrentVersion(rows),
+				recentVer:  d.s.logical.recentStarts.Version(),
 			}
-			if cached, ok := d.s.logical.projCache.get(cacheKey, segments != nil, now); ok {
-				out := append(dst, cached.list...)
-				if segments != nil && len(cached.segments) > 0 {
-					maps.Copy(segments, cached.segments)
+			if cacheKey.indexVer != 0 {
+				if cached, ok := d.cachedProjection(cacheKey, rows, now); ok {
+					if segments != nil {
+						maps.Copy(segments, cached.segments)
+					}
+					out := appendProjection(dst, cached.list, keep)
+					return out, cached.known, cached.complete, cached.sourceListed, cached.sourceComplete
 				}
-				return out, cached.known, cached.complete, cached.sourceListed, cached.sourceComplete
+				if len(rows) != 0 {
+					logical = projectionRows(rows, d.s.devices.PhysicalAliases(machine))
+				}
 			}
 		}
+	}
+	// With no logical identities or recent overlays to reconcile, the physical
+	// machine can filter in place even on a cold read. Only SessionsWhere uses keep.
+	if physical, ok := d.Devices.(*devices.Devices); ok && keep != nil && cacheKey.indexVer != 0 && len(logical) == 0 &&
+		physical.Canonical(machine) == machine && d.s.logical.recentStarts.NextExpiry().IsZero() {
+		list, known := physical.SessionsWhere(machine, keep)
+		return list, known, false, false, false
 	}
 	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
@@ -1000,10 +1013,22 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 	}
 	checkedMachines := map[string]bool{machine: true}
 	var segMap map[string]*byte
-	needSegs := segments != nil || fleetVer != 0
+	needSegs := segments != nil || cacheKey.indexVer != 0
+	var dependencies map[string]uint64
 	for i := range rows {
 		c := &rows[i]
 		if c.MachineID == machine {
+			if cacheKey.indexVer != 0 {
+				for j := range c.Segments {
+					id := c.Segments[j].MachineID
+					if id != "" && id != machine && dependencies[id] == 0 {
+						if dependencies == nil {
+							dependencies = make(map[string]uint64)
+						}
+						dependencies[id] = fleetinventory.MachineSessionsVersion(d.Devices, id)
+					}
+				}
+			}
 			if a, ok := c.Active(); ok && (complete || needSegs) {
 				am := d.Devices.Canonical(a.MachineID)
 				if am != "" && !checkedMachines[am] {
@@ -1021,7 +1046,7 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 						if segments != nil {
 							segments[am] = generation
 						}
-						if fleetVer != 0 {
+						if cacheKey.indexVer != 0 {
 							if segMap == nil {
 								segMap = map[string]*byte{}
 							}
@@ -1050,8 +1075,8 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 	if len(out) > beforeRecent {
 		known = true
 	}
-	if cacheKey.indexVer != 0 && !hasPlaceholderSpace &&
-		fleetinventory.FleetSessionsVersion(d.Devices) == cacheKey.fleetVer &&
+	entry := projectionCacheEntry{key: cacheKey, dependencies: dependencies, logical: logical}
+	if cacheKey.indexVer != 0 && !hasPlaceholderSpace && entry.current(d.Devices) &&
 		d.s.logical.index.CurrentVersion(rows) == cacheKey.indexVer &&
 		d.s.logical.recentStarts.Version() == cacheKey.recentVer {
 		ttl := projectionCacheCompleteTTL
@@ -1062,16 +1087,19 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 		if nextExp := d.s.logical.recentStarts.NextExpiry(); !nextExp.IsZero() && nextExp.Before(expiresAt) {
 			expiresAt = nextExp
 		}
-		d.s.logical.projCache.put(cacheKey, projectionCacheEntry{
-			list:           out[len(dst):],
-			known:          known,
-			complete:       complete,
-			sourceListed:   sourceListed,
-			sourceComplete: sourceComplete,
-			segments:       segMap,
-			hasSegments:    true,
-			expiresAt:      expiresAt,
-		})
+		entry.known, entry.complete = known, complete
+		entry.sourceListed, entry.sourceComplete = sourceListed, sourceComplete
+		entry.segments, entry.expiresAt = segMap, expiresAt
+		entry.list = out[len(dst):]
+		if keep == nil {
+			// Full reads return the original buffer to the caller. A filtered
+			// read can transfer its private projection directly to the cache.
+			entry.list = slices.Clone(entry.list)
+		}
+		d.s.logical.projCache.put(entry)
+	}
+	if keep != nil {
+		out = appendProjection(nil, out, keep)
 	}
 	return out, known, complete, sourceListed, sourceComplete
 }
@@ -1084,15 +1112,36 @@ func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]
 	return list, ok
 }
 
+// SessionsWhere calls keep once per public row, after alias resolution, hiding
+// private segments and merging recent starts. Cold reads can hold the machine
+// lock, so keep must not modify or retain its argument, block, or call the devices.
 func (d *logicalDevices) SessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
-	list, ok := d.Sessions(machine)
-	out := list[:0]
+	rows, index, err := d.s.ReadLogicalIndex(false)
+	if err != nil {
+		return nil, false
+	}
+	list, known, _, _, _ := d.projectSessionsStateFromPhysical(nil, machine, nil, rows, index, nil, keep)
+	return list, known
+}
+
+// Collect positions first so a sparse result needs just one right-sized
+// allocation and never retains an unselected tail of the snapshot.
+func appendProjection(dst, list []proto.Session, keep func(*proto.Session) bool) []proto.Session {
+	if keep == nil || len(list) == 0 {
+		return append(dst, list...)
+	}
+	var first [16]int
+	hits := first[:0]
 	for i := range list {
 		if keep(&list[i]) {
-			out = append(out, list[i])
+			hits = append(hits, i)
 		}
 	}
-	return out, ok
+	out := slices.Grow(dst, len(hits))
+	for _, pos := range hits {
+		out = append(out, list[pos])
+	}
+	return out
 }
 
 func (d *logicalDevices) Watched(machine, session string) bool {
