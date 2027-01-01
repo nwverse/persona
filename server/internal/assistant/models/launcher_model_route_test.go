@@ -655,3 +655,53 @@ func TestWithEndpointProjectsRouteModelPerEndpoint(t *testing.T) {
 		t.Fatalf("route sibling endpoint lost route model: %q", got.RouteModel)
 	}
 }
+
+func TestAggregateEndpointsRecoversRouteModelFromError(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	ctx := t.Context()
+	const channel = "relay-mp"
+	if err := s.PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{
+		{ManagedLauncher: proto.ManagedLauncher{Name: "relay-claude", Agent: "claude", Channel: channel, BaseURL: "https://gw.example", Model: "model-m"}, Share: "all"},
+		{ManagedLauncher: proto.ManagedLauncher{Name: "relay-codex", Agent: "codex", Channel: channel, BaseURL: "https://gw.example/v1", Model: "model-s"}, Share: "all"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.launcherList = append(f.launcherList,
+		proto.Launcher{Name: "relay-claude", Source: "persona", Agent: "claude"},
+		proto.Launcher{Name: "relay-codex", Source: "persona", Agent: "codex"},
+	)
+	rec := s.RecordHealth(ctx, "l4", "relay-claude", HealthResult{
+		Agent: "claude", Kind: ErrKindModelRoute, Err: "Unknown model ID: model-m",
+		Source: HealthSourceCheck,
+	})
+	if rec.Kind != ErrKindModelRoute || rec.RouteModel != "model-m" || rec.RouteWide {
+		t.Fatalf("aggregate route attribution = %+v, want model-m", rec)
+	}
+	if _, bad := s.LauncherUnusableFor(ctx, "l4", "relay-claude", "model-m"); !bad {
+		t.Fatal("failed model M was not blocked")
+	}
+	if _, bad := s.LauncherUnusableFor(ctx, "l4", "relay-claude", "model-s"); bad {
+		t.Fatal("healthy sibling S was blocked")
+	}
+}
+
+func TestChatAndFallbackGatesBlockMatchingRouteModel(t *testing.T) {
+	s, _ := launcherHealthHub(t)
+	ctx := t.Context()
+	s.RecordHealth(ctx, "l4", "work", HealthResult{
+		Agent: "claude", Model: "model-m", Kind: ErrKindModelRoute,
+		Err: "API Error: 400 Model route not found for caller", Source: HealthSourceCheck,
+	})
+	if got := s.chatBlockKey(ctx, "l4", "work", "model-m"); got != "assistant-feishu_cards.model_connection" {
+		t.Fatalf("chatBlockKey for failed model = %q, want model_connection", got)
+	}
+	if got := s.chatBlockKey(ctx, "l4", "work", "model-s"); got != "" {
+		t.Fatalf("chatBlockKey for healthy sibling = %q, want empty", got)
+	}
+	if _, bad := s.FallbackRestoreBlocked(ctx, "l4", "work", "model-m"); !bad {
+		t.Fatal("FallbackRestoreBlocked admitted failed model M")
+	}
+	if _, bad := s.FallbackRestoreBlocked(ctx, "l4", "work", "model-s"); bad {
+		t.Fatal("FallbackRestoreBlocked blocked healthy sibling S")
+	}
+}

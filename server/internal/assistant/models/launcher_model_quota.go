@@ -89,6 +89,9 @@ func (r LauncherHealth) AgyModelQuota(model string) (*time.Time, bool) {
 
 func (c *Component) FallbackRestoreBlocked(ctx context.Context, machine, launcher, model string) (LauncherHealth, bool) {
 	h, found := c.LauncherHealth(ctx, machine, launcher)
+	if found && h.ModelRouteScoped() {
+		return h, !c.routeSpares(ctx, h, machine, launcher, model)
+	}
 	if model != "" && (h.AgyQuota() || !found || !h.Unusable() || (h.Kind == ErrKindUsageLimit && c.IsMultiModelQuotaLauncher(ctx, machine, launcher, h.Agent))) {
 		return c.ModelQuotaUnavailable(ctx, machine, launcher, model)
 	}

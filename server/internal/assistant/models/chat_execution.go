@@ -146,7 +146,7 @@ func (c *Component) chatBlockKey(ctx context.Context, machine, launcher, model s
 	if launcher == "" {
 		return "assistant-feishu_cards.model_refused"
 	}
-	if h, bad := c.LauncherUnusable(ctx, machine, launcher); bad {
+	if h, bad := c.LauncherUnusableFor(ctx, machine, launcher, model); bad {
 		if h.Kind == ErrKindAuth || h.Kind == ErrKindNotLoggedIn {
 			return "assistant-feishu_cards.model_signin"
 		}

@@ -236,8 +236,9 @@ func aggregateEndpoints(rec *LauncherHealth, fallbackLauncher string) {
 	rec.RouteModel, rec.RouteWide = "", false
 	if rec.Kind == ErrKindModelRoute {
 		// A model_route failure stays in its (machine, channel, model)
-		// fault domain; it never widens to the whole channel.
-		rec.RouteModel = strings.TrimSpace(worst.Model)
+		// fault domain; it never widens to the whole channel. Recover the
+		// failed model from the endpoint error when Model is empty.
+		rec.RouteModel = strings.TrimSpace(failedRouteModel(worst.Model, string(worst.Error)))
 	}
 }
 
@@ -735,9 +736,11 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if rec.Kind == ErrKindTerminalReview && rec.Failing() && r.Source == HealthSourceStart && !r.Ok {
 		claimTerminalReviewNotice(rec, at)
 	}
-	rec.RouteModel, rec.RouteWide = "", false
-	if !(target.multiProto && target.protocol != "") && rec.Kind == ErrKindModelRoute { // an endpoint's kind is not the record's
-		rec.RouteModel, rec.RouteWide = nextRouteModel(old, kind, r, r.Err)
+	if !(target.multiProto && target.protocol != "") { // an endpoint's kind is not the record's; aggregateEndpoints scoped its RouteModel
+		rec.RouteModel, rec.RouteWide = "", false
+		if rec.Kind == ErrKindModelRoute {
+			rec.RouteModel, rec.RouteWide = nextRouteModel(old, kind, r, r.Err)
+		}
 	}
 	rec.recordModelCooldown(r, at)
 	endpointOK := false
