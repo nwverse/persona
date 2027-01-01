@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"io"
 	"log"
 	"net"
@@ -26,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -799,9 +799,8 @@ func TestMCPAssistantRetainedAgy(t *testing.T) {
 	const session = "agy-11111111-1111-4111-8111-111111111111"
 	recordtest.Put(n.state, session, recordtest.Row{RuntimeAssistant: true})
 	n.runtimeHost = NewRuntimeHost("test", n.dir, "")
-	b := n.runtimeHost.agy()
-	b.cancel, b.pid = func() {}, pids["runtime"]
-	b.childStart, b.reconnectBy = procStartMarkOf(b.pid), time.Now().Add(companionHelloGrace)
+	pid := pids["runtime"]
+	stageProcess(t, n.runtimeHost, "inherited", pid, "agy", procStartMarkOf(pid))
 	check := func(role, id string, want bool) {
 		t.Helper()
 		got, _, ok := n.assistantCallers().MCPAssistantOf(pids[role], nil, parentPID, id)
@@ -812,11 +811,17 @@ func TestMCPAssistantRetainedAgy(t *testing.T) {
 	check("assistant", session, true)
 	check("unrelated", session, false)
 	check("assistant", "agy-22222222-2222-4222-8222-222222222222", false)
-	b.childStart = "reused"
+	stageProcess(t, n.runtimeHost, "inherited", pid, "agy", "reused")
 	check("assistant", session, false)
-	b.childStart, b.reconnectBy = procStartMarkOf(b.pid), time.Now()
+	stageProcess(t, n.runtimeHost, "inherited", pid, "agy", procStartMarkOf(pid))
+	time.Sleep(5 * time.Second) // sleep-ok: the inherited process loses authority at the hello deadline.
 	check("assistant", session, false)
-	b.reconnectBy, b.hello.received = time.Now().Add(companionHelloGrace), true
+	stageProcess(t, n.runtimeHost, "inherited", pid, "agy", procStartMarkOf(pid))
+	client, hello := startAgyHello(t, t.Context(), n.runtimeHost, "inherited")
+	defer client.Close()
+	if err := <-hello; err != nil {
+		t.Fatal(err)
+	}
 	check("assistant", session, false)
 }
 

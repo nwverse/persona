@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -433,11 +434,8 @@ func (f *fakeRuntime) drivenSessions() []string {
 }
 
 func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
-	rh := NewRuntimeHost(n.Version, n.dir, path)
-	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
-	if n.runtimes != nil {
-		rh.reg = n.runtimes
-	}
+	rh := &RuntimeHost{version: n.Version, dataDir: n.dir, path: path, logger: n.logger, reg: n.runtimes, autoCompanions: n.autoCompanions}
+	rh.initBridges(companionEnv{}, companions.AgySettings{})
 	return rh
 }
 

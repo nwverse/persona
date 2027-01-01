@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -75,18 +77,18 @@ func (s *Component) AgentSwitch(ctx context.Context, machine, self string, args 
 				"goes on without it). Nothing was done", label)
 		}
 		text = prompts.RenderAgentLimitContinue(answerlang.Of(s.host.Hello(ctx).Locale)) // what the manager sends it once the limit resets (agents_work_tick.go)
-		source = s.host.AutoContinueSource()
+		source = autoContinueSource()
 	}
-	if s.host.ExitText(text) {
+	if exitText(text) {
 		return "", errors.New("text cannot be /exit or /quit: the agent is moved to go on working. Nothing was done")
 	}
 	if err := s.switchReachable(ctx, am, t.Launcher, nodeproto.LauncherSwitchNow); err != nil {
 		return "", fmt.Errorf("%w. Nothing was done", err)
 	}
-	if ok, outcome, err := s.host.ConfirmOutbound(ctx, machine, self, "agent_switch", strings.TrimSpace(a.Text), label+" · "+am.Name+" → "+t.Launcher+"\n\n"+text, args); err != nil {
+	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agent_switch", strings.TrimSpace(a.Text), label+" · "+am.Name+" → "+t.Launcher+"\n\n"+text, args); err != nil {
 		return "", err
 	} else if !ok {
-		return s.host.OutboundNotDone(outcome, "The user declined on the phone: the agent was not moved and nothing was sent.",
+		return outboundonce.NotDone(outcome, "The user declined on the phone: the agent was not moved and nothing was sent.",
 			"the agent was not moved and nothing was sent"), nil
 	}
 	// Read after the phone, as agent_send: a task another conversation supervises gets the words as a side conversation.
@@ -123,7 +125,7 @@ func (s *Component) switchUnsupported(c proto.Session, launcher string) error {
 		return fmt.Errorf("%s runs in %s, which keeps its own launcher: only a Claude Code agent in a terminal moves", label, c.SourceKind)
 	case c.Agent != "" && c.Agent != "claude":
 		return fmt.Errorf("%s runs %s: only a Claude Code agent moves to another launcher", label, c.Agent)
-	case s.host.StoppedAgent(c) || c.Status == proto.StatusOffline:
+	case outboundonce.StoppedAgent(c) || c.Status == proto.StatusOffline:
 		return fmt.Errorf("%s has stopped, so it was not moved. agents_switch can make its next resume (the user's Resume, or "+
 			"agent_send with resume) come up on the launcher, or start a new agent with agent_start in its directory on that launcher", label)
 	case cmp.Or(c.Launcher, "claude") == launcher && !c.OffLauncher: // off it, its own launcher is a switch back (#11792)
@@ -143,7 +145,30 @@ func (c *Component) switchReachable(ctx context.Context, am assistantwire.Device
 		return fmt.Errorf("%s cannot move an agent to another launcher now: its node is offline or older than this. "+
 			"Update it; meanwhile the user can switch it from the agent's chat on the web", am.Name)
 	}
-	return c.host.LauncherScopeErr(ctx, am.ID, launcher) // a provider out of this computer's scope
+	if c.scope == nil {
+		return nil
+	}
+	return c.scope.LauncherScopeErr(ctx, am.ID, launcher) // a provider out of this computer's scope
+}
+
+func (c *Component) confirmOutbound(ctx context.Context, machine, self, tool, text, summary string, input json.RawMessage) (bool, string, error) {
+	if c.outbound == nil {
+		return false, "", errors.New("outbound confirmation gate unavailable")
+	}
+	return c.outbound.Confirm(ctx, machine, self, tool, text, summary, input)
+}
+
+func exitText(text string) bool {
+	t := strings.TrimSpace(text)
+	return t == "/exit" || t == "/quit"
+}
+
+func autoContinueSource() *proto.MessageSource {
+	return &proto.MessageSource{Kind: proto.SourceAutoContinue}
+}
+
+func stoppedSession(c proto.Session) bool {
+	return outboundonce.StoppedAgent(c) || c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted
 }
 
 // moveAgent switches agent c on am to t now: the pick (session.modes with the launcher and from), then text with
@@ -170,7 +195,7 @@ func (s *Component) moveAgent(ctx context.Context, am assistantwire.Device, c pr
 	if text == "" {
 		err = s.host.Call(wctx, am.ID, assistantwire.DeviceSessionSwitch, map[string]any{"session_id": c.SessionID}, nil)
 	} else {
-		params := s.host.SendParams(c.SessionID, text, false)
+		params := recovery.AgentSendParams(c.SessionID, text, false)
 		params["apply_switch"], params["switch_now"] = true, true
 		if source != nil {
 			params["message_source"] = source

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -146,7 +147,7 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeowner.Conn) bool {
 		return false
 	}
 	if n.runtimeHost != nil {
-		if cur := n.runtimeHost.builtinAgyInstance(); cur != "" && cur != at.Hello().Instance {
+		if cur := n.runtimeHost.companions.AgyStatus().Instance(); cur != "" && cur != at.Hello().Instance {
 			return false
 		}
 	}
@@ -158,11 +159,11 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeowner.Conn) bool {
 
 func (n *Node) builtinAgyExecutable() string {
 	if n.runtimeHost != nil {
-		if bin := n.runtimeHost.builtinAgyExecutable(); bin != "" {
+		if bin := n.runtimeHost.companions.AgyStatus().Bin(); bin != "" {
 			return bin
 		}
 	}
-	return findAgyExecutable()
+	return companions.FindAgyExecutable(userHome(), agentSystemDirs)
 }
 
 // tomlString formats s as a TOML basic string (JSON string escaping is a strict subset of TOML basic strings).

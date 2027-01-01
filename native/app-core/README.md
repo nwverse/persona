@@ -1805,7 +1805,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs nine ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs twelve ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -1907,6 +1907,34 @@ invisible extensions can still consume automatic slots before the cap. Usage ski
 always reports staleness. Borrowed text keeps an owned fallback for JSON escapes. Prompt sizing changes the
 writer, not the device state machine. See the PR linked to #52776 for all paired results including controls.
 
+### Messages, filed lists, preferences and file probes (#52886)
+
+For native maintainers. The [shared batches](tests/hotpath_batches.rs) are deterministic examples, not a model of
+traffic. Each sample includes every request in the row and drops its results. Run `message_and_list_hotpaths` on
+the first three executables below to profile just these 32 cases. Do not mix that profile into a paired run.
+
+| Core case | One iteration |
+| --- | --- |
+| `forward.budgets30`, `forward.prefix2` | All 30 legal pick counts. Separately, the shared private prefix scanner via `injected::parse` with a known trailing notice, including recognition of that notice. One 32-deep block and one run of 30. |
+| `forward.write_json2`, `forward.read_json2` | The public read and write operations include JSON even in the core rows. Write one and 30 reversed picks, cutting after 20,000 and 2,000 scalars per block, with attribute and context escapes. Read both nested and grouped messages, including six origin groups, entities and other markup. |
+| `time_rule.parse280`, `time_rule.forms140` | Both RFC 3339 instants in each of 12 fixture and 128 fractional requests. Separately, classify all 140 pairs including parsing, all three calendar sources and date formatting. |
+| `input_clip.go5`, `input_clip.sdk5` | Per encoder: 24,576 and 24,577 bytes, 384 object rows, 320 fields, and two long strings containing escapes and Unicode separators. Start from the inner document and return the actual bytes. |
+| `todo_counts.filed8`, `todo_counts.merge2x256` | Eight filed rows, then two managers with the same 256 IDs, both readers, sibling alerts, closed parents, all sections and overlapping project slugs. |
+| `pref_scope.resolve9`, `pref_scope.reports32` | Nine fixture snapshots, then resolution and drift for each of 16 masks over four distinct keys, including disabled reports. |
+| `file_types.extensions12`, `file_types.probes12` | Three matching and nine nonmatching spellings. Each fixture at 512 bytes, 576 bytes and full length, then six 64 KiB probes: truncated and invalid UTF-8 tails, intact and damaged 188- and 192-byte streams. |
+
+Each codec has nine rows: forward write and read, time forms, each clip encoder, both filed lists together, all
+preference operations together, extensions and probes. As above, the byte path validates the input before calling
+`project_json` and the string path does not. Both take raw probes. These are host computations, not VM or C calls.
+
+A forward cut counts Unicode scalars before any escaping. The prefix scanner skips runs of ordinary text without
+changing the shallowest-close fallback. The timestamp parser widens seconds to `i128` before converting to
+nanoseconds. Clipping borrows canonical tokens only after validation. Escapes, noncanonical numbers, duplicate
+keys and unpaired surrogates retain their separate normalization paths. Strictly increasing decoded names need
+no duplicate table. The filed-row index is per manager; the short preference check still compares raw keys before
+validating values. Only whole blocks of nonzero ASCII can skip both text checks. Binary sync always starts at the
+original probe offsets. See the PR linked to #52886 for the paired tables, including regressions and controls.
+
 ### Reproducing the paired host measurements
 
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
@@ -1928,7 +1956,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all nine tests and 71 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all twelve tests and 103 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 
@@ -1945,7 +1973,9 @@ which shares the model reference parser. It requires different binaries and coun
 per projection so that two broken adapters cannot pass by rejecting every input. The seven additional domains use
 an independent seed (52776) and include 103 fixture requests. Raw RGBA, unlike JSON, accepts any four-byte pixel.
 The generated success check for these domains excludes JSON `null` and the gray fallback. The original seed
-and 13-domain stream remain unchanged.
+and 13-domain stream remain unchanged. Seed 52886 adds the six domains above, including 122 fixture and extension
+checks. Compare both encoders to the exact expected documents, not re-parsed JSON. A valid unknown MIME is a
+nonempty JSON string encoding an empty value. The file-probe guard rejects oversized buffers, not invalid UTF-8.
 
 ### Paired results for the twelve new projections (#52526)
 
