@@ -112,17 +112,26 @@ func RegisterStopLoss(
 		if items == nil {
 			items = []proto.StopLossDirective{}
 		}
-		ids, idErr := directionIDs(r.Context())
-		if idErr != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, idErr)
-			return
+		hasDirection := false
+		for _, item := range items {
+			if item.Scope == proto.StopLossScopeDirection {
+				hasDirection = true
+				break
+			}
 		}
-		for i := range items {
-			if items[i].Scope == proto.StopLossScopeDirection {
-				if lead, ok := ids.Lead(items[i].Target); ok {
-					items[i].Target = lead
-				} else {
-					items[i].Target = ""
+		if hasDirection {
+			ids, idErr := directionIDs(r.Context())
+			if idErr != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, idErr)
+				return
+			}
+			for i := range items {
+				if items[i].Scope == proto.StopLossScopeDirection {
+					if lead, ok := ids.Lead(items[i].Target); ok {
+						items[i].Target = lead
+					} else {
+						items[i].Target = ""
+					}
 				}
 			}
 		}
@@ -155,12 +164,14 @@ func RegisterStopLoss(
 			return
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
+		var ids DirectionIdentities
 		if req.Scope == proto.StopLossScopeDirection {
-			ids, idErr := directionIDs(r.Context())
+			loaded, idErr := directionIDs(r.Context())
 			if idErr != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, idErr)
 				return
 			}
+			ids = loaded
 			if fixed := ids.Of(req.Target); fixed != "" {
 				req.Target = fixed
 			} else {
@@ -192,12 +203,9 @@ func RegisterStopLoss(
 		if onChange != nil {
 			interrupted, cancelled = onChange(r.Context(), created, snap)
 		}
-		ids, idErr := directionIDs(r.Context())
-		if idErr != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, idErr)
-			return
+		if ids != nil {
+			leadDirectiveTarget(&created, ids)
 		}
-		leadDirectiveTarget(&created, ids)
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   created,
@@ -219,7 +227,20 @@ func RegisterStopLoss(
 			apierr.Write(w, http.StatusBadRequest, errors.New("stoploss: id is required"))
 			return
 		}
-		prevRev := ctrl.Snapshot().Revision
+		prev := ctrl.Snapshot()
+		prevRev := prev.Revision
+		var ids DirectionIdentities
+		for _, directive := range prev.Directives {
+			if directive.ID == id && directive.Scope == proto.StopLossScopeDirection {
+				loaded, idErr := directionIDs(r.Context())
+				if idErr != nil {
+					apierr.Write(w, http.StatusServiceUnavailable, idErr)
+					return
+				}
+				ids = loaded
+				break
+			}
+		}
 		cleared, snap, found, err := ctrl.Clear(r.Context(), id, "owner")
 		if err != nil {
 			if errors.Is(err, stoploss.ErrInvalidDirective) {
@@ -240,12 +261,9 @@ func RegisterStopLoss(
 		if onChange != nil && cleared.State == proto.StopLossStateCleared && cleared.Revision > prevRev {
 			interrupted, cancelled = onChange(r.Context(), cleared, snap)
 		}
-		ids, idErr := directionIDs(r.Context())
-		if idErr != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, idErr)
-			return
+		if ids != nil {
+			leadDirectiveTarget(&cleared, ids)
 		}
-		leadDirectiveTarget(&cleared, ids)
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   cleared,

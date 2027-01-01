@@ -201,9 +201,24 @@ func ResolveLead(ids supervisionstore.Identities, target w.ExternalInboxTarget, 
 func KeyDirectionRecords(ids supervisionstore.Identities, records map[string]directionowner.Direction) map[string]directionowner.Direction {
 	out := make(map[string]directionowner.Direction, len(records))
 	for conversation, record := range records {
-		if key := directionidadapt.Store(ids.Of(conversation)).ID; key != "" {
+		key := directionidadapt.Store(ids.Of(conversation)).ID
+		if key == "" {
+			continue
+		}
+		// Only the conversation that currently leads the direction owns its brief: after a handover the old lead's
+		// record resolves to the same fixed key and must not race the new lead's record in a map iteration.
+		if lead, ok := ids.Lead(directionidadapt.Restore(directionidadapt.Record{ID: key})); ok && lead == conversation {
 			out[key] = record
 		}
 	}
 	return out
+}
+
+// RelayFrom is the durable relay message sender id: a to-do target sends from the to-do id (the relay notice
+// contract), while a direction target sends from its current lead conversation.
+func RelayFrom(target w.ExternalInboxTarget, session string) string {
+	if target.Kind == w.ExternalTargetTodo {
+		return string(target.ID)
+	}
+	return session
 }

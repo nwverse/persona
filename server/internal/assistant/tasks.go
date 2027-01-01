@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -1632,6 +1633,14 @@ func stopLossCtrl(s *Service) *stoploss.Controller {
 }
 
 func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) (stoploss.Target, error) {
+	ids, err := s.directionIdentities(ctx)
+	if err != nil {
+		return stoploss.Target{}, err
+	}
+	return stopLossTargetWithIDs(s, ctx, ids, todoID, directionID, machine, launcher, model, session)
+}
+
+func stopLossTargetWithIDs(s *Service, ctx context.Context, ids supervisionstore.Identities, todoID, directionID, machine, launcher, model, session string) (stoploss.Target, error) {
 	rootID, dir, err := taskapp.ResolveStopLossDirection(todoID, directionID,
 		func(id string) (string, string, bool) {
 			t, ok := s.todoNow(id)
@@ -1647,10 +1656,6 @@ func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machin
 			return t.PartOf, d, true
 		},
 		func(raw string) (string, error) {
-			ids, err := s.directionIdentities(ctx)
-			if err != nil {
-				return "", err
-			}
 			if fixed := directionidadapt.Store(ids.Of(raw)).ID; fixed != "" {
 				return fixed, nil
 			}
@@ -1715,6 +1720,13 @@ func sweepExpiredStopLoss(s *Service, ctx context.Context) {
 }
 
 func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
+	ids, idErr := s.directionIdentities(ctx)
+	if idErr != nil {
+		// The cancel/drain still applies to machine/model/global scopes: continue with an empty direction so one
+		// unreadable mapping never skips every running Agent.
+		s.logf("stop-loss direction mapping unavailable: %v", idErr)
+		ids = supervisionstore.Identities{}
+	}
 	return taskapp.ApplyStopLossEffects(ctx, stopLossCtrl(s), d, snap, s.devs,
 		func(qctx context.Context, ctrl *stoploss.Controller) int {
 			n := 0
@@ -1723,7 +1735,7 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 					if p.State != planStarted || pt.Queue == nil {
 						continue
 					}
-					target, err := stopLossTarget(s, qctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
+					target, err := stopLossTargetWithIDs(s, qctx, ids, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
 					if err != nil {
 						s.logf("stop-loss target for %s: %v", pt.TodoID, err)
 						continue
@@ -1760,7 +1772,7 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 			if t, ok := s.taskOf(sctx, sess.MachineID, sess.SessionID); ok {
 				tid = t.ID
 			}
-			return stopLossTarget(s, sctx, tid, "", sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
+			return stopLossTargetWithIDs(s, sctx, ids, tid, "", sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
 		},
 		func(ictx context.Context, machine, sid string) error {
 			return s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)

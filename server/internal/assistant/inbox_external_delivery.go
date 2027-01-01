@@ -22,14 +22,17 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) bool {
+func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) (bool, error) {
 	s := h.Service
 	if prior.Target.Kind == w.ExternalTargetTodo {
 		t, ok := s.todoNow(string(prior.Target.ID))
-		return source.ExternalTodoActive(prior, t, ok)
+		return source.ExternalTodoActive(prior, t, ok), nil
 	}
-	_, d, ok, _ := s.externalDirection(ctx, prior.Target)
-	return source.ExternalDirectionActive(prior, d, ok)
+	_, d, ok, err := s.externalDirection(ctx, prior.Target)
+	if err != nil {
+		return false, err
+	}
+	return source.ExternalDirectionActive(prior, d, ok), nil
 }
 
 // externalDirection resolves a target's stable direction id to its current lead conversation and its direction record.
@@ -120,8 +123,9 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 	}
 	// The existing durable relay can append to a live supervisor or queue
 	// the update for it. It does not start a task in another direction.
+	relayFrom := source.RelayFrom(dest.Target, dest.Session)
 	if _, err := s.queueRelayDurable(dest.Session, relay.Message{
-		From: dest.Session, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.inbox_notice_source"),
+		From: relayFrom, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.inbox_notice_source"),
 		Tool: relay.NoticeTool, Text: text,
 		At: work.ReceivedAt, OnceID: "external-inbox-" + work.Key,
 	}); err != nil {

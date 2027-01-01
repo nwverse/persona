@@ -599,6 +599,10 @@ func TestExternalMappingReadFailureStopsDelivery(t *testing.T) {
 	saved := false
 	save := func() error { saved = true; return nil }
 	work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{Key: "mapping-failure"}}
+	active, activeErr := sender.Active(t.Context(), *dest)
+	if activeErr == nil || active {
+		t.Fatalf("Active on unreadable mapping = %v, %v; want error", active, activeErr)
+	}
 	err := sender.SendOwner(t.Context(), work, dest, w.ExternalDeliveryAuto, save)
 	if err == nil || !strings.Contains(err.Error(), "supervision read failed") {
 		t.Fatalf("SendOwner error = %v, want the registry read failure", err)

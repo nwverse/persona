@@ -30,3 +30,14 @@ func TestResolveLeadFixedFirstAndUnknown(t *testing.T) {
 		t.Fatal("unknown direction must not resolve a lead")
 	}
 }
+
+func TestRelayFromByTargetKind(t *testing.T) {
+	todo := w.ExternalInboxTarget{Kind: w.ExternalTargetTodo, ID: "todo_1"}
+	if got := RelayFrom(todo, "lead-y"); got != "todo_1" {
+		t.Fatalf("todo relay from = %q, want todo id", got)
+	}
+	direction := w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "dir-x"}
+	if got := RelayFrom(direction, "lead-y"); got != "lead-y" {
+		t.Fatalf("direction relay from = %q, want lead session", got)
+	}
+}

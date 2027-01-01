@@ -39,7 +39,7 @@ type ExternalDispatchHost interface {
 	Watches(context.Context, time.Time, w.ExternalInboxWork, []w.ExternalWatch) error
 	Triage(context.Context, w.ExternalTriageInput) ([]w.ExternalVerdict, error)
 	Classify(context.Context, w.ExternalInboxWork, string) error
-	Active(context.Context, w.ExternalInboxDelivery) bool
+	Active(context.Context, w.ExternalInboxDelivery) (bool, error)
 	TodoExists(w.ExternalTargetID) bool
 	SendOwner(context.Context, w.ExternalInboxWork, *w.ExternalInboxDelivery, w.ExternalDeliveryRoute, func() error) error
 	RecordFYI(context.Context, w.ExternalInboxWork, w.ExternalInboxDelivery) error
@@ -439,7 +439,11 @@ func (s *externalDispatcher) coalesceExternalOwner(ctx context.Context, store Ex
 		return err
 	}
 	for _, prior := range owners {
-		if !s.Active(ctx, prior) {
+		active, err := s.Active(ctx, prior)
+		if err != nil {
+			return err
+		}
+		if !active {
 			continue
 		}
 		cands := ev.selection.Candidates()
