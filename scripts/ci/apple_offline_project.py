@@ -36,6 +36,7 @@ PACKAGES = {
     "PersonaSettings": {"path": "Packages/PersonaSettings"},
     "PersonaChat": {"path": "Packages/PersonaChat"},
     "PersonaAssistant": {"path": "Packages/PersonaAssistant"},
+    "PersonaDesign": {"path": "Packages/PersonaDesign"},
     "PersonaCore": {"path": "Packages/PersonaCore"},
     "PersonaTerminalVT": {"path": "Packages/PersonaTerminalVT"},
     "PersonaScreenKit": {"path": "Packages/PersonaScreenKit"},
@@ -104,6 +105,7 @@ DEPENDENCIES = {
         {"package": "PersonaSettings"},
         {"package": "PersonaChat"},
         {"package": "PersonaAssistant"},
+        {"package": "PersonaDesign"},
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (

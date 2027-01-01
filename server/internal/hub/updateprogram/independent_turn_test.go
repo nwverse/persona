@@ -31,12 +31,13 @@ func TestIndependentTurnAcrossHubChecks(t *testing.T) {
 			s := base
 			tc.change(&s)
 			rows := []proto.Session{s}
-			title := func(proto.Session) string { return "turn" }
-			restart := AppendBlockers(nil, "box", "Box", idleNodeInfo(), true, true, true, rows, nil, nil, title)
-			planned := AppendSwitchBlockers(nil, "box", "Box", rows, nil, title)
-			source := NewIdleSource(&switchProbePeer{}, time.Time{}, idleNodeInfo(), "owner", "box", rows, nil, true, true)
-			if (len(restart) > 0) != tc.block || (len(planned) > 0) != tc.block || (source.refusal != "") != tc.block {
-				t.Fatalf("restart=%v planned=%v refusal=%q", restart, planned, source.refusal)
+			m := MachineActivity{ID: "box", Info: idleNodeInfo(), Sessions: rows}
+			restart := ActivityBusy(BusyFleet{Machines: []MachineActivity{m}})
+			for _, ordinary := range []bool{false, true} {
+				source := NewIdleSource(&switchProbePeer{}, time.Time{}, "owner", m, nil, true, true, ordinary)
+				if (len(restart) > 0) != tc.block || (source.refusal != "") != tc.block {
+					t.Fatalf("ordinary=%v restart=%v refusal=%q", ordinary, restart, source.refusal)
+				}
 			}
 			if !proto.BlocksPlannedSwitch(rows[0]) || rows[0].Status != proto.StatusWorking {
 				t.Fatal("actual work disappeared outside the Hub switch")

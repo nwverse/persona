@@ -118,6 +118,18 @@ export function hostRewindEdit(input) {
   return project(12, 'rewind_edit', input);
 }
 
+export function hostGraphLayout(input) {
+  return project(12, 'graph_layout', input);
+}
+
+export function hostMinutesWait(input) {
+  return project(12, 'minutes_wait', input);
+}
+
+export function hostPromptCache(input) {
+  return project(12, 'prompt_cache', input);
+}
+
 export function hostDueGroups(input) {
   return project(12, 'due_groups', input);
 }

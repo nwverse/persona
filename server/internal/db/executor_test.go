@@ -530,3 +530,79 @@ func TestBeginTxWithOptionsSerializablePostgres(t *testing.T) {
 		t.Fatalf("transaction_isolation = %q, want %q", iso, "serializable")
 	}
 }
+
+func TestWriterLeaseInfoAndCheckWriterLeaseEpochTxFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	// Nil / zero / non-handle executors return zero values from WriterLeaseInfo.
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"non_handle_stub", &stubWriteBatchesExecutor{}},
+	} {
+		t.Run("info_"+tc.name, func(t *testing.T) {
+			epoch, from, expires, renewed := WriterLeaseInfo(tc.exec)
+			if epoch != 0 || from != 0 || !expires.IsZero() || renewed != nil {
+				t.Fatalf("WriterLeaseInfo() = (%d, %d, %v, %v), want (0, 0, zero, nil)", epoch, from, expires, renewed)
+			}
+		})
+	}
+
+	// Attached *DB (even without pool) exposes lease binding + renewal channel.
+	d := &DB{}
+	h := NewExecutor(d)
+	epoch, from, expires, ch0 := WriterLeaseInfo(h)
+	if epoch != 0 || from != 0 || !expires.IsZero() || ch0 == nil {
+		t.Fatalf("unleased WriterLeaseInfo = (%d, %d, %v, %v), want (0, 0, zero, non-nil ch)", epoch, from, expires, ch0)
+	}
+	exp := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	d.SetWriterLease(&ManagerWriterLease{Epoch: 4, ExpiresAt: exp, Probation: true})
+	epoch, from, expires, _ = WriterLeaseInfo(h)
+	if epoch != 4 || from != 0 || !expires.IsZero() {
+		t.Fatalf("probation WriterLeaseInfo = (%d, %d, %v), want (4, 0, zero)", epoch, from, expires)
+	}
+	d.SetWriterLease(&ManagerWriterLease{Epoch: 5, takeBackFrom: 3, ExpiresAt: exp})
+	select {
+	case <-ch0:
+	default:
+		t.Fatal("takeback SetWriterLease did not close WriterLeaseInfo renewal channel")
+	}
+	epoch, from, expires, _ = WriterLeaseInfo(&h)
+	if epoch != 5 || from != 3 || !expires.Equal(exp) {
+		t.Fatalf("active WriterLeaseInfo = (%d, %d, %v), want (5, 3, %v)", epoch, from, expires, exp)
+	}
+
+	// CheckWriterLeaseEpochTx fails closed on nil/detached executors and non-writerTx with pinned epoch.
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run("check_"+tc.name, func(t *testing.T) {
+			if err := CheckWriterLeaseEpochTx(ctx, tc.exec, nil, 0); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("CheckWriterLeaseEpochTx(0) err = %v, want ErrNilExecutor", err)
+			}
+			if err := CheckWriterLeaseEpochTx(ctx, tc.exec, nil, 1); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("CheckWriterLeaseEpochTx(1) err = %v, want ErrNilExecutor", err)
+			}
+		})
+	}
+	stub := &stubWriteBatchesExecutor{}
+	if err := CheckWriterLeaseEpochTx(ctx, stub, nil, 0); err != nil {
+		t.Fatalf("non-handle CheckWriterLeaseEpochTx(0) err = %v, want nil", err)
+	}
+	if err := CheckWriterLeaseEpochTx(ctx, stub, nil, 2); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("non-handle CheckWriterLeaseEpochTx(2) err = %v, want ErrWriterLeaseLost", err)
+	}
+}

@@ -269,6 +269,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_graph_layout(input: String) -> Result<String> {
+        persona_core::graph_layout::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_minutes_wait(input: String) -> Result<String> {
+        persona_core::minutes_wait::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_prompt_cache(input: String) -> Result<String> {
+        persona_core::prompt_cache::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_due_groups(input: String) -> Result<String> {
         persona_core::due_groups::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
