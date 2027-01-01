@@ -3,20 +3,16 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
-	"errors"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -26,7 +22,7 @@ func terminalInputHeld(text string) bool {
 	return hint != "" || strings.Contains(text, "Press up to edit queued messages") || screen.Choosing(text) || screen.ParseDialog(text) != nil
 }
 
-func (p terminalEditPort) TerminalInputHeld(text string) bool { return terminalInputHeld(text) }
+func (p terminalSessionGate) TerminalInputHeld(text string) bool { return terminalInputHeld(text) }
 
 // resumeSelection captures the pick prev held before the tab opened; with no stored pick it samples the switch book's
 // memory. The returned context is always non-nil for a resume (its pick may be nil); the query only re-checks that exact
@@ -126,34 +122,64 @@ func (n *Node) checkMissingQueuedModels(agents map[string]host.Agent) {
 
 // Bind the live pane and switch-store effects; the modelpool engine owns
 // validation, merging, confirmation, retry decisions and audit outcomes.
-type terminalEditPort struct{ n *Node }
+type terminalPaneHost struct{ n *Node }
+type terminalSessionGate struct{ n *Node }
+type terminalModeOps struct{ n *Node }
+type terminalModelOps struct{ n *Node }
+
+func (n *Node) terminalEditsWith(switches modelpool.Switches) modelpool.TerminalEdits {
+	return modelpool.NewTerminalEdits(
+		terminalPaneHost{n},
+		terminalSessionGate{n},
+		terminalModeOps{n},
+		terminalModelOps{n},
+		switches,
+		n.books().Picks(),
+		n.state,
+		n.execution(),
+		n.hooks,
+		switchflow.MaxAge,
+	)
+}
 
 func (n *Node) terminalEdits() modelpool.TerminalEdits {
-	return modelpool.NewTerminalEdits(terminalEditPort{n}, n.switching(), n.books().Picks(), switchflow.MaxAge)
+	return n.terminalEditsWith(n.switching())
 }
 
-func (p terminalEditPort) RefreshHost(ctx context.Context, h host.Host) error {
+func (p terminalPaneHost) Agent(id string) (host.Agent, bool) { return p.n.agent(id) }
+func (p terminalPaneHost) AgentProcess(id string) (int, string) {
+	return p.n.agentProcessIn(id, nil)
+}
+func (p terminalPaneHost) LiveProcess(ctx context.Context, id string) (int, string) {
+	proc := p.n.liveClaudeProcessInfo(ctx, id)
+	return proc.PID(), proc.Start()
+}
+func (p terminalPaneHost) ProcessAlive(pid int, start string) bool { return processAlive(pid, start) }
+func (p terminalPaneHost) ReadPane(ctx context.Context, pane, source string, lines int) (string, error) {
+	return p.n.readPane(ctx, pane, source, lines)
+}
+func (p terminalPaneHost) PaneHost(pane string) (host.Host, host.PaneRef, error) {
+	return p.n.paneHost(pane)
+}
+func (p terminalPaneHost) RefreshHost(ctx context.Context, h host.Host) error {
 	return p.n.refreshHosts(ctx, h)
 }
-func (p terminalEditPort) ModelQueuePane(id, pane, agent string) bool {
+func (p terminalPaneHost) Logf(format string, args ...any) { p.n.logf(format, args...) }
+
+func (p terminalSessionGate) IsGuest(id string) bool {
+	guest, _, _, _, _ := p.n.guests(nil).Resolve(id, "")
+	return guest
+}
+func (p terminalSessionGate) IsDispatchReadonly(id string) bool {
+	return p.n.isReadonlyProtected(nil, id)
+}
+func (p terminalSessionGate) ModelQueuePane(id, pane, agent string) bool {
 	return p.n.modelQueuePane(id, pane, agent)
 }
-func (p terminalEditPort) AgentsListRefusal(id string) error { return p.n.AgentsListRefusal(id) }
-func (p terminalEditPort) AwaitingInput(id string) bool      { return p.n.terminalAwaitingInput(id) }
-func (p terminalEditPort) DialogRefusal(text string) error   { return termflow.DialogRefusal(text) }
-func (p terminalEditPort) PaneGone(err error) bool           { return paneGone(err) }
-func (p terminalEditPort) Finished(err error) bool {
-	return errors.Is(err, host.ErrTerminalFinished)
-}
-func (p terminalEditPort) UnreadBox() error { return termflow.UnreadBoxRefusal() }
-func (p terminalEditPort) TryWrite(id string) (func(), bool) {
-	return p.n.execution().Writes().TryTake(id)
-}
-func (p terminalEditPort) Driving(id string) bool              { return p.n.isDriving(id) }
-func (p terminalEditPort) NeedsRestart(id, mode string) bool   { return p.n.needsModeRestart(id, mode) }
-func (p terminalEditPort) NotifySoon()                         { p.n.notifySessionsSoon() }
-func (p terminalEditPort) HookProcess(id string) (int, string) { return p.n.hooks.Process(id) }
-func (p terminalEditPort) ValidateRoute(ctx context.Context, id, want string) error {
+func (p terminalSessionGate) AgentsListRefusal(id string) error { return p.n.AgentsListRefusal(id) }
+func (p terminalSessionGate) AwaitingInput(id string) bool      { return p.n.terminalAwaitingInput(id) }
+func (p terminalSessionGate) Driving(id string) bool            { return p.n.isDriving(id) }
+func (p terminalSessionGate) ValidateRoute(ctx context.Context, id, want string) error {
 	if route, ok := sessionexec.RouteFrom(ctx); ok {
 		if pane, err := p.n.PaneForRoute(id, route); err != nil || pane != want {
 			return sessionexec.RouteUnavailable(route)
@@ -161,74 +187,32 @@ func (p terminalEditPort) ValidateRoute(ctx context.Context, id, want string) er
 	}
 	return nil
 }
-func (p terminalEditPort) Launcher(id string) string {
-	st, _ := p.n.state.Get(id)
-	return st.Launcher()
+func (p terminalSessionGate) NotifySoon() { p.n.notifySessionsSoon() }
+
+func (p terminalModeOps) ReportModeRestart(id, mode, outcome, reason string) {
+	p.n.reportModeRestart(id, mode, outcome, reason)
 }
-func (p terminalEditPort) CurrentModel(id string) (string, string) {
+func (p terminalModeOps) NoPaneForModes(id string) error     { return p.n.noPaneForModes(id) }
+func (p terminalModeOps) NoteModes(id, mode, effort string)  { p.n.noteModes(id, mode, effort) }
+func (p terminalModeOps) ModesOf(id string) (string, string) { return p.n.modesOf(id) }
+func (p terminalModeOps) NeedsRestart(id, mode string) bool  { return p.n.needsModeRestart(id, mode) }
+func (p terminalModeOps) DriveModes(id string) func()        { return p.n.driveModes(id) }
+func (p terminalModeOps) TuiSetMode(ctx context.Context, id, pane, mode string) (bool, error) {
+	return p.n.drivePermission(ctx, id, pane, mode)
+}
+func (p terminalModeOps) FollowResumeMode(id, mode string) {
+	p.n.followClaudeResumeMode(id, mode, true)
+}
+
+func (p terminalModelOps) CurrentModel(id string) (string, string) {
 	n := p.n
 	st, _ := n.state.Get(id)
 	return st.Launcher(), cmp.Or(n.shownModel(id, n.transcriptModel(id)), st.Model())
 }
-func (p terminalEditPort) ResolveModel(ctx context.Context, launcher, model string) (string, error) {
+func (p terminalModelOps) ResolveModel(ctx context.Context, launcher, model string) (string, error) {
 	return p.n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, model)
 }
-func (p terminalEditPort) LiveProcess(ctx context.Context, id string) (int, string) {
-	proc := p.n.liveClaudeProcessInfo(ctx, id)
-	return proc.PID(), proc.Start()
-}
-func (p terminalEditPort) ApplyModel(ctx context.Context, id, model, effort string, q *recordwire.QueuedModel) (bool, string, error) {
+func (p terminalModelOps) ApplyModel(ctx context.Context, id, model, effort string, q *recordwire.QueuedModel) (bool, string, error) {
 	_, changed, applied, err := p.n.setModelAndModes(ctx, id, model, "", effort, false, q)
 	return changed, applied, err
 }
-
-func (p terminalEditPort) Agent(id string) (host.Agent, bool) { return p.n.agent(id) }
-
-func (p terminalEditPort) AgentProcess(id string) (int, string) {
-	return p.n.agentProcessIn(id, nil)
-}
-
-func (p terminalEditPort) Logf(format string, args ...any) { p.n.logf(format, args...) }
-
-func (p terminalEditPort) PaneHost(pane string) (host.Host, host.PaneRef, error) {
-	return p.n.paneHost(pane)
-}
-
-func (p terminalEditPort) ProbeWait() time.Duration { return switchflow.ProbeWait }
-
-func (p terminalEditPort) ProcessAlive(pid int, start string) bool { return processAlive(pid, start) }
-
-func (p terminalEditPort) ProcessUnknownError() error { return errRestartProcessUnknown }
-
-func (p terminalEditPort) ReadPane(ctx context.Context, pane, source string, lines int) (string, error) {
-	return p.n.readPane(ctx, pane, source, lines)
-}
-
-func (p terminalEditPort) ReportModeRestart(id, mode, outcome, reason string) {
-	p.n.reportModeRestart(id, mode, outcome, reason)
-}
-func (p terminalEditPort) IsGuest(id string) bool {
-	guest, _, _, _, _ := p.n.guests(nil).Resolve(id, "")
-	return guest
-}
-func (p terminalEditPort) IsDispatchReadonly(id string) bool { return p.n.isReadonlyProtected(nil, id) }
-func (p terminalEditPort) Refuse(code, message string, data json.RawMessage) error {
-	return sessionexec.Refusal(code, message, rawMap(data))
-}
-func (p terminalEditPort) RefuseI18n(ctx context.Context, code, key string, data json.RawMessage) error {
-	return sessionexec.Refusal(code, i18n.T(i18n.From(ctx), key), rawMap(data))
-}
-func (p terminalEditPort) NoPaneForModes(id string) error     { return p.n.noPaneForModes(id) }
-func (p terminalEditPort) NoteModes(id, mode, effort string)  { p.n.noteModes(id, mode, effort) }
-func (p terminalEditPort) ModesOf(id string) (string, string) { return p.n.modesOf(id) }
-func (p terminalEditPort) DriveModes(id string) func()        { return p.n.driveModes(id) }
-func (p terminalEditPort) TuiSetMode(ctx context.Context, id, pane, mode string) (bool, error) {
-	return p.n.drivePermission(ctx, id, pane, mode)
-}
-func (p terminalEditPort) PreservePlanThen(id, prevMode, newMode string) {
-	p.n.state.PreservePlanThen(id, prevMode, newMode)
-}
-func (p terminalEditPort) FollowResumeMode(id, mode string) {
-	p.n.followClaudeResumeMode(id, mode, true)
-}
-func (p terminalEditPort) ValidModes(mode, effort string) error { return validModes(mode, effort) }

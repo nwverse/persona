@@ -188,6 +188,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if res, refused := s.inboxAccess().ModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
 		return res
 	}
+	if res, refused := autonomy.LiveToolRefusal(s.ext, call.Name, func() autonomy.TrustDecision { return s.autonomousCaller(ctx, call.MachineID, call.SessionID) }); refused {
+		return res
+	}
 	args := call.Arguments
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -1149,7 +1152,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if err != nil {
 				if northstar.ErrCode(err) == proto.CodeCompactFailed && !sendUnknown(err) {
-					return "", task.sendFailed(ctx, s, compensateEffort(compactFailed(c, am, err, false), false))
+					store, _ := s.store().(systemEventStore)
+					refusal := agentdelivery.KeepUnsentText(ctx, compactFailed(c, am, err, false),
+						s.canonical(machine), self, inputID, a.Text, store, s.relayCanExpandEvent)
+					return "", task.sendFailed(ctx, s, compensateEffort(refusal, false))
 				}
 				return "", task.sendFailed(ctx, s, compensateEffort(err, sendUnknown(err)))
 			}
@@ -1157,22 +1163,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
 					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, todobook.ReviewParked))
 			}
-			if sent.CompactAfterTurn {
-				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
-					"the turn ends it is compacted with its own /compact and then reads the message.", agentLabel(c), am.Name)+
-					handed.said()+task.sent(ctx, s, a.Text))
-			}
-			if sent.Compacted {
+			reply := agentdelivery.LiveSendReceipt(agentLabel(c), am.Name, sent.CompactAfterTurn, sent.Compacted, sent.Queued) +
+				handed.said() + task.sent(ctx, s, a.Text)
+			if sent.Compacted && !sent.CompactAfterTurn {
 				s.compactionCycles.RecordCompaction(am.ID, c.SessionID, time.Now())
-				reply := fmt.Sprintf("Sent to %s on %s after compacting its nearly full context with its own /compact.",
-					agentLabel(c), am.Name) + handed.said() + task.sent(ctx, s, a.Text)
-				return finish(lctx, agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID))
+				reply = agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID)
 			}
-			if sent.Queued {
-				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and reads the message once what it is doing now ends.",
-					agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
-			}
-			return finish(lctx, fmt.Sprintf("Sent to %s on %s.", agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
+			return finish(lctx, reply)
 		}
 		// Not running and not read-only: a branch nothing has started yet (node fork.go), or a node from before #4754
 		// that still resumes a stopped agent. Its node starts it first, which can take minutes and goes on if this call

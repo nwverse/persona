@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -36,6 +37,9 @@ type extConnectorDurableMeta struct {
 	AutoAllowOptions []proto.AutoAllowOption `json:"auto_allow_options,omitempty"`
 	// Preview is the canonical outbound message preview the card showed, kept for autonomous replay checks.
 	Preview *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+	// OutboundReviewState preserves the server-resolved state across restart replay so non-message states
+	// never become autonomously eligible.
+	OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 	// The original call's connector context and owner mark (connector_call_origin.go), restored for actions.do.
 	connectorCallOriginMeta
 }
@@ -71,6 +75,7 @@ func buildConnectorDurable(
 		ApprovedPayloadHash:     prep.ApprovedPayloadHash(),
 		AutoAllowOptions:        ix.AutoAllowOptions,
 		Preview:                 ix.MessagePreview,
+		OutboundReviewState:     ix.OutboundReviewState,
 		connectorCallOriginMeta: origin.meta(),
 	})
 	if err != nil {
@@ -156,18 +161,8 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	}
 	by := asker{machine: d.MachineID(), session: d.SessionID()}
 	inPrivacySpace := inSpace(h.askerCwd(by))
-	ix := proto.Interaction{
-		ID:             d.InteractionID(),
-		MachineID:      d.MachineID(),
-		SessionID:      d.SessionID(),
-		Kind:           proto.IxPermission,
-		ToolName:       d.ToolName(),
-		ToolInput:      d.CanonicalArgs(),
-		DecisionClass:  d.DecisionClass(),
-		OutwardWrite:   d.DecisionClass() == proto.DecisionOutward,
-		Private:        d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
-		MessagePreview: meta.Preview,
-	}
+	ix := outwardwrite.DurableReplayInteraction(d.ToolName(), d.CanonicalArgs(), d.DecisionClass(),
+		d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace, meta.Preview, meta.OutboundReviewState, meta.CardSummary)
 	autonomousReplay := !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now())
 	if autonomousReplay && (meta.OwnerOnly || (h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())) || meta.PrivacyReview || meta.ConfirmEach || d.Private() || inPrivacySpace || !proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)

@@ -214,6 +214,16 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_reply_language(input: String) -> Result<String> {
+        persona_core::reply_language::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_look_colors(rgba: Uint8ArraySlice<'_>) -> Result<String> {
+        persona_core::look_colors::project_json(rgba.as_ref()).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_answer(input: String) -> Result<String> {
         let input: persona_core::answer::Input = from_json(&input)?;
         let transition = persona_core::answer::project(&input)
