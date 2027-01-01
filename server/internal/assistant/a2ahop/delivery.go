@@ -225,7 +225,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 		}
 		return nil
 	}
-	if t.State == a2aInput && t.SourceSession != "" {
+	if t.State == Input && t.SourceSession != "" {
 		return s.A2AObserveAnswer(ctx, st, t)
 	}
 	if offline {
@@ -325,7 +325,7 @@ func (t *a2aTask) Fail(message string, wake bool) {
 // it. The event ID makes recovery idempotent across Manager restarts.
 func (s *Engine) A2AObserveAnswer(ctx context.Context, st a2aStore, t *a2aTask) error {
 	idx := len(t.Events) - 1
-	for idx >= 0 && t.Events[idx].State != a2aInput {
+	for idx >= 0 && t.Events[idx].State != Input {
 		idx--
 	}
 	if idx < 0 || t.Events[idx].Delivery != a2aDelivered {
@@ -430,13 +430,13 @@ func (s *Engine) A2AProcessQueued(ctx context.Context, st a2aStore, cfg assistan
 		return nil
 	}
 	sess = s.A2ADecorated(sess)
-	rows, err := st.A2AList(ctx, "", t.TargetMachine, t.TargetSession, "", a2aWorking, "", true, nil, 5)
+	rows, err := st.A2AList(ctx, "", t.TargetMachine, t.TargetSession, "", Working, "", true, nil, 5)
 	if err != nil {
 		return err
 	}
 	canPreempt := false
 	for _, row := range rows {
-		if row.ID == t.ID || row.State != a2aWorking {
+		if row.ID == t.ID || row.State != Working {
 			continue
 		}
 		if other, decErr := DecodeA2A(&row, nil); decErr == nil && other != nil && !relaypriority.IsUrgent(other.Priority, other.OwnerAuthorized) {
@@ -561,7 +561,7 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 		}
 		if revoked {
 			e.Delivery = a2aDiscarded
-			t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aCanceled})
+			t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Canceled})
 			return true, s.A2ASave(ctx, st, t)
 		}
 	}
@@ -726,7 +726,7 @@ func (s *Engine) BudgetA2AReceipt(ctx context.Context, t *a2aTask, e *a2aEvent, 
 	// Requests can carry the owner's own text. A question must go out with
 	// every option visible to its recipient on the first turn.
 	state := firstNonEmpty(e.State, t.State)
-	if e.Kind == "message" || state == a2aInput || state == a2aAuth {
+	if e.Kind == "message" || state == Input || state == a2aAuth {
 		return e.Text, nil
 	}
 	budget := eventA2ABytes
@@ -1047,7 +1047,7 @@ func (s *Engine) A2AReceipt(ctx context.Context, st a2aStore, id string, seq int
 		if receipt == a2aDelivered && e.Kind == "message" {
 			t.DiscardStaleQueueAlert()
 			if t.State == a2aSubmitted {
-				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
+				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Working})
 			}
 		}
 		if err := s.A2ASave(ctx, st, t); !errors.Is(err, errA2AConflict) {
@@ -1090,7 +1090,7 @@ func a2aTrackedAuthPending(ctx context.Context, st a2aStore, t *a2aTask, cards [
 }
 
 func (s *Engine) A2AObserve(ctx context.Context, st a2aStore, t *a2aTask) error {
-	if t.State != a2aWorking && t.State != a2aAuth {
+	if t.State != Working && t.State != a2aAuth {
 		return nil
 	}
 	idx := len(t.Events) - 1
@@ -1122,7 +1122,7 @@ func (s *Engine) A2AObserve(ctx context.Context, st a2aStore, t *a2aTask) error 
 		t.AuthInteractions = relaypriority.AuthCardIDs(items, DeliveryID(t.ID, message.Seq), cards)
 		t.AuthCardsCaptured = true
 	}
-	if state != "" && state != a2aWorking && state != a2aAuth {
+	if state != "" && state != Working && state != a2aAuth {
 		t.AuthInteractions, t.AuthCardsCaptured = nil, false
 	}
 	if state == "" {

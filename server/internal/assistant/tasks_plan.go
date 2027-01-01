@@ -526,16 +526,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				if providerSwitch {
 					if pred, ok := s.todoPredecessor(ctx, prevTodo); ok {
 						srcPerm := cmp.Or(pred.permission(), "default")
-						// A plan predecessor is always the read-only ceiling, even in prompt mode where
-						// normalizeReadonlyPermission already replaced an explicit input with default.
-						// A bypass predecessor keeps bypass only when no explicit mode was named and the
-						// target runs allow-all; every other read-only source stays narrowed.
-						inherit := asked == ""
-						if t.Readonly {
-							inherit = srcPerm == "plan" ||
-								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.AllowAll()
-						}
-						if inherit {
+						if permconfirm.InheritsPredecessorMode(srcPerm, asked, requestedPermission, t.Readonly, fitOK && fit.AllowAll()) {
 							if grant, ok := s.continuationExecution(ctx, prevTodo, pred); !t.Readonly && ok {
 								srcPerm = cmp.Or(grant.ExecutionMode, proto.ModeDefault)
 							}
@@ -776,7 +767,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		preflight := ctx
 		var admit *taskapp.ReadonlyClosedAdmit
 		var caller autonomy.TrustDecision
-		if scope == nil && orchestrates && !needsOwner && hasWritable && space == "" && !s.handedOver(sessionID) &&
+		if scope == nil && orchestrates && !needsOwner && hasWritable && space == "" && !s.relays.HandedOver(sessionID) &&
 			slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return !t.Readonly && len(t.DistinctFrom) > 0 }) && !s.sessionSpacePolicyBlocked(ctx, machine, sessionID) {
 			caller = s.autonomousCaller(ctx, machine, sessionID)
 			if caller.CanAdmitReadonlyClosedPlan() && s.trustedReadonlyFollowup(ctx, p.Tasks) {
@@ -856,7 +847,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(startfailure.PlanWaitReceiptFooter(p.ID, hasWritable && !s.hasPlanSupervisionRole(ctx, machine, sessionID)))
 		b.WriteString(s.planReceiptNotes(ctx, p.Tasks, reuse+dups, conflictHints))
 		b.WriteString(quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
-		if _, talking := s.ownersPresent(time.Now())[sessionID]; talking {
+		if _, talking := s.relays.Presence(time.Now())[sessionID]; talking {
 			return b.String(), nil
 		}
 		if step == "" {
@@ -957,7 +948,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		if todo, ok := s.todoNow(t.TodoID); t.Error == "" && ok && todo.Supervision != nil {
 			supervisor = todo.Supervision.Supervisor
-			independent = independent || s.independentFollowup(cfg, superviseSignal{Todo: t.TodoID, Kind: supervisequeue.SigReview})
+			independent = independent || s.independentFollowup(cfg, supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigReview})
 		}
 	}
 	b.WriteString("This is not confirmation that any agent started. Startup can still fail; the task cards and context snapshot show the outcome.")

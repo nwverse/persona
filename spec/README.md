@@ -33,7 +33,7 @@ spec/
     attention/        Persona Link's "Needs you" summary against the web badge
     link-routing/     cross-machine link routing: wire config samples and URL host classification shared by Go and Web
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
-    entries/          the Assistant's two composer entries, Needs you and In progress, and the tray's groups and numbers
+    entries/          the Assistant's Needs you, In progress and Finished rows, platform differences and tray counts
     needs-you/        the Agents tab's Needs you: one row per waiting session, what its header, filter and badge count
     triage/           the To-dos page's sections (status SOP), checked by the web app and the hub
     todo-view/        a to-do's view (phase, section, reason, line, asks) the manager works out, schema/wire/todo-view
@@ -61,6 +61,7 @@ spec/
     speakers-align/   speaker timeline numbering, overlap pairing, trimming, two-layer alignment, eligibility, stats and quality checks, checked by the hub (web and mock later)
     speakers-names/   speaker display-name four-row table (including also) and roster edit rules (naming, auto-merge, undo, no chains, clear), checked by the hub (web and mock later)
     tool-names/       tool names, subjects and arguments in words, checked by Android (iOS later)
+    session-search/   ranked runtime session hits from a query, a complete local snapshot and an explicit clock
     chat-search/      what search in chat and the assistant's chat index find of each item, checked by web (Go and Android later)
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
     runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
@@ -74,6 +75,7 @@ spec/
     markdown/         shared Markdown dialect fixtures (double-tilde-only strikethrough across web, Apple, Android, Go and Harmony)
     counterexamples/  minimized cross-client MBT counterexamples for shared UX invariants, replayed by Web and Go
     html-preview-reads/ which files beside an HTML page its preview reads with scripts and network on, checked by iOS and the web
+    preview-rtc/      remote browser preview WebRTC signaling, reference fallback FSM model and rolling-upgrade cases, checked by the hub (Go)
     session-info/     exact /info read-only detail decoding and HTTP error classification across hub, web, Apple and Android
     tokens/           设计 token 的校验夹具（如该领域提供）
   tokens/             设计 token 的来源文件，见 D7
@@ -97,9 +99,9 @@ spec/
 | attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
 | link-routing | Shared URL host classification (`url-classification.json`), replayed by the Go node policy and the Web link-routing engine, and the link-routing wire samples (`config.json`) checked by the hub and the web app |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
-| session-search | [README](fixtures/session-search/README.md): ranked runtime-Agent search, explicit query operators and shared local/server matching (#7624) |
+| session-search | [README](fixtures/session-search/README.md): 32 ranked runtime session queries (#7624). Go, Web and [the native projection](../native/app-core/README.md#runtime-session-search-51974) compare the complete ordered hits, including the C11, host JNI and ArkTS host replays. The [native manifest](../native/app-core/tests/session_search_manifest.json) pins only case names and order. |
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |
-| entries | [README](fixtures/entries/README.md): which of the Assistant's two composer entries (Needs you, In progress) each task, Agent, plan and message card goes to, checked by the web app and Android (#3387); and the tray the web draws, with In progress's groups and each entry's number, in the shape the hub is to send it (`tray/cases.json`, #25810) |
+| entries | [Assistant composer entries](fixtures/entries/README.md): ordered task, Agent, plan and message rows, background work, review placement, Finished freshness and grouped tray counts. `persona_core::entries`, C11, host JNI and the ArkTS host replay all 52 snapshots, including the Apple, Android and web differences, plus 10 tray-only grouping cases (#51873). The manager still owns the published tray. |
 | needs-you | [Agents rows](fixtures/needs-you/README.md): one row per waiting session, plus each sessionless card. The header, filter and badge count the same subset. The manager and `persona_core::needs_you` use the canonical expectations; the iOS and Android fallback tests retain their own `known_differences`. Rust, C11, host JNI and the ArkTS host replay all 18 cases, with `bot_homes` from [the counts samples](fixtures/counts/view_samples.json) (#51762). The nested [U8 event contract](fixtures/needs-you/u8/README.md) is separate. |
 | passed-up-cards | [README](fixtures/passed-up-cards/README.md): which conversations' Needs you list a card its reviewer passed up to the user with `ask_escalate`, checked by the web app and Android |
 | triage | [README](fixtures/triage/README.md): the To-dos page's sections (the status SOP), related rows and counts, checked by the web app and the hub (#3483) |
@@ -140,6 +142,7 @@ spec/
 | markdown | [README](fixtures/markdown/README.md): shared Markdown dialect rules (`#23667`: double-tilde-only `~~...~~` strikethrough, keeping single-tilde approximations and ranges literal), replayed by Web, Server (Go), Android, Apple, and Harmony |
 | counterexamples | [README](fixtures/counterexamples/README.md): minimized cross-client MBT counterexamples for the shared UX review invariants (`docs/review/ux-invariants.md`), produced by the seeded MBT engine (`web/src/test/mbt-engine.ts`), checked by `scripts/test/test_counterexample_fixtures.py` and replayed by both the Go permission confirmation tests and the Web plan card tests (#40625) |
 | html-preview-reads | [README](fixtures/html-preview-reads/README.md): which files beside an `.html` page its preview reads when the page's scripts and network are both on: below the page's folder or the conversation's folder (not the home folder or above it), no hidden name, a web file type |
+| preview-rtc | [README](fixtures/preview-rtc/README.md): remote browser preview WebRTC signaling envelope, reference transport/fallback FSM model (`idle`/`connecting` -> `webrtc` -> `degraded_cdp`/`closed`, not yet instantiated by the Hub runtime) and `New Hub + Old Node` / `Old Hub + New Node` CDP fallback cases, replayed by `server/internal/hub/previeworigin` |
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |

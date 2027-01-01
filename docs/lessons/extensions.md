@@ -1,5 +1,7 @@
 # Lessons: extension settings lifecycle
 
+- An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
+
 - A historical package can match its signed checksum and still report the wrong version
   at initialization (#51114). Exercise the published package selected by the released Hub.
   A source build with an overlaid manifest only tests the code being built today.
@@ -839,6 +841,10 @@ checks the retired reply against the archive fence.
 - Call `pass()` before anything a stranger can slow down (#16848). The owner's messages and a guest's message share one intake, so the guest path releases the next message before it reads settings, parses content, checks the mention or starts a conversation. Anything that waits on the network or the store happens after that, or one slow stranger stalls the owner's chat.
 
 ## Delivery after an ambiguous reply
+
+An older Hub may ignore `session_id` and return a page of sessions (#52092). For WhatsApp stops, check that
+exactly one row matches both IDs before interrupting. Page totals and a retained `updated_at` say nothing
+about whether the turn ended. Keep the retry pending until the Hub confirms the outcome.
 
 An alert replacement ID is not a receipt. Record installation-scoped acceptance before dispatch, and commit an
 appointment call with its receipt after locking the current personal to-do and rechecking the runtime (#30447).

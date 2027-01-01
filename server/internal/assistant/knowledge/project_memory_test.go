@@ -341,3 +341,72 @@ func TestRenderProjectMemorySlimRespectsTotalScanCap(t *testing.T) {
 		t.Fatalf("slim index missing bounded outcome count:\n%s", slim)
 	}
 }
+
+func TestBuildTaskBackground(t *testing.T) {
+	extra := ExtraRepoPaths("/repo/a", []string{"/repo/a", "/repo/b"})
+	if len(extra) != 1 || extra[0] != "/repo/b" {
+		t.Fatalf("ExtraRepoPaths = %v, want [/repo/b]", extra)
+	}
+
+	bg, hasMem := BuildTaskBackground(extra, ProjectMemoryModeUnset, false, true, true, true,
+		func(slim bool) string {
+			if !slim {
+				return "FULL_PRIMARY"
+			}
+			return "SLIM_PRIMARY"
+		},
+		func(dir string, slim bool) string {
+			if !slim {
+				return "FULL_" + dir
+			}
+			return "SLIM_" + dir
+		},
+		func() string { return "DECISIONS" },
+		func() string { return "MEMORY" },
+	)
+	if !hasMem || !strings.Contains(bg, "SLIM_PRIMARY") || !strings.Contains(bg, "SLIM_/repo/b") ||
+		!strings.Contains(bg, "DECISIONS") || !strings.Contains(bg, "MEMORY") {
+		t.Fatalf("slim background unexpected (hasMem=%v):\n%s", hasMem, bg)
+	}
+
+	skipped, hasMem := BuildTaskBackground(extra, ProjectMemoryModeUnset, true, true, true, true,
+		func(bool) string { return "PRIMARY" },
+		func(string, bool) string { return "EXTRA" },
+		func() string { return "DECISIONS" },
+		func() string { return "" },
+	)
+	if hasMem || strings.Contains(skipped, "PRIMARY") || strings.Contains(skipped, "EXTRA") || !strings.Contains(skipped, "DECISIONS") {
+		t.Fatalf("skip_project_memory unexpected (hasMem=%v):\n%s", hasMem, skipped)
+	}
+
+	noProj, _ := BuildTaskBackground(extra, ProjectMemoryModeFull, false, false, false, false,
+		func(bool) string { return "PRIMARY" },
+		func(string, bool) string { return "EXTRA" },
+		func() string { return "DECISIONS" },
+		func() string { return "" },
+	)
+	if noProj != "" {
+		t.Fatalf("allowProject=false includeDecisions=false should be empty, got:\n%s", noProj)
+	}
+}
+
+func TestAllowOwnerContext(t *testing.T) {
+	ownerLookup := func(string) (bool, bool) { return false, true }
+	if !AllowOwnerContext(false, "", []string{"conv1", ""}, ownerLookup) {
+		t.Fatal("owner conversation should be allowed")
+	}
+	if AllowOwnerContext(true, "", []string{"conv1"}, ownerLookup) {
+		t.Fatal("guest session must be denied")
+	}
+	if AllowOwnerContext(false, "visit-tree", []string{"conv1"}, ownerLookup) {
+		t.Fatal("visitor tree must be denied")
+	}
+	if AllowOwnerContext(false, "", []string{"conv1", "visitor-only"}, func(c string) (bool, bool) {
+		return c == "visitor-only", true
+	}) {
+		t.Fatal("persisted non-owner/visitor conversation must be denied")
+	}
+	if AllowOwnerContext(false, "", []string{"conv1"}, func(string) (bool, bool) { return false, false }) {
+		t.Fatal("unknown origin read must fail closed")
+	}
+}

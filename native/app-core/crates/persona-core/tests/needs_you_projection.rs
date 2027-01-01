@@ -133,6 +133,102 @@ fn stable_order_uses_oldest_card_then_cardless_dialogs_on_ties() {
 }
 
 #[test]
+fn folded_rows_reuse_the_whole_listed_key_for_mutes() {
+    for flags in 0..16 {
+        let mut value = snapshot(
+            json!([
+                {"machine_id":"m", "session_id":"agent:p/x", "space_name":"demo"},
+                {"machine_id":"n", "session_id":"child", "folded_under":"agent:p/x", "folded_under_machine_id":"m"}
+            ]),
+            json!([
+                {"machine_id":"n", "session_id":"child", "id":"ask", "kind":"question"},
+                {"machine_id":"", "session_id":"", "id":"free", "kind":"question"}
+            ]),
+        );
+        let key = "m/agent:p/x";
+        value["quiet"] = if flags & 1 != 0 {
+            json!([key])
+        } else {
+            json!(["n/child"])
+        };
+        if flags & 2 != 0 {
+            value["mutes"]["sessions"] = json!([key]);
+        }
+        if flags & 4 != 0 {
+            value["mutes"]["spaces"] = json!(["m/demo"]);
+        }
+        if flags & 8 != 0 {
+            value["mutes"]["allowed"] = json!([key]);
+        }
+        let rows = json!([{"id":"agent:m/agent:p/x", "cards":["ask"]}, {"id":"card:free", "cards":["free"]}]);
+        let muted = flags & 3 != 0 || flags & 12 == 4;
+        let badge = if muted { 1 } else { 2 };
+        let expected = if muted { json!([rows[1]]) } else { rows.clone() };
+        assert_eq!(
+            projected(&value),
+            json!({"rows":rows,"badge_rows":expected,"badge":badge,"header":badge})
+        );
+    }
+}
+
+#[test]
+fn offsets_order_cards_and_dialogs_by_instant_across_leap_day() {
+    // The two dialogs straddle UTC midnight by one nanosecond. The third ties the
+    // oldest cards via updated_at, so the cards win and keep their input order.
+    let input = snapshot(
+        json!([
+            {"machine_id":"m","session_id":"after","state":"needs_you","state_since":"2024-02-29T18:30:00.000000001-05:30"},
+            {"machine_id":"m","session_id":"tie","state":"needs_you","updated_at":"2024-03-01T08:00:00+08:00"},
+            {"machine_id":"m","session_id":"cards","state":"working"},
+            {"machine_id":"m","session_id":"before","state":"needs_you","state_since":"2024-03-01T07:59:59.999999999+08:00"}
+        ]),
+        json!([
+            {"machine_id":"m","session_id":"cards","id":"later","kind":"plan","created_at":"2024-02-29T18:30:00.000000001-05:30"},
+            {"machine_id":"m","session_id":"cards","id":"z","kind":"question","created_at":"2024-03-01T00:00:00Z"},
+            {"machine_id":"m","session_id":"cards","id":"a","kind":"question","created_at":"2024-03-01T08:00:00.000+08:00"}
+        ]),
+    );
+    let rows = json!([
+        {"id":"agent:m/before","cards":[]},
+        {"id":"agent:m/cards","cards":["z","a","later"]},
+        {"id":"agent:m/tie","cards":[]},
+        {"id":"agent:m/after","cards":[]}
+    ]);
+    assert_eq!(
+        projected(&input),
+        json!({"rows":rows,"badge_rows":rows,"badge":4,"header":4})
+    );
+}
+
+#[test]
+fn malformed_times_still_reject_the_snapshot() {
+    let input = snapshot(
+        json!([{"machine_id":"m","session_id":"s","state":"needs_you"}]),
+        json!([{"machine_id":"m","session_id":"s","id":"ix","kind":"plan"}]),
+    );
+    assert!(serde_json::from_value::<Input>(input.clone()).is_ok());
+    for (list, field) in [
+        ("sessions", "state_since"),
+        ("sessions", "updated_at"),
+        ("interactions", "created_at"),
+    ] {
+        for bad in [
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T00:00:00+25:00",
+            "2026-01-01T00:00:00",
+            "not a date",
+        ] {
+            let mut value = input.clone();
+            value[list][0][field] = json!(bad);
+            assert!(
+                serde_json::from_value::<Input>(value).is_err(),
+                "accepted {field}: {bad}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_folded_dialog_but_not_a_supervised_screen_can_make_a_held_row_count() {
     let mut value = snapshot(
         json!([

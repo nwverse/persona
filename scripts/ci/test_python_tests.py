@@ -69,7 +69,7 @@ class ToolchainHomeTests(unittest.TestCase):
             "scripts/ci/test_changed_ratchets.py",
             "scripts/ci/test_web_host_guard.py",
             "scripts/test/test_merge_pr_sh.py",
-            "scripts/ci/test_affected_drift.py",
+            "scripts/operations/test_autorelease.py",
         ):
             suite = ROOT / rel
             parts = module.split_suite_targets(suite)
@@ -78,6 +78,8 @@ class ToolchainHomeTests(unittest.TestCase):
             flat = [item for bucket in parts for item in bucket]
             self.assertEqual(len(flat), len(set(flat)), rel)
             self.assertGreaterEqual(len(flat), module.SPLIT_PARTS * 4, rel)
+        # Suites dominated by one expensive setUpClass() stay single-process so setup is not repeated N times.
+        self.assertIsNone(module.split_suite_targets(ROOT / "scripts/ci/test_affected_drift.py"))
         self.assertIsNone(module.split_suite_targets(Path(__file__)))
 
 

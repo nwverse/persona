@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -47,7 +48,7 @@ func TestEngineSwitchClaudeToAgyOnNextMessage(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	withAgyLauncher(t)
 	agent := claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")
-	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-agy@m1/" + sidA, personaTabToken: sidA}
+	agent["tokens"] = map[string]any{"persona_todo_ref": "todo-agy@m1/" + sidA, reclaim.TabToken: sidA}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agent}, nil))
 	title := rowOf(t, n, sidA).Title
 

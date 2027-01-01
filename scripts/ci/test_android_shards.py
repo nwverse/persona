@@ -45,7 +45,7 @@ def expected_tasks(source, android_root=None):
 
 
 class ShardTests(unittest.TestCase):
-    def test_twenty_four_lanes_run_every_test_lint_and_build_task_disjointly(self):
+    def test_twenty_five_lanes_run_every_test_lint_and_build_task_disjointly(self):
         synthetic = (
             'include(":app", ":core:hub", ":core:new", ":feature:chat", ":feature:settings", '
             '":feature:agents", ":feature:assistant", ":feature:a", ":feature:b", '
@@ -62,7 +62,7 @@ class ShardTests(unittest.TestCase):
         projects = shards.modules(SETTINGS)
         lintable = shards.lintable_modules(projects, ANDROID_ROOT)
         lanes = {lane: shards.tasks(SETTINGS, lane, android_root=ANDROID_ROOT) for lane in CI_LANES}
-        self.assertEqual(len(lanes), 24)
+        self.assertEqual(len(lanes), 25)
         for task in expected_tasks(SETTINGS, android_root=ANDROID_ROOT):
             self.assertEqual(sum(task in selected for selected in lanes.values()), 1, task)
         special_empty = ("build-guards", "core-alone-test", "core-alone-lint", "hub-edition-core-only", "hub-edition-full")
@@ -76,8 +76,9 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(lanes["lint-feature-settings"], [":feature:settings:lint"])
         self.assertIn(":feature:assistant:lint", lanes["lint-feature-other"])
         self.assertEqual(lanes["lint-app"], [":app:lint"])
-        self.assertIn(":spacepro:lint", lanes["lint-platform-spacepro"])
-        self.assertIn(":platform:notify:lint", lanes["lint-platform-spacepro"])
+        self.assertIn(":platform:notify:lint", lanes["lint-platform"])
+        self.assertNotIn(":spacepro:lint", lanes["lint-platform"])
+        self.assertEqual(lanes["lint-spacepro"], [":spacepro:lint"])
         self.assertEqual(lanes["build-apk"], [":app:assembleDebug", ":app:moduleGuard"])
         self.assertEqual(lanes["build-guards"], [])
         self.assertEqual(lanes["test-feature-chat-shots"], [":feature:chat:testDebugUnitTestShots"])
@@ -117,7 +118,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(shards.tasks(source, "lint-feature-settings"), [])
         self.assertEqual(shards.tasks(source, "lint-feature-other"), [":feature:new:deep:lint"])
         self.assertEqual(shards.tasks(source, "lint-app"), [":app:lint"])
-        self.assertEqual(shards.tasks(source, "lint-platform-spacepro"), [":core:lint", ":new:lint", ":platform:new:lint"])
+        self.assertEqual(shards.tasks(source, "lint-platform"), [":core:lint", ":new:lint", ":platform:new:lint"])
+        self.assertEqual(shards.tasks(source, "lint-spacepro"), [])
         self.assertEqual(shards.tasks(source, "build-apk"), [":app:assembleDebug", ":app:moduleGuard"])
         self.assertEqual(shards.tasks(source, "build-guards"), [])
         self.assertEqual(shards.tasks(source, "test-feature-chat-shots"), [])
@@ -198,8 +200,13 @@ class ShardTests(unittest.TestCase):
         self.assertIn("~/.gradle/caches/modules-2/files-2.1", workflow)
         self.assertIn("~/.gradle/caches/modules-2/metadata-*", workflow)
         self.assertIn("~/.gradle/caches/9.8.2/generated-gradle-jars", workflow)
+        self.assertIn("~/.gradle/caches/9.8.2/kotlin-dsl", workflow)
+        self.assertIn("id: gradle-kotlin-dsl", workflow)
+        self.assertIn("-gradle-kotlin-dsl-v1-", workflow)
+        self.assertIn("matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro'", workflow)
         self.assertIn("spacepro-v2", workflow)
         self.assertIn("-gradle-deps-v2-", workflow)
+        self.assertIn("max-parallel: 25", workflow)
         self.assertIn("ANDROID_CI_TEST_FORK_EVERY:", workflow)
         self.assertIn("ANDROID_CI_TEST_MAX_HEAP:", workflow)
         self.assertIn("ANDROID_CI_LINT_HEAP_SIZE:", workflow)

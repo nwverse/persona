@@ -81,7 +81,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		n.rememberTranscript(in)
 		n.ultraSwitches().Hooked(in)
 	}
-	if repair := n.assistantViewStop(ctx, req, in); repair != nil {
+	if repair := nodeassistant.ViewStopCheck(ctx, n.peer, n.isAssistantSession, req.ReportOnly, in.HookEventName, string(in.AgentID), in.StopHookActive, sid, in.LastAssistantMessage); repair != nil {
 		return repair, nil
 	}
 	if hold := n.closeoutStop(ctx, req, in); hold != nil {

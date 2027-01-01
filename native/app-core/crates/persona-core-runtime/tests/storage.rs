@@ -703,6 +703,63 @@ fn removal_fences_pending_writes_patches_and_live_sessions_without_erasing_anoth
 }
 
 #[test]
+fn scope_retirement_also_fences_memory_only_stored_opens() {
+    for id in ["", "opaque|hub/generation"] {
+        for overlong in [false, true] {
+            for drained in [false, true] {
+                let dir = Sandbox::new();
+                let host = Arc::new(Recorder::default());
+                let rt = Runtime::new(host.clone());
+                let prefix = if id.is_empty() { String::new() } else { format!("{id}|") };
+                let session = if overlong { "Z".repeat(128) } else { "session".into() };
+                let chat = format!("{prefix}machine/{session}");
+                if !overlong {
+                    // A partial, unowned directory cannot be adopted.
+                    fs::create_dir(dir.path("chats")).unwrap();
+                }
+                add(&rt, id, &dir.0);
+                let other = "peer|machine/session";
+                let caller = format!("{prefix}legacy");
+                send(&rt, Action::OpenChatStored { chat: other.into() });
+                send(
+                    &rt,
+                    Action::OpenChat {
+                        chat: caller.clone(),
+                        snapshot: ChatSnapshot::default(),
+                    },
+                );
+                send(&rt, Action::OpenChatStored { chat: chat.clone() });
+                latest(&rt, &chat, &format!("[{RAW}]"), 1, None);
+                settle(&rt);
+                if drained {
+                    assert_eq!(wire::decode::<ChatPatch>(&rt.drain(&chat)).unwrap().ops.len(), 1);
+                }
+                send(&rt, Action::RemoveScope { id: id.into() });
+                settle(&rt);
+                assert_eq!(rt.drain(&chat), wire::encode(&ChatPatch::default()));
+                add(&rt, id, &dir.path("new"));
+                latest(&rt, &chat, &format!("[{RAW}]"), 1, None);
+                flush(&rt);
+                assert_eq!(rt.drain(&chat), wire::encode(&ChatPatch::default()));
+                assert_eq!(
+                    host.events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| matches!(e, Err(Effect::Rejected { .. })))
+                        .count(),
+                    1
+                );
+                for untouched in [other, &caller] {
+                    assert_ne!(wire::decode::<ChatPatch>(&rt.drain(untouched)).unwrap().version, 0);
+                }
+                assert!(open(&rt, &chat).ops.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn names_are_confined_unambiguous_and_a_second_writer_cannot_clean_live_temps() {
     let dir = Sandbox::new();
     let rt = dir.runtime();

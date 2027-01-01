@@ -130,7 +130,7 @@ func BenchmarkIndexWholeList(b *testing.B) {
 			var lists [2][]proto.Session
 			var encoded [2][]sentSession
 			for i := range lists {
-				lists[i] = h.shown("demo", h.decorated(m))
+				lists[i] = h.deletions().Shown("demo", h.decorated(m))
 				lists[i][0].Rev = int64(i + 1)
 				encoded[i] = encodeSessions(lists[i])
 			}
@@ -156,7 +156,7 @@ func TestIndexWholeListAllocation(t *testing.T) {
 	var lists [2][]proto.Session
 	var encoded [2][]sentSession
 	for i := range lists {
-		lists[i] = h.shown("demo", h.decorated(m))
+		lists[i] = h.deletions().Shown("demo", h.decorated(m))
 		lists[i][0].Rev = int64(i + 1)
 		encoded[i] = encodeSessions(lists[i])
 	}
@@ -244,7 +244,7 @@ func TestLegacyListStreams(t *testing.T) {
 	}
 	var decorated []proto.Session
 	for _, m := range h.machines {
-		for _, s := range h.shown(m.cfg.ID, h.decorated(m)) {
+		for _, s := range h.deletions().Shown(m.cfg.ID, h.decorated(m)) {
 			cut := s
 			cut.Manager = h.machineOwner(m.cfg.ID)
 			cut.CutLegacyList()

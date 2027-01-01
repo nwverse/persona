@@ -290,7 +290,7 @@ func (s *Service) settleMachineFallbacks(ctx context.Context, state *convswitch.
 // wakeRelaysFor clears delivery backoff for sid and immediately drains its queued relay messages
 // after a cross-machine failover rebind.
 func (s *Service) wakeRelaysFor(machine, sid string) {
-	if !s.delivery().Woken(context.Background(), sid) {
+	if !s.relays.Woken(context.Background(), sid) {
 		return
 	}
 	row := proto.Session{MachineID: machine, SessionID: sid, Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle}

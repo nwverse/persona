@@ -30,6 +30,7 @@ PROTOCOL = 1
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NAMESPACE = "connector."
 CHANNEL_NAMESPACE = "channel."
+PEOPLE_LOOKUP_NAMESPACE = "people_lookup."
 
 
 class Hub:
@@ -66,7 +67,11 @@ class Plugin:
             return {}
         if method == "drain":
             return self.connector.drain(params)
-        for namespace, methods in ((NAMESPACE, self.connector.methods), (CHANNEL_NAMESPACE, self.connector.channel_methods)):
+        for namespace, methods in (
+            (NAMESPACE, getattr(self.connector, "methods", {})),
+            (CHANNEL_NAMESPACE, getattr(self.connector, "channel_methods", {})),
+            (PEOPLE_LOOKUP_NAMESPACE, getattr(self.connector, "people_lookup_methods", {})),
+        ):
             if not method.startswith(namespace):
                 continue
             name = method[len(namespace):]
@@ -110,11 +115,14 @@ class Plugin:
             hub_info = params.get("hub")
             hub_timezone = hub_info.get("timezone") if isinstance(hub_info, dict) else None
             locale = normalize_locale(hub_info.get("locale") if isinstance(hub_info, dict) else None)
+            hub_url = hub_info.get("url") if isinstance(hub_info, dict) else ""
+            hub_token = hub_info.get("token") if isinstance(hub_info, dict) else ""
             self.connector = Connector(backend, Store(os.path.join(data_dir, "larkx.db")), hub,
                                        config.get("triage_rules") or "", config.get("agent_reply_suffix") or "",
                                        prefix, command_threads=command_threads,
                                        guest_suffix=config.get("guest_dm_reply_suffix") or "",
-                                       tz=hub_timezone, locale=locale)
+                                       tz=hub_timezone, locale=locale,
+                                       hub_url=hub_url or "", hub_token=hub_token or "")
             self.connector.trusted_rules = trusted_rules
             self.connector.chat_filters = chat_filters
             if routes:

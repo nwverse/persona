@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -15,10 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func inboxUnhandledSignal(e turns.TaskInboxEvent) superviseSignal {
+func inboxUnhandledSignal(e turns.TaskInboxEvent) supervisequeue.Signal {
 	in := e.Inbox
 	in.ToAgent = "unhandled"
-	return superviseSignal{Todo: e.Todo, Kind: sigInbox, Key: e.ID, Machine: e.Machine, Session: e.Session,
+	return supervisequeue.Signal{Todo: e.Todo, Kind: supervisequeue.SigInbox, Key: e.ID, Machine: e.Machine, Session: e.Session,
 		Detail: e.Failure + " Source event: " + e.Key, Inbox: &in}
 }
 

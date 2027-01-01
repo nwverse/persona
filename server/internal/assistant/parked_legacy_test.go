@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -113,7 +114,7 @@ func TestLegacyOwnerPriorityMovesToNeedsYouAndRestates(t *testing.T) {
 	if ask := listedAsk(t, s, task.ID); ask != nil || len(f.pushed()) != pushes || len(sentToAgent(f)) != sends {
 		t.Fatal("migration invented an owner question, push, default or Agent instruction")
 	}
-	if got := pendingKinds(s, task.ID); !slices.Equal(got, []string{sigUndecidable}) {
+	if got := pendingKinds(s, task.ID); !slices.Equal(got, []string{supervisequeue.SigUndecidable}) {
 		t.Fatalf("not handed to the supervisor for a real question: %v", got)
 	}
 	n := len(f.notices())
@@ -128,7 +129,7 @@ func TestLegacyOwnerPriorityMovesToNeedsYouAndRestates(t *testing.T) {
 	}
 	again.superviseWatch(ctx, time.Now().Add(time.Hour))
 	requireLegacyNeedsYou(t, again, task.ID)
-	if slices.Contains(pendingKinds(again, task.ID), sigUndecidable) {
+	if slices.Contains(pendingKinds(again, task.ID), supervisequeue.SigUndecidable) {
 		t.Fatal("restarting reissued the same legacy restatement")
 	}
 }
@@ -179,7 +180,7 @@ func TestLegacyOwnerPriorityDoesNotReplayOldQuestionOrDefault(t *testing.T) {
 	pushes, sends := len(f.pushed()), len(sentToAgent(f))
 	s.superviseWatch(ctx, time.Now())
 	requireLegacyNeedsYou(t, s, task.ID)
-	if !slices.Contains(pendingKinds(s, task.ID), sigUndecidable) {
+	if !slices.Contains(pendingKinds(s, task.ID), supervisequeue.SigUndecidable) {
 		t.Fatal("an old recommendation suppressed the request for a current, complete question")
 	}
 	s.sweepTaskDeadlines(time.Now().Add(48 * time.Hour))
@@ -333,7 +334,7 @@ func TestLegacyOwnerPriorityRetriesWritesAndReloads(t *testing.T) {
 	}
 	again.superviseWatch(ctx, time.Now())
 	cur = requireLegacyNeedsYou(t, again, task.ID)
-	if !cur.Supervision.Reviews[0].At.Equal(before.At) || !slices.Contains(pendingKinds(again, task.ID), sigUndecidable) {
+	if !cur.Supervision.Reviews[0].At.Equal(before.At) || !slices.Contains(pendingKinds(again, task.ID), supervisequeue.SigUndecidable) {
 		t.Fatal("the failed persisted transition did not recover on the next watch")
 	}
 }
@@ -387,14 +388,14 @@ func TestLegacyOwnerPriorityDoesNotRestateUnknownStoredAnswer(t *testing.T) {
 	database.down.Store(true)
 	s.superviseWatch(ctx, time.Now().Add(11*time.Minute))
 	cur := todoNow(s, task.ID)
-	if !cur.Supervision.Reviews[0].RestateAt.IsZero() || slices.Contains(pendingKinds(s, task.ID), sigUndecidable) {
+	if !cur.Supervision.Reviews[0].RestateAt.IsZero() || slices.Contains(pendingKinds(s, task.ID), supervisequeue.SigUndecidable) {
 		t.Fatal("an unreadable stored owner answer was replaced with another question")
 	}
 	database.down.Store(false)
 	s.superviseWatch(ctx, time.Now().Add(12*time.Minute))
 	cur = todoNow(s, task.ID)
 	if cur.Supervision.State == todobook.ReviewNeedsUser || cur.Supervision.DecidedPark() == nil ||
-		!slices.Equal(pendingKinds(s, task.ID), []string{sigParkDecided}) {
+		!slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("the stored answer did not win after lookup recovery: %+v, signals %v", cur.Supervision, pendingKinds(s, task.ID))
 	}
 }

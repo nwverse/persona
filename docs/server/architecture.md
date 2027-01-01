@@ -113,7 +113,7 @@ separate questions.
 
 The hub only handles communication: app and other clients ↔ managers, hub ↔ hub (linked hubs), connections (WebSocket, node / connector links), pairing and auth, the admin UI, push delivery, and various relays.
 Business logic lives in the managers (`server/internal/assistant`, `devices`, `extmgr`; see `docs/server/machines.md`, `docs/extensions/extensions.md` ("Who owns what"), `docs/assistant/assistant.md`, and `docs/architecture/server-first-logic.md` for the server-first / thin-client boundary):
-the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/ownership_lists.go`, `server/internal/hub/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
+the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/routeowner/lists/ownership_lists.go`, `server/internal/hub/routeowner/lists/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
 An ordinary route goes as one `http.request` on the bus, its body read whole (a body of 1 MiB or more goes on a relay stream of its own beside the bus, `http.request_streamed`, so the bus is not held up behind it: `docs/protocol/protocol.md` "Forwarding App requests"); a route that upgrades to a WebSocket cannot, so the extensions' routes and the assistant's
 WebSocket routes (`assistantwire.SocketRoutes`: a meeting's audio socket, `docs/assistant/meeting-minutes.md` "Audio from the phone") go over a relay stream instead
 (`extwire.MethodAccept`): the manager dials the relay and serves the request there, and later ones while the hub keeps the stream open (`docs/extensions/extensions.md` ("Who owns what")), and the manager's extensions layer hands the assistant's to it
@@ -1588,16 +1588,14 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   adapters stay there. The root constructs the engine in `service.go` through `kernel/assembly/a2ahop.go`, whose
   `a2ahop.Deps` adapter embeds the platform base and session lookup and delegates every other question to typed
   function ports. The launch-budget, stop-loss and content-taint capabilities remain optional assertions on that
-  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The relay book and its lock
-  stay in the root beside the conversation code; their queue and hop operations are among the ports, so no lock or
-  mutable relay state crosses into `kernel/assembly`. Historical type aliases, error identities, status constants,
-  message projections and one-line engine forwarders remain in `a2ahop_delegators.go` for the staying adapters,
-  white-box tests and the frozen task/to-do call sites.
+  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The queue and hop operations
+  of `conversation/relay.Ledger`, which owns the relay's state and lock, are among the ports, so neither crosses into
+  `kernel/assembly`. The root's callers use the engine directly.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
   codemod (`server/scripts/assistant_extract/schedule.map` has the replay command): 26 of its issue's list, and
-  `schedule_cas.go`, which the preparation split from `state_cas.go`. Its state (the schedule, the delayed waits'
+  `schedule_cas.go`, which the preparation split from the relay queue's own saves. Its state (the schedule, the delayed waits'
   recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks and the turn poll tests set) is
   the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it on
   first use like `s.models()`. Its `Host` hands it two sibling components whole, `Models()` and `Knowledge()`, so it is
@@ -1891,7 +1889,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   conversation (`assistant.keep_undelivered`), saved in order, sent once the conversation can start, looked for rather
   than sent again when its first attempt's outcome is unknown, and the `/undelivered/{msg}` retry and drop routes,
   `undelivered.go` moved with the codemod (`server/scripts/assistant_extract/undelivered.map` has the replay command and
-  the hand edits). The root reaches it through `s.keptMessages()` (`relay_later.go`), which makes it on first use;
+  the hand edits). The root reaches it through `s.keptMessages()` (`quiet_messages.go`), which makes it on first use;
   `kernel/assembly` supplies its `Host` over `platform.Base` and `platform.Routes` and registers its routes and loop
   through `kernel/seam`. The hub and the computers come through the
   `Host` as their ports (`ports.Hub` for a credential's revocation, `ports.Devices` for the held Agent messages the
@@ -2117,10 +2115,10 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   the lock that orders changes; the archive's lock is innermost and is not held while the store writes.
   `conversations.go` adapts the root's providers. Archguard's `TestConversationArchiveHasOneOwner` lists who else may
   name the row and who may stage an edit. Pins read the archive through the owner (`convpins`).
-- **Delivery between conversations** is moving to `assistant/conversation/relay` (#43445), one group of operations at a
-  time. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
+- **Delivery between conversations** is `assistant/conversation/relay` (#43445). `Ledger` has the queues, everything saved
+  with them, what is remembered of the tries, the timers and the one lock over it. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
   order, what is put back when a save fails. The feature a message comes from decides its words, its identity and how
-  long it is worth sending. What such a feature keeps beside the queue in `relayState` (the wake cap and the notes of
+  long it is worth sending. What such a feature keeps beside the queue in `relay.state` (the wake cap and the notes of
   `keptwatch`, the conclusions of `scheduledrun`, the failures of `deploymentwake`, the cards' wakes, supervision's
   pending signals, the conversations a conversation opened) is saved in the same write and not interpreted.
   A message enters a queue by `Enqueue` (it may join one that waits; the caller says whether a failed save gives it back
@@ -2136,10 +2134,16 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `keptwatch`'s (`move.go`). A queue is a `relay.Lines`: only the package can put a message in, take one out or change one,
   and everyone else reads copies; the load may mend what it just read (`Mended`). After a removal that could not be saved the head still waits, so the next look is at the
   time its attempt was given, not at once; what came of it is told once, at the first of these tries that has
-  something to tell, and not after one that delivered it. The state and its lock still lie in the root; `relayReceiver` in
-  `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
-  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function that touches them, by
-  field and by type, so that an alias counts too, with the step that takes it away.
+  something to tell, and not after one that delivered it. `Service.relays` is a pointer to the ledger, and the root only calls
+  its methods: each takes the lock, reads the state unless it is in memory, changes and saves it, and puts it back when
+  that fails. What it is given and what it returns are copies, a supervision signal with everything it points to; only what
+  a message points to is shared, and nobody writes to it. There is no operation that takes an arbitrary change: a
+  few ask their caller under the lock, each about one value and never with a table of the ledger. The ledger asks the root through five small ports (`Hosts`, bound in
+  `relay_ledger.go`): where it is saved, what a restart restores, who drains, the transcript check of one conversation,
+  and what follows a quiet message that was taken. The lock comes after those of the to-dos, the questions and the
+  hand-overs and before the cards' own; nothing is sent and no node is called while it is held. Archguard's
+  `TestRelayStateAccess` holds the root to that pointer: no field of the ledger is open, and its list of root functions
+  that touch the state is empty.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2611,7 +2615,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   that one attempt, and lets a manager that comes up after a restart look again. `missing_reply.go` and
   `missing_reply_input.go` moved with the codemod (`server/scripts/assistant_extract/missingreply.map` has the replay
   command and the hand edits). It holds no state, so the root makes it at each use through `s.missingReply()` and the
-  `Service` gains no field; `relay_drain.go`'s `ownerTurnMax`, the bound on how old an input the recheck looks at, is
+  `Service` gains no field; `relay_drain.go`'s `relay.Timing.MaxTurn`, the bound on how old an input the recheck looks at, is
   handed to `Recheck`. The root keeps `missing_reply.go` for its side: `firstReplySendID`, the ledger key of a first
   message, which the record of the owner's sends uses (`secret_handoff.go`, `start.go`); the accessor; the `Host`
   over `platform.Base` and `platform.SessionLookup` (beyond them, the settled-turn timer, the feed's once-only write,
@@ -3066,7 +3070,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `mainAutoCompact` field, so the root makes the component at each call over it through `s.autoCompact()` and the
   `Service` gains no field. The root keeps `main_auto_compact.go` for its side: the accessor, the `Host` adapter, the
   setting parsers (which the settings call), `compactRole` and the conversations `mainAutoCompactSessions` tracks on
-  a machine (their `cfg.Leaders` reads are frozen in `supervision_sites.txt`), the relay check over a `relayMsg`, and
+  a machine (their `cfg.Leaders` reads are frozen in `supervision_sites.txt`), the relay check over a `relay.Message`, and
   one-line forwarders that keep `service.go` and `start.go` unchanged. Its `Host` embeds nothing: it names the
   `platform.Base` methods it uses (`Call`, `Logf`), the settings at one read (the policy, and the root's `compactRole`
   for a conversation, asked only when needed), the decorated session row, whether background work runs, the relay

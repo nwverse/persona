@@ -81,7 +81,7 @@ func (h *Manager) handoffReview(ctx context.Context, l i18n.Lang, p *extension.E
 func (h *Manager) saveConfirmedBuiltin(ctx context.Context, id, preview, digest, actor string) error {
 	reg := h.extensions.reg
 	p, pv := reg.SnapshotExact(id), reg.PreviewOf(preview)
-	if p == nil || !p.Record.MemoryOnlyBuiltin() || pv == nil || !pv.Upgrade || pv.UpgradeID() != id || digest == "" || pv.Digest != digest {
+	if p == nil || !p.Record.MemoryOnlyBuiltin() || !p.Record.Enabled || pv == nil || !pv.Upgrade || pv.UpgradeID() != id || digest == "" || pv.Digest != digest {
 		return nil
 	}
 	return reg.SetEnabled(ctx, id, p.Record.Enabled, actor)

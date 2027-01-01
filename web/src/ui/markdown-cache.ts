@@ -30,7 +30,7 @@ let chars = 0;
 
 /** What preprocessing found (without the compiled tree): the paths the text names and whether it has a formula. Small
  *  enough to keep under its own budget so a remount knows its path-link/KaTeX keys synchronously before compiling. */
-export type PreparedInfo = { paths: string[]; hasMath: boolean };
+export type PreparedInfo = { paths: string[]; people?: string[]; hasMath: boolean };
 const prepared = new Map<string, PreparedInfo>();
 let preparedChars = 0;
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,7 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 		}
 	}
 	if restrictedAgentData(r) && !h.publicSessionForControl(m, r.PathValue("sid")) {
-		writeErr(w, http.StatusNotFound, errDeleteUnknown)
+		writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 		return
 	}
 	queue, cancelQueue := false, false

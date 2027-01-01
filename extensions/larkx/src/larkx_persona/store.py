@@ -764,7 +764,12 @@ class Store:
                 self._db.execute(_FORGET)
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
             # A kept delivery is what stops a second handover of its ref, so every state outlives the hub's retries.
-            self._db.execute("DELETE FROM outbound_deliveries WHERE deadline < ?", (time.time() - 86400,))
+            # Keep one whose send still has no result: after a restart or a cross-day re-entry the same ref must not
+            # be handed to the sender again, even past the one-day window. The sends row is the associated channel claim.
+            self._db.execute(
+                "DELETE FROM outbound_deliveries WHERE deadline < ?"
+                " AND NOT EXISTS (SELECT 1 FROM sends WHERE key = outbound_deliveries.ref AND result IS NULL)",
+                (time.time() - 86400,))
             self._db.execute("DELETE FROM outbound_echoes WHERE ref NOT IN (SELECT ref FROM outbound_deliveries)")
             self._db.execute(
                 "DELETE FROM pending_reactions WHERE COALESCE(NULLIF(target, ''), request) NOT IN (SELECT id FROM messages)"
@@ -819,6 +824,17 @@ class Store:
     def name(self, key):
         row = self._one("SELECT name FROM names WHERE id = ?", key)
         return row["name"] if row else ""
+
+    def find_names(self, query):
+        """Exact case-insensitive match by id or name in the local names cache."""
+        q = str(query or "").strip()
+        if not q:
+            return []
+        rows = self._all(
+            "SELECT id, name FROM names WHERE lower(id) = lower(?) OR lower(name) = lower(?) LIMIT 5",
+            q, q,
+        )
+        return [(r["id"], r["name"]) for r in rows]
 
     def command_thread(self, group, chat, thread, now, ttl_seconds, reset):
         """Keep the active thread until its fixed lifetime ends, or replace it on reset."""

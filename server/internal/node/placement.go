@@ -53,9 +53,9 @@ func (n *Node) refreshHostsWithFailures(ctx context.Context, only ...host.Host) 
 	return failed, err
 }
 
-// refreshHostInventory retains the display's tolerant refresh by default. An
+// RefreshHostInventory retains the display's tolerant refresh by default. An
 // update evidence producer must request every host and reject cached fallbacks.
-func (n *Node) refreshHostInventory(ctx context.Context, strict bool, only ...host.Host) error {
+func (n *Node) RefreshHostInventory(ctx context.Context, strict bool, only ...host.Host) error {
 	return n.refreshHostInventoryWithFailures(ctx, strict, nil, nil, only...)
 }
 

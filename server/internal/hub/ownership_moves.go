@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -45,8 +46,7 @@ func (r ownerRoster) Has(ctx context.Context, id string) (has, sure bool) {
 // are one at a time on top of that (d.moving); a source's too (sources).
 type moves struct {
 	managers sync.RWMutex
-	mu       sync.Mutex             // guards sources
-	sources  map[string]*sourceLock // a source being moved, while one is
+	sources  federation.SourceMoves
 }
 
 // removingManager runs remove (a manager's removal) once no move to or from a manager is under way, and keeps new

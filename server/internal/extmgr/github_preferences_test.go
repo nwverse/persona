@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -17,6 +18,9 @@ import (
 
 func TestGitHubModuleRestoresSavedPreferencesAndSource(t *testing.T) {
 	id := githubwire.ID
+	if _, ok := builtinext.LookupProgram(id); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	for _, choice := range []githubAuth{
 		{Source: githubwire.SourceDevice},
 		{Source: githubwire.SourceMachine, Machine: "preferred-computer"},

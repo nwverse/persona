@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 )
 
@@ -94,6 +93,8 @@ func (r Receiver[M]) EnqueueOnce(ctx context.Context, msg M) (saved, added bool)
 // Record is what one feature has saved beside the queues, by its own keys.
 type Record[R any] interface {
 	Entries() map[string]R
+	// Copy is a copy of them that shares nothing which is ever written to; nil when there is no record yet.
+	Copy() map[string]R
 	SetEntries(entries map[string]R)
 }
 
@@ -109,7 +110,7 @@ func EnqueueNoted[M, R any](ctx context.Context, r Receiver[M], record Record[R]
 		return false, ErrUnreadable
 	}
 	entries, queue := record.Entries(), queueOf(b)
-	noted, msg, enqueue, ok := note(maps.Clone(entries), slices.Clone(queue))
+	noted, msg, enqueue, ok := note(record.Copy(), slices.Clone(queue))
 	if !ok {
 		return false, nil
 	}
@@ -128,6 +129,7 @@ func EnqueueNoted[M, R any](ctx context.Context, r Receiver[M], record Record[R]
 type queueRecord[M any] struct{ Queues[M] }
 
 func (q queueRecord[M]) Entries() map[string][]M           { return all(q) }
+func (q queueRecord[M]) Copy() map[string][]M              { return shown(all(q)) }
 func (q queueRecord[M]) SetEntries(entries map[string][]M) { setAll(q, entries) }
 
 // EnqueueWithStoppedHead stores the sender notice and a retirement-only head

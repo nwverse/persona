@@ -458,7 +458,7 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   - **Never offered**: while the session runs, in Persona's terminal or in one of the user's own (`claude_cli`: a second `claude --resume` would write the same transcript, and the node refuses it as `open_elsewhere`); while it starts; for assistant conversations; for the desktop apps' sessions (a message reopens those in the app, #4300); for rows of older nodes, which carry no capabilities.
   - **Tests**: `server/internal/node/outside_resume_test.go` (herdr: a new tab with `--resume`; no engine: no terminal and `engine_missing`; open elsewhere: no terminal and `open_elsewhere`, nothing opened), `TerminalResumeTests`, `ResumeInTerminalTests` and `web/e2e/resume-in-terminal.mjs` (mock `MOCK_RESUME_TERMINAL=1`).
 - **A task goes on with a new Agent**: when every Agent of a task has stopped, the user's message on the task's card or its Retry starts a new Agent for the task (same computer, directory and launcher as its latest Agent, linked to the to-do; `server/internal/assistant/tasks_successor.go`), its first message the user's after who worked on it before and that Agent's last reply. Persona's own follow-ups to a stopped task (relayed answers and other supervision) start nothing and are refused. The one task-scoped exception is rework of a retired classic herdr or Orca leader with recorded placement: it resumes the same session in its task workspace.
-- **Finished terminals close after a grace period** (#10111, `server/internal/node/finished_close.go`): the node closes a terminal a stopped Agent left once it has sat unchanged for `PERSONA_AGENT_TERMINAL_GRACE` (a Go duration in the node's environment, default `30m`; `0` or `off` keeps them until the user closes them, as before). It looks every minute, on a fresh snapshot, and closes a pane only when all of these hold, checked again under the session's recovery lock right before closing:
+- **Finished terminals close after a grace period** (#10111, `server/internal/node/agentexec/termhost/reclaim/finished_close.go`): the node closes a terminal a stopped Agent left once it has sat unchanged for `PERSONA_AGENT_TERMINAL_GRACE` (a Go duration in the node's environment, default `30m`; `0` or `off` keeps them until the user closes them, as before). It looks every minute, on a fresh snapshot, and closes a pane only when all of these hold, checked again under the session's recovery lock right before closing:
   - Persona opened it for an Agent: herdr's `persona_tab` mark, or on Orca, the live record or the original terminal identity saved with the session. A matching saved record survives a node restart;
   - no Agent is in it or bound to it (working, idle or waiting for an answer), no start is in flight, no failed start keeps it for a retry and no Codex waits for its thread there;
   - only a shell is in front (herdr `pane.process_info`), and on Orca nothing else is in the terminal at all: Orca's `terminal.inspectProcess`, fenced to the terminal's incarnation, proves the shell idle (`idleShellProven`: no program in front, no job behind the shell or stopped, no output since it looked). A quiet dev server, an editor, a CLI Persona doesn't recognize (pi, opencode), a background job, an answer Orca marks unverifiable and an Orca without the call all keep the terminal (#17039; before, "no agent process carries the pane's key" let those count as only a shell). No client has its terminal open;
@@ -494,9 +494,9 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 ## Optional terminal drivers
 
 Maintainers can omit Tern and Rex from the node build. Both ship as trusted in-process drivers by default.
-Their CLI clients, `terncli` and `rexcli`, share a standalone Go 1.25 module in `server/extensions/engines-extra`
-and depend only on the standard library. The `ternhost` and `rexhost` adapters in `server/internal/modules/engines-extra`
-keep terminal access inside the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
+Their CLI clients (`terncli` and `rexcli`, depending only on the Go standard library) and trusted host adapters
+(`ternhost` and `rexhost`) live under `server/internal/modules/engines-extra`, keeping terminal access inside
+the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
 (`persona_without_engines_extra` and `persona_core_only`) omit the adapters and clients from server commands.
 Herdr and Orca remain available in both builds.
 
@@ -526,9 +526,9 @@ process-control methods.
 ## Tern
 
 [Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` CLI (#2154).
-The client in `server/extensions/engines-extra/terncli` uses only the Go standard library. Maintainers can build
-and test it offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/ternhost` uses the same client through the existing node registration.
+The client in `server/internal/modules/engines-extra/terncli` uses only the Go standard library and can be tested
+offline from `server/`. The trusted adapter in `server/internal/modules/engines-extra/ternhost` uses the same
+client through the existing node registration.
 
 The client looks for `tern` on PATH, then in `~/.local/bin`, then on macOS in the system or user Tern app bundle.
 This lets a node running under launchd or systemd find Tern even with only the system PATH.
@@ -558,9 +558,9 @@ This lets a node running under launchd or systemd find Tern even with only the s
 ## Rex
 
 Rex is a multiplexing terminal driven through its `rex` CLI and server control API (#12334). The client in
-`server/extensions/engines-extra/rexcli` uses only the Go standard library. Maintainers can build and test it
-offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/rexhost` uses that same client and keeps the terminal host contract inside the node.
+`server/internal/modules/engines-extra/rexcli` uses only the Go standard library and can be tested offline from
+`server/`. The trusted adapter in `server/internal/modules/engines-extra/rexhost` uses that same client and keeps
+the terminal host contract inside the node.
 
 The client looks for `rex` on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
@@ -1236,7 +1236,7 @@ hubs and logs (`docs/protocol/rolling-upgrade-compatibility.md`, "Orca refusals 
 | `engine_missing` | `not_running`, `not_installed`, `incompatible`, `unavailable`, `start_failed`, `resume_unavailable`, `not_enabled`, `none` | the engine could not take the start or resume; `engine` names it, except for `none` (no engine turned on). For `unavailable` and `start_failed` of a start, `available` lists the other engines the computer was found to have (node.info's `engines`), and the words name them and where to switch (Settings › Computers › this computer › Engine) instead of only installing the missing one (`node/control.go` workspaceFor, #31300) |
 | `not_running` | `engine`, `directory_gone`, `resume_timeout`, `agent_exited` | a message to a session that is not running (`node/sendsafe.go`, `node/pi.go`) |
 | `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed; a `screen_unreadable` from a failed read also names its class in `read_error` (`unsupported`, `truncated`, `terminal_finished`, `timeout`, `canceled`, `failed`), and the node logs the read's error with the pane and its host (`node/sendsafe.go`, #36072) |
-| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/close_occupant.go`, #22965) |
+| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/agentexec/termhost/reclaim/occupant.go`, #22965) |
 | `terminal_open_failed`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed` | | the engine would not open, close or split; its words in the summary (`detail`) |
 | `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/panes_actions.go`) |
 | `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown` | `unreadable` (the last but one) | Run Agent Here's checks |

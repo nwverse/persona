@@ -1,24 +1,30 @@
-// Direction OKR section embedded in Task Workspace › Direction › Overview (#39544).
-// Read-only board: lead-authored key-result judgments and metric trends, fetched from
-// GET /api/v1/modules/task-workspace/okr/directions/{id}. Write controls, proposals,
-// collection actions, the custom presentation renderer and history disclosure were
-// retired with PR A; this component only displays the current direction board.
-// Silently degrades to null if OKR record storage is unavailable.
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+// Direction OKR section embedded in Task Workspace › Direction › Overview.
+// Read-only incremental context: objective, guardrails, key results with criteria/progress notes/linked tasks,
+// plus a fully independent metrics board. No cycles, status machines, scores, windows or write controls.
+// Fetches only GET /modules/task-workspace/directions/{id}/okr and silently degrades when storage is unavailable.
+import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { Button, IconButton } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Tabs, TabPanel, type TabItem } from "../../../ui/Tabs";
+import type { TaskSummary } from "../../../features/tasks";
 import {
-  fetchDirectionOkrBoard,
+  fetchDirectionOkr,
+  fetchMetricPointsPage,
+  fetchOkrNotesPage,
   isOkrUnavailableError,
-  type OkrBoard,
-  type OkrCyclePhase,
-  type OkrCycleStatus,
+  type DirectionOkrSnapshot,
 } from "../api";
 import { OkrKeyResultList } from "./OkrKeyResultList";
 import { OkrMetricCard } from "./OkrMetricCard";
-import type { OkrTimeWindow } from "./okr-model";
+import { OkrMetricsTable } from "./OkrMetricsTable";
+import {
+  mergeItemsById,
+  notePageState,
+  pointPageState,
+  sortProgressNotes,
+  type OkrNotePageState,
+  type OkrPointPageState,
+} from "./okr-model";
 
 export interface DirectionOkrSectionProps {
   directionId: string;
@@ -27,30 +33,14 @@ export interface DirectionOkrSectionProps {
   owner: string;
   canWrite: boolean;
   refreshTick: number;
+  taskById?: ReadonlyMap<string, TaskSummary>;
+  onSelectTask?: (id: string, manager?: string) => void;
   "data-ui-placement"?: string;
 }
 
-function phaseStatusLabel(phase: OkrCyclePhase, status: OkrCycleStatus): string {
-  if (status === "paused") return t("task-workspace.okr_status_paused");
-  if (status === "completed") return t("task-workspace.okr_status_completed");
-  if (status === "archived") return t("task-workspace.okr_status_archived");
-  if (status === "draft") return t("task-workspace.okr_status_draft");
-  switch (phase) {
-    case "planning":
-      return t("task-workspace.okr_phase_planning");
-    case "review":
-      return t("task-workspace.okr_phase_review");
-    case "closed":
-      return t("task-workspace.okr_phase_closed");
-    default:
-      return t("task-workspace.okr_phase_tracking");
-  }
-}
-
 export function DirectionOkrSection(props: DirectionOkrSectionProps) {
-  // Every identity-scoped value (board and selected KR/series) belongs to this instance.
-  // Remounting on identity change clears it synchronously and makes in-flight response
-  // guards fail.
+  // Every identity-scoped value (snapshot and loaded pages) belongs to this instance. Remounting on identity
+  // change clears it synchronously and makes in-flight response guards fail.
   const identityKey = `${props.directionId}\u0000${props.manager ?? ""}\u0000${props.owner}`;
   return <DirectionOkrSectionInner key={identityKey} {...props} />;
 }
@@ -60,24 +50,32 @@ function DirectionOkrSectionInner({
   manager,
   owner,
   refreshTick,
+  taskById,
+  onSelectTask,
   "data-ui-placement": dataUiPlacement,
 }: DirectionOkrSectionProps) {
-  const [board, setBoard] = useState<OkrBoard | null>(null);
+  const [snapshot, setSnapshot] = useState<DirectionOkrSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [unavailable, setUnavailable] = useState(false);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
-
-  const krTabsId = useId();
-  const [selectedMetricId, setSelectedMetricId] = useState<string>("");
-  const [timeWindow, setTimeWindow] = useState<OkrTimeWindow>("30d");
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [legacyDismissed, setLegacyDismissed] = useState(false);
+  const [notesByKr, setNotesByKr] = useState<Record<string, OkrNotePageState>>({});
+  const [pointsByMetric, setPointsByMetric] = useState<Record<string, OkrPointPageState>>({});
 
   const aliveRef = useRef(true);
+  const pageAbortsRef = useRef(new Map<string, AbortController>());
+  const notesRef = useRef(notesByKr);
+  notesRef.current = notesByKr;
+  const pointsRef = useRef(pointsByMetric);
+  pointsRef.current = pointsByMetric;
+
   useEffect(() => {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      for (const ac of pageAbortsRef.current.values()) ac.abort();
+      pageAbortsRef.current.clear();
     };
   }, []);
 
@@ -85,20 +83,31 @@ function DirectionOkrSectionInner({
     const ac = new AbortController();
     setLoading(true);
     setLoadError(null);
-    setNowMs(Date.now());
+    for (const pageAc of pageAbortsRef.current.values()) pageAc.abort();
+    pageAbortsRef.current.clear();
 
-    fetchDirectionOkrBoard(directionId, { manager, owner, signal: ac.signal })
-      .then((snapshot) => {
+    fetchDirectionOkr(directionId, { manager, owner, signal: ac.signal })
+      .then((data) => {
         if (ac.signal.aborted || !aliveRef.current) return;
         setUnavailable(false);
-        setBoard(snapshot);
+        setSnapshot(data);
+        const nextNotes: Record<string, OkrNotePageState> = {};
+        for (const kr of data.okr?.key_results ?? []) {
+          nextNotes[kr.id] = notePageState(data.notes[kr.id]);
+        }
+        setNotesByKr(nextNotes);
+        const nextPoints: Record<string, OkrPointPageState> = {};
+        for (const metric of data.metrics?.metrics ?? []) {
+          nextPoints[metric.id] = pointPageState(data.points[metric.id]);
+        }
+        setPointsByMetric(nextPoints);
         setLoading(false);
       })
       .catch((err) => {
         if (ac.signal.aborted || !aliveRef.current) return;
         if (isOkrUnavailableError(err)) {
           setUnavailable(true);
-          setBoard(null);
+          setSnapshot(null);
         } else {
           setLoadError(err);
         }
@@ -108,28 +117,104 @@ function DirectionOkrSectionInner({
     return () => ac.abort();
   }, [directionId, manager, owner, refreshTick, reloadNonce]);
 
-  const reload = () => setReloadNonce((n) => n + 1);
+  const reload = useCallback(() => setReloadNonce((n) => n + 1), []);
 
-  const activeMetricBoard = useMemo(() => {
-    if (!board?.metrics.length) return null;
-    if (selectedMetricId) {
-      const match = board.metrics.find((m) => m.metric.id === selectedMetricId);
-      if (match) return match;
-    }
-    return board.metrics[0] ?? null;
-  }, [board, selectedMetricId]);
+  const loadNotes = useCallback(
+    async (krId: string) => {
+      const current = notesRef.current[krId];
+      if (current?.loading || current?.exhausted) return;
+      const ac = new AbortController();
+      pageAbortsRef.current.set(`n:${krId}`, ac);
+      setNotesByKr((prev) => ({
+        ...prev,
+        [krId]: { ...(prev[krId] ?? notePageState()), loading: true },
+      }));
+      try {
+        const page = await fetchOkrNotesPage(directionId, krId, {
+          manager,
+          owner,
+          cursor: current?.cursor,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted || !aliveRef.current) return;
+        setNotesByKr((prev) => {
+          const old = prev[krId] ?? notePageState();
+          const items = sortProgressNotes(mergeItemsById(old.items, page.items));
+          return {
+            ...prev,
+            [krId]: {
+              items,
+              cursor: page.next_cursor,
+              loading: false,
+              exhausted: !page.next_cursor,
+            },
+          };
+        });
+      } catch (err) {
+        if (ac.signal.aborted || !aliveRef.current) return;
+        setNotesByKr((prev) => ({
+          ...prev,
+          [krId]: { ...(prev[krId] ?? notePageState()), loading: false },
+        }));
+      } finally {
+        if (pageAbortsRef.current.get(`n:${krId}`) === ac) pageAbortsRef.current.delete(`n:${krId}`);
+      }
+    },
+    [directionId, manager, owner],
+  );
 
-  const keyResults = board?.cycle?.key_results ?? [];
-  const hasKeyResults = keyResults.length > 0;
+  const loadPoints = useCallback(
+    async (metricId: string) => {
+      const current = pointsRef.current[metricId];
+      if (current?.loading || current?.exhausted) return;
+      const ac = new AbortController();
+      pageAbortsRef.current.set(`p:${metricId}`, ac);
+      setPointsByMetric((prev) => ({
+        ...prev,
+        [metricId]: { ...(prev[metricId] ?? pointPageState()), loading: true },
+      }));
+      try {
+        const page = await fetchMetricPointsPage(directionId, metricId, {
+          manager,
+          owner,
+          cursor: current?.cursor,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted || !aliveRef.current) return;
+        setPointsByMetric((prev) => {
+          const old = prev[metricId] ?? pointPageState();
+          const items = mergeItemsById(old.items, page.items);
+          return {
+            ...prev,
+            [metricId]: {
+              items,
+              cursor: page.next_cursor,
+              loading: false,
+              exhausted: !page.next_cursor,
+            },
+          };
+        });
+      } catch (err) {
+        if (ac.signal.aborted || !aliveRef.current) return;
+        setPointsByMetric((prev) => ({
+          ...prev,
+          [metricId]: { ...(prev[metricId] ?? pointPageState()), loading: false },
+        }));
+      } finally {
+        if (pageAbortsRef.current.get(`p:${metricId}`) === ac) pageAbortsRef.current.delete(`p:${metricId}`);
+      }
+    },
+    [directionId, manager, owner],
+  );
 
-  // Silent graceful degradation when host does not support OKR records or routes.
+  // Silent graceful degradation when the host does not support the module's OKR storage or route.
   if (unavailable) return null;
 
-  // Quiet inline placeholder while initial read resolves (never loud or bulky).
-  if (loading && !board) return null;
+  // Quiet inline placeholder while the initial read resolves (never loud or bulky).
+  if (loading && !snapshot) return null;
 
-  // Transient error: compact inline retry bar rather than loud modal/card.
-  if (!board && loadError) {
+  // Transient error: compact inline retry bar rather than a loud modal/card.
+  if (!snapshot && loadError) {
     return (
       <section
         className="tw-okr-empty-bar"
@@ -148,53 +233,57 @@ function DirectionOkrSectionInner({
     );
   }
 
-  if (!board) return null;
+  if (!snapshot) return null;
 
-  // Direction-level UI visibility switch is OFF: honor it with a quiet read-only line.
-  if (!board.controls.ui_visible) {
-    return (
-      <section
-        className="tw-okr-empty-bar"
-        data-ui-placement={dataUiPlacement}
-        data-testid="tw-okr-hidden-bar"
-        aria-label={t("task-workspace.okr_section_heading")}
+  const okr = snapshot.okr;
+  const okrOn = okr?.enabled === true;
+  const metrics = snapshot.metrics?.enabled === true ? snapshot.metrics : null;
+  const table =
+    metrics?.table && (metrics.table.columns.length > 0 || metrics.table.rows.length > 0)
+      ? metrics.table
+      : null;
+  // The independent board appears whenever a metric definition exists or a manual table is present; readings
+  // are optional, and a metric without points renders its quiet empty state.
+  const showMetrics = Boolean(metrics && (metrics.metrics.length > 0 || table));
+  const legacyBanner =
+    snapshot.legacy_changed && !legacyDismissed ? (
+      <div
+        className="tw-okr-legacy-banner flex min-w-0 items-start gap-2 rounded-control bg-inset px-3 py-2 text-submeta text-ink-2"
+        data-testid="tw-okr-legacy-banner"
+        role="status"
       >
-        <div className="flex min-w-0 items-center gap-2 text-submeta text-ink-3">
-          <Icon name="eyeOff" size={14} className="shrink-0" />
-          <span className="truncate">{t("task-workspace.okr_hidden_for_direction")}</span>
-        </div>
-      </section>
-    );
-  }
+        <Icon name="info" size={14} className="mt-0.5 shrink-0 text-ink-3" />
+        <p className="min-w-0 flex-1 whitespace-pre-wrap break-words">{t("task-workspace.okr_legacy_changed")}</p>
+        <IconButton
+          icon="x"
+          size={24}
+          iconSize={12}
+          label={t("task-workspace.okr_legacy_dismiss")}
+          testId="tw-okr-legacy-dismiss"
+          onClick={() => setLegacyDismissed(true)}
+        />
+      </div>
+    ) : null;
 
-  const hasCycle = Boolean(board.cycle);
-
-  // Lightweight single-line empty state when no cycle exists yet.
-  if (!hasCycle) {
+  if (!okrOn && !showMetrics) {
     return (
       <section
         className="tw-okr-empty-bar"
         data-ui-placement={dataUiPlacement}
         data-testid="tw-okr-empty-bar"
+        data-state={okr ? "closed" : "not_enabled"}
         aria-label={t("task-workspace.okr_section_heading")}
       >
+        {legacyBanner}
         <div className="flex min-w-0 flex-1 items-center gap-2 text-submeta text-ink-3">
           <Icon name="target" size={14} className="shrink-0" />
-          <span className="truncate">{t("task-workspace.okr_empty_guidance")}</span>
+          <span className="truncate">
+            {okr ? t("task-workspace.okr_closed") : t("task-workspace.okr_not_enabled")}
+          </span>
         </div>
       </section>
     );
   }
-
-  const metricCard = activeMetricBoard && (
-    <OkrMetricCard
-      metricBoard={activeMetricBoard}
-      timeWindow={timeWindow}
-      onSelectWindow={setTimeWindow}
-      onRefresh={reload}
-      nowMs={nowMs}
-    />
-  );
 
   return (
     <section
@@ -203,93 +292,126 @@ function DirectionOkrSectionInner({
       data-testid="tw-okr-section"
       aria-label={t("task-workspace.okr_section_heading")}
     >
-      {/* Calm flat section header */}
-      <div className="tw-okr-header">
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="tw-overview-heading">
-              {t("task-workspace.okr_section_heading")}
-            </h3>
-            {board.cycle && (
-              <span className="tw-okr-pill" data-tone={board.cycle.cycle.status === "active" ? "accent" : "muted"}>
-                {phaseStatusLabel(board.cycle.cycle.phase, board.cycle.cycle.status)}
-              </span>
-            )}
-            {board.cycle && !board.controls.target_accepted && (
-              <span className="tw-okr-pill" data-tone="attention" data-testid="tw-okr-target-unaccepted-badge">
-                {t("task-workspace.okr_target_pending_acceptance")}
-              </span>
-            )}
-          </div>
-          {board.cycle && (
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span
-                className={
-                  hasKeyResults
-                    ? "whitespace-pre-wrap break-words text-card-title font-semibold text-ink"
-                    : "truncate text-card-title font-semibold text-ink"
-                }
-                data-testid="tw-okr-cycle-title"
-              >
-                {board.cycle.cycle.title}
-              </span>
-              {board.cycle.cycle.objective && (
-                <span
-                  className={
-                    hasKeyResults
-                      ? "whitespace-pre-wrap break-words text-submeta text-ink-2"
-                      : "truncate text-submeta text-ink-2"
-                  }
-                  data-testid="tw-okr-cycle-objective"
+      {legacyBanner}
+
+      {okrOn && okr && (
+        <>
+          <div className="tw-okr-header">
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <h3 className="tw-overview-heading">{t("task-workspace.okr_section_heading")}</h3>
+              {okr.objective.trim() && (
+                <p
+                  className="whitespace-pre-wrap break-words text-card-title font-semibold text-ink"
+                  data-testid="tw-okr-objective"
                 >
-                  {board.cycle.cycle.objective}
-                </span>
+                  {okr.objective}
+                </p>
               )}
             </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <IconButton
+                icon="retry"
+                size={28}
+                iconSize={13}
+                label={t("task-workspace.refresh")}
+                testId="tw-okr-refresh"
+                onClick={reload}
+              />
+            </div>
+          </div>
+
+          {okr.guardrails.length > 0 && (
+            <section
+              className="flex min-w-0 flex-col gap-1"
+              data-testid="tw-okr-guardrails"
+              aria-label={t("task-workspace.okr_guardrails_label")}
+            >
+              <h4 className="text-submeta font-semibold uppercase tracking-wide text-ink-3">
+                {t("task-workspace.okr_guardrails_label")}
+              </h4>
+              <ul className="flex min-w-0 list-disc flex-col gap-1 pl-4">
+                {okr.guardrails.map((guardrail, index) => (
+                  <li key={`guardrail-${index}`} className="whitespace-pre-wrap break-words text-meta text-ink-2">
+                    {guardrail}
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
-        </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <IconButton
-            icon="retry"
-            size={28}
-            iconSize={13}
-            label={t("task-workspace.refresh")}
-            testId="tw-okr-refresh"
-            onClick={reload}
-          />
-        </div>
-      </div>
+          {okr.out_of_scope.length > 0 && (
+            <section
+              className="flex min-w-0 flex-col gap-1"
+              data-testid="tw-okr-out-of-scope"
+              aria-label={t("task-workspace.okr_out_of_scope_label")}
+            >
+              <h4 className="text-submeta font-semibold uppercase tracking-wide text-ink-3">
+                {t("task-workspace.okr_out_of_scope_label")}
+              </h4>
+              <ul className="flex min-w-0 list-disc flex-col gap-1 pl-4">
+                {okr.out_of_scope.map((item, index) => (
+                  <li key={`out-of-scope-${index}`} className="whitespace-pre-wrap break-words text-meta text-ink-2">
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
-      {/* Judgment-first key results when the cycle carries them; otherwise the metric-first legacy board. */}
-      {hasKeyResults ? (
-        <OkrKeyResultList
-          keyResults={keyResults}
-          metricBoards={board.metrics}
-          timeWindow={timeWindow}
-          onSelectWindow={setTimeWindow}
-          onRefresh={reload}
-          nowMs={nowMs}
-        />
-      ) : board.metrics.length > 1 && activeMetricBoard ? (
-        <>
-          <Tabs
-            idBase={krTabsId}
-            label={t("task-workspace.okr_kr_list_label")}
-            value={activeMetricBoard.metric.id}
-            onChange={setSelectedMetricId}
-            data-testid="tw-okr-kr-strip"
-            items={board.metrics.map((mb): TabItem<string> => ({
-              id: mb.metric.id,
-              label: mb.metric.title,
-              testId: `tw-okr-kr-tab-${mb.metric.id}`,
-            }))}
+          <OkrKeyResultList
+            keyResults={okr.key_results}
+            notesByKr={notesByKr}
+            onLoadNotes={loadNotes}
+            manager={manager}
+            owner={owner}
+            // Both the workspace refresh and this section's own reload re-check linked-task access.
+            refreshTick={refreshTick + reloadNonce}
+            taskById={taskById}
+            onSelectTask={onSelectTask}
           />
-          <TabPanel idBase={krTabsId} id={activeMetricBoard.metric.id}>
-            {metricCard}
-          </TabPanel>
         </>
-      ) : metricCard}
+      )}
+
+      {!okrOn && (
+        <div
+          className="tw-okr-empty-bar"
+          data-testid="tw-okr-empty-bar"
+          data-state={okr ? "closed" : "not_enabled"}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-submeta text-ink-3">
+            <Icon name="eyeOff" size={14} className="shrink-0" />
+            <span className="truncate">
+              {okr ? t("task-workspace.okr_closed") : t("task-workspace.okr_not_enabled")}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {showMetrics && metrics && (
+        <section
+          className="flex min-w-0 flex-col gap-2.5 border-t border-line pt-3"
+          data-testid="tw-okr-metrics-section"
+          aria-label={t("task-workspace.okr_metrics_heading")}
+        >
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <h3 className="text-card-title font-semibold text-ink">
+              {t("task-workspace.okr_metrics_heading")}
+            </h3>
+            <p className="text-submeta text-ink-3">{t("task-workspace.okr_metrics_independent_note")}</p>
+          </div>
+          {metrics.metrics.map((metric) => (
+            <OkrMetricCard
+              key={metric.id}
+              metric={metric}
+              points={pointsByMetric[metric.id]?.items ?? []}
+              hasMore={!pointsByMetric[metric.id]?.exhausted}
+              loadingMore={pointsByMetric[metric.id]?.loading ?? false}
+              onLoadMore={() => loadPoints(metric.id)}
+            />
+          ))}
+          {table && <OkrMetricsTable table={table} />}
+        </section>
+      )}
     </section>
   );
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -51,9 +52,9 @@ Can you explain a different change?`
 
 func TestSupervisionInfoNeverWakes(t *testing.T) {
 	s, f := newQuietService(t)
-	s.signal(superviseSignal{Todo: "todo_example", Kind: sigReport, Report: upReportProgress, Key: "step-1"})
+	s.signal(supervisequeue.Signal{Todo: "todo_example", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportProgress, Key: "step-1"})
 	failSupervisionIf(t, len(s.supervise.pending) != 0 || s.supervise.timer != nil || len(f.notices()) != 0, "an info update scheduled a main-conversation wake")
-	failSupervisionIf(t, (superviseSignal{Kind: sigIdle}).level() != supervisionTriage, "a stopped task is not triage")
+	failSupervisionIf(t, (supervisequeue.Signal{Kind: supervisequeue.SigIdle}).Level() != supervisequeue.SupervisionTriage, "a stopped task is not triage")
 }
 
 func TestDigestDedupDoesNotWakeMainTwice(t *testing.T) {
@@ -62,7 +63,7 @@ func TestDigestDedupDoesNotWakeMainTwice(t *testing.T) {
 	assigned, err := s.createTodo(ctx, "Example task", "Collect task evidence.", "conv1", "")
 	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, assigned.ID, "conv1", []string{"Evidence collected"}, 30)
-	g := superviseSignal{Todo: assigned.ID, Session: "example-agent", Kind: sigIdle, Key: "first-turn", Detail: "No task handoff occurred."}
+	g := supervisequeue.Signal{Todo: assigned.ID, Session: "example-agent", Kind: supervisequeue.SigIdle, Key: "first-turn", Detail: "No task handoff occurred."}
 	s.signal(g)
 	waitFor(t, "first synthetic supervision wake", func() bool { return len(f.notices()) == 1 })
 	g.Key = "second-turn"
@@ -88,16 +89,16 @@ func TestSupervisionSummaryDedupPersists(t *testing.T) {
 	s, _ := newQuietServiceOn(t, st)
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	entry := prompts.SuperviseEntry{ID: "todo_example", AgentID: "agent-example", Last: "Still waiting for task evidence."}
-	g := superviseSignal{Todo: entry.ID, Machine: "example-machine", Session: entry.AgentID, Kind: sigIdle, Key: "turn-one"}
-	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now)
+	g := supervisequeue.Signal{Todo: entry.ID, Machine: "example-machine", Session: entry.AgentID, Kind: supervisequeue.SigIdle, Key: "turn-one"}
+	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now)
 	failSupervisionIf(t, err != nil || len(out) != 1, "first reservation: %v, %v", out, err)
 	// A restarted manager has no in-memory sent keys; its Postgres setting still prevents the duplicate.
 	restarted, _ := newQuietServiceOn(t, st)
 	g.Key, g.Minutes = "turn-two", 12
 	g.Detail = "A differently worded judge reason."
-	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(12*time.Minute))
+	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(12*time.Minute))
 	failSupervisionIf(t, err != nil || len(out) != 0, "unchanged summary woke after restart: %v, %v", out, err)
-	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(30*time.Minute))
+	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(30*time.Minute))
 	failSupervisionIf(t, err != nil || len(out) != 0, "unchanged routine deduplication expired: %v, %v", out, err)
 }
 
@@ -106,9 +107,9 @@ func TestSupervisionDedupKeepsNewInformation(t *testing.T) {
 		t.Run(changed, func(t *testing.T) {
 			s, _ := newQuietServiceOn(t, &memStore{})
 			e := prompts.SuperviseEntry{ID: "todo_example", AgentID: "agent-example", Last: "No task delivery yet."}
-			g := superviseSignal{Todo: e.ID, Session: e.AgentID, Kind: sigIdle, Key: "one"}
+			g := supervisequeue.Signal{Todo: e.ID, Session: e.AgentID, Kind: supervisequeue.SigIdle, Key: "one"}
 			now := time.Now()
-			if _, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, now); err != nil {
+			if _, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now); err != nil {
 				t.Fatal(err)
 			}
 			switch changed {
@@ -123,7 +124,7 @@ func TestSupervisionDedupKeepsNewInformation(t *testing.T) {
 			case "question":
 				e.Ask = "Should the change be enabled?"
 			}
-			out, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Minute))
+			out, _, _, err := s.reserveSupervision(context.Background(), []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now.Add(time.Minute))
 			failSupervisionIf(t, err != nil || len(out) != 1, "new information suppressed: %v, %v", out, err)
 		})
 	}
@@ -134,12 +135,12 @@ func TestSupervisionDedupKeepsNewInformation(t *testing.T) {
 // last words stay the same; the same one told again, as by a restarted manager, does not.
 func TestSupervisionDedupKeepsEachNewEvent(t *testing.T) {
 	for _, c := range []struct{ name, kind, first, next string }{
-		{"another answer to a new round", sigOwnerCannot, "explain_first@2026-11-01T12:00:00Z", "decide_yourself@2026-11-01T12:04:00Z"},
-		{"the same answer to a new round", sigOwnerCannot, "explain_first@2026-11-01T12:00:00Z", "explain_first@2026-11-01T12:04:00Z"},
-		{"a new round's recheck", sigRecheck, "recheck@2026-11-01T12:00:00Z", "recheck@2026-11-01T12:04:00Z"},
-		{"a new undecidable review", sigUndecidable, "undecidable@2026-11-01T12:00:00Z", "undecidable@2026-11-01T12:04:00Z"},
-		{"a retry that fails the same way", sigFailed, "The new tab's shell did not take the start line.", "retry 1: The new tab's shell did not take the start line."},
-		{"another retry that started", sigStarted, "retry 1", "retry 2"},
+		{"another answer to a new round", supervisequeue.SigOwnerCannot, "explain_first@2026-11-01T12:00:00Z", "decide_yourself@2026-11-01T12:04:00Z"},
+		{"the same answer to a new round", supervisequeue.SigOwnerCannot, "explain_first@2026-11-01T12:00:00Z", "explain_first@2026-11-01T12:04:00Z"},
+		{"a new round's recheck", supervisequeue.SigRecheck, "recheck@2026-11-01T12:00:00Z", "recheck@2026-11-01T12:04:00Z"},
+		{"a new undecidable review", supervisequeue.SigUndecidable, "undecidable@2026-11-01T12:00:00Z", "undecidable@2026-11-01T12:04:00Z"},
+		{"a retry that fails the same way", supervisequeue.SigFailed, "The new tab's shell did not take the start line.", "retry 1: The new tab's shell did not take the start line."},
+		{"another retry that started", supervisequeue.SigStarted, "retry 1", "retry 2"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -147,9 +148,9 @@ func TestSupervisionDedupKeepsEachNewEvent(t *testing.T) {
 			s, _ := newQuietServiceOn(t, st)
 			now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 			e := prompts.SuperviseEntry{ID: "todo_example", AgentID: "agent-example", Last: "Two ways to roll it out: A or B."}
-			g := superviseSignal{Todo: e.ID, Session: e.AgentID, Kind: c.kind, Key: c.first, Detail: "Synthetic detail."}
+			g := supervisequeue.Signal{Todo: e.ID, Session: e.AgentID, Kind: c.kind, Key: c.first, Detail: "Synthetic detail."}
 			reserve := func(s *Service, at time.Time) int {
-				out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, at)
+				out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, at)
 				requireSupervisionOK(t, err)
 				return len(out)
 			}
@@ -166,18 +167,18 @@ func TestSupervisionDedupKeepsEachNewEvent(t *testing.T) {
 
 // A new turn or sweep of a signal whose key only moves with time is not news while its agent's words stay the same.
 func TestSupervisionDedupFoldsANewTurnWithTheSameWords(t *testing.T) {
-	for _, kind := range []string{sigIdle, sigStalled, sigInterrupted, supervisequeue.SigUnjudged} {
+	for _, kind := range []string{supervisequeue.SigIdle, supervisequeue.SigStalled, supervisequeue.SigInterrupted, supervisequeue.SigUnjudged} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := context.Background()
 			s, _ := newQuietServiceOn(t, &memStore{})
 			now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 			e := prompts.SuperviseEntry{ID: "todo_example", AgentID: "agent-example", Last: "Still waiting for task evidence."}
-			g := superviseSignal{Todo: e.ID, Session: e.AgentID, Kind: kind, Key: "2026-11-01T12:00:00Z"}
-			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now); err != nil || len(out) != 1 {
+			g := supervisequeue.Signal{Todo: e.ID, Session: e.AgentID, Kind: kind, Key: "2026-11-01T12:00:00Z"}
+			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now); err != nil || len(out) != 1 {
 				t.Fatalf("first: %v, %v", out, err)
 			}
 			g.Key = "2026-11-01T12:10:00Z"
-			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(10*time.Minute)); err != nil || len(out) != 0 {
+			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now.Add(10*time.Minute)); err != nil || len(out) != 0 {
 				t.Fatalf("a new turn with the same words woke the supervisor again: %v, %v", out, err)
 			}
 		})
@@ -189,15 +190,15 @@ func TestSupervisionReservationRollbackAndFailure(t *testing.T) {
 	s, _ := newQuietServiceOn(t, st)
 	ctx := context.Background()
 	e := prompts.SuperviseEntry{ID: "todo_example", Last: "Synthetic summary."}
-	g := superviseSignal{Todo: e.ID, Kind: sigIdle}
+	g := supervisequeue.Signal{Todo: e.ID, Kind: supervisequeue.SigIdle}
 	now := time.Now()
-	_, _, rollback, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now)
+	_, _, rollback, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now)
 	requireSupervisionOK(t, err)
 	rollback()
-	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Second))
+	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now.Add(time.Second))
 	failSupervisionIf(t, err != nil || len(out) != 1, "failed delivery poisoned retry: %v, %v", out, err)
 	st.FailKey(superviseDedupKey, errors.New("synthetic read failure"))
-	_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Minute))
+	_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []supervisequeue.Signal{g}, now.Add(time.Minute))
 	failSupervisionIf(t, err == nil || len(kept) != 1, "read failure was treated as an empty successful history")
 }
 
@@ -209,14 +210,14 @@ func TestSupervisionRegisteredBeforeDispatch(t *testing.T) {
 			t.Errorf("fast tool call lost its supervision context: %v", err)
 		}
 	}
-	requireSupervisionOK(t, s.deliverRelay(ctx, "server", "conv1", relayMsg{Tool: superviseTool, Text: "Synthetic supervision."}))
+	requireSupervisionOK(t, s.deliverRelay(ctx, "server", "conv1", relay.Message{Tool: relay.SuperviseTool, Text: "Synthetic supervision."}))
 	failSupervisionIf(t, !s.supervising("conv1"), "dispatch released its own supervision hold")
 	// End the first supervision turn before testing a standalone failed dispatch on conv1
 	// (an overlapping failed dispatch intentionally leaves an earlier still-active lease intact).
 	s.endSupervisionTurn(ctx, "conv1", time.Now(), false)
 	f.onAssistantSend = nil
 	f.failAssistant = errors.New("synthetic dispatch failure")
-	if err := s.deliverRelay(ctx, "server", "conv1", relayMsg{Tool: superviseTool}); err == nil {
+	if err := s.deliverRelay(ctx, "server", "conv1", relay.Message{Tool: relay.SuperviseTool}); err == nil {
 		t.Fatal("dispatch failure ignored")
 	}
 	failSupervisionIf(t, s.supervising("conv1"), "failed dispatch left unrelated user input held")
@@ -232,7 +233,7 @@ func TestSupervisionFinishVisibility(t *testing.T) {
 	s.holdPushes(ctx, "conv1")
 	res, err := s.toolSupervisionFinish(ctx, "conv1", args)
 	var body map[string]string
-	failSupervisionIf(t, err != nil || json.Unmarshal([]byte(res), &body) != nil || body["visibility"] != "silent" || body["level"] != supervisionTriage, "silent finish: %q, %v", res, err)
+	failSupervisionIf(t, err != nil || json.Unmarshal([]byte(res), &body) != nil || body["visibility"] != "silent" || body["level"] != supervisequeue.SupervisionTriage, "silent finish: %q, %v", res, err)
 	failSupervisionIf(t, !s.supervising("conv1"), "silent finish released automatic notifications")
 	res, err = s.toolSupervisionFinish(ctx, "conv1", json.RawMessage(`{"visibility":"user","summary":"A decision is needed."}`))
 	failSupervisionIf(t, err != nil || json.Unmarshal([]byte(res), &body) != nil || body["level"] != supervisionUser, "visible finish: %q, %v", res, err)

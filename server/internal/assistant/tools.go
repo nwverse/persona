@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1483,7 +1485,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		prompt := a.Prompt
 		if preview != nil {
-			prompt = rolepipeline.StageMessage(preview, 0, string(s.lang(ctx)), "", prompt)
+			prompt = rolepipeline.NewSessionStageMessage(preview, 0, string(s.lang(ctx)), "", prompt)
 		}
 		prompt = s.withRoleInstruction(ctx, fit.Agent, prompt, tierChoice)
 		if a.Ultracode {
@@ -1494,7 +1496,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
-		if !a.SkipProjectMemory {
+		if !a.SkipProjectMemory && s.todoAllowsOwnerContext(sctx, targetTodo, nil, self) && (preview == nil || len(preview.Stages) == 0 || rolepipeline.StageCarriesTaskContext(preview.Stages[0], resolved, tierChoice != nil && tierChoice.Tier.Readonly)) {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.Agent, prompt)
 		}
 		params["prompt"] = s.withCloseoutBrief(sctx, am.ID, prompt, false)
@@ -1555,7 +1557,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
 		}
 		if s.settings(sctx).NotesEnabled() && self != "" {
-			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
+			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest && s.todoAllowsOwnerContext(sctx, targetTodo, nil, self) {
 				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, targetTodo.ID, a.AgentNotes, params["prompt"].(string))
 			}
 		}
@@ -1946,7 +1948,7 @@ func (e *completedNodeWriteError) Unwrap() error             { return e.error }
 func (*completedNodeWriteError) SessionWriteCompleted() bool { return true }
 
 func tracksNodeWrite(method string) bool {
-	return assistantwire.TracksSessionWrite(method) || a2aDeliveryMethod(method)
+	return assistantwire.TracksSessionWrite(method) || a2ahop.DeliveryMethod(method)
 }
 
 func beforeNodeWrite(method string, err error) error {
@@ -2006,7 +2008,7 @@ func (s *Service) pendingAgentStart(ctx context.Context, task Todo, m Device, cw
 	current, ok := s.todoNow(task.ID)
 	closed := ok && current.DoneAt != nil
 	if !closed {
-		s.signal(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: startUnknownDetail})
+		s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: relay.StartUnknownDetail})
 	}
 	return startfailure.PendingAgentStart(m.Name, cwd, task.ID, note, closed)
 }

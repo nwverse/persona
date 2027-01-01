@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/db"
@@ -154,8 +155,8 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 			continue
 		}
 		to := s.coveredByLookbackRecipient(ctx, src)
-		g := superviseSignal{Todo: src.ID, Kind: sigCoveredByDone, Key: markerKey, To: to,
-			CoveredByDone: &coveredByDoneSignal{TargetID: targetID, Outcome: outcome}}
+		g := supervisequeue.Signal{Todo: src.ID, Kind: supervisequeue.SigCoveredByDone, Key: markerKey, To: to,
+			CoveredByDone: &db.CoveredByDoneSignal{TargetID: targetID, Outcome: outcome}}
 		if err := s.enqueueTodoWake(ctx, g); err != nil {
 			s.logf("covered_by: queue look-back for source %s: %v", src.ID, err)
 			continue
@@ -163,8 +164,6 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 		_ = s.todos.markers.RememberCovered(ctx, db.CoveredByWakeMarker{Key: markerKey, Target: targetID, At: time.Now().UTC()})
 	}
 }
-
-type coveredByDoneSignal = db.CoveredByDoneSignal
 
 func coveredByParkChainStart(t Todo) (time.Time, bool) {
 	if t.Supervision == nil || t.Supervision.Parking() == nil {
@@ -209,8 +208,8 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 		if !ok || watchstall.SourceGone(src.DoneAt != nil, src.FailedStart()) {
 			continue
 		}
-		g := superviseSignal{Todo: src.ID, Kind: sigCoveredByDone, Key: p.Key(), To: s.coveredByLookbackRecipient(ctx, src),
-			CoveredByDone: &coveredByDoneSignal{TargetID: targetID, HealthReason: p.Reason(), HealthHours: p.Hours()}}
+		g := supervisequeue.Signal{Todo: src.ID, Kind: supervisequeue.SigCoveredByDone, Key: p.Key(), To: s.coveredByLookbackRecipient(ctx, src),
+			CoveredByDone: &db.CoveredByDoneSignal{TargetID: targetID, HealthReason: p.Reason(), HealthHours: p.Hours()}}
 		if err := s.enqueueTodoWake(ctx, g); err != nil {
 			s.logf("covered_by: queue health revisit for source %s: %v", src.ID, err)
 			continue
@@ -245,7 +244,7 @@ func (s *Service) sweepCoveredByLookbacks(ctx context.Context) {
 }
 
 // coveredByDoneDigestEntry builds the covered_by family entry; the component classifies terminal vs health.
-func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
 	src, ok := s.todoNow(g.Todo)
 	if !ok || watchstall.SourceGone(src.DoneAt != nil, src.FailedStart()) {
 		return prompts.SuperviseEntry{}, false, false

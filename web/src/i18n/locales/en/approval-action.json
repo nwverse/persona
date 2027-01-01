@@ -56,5 +56,9 @@
   "message_preview_truncated_meta": "Preview truncated ({reason}); the full message is {original} characters.",
   "message_preview_truncated_meta_unknown_length": "Preview truncated ({reason}); the full message length is unknown.",
   "message_preview_truncated_editable": "The edited text will be sent.",
+  "message_preview_truncated_reason_transport_cap": "over the message length limit",
+  "message_preview_truncated_reason_preview_cap": "over the preview length limit",
+  "message_preview_truncated_reason_summary_cap": "over the summary length limit",
+  "message_preview_truncated_reason_card_cap": "over the card length limit",
   "message_preview_truncated_reason_unknown": "length limit"
 }

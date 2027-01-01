@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	skydive "github.com/nwverse/persona/server/internal/skydive"
+	skydive "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 func TestModeClosedSetAndParse(t *testing.T) {
@@ -311,4 +311,121 @@ func TestConcurrentTransitionsRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 	c.EmergencyStop("race")
+}
+
+func TestSkydivePrepareModeStopsLocallyBeforeHubRequest(t *testing.T) {
+	call := NewCall(skydive.Capabilities{}, false, skydive.ModeAutopilot, 7, 3, DefaultVideoLimits(), nil)
+	cancelled := false
+	done := call.RegisterInFlight(func() { cancelled = true })
+	defer done()
+	if _, err := call.PrepareMode(`{"mode":"emergency_stop"}`); err == nil || cancelled {
+		t.Fatalf("missing machine should leave the active call alone, err=%v cancelled=%v", err, cancelled)
+	}
+	req, err := call.PrepareMode(`{"machine_id":" primary ","machine":"alternate","mode":"emergency_stop","reason":"owner"}`)
+	if err != nil || req.Machine != "primary" || req.Reason != "owner" || req.Mode != skydive.ModeEmergencyStop {
+		t.Fatalf("stop request = %+v, err=%v", req, err)
+	}
+	if !cancelled || call.Snapshot().Phase != skydive.PhaseStopped {
+		t.Fatal("stop must cancel the batch and latch before returning the hub request")
+	}
+}
+
+func TestBindLeaseRenewsApprovalAndFailsClosedOnStaleBindings(t *testing.T) {
+	c := New()
+	if err := c.BindLease(5, 2); err != nil {
+		t.Fatalf("initial bind: %v", err)
+	}
+	if err := c.BindLease(5, 3); err != nil {
+		t.Fatalf("approval renewal: %v", err)
+	}
+	if st := c.Snapshot(); st.LeaseEpoch != 5 || st.ApprovalRevision != 3 {
+		t.Fatalf("state after approval renewal = %+v", st)
+	}
+	var se *skydive.Error
+	if err := c.BindLease(5, 2); !errors.As(err, &se) || se.Code != skydive.CodeStaleApproval {
+		t.Fatalf("stale approval = %v, want stale_approval_revision", err)
+	}
+	if err := c.BindLease(6, 1); err != nil {
+		t.Fatalf("newer lease bind: %v", err)
+	}
+	if err := c.BindLease(5, 9); !errors.As(err, &se) || se.Code != skydive.CodeStaleLease {
+		t.Fatalf("stale lease = %v, want stale_lease_epoch", err)
+	}
+	c.EmergencyStop("stop")
+	if err := c.BindLease(7, 1); !errors.As(err, &se) || se.Code != skydive.CodeStopped {
+		t.Fatalf("bind while stopped = %v, want skydive_stopped", err)
+	}
+}
+
+func TestResetAtRaisesFloorsMonotonically(t *testing.T) {
+	c := New()
+	if err := c.BindLease(7, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetMode(skydive.ModeAutopilot); err != nil {
+		t.Fatal(err)
+	}
+	c.HumanPreempted(4)
+	st := c.ResetAt(3, 9, 0, 0)
+	if st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning || st.Revoked || st.HumanPreempted ||
+		st.Generation != 3 || st.HumanEpoch != 9 || st.LeaseEpoch != 0 {
+		t.Fatalf("ResetAt state = %+v", st)
+	}
+	if err := c.BindLease(7, 4); err == nil {
+		t.Fatal("lease at or below reset floor must be refused")
+	}
+	if err := c.BindLease(8, 4); err != nil {
+		t.Fatalf("new lease after ResetAt: %v", err)
+	}
+	// A lower generation or human epoch never lowers the stored floors.
+	st = c.ResetAt(1, 2, 0, 0)
+	if st.Generation != 4 || st.HumanEpoch != 9 {
+		t.Fatalf("floors regressed on ResetAt: %+v", st)
+	}
+}
+
+func TestResetAtAdoptsAuthoritativeLeaseAtNewGeneration(t *testing.T) {
+	c := New()
+	if err := c.GrantLease(5, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetMode(skydive.ModeAutopilot); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh call created after an earlier hub owner reset carries that hub generation and its active lease; the
+	// authoritative reset adopts the lease at the current floor instead of rejecting it as stale.
+	st := c.ResetAt(3, 4, 5, 3)
+	if st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning || st.Generation != 3 || st.HumanEpoch != 4 ||
+		st.LeaseEpoch != 5 || st.ApprovalRevision != 3 || st.Revoked {
+		t.Fatalf("ResetAt with lease = %+v", st)
+	}
+	if err := c.BindLease(5, 3); err != nil {
+		t.Fatalf("adopted lease binding refused: %v", err)
+	}
+	if _, err := c.SetMode(skydive.ModeAutopilot); err != nil {
+		t.Fatalf("autopilot after reset adoption: %v", err)
+	}
+	var se *skydive.Error
+	if err := c.BindLease(4, 3); !errors.As(err, &se) || se.Code != skydive.CodeStaleLease {
+		t.Fatalf("lease below floor = %v, want stale_lease_epoch", err)
+	}
+}
+
+func TestResetAtDoesNotReplayOldLeaseAfterLatch(t *testing.T) {
+	c := New()
+	if err := c.GrantLease(5, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetMode(skydive.ModeAutopilot); err != nil {
+		t.Fatal(err)
+	}
+	c.EmergencyStop("stop")
+	st := c.ResetAt(1, 0, 5, 2)
+	if st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning || st.LeaseEpoch != 0 || st.Generation != 1 {
+		t.Fatalf("reset after latch replayed old lease: %+v", st)
+	}
+	var se *skydive.Error
+	if err := c.BindLease(5, 2); !errors.As(err, &se) || se.Code != skydive.CodeStaleLease {
+		t.Fatalf("old lease after latch reset = %v, want stale_lease_epoch", err)
+	}
 }

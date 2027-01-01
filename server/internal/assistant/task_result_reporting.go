@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -67,7 +68,7 @@ func (s *Service) taskResultReport(ctx context.Context, t Todo) *assistantwire.T
 	if !loaded {
 		rejectTodoListCache(ctx)
 	}
-	if !loaded || !s.taskResultStillCurrent(t, e) || !s.supervisionAllowed(ctx, superviseSignal{Kind: supervisequeue.SigReview}) ||
+	if !loaded || !s.taskResultStillCurrent(t, e) || !s.supervisionAllowed(ctx, supervisequeue.Signal{Kind: supervisequeue.SigReview}) ||
 		s.reporterStopped(ctx, t.Origin) {
 		return nil
 	}
@@ -128,7 +129,7 @@ func (s *Service) resumeDeferredTaskAction(ctx context.Context, t Todo, expected
 	if !d.ReviewSince.IsZero() {
 		// This round was already closed and judged. Retry only the review
 		// handback, never the work, automatic review or acceptance.
-		s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(t.Supervision), Detail: c.Reason})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(t.Supervision), Detail: c.Reason})
 		now, _, _ := s.tasks.turns.Lookup(ctx, t.ID)
 		return now.Work.Equal(e.Work) && now.Signal != nil && taskapp.TurnSignalMatches(now.Signal.Kind, now.Signal.Key, now.Signal.Recipient, supervisequeue.SigReview, taskapp.ResultSignalKey(&d), "", d.Parent)
 	}
@@ -168,7 +169,7 @@ func (s *Service) requestTaskResult(ctx context.Context, id string, resultID ass
 	e, ok, _ := s.tasks.turns.Lookup(ctx, id)
 	d := e.DeferredAction()
 	if !ok || d == nil || d.ResultID == "" || d.ResultID != resultID || !s.taskResultStillCurrent(t, e) ||
-		!s.supervisionAllowed(ctx, superviseSignal{Kind: supervisequeue.SigReview}) || s.reporterStopped(ctx, t.Origin) {
+		!s.supervisionAllowed(ctx, supervisequeue.Signal{Kind: supervisequeue.SigReview}) || s.reporterStopped(ctx, t.Origin) {
 		return nil, taskapp.ErrTaskResultChanged
 	}
 	if current, err := s.taskResultRunCurrent(ctx, id, e); err != nil {
@@ -203,8 +204,8 @@ func (s *Service) taskResultRoutes() {
 	c.HandleWave0S1("POST /api/v1/todos/{id}/send-result", c.ResultHandler(s.tasks.judging.Track, s.requestTaskResult))
 }
 
-func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal) (superviseSignal, bool) {
-	if g.Kind != supervisequeue.SigReview || g.Recipient != "" || g.externalPRReview() || !g.Rewound.IsZero() {
+func (s *Service) taskResultReviewSignal(ctx context.Context, g supervisequeue.Signal) (supervisequeue.Signal, bool) {
+	if g.Kind != supervisequeue.SigReview || g.Recipient != "" || g.ExternalPRReview() || !g.Rewound.IsZero() {
 		return g, true
 	}
 	t, ok := s.todoNow(g.Todo)
@@ -226,11 +227,7 @@ func (s *Service) taskResultReviewSignal(ctx context.Context, g superviseSignal)
 	return g, true
 }
 
-func (g superviseSignal) ordinaryTaskReview() bool {
-	return g.Kind == supervisequeue.SigReview && g.Recipient == "" && g.Rewound.IsZero() && !g.ParkWake && !g.Handoff && !g.externalPRReview()
-}
-
-func (s *Service) taskResultSignalCurrent(ctx context.Context, g superviseSignal) (bool, error) {
+func (s *Service) taskResultSignalCurrent(ctx context.Context, g supervisequeue.Signal) (bool, error) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok {
 		return false, nil
@@ -252,12 +249,12 @@ func (s *Service) taskResultSignalCurrent(ctx context.Context, g superviseSignal
 	return s.taskResultRunCurrent(ctx, t.ID, e)
 }
 
-func (s *Service) markTaskResultOutcome(ctx context.Context, signals []superviseSignal, outcome assistantwire.TaskResultState) {
+func (s *Service) markTaskResultOutcome(ctx context.Context, signals []supervisequeue.Signal, outcome assistantwire.TaskResultState) {
 	s.recordTaskResultOutcome(ctx, signals, outcome, "")
 }
 
-func (s *Service) saveReviewRefusal(ctx context.Context, to string, msg relayMsg, outcome assistantwire.TaskResultState) bool {
-	signals, ok := decodeDigestSignals(msg.Signals)
+func (s *Service) saveReviewRefusal(ctx context.Context, to string, msg relay.Message, outcome assistantwire.TaskResultState) bool {
+	signals, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	if !ok {
 		return true // legacy unstructured supervision has no result identity
 	}
@@ -268,8 +265,8 @@ func (s *Service) saveReviewRefusal(ctx context.Context, to string, msg relayMsg
 
 // A normal review has no deferred result. Only promote its exact, still-current
 // turn on a model refusal. Other signals in the digest have their own owners.
-func (s *Service) refusedReviewResult(g superviseSignal, e turns.TaskTurn, to string) (assistantwire.DeferredTaskAction, bool) {
-	if to == "" || !g.ordinaryTaskReview() ||
+func (s *Service) refusedReviewResult(g supervisequeue.Signal, e turns.TaskTurn, to string) (assistantwire.DeferredTaskAction, bool) {
+	if to == "" || !g.OrdinaryTaskReview() ||
 		e.State != turns.Done || e.Judged == nil || e.Judged.Check.Verdict != verdictDone ||
 		e.Signal == nil || !taskapp.TurnSignalMatches(e.Signal.Kind, e.Signal.Key, e.Signal.Recipient, g.Kind, g.Key, g.Recipient, g.To) || e.DeferredAction() != nil {
 		return assistantwire.DeferredTaskAction{}, false
@@ -287,11 +284,11 @@ func (s *Service) refusedReviewResult(g superviseSignal, e turns.TaskTurn, to st
 	return d, s.taskResultStillCurrent(t, e)
 }
 
-func (s *Service) recordTaskResultOutcome(ctx context.Context, signals []superviseSignal, outcome assistantwire.TaskResultState, refusedTo string) bool {
+func (s *Service) recordTaskResultOutcome(ctx context.Context, signals []supervisequeue.Signal, outcome assistantwire.TaskResultState, refusedTo string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), relayWriteTimeout)
 	defer cancel()
 	for _, g := range signals {
-		if g.TaskResultID == "" && (refusedTo == "" || !g.ordinaryTaskReview()) {
+		if g.TaskResultID == "" && (refusedTo == "" || !g.OrdinaryTaskReview()) {
 			continue
 		}
 		changed, err := taskapp.RecordResultOutcome(ctx, g.Todo, assistantwire.TaskResultID(g.TaskResultID), g.Key, outcome, refusedTo != "", s.tasks.turns.ResultTurn,
@@ -316,8 +313,8 @@ func (s *Service) recordTaskResultOutcome(ctx context.Context, signals []supervi
 	return true
 }
 
-func (s *Service) markRelayTaskResultOutcome(ctx context.Context, msg relayMsg, outcome assistantwire.TaskResultState) {
-	if signals, ok := decodeDigestSignals(msg.Signals); ok {
+func (s *Service) markRelayTaskResultOutcome(ctx context.Context, msg relay.Message, outcome assistantwire.TaskResultState) {
+	if signals, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals); ok {
 		s.markTaskResultOutcome(ctx, signals, outcome)
 	}
 }

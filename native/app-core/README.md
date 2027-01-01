@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `session_search` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -71,6 +71,33 @@ The measurement uses 100 warm-ups and 1,000 samples per operation, warm filesyst
 It times a 230-session launch save plus forced sync, launch restore through patch decode, and a 128-item chat open
 through patch decode. It does not measure native JSON view models, physical devices, process startup or first paint.
 
+### Mobile cache adapters (#51976)
+
+HarmonyOS shares one storage handle across windows on the same open database. The sandbox path separates the
+database, group and manager. The chat key hashes the entire canonical target (including row kind), so delimiters
+and long IDs cannot alias. The ability owns the handle; a serial taskpool queue borrows its registry number for
+encoding, draining and waiting. Cache-only opens always close, never subscribe and never share the live reducer.
+The worker gets the verified publication before the relational-store size limit, including its commit watermark.
+The existing bounded TS writer remains in place. The roster travels as a single opaque envelope in `sessions_json`;
+this includes conversations, held receipts and the sanitized sidebar without another JSON round trip.
+
+Cold reads take the file only if SQLite confirms the exact current row. A delayed launch, shorter file window,
+fold-policy change, missing or damaged file, or unavailable binding takes the original TS path. Backgrounding and
+last-handle close flush pending work. Forgetting a hub first fences the old epoch, removes each manager from the
+worker and erases that hub's cache tree, including managers not opened this run.
+
+On Android, opt into comparison in **debug** builds with `-Ppersona.storage=shadow`. Room and `ListSnapshotStore`
+remain authoritative. A bounded FIFO on one background thread compares the committed input against the saved Room
+window and compares `machines`, `sessions` and `interactions` with a worker launch round trip. Cold reads compare
+against the previous file, including the streamed first session window. Different window lengths are distinct from
+row order and content differences: Room may retain explicitly paged history beyond two questions. Diagnostics are
+field codes and counts only. Scope close drains accepted work and removes the scope before directory erasure.
+Release compiles out the calls. `llvm-readelf` checks the production JNI allowlist on both ABIs. The diagnostic
+wire-envelope replay is excluded from Release. Debug retains the device timing methods; among optimized builds,
+only the separately requested attribution test APK includes them.
+There is no storage observer JNI method. See `ShadowStorageAdapterTest`, `StorageReleaseIsolationTest`,
+`harmony/tests/core-host/storage-adapter.test.mjs` and `harmony/tests/domain/storage.test.mjs`.
+
 ## Current boundary evidence (#9236)
 
 This is an inventory of merged code and reproducible tests, not a migration acceptance table. "Host" means a Linux or
@@ -84,12 +111,14 @@ emulator results never fill the physical-device column.
 
 | Domain | cargo test | Host JNI | C ABI | SwiftPM | ArkTS host | Real NAPI | Production iOS / Android / HarmonyOS | Device |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Scoped storage | [Seven window fixtures](../../spec/fixtures/cache-window/README.md), checksums, timing, recovery, LRU and concurrent writes | Full window and restart | Independent C11 restart | Linux C binding restart | Full window, restart and wire samples | Declaration and compile checks only | No native cache switch | Not measured |
-| `sync` | [11 iOS-derived cases / 124 steps](../../spec/fixtures/sync-driver/README.md): pure driver, worker and Rust C caller (#9783, #40949, #51758) | All 124 steps through generated Kotlin and JNI | All 124 through an independent Linux C11 client | Swift codec and wrapper only; no Swift replay | All 124 through generated ArkTS and the NAPI registry | `coreSync` declared and cross-checked; module not loaded | Native on every client | **blocked: no physical device** |
+| Scoped storage | [Seven window fixtures](../../spec/fixtures/cache-window/README.md), checksums, timing, recovery, LRU and concurrent writes | Windows, restart and debug comparison | Independent C11 restart | Linux C binding restart | Adapter, SQLite fallback and registry restart | Declaration and compile checks only | Native / Kotlin with optional debug comparison / file reads validated against TS rows | Not measured |
+| `sync` | [11 iOS-derived cases / 124 steps](../../spec/fixtures/sync-driver/README.md): pure driver, worker and Rust C caller (#9783, #40949, #51758) | All 124 steps through generated Kotlin and JNI; DEBUG connection comparisons | All 124 through an independent Linux C11 client | Swift codec and wrapper only; no Swift replay | All 124 through generated ArkTS and the NAPI registry; real driver and controller tests | `coreSync` declared and cross-checked; module not loaded | Swift / Kotlin + opt-in DEBUG shadow / Rust event socket with TypeScript fallback (#51872) | **blocked: no physical device** |
 | `continuity` | 38 cases / 94 steps, including #8227 duplicate-key snapshot restoration | Full runtime corpus | Generic runtime C ABI is linked and exported; fixture replay is through SwiftPM | Full corpus through the real C XCFramework on macOS (#7160, #8972); native Store replay also exists | Full generated-codec / registry replay | Not measured; OHOS feature compiles, no loaded NAPI module | Native / native + DEBUG shadow (#7448) / native; iOS production shadow is unmerged #8970 | Android x86_64 packaged emulator replay passed; contributor-reported arm64 / 4 KiB benchmark exists, not independently rerun; physical 16 KiB acceptance blocked |
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
 | `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native / old-hub badge fallback only (#51762) | No domain-specific physical run; acceptance blocked |
+| `entries` | [52 Assistant snapshots and 10 tray-only cases](../../spec/fixtures/entries/README.md), plus ownership and time boundaries | Full 52 + 10, debug/test only | Full 52 + 10, independent C11 client | | Full 52 + 10 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873) | No device run |
+| `session_search` | [32 shared queries and 2 Web regressions](../../spec/fixtures/session-search/README.md), malformed inputs, activity, title and ordering properties | All 34, debug/test only | All 34, independent C11 client | | All 34 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#51974) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -125,6 +154,9 @@ the same row. `rows` keeps muted, quiet and held-question rows. `badge_rows` is 
 order; its length is both `badge` and `header` (also the filter).
 [The counts sample](../../spec/fixtures/counts/view_samples.json) supplies `bot_homes`, a subset of `badge` omitted
 when zero. The Rust, C11, host JNI and ArkTS replays compare complete results without applying `known_differences`.
+Rows and cards use the UTC instant, not the local date or the spelling of the offset. The shared timestamp parser
+accepts `Z`/`z` or `±HH:MM` and keeps nanoseconds. A malformed timestamp still rejects the snapshot; a missing one
+sorts first. The host bindings also replay `rows_go_oldest_first` with mixed offsets against its original result.
 
 `persona_core_project_needs_you` returns an owned JSON buffer (empty on failure). `NativeBridge.projectNeedsYou`
 returns an empty string on failure and is excluded by `release-android` and the packaged symbol check. Neither
@@ -133,6 +165,65 @@ local badge and bot tally only. `counts_view` still wins. Before the current int
 `Session.view`, beyond the synchronous adapter budget (200 session, card and quiet-key records combined), or on
 an absent or rejected hook, the app keeps its existing AgentView path without truncation. The `host_replay`
 projection `needs_you` runs the same Rust logic, not the device NAPI runtime.
+
+## Assistant entries (#51873)
+
+`persona_core::entries::project` takes one manager's `{conversation, main, now, todos, sessions, interactions,
+plans, feed, views?}` snapshot. Supply `now` as RFC 3339. The core reads no clock and keeps no state. It computes
+[the shared lists](../../spec/fixtures/entries/README.md) before screen-specific filters. Each asking Agent has
+one task home. The shared lists use Apple's one-hour review deadline; `android` replaces lists when Android keeps
+a review in progress or limits pending plans to the current conversation. Web separates all supervisor reviews.
+`web_verify` marks calm checks for all three readers,
+`web_parked` separates parked rows on Android and web. A real wait without background work has null activity.
+
+`tray` counts distinct running groups with a counted member, parked groups, open reviews, verifications and new
+finished rows. It includes folded and uncounted rows. Needs you has no tray count in this contract: the screen
+also handles its own session and deferred cards. This replay does not replace the manager's published tray or
+`counts_view`. The 52 full snapshots and 10 grouping cases use one native [ordered manifest](tests/entries_manifest.json).
+The manifest contains only names. Every reader uses the original fixture inputs and expectations; the 10 extra
+cases pin `tray` only. `tray/views.json` contains wire samples, not projection inputs.
+
+The C ABI returns an owned buffer (empty on failure). JNI `NativeBridge.projectEntries` returns an empty string
+on failure. `release-android` excludes both exports. HarmonyOS registers `coreProjectEntries` only when available;
+a rejected call returns an empty string, not a zero tray. No production consumer switches to this projection.
+ArkTS host tests substitute the Rust helper for the native module; they do not load NAPI or exercise a device.
+
+## Runtime session search (#51974)
+
+`persona_core::session_search::project` ranks an already authorized set of runtime rows for local search. Supply
+`{query, now, machines, pins, interactions, sessions}`. The clock and any row timestamps are RFC 3339 instants,
+including numeric offsets. The result is an array of `{machine_id, session_id, score}`. Higher scores come first,
+then newer `updated_at` (nanoseconds), then the UTF-8 order of the hub's escaped JSON identity tuple. A missing
+update can use `state_since` for the window only. Missing or duplicate identities and invalid times reject the
+snapshot. The caller owns authorization and the inventory. This is not the server's paging, archive merge or
+transcript search, and does not change `sort` or any production search consumer.
+
+Only explicit operators filter. Alternatives within a dimension are OR, different dimensions are AND. Unknown
+operators stay literal. The last recognized time window wins; `48h` and `2d` still mean an inclusive 24 hours.
+A title prefix scores 100, a title substring 80, all words in the title or location 60, and a match that also
+needs metadata or visible answer text 40. Operators alone score 30 and a blank query 1. Non-offline rows get
+five more points, as in the local palette. `is:archived` narrows the caller's rows. It does not import the
+server-only `include_archived` merge (which suppresses the bonus and discounts a separate archive hit by one).
+`model:` checks the raw model and launcher as well as the display name. Free text searches the label, not
+the routing prefix or raw identifier. The case-folded labels follow
+[the shared model display cases](../../spec/fixtures/model-names/README.md); they never select a model.
+The locked CommonMark parser reads last answers and work summaries independently; the HarmonyOS rendering
+projection remains behind `markdown`.
+
+Rust, the C11 client, `SessionSearchBindingFixtureTest` and `harmony/tests/core-host/session-search.test.mjs`
+check the same [ordered manifest](tests/session_search_manifest.json) against [the original corpus](../../spec/fixtures/session-search/cases.json).
+Each reader passes just the context and one query. All 32 expected arrays are independent of the projection.
+The same readers also replay [two Web compatibility cases](../../spec/fixtures/session-search/web-compat.json)
+without changing the server corpus. When neither a view nor a nonempty state is available, the shared legacy
+view decoder resolves pending work and errors before the search applies the non-offline bonus. A named Herdr
+tab can replace a blank title or shell prompt for title scores, while the original title remains location
+evidence. The projection ranks snapshot data, not localized placeholder text.
+`[]` is success. Invalid input returns an empty owned buffer from `persona_core_project_session_search`, an empty
+string from `NativeBridge.projectSessionSearch` and an error from `coreProjectSessionSearch`. The optional ArkTS
+hook returns an empty string on failure. The host helper substitutes for the NAPI module; no device code runs.
+Android `release-android` excludes both C and JNI search exports. The Android release build and notice task
+also disable default features, so the new `session-search` feature and its parser stay out of that variant.
+Host and debug builds enable the feature by default. Use a background thread for these synchronous calls.
 
 ## Single-group sync driver
 
@@ -155,7 +246,49 @@ callbacks**. A reply belongs to its command, not to a chat wake, `drain` or `flu
 `sync_through_runtime`, `sync_boundary`, `tests/c_abi_smoke.c`, `SyncDriverBindingTest` and `sync-driver.test.mjs`
 compare the same initial states and each full `(state, actions)` pair, with malformed-input and wrong-expectation
 controls. JSON `kind` tags remain fixture notation; bincode uses variant indices from the same Rust declarations.
-Neither device integration nor production transport is exercised by these tests.
+Neither device integration nor production transport is exercised by these binding tests.
+
+### Sync client adapters and known differences
+
+**HarmonyOS (#51872).** `EntryAbility.onCreate` registers a factory, not a running core. `ClientConnectionController`
+opens one `CoreSyncDriver` for the event subscription after credentials are available. A new pairing, credential,
+Hub or manager retires the old runtime. The configuration numbers are local handles, not identifiers. `PersonaCore`
+passes only the handle and encoded bytes to an ArkTS task-pool job for the blocking NAPI call. Commands run in order;
+adjacent broadcast updates can share their maximum sequence number, never across a hello, restart or lifecycle event.
+
+- The controller admits frames through the existing identity, compatibility and writer-epoch checks. The next upgrade
+  carries the driver's ordered, escaped stream and sequence pair only after baseline hydration. A matching resumed
+  hello replays from the last broadcast, not the hello's watermark. A private `extension_ui_stream` never advances it.
+  A parallel route challenger starts fresh and cannot retire the incumbent before confirmation. A stream name longer
+  than 512 UTF-16 code units or a hello sequence outside ArkTS's safe integer range forces a fresh baseline.
+- The driver owns retry deadlines, drop/restart grace and the delayed phase. The host returns the whole timer ticket.
+  It stops sending as soon as the socket fails, even during grace. OS path recovery supplies the existing stalled
+  signal and honors pending writes. The host closes transport on background and resumes on foreground; a voice lease
+  keeps its connection until released. Push invalidations still use the native refresh path, not a new silent-push dial.
+- Pairing, trust and compatibility failures still stop retrying. A missing factory, failed open or failed command
+  keeps or restores the original TypeScript retry (1 s doubling to 30 s, no resume query). Closing cancels timers,
+  invalidates queued replies and releases the handle. `native-sync.test.mjs` runs the production factory and codecs
+  with a structured-clone task-pool stand-in and the real `host_replay` registry. Device NAPI loading is unverified
+  here. The [device suite](../../harmony/README.md) includes a task-pool smoke test that rejects fallback.
+
+**Android (#51872).** Pass `--es debug.syncShadow on` to `DebugEntryActivity`, then recreate the connection (or
+restart the app); use `off` to disable it for new connections. The default and Release always use Kotlin alone.
+`OkHttpHubConnection` supplies only optional decision snapshots, not request or frame bodies. `ShadowSyncDriverAdapter`
+loads JNI lazily on a per-connection FIFO worker. After 128 waiting observations, it drains the accepted prefix,
+reports overflow and stops rather than claiming parity after a gap. A native failure retires only that observer.
+`PersonaCoreShadow` records fixed rule and operation names and aggregate counts, never stream names, URLs, credentials,
+identifiers, payloads or exception text. The worker advances complete Rust timer tickets in observed host time; it
+never schedules a real dial or changes a Kotlin result.
+
+| Observation | Differences the shadow reports, not exemptions |
+| --- | --- |
+| Retry and grace | Kotlin normally waits 80–100% of a doubling 1–20 s base and honors Retry-After. Rust starts a cold dial at 1 s without jitter; after a live drop it tries 300–600 ms, then ±20%. Both use fast restart jitter and 8/30 s grace, but Kotlin starts its restart window at the notice and can surface a timeout or fresh start sooner. Route failover can retry immediately. A revoked pairing stops Kotlin; Rust backs off for at least 60 s after a 401. |
+| Phase and lifecycle | Kotlin starts Connecting and has Updating, trust, compatibility and permission states. Rust initially shows Online for 1.5 s and treats the first frame as connected. Kotlin gates `client_hello` on a feature and may resend it. It retains background sockets and probes on wake; Rust suspends on background and schedules a 25 s wake deadline. Path changes can restart Kotlin even when Rust would ping. |
+| Cursor and health | Compare the accepted hello and broadcast cursor, `resumed`, actual dial resume point and post-sync cursor separately. Kotlin withholds a fresh stream until `Synced` and can roll back a delivery-overflow cursor. Rust has no delivery barrier. Kotlin supplies heartbeat timeliness and weak-network state; Rust decides stalled state but does not schedule probes. |
+
+`ShadowSyncDriverAdapterTest` exercises the real JNI worker and an OkHttp connection with a local fixture. Release JVM
+checks reject comparison classes even with the debug preference set. `release-android` omits the sync JNI and C exports
+from both packaged ABIs; the host and other platforms retain their binding. The native guard checks both libraries.
 
 ## Build and test
 
@@ -185,7 +318,9 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `tests/c_abi_smoke.c` as a separate C11 client against the checked-in header, dynamically links it to the exact release
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
-`persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_answer` and
+`persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 52 Assistant
+snapshots and 10 grouped trays, `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
+`persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete
 `{done, tail}` objects, `persona_core_project_stream_repair` (#9241) for 22 fence + 19 marker/boundary + 39
@@ -209,7 +344,7 @@ consume the C ABI; it is not a Swift importer, Apple ABI, NAPI/HAP, physical-dev
 inputs and the executable stay under the ignored `native/app-core/target/` directory.
 
 Android's `:core:rustcore` tests build a host copy of
-the library and replay the same continuity, transport, sort, Needs You, state and static-turn fixtures through the real JNI
+the library and replay the same continuity, transport, sort, Needs You, entries, session search, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -483,10 +618,11 @@ Both surfaces reject malformed inputs and deliberately wrong `end`, wrong `repai
 The separate `plain_open_fence` host projection (#9563) replays #9515's five explicit Apple assertions and 31
 source-derived controls through complete `{text}` objects and wrong-expectation checks, including malformed input and
 non-drawn preservation.
-The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAnswer`, `coreDisplayAnswer`,
+The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
+`coreProjectEntries`, `coreProjectSessionSearch`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
-generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the other nine take
+generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
 JSON documents.
 `harmony/tests/core-host/recents.test.mjs` (#9584) replays all 11 conversation and 10 setup fixture cases through the
 real `recents` host dispatcher, comparing complete expected objects and exact manifests. The fixture supplies the shown
@@ -507,19 +643,19 @@ turn fixture, overlay or turn-grouping semantics changes.
 mistake, so it is not a substitute. These host projections do not execute the NAPI functions or exercise a state codec,
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
-consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`; the other
-projections have no production consumer.
+consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
+The entries and session search hooks have no production consumers.
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs two ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs three ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
 same machine with the same CPU affinity and without other builds running. Run the Android checks **separately**:
 Gradle's `buildHostCore` also writes to Cargo's debug target directory and can replace libraries during doctests.
 
-Each row has 100 warm-ups, 1,000 timed iterations (5,152 for each stream) and a separate allocation pass over the
+Each row has 100 warm-ups, 1,000 timed iterations (5,152 for each prefix sweep) and a separate allocation pass over the
 same inputs. The test binaries wrap `System`; the counter is off while timing. Calls count allocations, zeroed
 allocations and reallocations **on the measured thread**; bytes count requested sizes, including the full new size
 on realloc, not live heap, RSS or bytes copied. Input preparation, checks and the final returned value's destruction
@@ -533,6 +669,15 @@ are outside the clock. Corpus rows time the entire loop, including dropping each
 - Stream rows visit **every Unicode scalar prefix** of prose, math, code fences and tables. They time splitting,
   repairing the entire prefix, and splitting then repairing just the tail, respectively. `answer.corpus15` projects
   all question operations. `transport` decodes a 384-item WebSocket frame, not a pre-parsed JSON value.
+- `needs_you.128+32` projects a parsed snapshot of 128 sessions and 32 cards on folded children. Terminal waits,
+  mutes, a space exception and a quiet key give 64 rows, 55 badge rows and one counted bot home.
+- `cache.window800` takes the same parsed transcript as turns through the committed watermark, dependency-aware
+  tail, persistence check and JSON assembly (ten retained items, zero extra size overhead, below the image cap).
+  The codec rows use a different 128-item snapshot with two long exchanges. `cache.crc32` builds just the header
+  over the 738,586-byte payload. Encode includes bincode and the separate header; decode verifies the contiguous
+  file and reads the bincode snapshot. They exclude filesystem IO, item parsing and worker dispatch.
+- `markdown.full` projects the complete mixed reply; `markdown.prefix` reparses each growing prefix, including
+  incomplete fences. This uses the existing HarmonyOS binding's Markdown feature, without NAPI, rendering or IO.
 - A 512-item chat receives successive full replacements of the last item, growing by 48 bytes per push in 100-push
   cycles. `continuity.apply` starts with parsed items. `patch.publish` times the real worker's diff, patch construction
   and no-op host wake synchronously. `runtime.dispatch` queues pre-encoded bytes on a real worker; `runtime.drain`
@@ -575,6 +720,71 @@ medians overlapped (347–555 vs 304–482 µs). Turn grouping borrows ordered i
 in the visible prefix. Viewed images also skip a JSON round trip. Repair and end classification share one scan of
 the original prefix. Publication keeps the shared item prefix; drain borrows pending operations until encoding
 succeeds. Bincode already allocated once, so no speculative sizing or codec change was needed.
+
+### Paired host results after adding storage and Markdown (#52063)
+
+Both builds include session search (#52031). A is `086033745b` (only the extended harness on `e2bba3a321`);
+B is `117dad9967` with the same harness, lockfile and features. This Linux x86_64 host (Xeon Platinum 8457C,
+Rust 1.98.0, release, fat LTO, one codegen unit) differs from the first host. Compare within a table only.
+
+After the initial baseline, the prebuilt binaries ran serially on the same two logical CPUs (14 and 56 on separate
+cores) in order **A/B, B/A, A/B**, with no concurrent build or profiler in the experiment. To reproduce with two
+prepared trees, warm each build with the script above, then run
+`PERSONA_BENCH_RAW=1 taskset -c 14,56 native/app-core/scripts/bench-hotpaths.sh` in that order, substituting a fixed
+pair available on the host. Pool each case's raw nanoseconds across the three runs per build (3,000 or 15,456
+observations). Use rank `ceil(n * p / 100)` for percentile `p`, not the mean of three percentiles. Allocation columns
+average the three separate count passes. No samples were removed.
+
+Values are **A → B** per iteration. Positive p50 reductions mean faster. `task_index` shares timestamp formatting;
+all rows below it are unchanged controls, not claimed improvements.
+
+| Case | Mean (µs) | p50 (µs) | p99 (µs) | Alloc calls | Requested bytes | p50 reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cache.crc32.738586B` | 1,934.719 → 483.115 | 1,924.282 → 483.253 | 1,993.204 → 502.328 | 0 → 0 | 0 → 0 | +74.9% |
+| `cache.encode128` | 1,987.746 → 521.242 | 2,000.231 → 519.570 | 2,076.772 → 549.776 | 1 → 1 | 738,586 → 738,586 | +74.0% |
+| `cache.decode128` | 2,101.421 → 626.758 | 2,109.131 → 621.515 | 2,229.427 → 708.906 | 2 → 2 | 738,558 → 738,558 | +70.5% |
+| `cache.window800` | 262.633 → 214.774 | 220.764 → 183.211 | 426.342 → 343.553 | 1,294 → 14 | 33,779 → 22,579 | +17.0% |
+| `transport.123524B` | 240.726 → 210.760 | 239.032 → 199.109 | 294.175 → 378.334 | 1,556 → 1,547 | 466,229 → 326,476 | +16.7% |
+| `turns.full800` | 619.903 → 367.831 | 612.777 → 359.164 | 857.051 → 580.654 | 13,304 → 5,776 | 1,139,218 → 562,074 | +41.4% |
+| `turns.append` | 603.122 → 356.130 | 593.984 → 340.185 | 950.732 → 625.902 | 12,503.50 → 5,429.80 | 1,090,348.30 → 530,324.50 | +42.7% |
+| `viewed_images` | 636.680 → 191.098 | 622.676 → 187.577 | 1,001.955 → 279.564 | 14,428 → 3,229 | 1,474,314 → 492,623 | +69.9% |
+| `needs_you.128+32` | 36.598 → 19.219 | 30.920 → 19.004 | 60.964 → 28.209 | 382 → 267 | 47,168 → 46,553 | +38.5% |
+| `stream.split` | 6.834 → 5.786 | 6.758 → 5.604 | 13.667 → 13.485 | 76.61 → 69.77 | 16,532.64 → 6,498.23 | +17.1% |
+| `stream.split+tail` | 7.517 → 6.469 | 7.430 → 6.415 | 14.900 → 15.209 | 83.85 → 77 | 16,909.49 → 6,875.08 | +13.7% |
+| `markdown.full` | 245.682 → 229.656 | 239.016 → 221.973 | 366.047 → 388.825 | 3,463 → 3,015 | 619,405 → 606,285 | +7.1% |
+| `markdown.prefix` | 121.452 → 113.484 | 124.846 → 118.483 | 239.797 → 215.280 | 1,743.88 → 1,520.68 | 281,735.32 → 275,219.98 | +5.1% |
+| `task_index` | 55.208 → 57.393 | 54.434 → 54.971 | 68.805 → 96.173 | 1,081 → 1,081 | 59,314 → 59,314 | -1.0% |
+| `sort.corpus67` | 195.746 → 201.986 | 185.974 → 187.687 | 346.773 → 364.590 | 3,900 → 3,900 | 405,017 → 405,017 | -0.9% |
+| `sort.search400` | 480.226 → 465.870 | 466.286 → 454.888 | 783.898 → 738.525 | 7,742 → 7,742 | 663,174 → 663,174 | +2.4% |
+| `ffi.sort400` | 924.006 → 910.725 | 902.466 → 895.917 | 1,447.824 → 1,462.130 | 12,569 → 12,569 | 2,324,900 → 2,324,900 | +0.7% |
+| `stream.repair` | 7.836 → 7.456 | 6.689 → 6.722 | 27.263 → 20.315 | 13.37 → 13.37 | 24,955.30 → 24,955.30 | -0.5% |
+| `answer.corpus15` | 5.508 → 4.359 | 4.413 → 4.273 | 8.378 → 7.099 | 196 → 196 | 23,218 → 23,218 | +3.2% |
+| `continuity.apply` | 36.337 → 32.447 | 31.459 → 31.432 | 58.019 → 51.205 | 8 → 8 | 17,886 → 17,886 | +0.1% |
+| `patch.encode512` | 6.014 → 6.059 | 5.907 → 5.820 | 8.039 → 8.126 | 1 → 1 | 54,489 → 54,489 | +1.5% |
+| `patch.publish` | 0.768 → 0.867 | 0.766 → 0.792 | 1.044 → 1.510 | 7 → 7 | 3,478 → 3,478 | -3.4% |
+| `runtime.dispatch` | 1.714 → 1.865 | 1.411 → 1.748 | 3.030 → 3.281 | 1.03 → 1.03 | 2,583 → 2,583 | -23.9% |
+| `runtime.drain` | 1.832 → 2.023 | 1.774 → 1.985 | 4.015 → 3.736 | 1 → 1 | 2,553 → 2,553 | -11.9% |
+| `runtime.drain512` | 44.067 → 47.255 | 44.731 → 49.111 | 75.704 → 75.227 | 1 → 1 | 54,489 → 54,489 | -9.8% |
+
+The cache already used a compile-time byte table. Eight slices add 7 KiB of read-only tables and no heap requests.
+The header and payload stay separate. The window saves 1,280 requests by checking borrowed context prefixes rather
+than formatting tags. Frame validation borrows the raw array and checks its shape after the JSON reader has consumed
+it in the original document. That removes the array copy and a list of raw references. Each decoded item still owns
+its ID, kind, role and raw bytes: 1,536 requests for those fields alone. No change to error precedence or routing.
+
+Turn lists borrow rows, take timestamps before removing the final answer, and move arrays into the output. Viewed
+images stop visiting turns after the first tool group, without materializing the transcript JSON. The list indexes
+are lookup-only: stable input order and sorts still determine badge rows. Stream cuts use original byte offsets;
+plain Markdown cells avoid gap buffers and unquoted blocks avoid temporary line lists.
+
+**Regressions and limits.** All 13 targeted rows improved at p50 in all three pairs. No row requested more bytes
+or allocations. Pooled p99 **increased** for transport (+28.6%), split plus tail (+2.1%) and full Markdown (+6.2%).
+Transport p99 by pair was 308.958 → 222.069, 277.193 → 383.474 and 263.325 → 309.330 µs. Keep the 139,753-byte
+saving per frame and the consistent median gains, but do not claim a tail improvement. `task_index` rose 4.0% at the
+mean, 1.0% at p50 and 39.8% at p99 with unchanged allocations. The shared host also showed increases in unchanged
+controls: sort corpus, publication and dispatch (all three timings), FFI sort (p99), repair (p50), patch encoding
+(mean and p99), drain and drain512 (mean and p50). Control p50 drift ranged from 3.2% faster to 23.9% slower;
+these runs do not isolate the cause of the tail changes or establish device latency.
 
 ## Host-only boundary diagnostics
 

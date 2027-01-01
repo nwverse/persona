@@ -191,6 +191,7 @@ func TestReceiverAway(t *testing.T) {
 
 func TestNoteUnreadable(t *testing.T) {
 	const most = 10 * time.Minute
+	const answerTool = "ask_answer"
 	type message = db.RelayMessage[struct{}, struct{}]
 	now := time.Date(2026, 12, 29, 1, 2, 3, 0, time.UTC)
 	over := now.Add(-most - time.Second)
@@ -209,11 +210,15 @@ func TestNoteUnreadable(t *testing.T) {
 		{"another message", message{From: "conv_main", TriedAt: over, ReadFailures: 3}, there, false},
 		{"offline", message{From: "approval-1", TriedAt: over, ReadFailures: 3}, proto.Session{Status: proto.StatusOffline}, false},
 		{"starting", message{From: "approval-1", TriedAt: over, ReadFailures: 3}, proto.Session{Status: proto.StatusIdle, Starting: true}, false},
+		{"owner card answer", message{From: "conv_main", Owner: true, Tool: answerTool, TriedAt: over, ReadFailures: 3}, there, true},
+		{"owner message of another tool", message{From: "conv_main", Owner: true, Tool: "conversation_send", TriedAt: over, ReadFailures: 3}, there, false},
+		{"owner answer with approval marker stays on the approval path", message{From: "conv_main", Owner: true, Tool: answerTool, Continuation: true, TriedAt: over, ReadFailures: 3}, there, false},
+		{"owner answer not long enough", message{From: "conv_main", Owner: true, Tool: answerTool, TriedAt: now.Add(-most), ReadFailures: 3}, there, false},
 	} {
-		if got := NoteUnreadable(&tc.m, "approval-", tc.c, 3, now, most); got != tc.want || tc.m.UnreadableTold != tc.want {
+		if got := NoteUnreadable(&tc.m, "approval-", answerTool, tc.c, 3, now, most); got != tc.want || tc.m.UnreadableTold != tc.want {
 			t.Errorf("%s: %v, noted %v, want %v", tc.name, got, tc.m.UnreadableTold, tc.want)
 		}
-		if NoteUnreadable(&tc.m, "approval-", tc.c, 3, now, most) {
+		if NoteUnreadable(&tc.m, "approval-", answerTool, tc.c, 3, now, most) {
 			t.Errorf("%s: told a second time", tc.name)
 		}
 		if ClearRelayAttempt(&tc.m); tc.m.UnreadableTold {
@@ -222,12 +227,20 @@ func TestNoteUnreadable(t *testing.T) {
 	}
 	for from, want := range map[string]int{"approval-1": 1, "conv_main": 3} {
 		m := message{From: from, ReadFailures: 3}
-		if NobodyToRead(&m, "approval-", rpc.ErrClosed); m.ReadFailures != want {
+		if NobodyToRead(&m, "approval-", answerTool, rpc.ErrClosed); m.ReadFailures != want {
 			t.Errorf("%s: %d failures after the connection dropped, want %d", from, m.ReadFailures, want)
 		}
 		m.ReadFailures = 3
-		if NobodyToRead(&m, "approval-", errors.New("not loaded yet")); m.ReadFailures != 3 {
+		if NobodyToRead(&m, "approval-", answerTool, errors.New("not loaded yet")); m.ReadFailures != 3 {
 			t.Errorf("%s: a read that failed there is not counted", from)
 		}
+	}
+	ownerAnswer := message{From: "conv_main", Owner: true, Tool: answerTool, ReadFailures: 3}
+	if NobodyToRead(&ownerAnswer, "approval-", answerTool, rpc.ErrClosed); ownerAnswer.ReadFailures != 1 {
+		t.Errorf("owner answer: %d failures after the connection dropped, want 1", ownerAnswer.ReadFailures)
+	}
+	ownerOther := message{From: "conv_main", Owner: true, Tool: "conversation_send", ReadFailures: 3}
+	if NobodyToRead(&ownerOther, "approval-", answerTool, rpc.ErrClosed); ownerOther.ReadFailures != 3 {
+		t.Errorf("owner message of another tool: %d failures, want 3", ownerOther.ReadFailures)
 	}
 }

@@ -360,10 +360,10 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				if status != c.want || got.Quiet && got.Summary != "CI on main passed" {
 					t.Fatalf("recorded %s (%+v), want %s", status, got, c.want)
 				}
-				if len(s.relays.st.Later["previous"]) != 0 {
+				if len(laterFor(s, "previous")) != 0 {
 					t.Fatal("a closed task received the failure in addition to the main conversation")
 				}
-				if kept := s.relays.st.Later["main-1"]; len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
+				if kept := laterFor(s, "main-1"); len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
 					t.Fatalf("the main conversation kept %+v, want %d", kept, c.kept)
 				}
 			})

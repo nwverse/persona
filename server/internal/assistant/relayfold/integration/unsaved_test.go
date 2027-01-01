@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,6 +260,165 @@ func TestAnswerNeverSavedAsksAgain(t *testing.T) {
 	if n := r.node.arrived("side", "MSG-C"); n != 1 || p.asksOwner(todo) {
 		t.Fatalf("the answer arrived %d time(s), want 1; the question still asks: %v", n, p.asksOwner(todo))
 	}
+}
+
+// sendConversationSend performs the same real conversation_send tool call as the sender agent, returning the tool
+// result and whether it was an error.
+func sendConversationSend(t *testing.T, r *rig) (failed bool, text string) {
+	t.Helper()
+	args, _ := json.Marshal(map[string]string{"id": "side", "text": mark})
+	res := r.p.svc.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "conv_main",
+		Name: "conversation_send", Arguments: args})
+	if len(res.Content) > 0 {
+		text = res.Content[0].Text
+	}
+	return res.IsError, text
+}
+
+// TestConversationSendRetryAfterSaveReplyLost covers a tool send whose queue write answer is uncertain. When the message
+// can be read back from the queue under its own delivery id, the caller gets the original queued answer and must not
+// send it again; a refused write, a failed read or a replaced candidate keeps the failure and the caller's one retry.
+func TestConversationSendRetryAfterSaveReplyLost(t *testing.T) {
+	for _, how := range []string{saveRefused, saveUnheard} {
+		for _, stopped := range []bool{false, true} {
+			name := how + "/manager lives"
+			if stopped {
+				name = how + "/manager stopped"
+			}
+			t.Run(name, func(t *testing.T) {
+				layouts(t, func(t *testing.T) {
+					r := newRig(t)
+					k := conversationMessage
+					open := atomic.Bool{}
+					open.Store(true)
+					hits := atomic.Int64{}
+					base := r.failSave(k, how, queues)
+					r.hook = func(key string, value any) string {
+						if !open.Load() {
+							return ""
+						}
+						hits.Add(1)
+						return base(key, value)
+					}
+					r.begin(k)
+
+					firstFailed, firstText := sendConversationSend(t, r)
+					if hits.Load() == 0 {
+						t.Fatalf("the failing save hook never ran: %s", firstText)
+					}
+					queuedAfterFirst := len(r.queued(k.to))
+					open.Store(false)
+					if stopped {
+						r.quiet()
+						r.p.kill()
+						r.launch(k, r.start)
+					}
+
+					calls := int64(1)
+					if firstFailed {
+						secondFailed, secondText := sendConversationSend(t, r)
+						calls++
+						if secondFailed {
+							t.Fatalf("the one real retry also failed: %s", secondText)
+						}
+					}
+					r.quiet()
+					queuedBeforeIdle := len(r.queued(k.to))
+
+					if how == saveRefused {
+						if !firstFailed {
+							t.Fatalf("a refused write must fail the tool call: %s", firstText)
+						}
+						if queuedAfterFirst != 0 {
+							t.Fatalf("refused write left %d queued, want 0", queuedAfterFirst)
+						}
+						if calls != 2 {
+							t.Fatalf("refused write: %d tool calls, want 2", calls)
+						}
+					} else {
+						if firstFailed {
+							t.Fatalf("a committed-but-unanswered write must be confirmed from the queue: %s", firstText)
+						}
+						if queuedAfterFirst != 1 {
+							t.Fatalf("lost-receipt write left %d queued, want 1", queuedAfterFirst)
+						}
+						if calls != 1 {
+							t.Fatalf("confirmed write: %d tool calls, want 1 (the caller must not retry)", calls)
+						}
+					}
+					if queuedBeforeIdle != 1 {
+						t.Fatalf("before the receiver goes idle %d queued, want 1", queuedBeforeIdle)
+					}
+
+					r.node.status(k.to, "idle")
+					r.recover(k.to, 5*time.Minute)
+					if arrived := r.node.arrived(k.to, mark); arrived != 1 {
+						t.Fatalf("message arrived %d time(s), want exactly 1", arrived)
+					}
+					if left := len(r.queued(k.to)); left != 0 {
+						t.Fatalf("%d messages still queued after recovery", left)
+					}
+				})
+			})
+		}
+	}
+
+	t.Run("two independent successful sends stay two", func(t *testing.T) {
+		layouts(t, func(t *testing.T) {
+			r := newRig(t)
+			k := conversationMessage
+			r.begin(k)
+			for range 2 {
+				failed, text := sendConversationSend(t, r)
+				if failed {
+					t.Fatalf("independent send failed: %s", text)
+				}
+			}
+			if left := len(r.queued(k.to)); left != 2 {
+				t.Fatalf("two independent sends queued %d, want 2", left)
+			}
+			r.node.status(k.to, "idle")
+			r.recover(k.to, 5*time.Minute)
+			if arrived := r.node.arrived(k.to, mark); arrived != 2 {
+				t.Fatalf("independent messages arrived %d time(s), want 2", arrived)
+			}
+		})
+	})
+
+	t.Run("reload failure keeps the uncertain result", func(t *testing.T) {
+		layouts(t, func(t *testing.T) {
+			r := newRig(t)
+			k := conversationMessage
+			base := r.failSave(k, saveUnheard, queues)
+			saveOpen := atomic.Bool{}
+			saveOpen.Store(true)
+			r.hook = func(key string, value any) string {
+				how := base(key, value)
+				if how == "" || !saveOpen.Swap(false) {
+					return ""
+				}
+				r.p.readFault.Store(true)
+				return how
+			}
+			r.begin(k)
+			failed, text := sendConversationSend(t, r)
+			if !failed {
+				t.Fatalf("a failed confirmation read must not turn the write into success: %s", text)
+			}
+			if left := len(r.queued(k.to)); left != 1 {
+				t.Fatalf("the committed message must remain saved, got %d", left)
+			}
+			r.p.readFault.Store(false)
+			r.node.status(k.to, "idle")
+			r.recover(k.to, 5*time.Minute)
+			if arrived := r.node.arrived(k.to, mark); arrived != 1 {
+				t.Fatalf("the one committed message arrived %d time(s), want 1", arrived)
+			}
+			if left := len(r.queued(k.to)); left != 0 {
+				t.Fatalf("%d messages still queued after recovery", left)
+			}
+		})
+	})
 }
 
 // asksOwner says whether to-do id asks the owner in the list the apps read.

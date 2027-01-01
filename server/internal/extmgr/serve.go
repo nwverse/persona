@@ -31,7 +31,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/invokehttp"
-	"github.com/nwverse/persona/server/internal/extmgr/skydive"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/spacetools"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -39,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
@@ -264,6 +264,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.notificationCategoryRoutes(api)
 	h.speechSetupRoutes(api)
 	h.textLookupRoutes(api)
+	h.peopleLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
@@ -273,7 +274,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.mapTileRoutes(api)
 	h.larkDocsRoutes(api)        // a Feishu document for the native reader, through lark-cli (lark_docs.go)
 	h.aggregateCursorRoutes(api) // read-only, off unless assistant.aggregate_cursor is on
-	skydive.RegisterRoutes(api, h.skydive())
+	controlplane.RegisterRoutes(api, h.skydive())
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	api.HandleFunc("POST /api/v1/telemetry/web", h.postWebTelemetry) // the web app's own timings (web_telemetry.go)
 	// the apps' Sentry SDK envelopes, forwarded to the operator's backend (sdk_envelope.go)

@@ -356,7 +356,7 @@ func tryReuseInboxChatSession(
 			sess, found, reachable := s.inboxAgentSession(ctx, m, sid)
 			v := s.settings(ctx)
 			origin, _ := s.origins().Of(ctx, sid)
-			if unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || s.isLeader(ctx, sid); !inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, conversationhistory.OriginInbox, v.Main, v.BackgroundSupervisor, s.queuedFor(sid), origin.Noted(), origin.Is(conversationhistory.OriginInbox)) {
+			if unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || s.isLeader(ctx, sid); !inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, conversationhistory.OriginInbox, v.Main, v.BackgroundSupervisor, s.relays.QueueCount(sid), origin.Noted(), origin.Is(conversationhistory.OriginInbox)) {
 				return false
 			}
 			compat, err := s.models().InboxSessionEngineCompatible(ctx, m, sess)
@@ -648,7 +648,7 @@ func (s *Service) inboxAgentTurnSettled(ctx context.Context, machine, sid string
 // for the user (blocked, needs_you or a pending interaction). A failure is a stop even with queued or background work.
 func (s *Service) inboxAgentStopState(sess proto.Session) (settled, failed bool, detail string) {
 	turnError, _ := models.LatestTurnError(sess)
-	return inboxreconcile.AgentStopState(sess, turnError, s.queuedFor(sess.SessionID), todoruntime.BackgroundRunning(sess))
+	return inboxreconcile.AgentStopState(sess, turnError, s.relays.QueueCount(sess.SessionID), todoruntime.BackgroundRunning(sess))
 }
 
 // recordInboxAgentStops records sess's current stop once on every open item that links it. Each item has its own

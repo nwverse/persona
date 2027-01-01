@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -883,10 +884,10 @@ func waitRuns(t *testing.T, s *Service, n int) []schedule.ScheduleRun {
 	}
 }
 
-func pendingFor(s *Service, todo string) []superviseSignal {
+func pendingFor(s *Service, todo string) []supervisequeue.Signal {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	var out []superviseSignal
+	var out []supervisequeue.Signal
 	for _, g := range s.supervise.pending {
 		if g.Todo == todo {
 			out = append(out, g)

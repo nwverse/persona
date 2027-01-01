@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -474,35 +473,3 @@ func buildCachedWebShell(cacheKey, managerID string, bundle extwire.WebShellBund
 
 // writeMergedWebShells merges GET /api/v1/extensions/-/web-shells across managers in default-first order
 // and deduplicates by canonical shell "key" so every listed entry matches the exact manager that findWebShell serves.
-func writeMergedWebShells(w http.ResponseWriter, answers []listAnswer) {
-	seen := map[string]bool{}
-	merged := []extwire.WebShellView{}
-	anyOK := false
-	for _, a := range answers {
-		if !a.ok() {
-			continue
-		}
-		var doc extwire.WebShellsResponse
-		if err := json.Unmarshal(a.body, &doc); err != nil {
-			continue
-		}
-		anyOK = true
-		for _, item := range doc.WebShells {
-			key := item.Key
-			if key == "" {
-				key = extension.WebShellKey(item.Extension, string(item.ID))
-			}
-			if key == "" || seen[key] {
-				continue
-			}
-			seen[key] = true
-			item.Manager = a.id
-			merged = append(merged, item)
-		}
-	}
-	if !anyOK {
-		writeMerged(w, "web_shells", answers)
-		return
-	}
-	writeJSON(w, extwire.WebShellsResponse{WebShells: merged})
-}

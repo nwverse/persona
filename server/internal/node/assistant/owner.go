@@ -21,12 +21,12 @@ const SpareMaxAge = 10 * time.Minute
 // Owner has the assistant processes of one connection: the conversations' index, the provisional keys a process has
 // before its thread is named, the warm spare, and what it knows of their models (Holds). The zero Owner has none.
 //
-// Whoever changes the tables holds the Node's mutex too, so a caller that has it sees them stand still between a check
-// and what it does next. Reading does without that mutex. mu covers one look or one change, with what a process says of
-// itself (Process.mu) when the answer puts it beside a name from the tables. Atomic removals hold it across
-// Process.mu, CodexConn.mu and the idle-commit callback; that callback does no I/O or wait. No other call or wait
-// is made under it.
+// mu serializes a lookup or change together with the process state that
+// authorizes it. The session life queue serializes replacement and retirement.
+// The idle-commit callback only edits the in-memory record.
 type Owner struct {
+	profileSeedMu sync.Mutex // serializes first starts without holding the process index lock
+
 	mu        sync.Mutex
 	bySession map[string]*Process
 	byKey     map[string]*Process
@@ -35,6 +35,8 @@ type Owner struct {
 	marks     map[string]*proto.ModelRecovery  // nil for a mark that was ended; no entry: only the record can say
 	recording sync.Mutex                       // RecordMark; taken before mu
 	last      map[string]weak.Pointer[Process] // the process that had each conversation last, also after it left
+
+	roundForks map[string]string // native supervision branch to logical conversation
 }
 
 // Register has p found by conversation id and by its provisional key; "" leaves that name out.
@@ -99,8 +101,7 @@ func (o *Owner) passLast(last map[string]weak.Pointer[Process]) map[string]weak.
 }
 
 // StaysAfterRewind keeps p as conversation id's process when it did not end in time for a rewind. It does not when
-// another one has the conversation, or when p's Wait returned meanwhile: its exit looked for it here already. The caller
-// holds the Node's mutex, which an exit takes to look.
+// another one has the conversation, or when p's Wait returned meanwhile. Exit removal and this identity check use mu.
 func (o *Owner) StaysAfterRewind(id string, p *Process) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

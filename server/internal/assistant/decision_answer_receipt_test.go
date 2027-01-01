@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -359,7 +360,7 @@ func recordedHandback(t *testing.T, database *db.DB, st Store, stop proto.StopCa
 			return s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Note: "Another decision"})
 		},
 		Pending: func() bool {
-			return slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff })
+			return slices.ContainsFunc(pendingFor(s, todo.ID), func(g supervisequeue.Signal) bool { return g.Handoff })
 		},
 		Restart: func(on ...Store) {
 			agentAtWork(f, todo)
@@ -449,7 +450,7 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 				drainQueuedDigest(t, s, f)
 				var out []string
 				for _, send := range assistantSendsTo(f, "conv1") {
-					if text, _ := send["text"].(string); strings.Contains(text, "signal="+sigIdle) {
+					if text, _ := send["text"].(string); strings.Contains(text, "signal="+supervisequeue.SigIdle) {
 						out = append(out, text)
 					}
 				}

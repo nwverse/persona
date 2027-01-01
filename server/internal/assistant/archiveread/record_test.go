@@ -305,6 +305,20 @@ func TestTheArchiveSaysWhatIsFromOrca(t *testing.T) {
 	}
 }
 
+// A record names the app that its session ran in, or not. One from Orca may not either: an earlier version wrote it again from a row that was
+// listed from the transcript.
+func TestWhatNamesNoApp(t *testing.T) {
+	for kind, want := range map[string]bool{"": true, "codex_history": true, proto.SourceClaudeTerminal: true, proto.SourceRuntime: false, proto.SourceClaudeDesktop: false} {
+		rec := Record{Session: KeepSession(proto.Session{MachineID: "mac", SessionID: "chat", SourceKind: kind})}
+		if got := rec.NamesNoApp(); got != want {
+			t.Errorf("%q: %t", kind, got)
+		}
+		if rec.Orca = true; rec.NamesNoApp() {
+			t.Errorf("%q, kept from Orca", kind)
+		}
+	}
+}
+
 // Whose chat it is is kept with a session. That its bot is blocked, or that it is the bot's open Home Chat, is said by the list of now alone: a
 // record that said it would keep the chat back after the rule is lifted.
 func TestARecordDoesNotKeepThatTheBotIsBlocked(t *testing.T) {
@@ -374,14 +388,17 @@ func TestARestoreByAnEarlierIdKeepsWhereTheChatCameFrom(t *testing.T) {
 	records := map[string]Record{old: {Session: KeepSession(was), Archived: true, ChangedAt: at}}
 	now := proto.Session{MachineID: "mac", SessionID: "now", UpdatedAt: at.Add(time.Hour)}
 	now.SetAliases([]string{"earlier"})
-	other, desktop, stranger := now, now, now
+	other, desktop, stranger, codex, live, app, elsewhere := now, now, now, now, now, now, now
 	other.SourceKind, other.SourceInstanceID = proto.SourceRuntime, "another"
 	desktop.AgentSurface = "desktop"
+	codex.SourceKind, live.SourceKind, app.SourceKind = "codex_history", "codex_app_server", proto.SourceClaudeDesktop
+	elsewhere.MachineID = "win"
 	stranger.SetAliases([]string{"unheard of"})
 	for what, tc := range map[string]struct {
 		row        proto.Session
 		orca, both bool
-	}{"listed from its transcript": {now, true, true}, "another tool's": {other, false, false}, "the desktop app's": {desktop, false, false}} {
+	}{"listed from its transcript": {now, true, true}, "another tool's": {other, false, false}, "the desktop app's": {desktop, false, false},
+		"from its Codex rollout": {codex, true, true}, "from Codex's daemon": {live, true, true}, "of a kind that is the desktop app's": {app, false, false}} {
 		next, _ := PlanRestores("mac", []proto.Session{tc.row}, records, map[string]bool{}, 1, func() time.Time { return at.Add(time.Hour) })
 		rec, ok := next[RuntimeListID("mac", "now")]
 		if !ok || rec.Archived || rec.OfOrca() != tc.orca || rec.OfBot() != tc.both || rec.Session.SessionID != "now" {
@@ -398,5 +415,13 @@ func TestARestoreByAnEarlierIdKeepsWhereTheChatCameFrom(t *testing.T) {
 	plain := Record{Session: KeepSession(Snapshot(stranger))}
 	if plain = plain.Continues("mac", stranger, records); plain.OfOrca() || plain.OfBot() {
 		t.Errorf("a session that no record names: %+v", plain)
+	}
+	if there := (Record{Session: KeepSession(Snapshot(elsewhere))}).Continues("win", elsewhere, records); there.OfOrca() || there.OfBot() {
+		t.Errorf("the same earlier id on another computer: %+v", there)
+	}
+	ordinary := records[old]
+	ordinary.Session = KeepSession(proto.Session{MachineID: "mac", SessionID: "earlier", SourceKind: "codex_history", UpdatedAt: at})
+	if still := (Record{Session: KeepSession(Snapshot(codex))}).Continues("mac", codex, map[string]Record{old: ordinary}); still.OfOrca() || still.OfBot() {
+		t.Errorf("an ordinary conversation: %+v", still)
 	}
 }

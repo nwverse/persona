@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -65,6 +66,55 @@ def reported(id, manifest, sdk, tmp):
     return answers
 
 
+def _reply_reverse_request(proc, frame):
+    req_id = frame.get("id")
+    if req_id is None:
+        return
+    if frame.get("method") == "connector.secrets.load":
+        response = {"id": req_id, "result": {"data": ""}}
+    else:
+        response = {"id": req_id, "error": {"code": "unknown_method", "message": "not available during handshake check"}}
+    try:
+        os.write(proc.stdin.fileno(), json.dumps(response, separators=(",", ":")).encode() + b"\n")
+    except OSError:
+        pass
+
+
+def _read_initialize_reply(proc, name, platform, timeout=30):
+    fd = proc.stdout.fileno()
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while True:
+        while b"\n" in buf:
+            line, _, rest = buf.partition(b"\n")
+            buf = bytearray(rest)
+            if not line.strip():
+                continue
+            frame = catalog.loads(line)
+            if not isinstance(frame, dict):
+                raise ValueError(f"{name} {platform}: invalid initialize frame")
+            # Ignore concurrent extension events ({"event": ...}) and reverse RPC requests
+            # ({"id": ..., "method": ...}) while awaiting our initialize reply.
+            if "method" in frame or "event" in frame:
+                if "method" in frame:
+                    _reply_reverse_request(proc, frame)
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"{name} {platform}: initialize timed out")
+                continue
+            return frame
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise ValueError(f"{name} {platform}: initialize timed out")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            if buf.strip():
+                frame = catalog.loads(bytes(buf))
+                if isinstance(frame, dict) and "method" not in frame and "event" not in frame:
+                    return frame
+            raise ValueError(f"{name} {platform}: exited before answering initialize")
+        buf.extend(chunk)
+
+
 def check_handshake(data, manifest, platform, build):
     runtime = manifest.get("runtime") or {}
     command = runtime.get("command")
@@ -82,18 +132,38 @@ def check_handshake(data, manifest, platform, build):
         env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "TMPDIR": str(tmp),
                "PERSONA_EXTENSION_ID": name, "PERSONA_EXTENSION_DIR": str(root),
                "PERSONA_EXTENSION_DATA": str(tmp), "PERSONA_EXTENSION_SOCKET": str(tmp / "s")}
+        if name == "recording":
+            # Recording fails closed in Init unless the host grants its three local bridge envs.
+            bridge_sock = str(tmp / "bridge.sock")
+            env.update({
+                "PERSONA_SESSION_BRIDGE_SOCKET": bridge_sock,
+                "PERSONA_SESSION_BRIDGE_TOKEN": "handshake-check",
+                "PERSONA_AUDIO_BRIDGE_SOCKET": bridge_sock,
+                "PERSONA_AUDIO_BRIDGE_TOKEN": "handshake-check",
+                "PERSONA_TRANSCRIPTION_BRIDGE_SOCKET": bridge_sock,
+                "PERSONA_TRANSCRIPTION_BRIDGE_TOKEN": "handshake-check",
+            })
         info = {"id": name, "version": version, "dir": str(root), "data_dir": str(tmp)}
-        params = {"protocol": 1, "hub": {"build": build, "timezone": "UTC"}, "config": {},
+        config = {}
+        params = {"protocol": 1, "hub": {"build": build, "timezone": "UTC"}, "config": config,
                   "extension": info, "plugin": info}
+        node_machines = (manifest.get("node") or {}).get("machines")
+        if isinstance(node_machines, str) and node_machines:
+            config[node_machines] = ["handshake-machine"]
+            active = {
+                point: [item["id"] for item in items if isinstance(item, dict) and item.get("id")]
+                for point, items in (manifest.get("contributes") or {}).items()
+                if isinstance(items, list)
+            }
+            if active:
+                params["active"] = active
         request = {"id": "version", "method": "initialize", "params": params}
         with subprocess.Popen([root / command, *runtime.get("args", [])], cwd=root, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 proc.stdin.write(json.dumps(request).encode() + b"\n")
                 proc.stdin.flush()
-                if not select.select([proc.stdout], [], [], 30)[0]:
-                    raise ValueError(f"{name} {platform}: initialize timed out")
-                reply = catalog.loads(proc.stdout.readline())
+                reply = _read_initialize_reply(proc, name, platform)
             finally:
                 proc.kill()
         result = reply.get("result") or {}

@@ -174,7 +174,32 @@ class FixtureBackend:
         return "c_me"
 
     def search(self, query):
-        return [{"type": "user", "id": "u_a", "title": "示例联系人"}]
+        people = [
+            {
+                "type": "user",
+                "id": "u_a",
+                "title": "示例联系人",
+                "handle": "example_contact",
+                "email": "example_contact@example.com",
+                "department": "产品研发",
+                "description": "负责核心协作体验",
+            },
+            {
+                "type": "user",
+                "id": "u_b",
+                "title": "示例同事",
+                "handle": "example_peer",
+                "email": "example_peer@example.com",
+                "department": "平台工程",
+            },
+        ]
+        q = (query or "").strip().lower()
+        if not q:
+            return people
+        return [
+            p for p in people
+            if q in p["id"].lower() or q in p["title"].lower() or q in p["handle"].lower() or q in p["email"].lower()
+        ]
 
     def search_messages(self, query="", *, chat="", sender="", at_user="", since=0, until=0,
                         cursor="", limit=20, all_history=False):

@@ -104,11 +104,11 @@ func NewReceiptFixture(t *testing.T, st *db.DB, host Host, rows map[Ref]proto.Se
 		t.Fatal(err)
 	}
 	f.task = task
-	if started := f.process(t, f.cfg); started.State != a2aWorking || started.Events[0].Delivery != a2aDelivered {
+	if started := f.process(t, f.cfg); started.State != Working || started.Events[0].Delivery != a2aDelivered {
 		t.Fatalf("request did not reach child: %+v", started)
 	}
 	f.task, err = f.A2AMutate(t.Context(), st, f.cfg, a2aSessionCaller(child), task.ID, func(task *Task) (bool, error) {
-		return Report(task, child, "done", a2aComplete, "Finished.")
+		return Report(task, child, "done", Complete, "Finished.")
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,7 @@ func (f *ReceiptFixture) CheckRefused(t *testing.T, aged bool) {
 		if err := f.A2ASave(t.Context(), f.st, task); err != nil {
 			t.Fatal(err)
 		}
-		if task = f.process(t, refused); task.Events[i].Delivery != a2aExpired || task.State != a2aComplete {
+		if task = f.process(t, refused); task.Events[i].Delivery != a2aExpired || task.State != Complete {
 			t.Fatalf("aged receipt for a refused sender stayed active: %+v", task)
 		}
 		return

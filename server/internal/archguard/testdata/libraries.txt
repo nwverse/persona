@@ -8,6 +8,7 @@ internal/assistant/supervisepure
 internal/botcard
 internal/botcard/diagramimage
 internal/botcard/overviewcard
+internal/browsercookies
 internal/browsersite
 internal/capturetext
 internal/channel
@@ -55,6 +56,7 @@ internal/lcuconfirm
 internal/mcpwait
 internal/node/machineops/displays
 internal/testkit/fakeexe
+internal/testkit/voicetest
 internal/moduleswitch
 internal/node/screenport
 internal/streams

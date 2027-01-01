@@ -13,6 +13,7 @@ pub mod answer;
 pub mod cache_format;
 pub mod cache_window;
 pub mod continuity;
+pub mod entries;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod item;
@@ -20,6 +21,8 @@ pub mod item;
 pub mod markdown;
 pub mod needs_you;
 pub mod recents;
+#[cfg(feature = "session-search")]
+pub mod session_search;
 pub mod sort;
 pub mod state;
 pub mod stream_chunks;

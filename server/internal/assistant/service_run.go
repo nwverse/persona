@@ -38,7 +38,6 @@ func (s *Service) Run(ctx context.Context) {
 	s.retireModelLedPolicy(ctx) // before any loop reads the tier (orchestration_policy.go)
 	recovered := make(chan struct{})
 	defer s.moduleRuntime.StartJobs(ctx, recovered, s.remindLoop)()
-	go s.a2aLoop(ctx)
 	go s.externalInboxLoop(ctx)
 	go s.resourceLoop(ctx)
 	go s.transcriptionReady.Loop(ctx, s.transcriptionSource())

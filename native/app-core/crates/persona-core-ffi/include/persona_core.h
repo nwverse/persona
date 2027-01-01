@@ -77,6 +77,12 @@ PersonaCoreBytes persona_core_transport_frame(const uint8_t *input, size_t lengt
 // Projects one complete Agents snapshot (needs_you::Input) into ordered rows, badge_rows, badge and header.
 // bot_homes is the counted Home Chat subset and is omitted when zero.
 PersonaCoreBytes persona_core_project_needs_you(const uint8_t *input, size_t length);
+// Projects an Assistant snapshot with caller-supplied now (entries::Input) into the shared rows, platform
+// differences, activity and complete tray. Not exported by Android Release libraries.
+PersonaCoreBytes persona_core_project_entries(const uint8_t *input, size_t length);
+// Searches a session_search::Input off the UI thread. Returns an ordered JSON array of
+// {machine_id, session_id, score}, including [] for no hits. Not exported by Android Release.
+PersonaCoreBytes persona_core_project_session_search(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

@@ -180,8 +180,8 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 
 func TestTodoRepositoryRoutesStayOnTheirManager(t *testing.T) {
 	h, url, a, b := reachHub(t)
-	h.noteTodoOwner("todo-a", assistantwire.AssistantID)
-	h.noteTodoOwner("todo-b", "m-0b0b0b")
+	h.listReads.NoteTodoOwner("todo-a", assistantwire.AssistantID)
+	h.listReads.NoteTodoOwner("todo-b", "m-0b0b0b")
 	for _, route := range []struct{ method, suffix, body string }{
 		{"GET", "/repositories", ""},
 		{"PUT", "/repositories", `{}`},
@@ -259,8 +259,8 @@ func TestAssistantEntriesStayOnTokenManager(t *testing.T) {
 // The To-dos view's reads (todo_view.go): a to-do and its timeline go to its own manager (byTodo), others are refused; places are asked of the extension's own manager alone (mergedAsk), and naming another is refused.
 func TestTodoViewRoutesStayOnTheirManager(t *testing.T) {
 	h, url, a, b := reachHub(t)
-	h.noteTodoOwner("todo-a", assistantwire.AssistantID)
-	h.noteTodoOwner("todo-b", "m-0b0b0b")
+	h.listReads.NoteTodoOwner("todo-a", assistantwire.AssistantID)
+	h.listReads.NoteTodoOwner("todo-b", "m-0b0b0b")
 	beforeA, beforeB := len(reached(a)), len(reached(b))
 	for _, path := range []string{"/api/v1/todos/todo-a", "/api/v1/todos/todo-a/timeline"} {
 		if code, out := extDo(t, url, "GET", path, "", nil); code != http.StatusForbidden || !strings.Contains(out, codeOtherManager) {
@@ -406,7 +406,7 @@ func TestExtensionSelfMarketRefreshStaysOnTokenManager(t *testing.T) {
 // route checks its body/query.
 func TestEveryExtensionRouteIsBounded(t *testing.T) {
 	bounded := map[string]string{
-		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager",
+		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager", "GET /api/v1/skydive/state": "manager", "POST /api/v1/skydive/mode": "manager", "POST /api/v1/skydive/emergency-stop": "manager", "POST /api/v1/machines/{mid}/skydive/batch": "path",
 		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager", "GET /api/v1/kb/recent": "manager", // relayed to the token's own manager; kb.read gates it and the read hides restricted entries
 		"PUT /api/v1/kb/{kind}/{id}": "manager", "PUT /api/v1/kb/docs/{id}/content": "manager",
 		"GET /api/v1/inbox": "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",

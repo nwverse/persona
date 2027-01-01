@@ -37,6 +37,43 @@ fn project(projection: unsafe extern "C" fn(*const u8, usize) -> PersonaCoreByte
     serde_json::from_slice(&output).expect("the C ABI returned non-JSON bytes")
 }
 
+#[cfg(not(feature = "release-android"))]
+#[test]
+fn c_abi_entries_distinguishes_empty_lists_from_an_invalid_snapshot() {
+    use persona_core::persona_core_project_entries;
+    let empty = serde_json::json!({
+        "conversation": "main", "main": "main", "now": "2026-11-10T12:00:00Z",
+        "todos": [], "sessions": [], "interactions": [], "plans": {}, "feed": []
+    });
+    let actual = project(persona_core_project_entries, &empty);
+    assert_eq!(
+        actual,
+        serde_json::json!({
+            "needs_you": [], "running": [], "shelved": [],
+            "tray": {"running": {"n": 0}, "verify": {"n": 0}, "parked": {"n": 0}, "review": {"n": 0}, "finished": {"n": 0}}
+        })
+    );
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(persona_core_project_entries, invalid).is_none());
+    }
+}
+
+#[cfg(all(feature = "session-search", not(feature = "release-android")))]
+#[test]
+fn c_abi_session_search_distinguishes_an_empty_result_from_an_invalid_snapshot() {
+    use persona_core::persona_core_project_session_search as search;
+    let mut input = serde_json::json!({
+        "now": "2026-01-02T14:00:00+02:00", "query": "host:studio", "machines": [],
+        "sessions": [], "interactions": [], "pins": {"sessions": []}
+    });
+    assert_eq!(project(search, &input), serde_json::json!([]));
+    input["sessions"] = serde_json::json!([{"machine_id":"box", "session_id":"", "state":"idle"}]);
+    assert!(call(search, &serde_json::to_vec(&input).unwrap()).is_none());
+    for invalid in [b"{}".as_slice(), b"null", b"\xff", b""] {
+        assert!(call(search, invalid).is_none());
+    }
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

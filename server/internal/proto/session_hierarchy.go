@@ -1329,6 +1329,12 @@ func (s *Session) FromOrca() bool {
 	return s.SourceKind == SourceRuntime && s.SourceInstanceID == EngineOrca
 }
 
+// NamesItsApp reports whether a source_kind is of a session that an app lists as its own. Any other is of one that is listed from what its
+// agent keeps, and says at most how it runs now.
+func NamesItsApp(sourceKind string) bool {
+	return sourceKind == SourceRuntime || sourceKind == SourceClaudeDesktop
+}
+
 // IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
 func (s *Session) IsBotHome() bool {
 	b := s.Bot()

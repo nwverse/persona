@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -99,6 +100,7 @@ type Connector struct {
 	status    connector.Status
 	accountID int64
 	poke      chan struct{}
+	watchPoke chan struct{}
 	// scopeChanged, when set by the serve layer, tells the hub to refresh actions
 	// after the OAuth scopes (and thus write capability) changed.
 	scopeChanged func()
@@ -139,6 +141,8 @@ type Connector struct {
 	cursors   messageCursorSnapshot // data-directory cursors, guarded by saving
 
 	lists listCache // pagedata.go: the page's lists
+
+	people peopleCache // people_lookup.go: cached /users/{login} profiles
 
 	// Running as an extension (extension.go): the user's triage rules, and how a computer's gh login is asked for.
 	rules    string
@@ -228,8 +232,8 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	}
 	now := time.Now()
 	var until time.Time
-	if seconds, parseErr := strconv.Atoi(h.Get("Retry-After")); parseErr == nil && seconds > 0 {
-		until = now.Add(time.Duration(seconds) * time.Second)
+	if delay, ok := parseRetryAfterSeconds(h.Get("Retry-After")); ok {
+		until = now.Add(delay)
 	} else if date, parseErr := http.ParseTime(h.Get("Retry-After")); parseErr == nil && date.After(now) {
 		until = date
 	} else if epoch, parseErr := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); parseErr == nil && usedUp && time.Unix(epoch, 0).After(now) {
@@ -253,6 +257,29 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	if until.After(c.pausedUntil) {
 		c.pausedUntil = until
 	}
+}
+
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
+
+func parseRetryAfterSeconds(raw string) (time.Duration, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, false
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64), true
+		}
+		return 0, false
+	}
+	if secs <= 0 {
+		return 0, false
+	}
+	if secs > maxRetryAfterSeconds {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(secs) * time.Second, true
 }
 
 // rateLimitLocked is the single judgement of an active GitHub rate limit, shared by Status and the snapshot
@@ -321,7 +348,7 @@ func New(cfg Config, machine string, fetch TokenSource) *Connector {
 	return &Connector{cfg: cfg, machine: machine, machineID: cfg.Auth.FromMachine, fetch: fetch, source: source, api: api,
 		authGen: 1, etags: etagCache{gen: 1}, lists: listCache{gen: 1},
 		web: "https://" + cfg.host(), client: httpClient(cfg), opts: cfg.Inbox, now: time.Now,
-		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1)}
+		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1), watchPoke: make(chan struct{}, 1)}
 }
 
 func (c *Connector) ID() string   { return "github" }
@@ -475,6 +502,10 @@ func (c *Connector) clearAccountCaches() {
 	c.inbox.mu.Lock()
 	c.inbox.clear()
 	c.inbox.mu.Unlock()
+
+	c.people.mu.Lock()
+	c.syncPeopleCacheGenLocked()
+	c.people.mu.Unlock()
 }
 
 // Run checks the sign-in now and then until ctx ends: again soon while it fails, and when the machine connects.
@@ -534,6 +565,7 @@ func (c *Connector) check(ctx context.Context) {
 			c.clearRateStateLocked()
 			accountChanged = true
 		}
+		wasSignedIn := c.status.State == connector.StateOK
 		wasWrite := CanWrite(c.scopes, c.scopesKnown)
 		c.scopes, c.scopesKnown = scopesOf(h)
 		writeChanged := wasWrite != CanWrite(c.scopes, c.scopesKnown)
@@ -543,6 +575,9 @@ func (c *Connector) check(ctx context.Context) {
 		c.mu.Unlock()
 		if accountChanged {
 			c.clearAccountCaches()
+		}
+		if !wasSignedIn || accountChanged {
+			c.kickWatch()
 		}
 		if writeChanged && hook != nil {
 			hook()

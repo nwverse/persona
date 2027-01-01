@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## Check which badge projection answered (#51905)
+
+A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.
+Replay the registered hook with mixed RFC 3339 offsets from session and card fields, compare the complete ordered
+rows, and assert that the fallback was not called. The hub's `time.RFC3339Nano` writer preserves numeric offsets.
+
 ## Check every Live View publisher
 
 The quick command preview and recording updates can publish independently of the session list. Check the saved
@@ -130,6 +136,12 @@ on paged items. If an earlier-page read first sees the change, discard the old s
 replacement's latest page. Fold ranges have no history field, so keep the request's owner through delivery.
 Exercise both orders in which the page and the replacement WebSocket batch can arrive.
 
+## Replace the retry owner when a network path changes (#51872)
+
+A path change invalidates the pending dial's epoch. Drop its retry lease as well. Seed a new driver with the current
+path, including offline startup, and replace an unowned retry if recovery and a socket failure cross. A live route
+with writes can defer replacement; a dead one still needs a retry. Test both orders with a retained voice socket.
+
 ## Size socket limits per stream, not per read
 
 The Hub's session list on `/api/v1/ws` grows with the fleet and can pass 1 MiB in one event; a client-wide 1 MiB
@@ -163,6 +175,13 @@ exits at launch. The Agents list's quick filters list only states that have sess
 changes the set while the chosen filter keeps its key at a new position. Give the button a key made of its segments
 (a one-element `ForEach` keyed by the joined filter keys) so a different set builds a new button. Fixed segment lists
 need nothing. Reproduce it by launching with a filter selected while another state's count changes, not only by tapping.
+
+## An intact cache file may already be obsolete (#51976)
+
+The launch file coalesces writes for up to a minute. A committed held receipt or a roster deletion can be newer
+even within the same second. A valid checksum and timestamp prove neither ownership nor freshness. Check the
+current scoped row before accepting a file, and capture the pairing epoch before dispatching an asynchronous
+transcript packer: checking only at completion can admit an old page into a newly paired hub.
 
 ## Bound every value the relational store must read back
 

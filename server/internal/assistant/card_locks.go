@@ -54,3 +54,9 @@ func (c *cardLocks) release(id string) {
 		delete(c.m, id)
 	}
 }
+
+// BeginWakeCheck takes conversation to's lock, so that one check of its card wakes runs at a time (relay.WakeSerial).
+func (c *cardLocks) BeginWakeCheck(to string) (done func()) {
+	c.acquire(to)
+	return func() { c.release(to) }
+}

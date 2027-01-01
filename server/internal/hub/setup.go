@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/netaddr"
@@ -131,11 +132,11 @@ type setupEnv struct {
 	restartHub bool
 	restartWhy []string
 	// hubRestart restarts the hub's service again (set by service when the hub runs as it): undoing a switch to the
-	// built-in manager's own service that could not be finished. switched: this run set assistant.mode service on a
-	// hub.json a hub had run with (--manager-service); prevMode is what it was ("" for none).
-	hubRestart func(ctx context.Context) error
-	switched   bool
-	prevMode   string
+	// built-in manager's own service that could not be finished. The switch/previous-mode state itself belongs to
+	// manager for this setup run.
+	hubRestart    func(ctx context.Context) error
+	manager       *setupservice.Manager
+	managerConfig *Config
 	// builtinCode makes a one-time code that binds the built-in manager's own service (ManagerCode's); voidCode voids
 	// it when the manager's program did not trade it.
 	builtinCode func(ctx context.Context, cfg *Config) (string, error)

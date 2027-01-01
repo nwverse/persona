@@ -347,7 +347,11 @@ fn slice_source(lines: &[&str], start_line: usize, end_line: usize, quote_depth:
     }
     let start = start_line.max(1).min(lines.len());
     let end = end_line.max(start).min(lines.len());
-    lines[start - 1..=end - 1]
+    let source = &lines[start - 1..end];
+    if quote_depth == 0 {
+        return source.join("\n");
+    }
+    source
         .iter()
         .map(|line| strip_quote_layers(line, quote_depth))
         .collect::<Vec<_>>()
@@ -431,7 +435,7 @@ fn convert_block<'a>(node: &'a AstNode<'a>, lines: &[&str], extract_slots: bool,
                 let raw_text = if !lines.is_empty() && sp.end.line == lines.len() && lines.last() == Some(&"") {
                     lines[sp.start.line.saturating_sub(1)..].join("\n")
                 } else {
-                    source.clone()
+                    source
                 };
                 let mut block = Block::new("raw", raw_text.clone());
                 block.text = raw_text;
@@ -1094,6 +1098,11 @@ fn cjk_letter(ch: Option<char>) -> bool {
 }
 
 fn mark_code_gaps(nodes: &mut [Inline]) {
+    // Most headings and table cells are a single text leaf. A nested container can still hold code.
+    if nodes.iter().all(|node| node.kind == "text") {
+        return;
+    }
+
     fn snapshot_leaves(parts: &[Inline], out: &mut Vec<(bool, Option<char>, Option<char>)>) {
         for node in parts {
             if matches!(node.kind, "bold" | "italic" | "strikethrough" | "link") {
@@ -1880,6 +1889,33 @@ mod tests {
         .blocks
     }
 
+    #[test]
+    fn source_ranges_preserve_plain_lines_and_nested_quote_markers() {
+        let lines = ["a", ">   café", "", "  > > β", "🍎", ""];
+        for start in 0..=lines.len() + 1 {
+            for end in 0..=lines.len() + 1 {
+                let first = start.clamp(1, lines.len());
+                let last = end.clamp(first, lines.len());
+                let expected = lines[first - 1..last].join("\n");
+                assert_eq!(slice_source(&lines, start, end, 0), expected);
+                for depth in 1..=3 {
+                    let prefix = "> ".repeat(depth);
+                    let quoted = lines.map(|line| format!("{prefix}{line}"));
+                    assert_eq!(
+                        slice_source(&quoted.each_ref().map(String::as_str), start, end, depth),
+                        expected
+                    );
+                }
+            }
+        }
+        for suffix in ["", "\n", "\n\n"] {
+            let source = format!("```x\n  verbatim{suffix}");
+            let blocks = parse(&source);
+            assert_eq!(blocks[0].kind, "raw");
+            assert_eq!(blocks[0].text, blocks[0].source);
+        }
+    }
+
     fn visible_inlines(nodes: &[Inline]) -> String {
         inline_plain_text(nodes)
     }
@@ -2016,6 +2052,13 @@ mod tests {
         assert_eq!(code.kind, "code");
         assert!(code.gap_before);
         assert!(code.gap_after);
+
+        let nested = parse("**在`path`中**");
+        let bold = &nested[0].inlines[0];
+        assert_eq!(bold.kind, "bold");
+        let code = &bold.children[1];
+        assert_eq!(code.kind, "code");
+        assert!(code.gap_before && code.gap_after);
 
         let quote = parse("> **引**内");
         assert_eq!(quote[0].kind, "quote");
