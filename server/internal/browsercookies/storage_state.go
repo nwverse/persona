@@ -142,6 +142,11 @@ func ValidateStorageStateOrigin(raw string) (origin, site string, err error) {
 	if strings.Contains(hostname, ":") {
 		canonicalHost = "[" + hostname + "]"
 	}
+	// Omit default ports so explicit :443/:80 canonicalize to the same origin as the bare form; otherwise the
+	// duplicate-origin check would treat them as distinct and import the same Chromium origin twice.
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
 	if port != "" {
 		canonicalHost += ":" + port
 	}

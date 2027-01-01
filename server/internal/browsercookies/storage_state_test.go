@@ -20,6 +20,8 @@ func TestValidateStorageStateOrigin(t *testing.T) {
 		{"https://example.com", "https://example.com", "example.com"},
 		{"https://www.example.com", "https://www.example.com", "example.com"},
 		{"https://Example.COM:8443/", "https://example.com:8443", "example.com"},
+		{"https://app.example.com:443/", "https://app.example.com", "example.com"},
+		{"http://localhost:80", "http://localhost", "localhost"},
 		{"https://shop.demo.co.uk", "https://shop.demo.co.uk", "demo.co.uk"},
 		{"http://127.0.0.1:8080", "http://127.0.0.1:8080", "127.0.0.1"},
 		{"http://localhost", "http://localhost", "localhost"},
@@ -43,6 +45,39 @@ func TestValidateStorageStateOrigin(t *testing.T) {
 		if origin, site, err := ValidateStorageStateOrigin(bad); err == nil {
 			t.Errorf("ValidateStorageStateOrigin(%q) = (%q, %q, nil), want error", bad, origin, site)
 		}
+	}
+}
+
+func TestValidateStorageStateDefaultPortOriginsCollide(t *testing.T) {
+	item := func(name string) browsercookieswire.StorageStateOrigin {
+		return browsercookieswire.StorageStateOrigin{Origin: name, LocalStorage: []browsercookieswire.StorageStateItem{{Name: "k", Value: "v"}}}
+	}
+	// Bare and explicit default-port forms are the same origin and must be caught by the duplicate check.
+	for _, origins := range [][]browsercookieswire.StorageStateOrigin{
+		{item("https://app.example.com"), item("https://app.example.com:443")},
+		{item("http://localhost"), item("http://localhost:80")},
+	} {
+		_, err := ValidateStorageState(proto.BrowserStorageState{
+			Sites:   []string{"example.com", "localhost"},
+			Origins: origins,
+		})
+		if err == nil || !strings.Contains(err.Error(), "duplicate origin") {
+			t.Fatalf("default-port equivalents accepted as distinct origins: err=%v", err)
+		}
+	}
+	// Non-default ports remain distinct origins and are preserved.
+	got, err := ValidateStorageState(proto.BrowserStorageState{
+		Sites: []string{"localhost"},
+		Origins: []browsercookieswire.StorageStateOrigin{
+			item("http://localhost:3000"),
+			item("http://localhost:5173"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("distinct loopback ports rejected: %v", err)
+	}
+	if len(got.Origins) != 2 || got.Origins[0].Origin != "http://localhost:3000" || got.Origins[1].Origin != "http://localhost:5173" {
+		t.Fatalf("canonical origins = %+v", got.Origins)
 	}
 }
 
