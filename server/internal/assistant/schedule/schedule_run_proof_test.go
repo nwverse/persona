@@ -141,7 +141,7 @@ func (h *proofNode) settle(session string) {
 	sess, _ := h.base.Session(context.Background(), "mac", session)
 	sess.MachineID, sess.SessionID, sess.Status, sess.State = "mac", session, proto.StatusDone, proto.StateIdle
 	h.base.SetSessions("mac", sess)
-	time.Sleep(5 * time.Minute)
+	<-time.After(5 * time.Minute) // virtual time: several polls of the watcher
 	synctest.Wait()
 }
 
