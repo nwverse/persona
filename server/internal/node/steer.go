@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -29,7 +31,7 @@ func (n *Node) steerBlocked(id string) bool {
 // One interrupt, then wait for positive evidence of settlement. Only the
 // caller sends the message, through its ordinary send and receipt path.
 func interruptForSteer(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) error {
-	ok, err := steerrest.WaitInterrupt(ctx, interrupt, settled)
+	ok, err := sessionexec.WaitInterrupt(ctx, interrupt, settled)
 	if err != nil {
 		return refusal("steer_interrupt_failed", i18n.T(i18n.From(ctx), "rpc-errors.steer_interrupt_failed"), nil)
 	}

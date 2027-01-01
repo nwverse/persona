@@ -3,11 +3,11 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	execassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 )
 
@@ -15,16 +15,13 @@ import (
 // seed for all conversations using the same launcher. A nonempty existing
 // profile is left alone. An empty one is retried: it has no local rules or
 // other user state, and may be left by an earlier failed start.
-func PrepareProfile(
-	mu *sync.Mutex,
-	configPath, defaultDir, legacyDir string,
-	configDirs []string,
-	readSettings func(dir string) (map[string]any, string, error),
-	write func(path string, body []byte) error,
-	logf func(format string, args ...any),
-) error {
-	mu.Lock()
-	defer mu.Unlock()
+func (o *Owner) PrepareProfile(d Profiles, configPath string, configDirs []string, logf func(string, ...any)) error {
+	o.profileSeedMu.Lock()
+	defer o.profileSeedMu.Unlock()
+	return d.prepareProfile(configPath, configDirs, writeFileAtomic, logf)
+}
+
+func (d Profiles) prepareProfile(configPath string, configDirs []string, write func(string, []byte) error, logf func(string, ...any)) error {
 	_, statErr := os.Stat(configPath)
 	created := errors.Is(statErr, os.ErrNotExist)
 	if err := os.MkdirAll(configPath, 0o700); err != nil {
@@ -39,7 +36,7 @@ func PrepareProfile(
 			return nil
 		}
 	}
-	if err := seedBypassHook(configPath, defaultDir, legacyDir, configDirs, readSettings, write, logf); err != nil {
+	if err := d.seedBypassHook(configPath, configDirs, write, logf); err != nil {
 		if created {
 			_ = os.Remove(configPath) // empty after a failed atomic write: the next start can claim it again
 		}
@@ -59,24 +56,14 @@ func PrepareProfile(
 // profile. Only the tagged entries are copied: other hooks, credentials, modes
 // and settings stay out of the private profile, and the source file is not
 // changed.
-func seedBypassHook(
-	configPath, defaultDir, legacyDir string,
-	configDirs []string,
-	readSettings func(dir string) (map[string]any, string, error),
-	write func(path string, body []byte) error,
-	logf func(format string, args ...any),
-) error {
-	if readSettings == nil {
-		readSettings = readProfileSettings
-	}
-	if write == nil {
-		write = writeFileAtomic
-	}
+func (d Profiles) seedBypassHook(configPath string, configDirs []string, write func(string, []byte) error, logf func(string, ...any)) error {
+	legacyDir := filepath.Join(d.home, ".claude")
 	var sourceReadErr error
 	for _, dir := range configDirs {
-		settings, path, err := readSettings(dir)
+		path := claude.ResolveSettingsFile(dir)
+		settings, err := localext.ReadClaudeSettingsFile(path)
 		if err != nil {
-			if dir != defaultDir && dir != legacyDir {
+			if dir != d.defaultDir && dir != legacyDir {
 				if logf != nil {
 					logf("assistant profile seed: ignoring unrelated source %s: %v", path, err)
 				}
@@ -100,24 +87,6 @@ func seedBypassHook(
 		return write(filepath.Join(configPath, "settings.json"), append(body, '\n'))
 	}
 	return sourceReadErr
-}
-
-func readProfileSettings(dir string) (map[string]any, string, error) {
-	path := filepath.Join(dir, "settings.json")
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real
-	}
-	b, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, path, err
-	}
-	settings := map[string]any{}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, &settings); err != nil {
-			return nil, path, fmt.Errorf("%s is not valid JSON: %w", path, err)
-		}
-	}
-	return settings, path, nil
 }
 
 // taggedBypassGroups clones only the groups and entries belonging to the

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// What the Agents list keeps (#28723): its grouping, its order and its filters, kept on this device (and the order on

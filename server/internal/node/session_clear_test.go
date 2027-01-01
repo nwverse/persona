@@ -5,6 +5,7 @@ package node
 import (
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,11 +136,12 @@ func TestSessionClearCodexCanBeRenamed(t *testing.T) {
 	id := checkClearResult(t, n, f, sidB, cwd, switchedThread)
 	checkClearTitle(t, n, id, "My agent")
 
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: codexHome})
 	remote, _ := connectRemoteFixture(t, n, codexHome, "rename", id)
-	remote.mu.Lock()
-	remote.response = func(method string, params map[string]any) (any, bool) {
+	remote.Mu.Lock()
+	remote.Response = func(method string, params map[string]any) (any, bool) {
 		if method != "thread/name/set" {
 			return nil, false
 		}
@@ -149,7 +151,7 @@ func TestSessionClearCodexCanBeRenamed(t *testing.T) {
 		}
 		return map[string]any{}, true
 	}
-	remote.mu.Unlock()
+	remote.Mu.Unlock()
 	_, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "New custom title"})
 	mustNoErr(t, err)
 	if got := threadTitle(codexHome, id); got != "New custom title" {
@@ -157,9 +159,9 @@ func TestSessionClearCodexCanBeRenamed(t *testing.T) {
 	}
 	checkClearTitle(t, n, id, "New custom title")
 
-	remote.mu.Lock()
-	remote.reject = "thread/name/set"
-	remote.mu.Unlock()
+	remote.Mu.Lock()
+	remote.Reject = "thread/name/set"
+	remote.Mu.Unlock()
 	if _, err := request(t, n, "session.rename", map[string]any{"session_id": id, "title": "Rejected title"}); err == nil {
 		t.Fatal("refused rename was accepted")
 	}
@@ -407,11 +409,11 @@ func TestSessionClearCodexPreservesLiveSettings(t *testing.T) {
 	t.Run("pending -32601 app-server settings override startup", func(t *testing.T) {
 		n, f, home, cwd := clearCodexNode(t)
 		codexHome := filepath.Join(home, ".codex")
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
-		n.codices.config.LegacyHome = canonicalCodexHome(codexHome, n.home)
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
+		n.codexPool.Configure(proto.CodexConfig{LegacyHome: canonicalCodexHome(codexHome, n.home)})
 		_, c := connectRemoteFixture(t, n, codexHome, "clear-pending", sidB)
-		n.mergeCodexPending(sidB, c.generation, sidB, codex.EffortChange("gpt-5.4", "minimal"))
+		n.settings.CodexLedger(&n.mu).MergeCodex(sidB, c.Generation(), sidB, codex.EffortChange("gpt-5.4", "minimal"), time.Now())
 
 		args := cleared(t, n, f, home, cwd, "gpt-5.4", "minimal")
 		if !strings.Contains(args, "gpt-5.4") || !strings.Contains(args, "minimal") {

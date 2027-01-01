@@ -3,17 +3,19 @@ package node
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
+
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -138,7 +140,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 		rows = append(rows, r)
 	}
 	now := time.Now()
-	panes.now, panes.deadline = now, now.Add(n.codexHomeListBudget())
+	panes.now, panes.deadline = now, now.Add(n.CodexHomeListBudget())
 	for _, r := range rows {
 		n.livePaneRow(ctx, r)
 		out = append(out, r.s)
@@ -406,14 +408,18 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	nodekit.LinkPersonaSides(out, n.state.SideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
 	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
-	linkHostChildren(out, agents)                                                                                           // herdr's sub-agent terminals under the pane that started them
-	orca.MarkBots(out, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.claudeDirsOwner()) // whose chats they are (#16891)
-	listing.Place(out, n.home, physicalRoot)                                                                                // and in their projects (#8521)
-	n.joinFolderSpaces(out, agents)                                                                                         // one folder, one space, whichever app placed a session there (folderspace.go)
+	linkHostChildren(out, agents)                                                                                                     // herdr's sub-agent terminals under the pane that started them
+	orca.MarkBots(out, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.orcaBotHomes(), n.claudeDirsOwner()) // whose chats they are (#16891)
+	listing.Place(out, n.home, physicalRoot)                                                                                          // and in their projects (#8521)
+	n.joinFolderSpaces(out, agents)                                                                                                   // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.checkpoints.NoteEnds(checkpointPort{n: n}, n.logf, out)
 	}
-	n.saveLiveCodexPaneRows(out, agents, pass)
+	var unavailable map[string]bool
+	if facts := pass.codexFacts(); facts != nil {
+		unavailable = facts.unavailable
+	}
+	n.codexPool.SavePaneRows(out, agents, unavailable)
 	n.attachSessionRoutes(out, agents)
 	if probe := n.foregroundStall.Observe(out, now, func(s *proto.Session) bool {
 		return foregroundStallHostExcluded(s) ||
@@ -928,33 +934,33 @@ func (n *Node) listBlockedIn(sid, cwd string, pass *listRound) bool {
 // Keep the start response and later inventory snapshots in step with the owning daemon.
 func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	id := s.SessionID
-	owner, ownerThread, ownerErr := n.codexOwner(id)
+	owner, ownerThread, ownerErr := n.codexPool.Owner(id)
 	if ownerErr == nil {
-		ownerThread.checklist.Apply(s, rollout.codexPlanAt)
-		if ownerThread.model != "" {
-			s.Model = ownerThread.model
+		ownerThread.Checklist().Apply(s, rollout.codexPlanAt)
+		if ownerThread.Model() != "" {
+			s.Model = ownerThread.Model()
 		}
 	}
 	n.codexRewindRow(id, s)
 	// Send now reconciles through a ready app-server route (steer + queue removal, #21867).
 	// Rows without one leave the pointer nil so the Web agent fallback still offers the action
 	// and the node answers send_now_unsupported honestly.
-	if ownerErr == nil && owner != nil && owner.wire != nil && ownerThread.id != "" && !ownerThread.archived && s.Capabilities != nil {
+	if ownerErr == nil && owner != nil && owner.Connected() && ownerThread.ID() != "" && !ownerThread.Archived() && s.Capabilities != nil {
 		s.Capabilities.QueueSendNow = proto.Bool(true)
 		// Project the app-server persistent queue (warmed by queue/add and thread/queue/changed)
 		// so Web renders queued rows and Send now on the default terminal route too (#21867).
-		owner.projectQueue(s, ownerThread)
+		owner.ProjectQueue(s, ownerThread)
 	}
 	if withdrawn := n.withdrawnQueuedIDs(id); len(withdrawn) > 0 {
 		s.SetWithdrawnQueuedIDs(withdrawn)
 	}
-	if c, thread, driven := n.codexEffortThread(id); driven {
-		s.Model = n.codexModelNow(id, c, thread, s.Model)
+	if c, thread, driven := n.codexPool.EffortThread(id); driven {
+		s.Model = n.codexPool.ModelNow(id, c, thread, s.Model)
 		s.Capabilities.Model = proto.Bool(true)
 	}
 	n.codexEffortRow(id, &s.Efforts, &s.Effort, rollout) // joined on its app-server: its effort (codex_effort.go)
 	n.codexTerminalRow(id, s, rollout)                   // on the terminal route: typed /model (codex_terminal_modes.go)
-	n.codexSpeedRow(s)
+	n.codexPool.SpeedRow(s)
 	if s.ServiceTier == "" {
 		s.ServiceTier = rollout.speed.Tier
 	}

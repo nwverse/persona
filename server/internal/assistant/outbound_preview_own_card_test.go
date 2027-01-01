@@ -66,7 +66,7 @@ func TestWaitPreparedCardPreservesOutwardPreviewReviewFloor(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				_, _ = ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{
+				_, _ = preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{
 					Apply: func(context.Context, proto.Resolution) (string, error) { return "applied", nil },
 				})
 			}()

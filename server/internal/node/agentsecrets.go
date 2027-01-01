@@ -98,21 +98,20 @@ func (n *Node) knownAgentDirs() (claude, codex []string) {
 	for _, c := range n.claudeDirsOwner().CredentialDirs() {
 		claude = add(claude, c)
 	}
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		for _, h := range r.config.Homes {
+	if r := n.codexPool; r != nil {
+		cfg := r.Inventory()
+		for _, h := range cfg.Homes {
 			codex = add(codex, h)
 		}
-		for _, s := range r.config.Servers {
+		for _, s := range cfg.Servers {
 			codex = add(codex, s.Home)
 		}
-		if r.config.LegacyHome != "" {
-			codex = add(codex, r.config.LegacyHome)
+		if cfg.LegacyHome != "" {
+			codex = add(codex, cfg.LegacyHome)
 		}
-		for _, s := range r.threads {
-			codex = add(codex, s.home)
+		for _, s := range r.Sources() {
+			codex = add(codex, s.Home())
 		}
-		r.mu.Unlock()
 	}
 	return claude, codex
 }

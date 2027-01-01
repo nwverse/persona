@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 import UIKit
 
 /// The app's voice call: at most one at a time, whichever page or surface started it (docs/assistant/voice.md 6.3). ChatView only

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -373,5 +374,138 @@ func CheckTerminalQueues(t *testing.T, open func(testing.TB) *db.DB, pendingPlac
 				t.Fatalf("sibling queue must keep has_queue true: %s", plan.Tasks)
 			}
 		})
+	}
+}
+
+func SeedEndedPlacement(t *testing.T, database *db.DB) (string, time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	todoID, planID := "todo_placement_cooldown", "plan_placement_cooldown"
+	if err := database.CreateTodo(ctx, db.TodoRow{ID: todoID, Title: "target", Origin: "conv1", PlanID: planID, CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`[{"title":"target","todo_id":"` + todoID + `","queue":{"key":"pending_placement","claimed":false}}]`)
+	if err := database.CreateTaskPlan(ctx, db.TaskPlanRow{ID: planID, Conversation: "conv1", Tasks: raw, State: "started", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	done := true
+	if _, err := database.EditTodo(ctx, todoID, db.TodoEdit{Done: &done}, at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE task_plans SET tasks = $2::jsonb, has_queue = true WHERE id = $1`, planID, raw)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return todoID, at
+}
+
+type failingTodoGroupStore struct {
+	*repositorystore.Store
+	todoID string
+	err    error
+}
+
+func (s *failingTodoGroupStore) TodoGroup(ctx context.Context, id string) ([]string, error) {
+	if id == s.todoID {
+		return nil, s.err
+	}
+	return s.Store.TodoGroup(ctx, id)
+}
+
+func SeedColdQueue(t *testing.T, database *db.DB) (*failingTodoGroupStore, string, string) {
+	t.Helper()
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	todoID, planID := "todo_cold_read_error", "plan_cold_read_error"
+	if err := database.CreateTodo(ctx, db.TodoRow{ID: todoID, Title: "target", Origin: "conv1", PlanID: planID, CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`[{"title":"target","todo_id":"` + todoID + `","queue":{"key":"gateway_quota_wait","claimed":true}}]`)
+	if err := database.CreateTaskPlan(ctx, db.TaskPlanRow{ID: planID, Conversation: "conv1", Tasks: raw, State: "started", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	readErr := errors.New("injected cold-read failure")
+	store := &failingTodoGroupStore{Store: repositorystore.New(database), todoID: todoID, err: readErr}
+	return store, todoID, planID
+}
+
+// ClosedAdmissionStore injects a read failure or a replacement after the scan.
+type ClosedAdmissionStore struct {
+	*db.DB
+	readErr error
+	replace func()
+}
+
+func (s *ClosedAdmissionStore) GetTodo(ctx context.Context, id string) (*db.TodoRow, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	return s.DB.GetTodo(ctx, id)
+}
+
+func (s *ClosedAdmissionStore) EditStartedPlanTask(ctx context.Context, id string, index int, edit func(json.RawMessage) (json.RawMessage, error)) (*db.TaskPlanRow, bool, error) {
+	if s.replace != nil {
+		s.replace()
+	}
+	return s.DB.EditStartedPlanTask(ctx, id, index, edit)
+}
+
+// CheckStaleAdmissions restores the receipt an older writer would leave behind.
+func CheckStaleAdmissions(t *testing.T, open func(testing.TB) *db.DB, scan func(*testing.T, *ClosedAdmissionStore, bool) error) {
+	for _, phase := range []string{"startup", "sweep"} {
+		for _, action := range []string{"reopen", "delete", "read-error", "replace"} {
+			t.Run(phase+"/"+action, func(t *testing.T) {
+				ctx, at := t.Context(), time.Now().UTC()
+				st := &ClosedAdmissionStore{DB: open(t)}
+				const task = `[{"todo_id":"target","todo_run":{"run_epoch":1},"start_op_id":"old","closed_admission":{"key":"load","claimed":true,"reconnect_machine":"busy"}}]`
+				if err := st.CreateTodo(ctx, db.TodoRow{ID: "target", Title: "task", Origin: "conv1", PlanID: "plan", CreatedAt: at, UpdatedAt: at}); err != nil {
+					t.Fatal(err)
+				}
+				for _, done := range []bool{true, false} {
+					if _, err := st.EditTodo(ctx, "target", db.TodoEdit{Done: &done}, at.Add(time.Second)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := ""
+				switch action {
+				case "delete":
+					if err := st.DeleteTodo(ctx, "target"); err != nil {
+						t.Fatal(err)
+					}
+				case "read-error":
+					st.readErr, want = errors.New("temporary read failure"), "old"
+				case "replace":
+					want = "new"
+					st.replace = func() {
+						raw := bytes.ReplaceAll([]byte(task), []byte(`"old"`), []byte(`"new"`))
+						if ok, err := st.UpdateTaskPlan(ctx, "plan", "started", "started", raw, time.Now()); err != nil || !ok {
+							t.Fatalf("replace: %v", err)
+						}
+					}
+				}
+				if err := st.CreateTaskPlan(ctx, db.TaskPlanRow{ID: "plan", Conversation: "conv1", Tasks: []byte(task), State: "started", CreatedAt: at, UpdatedAt: at}); err != nil {
+					t.Fatal(err)
+				}
+				err := scan(t, st, phase == "startup")
+				if phase == "startup" && !errors.Is(err, st.readErr) {
+					t.Fatalf("recovery: %v", err)
+				}
+				row, err := st.TaskPlan(ctx, "plan")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var tasks []map[string]any
+				if err := json.Unmarshal(row.Tasks, &tasks); err != nil {
+					t.Fatal(err)
+				}
+				op, _ := tasks[0]["start_op_id"].(string)
+				if op != want || (tasks[0]["closed_admission"] != nil) != (want != "") || tasks[0]["queue"] != nil {
+					t.Fatalf("unexpected settlement: %s", row.Tasks)
+				}
+			})
+		}
 	}
 }

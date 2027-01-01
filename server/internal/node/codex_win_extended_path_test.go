@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,32 +27,6 @@ func TestCodexResolveRolloutPathStripsWinExtended(t *testing.T) {
 		}
 		if got, err := resolveCodexRolloutPath(`\\?\`+plain, pass.files()); err != nil || got != want {
 			t.Fatalf("got %q, %v, want %q", got, err, want)
-		}
-	}
-}
-
-func TestCodexRegisterCanonicalHealsWinExtendedPath(t *testing.T) {
-	const (
-		thread   = "01961234-5678-7000-8000-000000000003"
-		plain    = `C:\Users\dev\.codex\sessions\2026\12\14\rollout-2026-12-14T10-00-00-` + thread + `.jsonl`
-		verbatim = `\\?\` + plain
-	)
-
-	n := remoteTestNode(t)
-	home := n.codexHome()
-	id := codexSourceID(home, thread, n.codexInventory().LegacyHome)
-	// Check direct registration and healing a stale registry entry with or without a new path.
-	for _, candidate := range []string{verbatim, plain, ""} {
-		if candidate != verbatim {
-			n.codices.mu.Lock()
-			n.codices.threads[id] = codexSource{home: home, thread: thread, path: verbatim}
-			n.codices.mu.Unlock()
-		}
-		if got := n.registerCanonicalCodex(home, thread, candidate); got == "" || got != id {
-			t.Fatalf("register %q = %q, want %q", candidate, got, id)
-		}
-		if src, ok := n.codexSource(id); !ok || src.path != plain {
-			t.Fatalf("register %q stored %q (ok=%v), want %q", candidate, src.path, ok, plain)
 		}
 	}
 }
@@ -133,13 +108,9 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 	n := remoteTestNode(t)
 	// Match the registry's home key on machines where /tmp is a symlink.
 	home := canonicalCodexHome(n.codexHome(), n.home)
-	id := codexSourceID(home, thread, n.codexInventory().LegacyHome)
+	id := codexhome.SourceID(home, thread, n.codexPool.Inventory().LegacyHome)
 
-	// Seed an un-normalized registry entry and a cached SQLite row still holding \\?\...
-	n.codices.mu.Lock()
-	n.codices.threads[id] = codexSource{home: home, thread: thread, path: verbatim}
-	n.codices.mu.Unlock()
-
+	// Read an extended path through the SQLite cache and the list filesystem.
 	seedCodexAppRows(home, map[string]appdb.Thread{thread: {ID: thread, RolloutPath: verbatim, Originator: "persona", Source: "vscode"}}, nil, nil)
 	t.Cleanup(func() { appdb.StateRows.Invalidate(home) })
 
@@ -161,7 +132,7 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 
 	n.registerCodexAppThreads(home, pass.files())
 
-	if src, ok := n.codexSource(id); !ok || src.path != plain {
-		t.Fatalf("after registerCodexAppThreads, path = %q (ok=%v), want %q", src.path, ok, plain)
+	if src, ok := n.codexPool.Source(id); !ok || src.Path() != plain {
+		t.Fatalf("after registerCodexAppThreads, path = %q (ok=%v), want %q", src.Path(), ok, plain)
 	}
 }

@@ -2652,21 +2652,6 @@ button.tw-metric-card:focus-visible {
   color: var(--red);
 }
 
-.tw-okr-ref-chip {
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: var(--inset);
-  color: var(--ink-2);
-  font-size: var(--text-label);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .tw-okr-metric-body {
   display: flex;
   flex-direction: column;
@@ -2674,63 +2659,7 @@ button.tw-metric-card:focus-visible {
   min-width: 0;
 }
 
-.tw-okr-status-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--inset);
-  min-width: 0;
-}
-
-.tw-okr-axis-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 24px;
-  padding: 2px 8px;
-  border-radius: 9999px;
-  font-size: var(--text-label);
-  font-weight: 500;
-  line-height: 1.4;
-  white-space: nowrap;
-  background: var(--surface);
-  color: var(--ink-2);
-}
-
-.tw-okr-axis-pill[data-tone="green"] {
-  background: var(--green-tint);
-  color: var(--green);
-}
-
-.tw-okr-axis-pill[data-tone="attention"] {
-  background: var(--orange-tint);
-  color: var(--attention);
-}
-
-.tw-okr-axis-pill[data-tone="danger"] {
-  background: var(--danger-wash);
-  color: var(--red);
-}
-
-.tw-okr-stale-note {
-  font-size: var(--text-label);
-  color: var(--ink-2);
-}
-
-.tw-okr-headline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-}
-
-.tw-okr-stat-chip,
-.tw-okr-scope-chip {
+.tw-okr-stat-chip {
   display: inline-flex;
   align-items: center;
   min-height: 24px;
@@ -2753,15 +2682,6 @@ button.tw-metric-card:focus-visible {
   color: var(--ink);
 }
 
-.tw-okr-current-val[data-stale="true"] {
-  color: var(--ink-2);
-}
-
-.tw-okr-current-val[data-empty="true"] {
-  color: var(--ink-3);
-  font-weight: 500;
-}
-
 .tw-okr-facts-strip {
   display: flex;
   flex-wrap: wrap;
@@ -2769,14 +2689,6 @@ button.tw-metric-card:focus-visible {
   gap: 6px 18px;
   font-size: var(--text-label);
   color: var(--ink-2);
-}
-
-.tw-okr-window-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* Pure SVG trend chart */
@@ -2818,21 +2730,12 @@ button.tw-metric-card:focus-visible {
   fill: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
-.tw-okr-chart-wrap[data-stale="true"] .tw-okr-chart-area {
-  fill: color-mix(in srgb, var(--ink-3) 8%, transparent);
-}
-
 .tw-okr-chart-line {
   fill: none;
   stroke: var(--accent);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
-}
-
-.tw-okr-chart-wrap[data-stale="true"] .tw-okr-chart-line {
-  stroke: var(--ink-3);
-  stroke-dasharray: 5 3;
 }
 
 .tw-okr-chart-dot {

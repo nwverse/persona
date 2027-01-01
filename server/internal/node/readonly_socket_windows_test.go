@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"net"
 	"os"
@@ -119,10 +120,13 @@ func TestReadonlyToolSocketKeepsAgentScope(t *testing.T) {
 	}
 	n := codexTestNode(t)
 	hub := withFakeHub(t, n)
-	thread, public := "10000000-0000-0000-0000-000000000001", "c0de-10000000000000000000000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads[public] = codexSource{thread: thread, home: t.TempDir()}
-	n.codices.byPanePID, n.codices.byPanePIDStart = map[string]int{"w:p1": os.Getpid()}, map[string]string{"w:p1": procStartMarkOf(os.Getpid())}
+	thread := "10000000-0000-0000-0000-000000000001"
+	resetCodexPool(n)
+	public := n.codexPool.Register(t.TempDir(), thread, "")
+	if public == "" || public == thread {
+		t.Fatal("missing opaque Codex session")
+	}
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": public})
 	ln, err := net.Listen("unix", filepath.Join(readonlySocketTestDir(t), "test.sock"))
 	if err != nil {
@@ -166,11 +170,17 @@ func TestReadonlyToolSocketKeepsAgentScope(t *testing.T) {
 
 func TestReadonlyToolProcessBindingRejectsSpoofedAndReusedIdentity(t *testing.T) {
 	n := codexTestNode(t)
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	threadA, threadB := "10000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000002"
-	publicA, publicB := "c0de-10000000000000000000000000000001", "c0de-20000000000000000000000000000002"
-	n.codices.threads[publicA], n.codices.threads[publicB] = codexSource{thread: threadA}, codexSource{thread: threadB}
-	n.codices.byPanePID, n.codices.byPanePIDStart = map[string]int{"w:p1": os.Getpid()}, map[string]string{"w:p1": procStartMarkOf(os.Getpid())}
+	publicA := n.codexPool.Register(t.TempDir(), threadA, "")
+	if publicA == "" || publicA == threadA {
+		t.Fatal("missing opaque Codex session")
+	}
+	publicB := n.codexPool.Register(t.TempDir(), threadB, "")
+	if publicB == "" || publicB == threadB {
+		t.Fatal("missing opaque Codex session")
+	}
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": publicA, "w:p2": publicB})
 	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != publicA {
 		t.Fatalf("own session denied: %q", got)
@@ -180,11 +190,11 @@ func TestReadonlyToolProcessBindingRejectsSpoofedAndReusedIdentity(t *testing.T)
 			t.Fatalf("spoofed identity admitted: %q", got)
 		}
 	}
-	n.codices.byPanePIDStart["w:p1"] = "reused"
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), "reused")
 	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
 		t.Fatalf("reused PID admitted: %q", got)
 	}
-	n.codices.byPanePIDStart["w:p1"] = ""
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), "")
 	if got := n.readonlyAgentCaller(os.Getpid(), sockRequest{CodexThreadID: threadA}); got != "" {
 		t.Fatalf("missing PID start admitted: %q", got)
 	}
@@ -272,11 +282,12 @@ func TestReadonlySocketUnknownRestrictedTokenCannotUseGeneralProtocol(t *testing
 func TestReadonlyToolAuthenticatesRealWindowsDescendant(t *testing.T) {
 	n := codexTestNode(t)
 	thread := "10000000-0000-0000-0000-000000000001"
-	public := "c0de-10000000000000000000000000000001"
-	n.codices = newCodexRegistry()
-	n.codices.threads[public] = codexSource{thread: thread}
-	n.codices.byPanePID = map[string]int{"w:p1": os.Getpid()}
-	n.codices.byPanePIDStart = map[string]string{"w:p1": procStartMarkOf(os.Getpid())}
+	resetCodexPool(n)
+	public := n.codexPool.Register(t.TempDir(), thread, "")
+	if public == "" || public == thread {
+		t.Fatal("missing opaque Codex session")
+	}
+	fixturePaneProcess(n, n.codexHome(), "w:p1", os.Getpid(), procStartMarkOf(os.Getpid()))
 	n.panes = boundPanes(map[string]string{"w:p1": public})
 	cmd := exec.CommandContext(t.Context(), filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-Command", "Start-Sleep -Seconds 20")
 	if err := cmd.Start(); err != nil {
@@ -290,11 +301,10 @@ func TestReadonlyToolAuthenticatesRealWindowsDescendant(t *testing.T) {
 
 func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	n, f, home, cwd := clearCodexNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.config.LegacyHome = filepath.Join(home, ".codex")
-	n.codices.config.Homes = []string{filepath.Join(home, ".codex")}
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: filepath.Join(home, ".codex"), Homes: []string{filepath.Join(home, ".codex")}})
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	recordtest.Edit(n.state, sidB, func(st *recordtest.Row) bool { st.AppMode = proto.ModePlan; return true })
 	var mu sync.Mutex
 	seen := map[string]bool{}

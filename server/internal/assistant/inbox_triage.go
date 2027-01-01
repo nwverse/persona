@@ -245,7 +245,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	if !allowed {
 		return "", record.ErrCannotReply
 	}
-	preDraftSeq, preDraftSeqErr := s.approvalDurable().CurrentGlobalSeq(ctx)
+	preDraftSeq, preDraftSeqErr := s.Durable().CurrentGlobalSeq(ctx)
 	current, ok := b.ItemCopy(id)
 	if !ok {
 		return "", ledger.ErrNoItem

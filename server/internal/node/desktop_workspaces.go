@@ -26,16 +26,16 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 	var out []proto.Workspace
 	var failures []proto.WorkspaceSourceError
 	sources := 0
-	homes := append([]string{n.codexHome()}, n.codexInventory().Homes...)
+	homes := append([]string{n.codexHome()}, n.codexPool.Inventory().Homes...)
 	seenHomes := map[string]bool{}
-	deadline := time.Now().Add(n.codexHomeListBudget())
+	deadline := time.Now().Add(n.CodexHomeListBudget())
 	for _, home := range homes {
 		home = canonicalCodexHome(home, n.home)
 		if home == "" || seenHomes[codexdesktop.FolderKey(home)] {
 			continue
 		}
 		seenHomes[codexdesktop.FolderKey(home)] = true
-		if n.codices != nil && !n.codexHomeReadable(home, deadline) {
+		if n.codexPool != nil && !n.CodexHomeReadable(home, deadline) {
 			continue
 		}
 		projects, order, err := codexDesktopProjects(home)

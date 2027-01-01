@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// New Chat takes the Persona page to its blank new-conversation page. On TestFlight 213 a user's tap in a long main
 /// conversation left the page as it was, and no simulator showed it (#2189). This watches each New Chat taken from a

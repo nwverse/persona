@@ -6,6 +6,7 @@
 // viewed_images (ordinary post-overlay plus source-derived folded expected objects), and recents (all 11 conversation
 // plus 10 setup complete expected objects, #9654). The sync-driver replay independently encodes bincode requests
 // and complete expected replies from the JSON inputs and expectations; no Rust test helper supplies either side.
+// Inbox compares all 65 results in ten files, including the deterministic tie extension and every search step.
 // Needs You compares all 18 canonical Agents snapshots and the bot Home Chat subset from the counts sample,
 // without applying the client-specific known differences.
 // The stream_repair replay (22 fence + 19 marker/boundary + 39 table/boundary complete objects) mirrors the Apple
@@ -1885,7 +1886,109 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
         "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"invalid\",\"todos\":[],\"sessions\":[],\"interactions\":[],\"plans\":{},\"feed\":[]}");
 }
 
+/* ---------- To-do triage: only the operation and input cross the ABI ---------- */
+
+static int triage_matches(const JValue *got, const JValue *want, const char *op) {
+    if (!got || !want || want->kind != J_OBJECT) return 0;
+    if (strcmp(op, "triage") == 0) {
+        const char *last = jstr(jget(got, "last"));
+        if (!last || !*last || jcount(got) != 3) return 0;
+        /* Only the activity case specifies an instant. No other fields may differ or be missing. */
+        if (!jget(want, "last")) {
+            return jcount(want) == 2 && jstr(jget(want, "section")) && jstr(jget(want, "rule")) &&
+                   jstr(jget(got, "section")) && jstr(jget(got, "rule")) &&
+                   jequal(jget(got, "section"), jget(want, "section")) && jequal(jget(got, "rule"), jget(want, "rule"));
+        }
+    }
+    return jequal(got, want);
+}
+
+static void check_triage(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *file, *operation, *control; size_t count; } suites[] = {
+        {"triage.json", "triage", "rule", 75}, {"groups.json", "groups", "open", 14}, {"related.json", "related", "keys", 3},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != sizeof(suites) / sizeof(suites[0])) {
+        fail("triage", "manifest", "missing or unexpected suite set");
+        jfree(manifest);
+        return;
+    }
+    const char *seen[92];
+    size_t total = 0;
+    for (size_t f = 0; f < sizeof(suites) / sizeof(suites[0]); f++) {
+        const char *file = suites[f].file, *op = suites[f].operation;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/triage/%s", fixtures, file);
+        JValue *doc = load_json(path), *cases = jget(doc, "cases"), *names = jget(manifest, file);
+        long version = -1;
+        if (!jint(jget(doc, "version"), &version) || version != 1 || jcount(names) != suites[f].count ||
+            jcount(cases) != suites[f].count) {
+            fail("triage", file, "version or case count differs");
+            jfree(doc);
+            continue;
+        }
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[f].count; i++) {
+            JValue *c = jat(cases, i);
+            const char *name = jstr(jget(c, "name")), *pinned = jstr(jat(names, i));
+            if (!name || !*name || !pinned || strcmp(name, pinned) || manifest_has(seen, total, pinned)) {
+                fail("triage", file, "case name, uniqueness or order differs");
+                continue;
+            }
+            seen[total++] = pinned; /* borrowed from the manifest, which outlives all three suites */
+            JValue *request = jnew(J_OBJECT);
+            jset(request, "operation", jstring(op));
+            jset(request, "input", jclone(jget(c, "input")));
+            JValue *actual = project_case(persona_core_project_triage, request);
+            JValue *expected = jclone(jget(c, "expected"));
+            if (strcmp(op, "groups") == 0 && !jget(expected, "cancelled")) jset(expected, "cancelled", jnumber(0));
+            if (!triage_matches(actual, expected, op)) {
+                fail("triage", name, "decision, ordered rows, counts or keys differ");
+            } else {
+                matched++;
+                if (!jset(expected, suites[f].control, jnumber(-1)) || triage_matches(actual, expected, op)) {
+                    fail("triage", name, "wrong expectation not detected");
+                }
+            }
+            jfree(expected);
+            jfree(actual);
+            jfree(request);
+        }
+        if (matched != suites[f].count) fail("triage", file, "incomplete replay");
+        printf("c-abi: triage/%s %zu/%zu results\n", file, matched, suites[f].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+    expect_empty(persona_core_project_triage, "triage", "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_triage, "triage", "invalid_json", "not JSON");
+    expect_empty(persona_core_project_triage, "triage", "missing_input", "{\"operation\":\"triage\"}");
+    expect_empty(persona_core_project_triage, "triage", "invalid_time",
+        "{\"operation\":\"groups\",\"input\":{\"now\":\"bad\",\"sessions\":[],\"todos\":[],\"include_quiet\":false}}");
+}
+
 /* ---------- session search: one shared inventory and clock, one query at a time ---------- */
+
+static void check_search_web_compat(const char *fixtures) {
+    static const char *const names[] = {"legacy_offline_errors", "herdr_display_titles"};
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/session-search/web-compat.json", fixtures);
+    JValue *doc = load_json(path);
+    const JValue *cases = jget(doc, "cases");
+    size_t count = sizeof(names) / sizeof(names[0]);
+    if (jcount(cases) != count) fail("session-search", "web-compat.json", "wrong case count");
+    for (size_t i = 0; i < count; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        const JValue *expected = jget(c, "expected");
+        JValue *actual = project_case(persona_core_project_session_search, jget(c, "input"));
+        if (!name || strcmp(name, names[i]) || !actual || !expected || expected->kind != J_ARRAY ||
+            !jequal(actual, expected)) {
+            fail("session-search", names[i], "Web case name or ordered hits differ");
+        }
+        jfree(actual);
+    }
+    jfree(doc);
+}
 
 static void check_session_search(const char *fixtures, const char *manifest_path) {
     const char *domain = "session-search";
@@ -1954,6 +2057,86 @@ done:
     jfree(input);
     jfree(names);
     jfree(doc);
+}
+
+/* ---------- Inbox: keep the caller's five headings separate from the original case inputs ---------- */
+
+static void check_inbox(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *file; size_t count; } suites[] = {
+        {"item_state.json", 2}, {"hub_order.json", 3}, {"sections.json", 6}, {"filters.json", 9},
+        {"agents.json", 6}, {"ties.json", 2}, {"status.json", 3}, {"bar.json", 23},
+        {"bar_landing.json", 7}, {"bar_search.json", 4},
+    };
+    const char *domain = "inbox";
+    JValue *manifest = load_json(manifest_path);
+    const JValue *files = jget(manifest, "files"), *titles = jget(manifest, "section_titles");
+    if (jcount(files) != sizeof(suites) / sizeof(suites[0]) || jcount(titles) != 5) {
+        fail(domain, "manifest", "missing or unexpected suite set or headings");
+        jfree(manifest);
+        return;
+    }
+    size_t total = 0;
+    for (size_t f = 0; f < sizeof(suites) / sizeof(suites[0]); ++f) {
+        char path[4096];
+        const char *file = suites[f].file;
+        snprintf(path, sizeof(path), "%s/inbox/%s", fixtures, file);
+        JValue *doc = load_json(path);
+        const JValue *suite = jget(files, file), *names = jget(suite, "cases");
+        const JValue *cases = jget(doc, "cases"), *op = jget(doc, "operation");
+        long version = 0;
+        if (!jint(jget(doc, "schema_version"), &version) || version != 1 || !jstr(op) ||
+            !jstr(jget(suite, "operation")) || !jequal(op, jget(suite, "operation")) ||
+            !names || names->kind != J_ARRAY || jcount(names) != suites[f].count ||
+            !cases || cases->kind != J_ARRAY || jcount(cases) != suites[f].count) {
+            fail(domain, file, "schema, operation or count differs");
+            jfree(doc);
+            continue;
+        }
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[f].count; ++i) {
+            const JValue *c = jat(cases, i), *expected = jget(c, "expected");
+            const char *name = jstr(jget(c, "name"));
+            if (!name || !*name || !jequal(jget(c, "name"), jat(names, i))) {
+                fail(domain, file, "case name or order differs");
+                continue;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate case within file");
+            }
+            JValue *request = jnew(J_OBJECT);
+            if (!jset(request, "operation", jclone(op)) || !jset(request, "input", jclone(jget(c, "input"))) ||
+                (!strcmp(jstr(op), "inbox_list") && !jset(request, "section_titles", jclone(titles)))) {
+                fail(domain, name, "could not build request");
+                jfree(request);
+                continue;
+            }
+            JValue *actual = project_case(persona_core_project_inbox, request);
+            jfree(request);
+            if (!actual || !expected || expected->kind != J_OBJECT || !jcount(expected) || !jequal(actual, expected)) {
+                fail(domain, name, "complete expected object differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(expected);
+                if (!jset(wrong, expected->u.object.members[0].key, jnumber(-1)) || jequal(actual, wrong)) {
+                    fail(domain, name, "wrong field not detected");
+                }
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        printf("c-abi: inbox/%s %zu/%zu complete results\n", file, matched, suites[f].count);
+        total += matched;
+        jfree(doc);
+    }
+    jfree(manifest);
+    if (total != 65) fail(domain, "manifest", "expected 65 complete results");
+    expect_empty(persona_core_project_inbox, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_inbox, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_inbox, domain, "missing_fields", "{}");
+    expect_empty(persona_core_project_inbox, domain, "positional_array", "[\"hub_inbox_order\",{\"items\":[]}]");
+    expect_empty(persona_core_project_inbox, domain, "invalid_time",
+        "{\"operation\":\"hub_inbox_order\",\"input\":{\"items\":[{\"id\":\"i\",\"account\":\"a\",\"kind\":\"dm\","
+        "\"title\":\"\",\"preview\":\"\",\"updated_at\":\"bad\"}]}}");
 }
 
 /* ---------- recents: the same original JSON documents as the ArkTS host replay ---------- */
@@ -2375,8 +2558,8 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest>\n");
+    if (argc != 6) {
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> <inbox manifest> <triage manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2385,7 +2568,10 @@ int main(int argc, char **argv) {
         "lines/ios/differences.json", "lines/folds.json", "lines/frozen.json", "lines/layout.json",
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
-        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json",
+        "triage/triage.json", "triage/groups.json", "triage/related.json",
+        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json", "session-search/web-compat.json",
+        "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
+        "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2402,7 +2588,10 @@ int main(int argc, char **argv) {
     check_sort(argv[1]);
     check_needs_you(argv[1]);
     check_entries(argv[1], argv[2]);
+    check_triage(argv[1], argv[5]);
     check_session_search(argv[1], argv[3]);
+    check_search_web_compat(argv[1]);
+    check_inbox(argv[1], argv[4]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2421,6 +2610,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, session-search 32, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, triage 75+14+3, session-search 32+2 Web, inbox 65, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

@@ -1,11 +1,15 @@
 package persona.core.designsystem
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.selection.DisableSelection
@@ -15,6 +19,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
@@ -29,6 +35,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.TextUnitType
 import androidx.compose.ui.unit.isSpecified
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
@@ -289,4 +296,123 @@ fun buildExternalLinkTailContent(
         }
     }
     return content to extraArrowWidthPx
+}
+
+/**
+ * Deterministic circular monogram avatar for an inline person pill or profile card, matching Web `PersonAvatar`
+ * (image when loaded; otherwise a circular tinted monogram with the first grapheme of [name]).
+ */
+@Composable
+fun PersonCircleAvatar(
+    name: String,
+    size: Dp,
+    modifier: Modifier = Modifier,
+    image: Painter? = null,
+) {
+    val palette = PersonaTheme.palette
+    val (tintBg, tintInk) = when (kotlin.math.abs(name.hashCode()) % 3) {
+        0 -> palette.accentSoft to palette.accent
+        1 -> palette.diffAddFill to palette.diffAdd
+        else -> palette.surfaceStrong to palette.ink2
+    }
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(tintBg),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (image != null) {
+            Image(
+                painter = image,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            val initial = firstCharacter(name).ifEmpty { "?" }.uppercase(Locale.ROOT)
+            Text(
+                text = initial,
+                style = PersonaTheme.type.label.copy(
+                    fontSize = TextUnit((size.value * 0.56f).coerceAtLeast(9f), TextUnitType.Sp),
+                    lineHeight = TextUnit.Unspecified,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = tintInk,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/**
+ * Builds a measured [InlineTextContent] for an inline person capsule (`people_lookup`):
+ * a rounded neutral capsule containing a circular avatar (16–18dp, loaded via Hub `/api/v1/avatars/...`
+ * or monogram fallback) on the left and the person's display [name] on the right.
+ */
+fun buildInlinePersonPillContent(
+    name: String,
+    baseStyle: TextStyle,
+    fallbackStyle: TextStyle,
+    palette: PersonaPalette,
+    textMeasurer: TextMeasurer,
+    density: Density,
+    maxPillWidthPx: Int,
+    avatarContent: @Composable (Dp) -> Unit,
+): InlineTextContent {
+    val baseSize = if (baseStyle.fontSize.isSpecified) baseStyle.fontSize else fallbackStyle.fontSize
+    val nameStyle = baseStyle.copy(
+        fontSize = baseSize * 0.92f,
+        lineHeight = TextUnit.Unspecified,
+        fontWeight = FontWeight.Medium,
+        color = palette.ink,
+    )
+    val avatarDp: Dp = with(density) {
+        (baseSize.toDp() * 1.08f).coerceIn(Tokens.Space.Standard.l, Tokens.Size.badge)
+    }
+    val startPad = Tokens.Space.Standard.xxs
+    val endPad = Tokens.Space.Standard.sm
+    val gap = Tokens.Space.Standard.xs
+    val border = RichTextTokens.fileChipBorder
+    val padV = RichTextTokens.fileChipPadV
+    val measured = textMeasurer.measure(name, style = nameStyle, maxLines = 1, softWrap = false)
+    val chromeWidthPx = with(density) { (startPad + avatarDp + gap + endPad + border * 2).roundToPx() }
+    val verticalChromePx = with(density) { (padV * 2 + border * 2).roundToPx() }
+    val capWidthPx = with(density) { Tokens.Size.box280.roundToPx() }.coerceAtMost(maxPillWidthPx)
+    val widthPx = (measured.size.width + chromeWidthPx + 2).coerceAtMost(capWidthPx.coerceAtLeast(chromeWidthPx + 24))
+    val heightPx = maxOf(measured.size.height, with(density) { avatarDp.roundToPx() }) + verticalChromePx
+    val placeholder = with(density) {
+        Placeholder(
+            width = widthPx.toSp(),
+            height = heightPx.toSp(),
+            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+        )
+    }
+    val shape = RoundedCornerShape(percent = Tokens.Shape.capsulePercent.toInt())
+    return InlineTextContent(placeholder) {
+        DisableSelection {
+            val currentPalette = PersonaTheme.palette
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(shape)
+                    .background(currentPalette.inlineCodeFill)
+                    .border(border, currentPalette.line, shape)
+                    .padding(start = startPad, end = endPad)
+                    .clearAndSetSemantics {},
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                avatarContent(avatarDp)
+                Text(
+                    text = name,
+                    style = nameStyle.copy(color = currentPalette.ink),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
 }

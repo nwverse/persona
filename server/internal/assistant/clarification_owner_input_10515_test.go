@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -65,7 +66,7 @@ func TestClarificationIsOwnerInputNotApprovalAndFreshAllowRunsOnce10515(t *testi
 	allow := true
 	// A remembered/proxy grant is not the fresh owner decision and cannot consume the card.
 	p := cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_owner_input_question_10515")
-	if err := resolveFlow.AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow, Remembered: true}, false, false, cardbook.NewAnswerer("", cardbooktest.Any)); err == nil {
+	if err := (approvaldurable.ResolveFlow{}).AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow, Remembered: true}, false, false, cardbook.NewAnswerer("", cardbooktest.Any)); err == nil {
 		t.Error("a remembered grant was accepted as fresh owner authorization")
 	}
 	if applies.Load() != 0 {
@@ -91,7 +92,7 @@ func TestClarificationKeepsWorkspaceContextVerbatim10515(t *testing.T) {
 	preparedTestConversation(ft)
 	done := startPreparedTest(t, ft, "ix_workspace_question_10515", "", nil)
 	question := `<persona-context kind="workspace" title="Project" machine="mac" cwd="/work/project">Project files</persona-context>Why is this change needed?`
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_workspace_question_10515", question, "workspace-question-10515", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_workspace_question_10515", question, "workspace-question-10515", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -109,13 +110,13 @@ func TestAttributedClarificationAnswerCannotAuthorizeApply10515(t *testing.T) {
 		applies.Add(1)
 		return "unexpected", nil
 	})
-	if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_proxy_question_10515", "Question only", "proxy-question-10515", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_proxy_question_10515", "Question only", "proxy-question-10515", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
 	allow := true
 	p := cardbooktest.Pending(t, &ft.s.fleet.cards, "ix_proxy_question_10515")
-	if err := resolveFlow.AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}, false, false, cardbook.NewAnswerer("", cardbooktest.Any)); err != nil {
+	if err := (approvaldurable.ResolveFlow{}).AnswerPrepared(resolvePortFor(ft.s), context.Background(), p, proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}, false, false, cardbook.NewAnswerer("", cardbooktest.Any)); err != nil {
 		t.Fatalf("attributed answer was not handled as a non-owner answer: %v", err)
 	}
 	if applies.Load() != 0 {

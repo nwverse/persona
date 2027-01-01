@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -30,6 +31,12 @@ const (
 	RTCSignalVersion = 1
 	// RTCMethodSignal is the node RPC that accepts one validated signaling envelope on a capable node.
 	RTCMethodSignal = "preview.rtc.signal"
+
+	// previewScreenShareModule is the built-in module providing the node preview.rtc.signal media service.
+	previewScreenShareModule = "screen-share"
+	// PreviewScreenShareModuleFeature is the hub feature flag the root registers with its live node module sync so a
+	// runtime screen-share switch pushes node.configure to connected nodes.
+	PreviewScreenShareModuleFeature = "module." + previewScreenShareModule
 
 	// Signaling payload kinds.
 	RTCSignalOffer     = "offer"
@@ -241,6 +248,24 @@ func validRTCFallbackReason(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// LiveNodeInfo applies the live screen-share module switch to a node's cached handshake. preview_webrtc_v1 is
+// routable only while the module is on: a manager that publishes the modules marker and omits the module flag makes
+// routing treat the capability as withdrawn, while an older manager without the marker leaves the node's
+// announced capabilities untouched. The input capability slice is not mutated, so turning the module back on
+// restores routing without a reconnect.
+func LiveNodeInfo(info NodeInfo, state taskcaps.ModuleState) NodeInfo {
+	if !slices.Contains(info.Capabilities, nodeproto.PreviewWebRTCV1) {
+		return info
+	}
+	if !state.SwitchKnown() || state.SwitchAllowed(previewScreenShareModule, "") {
+		return info
+	}
+	info.Capabilities = slices.DeleteFunc(slices.Clone(info.Capabilities), func(capability string) bool {
+		return capability == nodeproto.PreviewWebRTCV1
+	})
+	return info
 }
 
 // NegotiateRTCTransport chooses the preview transport for one hub/node pair. An old hub has no signaling route and

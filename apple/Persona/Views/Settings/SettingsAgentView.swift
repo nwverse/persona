@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Agent tools and automation retain their existing routes for saved links and launch arguments.

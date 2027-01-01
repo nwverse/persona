@@ -217,6 +217,38 @@ nonisolated struct ApprovalMessagePreview: Codable, Hashable, Sendable {
     }
 }
 
+/// Static display facts from the node's command gate for a `gated_command` card (server `proto.GatedCommandSummary`).
+/// The presence of this trusted field is what matters to the outbound body review: a gated command can be a degraded
+/// gated Lark send with no canonical preview or editable draft. Every subfield decodes leniently, and a present but
+/// malformed whole payload still decodes to a non-nil empty summary so the gate is never silently lost and the full
+/// card fails closed instead of reopening Allow (U1 P0-1).
+nonisolated struct GatedCommandSummary: Codable, Hashable, Sendable {
+    var risk: String? = nil
+    var script: Bool? = nil
+    var references: [String]? = nil
+    var interpreters: [String]? = nil
+    var lineCount: Int? = nil
+    var localFiles: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case risk, script, references, interpreters
+        case lineCount = "line_count"
+        case localFiles = "local_files"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        risk = c.decodeLossyIfPresent(String.self, forKey: .risk)
+        script = c.decodeLossyIfPresent(Bool.self, forKey: .script)
+        references = c.decodeLossyIfPresent([String].self, forKey: .references)
+        interpreters = c.decodeLossyIfPresent([String].self, forKey: .interpreters)
+        lineCount = c.decodeLossyIfPresent(Int.self, forKey: .lineCount)
+        localFiles = c.decodeLossyIfPresent(Bool.self, forKey: .localFiles)
+    }
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -288,13 +320,40 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var messagePreview: ApprovalMessagePreview? = nil
     /// Trusted server flag for an outward write; runtimes and nodes cannot declare it. Absent on older hubs.
     var outwardWrite: Bool? = nil
+    /// Trusted node command-gate summary (`gated_command`). A present non-null value marks a gated command, which can
+    /// be a degraded gated Lark send without a canonical body; malformed payloads decode to an empty non-nil summary.
+    var gatedCommand: GatedCommandSummary? = nil
+    /// The eight outward message channels the hub names (`proto.OutwardMessageChannel`).
+    static let outwardMessageChannels: Set<String> = [
+        "message_send", "larkx_send", "larkx_send_dm", "larkx_edit",
+        "mail_send", "collab_send", "mcp_outward", "larkcli",
+    ]
+    /// True when `toolName` names one of the eight outward message channels (`proto.OutwardMessageChannel`).
+    static func isOutwardMessageChannel(_ toolName: String?) -> Bool {
+        guard let tool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
+        return outwardMessageChannels.contains(tool)
+    }
+    /// True when the card writes outward: the trusted flag, a canonical preview, a non-blank editable draft, or one of
+    /// the eight outward message channels (`proto.Interaction.IsOutwardCard`). Outward cards never quick-approve from a
+    /// faceless or compact surface; the complete card shows the message before Allow.
+    var isOutwardCard: Bool {
+        if outwardWrite == true || messagePreview != nil { return true }
+        if editableText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
+        return Self.isOutwardMessageChannel(toolName)
+    }
     /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
     /// before it, and from one in a shape this build cannot read: the app's own rules then.
     var card: PendingCard? = nil
     /// True when the card offers explicit outbound sender identities to pick from.
     var hasSenderOptions: Bool { !(senderOptions ?? []).isEmpty }
-    /// True when the card carries an editable outbound message body.
-    var hasEditableText: Bool { editableText != nil }
+    /// True when the card carries a non-blank `default_sender` identity (including cards without `sender_options`).
+    var hasDefaultSender: Bool {
+        defaultSender?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+    /// True when the card carries a non-blank editable outbound message body.
+    var hasEditableText: Bool {
+        editableText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
     /// True when the card carries blocking voice-lint findings requiring owner review and acknowledgement.
     var hasVoiceLintHardBlocks: Bool { !(lintReport?.hardBlocks ?? []).isEmpty }
     /// True when the card carries any voice-lint diagnostics (hard blocks, soft hints, or pre-card auto-fixes).
@@ -310,9 +369,11 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var requiresInteractiveApproval: Bool {
         kind == .permission && (hasSenderOptions || hasEditableText || hasVoiceLintHardBlocks)
     }
-    /// True when the in-chat permission card should render `OutboundPermissionForm` (all interactive approval cards plus non-blocking voice-lint diagnostics or draft-hash binding).
+    /// True when the in-chat permission card should render `OutboundPermissionForm` (all interactive approval cards,
+    /// a read-only default sender identity, non-blocking voice-lint diagnostics, or draft-hash binding).
     var usesOutboundPermissionForm: Bool {
-        requiresInteractiveApproval || (kind == .permission && (hasVoiceLintDiagnostics || hasDraftSHA256))
+        requiresInteractiveApproval
+            || (kind == .permission && (hasVoiceLintDiagnostics || hasDraftSHA256 || hasDefaultSender))
     }
     /// Form fields or password-run inputs that route to `PermissionInputForm`.
     var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
@@ -322,12 +383,15 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var requiresFullCardReview: Bool { requiresReview == true || card?.requiresReview == true }
     /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
     /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
-    /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards, and
-    /// cards marked `requires_review`.
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards,
+    /// cards marked `requires_review`, and every outward message card (quick surfaces do not show the message body).
     var requiresInput: Bool {
         requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval
-            || requiresFullCardReview || outboundMessageReview?.isBlocked == true
+            || requiresFullCardReview || isOutwardCard || outboundMessageReview?.isBlocked == true
     }
+    /// Whether a faceless or compact surface (notification, Siri, watch, Live Activity, urgent call, list preview
+    /// card) may one-tap allow this card. Outward cards always open the complete card instead.
+    var allowsQuickApproval: Bool { !requiresInput }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -511,6 +575,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              noHandBack = "no_hand_back", requiresReview = "requires_review", senderOptions = "sender_options", defaultSender = "default_sender",
              editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
              messagePreview = "message_preview", outwardWrite = "outward_write",
+             gatedCommand = "gated_command",
              card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
              reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
@@ -604,6 +669,13 @@ nonisolated extension Interaction {
         draftSHA256 = c.decodeLossyIfPresent(String.self, forKey: .draftSHA256)
         messagePreview = c.decodeLossyIfPresent(ApprovalMessagePreview.self, forKey: .messagePreview)
         outwardWrite = c.decodeLossyIfPresent(Bool.self, forKey: .outwardWrite)
+        // A present, non-null gated_command must stay non-nil even when its shape is malformed: dropping the gate would
+        // reopen the full-card Allow path for a degraded gated send. Absent or explicit null stays nil.
+        if c.contains(.gatedCommand), (try? c.decodeNil(forKey: .gatedCommand)) != true {
+            gatedCommand = c.decodeLossyIfPresent(GatedCommandSummary.self, forKey: .gatedCommand) ?? GatedCommandSummary()
+        } else {
+            gatedCommand = nil
+        }
         // One in a shape this build does not know never takes the card with it.
         card = c.decodeLossyIfPresent(PendingCard.self, forKey: .card)
         reviewReport = try c.decodeIfPresent(String.self, forKey: .reviewReport)
@@ -694,6 +766,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(draftSHA256, forKey: .draftSHA256)
         try c.encodeIfPresent(messagePreview, forKey: .messagePreview)
         try c.encodeIfPresent(outwardWrite, forKey: .outwardWrite)
+        try c.encodeIfPresent(gatedCommand, forKey: .gatedCommand)
         try c.encodeIfPresent(card, forKey: .card)
         try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
         try c.encodeIfPresent(reviewCount, forKey: .reviewCount)

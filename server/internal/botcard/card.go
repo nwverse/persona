@@ -547,12 +547,44 @@ func CardMarkdown(s string) string {
 func listIndent(s string) string {
 	lines := strings.Split(s, "\n")
 	var levels []int // the indent width of each open nesting level, outermost first
+	type listDelta struct {
+		col   int
+		delta int
+	}
+	var deltas []listDelta // aligned 1:1 with tracker.listCols
 	tracker := newMarkdownBlockTracker()
 	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			indent := leadingIndentColumns(line)
+			stayInFence := tracker.fenceChar != 0 &&
+				(isClosingFenceAt(line, tracker.fenceChar, tracker.fenceLen, tracker.fenceMaxClose) ||
+					tracker.fenceMinIndent == 0 || indent >= tracker.fenceMinIndent)
+			stayInIndented := tracker.inIndentedCode && indent >= tracker.indentedCodeMinIndent
+			if !stayInFence && !stayInIndented {
+				for len(deltas) > 0 && indent < deltas[len(deltas)-1].col {
+					deltas = deltas[:len(deltas)-1]
+				}
+			}
+		}
 		if tracker.step(line) {
+			if len(deltas) > len(tracker.listCols) {
+				deltas = deltas[:len(tracker.listCols)]
+			}
+			if tracker.inIndentedCode && len(deltas) > 0 {
+				if d := deltas[len(deltas)-1].delta; d > 0 {
+					lines[i] = shiftIndentedCodeLine(line, d)
+				}
+			}
 			continue
 		}
-		t := strings.TrimSpace(line)
+		if len(deltas) > len(tracker.listCols) {
+			deltas = deltas[:len(tracker.listCols)]
+		}
+		appended := len(tracker.listCols) > len(deltas)
+		for len(deltas) < len(tracker.listCols) {
+			deltas = append(deltas, listDelta{col: tracker.listCols[len(deltas)]})
+		}
 		m := listItemRe.FindStringSubmatchIndex(line)
 		if m == nil {
 			if t != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
@@ -579,8 +611,24 @@ func listIndent(s string) string {
 			levels = append(levels, w)
 		}
 		lines[i] = strings.Repeat("    ", len(levels)-1) + rest
+		if appended && len(deltas) > 0 {
+			if newCol, ok := listItemContentCol(lines[i]); ok && newCol > deltas[len(deltas)-1].col {
+				deltas[len(deltas)-1].delta = newCol - deltas[len(deltas)-1].col
+			}
+		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+func shiftIndentedCodeLine(line string, delta int) string {
+	if delta <= 0 {
+		return line
+	}
+	idx, cols := leadingIndentPos(line)
+	if strings.ContainsRune(line[:idx], '\t') {
+		return strings.Repeat(" ", cols+delta) + line[idx:]
+	}
+	return strings.Repeat(" ", delta) + line
 }
 
 func alertTitle(kind string) string {

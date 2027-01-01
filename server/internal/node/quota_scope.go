@@ -38,11 +38,11 @@ func (n *Node) setTerminalQuotaScope(s *proto.Session) {
 	sources := []usagequota.ProfileDirSource{
 		claude.NewProfileDirSource(func(id string) string { return n.claudeTranscript(id, false) }),
 		codex.NewProfileDirSource(func(id string) string {
-			source, ok := n.codexSource(id)
+			source, ok := n.codexPool.Source(id)
 			if !ok {
 				return ""
 			}
-			return source.home
+			return source.Home()
 		}),
 	}
 	usagequota.ApplyTerminalQuotaScope(s, sources, realPath)

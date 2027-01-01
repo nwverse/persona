@@ -303,6 +303,12 @@ normal and build dependencies with `cargo tree` for the actual target and featur
 notice task the same features as the library and track the Cargo manifests as inputs: enabling an optional
 dependency already in the lockfile need not change `Cargo.lock`. Test the export guard against debug too.
 
+## Inbox substring search is not whole-string lowercasing (#52084)
+
+Kotlin's `contains(ignoreCase = true)` compares one character at a time. Lowercasing the whole field and
+query separately can miss a Greek sigma at a word boundary. Full case folding can instead match two letters
+against a single sharp s. Compare both matches and nonmatches with `InboxList.kt` when sharing this predicate.
+
 ## Native libraries on a Windows host (#32355)
 
 Building `:core:rustcore-android` and `:core:terminal-vt-android` on Windows (`docs/android/android.md`, "Windows host")

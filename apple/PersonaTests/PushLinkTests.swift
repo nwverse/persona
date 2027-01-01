@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The page a push opens (#19126, `PushLink`): an app path the hub allows becomes `persona://app<path>` for the modules;
 /// one no module claims opens the app's own page; anything else, or no link at all (an older hub), opens what a tap

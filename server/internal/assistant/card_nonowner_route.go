@@ -404,7 +404,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return true
 	}
 	// Keep the explicit bot write-approval route; supervising read-only approvals use the same accountable internal route.
-	if src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
+	if src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && mirrorsFor(s).NonMain(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
 		s.showInteractiveOwnerPermission(ix)
 		return true
 	}
@@ -457,7 +457,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		case cardbook.RouteMoved:
 			continue // ownership moved during resolution: recompute the reviewer and task binding
 		case cardbook.RouteNoTime:
-			s.show(card)
+			s.ShowCard(card)
 			return true
 		case cardbook.RouteAttached:
 			shown, to, home = card, resolvedTo, resolvedHome
@@ -469,7 +469,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	if to == "" { // every attempt raced an ownership move; reconcile later
 		return true
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	if v, suppressed := s.cardBurstTracker().ShouldSuppressNonOwnerRelay(ix.ID, unattended || (!bounded && !ix.ExpiresAt.IsZero())); suppressed {
 		s.noteCardBurstCoalesced(ix, v, "nonowner_route")
 		return true
@@ -603,7 +603,7 @@ var errStandalonePermissionStale = errors.New("the main conversation no longer h
 func (s *Service) enqueueCardRelayLive(to, homeMachine string, msg relay.Message) (rung, machine string, ok bool) {
 	rung, machine, ok = s.relays.EnqueueRoutedCard(to, s.canonical(homeMachine), msg, relayCards{s})
 	if ok {
-		go s.releaseHeldAsks(rung)
+		go s.ReleaseHeldAsks(rung)
 	}
 	return rung, machine, ok
 }

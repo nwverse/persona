@@ -108,7 +108,7 @@ export function setBuildWaiting(value: boolean) {
 const ASK_MS = 4000;
 
 /** Whether to drop the cached shell before the reload: only when this page's build is gone from the server (a redeploy:
- *  the file the error names, else the page's entry script, answers 404 or 410). When the file cannot be had at all (the
+ *  the file the error names, else the page's entry script, answers 404 or 410 directly). When the file cannot be had at all (the
  *  server out of reach while the browser reports itself online) the reload must find the service worker's copy, so the
  *  shell stays. index.html's boot guard asks the same way (askServer). */
 export async function staleBuild(error: unknown): Promise<boolean> {
@@ -124,8 +124,8 @@ export async function staleBuild(error: unknown): Promise<boolean> {
   // A timer of its own, not AbortSignal.timeout, which older browsers lack (Safari before 16): the reload waits at most
   // ASK_MS for the answer wherever it runs.
   const abort = typeof AbortController === "function" ? new AbortController() : undefined;
-  const ask = fetch(url, { method: "HEAD", cache: "no-store", credentials: "same-origin", signal: abort?.signal }).then(
-    (r) => r.status === 404 || r.status === 410,
+  const ask = fetch(url, { method: "HEAD", cache: "no-store", credentials: "same-origin", redirect: "manual", signal: abort?.signal }).then(
+    (r) => !r.redirected && (r.status === 404 || r.status === 410),
     () => false,
   );
   return raceTimeout(ask, ASK_MS, () => (abort?.abort(), false));
@@ -146,11 +146,11 @@ function reserveReload(): boolean {
     sessionStorage.setItem(RELOADED, entry ? `${Date.now()}|${entry}` : String(Date.now()));
     return true;
   } catch {
-    // Without sessionStorage, avoid an infinite reload loop when this navigation is already a reload.
+    // A boot retry uses location.replace, so it can appear as a fresh navigation.
     const nav = typeof performance !== "undefined"
       ? (performance.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined)
       : undefined;
-    return nav?.type !== "reload";
+    return nav?.type !== "reload" && (typeof location === "undefined" || !new URLSearchParams(location.search).has("_boot_r"));
   }
 }
 

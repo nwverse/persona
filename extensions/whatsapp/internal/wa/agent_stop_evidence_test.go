@@ -12,7 +12,7 @@ import (
 )
 
 func TestAgentStopMissingEvidence(t *testing.T) {
-	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+	for _, status := range []int{http.StatusOK, http.StatusBadGateway, http.StatusGatewayTimeout} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			dir := t.TempDir()
 			conn, be, fh, _, now := setupAgentTest(t, regCfg(), dir)
@@ -207,6 +207,92 @@ func TestAgentStopFallbackEvidence(t *testing.T) {
 			}
 			if n := interrupts.Load(); n > 1 || (n == 1) != (tc.interrupt != "") {
 				t.Errorf("unexpected interrupt count %d", n)
+			}
+		})
+	}
+}
+
+// A Hub without sessions_lookup can ignore session_id and return an ordinary
+// page. Only a unique active match on that page can receive an interrupt.
+func TestAgentStopLegacyPage(t *testing.T) {
+	const (
+		active       = `{"machine_id":"m","session_id":"s","status":"working","title":"same"}`
+		starting     = `{"machine_id":"m","session_id":"s","status":"idle","starting":true}`
+		otherMachine = `{"machine_id":"other","session_id":"s","status":"working","title":"same"}`
+		otherSession = `{"machine_id":"m","session_id":"s2","status":"working","title":"same"}`
+		idle         = `{"machine_id":"m","session_id":"s","status":"idle"}`
+		hidden       = `{"machine_id":"m","session_id":"s","status":"working","hidden_by_directory":true}`
+		archived     = `{"machine_id":"m","session_id":"s","status":"working","archived":true}`
+		blocked      = `{"machine_id":"m","session_id":"s","status":"blocked"}`
+		stale        = `{"machine_id":"m","session_id":"s","status":"working","state":"offline","updated_at":"2000-01-01T00:00:00Z"}`
+		unknown      = `{"machine_id":"m","session_id":"s","status":"unknown","starting":true}`
+		resumed      = `{"machine_id":"m","session_id":"s","status":"working","updated_at":"2000-01-01T00:00:00Z"}`
+	)
+	for _, tc := range []struct {
+		name                     string
+		rows                     []string
+		more, interrupt, settled bool
+	}{
+		{"target after unrelated rows", []string{otherMachine, otherSession, active}, false, true, true},
+		{"target before unrelated rows", []string{starting, otherSession, otherMachine}, true, true, true},
+		{"partial page with one row", []string{active}, true, true, true},
+		{"resumed with retained update time", []string{resumed}, false, true, true},
+		{"retained time without settlement", []string{otherMachine, resumed}, true, true, false},
+		{"accepted only", []string{otherMachine, active}, true, true, false},
+		{"target outside page", []string{otherMachine, otherSession}, true, false, false},
+		{"duplicate conflicting target", []string{active, idle}, true, false, false},
+		{"inactive target", []string{otherSession, idle}, false, false, false},
+		{"hidden target", []string{otherSession, hidden}, true, false, false},
+		{"archived target", []string{otherSession, archived}, false, false, false},
+		{"blocked target", []string{otherSession, blocked}, false, false, false},
+		{"stale target", []string{otherSession, stale}, false, false, false},
+		{"unknown target", []string{otherSession, unknown}, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, be, fh, _, now := setupAgentTest(t, regCfg(), t.TempDir())
+			run := regStartOne(t, conn, fh, *now)
+			run.MachineID, run.SessionID = "m", "s"
+			var stops, reads, interrupts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /api/v1/assistant/conversations/s/stop":
+					stops.Add(1)
+					conn.agent.mu.Lock()
+					suppressed := !run.takesReplies() && run.StopPending
+					conn.agent.mu.Unlock()
+					if !suppressed {
+						t.Error("local stop must precede the Hub call")
+					}
+					w.WriteHeader(http.StatusNotFound)
+				case "GET /api/v1/sessions":
+					reads.Add(1)
+					total := len(tc.rows)
+					if tc.more {
+						total += 50
+					}
+					fmt.Fprintf(w, `{"sessions":[%s],"total":%d,"has_more":%t}`, strings.Join(tc.rows, ","), total, tc.more)
+				case "POST /api/v1/sessions/m/s/interrupt":
+					interrupts.Add(1)
+					fmt.Fprintf(w, `{"ok":true,"settled":%t}`, tc.settled)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			conn.agent.hub = newHubAPI(srv.URL, "synthetic")
+			stop := regOwnMsg("STOP1", regFriend, "/stop", now.Add(time.Second))
+			deliverLive(conn, stop, Chat{Kind: "dm"})
+			deliverLive(conn, stop, Chat{Kind: "dm"})
+			if n := interrupts.Load(); stops.Load() != 1 || reads.Load() != 1 || n > 1 || (n == 1) != tc.interrupt {
+				t.Errorf("stops=%d reads=%d interrupts=%d", stops.Load(), reads.Load(), n)
+			}
+			if run.State != "stopped" || run.StopPending == tc.settled || len(be.sentTexts) != 1 {
+				t.Fatalf("state=%s pending=%t notices=%d", run.State, run.StopPending, len(be.sentTexts))
+			}
+			text := be.sentTexts[0].text
+			if strings.Contains(text, "已经结束") || strings.Contains(text, "/stop") == tc.settled {
+				t.Errorf("unexpected stop notice %q", text)
 			}
 		})
 	}

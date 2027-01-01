@@ -250,7 +250,7 @@ func TestSessionsHistoryListsClaudeTranscriptsOlderThanAWeek(t *testing.T) {
 func TestSessionsHistoryListsCodexRolloutsOlderThanTwoWeeks(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	now := time.Now()
 	write := func(dir, id, meta string, at time.Time) {
 		t.Helper()

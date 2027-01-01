@@ -32,26 +32,28 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 25
+      max-parallel: 29
       matrix:
-        # Twenty-five lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
-        lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings, test-feature-assistant, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug, test-app-release, test-platform-spacepro, core-alone-test, core-alone-lint, hub-edition-core-only, hub-edition-full]
+        # Twenty-nine lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
+        lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots, test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core, test-app-release, test-platform-spacepro, core-alone-test-shots, core-alone-test-core, core-alone-lint, hub-edition-core-only, hub-edition-full]
     env:
-      # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst) can safely raise Gradle workers, daemon heaps,
-      # intra-module test forks/recycling thresholds, explicit lint worker heap (so AGP runs lint analyses in parallel
-      # instead of defaulting each worker to the 12g daemon heap), and Terminal VT native build jobs above the 16 GB local defaults.
-      # Keep test forks at 8 (matching reserved CPU capacity without starving Robolectric main-looper timings in
-      # Compose/hub tests) and recycle Robolectric workers every 80 classes under a 2 GiB heap.
-      # Use 16 Gradle workers and a 4g lint worker heap so per-component lintAnalyzeDebug / lintAnalyzeDebugUnitTest
-      # tasks run in parallel across modules without GC stalls on heavy modules (:feature:chat, :feature:settings).
-      ANDROID_CI_MAX_WORKERS: '16'
-      ANDROID_CI_TEST_FORKS: '8'
+      # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst; up to 3 pods per 32C node) need bounded per-pod
+      # worker and JVM processor counts so 3 concurrent Android pods do not thrash 32 host cores with 30-thread GC/JIT
+      # pools (#52100). Keep Gradle workers at 10, Robolectric test forks at 6 with -XX:ActiveProcessorCount=2 (recycling
+      # every 80 classes under a 2 GiB heap), an 8-core Gradle/Kotlin daemon cap (keeping Kotlin JVM codegen on its
+      # default single-threaded backend for determinism and remote build-cache reuse), and out-of-process 4g Android
+      # Lint workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
+      # CoreApplicationEnvironment / GC heaps).
+      ANDROID_CI_MAX_WORKERS: '10'
+      ANDROID_CI_TEST_FORKS: '6'
       ANDROID_CI_TEST_FORK_EVERY: '80'
       ANDROID_CI_TEST_MAX_HEAP: '2048m'
+      ANDROID_CI_TEST_JVM_CPUS: '2'
+      ANDROID_CI_LINT_IN_PROCESS: 'false'
       ANDROID_CI_LINT_HEAP_SIZE: '4g'
-      ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -Dfile.encoding=UTF-8'
-      ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m'
-      PERSONA_TERMINAL_VT_JOBS: '12'
+      ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -XX:ActiveProcessorCount=8 -Dfile.encoding=UTF-8'
+      ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m -XX:ActiveProcessorCount=8'
+      PERSONA_TERMINAL_VT_JOBS: '10'
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
@@ -111,7 +113,7 @@ jobs:
           # for API 30, 31, 35, 36, and 37 (a runner image may preinstall another API 37 revision).
           needs_robolectric=false
           case "$LANE" in
-            test-*|core-alone-test|hub-edition-*) needs_robolectric=true ;;
+            test-*|core-alone-test-*|hub-edition-*) needs_robolectric=true ;;
           esac
           has_robolectric=false
           if [[ "$needs_robolectric" != true ]]; then
