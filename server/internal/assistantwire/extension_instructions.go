@@ -9,3 +9,14 @@ type ExtensionInstructionBlock struct {
 	Content     string `json:"content"`
 	Body        string `json:"body,omitempty"`
 }
+
+// SkillRule describes the single shared excerpt of a packaged SKILL.md.
+// Only the extension manager supplies this metadata. A node also needs the
+// assistant's separate per-directory approval of the source hash.
+type SkillRule struct {
+	GateTool  string `json:"gate_tool,omitempty"`
+	Source    string `json:"source"`
+	Tool      string `json:"tool,omitempty"`
+	Command   string `json:"command,omitempty"`
+	Connector string `json:"connector,omitempty"`
+}

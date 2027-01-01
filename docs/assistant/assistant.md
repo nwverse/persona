@@ -256,6 +256,21 @@ uses what it read at startup; new instructions take effect on its next start: af
 
 The manager also checks them right after it starts and every minute (`refreshInstructions`), and writes what differs from what it last gave that computer's directory, so an edit of About me reaches conversations that stay open. On the assistant's computer it checks the assistant's, the health space's and the tracks' directories. On every other online computer it checks only the assistant's own directory, and only while an unarchived conversation runs in it (a direction's lead, for example): a computer without one is never written to. Computers are checked side by side, so one that is slow or fails holds back no other; one that is offline or failed is written on the first round that reaches it. A health or track directory on another computer is still written only when a conversation starts there.
 
+For people asking the assistant or a supervisor to find records in different spaces, `instprep.Workspace`
+uses the directory's tool catalog and intersects the visibility rules for its readers. The same retrieval
+and source-coverage instructions accompany full, compact and indexed variants. A transcript answer must
+identify what was read this turn and disclose missing sources, incomplete pages and stale bodies.
+The main directory retains its role instructions. Ordinary spaces receive no About me text or main
+extension instructions. Their shared procedures come from explicitly marked, verified packaged skills.
+The generated instructions precede the existing `SPACE.md`, including its managed state and user edits.
+
+On refresh the node replaces the directory's shared rules. An already frozen conversation receives the
+current set as a single live snapshot section on its next ordinary turn. Further snapshots send changes
+only. A replacement supersedes removed procedures without rewriting the conversation's frozen opening.
+Guest, visitor and custom-profile sessions do not receive this update. Older nodes still receive the shared
+built-in baseline on prepare and ignore the optional excerpt approvals. Upgrade both ends to refresh an
+already open conversation and to promote verified excerpts.
+
 The node keeps the signed-in connector list and CLI mappings from `assistant.prepare` **per assistant directory** (#5831), resolving symlinks so prepare and the running session use the same key.
 Preparing another directory, or signing a connector out there, leaves this directory's connector permissions and command wrappers intact. Skill synchronization uses the destination directory's list;
 connector CLI calls first identify the assistant process and then check its session directory's list. An unprepared directory has no connector permissions.

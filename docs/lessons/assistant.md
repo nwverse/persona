@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A refreshed workspace can coexist with a frozen opening (#52427). Verify the prepared instructions and
+  the next live snapshot separately. Keep shared rules in one replaceable section so revocation reaches an
+  open conversation without replaying the main assistant's private instructions or changing its prefix.
+
 - A long reply can push the tool error count out of a summary (#48740). Reserve space for the hint
   when sizing the truncation notice. Keep the summary body intact so explicit pages still line up,
   and only reuse the error offset if the prefix through the end of the excerpt survives redaction byte for byte.

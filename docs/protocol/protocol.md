@@ -7942,6 +7942,11 @@ configuration read the default manager's module flags.
   `app.call` gained `models.record`, `models.save`, `models.apply_picked`, `models.launchers`, `models.launcher_check`, `kb.dirs`, `connectors.signed_in`, `plugins.assistant`, `plugins.skills_need`, `settings.list`, and `models.assistant_send` was removed.
   `plugins.assistant {machine_id}` → `{instructions, skills: [{name, plugin, digest, files?, programs?, granted?}]}`, the
   skills the assistant passes on as `assistant.prepare`'s `plugin_skills` (`docs/extensions/extensions.md` ("Assistant")).
+  A packaged skill may include optional `operating_rule` metadata (source SHA-256, tool or command,
+  optional gate tool and connector). The assistant may send `workspace_baseline` for live refresh,
+  `workspace_rules` mapping approved skill names to source hashes and `workspace_language` for attribution.
+  The node promotes no excerpt without an explicit approval and matching managed copies. Missing fields
+  preserve the older protocol. See [shared operating rules](../extensions/extensions.md#shared-operating-rules-in-a-packaged-skill).
   `granted` (#16265) is the same as on `agent.skills.apply`: the skill takes the built-in's place
   (`docs/assistant/office.md` ("From the office extension")). A grant taken or withdrawn counts as a change, so the next
   prepare sends it even when the skill's digest is the same; a manager before it sends none, and a node before it keeps
