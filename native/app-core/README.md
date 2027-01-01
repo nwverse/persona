@@ -134,10 +134,10 @@ emulator results never fill the physical-device column.
 | `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS filtered section bar (#52150) | No device run |
 | `fold_changes` / `fold_sources` | [13 changed-file](../../spec/fixtures/fold-changes/README.md) and [11 source](../../spec/fixtures/fold-sources/README.md) cases, malformed inputs and bounded matrices | All 24, debug/test only | All 24, independent C11 client | | All 24 through the helper and optional hooks | Export and declaration checks only | HarmonyOS validated change aggregation only; sources remain replay-only (#52259, #52366) | No device run |
 | `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), 12 Settings owner paths, encoding, paired hub and refusal matrices | 110 + 12, debug/test only | 110 + 12, independent C11 client | | 110 + 12 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison of shared parses and refusals; HarmonyOS replay only (#52246, #52322, #52366) | No device run |
-| `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52194) | No device run |
-| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52322) | No device run |
+| `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares rows, panel membership and card targets; HarmonyOS reuses validated page and route plans (#52194, #52492) | No device run |
+| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares interaction offers and declared task cards; HarmonyOS replay only (#52322, #52492) | No device run |
 | `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production consumer (#52421) | No device run |
-| `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52423) | No device run |
+| `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares model operations; HarmonyOS reuses validated model results only. File kinds remain replay-only (#52423, #52492) | No device run |
 | `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52479) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -800,6 +800,32 @@ operations, 67 and 90 respectively match. The remaining 10 and 2 are explicitly 
 injects changed fields and failures and checks the log sink. The Release JVM tests check both absence
 of the observer classes and absence of call-site references before R8. No new C, JNI or NAPI export is needed.
 
+### Side sessions, pending cards and model labels (#52492)
+
+For developers checking the Assistant and Agents clients, this follows #51991, #52059, #52228 and #52443:
+**zero UI, visual, layout or interaction changes on either client**. No new C, JNI or NAPI exports, Release
+allowlist entries, settings or user actions. The manager still owns placements, counts, permissions and offers.
+
+- `scopedAgentList` supplies the actual Kotlin `foldRows` result before the task forest. Compare the ordered
+  roots and states against the stamped page. Separately, compare the side panel's membership, count and
+  attention flag using its flat parent relationship, not a new ancestry guess or the local recency order.
+  `chatPageCards` supplies stamped interactions before the side's own page drops its parent. Compare `homeKey`
+  and `sideHome ?: homeKey`, not the set of pages that may display a card. Cross-machine placements, legacy
+  delegation, local Seen overrides and incompatible through-child attention stay outside the corresponding checks.
+- `isLocalDiscard` supplies the existing unblocked decision. The worker compares supported secondary offers
+  using the conversation policy and the generated `PendingCard` vocabulary. It also checks ordinary declared
+  task cards against current leader IDs and review facts. Never send a draft, question, option text, review
+  text or terminal command. A missing declaration, expired form or unsupported client action is not a match.
+- At reply attribution and pill construction, sample the answering ID, raw picked/answered pair and full label.
+  Only the worker invokes the Kotlin name, window, comparison and compact readers for replay. The final mismatch
+  warning is not the raw comparison: it also accounts for reported aliases and orchestration. Bound references
+  to 512 UTF-16 units and coalesce repeats before queue admission. No comparison changes a label or model ID.
+
+[Android JNI tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/SideCardModelProjectionTest.kt)
+cover all 15 decorated inventories, stamped cards, supported and incompatible panel rollups, the interaction
+and task inputs of both card tables, all 164 model operations, injected drift and saturation. Draft and write-back
+feed records are not Android interaction inputs. The two Release tests also check the new classes and callers.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -832,6 +858,17 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   The first read also computes the expected counts in TypeScript: only a byte-identical native response enters
   the cache. For example, the shared diff can retain an unchanged middle line that the local estimate replaces.
   A missing receipt, existing fold, incompatible tool or over-budget run keeps the whole original calculation.
+- `SideFold` reuses a validated root order and member-to-parent and chat mappings on held pages. With only
+  paged side counts it reuses the folded parent states. `RequestSource` uses the stamped home when side folding
+  is enabled and the answering chat otherwise. A different computer, ambiguous parent or mixed manager keeps
+  the original TypeScript lookup. All row objects, pending counts, timestamps, ordering within the panel and
+  unread titles still come from the current input, never the previous page.
+- `ModelDisplay` has independent single-entry caches for display plus context, compact labels and comparisons.
+  Both the new side and model readers require the exact JSON shape and result of the cold TypeScript plan
+  before reuse. A raw empty response is failure; JSON `false` and `""` can match. A route ending in a slash
+  can produce a different native label or identity. Keep the original result in that case.
+  [Host tests](../../harmony/tests/core-host/side-model-consumers.test.mjs) check actual cache consumption,
+  including changed inputs, unbound hooks, malformed results, real disagreements and late completions.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
@@ -1282,8 +1319,8 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The HarmonyOS entries, triage, fold sources, deep links, card actions, side and background folding,
-chat search, link classification, permission title, model-name and file-kind hooks remain replay-only.
+The HarmonyOS entries, triage, fold sources, deep links, card actions, background folding,
+chat search, link classification, permission title and file-kind hooks remain replay-only.
 For the equivalent client computations,
 see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 
