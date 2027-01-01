@@ -27,7 +27,7 @@ func updatingHub(t *testing.T, p *fakePublisher, channel string) (*Hub, *Machine
 	h.version = h.build.Version
 	u := h.upd
 	u.Client = p.srv.Client()
-	u.IdleEvery, u.ConfirmIn, u.ManualIdle = 20*time.Millisecond, 300*time.Millisecond, 2*time.Second
+	u.IdleEvery, u.ConfirmIn, u.IdleGrace = 20*time.Millisecond, 300*time.Millisecond, 2*time.Second
 	target := filepath.Join(t.TempDir(), "personad")
 	if err := os.WriteFile(target, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
 		t.Fatal(err)

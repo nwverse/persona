@@ -55,12 +55,30 @@ export interface AutoLoadEarlierGuard {
 /** How near the top, in px, older history pages in by itself. */
 export const EARLIER_REACH = 300;
 
+/** Dynamic upward prefetch reach: at least EARLIER_REACH and three quarters of a viewport. */
+export function earlierPrefetchReach(clientHeight: number): number {
+  return clientHeight > 0 ? Math.max(EARLIER_REACH, Math.round(clientHeight * 0.75)) : EARLIER_REACH;
+}
+
+/** True when rendered content is under-filled and needs older pages to fill the screen. */
+export function viewportUnderfilled(scrollHeight: number, clientHeight: number): boolean {
+  return clientHeight > 0 && scrollHeight < clientHeight + EARLIER_REACH;
+}
+
+/** Post-rewrite cascade guard: arm the auto-paging lock only when the replacement already fills the viewport
+ *  with safe scrollable headroom. An under-filled page keeps auto-fill armed until it is filled or exhausted. */
+export function postRewriteAutoEarlierGuard(
+  hub: boolean, hasMore: boolean, hasVisibleSurface: boolean, scrollHeight: number, clientHeight: number,
+): boolean {
+  return hasMore && hub && hasVisibleSurface && clientHeight > 0 && scrollHeight >= clientHeight + EARLIER_REACH;
+}
+
 /** Preconditions for automatically paging older history when the reader scrolls near the top. */
-export function canAutoLoadEarlier(args: AutoLoadEarlierGuard): boolean {
+export function canAutoLoadEarlier(args: AutoLoadEarlierGuard & { clientHeight?: number }): boolean {
   if (args.mode === "jumping_to_end" || args.mode === "disclosure_anchored") return false;
   if (
     args.detached ||
-    args.scrollTop >= EARLIER_REACH ||
+    args.scrollTop >= earlierPrefetchReach(args.clientHeight ?? 0) ||
     !args.hasMore ||
     args.loadingEarlier ||
     args.loading ||

@@ -364,8 +364,8 @@ func (m *Machine) forceRevokeDisconnect() bool {
 	m.svc.pairGen++
 	m.svc.probeSeq++
 	m.svc.attRev = ""
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 
 	hadActive := len(conns) > 0 || peer != nil
 	for _, c := range conns {

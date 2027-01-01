@@ -119,7 +119,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	if s.inboxTodoForwardOn(ctx) {
 		s.forwardInboxSoon(ctx)
 	}
-	s.triageInbox(ctx)
+	s.inbox.triage.Pass(ctx)
 	s.settleInbox(ctx) // "Needs you" events the owner answered in the source, or that were closed there (inbox_settle.go)
 	s.translateInbox(ctx)
 	s.admitInbox(ctx, round.Round(), round.Waiting())
@@ -170,7 +170,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		var ready []inboxMove
 		for _, move := range moves {
 			if r := b.sorter.Unsorted(move); r.ID() != "" {
-				if w := s.triage(ctx, r, move.Last()); w != nil {
+				if w := s.inbox.triage.One(ctx, r, move.Last()); w != nil {
 					s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its recovered triage")
 				}
 			}

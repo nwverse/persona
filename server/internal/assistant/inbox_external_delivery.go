@@ -291,7 +291,7 @@ func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session 
 		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
 		return errStaleInboxTurn
 	}
-	if err := inboxreconcile.CheckReviewDecision(it.ExternalReview, toolCallerMachine(ctx), session, in.ProcessingTurn, in.Kind == SuggestConclusion && !in.Handback,
+	if err := inboxreconcile.CheckReviewDecision(it.ExternalReview, toolCallerMachine(ctx), session, in.ProcessingTurn, in.Kind == record.SuggestConclusion && !in.Handback,
 		in.Summary, in.Recap, in.Note, it.Urgent, it.OwnerOK(), in.Outcome == "done" || it.Kind == "dm" || record.ItemOffers(it).CanReply == w.InboxOfferedTrue); err != nil {
 		return errSuggestion{err.Error()}
 	}

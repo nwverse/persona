@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import persona.core.contracts.Injected
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.api.SharingSiteOrigin
@@ -17,6 +18,7 @@ import persona.core.data.ProjectionAdapters
 import persona.core.domain.answer.ApprovalActionSummary
 import persona.core.domain.answer.ApprovalCommandValue
 import persona.core.domain.answer.approvalCommand
+import persona.core.domain.legacyInjectionText
 import persona.core.domain.toolBaseName
 
 // The same published item can supply the running summary and the row on successive recompositions.
@@ -41,6 +43,20 @@ private val recentTools = Recent<Item> { a, b -> a === b }
 private val recentLinks = Recent<String> { a, b -> a == b }
 private val recentTitles = Recent<Interaction> { a, b -> a === b }
 private val recentReplies = Recent<Item> { a, b -> a === b }
+private val recentNotices = Recent<Item> { a, b -> a === b }
+
+// Chat lines and search can read the same item. Never fetch full text or queue the item itself.
+internal fun observeInjected(item: Item, local: Injected?, submit: (String, Injected?) -> Unit = ProjectionAdapters::injected) {
+    if (item.withdrawn || item.fullSize != null || item.source != null) return
+    val text = legacyInjectionText(item) ?: return
+    if (text.length <= 65_536 && recentNotices.admit(item)) submit(text, local)
+}
+
+internal fun observeExecutionName(candidate: String?, label: String?, local: String?,
+    submit: (String, String?, String) -> Unit = ProjectionAdapters::executionName) {
+    // A missing product has no default here, whereas the shared session reader selects one.
+    if (candidate != null && local != null) submit(candidate, label, local)
+}
 
 // Only the same finished assistant text that supplied the language decision. Never request a full reply.
 internal fun observeReplyLanguage(item: Item, locale: String, offered: Boolean,

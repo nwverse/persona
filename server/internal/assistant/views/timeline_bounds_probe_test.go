@@ -65,14 +65,8 @@ func (h *timelineProbeHost) ViewSettings(context.Context) SettingsView {
 
 func (h *timelineProbeHost) ConversationEvent(context.Context, string, any) { h.events.Add(1) }
 
-func (h *timelineProbeHost) TimelineModels() TimelineModels { return h }
-
 func (h *timelineProbeHost) ModelFingerprint(context.Context, string) (string, error) {
 	return h.fp, nil
-}
-
-func (h *timelineProbeHost) TimelineHistory(context.Context) TimelineHistoryStore {
-	return &timelineHistoryFake{history: &h.history, items: &h.items}
 }
 
 func (h *timelineProbeHost) Chat(ctx context.Context, r ai.Request) (ai.Reply, error) {
@@ -110,7 +104,12 @@ func timelineProbe(t *testing.T, n int) (*Component, *timelineProbeHost, *timeli
 			proto.Item{ID: fmt.Sprintf("a%d#0", i), Seq: 2*i + 2, Role: "assistant", Kind: proto.KindText, Text: "answer", TS: time.Now()},
 		)
 	}
-	c := New(h)
+	c := New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore {
+			return &timelineHistoryFake{history: &h.history, items: &h.items}
+		}),
+	)
 	c.timelineImportanceChat = h
 	return c, h, s
 }

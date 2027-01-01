@@ -558,8 +558,9 @@ func (s *Service) MirrorSupport(ctx context.Context) (bool, error) {
 
 // mirrorsFor assembles the mirror projection with the root read catalogues.
 func mirrorsFor(s *Service) approvaldurable.Mirrors {
+	inboxReads, phoneReads := access.ReadOnlyCatalog()
 	return approvaldurable.NewMirrors(
-		s, s, &s.fleet.cards, access.ReadOnlyTools, access.ReadOnlyPhoneTools, historyTimeout,
+		s, s, &s.fleet.cards, inboxReads, phoneReads, historyTimeout,
 	)
 }
 

@@ -16,6 +16,8 @@ export interface IntegrationDetailModel {
   moduleLifecycle?: CapabilityModuleLifecycle;
   /** A built-in extension host placeholder exists, but no installed extension backs its detail. */
   extensionProviderMissing?: boolean;
+  /** A catalog-only `builtin_extension` module failed to load and has no standalone extension record. */
+  moduleLoadFailed?: boolean;
   providerMissingReason?: string;
   contributions?: readonly CapabilityContribution[];
   status?: { text: string; tone: IntegrationTone };

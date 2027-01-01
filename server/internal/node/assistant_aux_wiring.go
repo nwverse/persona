@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -209,7 +210,7 @@ func (n *Node) agyCacheWarmResources(h *runtimeowner.Conn, launcher string, c as
 	})
 }
 
-func (n *Node) agyCacheWarmEnvironment(h *runtimeowner.Conn, id, launcher string, ch *agyChannelSpec, env map[string]string, excluded bool, e modelExecution) (map[string]string, func(), func(string), bool) {
+func (n *Node) agyCacheWarmEnvironment(h *runtimeowner.Conn, id, launcher string, ch *panebind.ChannelSpec, env map[string]string, excluded bool, e modelExecution) (map[string]string, func(), func(string), bool) {
 	resources, route, stamp, ok := n.agyCacheWarmResources(h, launcher, assistantCompaction{endpointKnown: true}, e, excluded)
 	var syncCh func(baseURL, upper, lower string)
 	if ch != nil {

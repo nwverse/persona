@@ -23,6 +23,7 @@ var movedClusters = []struct {
 	filePrefixes   []string
 	names          []string
 }{
+	{"node", "node/runtimehost/companions", []string{"kirobridge", "opencodebridge", "agybridge", "agydesktopbridge"}, []string{"companionHello", "companionAdmission", "kiroBridge", "opencodeBridge", "agyBridge", "agyDesktopBridge", "replacesInstance"}},
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
@@ -412,6 +413,17 @@ var movedClusters = []struct {
 		"GetGraphNode", "ListGraphNodes", "UpsertGraphNode",
 		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
 		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
+	}},
+	// Workflow budget ledgers, session watermarks, and global spending-cap windows (#34788, #52879): extracted out
+	// of internal/db onto db.Executor / db.NewExecutor(d) and package-level db.WriterLeaseInfo /
+	// db.CheckWriterLeaseEpochTx helpers.
+	{"db", "workflowbudget/budgetstore", []string{"workflow_budgets"}, []string{
+		"ErrWorkflowBudgetCompleted",
+		"WorkflowBudgetScope", "WorkflowBudgetReserveParams", "WorkflowUsageParams", "WorkflowBudgetResult",
+		"ReserveWorkflowBudget", "RecordWorkflowUsage", "ReconcileWorkflowSessionUsage",
+		"ReleaseWorkflowReservation", "LoadWorkflowBudget", "ListWorkflowBudgets", "ResumeWorkflowBudget",
+		"LoadSpendCapWindow", "SpendCapWriter",
+		"UpsertSpendCapWindow", "UpsertSpendCapWindowAtEpoch", "UpsertSpendCapWindows",
 	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.

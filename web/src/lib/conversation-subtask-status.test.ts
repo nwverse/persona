@@ -10,6 +10,7 @@ import {
   conversationCanWaitTodos,
   createDirectionAgentWaitObserver,
   deferredTodo,
+  isPureBackgroundWait,
   isSuppressedOwnerRequest,
   mergeLeaderCountsWithSubtasks,
   stabilizeSubtaskStatuses,
@@ -2788,6 +2789,73 @@ describe("computeConversationSubtaskStatuses", () => {
         }).get(dirId);
         expect(got, patch.session_id).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
       }
+    });
+
+    it("uses new summary counters instead of stale detail arrays for pure background waits", () => {
+      const summary: Session = {
+        machine_id: "mac",
+        session_id: "s-summary",
+        status: "done",
+        state: "working",
+        waiting: true,
+        background_working: true,
+        background_waiting: true,
+        background_tasks_count: 0,
+        running_subagents: 0,
+        running_workflows: 0,
+        subagents: [{ id: "old-agent", running: true }],
+        workflows: [{ id: "old-workflow", name: "old", running: true }],
+      } as unknown as Session;
+      expect(isPureBackgroundWait(summary)).toBe(true);
+
+      expect(isPureBackgroundWait({ ...summary, running_subagents: 1 })).toBe(false);
+      expect(isPureBackgroundWait({ ...summary, running_workflows: 1 })).toBe(false);
+      expect(isPureBackgroundWait({
+        ...summary,
+        subagents: [],
+        workflows: [],
+        running_subagents: 1,
+      })).toBe(false);
+      expect(isPureBackgroundWait({
+        ...summary,
+        subagents: [],
+        workflows: [],
+        running_workflows: 1,
+      })).toBe(false);
+    });
+
+    it("fails closed for legacy summaries without independent task counters", () => {
+      const legacy = {
+        machine_id: "mac",
+        session_id: "s-legacy-summary",
+        title: "Legacy",
+        cwd: "/demo",
+        status: "working",
+        state: "working",
+        waiting: true,
+        background_working: true,
+        background_waiting: true,
+        background_count: 3,
+        running_subagents: 0,
+        running_workflows: 0,
+      } as Session;
+      expect(isPureBackgroundWait(legacy)).toBe(false);
+      expect(isPureBackgroundWait({
+        ...legacy,
+        background_count: 0,
+        subagents: [{ id: "legacy-agent", session_id: "s-legacy-summary@agent", running: true }],
+      })).toBe(false);
+      expect(isPureBackgroundWait({
+        ...legacy,
+        background_count: 0,
+        workflows: [{ task_id: "legacy-workflow", name: "old", status: "running", running: true }],
+      })).toBe(false);
+
+      const quietLegacy: Session = {
+        ...legacy,
+        background_count: 0,
+      };
+      expect(isPureBackgroundWait(quietLegacy)).toBe(true);
     });
 
     it("preserves running in merged leader counts when needs_you coexists with bare node.running or a working task agent (#50532)", () => {
