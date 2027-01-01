@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -163,19 +164,19 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 			if err := os.Chtimes(p, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{hooks: newHookTurns()}
+			n := &Node{flow: hooks.NewState(hooks.NewTurns(canBypassHook))}
 			n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 			if tc.turn != nil {
 				v := tc.turn
-				n.hooks.Agent(id, v.pid, v.start, now)
+				n.flow.Turns().Agent(id, v.pid, v.start, now)
 				for range v.completed {
-					n.hooks.Prompt(id, v.promptAt)
+					n.flow.Turns().Prompt(id, v.promptAt)
 				}
 				if v.stopped {
-					n.hooks.Stop(id, v.stopAt)
+					n.flow.Turns().Stop(id, v.stopAt)
 				}
 				for i := v.completed; i < v.prompts; i++ {
-					n.hooks.Prompt(id, v.promptAt)
+					n.flow.Turns().Prompt(id, v.promptAt)
 				}
 			}
 			t.Cleanup(swapProcessAlive(func(pid int, start string) bool { return !tc.dead }))
@@ -184,7 +185,7 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 				t.Fatalf("%s, want %s", got, tc.wantSt)
 			}
 			if tc.dead {
-				if _, ok := n.hooks.Get(id); ok {
+				if _, ok := n.flow.Turns().Get(id); ok {
 					t.Fatal("the dead process' hook state was kept")
 				}
 			}

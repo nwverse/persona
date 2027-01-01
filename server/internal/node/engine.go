@@ -241,7 +241,7 @@ func (n *Node) syncExtraEngineHostsLocked(on bool) (changed bool, terms map[stri
 // hosts drops its answer (PaneBook.AcceptAnswers).
 func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 	gone := func(pane string) bool { return slices.Contains(kinds, host.ParsePane(pane).Kind) }
-	resolved := n.resolveCodexRows(nil)
+	resolved := n.reports().ResolveCodexRows(nil)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.inventory.ResetProbe()
@@ -253,7 +253,7 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 		}
 		return pane != "" && gone(pane)
 	})
-	n.panes.RemoveHosts(n.sweepingGrants(resolved), kinds)
+	n.panes.RemoveHosts(n.reports().SweepingGrants(resolved), kinds)
 	return terms
 }
 
@@ -309,8 +309,8 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.resetSignals()
 	n.eng.name, n.eng.set = engine, &c
 	n.mu.Lock()
-	n.panes.SwitchHosts(n.sweepingGrants(readonlyreport.CodexSessions{})) // no row is left to resolve
-	gen := n.inventory.SwitchGeneration(&n.outsideListGen)                // a list begun before the switch is not published after it
+	n.panes.SwitchHosts(n.reports().SweepingGrants(readonlyreport.CodexSessions{})) // no row is left to resolve
+	gen := n.inventory.SwitchGeneration(&n.outsideListGen)                          // a list begun before the switch is not published after it
 	n.panePIDs = map[string]panePID{}
 	n.codexPanePIDs = nil
 	n.observations.ResetLocked()

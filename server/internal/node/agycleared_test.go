@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -486,7 +487,7 @@ func TestAgyClearEndsTheAliasOfALookUnderWay(t *testing.T) {
 	}
 	n.mu.Lock() // as restartClearedSession has it
 	done := crossing(func() { deps.Settle(agyTestRow, agyTestPane, look, panes.NewAgyBinding(agyTestID, true, look.Pair())) })
-	n.panes.ClearAgyPane(n.paneGrants(), agyTestPane, agyTestRow, agyTestID)
+	n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), agyTestPane, agyTestRow, agyTestID)
 	delete(n.agyShown, agyTestRow)
 	n.mu.Unlock()
 	<-done

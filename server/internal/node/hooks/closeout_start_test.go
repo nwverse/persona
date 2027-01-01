@@ -1,4 +1,4 @@
-package node
+package hooks
 
 import (
 	"context"
@@ -11,14 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // closeoutStartNode is a node whose hub answers agents.closeout.brief with answer(); asked counts the asks.
-func closeoutStartNode(t *testing.T, answer func() (string, error)) (n *Node, asked *atomic.Int64) {
+func closeoutStartNode(t *testing.T, answer func() (string, error)) (n *closeoutFixture, asked *atomic.Int64) {
 	t.Helper()
 	return closeoutHookNode(t, func(method string, raw json.RawMessage) (any, error) {
 		var p assistantwire.CloseoutBriefRequest
@@ -30,13 +30,13 @@ func closeoutStartNode(t *testing.T, answer func() (string, error)) (n *Node, as
 	})
 }
 
-func closeoutHookNode(t *testing.T, answer func(string, json.RawMessage) (any, error)) (n *Node, asked *atomic.Int64) {
+func closeoutHookNode(t *testing.T, answer func(string, json.RawMessage) (any, error)) (n *closeoutFixture, asked *atomic.Int64) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	n2hR, n2hW := io.Pipe()
 	h2nR, h2nW := io.Pipe()
 	t.Cleanup(func() { cancel(); n2hW.Close(); h2nW.Close(); n2hR.Close(); h2nR.Close() })
-	n, _ = testNode(t)
+	n = &closeoutFixture{}
 	n.peer = rpc.New("n", n2hW)
 	hub := rpc.New("h", h2nW)
 	asked = &atomic.Int64{}
@@ -52,8 +52,8 @@ func closeoutHookNode(t *testing.T, answer func(string, json.RawMessage) (any, e
 func TestDispatchedReportFormSkipsSecondSessionStart(t *testing.T) {
 	n, asked := closeoutStartNode(t, func() (string, error) { return "duplicate", nil })
 	for _, form := range []string{closeout.Example, closeout.MarkdownExample("English")} {
-		recordtest.Put(n.state, "s1", recordtest.Row{TaskInstructions: "Review the samples.\n" + form, TaskInstructionChannel: "claude"})
-		if got := n.closeoutStart(t.Context(), sockRequest{Pane: "w1:p1"}, startHook("s1")); got != nil || asked.Load() != 0 {
+		n.text, n.channel = "Review the samples.\n"+form, "claude"
+		if got := n.briefs.Start(t.Context(), n.peer, n, nodeclient.Request{Pane: "w1:p1"}, startHook("s1")); got != nil || asked.Load() != 0 {
 			t.Fatalf("supplied form shown twice: %v (%d calls)", got, asked.Load())
 		}
 	}
@@ -61,15 +61,15 @@ func TestDispatchedReportFormSkipsSecondSessionStart(t *testing.T) {
 
 func TestFallbackReportFormSkipsStartupAndReturnsAfterContextReset(t *testing.T) {
 	n, asked := closeoutStartNode(t, func() (string, error) { return "the form", nil })
-	pane := sockRequest{Kind: "hook", Pane: "w1:p1"}
-	recordtest.Put(n.state, "s1", recordtest.Row{TaskInstructions: closeout.MarkdownExample("English")})
-	if out := n.closeoutStart(t.Context(), pane, startHook("s1")); out != nil || asked.Load() != 0 {
+	pane := nodeclient.Request{Kind: "hook", Pane: "w1:p1"}
+	n.text = closeout.MarkdownExample("English")
+	if out := n.briefs.Start(t.Context(), n.peer, n, pane, startHook("s1")); out != nil || asked.Load() != 0 {
 		t.Fatalf("first message already supplies the form: %v (%d calls)", out, asked.Load())
 	}
 	for _, source := range []string{"resume", "compact", "clear"} {
 		in := startHook("s1")
 		in.Source = source
-		out, _ := n.closeoutStart(t.Context(), pane, in).(map[string]any)
+		out := wireStart(t, n.briefs.Start(t.Context(), n.peer, n, pane, in))
 		spec, _ := out["hookSpecificOutput"].(map[string]any)
 		if spec["additionalContext"] != "the form" {
 			t.Fatalf("%s: closeout form not restored: %v", source, out)
@@ -80,8 +80,8 @@ func TestFallbackReportFormSkipsStartupAndReturnsAfterContextReset(t *testing.T)
 	}
 }
 
-func startHook(sid string) hookInput {
-	return hookInput{HookEventName: "SessionStart", SessionID: wireids.SessionID(sid), Cwd: "/code/app", Source: "startup"}
+func startHook(sid string) hookwire.Input {
+	return hookwire.Input{HookEventName: "SessionStart", SessionID: wireids.SessionID(sid), Cwd: "/code/app", Source: "startup"}
 }
 
 // A starting session in a pane gets the manager's text as its additional context; the manager is asked once per
@@ -89,9 +89,9 @@ func startHook(sid string) hookInput {
 func TestCloseoutStartTellsOncePerSession(t *testing.T) {
 	text := "the form"
 	n, asked := closeoutStartNode(t, func() (string, error) { return text, nil })
-	pane := sockRequest{Kind: "hook", Pane: "w1:p1"}
+	pane := nodeclient.Request{Kind: "hook", Pane: "w1:p1"}
 	for i := range 2 {
-		out, _ := n.closeoutStart(t.Context(), pane, startHook("s1")).(map[string]any)
+		out := wireStart(t, n.briefs.Start(t.Context(), n.peer, n, pane, startHook("s1")))
 		spec, _ := out["hookSpecificOutput"].(map[string]any)
 		if spec["hookEventName"] != "SessionStart" || spec["additionalContext"] != "the form" {
 			t.Fatalf("start %d: %v", i, out)
@@ -102,7 +102,7 @@ func TestCloseoutStartTellsOncePerSession(t *testing.T) {
 	}
 	text = "" // the switch is off: nothing is told, and it is asked again next time (the switch may be turned on)
 	for range 2 {
-		if out := n.closeoutStart(t.Context(), pane, startHook("s2")); out != nil {
+		if out := n.briefs.Start(t.Context(), n.peer, n, pane, startHook("s2")); out != nil {
 			t.Fatalf("told with nothing to tell: %v", out)
 		}
 	}
@@ -116,24 +116,22 @@ func TestCloseoutStartTellsOncePerSession(t *testing.T) {
 func TestCloseoutStartLeavesOthersAlone(t *testing.T) {
 	n, asked := closeoutStartNode(t, func() (string, error) { return "the form", nil })
 	const chat = "11111111-1111-4111-8111-111111111111"
-	n.mu.Lock()
-	n.processes.Register(chat, "", testProc(agentexec.ProcessStart{ID: chat, Agent: "claude"}))
-	n.mu.Unlock()
-	pane := sockRequest{Kind: "hook", Pane: "w1:p1"}
+	n.assistant = chat
+	pane := nodeclient.Request{Kind: "hook", Pane: "w1:p1"}
 	sub, prompt := startHook("s1"), startHook("s1")
 	sub.AgentID, prompt.HookEventName = "a1", "UserPromptSubmit"
 	for name, tc := range map[string]struct {
-		req sockRequest
-		in  hookInput
+		req nodeclient.Request
+		in  hookwire.Input
 	}{
-		"report only": {sockRequest{Kind: "hook", Pane: "w1:p1", ReportOnly: true}, startHook("s1")},
-		"no pane":     {sockRequest{Kind: "hook"}, startHook("s1")},
+		"report only": {nodeclient.Request{Kind: "hook", Pane: "w1:p1", ReportOnly: true}, startHook("s1")},
+		"no pane":     {nodeclient.Request{Kind: "hook"}, startHook("s1")},
 		"a subagent":  {pane, sub},
 		"a prompt":    {pane, prompt},
 		"assistant":   {pane, startHook(chat)},
 		"no session":  {pane, startHook("")},
 	} {
-		if out := n.closeoutStart(t.Context(), tc.req, tc.in); out != nil {
+		if out := n.briefs.Start(t.Context(), n.peer, n, tc.req, tc.in); out != nil {
 			t.Errorf("%s: told %v", name, out)
 		}
 	}
@@ -141,7 +139,7 @@ func TestCloseoutStartLeavesOthersAlone(t *testing.T) {
 		t.Fatalf("the manager was asked %d times", asked.Load())
 	}
 	n.peer = nil
-	if out := n.closeoutStart(t.Context(), pane, startHook("s1")); out != nil {
+	if out := n.briefs.Start(t.Context(), n.peer, n, pane, startHook("s1")); out != nil {
 		t.Fatalf("told without a hub: %v", out)
 	}
 }
@@ -159,13 +157,13 @@ func TestCloseoutStartDoesNotWaitForASlowManager(t *testing.T) {
 		return "late", nil
 	})
 	t.Cleanup(func() { close(release) })
-	pane := sockRequest{Kind: "hook", Pane: "w1:p1"}
-	if out := n.closeoutStart(t.Context(), pane, startHook("s1")); out != nil {
+	pane := nodeclient.Request{Kind: "hook", Pane: "w1:p1"}
+	if out := n.briefs.Start(t.Context(), n.peer, n, pane, startHook("s1")); out != nil {
 		t.Fatalf("told after an error: %v", out)
 	}
 	fail = false
 	began := time.Now()
-	if out := n.closeoutStart(t.Context(), pane, startHook("s1")); out != nil {
+	if out := n.briefs.Start(t.Context(), n.peer, n, pane, startHook("s1")); out != nil {
 		t.Fatalf("told by a manager that did not answer: %v", out)
 	}
 	if d := time.Since(began); d > closeoutStartWait+time.Second {
@@ -174,7 +172,30 @@ func TestCloseoutStartDoesNotWaitForASlowManager(t *testing.T) {
 	if asked.Load() != 2 {
 		t.Fatalf("asked %d times: a failed ask must not be remembered", asked.Load())
 	}
-	if _, kept := n.closeoutBriefs.get("s1"); kept {
+	if _, kept := n.briefs.get("s1"); kept {
 		t.Fatal("no answer was remembered as an answer")
 	}
+}
+
+type closeoutFixture struct {
+	peer                     *rpc.Peer
+	briefs                   Briefs
+	assistant, channel, text string
+}
+
+func (f *closeoutFixture) IsAssistant(in hookwire.Input) bool {
+	return f.assistant != "" && string(in.SessionID) == f.assistant
+}
+func (f *closeoutFixture) TaskForm(id string) (string, string) { return f.channel, f.text }
+func wireStart(t *testing.T, reply *startReply) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

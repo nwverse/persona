@@ -5,12 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -210,17 +208,6 @@ func AddThreadConfig(params map[string]any, binary, home, token string) {
 		config["mcp_servers.persona_reports.tools."+name+".approval_mode"] = "approve"
 	}
 	config["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv] = ""
-}
-
-// LaunchHookGuard keeps the session-scoped reporting token out of an external
-// launch-exec hook even if a stale launch environment still carries it.
-func LaunchHookGuard(env []string) error {
-	for _, kv := range env {
-		if name, _, ok := strings.Cut(kv, "="); ok && name == nodeclient.ReadonlyReportTokenEnv {
-			return codexstart.NewReadonlyReportStartError("launch_hook_active", errors.New("local read-only reporting token cannot cross the external launch hook; start without the hook or without local reporting"))
-		}
-	}
-	return nil
 }
 
 // AllowedTool normalizes a wire tool name and reports whether the eight-tool

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -79,7 +80,7 @@ func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]claudeProc
 }
 
 func (n *Node) bindings() scan.Bindings {
-	return scan.NewBindings(&n.mu, &n.panes, &n.terminals, n.state, n.paneGrants(), n.processes.Has)
+	return scan.NewBindings(&n.mu, &n.panes, &n.terminals, n.state, readonlyreport.NewPaneGrants(&n.reportGrants), n.processes.Has)
 }
 
 type panePID struct {
@@ -88,7 +89,7 @@ type panePID struct {
 }
 
 // A handoff also invalidates the previous session's Orca creation receipt.
-func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
+func (n *Node) BindPaneSeen(pane, id string, seen func() time.Time) {
 	previous := n.bindings().Bind(pane, id, seen)
 	if ref := host.ParsePane(pane); previous != "" && previous != id && ref.Kind == host.Orca {
 		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
@@ -96,6 +97,10 @@ func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
 		}
 		n.state.DropOrcaReceipt(previous, pane)
 	}
+}
+
+func (n *Node) ReissueReadonlyGrant(token, pane, session string, grace time.Duration) bool {
+	return n.bindings().Reissue(token, pane, session, grace, time.Now)
 }
 
 // guessSession picks a transcript for an agent herdr could not identify. Claude sets the terminal title to the

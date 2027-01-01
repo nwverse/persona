@@ -67,7 +67,7 @@ func TestHookTurnsReadBypassOncePerProcess(t *testing.T) {
 	if nilTurns.CanBypass("s") {
 		t.Fatal("a node without hook state says a session can bypass")
 	}
-	h := newHookTurns()
+	h := hooks.NewTurns(canBypassHook)
 	if h.CanBypass("s") {
 		t.Fatal("no hook yet: unknown is false")
 	}
@@ -87,9 +87,9 @@ func TestHookTurnsReadBypassOncePerProcess(t *testing.T) {
 	}
 
 	n := assistantNode(t)
-	n.hooks = newHookTurns()
-	n.hooks.Agent("a", 100, "linux:7", now)
-	n.hooks.Agent("b", 200, "linux:9", now)
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
+	n.flow.Turns().Agent("a", 100, "linux:7", now)
+	n.flow.Turns().Agent("b", 200, "linux:9", now)
 	for id, want := range map[string]bool{"a": true, "b": false, "c": false} {
 		s := proto.Session{SessionID: id, Cwd: "/work/app"}
 		n.decorateIn(&s, nil)

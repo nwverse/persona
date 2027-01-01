@@ -1,4 +1,4 @@
-package node
+package hooks
 
 import (
 	"encoding/json"
@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 func closeoutTranscript(t *testing.T, lines ...string) string {
@@ -42,9 +44,12 @@ func TestStopRecognizesOnlyTheCompleteTerminalReport(t *testing.T) {
 	}{{report, false}, {strings.Replace(report, "Status: done", "Status: blocked", 1), false},
 		{"<closeout status=\"done\">verified: four entries</closeout>", false},
 		{strings.TrimSuffix(report, "---"), true}, {"    " + report, true}, {"> " + strings.ReplaceAll(report, "\n", "\n> "), true}} {
-		in := hookInput{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: tc.text}
+		in := hookwire.Input{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: tc.text}
 		before := asked.Load()
-		got := n.closeoutStop(t.Context(), sockRequest{}, in)
+		got := holdStop(t.Context(), n.peer, n, nodeclient.Request{}, in)
+		if got != nil && (got.Decision != "block" || got.Reason != "Please report the work already done.") {
+			t.Fatalf("wrong stop response: %+v", got)
+		}
 		if (got != nil) != tc.hold || (asked.Load() > before) != tc.hold {
 			t.Errorf("held = %v for %q", got, tc.text)
 		}
@@ -53,19 +58,19 @@ func TestStopRecognizesOnlyTheCompleteTerminalReport(t *testing.T) {
 
 func TestCloseoutStopLetsGo(t *testing.T) {
 	p := closeoutTranscript(t, coUserAsk, coEditCall, coToolResult, coAnswer)
-	n := &Node{}
+	n := &closeoutFixture{}
 	for name, tc := range map[string]struct {
-		req sockRequest
-		in  hookInput
+		req nodeclient.Request
+		in  hookwire.Input
 	}{
-		"no hub":       {sockRequest{}, hookInput{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done"}},
-		"report only":  {sockRequest{ReportOnly: true}, hookInput{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done"}},
-		"second stop":  {sockRequest{}, hookInput{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done", StopHookActive: true}},
-		"a subagent":   {sockRequest{}, hookInput{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done", AgentID: "a1"}},
-		"not a stop":   {sockRequest{}, hookInput{HookEventName: "Notification", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done"}},
-		"empty answer": {sockRequest{}, hookInput{HookEventName: "Stop", SessionID: "s", TranscriptPath: p}},
+		"no hub":       {nodeclient.Request{}, hookwire.Input{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done"}},
+		"report only":  {nodeclient.Request{ReportOnly: true}, hookwire.Input{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done"}},
+		"second stop":  {nodeclient.Request{}, hookwire.Input{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done", StopHookActive: true}},
+		"a subagent":   {nodeclient.Request{}, hookwire.Input{HookEventName: "Stop", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done", AgentID: "a1"}},
+		"not a stop":   {nodeclient.Request{}, hookwire.Input{HookEventName: "Notification", SessionID: "s", TranscriptPath: p, LastAssistantMessage: "done"}},
+		"empty answer": {nodeclient.Request{}, hookwire.Input{HookEventName: "Stop", SessionID: "s", TranscriptPath: p}},
 	} {
-		if out := n.closeoutStop(t.Context(), tc.req, tc.in); out != nil {
+		if out := holdStop(t.Context(), n.peer, n, tc.req, tc.in); out != nil {
 			t.Errorf("%s: the stop was held: %v", name, out)
 		}
 	}

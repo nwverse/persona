@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/livereply"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -29,8 +30,8 @@ func (n *Node) displayHook(raw json.RawMessage) {
 	}
 }
 
-// liveTurnHook is what UserPromptSubmit and Stop, from Persona's own hooks, mean for the live text.
-func (n *Node) liveTurnHook(in hookInput) {
+// LiveTurnHook is what UserPromptSubmit and Stop, from Persona's own hooks, mean for the live text.
+func (n *Node) LiveTurnHook(in hookwire.Input) {
 	sid := string(in.SessionID)
 	if in.AgentID != "" {
 		return
@@ -141,7 +142,7 @@ func (n *Node) liveCheck(id string) {
 
 // liveAgentGone: the claude the session's hooks run under is gone (hookturn.go keeps which it is).
 func (n *Node) liveAgentGone(id string) bool {
-	t, ok := n.hooks.Get(id)
+	t, ok := n.flow.Turns().Get(id)
 	return ok && t.Gone(processAlive)
 }
 

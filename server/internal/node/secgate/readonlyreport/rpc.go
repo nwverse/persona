@@ -22,50 +22,18 @@ func NewRPCRequest(kind, name, token string, args, input json.RawMessage, guest 
 	return RPCRequest{kind: kind, name: name, token: token, args: args, input: input, guest: guest, opID: opID}
 }
 
-// Host supplies the Node-owned operations of the reporting RPC path.
+// Host combines grant validation with the reporting tools.
 type Host interface {
 	Check(token, kind string) (GrantView, string, string)
+	ReportTools
+}
+
+// ReportTools performs discovery and delivery for a verified session.
+type ReportTools interface {
 	Discover(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error)
 	GuestOf(session string) bool
-	AcceptReport(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any
+	AcceptReport(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) proto.ToolResult
 	CallTool(ctx context.Context, name, session string, guest bool, args json.RawMessage) proto.ToolResult
-}
-
-type funcHost struct {
-	check        func(token, kind string) (GrantView, string, string)
-	markVerified func(token string)
-	discover     func(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error)
-	guestOf      func(session string) bool
-	acceptReport func(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any
-	callTool     func(ctx context.Context, name, session string, guest bool, args json.RawMessage) proto.ToolResult
-}
-
-func NewHost(
-	check func(token, kind string) (GrantView, string, string),
-	markVerified func(token string),
-	discover func(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error),
-	guestOf func(session string) bool,
-	acceptReport func(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any,
-	callTool func(ctx context.Context, name, session string, guest bool, args json.RawMessage) proto.ToolResult,
-) Host {
-	return funcHost{check: check, markVerified: markVerified, discover: discover, guestOf: guestOf, acceptReport: acceptReport, callTool: callTool}
-}
-
-func (h funcHost) Check(token, kind string) (GrantView, string, string) { return h.check(token, kind) }
-func (h funcHost) MarkVerified(token string) {
-	if h.markVerified != nil {
-		h.markVerified(token)
-	}
-}
-func (h funcHost) Discover(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error) {
-	return h.discover(ctx, input, session, guest)
-}
-func (h funcHost) GuestOf(session string) bool { return h.guestOf(session) }
-func (h funcHost) AcceptReport(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {
-	return h.acceptReport(ctx, session, pane, opID, args, guest)
-}
-func (h funcHost) CallTool(ctx context.Context, name, session string, guest bool, args json.RawMessage) proto.ToolResult {
-	return h.callTool(ctx, name, session, guest, args)
 }
 
 // FailureResult builds the socket reply for a refused reporting request.

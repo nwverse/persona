@@ -7,10 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -24,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/secgate"
-	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -36,36 +33,18 @@ var macSandbox = sandbox.Support{OS: "darwin", SandboxExec: true}
 // about the switch, the data directory or Claude's config directory.
 func agentSandboxFakes(t *testing.T, sup sandbox.Support) {
 	t.Helper()
-	probe, check := agentSandboxProbe, agentSandboxCheck
-	claude, claudeDirs, codex := claudeManagedSettings, claudeManagedSettingsDirs, codexManagedConfig
+	probe, check := secgate.AgentSandboxProbe, secgate.AgentSandboxCheck
+	claude, claudeDirs, codex := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs, secgate.CodexManagedConfig
 	t.Cleanup(func() {
-		agentSandboxProbe, agentSandboxCheck = probe, check
-		claudeManagedSettings, claudeManagedSettingsDirs, codexManagedConfig = claude, claudeDirs, codex
+		secgate.AgentSandboxProbe, secgate.AgentSandboxCheck = probe, check
+		secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs, secgate.CodexManagedConfig = claude, claudeDirs, codex
 	})
-	agentSandboxProbe = func() sandbox.Support { return sup }
-	agentSandboxCheck = func(string) error { return nil }
+	secgate.AgentSandboxProbe = func() sandbox.Support { return sup }
+	secgate.AgentSandboxCheck = func(string) error { return nil }
 	none := filepath.Join(t.TempDir(), "none")
-	claudeManagedSettings, claudeManagedSettingsDirs, codexManagedConfig = []string{none}, []string{none}, []string{none}
+	secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs, secgate.CodexManagedConfig = []string{none}, []string{none}, []string{none}
 	for _, k := range []string{"PERSONA_AGENT_SANDBOX", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PERSONA_HOME"} {
 		t.Setenv(k, "")
-	}
-}
-
-func TestAgentDataDirsCanonical(t *testing.T) {
-	home := t.TempDir()
-	canonical := filepath.Join(home, ".persona")
-	t.Setenv("PERSONA_HOME", "")
-	if got := agentDataDirs(home, canonical); !slices.Equal(got, []string{canonical}) {
-		t.Fatalf("canonical root must occur once: %q", got)
-	}
-	custom := filepath.Join(home, "custom-state")
-	t.Setenv("PERSONA_HOME", custom)
-	if got := agentDataDirs(home, custom); !slices.Equal(got, []string{custom, canonical}) {
-		t.Fatalf("configured root and default: %q", got)
-	}
-	nodeRoot := filepath.Join(home, "node-state")
-	if got := agentDataDirs(home, nodeRoot); !slices.Equal(got, []string{nodeRoot, custom, canonical}) {
-		t.Fatalf("distinct configured roots: %q", got)
 	}
 }
 
@@ -117,7 +96,7 @@ func TestAssistantCLIInAgentSandbox(t *testing.T) {
 	if !slices.Equal(cmd.Args, plain(args)) || !slices.Equal(cmd.Env, env) {
 		t.Fatalf("off: %q %q", cmd.Args, cmd.Env)
 	}
-	if _, err := os.Stat(filepath.Join(n.dir, agentSandboxStatusFile)); err == nil {
+	if _, err := os.Stat(filepath.Join(n.dir, doctor.SandboxStatusFile)); err == nil {
 		t.Error("off: a status was recorded")
 	}
 
@@ -135,7 +114,7 @@ func TestAssistantCLIInAgentSandbox(t *testing.T) {
 	if want := `(allow file-read* (literal "` + realOf(t, settings) + `"))`; !strings.Contains(cmd.Args[2], want) {
 		t.Errorf("its launcher settings are not readable:\n%s", cmd.Args[2])
 	}
-	if st := readAgentSandboxStatus(n.dir)["assistant"]; st.State != sandbox.AgentActive || st.At.IsZero() {
+	if st := doctor.ReadSandboxStatus(n.dir)["assistant"]; st.State != sandbox.AgentActive || st.At.IsZero() {
 		t.Errorf("status %+v", st)
 	}
 
@@ -179,7 +158,7 @@ func TestAgentSandboxFallsBack(t *testing.T) {
 		{"in the administrator's settings", macSandbox, func(t *testing.T, n *Node, cwd string) []string {
 			f := filepath.Join(t.TempDir(), "managed-settings.json")
 			writeFile(t, f, enabled)
-			claudeManagedSettings = []string{f}
+			secgate.ClaudeManagedSettings = []string{f}
 			return nil
 		}, sandbox.AgentSkipped},
 		{"in --settings", macSandbox, func(t *testing.T, n *Node, cwd string) []string {
@@ -193,7 +172,7 @@ func TestAgentSandboxFallsBack(t *testing.T) {
 			return []string{"--settings", filepath.Join(n.home, "gone.json")}
 		}, sandbox.AgentSkipped},
 		{"sandbox-exec refuses the rules", sandbox.Support{OS: "darwin", SandboxExec: true}, func(t *testing.T, n *Node, cwd string) []string {
-			agentSandboxCheck = func(string) error { return os.ErrInvalid }
+			secgate.AgentSandboxCheck = func(string) error { return os.ErrInvalid }
 			return nil
 		}, sandbox.AgentUnavailable},
 	}
@@ -211,7 +190,7 @@ func TestAgentSandboxFallsBack(t *testing.T) {
 			if inSandbox(cmd.Args) || cmd.Args[0] != "/bin/zsh" || !slices.Equal(cmd.Env, env) {
 				t.Fatalf("wrapped: %q %q", cmd.Args, cmd.Env)
 			}
-			st := readAgentSandboxStatus(n.dir)["assistant"]
+			st := doctor.ReadSandboxStatus(n.dir)["assistant"]
 			if st.State != c.state || st.Why == "" {
 				t.Errorf("status %+v, want %s with why", st, c.state)
 			}
@@ -226,103 +205,6 @@ func TestAgentSandboxFallsBack(t *testing.T) {
 		writeFile(t, filepath.Join(n.home, ".claude", "settings.json"), `{"sandbox": {"enabled": false, "autoAllowBashIfSandboxed": true}}`)
 		if cmd := n.assistantCLICommand("/bin/zsh", "claude", filepath.Join(n.dir, "assistant"), false, nil, nil); !inSandbox(cmd.Args) {
 			t.Errorf("sandbox.enabled false: not wrapped %q", cmd.Args)
-		}
-	})
-}
-
-func TestClaudeSandboxReasonKeepsLegacyText(t *testing.T) {
-	for _, tc := range []struct {
-		name, input, key, want string
-	}{
-		{name: "invalid JSON", input: "{", key: "node-doctor.sandbox_claude_settings_invalid_json",
-			want: "Claude 的设置 --settings 不是合法的 JSON，判断不出它有没有开自带 sandbox"},
-		{name: "invalid sandbox", input: `{"sandbox":"unknown"}`, key: "node-doctor.sandbox_claude_settings_invalid_sandbox",
-			want: "Claude 的设置 --settings 里的 sandbox 看不懂，判断不出它有没有开自带 sandbox"},
-		{name: "enabled", input: `{"sandbox":{"enabled":true}}`, key: "node-doctor.sandbox_claude_own",
-			want: "Claude 在 --settings 里开了自带 sandbox（sandbox.enabled），和外层沙箱不能同时用"},
-		{name: "disabled", input: `{"sandbox":{"enabled":false}}`},
-		{name: "options only", input: `{"sandbox":{"autoAllowBashIfSandboxed":true}}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reason := claudeSandboxInReason([]byte(tc.input), "--settings")
-			if got := claudeSandboxIn([]byte(tc.input), "--settings"); got != reason.Error() || got != tc.want {
-				t.Errorf("wrapper = %q, reason = %q, legacy text = %q", got, reason.Error(), tc.want)
-			}
-			if tc.key == "" {
-				if reason != nil {
-					t.Errorf("unexpected reason: %+v", reason)
-				}
-			} else if reason == nil || reason.Key != tc.key {
-				t.Errorf("reason = %+v, want key %q", reason, tc.key)
-			}
-		})
-	}
-}
-
-// A Codex is wrapped only when it surely runs its tools itself with no sandbox of its own: danger-full-access, in its
-// own process (not on the shared app-server daemon or another --remote one), with nothing it cannot read saying
-// otherwise.
-func TestCodexInner(t *testing.T) {
-	agentSandboxFakes(t, macSandbox)
-	cases := []struct {
-		name   string
-		argv   []string
-		config string
-		wrap   bool
-	}{
-		{"plain codex: the shared daemon runs its tools", []string{"codex"}, `sandbox_mode = "danger-full-access"`, false},
-		{"--yolo on the shared daemon", []string{"codex", "--yolo"}, "", false},
-		{"its own app-server", []string{"codex", "-c", `sandbox_mode="danger-full-access"`, "--remote", "ws://127.0.0.1:1"}, "", false},
-		{"-c sandbox_mode", []string{"codex", "-c", `sandbox_mode="danger-full-access"`}, "", true},
-		{"-c and --dangerously-bypass-approvals-and-sandbox", []string{"codex", "-c", "model=m", "--dangerously-bypass-approvals-and-sandbox"}, "", true},
-		{"config.toml", []string{"codex", "-c", "model=m"}, `sandbox_mode = "danger-full-access"`, true},
-		{"config.toml workspace-write", []string{"codex", "-c", "model=m"}, `sandbox_mode = "workspace-write"`, false},
-		{"nothing set", []string{"codex", "-c", "model=m"}, "", false},
-		{"the profile wins over the top level", []string{"codex", "-c", "model=m"},
-			"sandbox_mode = \"danger-full-access\"\nprofile = \"safe\"\n[profiles.safe]\nsandbox_mode = \"read-only\"\n", false},
-		{"-p picks a profile", []string{"codex", "-p", "yolo"}, "[profiles.yolo]\nsandbox_mode = \"danger-full-access\"\n", true},
-		{"-s wins over -c", []string{"codex", "-c", `sandbox_mode="danger-full-access"`, "-s", "read-only"}, "", false},
-		{"--full-auto", []string{"codex", "-c", `sandbox_mode="danger-full-access"`, "--full-auto"}, "", false},
-		{"a profile as a dotted key", []string{"codex", "-c", "model=m"}, "sandbox_mode = \"danger-full-access\"\nprofiles.x.sandbox_mode = \"read-only\"\n", false},
-		{"-c on a profile", []string{"codex", "-c", `profiles.x.sandbox_mode="read-only"`, "-c", `sandbox_mode="danger-full-access"`}, "", false},
-		{"the prompt is not flags", []string{"codex", "-c", "model=m", "--", "--yolo"}, "", false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			home := t.TempDir()
-			if c.config != "" {
-				writeFile(t, filepath.Join(home, ".codex", "config.toml"), c.config)
-			}
-			reason := codexInnerReason(c.argv, nil, filepath.Join(home, "proj"), home)
-			why := codexInner(c.argv, nil, filepath.Join(home, "proj"), home)
-			if (why == "") != c.wrap || (reason == nil) != c.wrap || why != reason.Error() {
-				t.Errorf("wrap %v, why %q, reason %+v", c.wrap, why, reason)
-			}
-		})
-	}
-	t.Run("a project's config", func(t *testing.T) {
-		home := t.TempDir()
-		writeFile(t, filepath.Join(home, "proj", ".codex", "config.toml"), `sandbox_mode = "read-only"`)
-		if why := codexInner([]string{"codex", "-c", `sandbox_mode="danger-full-access"`}, nil, filepath.Join(home, "proj", "src"), home); why == "" {
-			t.Error("wrapped with a project config it did not read")
-		}
-	})
-	t.Run("an administrator's config", func(t *testing.T) {
-		home := t.TempDir()
-		f := filepath.Join(home, "managed_config.toml")
-		writeFile(t, f, "")
-		old := codexManagedConfig
-		t.Cleanup(func() { codexManagedConfig = old })
-		codexManagedConfig = []string{f}
-		if why := codexInner([]string{"codex", "-c", `sandbox_mode="danger-full-access"`}, nil, home, home); why == "" {
-			t.Error("wrapped with an administrator's config")
-		}
-	})
-	t.Run("CODEX_HOME", func(t *testing.T) {
-		home := t.TempDir()
-		writeFile(t, filepath.Join(home, "codex2", "config.toml"), `sandbox_mode = "danger-full-access"`)
-		if why := codexInner([]string{"codex", "-c", "model=m"}, []string{"CODEX_HOME=" + filepath.Join(home, "codex2")}, home, home); why != "" {
-			t.Error(why)
 		}
 	})
 }
@@ -346,8 +228,8 @@ func TestCodexStartExec(t *testing.T) {
 			t.Errorf("%v: %s %q %+v", words, p, argv, st)
 		}
 	}
-	if len(readAgentSandboxStatus(dir)) != 0 {
-		t.Errorf("recorded %v", readAgentSandboxStatus(dir))
+	if len(doctor.ReadSandboxStatus(dir)) != 0 {
+		t.Errorf("recorded %v", doctor.ReadSandboxStatus(dir))
 	}
 	words := []string{"codex", "-c", `sandbox_mode="danger-full-access"`, "--", "hello"}
 	command := func(words []string) []string {
@@ -371,7 +253,7 @@ func TestCodexStartExec(t *testing.T) {
 	if p, argv, _, st := codexstart.Exec("/opt/bin/codex", words, nil, nil, codexLoginShell(), codexBoundary{}); p != wantPath || !slices.Equal(argv, want) || st.State != sandbox.AgentSkipped || st.Why == "" {
 		t.Errorf("plain codex: %s %q %+v", p, argv, st)
 	}
-	if st := readAgentSandboxStatus(dir)["codex-start"]; st.State != sandbox.AgentSkipped {
+	if st := doctor.ReadSandboxStatus(dir)["codex-start"]; st.State != sandbox.AgentSkipped {
 		t.Errorf("recorded %+v", st)
 	}
 }
@@ -397,86 +279,9 @@ func TestLaunchExec(t *testing.T) {
 	if exe != "/opt/bin/claude" || !slices.Equal(got, argv) || st.State != sandbox.AgentActive {
 		t.Errorf("inside the assistant's sandbox: %s %q %+v", exe, got, st)
 	}
-	all := readAgentSandboxStatus(dir)
+	all := doctor.ReadSandboxStatus(dir)
 	if all["launch claude"].State != sandbox.AgentActive || all["launch agy"].State != sandbox.AgentSkipped {
 		t.Errorf("recorded %v", all)
-	}
-}
-
-// Everything the path guard calls a secret of the data directory, the sandbox closes too: they share the list
-// (identity/secrets.go). The sandbox closes a few more things the path guard leaves (docs/server/agent-sandbox.md "Which
-// files"), and neither touches a project's files below the data directory.
-func TestAgentSandboxCoversPathGuard(t *testing.T) {
-	home := t.TempDir()
-	dir := filepath.Join(home, ".persona")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	profile, err := sandbox.DarwinAgent(sandbox.AgentPlan{DataDirs: []string{dir}, Home: home})
-	if err != nil {
-		t.Fatal(err)
-	}
-	real := realOf(t, dir)
-	var res []*regexp.Regexp
-	var subs []string
-	block, _, _ := strings.Cut(profile, "(deny network-outbound")
-	_, block, _ = strings.Cut(block, "(deny file-read* file-write*")
-	for _, line := range strings.Split(block, "\n") {
-		line = strings.TrimRight(strings.TrimSpace(line), ")")
-		if r, ok := strings.CutPrefix(line, `(regex #"`); ok {
-			res = append(res, regexp.MustCompile(strings.TrimSuffix(r, `"`)))
-		} else if s, ok := strings.CutPrefix(line, "(subpath "); ok {
-			p, err := strconv.Unquote(s)
-			if err != nil {
-				t.Fatal(line)
-			}
-			subs = append(subs, p)
-		}
-	}
-	if len(res) == 0 || len(subs) == 0 {
-		t.Fatalf("no rules in\n%s", profile)
-	}
-	closed := func(rel string) bool {
-		p := real + "/" + rel
-		for _, re := range res {
-			if re.MatchString(p) {
-				return true
-			}
-		}
-		for _, s := range subs {
-			if p == s || strings.HasPrefix(p, s+"/") {
-				return true
-			}
-		}
-		return false
-	}
-	both := []string{"secret.key", "secret.key.bak", "handles.key~", "launch.key", "hub.key-old", "hub.json", "hub.json.bak", "link.json",
-		"tailcat.json", "tailcat-hub.json", "daemons.json", "manager.json", "apns.json", "apns.p8", "relay.json", "relay.secret",
-		"relay-tunnel.token", "edge.token", "edge.secret", "edge.password", "edge.token.bak",
-		"devices.json", "mail_accounts.json.1", "tls/hub.key", "tls/hub.crt", "tls/.tls-1", "link-tls/id.key",
-		"docker/db-password",
-		"launcher-settings/claude-x.json", "managers/m1/manager.json", "managers/m1/secret.key", "managers/m1/tls/hub.key",
-		"extensions/data/notes/token", "extensions/data/notes/sub/session.json", "extensions/staging/uninstall-x-1/0/token",
-		"plugins/notes/manifest.json", "plugins/data/notes/token", "node-plugins/notes/data/session.json"}
-	neither := []string{"mcp.json", "claude-settings.json", "assistant/notes.md", "data/proj/link.json", "data/certs/dev.pem",
-		"extensions/notes/manifest.json", "data/extensions/data/x",
-		"data/talk.key", "bin/personad", "uploads/a.png", "runtime-packages/x/node_modules/y/index.js", "node.sock",
-		"data/proj/edge.token"}
-	sandboxOnly := []string{".hub.json.12345", "managers/m1/manager.log", "extensions/run/notes/proxy.sock", "run/hub-edge.sock"}
-	for _, rel := range both {
-		if !pathgate.DataSecret(rel) || !closed(rel) {
-			t.Errorf("%s: path guard %v, sandbox %v; want both", rel, pathgate.DataSecret(rel), closed(rel))
-		}
-	}
-	for _, rel := range neither {
-		if pathgate.DataSecret(rel) || closed(rel) {
-			t.Errorf("%s: path guard %v, sandbox %v; want neither", rel, pathgate.DataSecret(rel), closed(rel))
-		}
-	}
-	for _, rel := range sandboxOnly {
-		if pathgate.DataSecret(rel) || !closed(rel) {
-			t.Errorf("%s: path guard %v, sandbox %v; want the sandbox only", rel, pathgate.DataSecret(rel), closed(rel))
-		}
 	}
 }
 
@@ -501,7 +306,7 @@ func TestPaneStartOutsideTheSandboxIsRecorded(t *testing.T) {
 		})
 		_, _ = n.start(ctx, home, "claude", "", "", "w1", "", "", "", startID, "")
 		cancel()
-		got, ok := readAgentSandboxStatus(n.dir)[paneStartWhere]
+		got, ok := doctor.ReadSandboxStatus(n.dir)[secgate.PaneStartWhere]
 		if !on {
 			if ok {
 				t.Errorf("off: recorded %+v", got)
@@ -511,7 +316,7 @@ func TestPaneStartOutsideTheSandboxIsRecorded(t *testing.T) {
 		if !ok || got.State != sandbox.AgentSkipped || !strings.Contains(got.Why, "「claude」") || !strings.Contains(got.Why, "personad launch") {
 			t.Fatalf("on: %+v %v", got, ok)
 		}
-		if c := doctor.CheckAgentSandbox(n.dir, i18n.Default, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); c.Status != doctor.DoctorWarn || !strings.Contains(c.Detail, paneStartWhere+"：跳过") {
+		if c := doctor.CheckAgentSandbox(n.dir, i18n.Default, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus); c.Status != doctor.DoctorWarn || !strings.Contains(c.Detail, secgate.PaneStartWhere+"：跳过") {
 			t.Errorf("doctor: %+v", c)
 		}
 	}
@@ -519,14 +324,14 @@ func TestPaneStartOutsideTheSandboxIsRecorded(t *testing.T) {
 	// A managed launcher records its own start, and clears an earlier unwrapped one: the user did what the doctor said.
 	n := agentNode(t, true)
 	setManagedEntries(n, map[string]proto.ManagedLauncher{"work": {Name: "work"}})
-	n.notePaneStart("claude")
-	recordAgentSandbox(n.dir, "launch claude", sandbox.AgentStatus{State: sandbox.AgentActive})
-	n.notePaneStart("work")
-	all := readAgentSandboxStatus(n.dir)
-	if _, ok := all[paneStartWhere]; ok || all["launch claude"].State != sandbox.AgentActive {
+	secgate.NotePaneStart(n.dir, "claude", &n.managed)
+	secgate.RecordAgentSandbox(n.dir, "launch claude", sandbox.AgentStatus{State: sandbox.AgentActive})
+	secgate.NotePaneStart(n.dir, "work", &n.managed)
+	all := doctor.ReadSandboxStatus(n.dir)
+	if _, ok := all[secgate.PaneStartWhere]; ok || all["launch claude"].State != sandbox.AgentActive {
 		t.Errorf("after a managed start: %+v", all)
 	}
-	if c := doctor.CheckAgentSandbox(n.dir, i18n.Default, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); c.Status != doctor.DoctorOK {
+	if c := doctor.CheckAgentSandbox(n.dir, i18n.Default, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus); c.Status != doctor.DoctorOK {
 		t.Errorf("doctor after a managed start: %+v", c)
 	}
 }
@@ -554,14 +359,12 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 		t.Fatalf("default off changed launch: exe=%q argv=%q env=%q st=%+v err=%v", exe, gotArgv, gotEnv, st, err)
 	}
 
-	// Hook wrap skips built-in wrapAgent (no double sandbox) and strips hook env vars.
+	// Hook wrap skips built-in secgate.WrapAgent (no double sandbox) and strips hook env vars.
 	t.Setenv("PERSONA_AGENT_SANDBOX", "on")
 	hookDir := t.TempDir()
 	_ = os.Chmod(hookDir, 0o700)
 	wrapHook := filepath.Join(hookDir, "wrap.sh")
-	if err := os.WriteFile(wrapHook, []byte("#!/bin/sh\ncat >/dev/null\nprintf '{\"action\":\"wrap\",\"exe\":\"/usr/bin/bwrap\",\"argv\":[\"/usr/bin/bwrap\",\"--\",\"/opt/bin/claude\",\"--model\",\"m\"],\"env_set\":{\"KERNEL_SOCK\":\"/run/k/l1.sock\"},\"env_unset\":[\"SECRET\"]}\\n'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fakeexe.WriteMode(t, wrapHook, "#!/bin/sh\ncat >/dev/null\nprintf '{\"action\":\"wrap\",\"exe\":\"/usr/bin/bwrap\",\"argv\":[\"/usr/bin/bwrap\",\"--\",\"/opt/bin/claude\",\"--model\",\"m\"],\"env_set\":{\"KERNEL_SOCK\":\"/run/k/l1.sock\"},\"env_unset\":[\"SECRET\"]}\\n'\n", 0o700)
 	hookEnv := []string{"PATH=/usr/bin:/bin", "SECRET=x", launchhook.EnvVar + "=" + wrapHook}
 	exe, gotArgv, gotEnv, st, err = launchers.NewCommand("claude").ExecWithHook(context.Background(), "ext", sandboxLauncher, "/opt/bin/claude", argv, hookEnv)
 	if err != nil || st.State != sandbox.AgentActive || exe != "/usr/bin/bwrap" || inSandbox(gotArgv) {

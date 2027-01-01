@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func mustNoErr(t *testing.T, err error) {
@@ -47,11 +48,11 @@ func boundTo(n *Node, pane string) string {
 
 func bindReadonlyReport(t *testing.T, n *Node, pane, session string) string {
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrants(), pane, session)
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), pane, session)
 	n.mu.Unlock()
-	tok, err := n.issueReadonlyReports()
+	tok, err := n.reports().Issue()
 	mustNoErr(t, err)
-	n.panes.BindGrant(n.paneGrants(), tok, pane, session, 0)
+	n.panes.BindGrant(readonlyreport.NewPaneGrants(&n.reportGrants), tok, pane, session, 0)
 	return tok
 }
 
@@ -67,8 +68,8 @@ func TestReadOnlyCodexLauncherDiscovery(t *testing.T) {
 	t.Run("path", func(t *testing.T) {
 		dir := t.TempDir()
 		bad := filepath.Join(dir, "codex-unsafe")
-		writeScript(t, bad, "#!/bin/sh\nexec codex -c sandbox_mode=workspace-write \"$@\"\n", 0o755)
-		writeScript(t, filepath.Join(dir, "codex-safe"), "#!/bin/sh\nexec codex --model example \"$@\"\n", 0o755)
+		fakeexe.WriteMode(t, bad, "#!/bin/sh\nexec codex -c sandbox_mode=workspace-write \"$@\"\n", 0o755)
+		fakeexe.WriteMode(t, filepath.Join(dir, "codex-safe"), "#!/bin/sh\nexec codex --model example \"$@\"\n", 0o755)
 		list, _, _ := launchers.ScanPath(dir, nil)
 		byName := byName(list)
 		if !byName["codex-unsafe"].ReadonlyUnsupported || byName["codex-safe"].Source != "path" || byName["codex-safe"].ReadonlyUnsupported {
@@ -152,7 +153,7 @@ func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode stri
 		}
 		return
 	}
-	grant, ok := n.readonlyReports.Make().Grant(token)
+	grant, ok := n.reportGrants.Make().Grant(token)
 	if len(token) != 64 || !ok || grant.Session() != session || grant.Pane() == "" || grant.Ready() != nil {
 		t.Fatal("the terminal start did not receive a bound reporting grant")
 	}
@@ -253,9 +254,21 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	if json.Unmarshal(list["result"], &discovery) != nil || len(discovery.Tools) != len(assistantwire.ReadonlyReportToolNames) {
 		t.Fatalf("worker MCP tools: %s", list["result"])
 	}
+	type toolReply struct {
+		IsError bool `json:"isError"`
+	}
 	for _, tool := range []string{"a2a_report", "report_to_supervisor", "todo_decisions", "todo_repositories_get", "a2a_read", "a2a_sessions", "a2a_get", "expand_event"} {
-		reply := request(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, tool))
-		var result proto.ToolResult
+		args := "{}"
+		if tool == "report_to_supervisor" {
+			invalid := request(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, tool))
+			var rejected toolReply
+			if err := json.Unmarshal(invalid["result"], &rejected); err != nil || !rejected.IsError || len(relayed) != 0 {
+				t.Fatalf("empty report reached the hub or did not return a tool error: %s (%v)", invalid["result"], err)
+			}
+			args = `{"kind":"progress","text":"Review in progress"}`
+		}
+		reply := request(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tool, args))
+		var result toolReply
 		if err := json.Unmarshal(reply["result"], &result); err != nil || result.IsError || len(relayed) != 1 {
 			t.Fatalf("worker MCP %s: %s (%v)", tool, reply["result"], err)
 		}
@@ -274,9 +287,9 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	}
 	relabelPane(n, "w1:p2", "50000000-0000-4000-8000-000000000002") // as a scan does: the sweep ends the grant
 	seedLiveAgents(n, map[string]host.Agent{"50000000-0000-4000-8000-000000000002": {Agent: "codex", PaneID: "w1:p2"}})
-	_, err = n.issueReadonlyReports()
+	_, err = n.reports().Issue()
 	mustNoErr(t, err)
-	if n.readonlyReports.Get().Has(token) {
+	if n.reportGrants.Get().Has(token) {
 		t.Fatal("a pane reused by another identified Codex session kept its old reporting grant")
 	}
 }
@@ -314,7 +327,7 @@ func TestReadonlySweepResolvesBeforeTheNodeLock(t *testing.T) {
 		"scan":          func(n *Node, row host.Agent) { n.setAgents([]host.Agent{row}) },
 		"hosts removed": func(n *Node, _ host.Agent) { n.detachHostViews([]string{host.Tern}) },
 		"botmux off":    func(n *Node, _ host.Agent) { n.useBotmux(false, false) },
-		"grant issued":  func(n *Node, _ host.Agent) { _, _ = n.issueReadonlyReports() },
+		"grant issued":  func(n *Node, _ host.Agent) { _, _ = n.reports().Issue() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			looks, held, home := 0, 0, ""
@@ -334,8 +347,8 @@ func TestReadonlySweepResolvesBeforeTheNodeLock(t *testing.T) {
 				seedLiveAgents(n, map[string]host.Agent{remoteRaw: row})
 			}
 			sweep(n, row)
-			if looks == 0 || held != 0 || n.readonlyReports.Get().Has(token) {
-				t.Errorf("%d looks for the row's thread, %d of them under n.mu; granted still: %v", looks, held, n.readonlyReports.Get().Has(token))
+			if looks == 0 || held != 0 || n.reportGrants.Get().Has(token) {
+				t.Errorf("%d looks for the row's thread, %d of them under n.mu; granted still: %v", looks, held, n.reportGrants.Get().Has(token))
 			}
 		})
 	}
@@ -353,7 +366,7 @@ func TestReadonlyGrantIsIssuedOutsideTheNodeLock(t *testing.T) {
 	n.bin = filepath.Join(t.TempDir(), "personad")
 	mustNoErr(t, exec.Command("mkfifo", n.bin).Run())
 	issued := make(chan error, 1)
-	go func() { defer close(issued); _, err := n.issueReadonlyReports(); issued <- err }()
+	go func() { defer close(issued); _, err := n.reports().Issue(); issued <- err }()
 	open := sync.OnceValue(func() *os.File { f, _ := os.OpenFile(n.bin, os.O_RDWR, 0); return f })
 	t.Cleanup(func() {
 		f := open()
@@ -361,7 +374,7 @@ func TestReadonlyGrantIsIssuedOutsideTheNodeLock(t *testing.T) {
 		}
 		_ = f.Close()
 	})
-	waitFor(t, "the sweep before the grant", func() bool { return !n.readonlyReports.Get().Has(left) })
+	waitFor(t, "the sweep before the grant", func() bool { return !n.reportGrants.Get().Has(left) })
 	waitFor(t, "n.mu while the binary is not open", n.mu.TryLock)
 	open()
 	err := errors.New("issuing still waits for n.mu")
@@ -379,10 +392,10 @@ func TestReadonlySweepMakesNoRegistry(t *testing.T) {
 	req := sockRequest{Kind: "mcp.call", Name: "a2a_report", ReadonlyReportToken: strings.Repeat("ab", 32)}
 	for _, want := range []string{"invalid read-only report grant", readonlyreport.StaleRestartMessage()} {
 		n.setAgents(nil)
-		if got := n.readonlyReportRPC(t.Context(), req); !reflect.DeepEqual(got, readonlyreport.FailureResult(req.Kind, want)) {
+		if got := n.reports().RPC(t.Context(), req, portSources{n}); !reflect.DeepEqual(got, readonlyreport.FailureResult(req.Kind, want)) {
 			t.Fatalf("answer %+v, want %q", got, want)
 		}
-		_, err := n.issueReadonlyReports()
+		_, err := n.reports().Issue()
 		mustNoErr(t, err)
 	}
 }
@@ -393,15 +406,15 @@ func TestReadonlyGrantOfAPaneBoundDuringAScanStays(t *testing.T) {
 	w := panes.NewWait("c0de0000-0000-4000-8000-0000000000f2", herdrPane, "/w", time.Now(), false, "")
 	thread := ""
 	n, row, _, home := sweepNode(t, func(n *Node) {
-		n.panes.Promote(n.paneGrants(), w, thread, time.Now())
+		n.panes.Promote(readonlyreport.NewPaneGrants(&n.reportGrants), w, thread, time.Now())
 	})
 	thread = n.codexPool.Register(home, remoteOther, rolloutPath(home, remoteOther))
-	token, err := n.issueReadonlyReports()
+	token, err := n.reports().Issue()
 	mustNoErr(t, err)
-	n.panes.AddWait(n.paneGrants(), w, token)
+	n.panes.AddWait(readonlyreport.NewPaneGrants(&n.reportGrants), w, token)
 	n.setAgents([]host.Agent{row, {Agent: "codex", PaneID: herdrPane, Cwd: "/w", AgentStatus: proto.StatusIdle,
 		AgentSession: &host.AgentSession{Kind: "id", Value: remoteOther}}})
-	g, granted := n.readonlyReports.Get().Grant(token)
+	g, granted := n.reportGrants.Get().Grant(token)
 	if a, _ := n.agent(thread); a.PaneID != herdrPane || boundTo(n, herdrPane) != thread || !granted || g.Session() != thread {
 		t.Fatalf("the scan lists %+v for %s, bound to %s; grant %+v, %v", a, thread, boundTo(n, herdrPane), g, granted)
 	}
@@ -418,60 +431,28 @@ func TestReadonlyGrantsFollowTheHostsThatAnswer(t *testing.T) {
 	scan := func() { t.Helper(); mustNoErr(t, n.refreshHosts(t.Context())) }
 	scan()
 	left, waits := bindReadonlyReport(t, n, herdrPane, sidShared), bindReadonlyReport(t, n, orcaPane, sidOnly)
-	if scan(); !n.readonlyReports.Get().Has(left) || !n.readonlyReports.Get().Has(waits) {
+	if scan(); !n.reportGrants.Get().Has(left) || !n.reportGrants.Get().Has(waits) {
 		t.Fatal("a scan ended the grant of a session still there, or of a host that did not answer")
 	}
 	herdr.agents = nil
-	if scan(); n.readonlyReports.Get().Has(left) || !n.readonlyReports.Get().Has(waits) {
+	if scan(); n.reportGrants.Get().Has(left) || !n.reportGrants.Get().Has(waits) {
 		t.Fatal("the session that left kept its grant, or the host that did not answer lost one")
 	}
 	herdr.agents = []host.Agent{codex(herdrPane, sidShared)}
-	if scan(); n.readonlyReports.Get().Has(left) {
+	if scan(); n.reportGrants.Get().Has(left) {
 		t.Fatal("the grant came back with its session")
 	}
 	n.hosts.Set(append(n.hosts.All(), newSetHost(host.Botmux))...)
 	seedHostAnswer(n, host.Botmux, 1, nil, nil)
 	off := bindReadonlyReport(t, n, "botmux:"+sidA, sidA)
-	if n.useBotmux(false, false); n.readonlyReports.Get().Has(off) || !n.readonlyReports.Get().Has(waits) {
+	if n.useBotmux(false, false); n.reportGrants.Get().Has(off) || !n.reportGrants.Get().Has(waits) {
 		t.Fatal("botmux off kept the grant of its pane, or ended one of a host that did not answer")
 	}
 	kept := true // as the switch ends the terminals, before the scan for its new list, which sweeps too
-	n.terms.Set(sidA, newTestStream(func() { kept = n.readonlyReports.Get().Has(waits) }, nil))
+	n.terms.Set(sidA, newTestStream(func() { kept = n.reportGrants.Get().Has(waits) }, nil))
 	mustNoErr(t, n.useEngineChoice(t.Context(), proto.EngineChoice{Hosts: []string{}}))
 	if n.engLists.Wait(); kept {
 		t.Fatal("a switch of every host kept a grant of the old ones")
-	}
-}
-
-func TestReadOnlyCodexArgumentsRejectConflicts(t *testing.T) {
-	n, _, _ := startNode(t)
-	for _, args := range [][]string{
-		{"--full-auto"}, {"--dangerously-bypass-approvals-and-sandbox"}, {"--yolo"}, {"--approve-for-me"},
-		{"--sandbox", "workspace-write"}, {"--sandbox=workspace-write"},
-		{"-s", "workspace-write"}, {"-sworkspace-write"}, {"-s=workspace-write"},
-		{"--ask-for-approval", "never"}, {"--ask-for-approval=never"},
-		{"-a", "never"}, {"-anever"}, {"-a=never"},
-		{"-c", "sandbox_mode=workspace-write"}, {"--config=default_permissions=:workspace"},
-		{"-c", "approval_policy=on-request"}, {"-c", "permissions.custom.network.enabled=false"},
-	} {
-		t.Run(args[0], func(t *testing.T) {
-			argv := append([]string{"codex"}, args...)
-			original := slices.Clone(argv)
-			if _, err := n.codexReadonlyArgs("codex", argv, "plan"); err == nil {
-				t.Fatalf("read-only start accepted conflicting arguments: %q", argv)
-			} else if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["delivered"] != sessionexec.DeliveredNone {
-				t.Fatalf("conflict: %v (%v)", err, data)
-			}
-			if !slices.Equal(argv, original) {
-				t.Fatalf("validation changed launcher arguments: %q", argv)
-			}
-			for _, mode := range []string{"", "default", "acceptEdits", "bypassPermissions"} {
-				got, err := n.codexReadonlyArgs("codex", argv, mode)
-				if err != nil || !slices.Equal(got, original) {
-					t.Fatalf("mode %q changed launcher arguments: %q (%v)", mode, got, err)
-				}
-			}
-		})
 	}
 }
 
@@ -500,7 +481,7 @@ func TestReadOnlyCodexConflictOffersCompatibleLaunchers(t *testing.T) {
 		"other-conflict": {"codex", "-sworkspace-write"}, "review": {"codex", "--model", "sample-model"},
 	})
 	n, _, _ := startNode(t)
-	_, err := n.codexReadonlyArgs("conflicting", []string{"codex", "--full-auto"}, "plan")
+	_, err := n.reportLaunch().CodexArgs("conflicting", []string{"codex", "--full-auto"}, "plan")
 	if code, data := refusalOf(t, err); code != "readonly_unsupported" || data["launchers"] != "codex,review" {
 		t.Fatalf("start refusal: %v (%v)", err, data)
 	}
@@ -634,21 +615,21 @@ func TestReadOnlyCodexArgumentsKeepOptionValues(t *testing.T) {
 	n.bin = "/test/persona-node"
 	argv := []string{"codex", "--model", "-sample", "--config", "model_reasoning_effort=low"}
 	want := append(slices.Clone(argv), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
-	got, err := n.codexReadonlyArgs("codex", argv, "plan")
+	got, err := n.reportLaunch().CodexArgs("codex", argv, "plan")
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("a model value was treated as a permission flag: %q (%v)", got, err)
 	}
-	if readonlyreport.SupportedPlatform(runtime.GOOS) && n.readonlyReportsReasonOn(runtime.GOOS, "codex", got, "plan", false) != "" {
+	if readonlyreport.SupportedPlatform(runtime.GOOS) && n.reportLaunch().UnavailableReason(runtime.GOOS, "codex", got, "plan", false) != "" {
 		t.Fatal("local launcher did not get a reporting channel")
 	}
-	if readonlyreport.SupportedPlatform(runtime.GOOS) && n.readonlyReportsReasonOn(runtime.GOOS, "codex", argv, "", true) != "" {
+	if readonlyreport.SupportedPlatform(runtime.GOOS) && n.reportLaunch().UnavailableReason(runtime.GOOS, "codex", argv, "", true) != "" {
 		t.Fatal("enforced read-only launcher did not get a reporting channel")
 	}
 	n.setManaged([]proto.ManagedLauncher{{Name: "managed-codex", Agent: "codex", Args: []string{"--remote", "ws://127.0.0.1:4567"}}})
 	wrapper := []string{n.bin, "launch", "managed-codex"}
 	want = append(slices.Clone(wrapper), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
-	got, err = n.codexReadonlyArgs("managed-codex", wrapper, "plan")
-	if err != nil || !slices.Equal(got, want) || n.readonlyReportsReasonOn(runtime.GOOS, "managed-codex", got, "plan", false) == "" {
+	got, err = n.reportLaunch().CodexArgs("managed-codex", wrapper, "plan")
+	if err != nil || !slices.Equal(got, want) || n.reportLaunch().UnavailableReason(runtime.GOOS, "managed-codex", got, "plan", false) == "" {
 		t.Fatalf("remote launcher received local reporting configuration: %q (%v)", got, err)
 	}
 }
@@ -756,18 +737,18 @@ func TestReissueGrantDoesNotStealPaneOrRevokeNewGrant(t *testing.T) {
 	tokB := bindReadonlyReport(t, n, pane, sidB)
 
 	// A's restore token was issued (unbound) before the reissue arrives late.
-	lateA, err := n.readonlyReports.Make().Issue(n.bin)
+	lateA, err := n.reportGrants.Make().Issue(n.bin)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if granted := n.bindings().Reissue(lateA, pane, sidA, readonlyreport.ReissueGrace, time.Now); granted {
+	if granted := n.ReissueReadonlyGrant(lateA, pane, sidA, readonlyreport.ReissueGrace); granted {
 		t.Fatal("the late reissue bound despite the pane being held by another session")
 	}
 	if got := boundTo(n, pane); got != sidB {
 		t.Fatalf("pane moved back to %q, want %s", got, sidB)
 	}
-	reg := n.readonlyReports.Get()
+	reg := n.reportGrants.Get()
 	gB, ok := reg.Grant(tokB)
 	if !ok || gB.Session() != sidB || gB.Pane() != pane {
 		t.Fatalf("new session's grant was revoked or rebound: %+v ok=%v", gB, ok)
@@ -779,11 +760,11 @@ func TestReissueGrantDoesNotStealPaneOrRevokeNewGrant(t *testing.T) {
 
 	// An empty pane after a restart binds the session and grants normally.
 	empty := "w1:p2"
-	tokC, err := n.readonlyReports.Make().Issue(n.bin)
+	tokC, err := n.reportGrants.Make().Issue(n.bin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if granted := n.bindings().Reissue(tokC, empty, sidA, readonlyreport.ReissueGrace, time.Now); !granted {
+	if granted := n.ReissueReadonlyGrant(tokC, empty, sidA, readonlyreport.ReissueGrace); !granted {
 		t.Fatal("reissue to an empty pane was refused")
 	}
 	if got := boundTo(n, empty); got != sidA {

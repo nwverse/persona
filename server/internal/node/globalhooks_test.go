@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -165,7 +166,7 @@ func hookHub(t *testing.T, n *Node) *hookEvents {
 }
 
 func reportInput(event, sid, tool string) json.RawMessage {
-	b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: wireids.SessionID(sid), ToolName: tool, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl", Message: "m"})
+	b, _ := json.Marshal(hookwire.Input{HookEventName: event, SessionID: wireids.SessionID(sid), ToolName: tool, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl", Message: "m"})
 	return b
 }
 
@@ -184,7 +185,7 @@ func TestReportOnlyReportsAndNeverAsks(t *testing.T) {
 		// with nothing for Claude Code to read, though no hub answers.
 		done := make(chan any, 1)
 		go func() {
-			out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: reportInput(tc.event, reportSession, tc.tool)})
+			out, _ := n.hookRequest(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: reportInput(tc.event, reportSession, tc.tool)}, nil, nil)
 			done <- out
 		}()
 		select {
@@ -227,12 +228,12 @@ func TestReportOnlySkipsWhatPersonaAlreadyReports(t *testing.T) {
 		{"not a session id", sockRequest{Pane: "p_1", ReportOnly: true, Input: reportInput("Stop", "../x", "")}},
 	} {
 		tc.req.Kind = "hook"
-		if out, _ := n.handleHook(context.Background(), tc.req); out != nil {
+		if out, _ := n.hookRequest(context.Background(), tc.req, nil, nil); out != nil {
 			t.Errorf("%s: output %v", tc.name, out)
 		}
 	}
 	// Then one that is reported, so the absence above is not just slowness.
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: reportInput("Stop", "77777777-2222-3333-4444-555555555555", "")})
+	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: reportInput("Stop", "77777777-2222-3333-4444-555555555555", "")}, nil, nil)
 	waitFor(t, "the one report", func() bool { return len(rec.all()) >= 1 })
 	time.Sleep(100 * time.Millisecond)
 	if got := rec.all(); len(got) != 1 || got[0]["session_id"] != "77777777-2222-3333-4444-555555555555" {
@@ -244,19 +245,19 @@ func TestReportOnlySkipsWhatPersonaAlreadyReports(t *testing.T) {
 // plugin's hooks do: a prompt opens a turn, a Stop closes it and carries the reply's signature for the hub.
 func TestReportOnlyDrivesTheTurnCounters(t *testing.T) {
 	n, _ := testNode(t)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 	rec := hookHub(t, n)
 	report := func(sid, event, reply string) {
-		b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: wireids.SessionID(sid), LastAssistantMessage: reply})
-		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b})
+		b, _ := json.Marshal(hookwire.Input{HookEventName: event, SessionID: wireids.SessionID(sid), LastAssistantMessage: reply})
+		_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}, nil, nil)
 	}
 
 	report(reportSession, "UserPromptSubmit", "")
-	if tr, _ := n.hooks.Get(reportSession); !tr.Open() {
+	if tr, _ := n.flow.Turns().Get(reportSession); !tr.Open() {
 		t.Fatalf("a reported prompt did not open a turn: %+v", tr)
 	}
 	report(reportSession, "Stop", "all done")
-	if tr, _ := n.hooks.Get(reportSession); tr.Open() || !tr.Stopped() {
+	if tr, _ := n.flow.Turns().Get(reportSession); tr.Open() || !tr.Stopped() {
 		t.Fatalf("a reported Stop did not close it: %+v", tr)
 	}
 	waitFor(t, "both reports", func() bool { return len(rec.all()) == 2 })
@@ -268,7 +269,7 @@ func TestReportOnlyDrivesTheTurnCounters(t *testing.T) {
 	ours := "88888888-2222-3333-4444-555555555555"
 	recordtest.Put(n.state, ours, recordtest.Row{Pane: "p_2", Launcher: "claude"})
 	report(ours, "UserPromptSubmit", "")
-	if _, ok := n.hooks.Get(ours); ok {
+	if _, ok := n.flow.Turns().Get(ours); ok {
 		t.Error("a report-only prompt of a Persona session was counted")
 	}
 }
@@ -301,11 +302,11 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 	for _, source := range []string{"startup", "resume"} {
 		t.Run(source, func(t *testing.T) {
 			n, _ := testNode(t)
-			n.hooks = newHookTurns()
+			n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 			rec := hookHub(t, n)
 			puts := recordtest.Saves(n.state, reportSession)
 			report := func(event, reply string) {
-				in := hookInput{HookEventName: event, SessionID: reportSession, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl"}
+				in := hookwire.Input{HookEventName: event, SessionID: reportSession, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl"}
 				if event == "SessionStart" {
 					in.Source = source
 				}
@@ -313,17 +314,17 @@ func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
 					in.LastAssistantMessage = reply
 				}
 				b, _ := json.Marshal(in)
-				if out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}); out != nil {
+				if out, _ := n.hookRequest(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}, nil, nil); out != nil {
 					t.Fatalf("%s: output %v", event, out)
 				}
 			}
 			report("SessionStart", "")
 			report("UserPromptSubmit", "")
-			if tr, _ := n.hooks.Get(reportSession); !tr.Open() {
+			if tr, _ := n.flow.Turns().Get(reportSession); !tr.Open() {
 				t.Fatalf("the prompt after SessionStart(%s) did not open a turn: %+v", source, tr)
 			}
 			report("Stop", "all done")
-			if tr, _ := n.hooks.Get(reportSession); tr.Open() || !tr.Stopped() {
+			if tr, _ := n.flow.Turns().Get(reportSession); tr.Open() || !tr.Stopped() {
 				t.Fatalf("the Stop did not close the turn: %+v", tr)
 			}
 			waitFor(t, "three reports", func() bool { return len(rec.all()) == 3 })

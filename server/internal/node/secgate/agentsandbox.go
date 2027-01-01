@@ -1,4 +1,4 @@
-package node
+package secgate
 
 import (
 	"encoding/json"
@@ -18,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,36 +29,12 @@ import (
 // would clash, or whose sandbox cannot be told, is not wrapped and says why. A start that cannot be wrapped runs as
 // before.
 
-// agentSandboxEnv turns the agent sandbox on or off for the process that reads it, over the switch file.
-const agentSandboxEnv = "PERSONA_AGENT_SANDBOX"
-
-// agentSandboxStatusFile keeps the last status of each kind of start, for the doctor.
-const agentSandboxStatusFile = "agent-sandbox-status.json"
-
-// agentSandboxProbe and agentSandboxCheck are what the sandbox package uses to find out what this machine can do
+// AgentSandboxProbe and AgentSandboxCheck are what the sandbox package uses to find out what this machine can do
 // (tests replace them).
 var (
-	agentSandboxProbe = sandbox.AgentProbe
-	agentSandboxCheck func(profile string) error // nil: sandbox-exec tries the profile
+	AgentSandboxProbe = sandbox.AgentProbe
+	AgentSandboxCheck func(profile string) error // nil: sandbox-exec tries the profile
 )
-
-// agentSandboxOn says whether the agent sandbox is on for this process and why: PERSONA_AGENT_SANDBOX (on / off, of
-// this process: launchd's for the node, the pane's shell for `personad launch` and codex-start), else the switch file
-// in the data directory (the same for every process on the machine).
-func agentSandboxOn(dir string) (bool, string) {
-	if v, ok := identity.LookupEnv(agentSandboxEnv); ok {
-		switch strings.ToLower(strings.TrimSpace(v)) {
-		case "1", "on", "true", "yes":
-			return true, agentSandboxEnv + "=" + v
-		case "0", "off", "false", "no":
-			return false, agentSandboxEnv + "=" + v
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, sandbox.AgentOnFile)); err == nil {
-		return true, filepath.Join(dir, sandbox.AgentOnFile)
-	}
-	return false, ""
-}
 
 // agentDataDirs includes the node's root, the configured root and the canonical default, each once.
 // The sandbox package resolves existing custom symlinks to real paths; it creates no directory aliases.
@@ -70,66 +48,62 @@ func agentDataDirs(home, dir string) []string {
 	return dirs
 }
 
-// wrapAgent is sandbox.WrapAgent for one start (where: what started it, for the log and the doctor) when the switch is
+// WrapAgent is sandbox.WrapAgent for one start (where: what started it, for the log and the doctor) when the switch is
 // on; inner returns the structured reason the agent's own sandbox would clash (nil when none), asked only then. A
 // start that is not wrapped is logged with its canonical default-language why.
-func wrapAgent(where, home, dir, cwd string, settings []string, inner func() *sandbox.StatusReason, argv, env []string, logf func(string, ...any)) ([]string, []string, sandbox.AgentStatus) {
-	on, _ := agentSandboxOn(dir)
+func WrapAgent(where, home, dir, cwd string, settings []string, inner func() *sandbox.StatusReason, argv, env []string, logf func(string, ...any)) ([]string, []string, sandbox.AgentStatus) {
+	on, _ := doctor.SandboxOn(dir)
 	if !on {
 		return argv, env, sandbox.AgentStatus{State: sandbox.AgentOff}
 	}
 	plan := sandbox.AgentPlan{DataDirs: agentDataDirs(home, dir), Home: home, Cwd: cwd, LauncherSettings: settings,
-		Probe: agentSandboxProbe, Check: agentSandboxCheck}
-	if envValue(env, sandbox.AgentEnv) != "1" && inner != nil {
+		Probe: AgentSandboxProbe, Check: AgentSandboxCheck}
+	if codexstart.EnvValue(env, sandbox.AgentEnv) != "1" && inner != nil {
 		plan.InnerReason = inner()
 	}
 	argv, env, st := sandbox.WrapAgent(plan, argv, env)
 	if st.State != sandbox.AgentActive && logf != nil {
 		logf("agent sandbox: %s not wrapped (%s): %s", where, st.State, st.Why)
 	}
-	recordAgentSandbox(dir, where, st)
+	RecordAgentSandbox(dir, where, st)
 	return argv, env, st
 }
 
-// paneStartWhere is the doctor's name for an agent the node starts in a herdr or Orca pane by a launcher other than
+// PaneStartWhere is the doctor's name for an agent the node starts in a herdr or Orca pane by a launcher other than
 // `personad launch`.
-const paneStartWhere = "pane"
+const PaneStartWhere = "pane"
 
-// notePaneStart records, while the sandbox is on, that an agent the node starts in a pane with launcher runs outside
+// NotePaneStart records, while the sandbox is on, that an agent the node starts in a pane with launcher runs outside
 // it: there only a managed launcher (`personad launch`, which records its own start and clears this one) is wrapped, and herdr's resume
 // repeats the same command (docs/server/agent-sandbox.md, "Starts this version does not wrap"). The doctor then warns
 // instead of reading as if every agent were covered.
-func (n *Node) notePaneStart(launcher string) {
-	if _, managed := n.managed.Launcher(launcher); managed {
+func NotePaneStart(dir, launcher string, catalog interface {
+	Launcher(string) (proto.ManagedLauncher, bool)
+}) {
+	if _, managed := catalog.Launcher(launcher); managed {
 		// Once pane starts go through a managed launcher, an earlier unwrapped one is no longer what the doctor warns of.
-		forgetAgentSandbox(n.dir, paneStartWhere)
+		forgetAgentSandbox(dir, PaneStartWhere)
 		return
 	}
-	if on, _ := agentSandboxOn(n.dir); !on {
+	if on, _ := doctor.SandboxOn(dir); !on {
 		return
 	}
 	reason := sandbox.NewStatusReason("node-doctor.sandbox_pane_start", i18n.Args{"launcher": launcher})
 	st := sandbox.AgentStatus{State: sandbox.AgentSkipped, Why: reason.Error(), Reason: reason}
-	log.Printf("agent sandbox: %s not wrapped (%s): %s", paneStartWhere, st.State, st.Why)
-	recordAgentSandbox(n.dir, paneStartWhere, st)
+	log.Printf("agent sandbox: %s not wrapped (%s): %s", PaneStartWhere, st.State, st.Why)
+	RecordAgentSandbox(dir, PaneStartWhere, st)
 }
 
-// agentSandboxRecord is one kind of start's last status.
-type agentSandboxRecord struct {
-	At time.Time `json:"at"`
-	sandbox.AgentStatus
-}
-
-// recordAgentSandbox keeps st as where's last status (best effort: two starts at once may lose one).
-func recordAgentSandbox(dir, where string, st sandbox.AgentStatus) {
-	all := readAgentSandboxStatus(dir)
-	all[where] = agentSandboxRecord{At: time.Now().UTC(), AgentStatus: st}
+// RecordAgentSandbox keeps st as where's last status (best effort: two starts at once may lose one).
+func RecordAgentSandbox(dir, where string, st sandbox.AgentStatus) {
+	all := doctor.ReadSandboxStatus(dir)
+	all[where] = doctor.SandboxStatus{At: time.Now().UTC(), AgentStatus: st}
 	writeAgentSandboxStatus(dir, all)
 }
 
 // forgetAgentSandbox drops where's last status, when there is one.
 func forgetAgentSandbox(dir, where string) {
-	all := readAgentSandboxStatus(dir)
+	all := doctor.ReadSandboxStatus(dir)
 	if _, ok := all[where]; !ok {
 		return
 	}
@@ -137,13 +111,13 @@ func forgetAgentSandbox(dir, where string) {
 	writeAgentSandboxStatus(dir, all)
 }
 
-func writeAgentSandboxStatus(dir string, all map[string]agentSandboxRecord) {
-	path := filepath.Join(dir, agentSandboxStatusFile)
+func writeAgentSandboxStatus(dir string, all map[string]doctor.SandboxStatus) {
+	path := filepath.Join(dir, doctor.SandboxStatusFile)
 	b, err := json.MarshalIndent(all, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(dir, "."+agentSandboxStatusFile+"-*")
+	tmp, err := os.CreateTemp(dir, "."+doctor.SandboxStatusFile+"-*")
 	if err != nil {
 		return
 	}
@@ -157,19 +131,8 @@ func writeAgentSandboxStatus(dir string, all map[string]agentSandboxRecord) {
 	}
 }
 
-func readAgentSandboxStatus(dir string) map[string]agentSandboxRecord {
-	all := map[string]agentSandboxRecord{}
-	if b, err := os.ReadFile(filepath.Join(dir, agentSandboxStatusFile)); err == nil {
-		_ = json.Unmarshal(b, &all)
-	}
-	if all == nil {
-		all = map[string]agentSandboxRecord{}
-	}
-	return all
-}
-
-// settingsArgs are the files a command line passes with --settings (inline JSON left out).
-func settingsArgs(argv []string) []string {
+// SettingsArgs are the files a command line passes with --settings (inline JSON left out).
+func SettingsArgs(argv []string) []string {
 	var out []string
 	for i, a := range argv {
 		v, ok := "", false
@@ -185,32 +148,27 @@ func settingsArgs(argv []string) []string {
 	return out
 }
 
-// claudeManagedSettings are where an administrator's settings for Claude Code live on macOS.
-var claudeManagedSettings = []string{"/Library/Application Support/ClaudeCode/managed-settings.json"}
+// ClaudeManagedSettings are where an administrator's settings for Claude Code live on macOS.
+var ClaudeManagedSettings = []string{"/Library/Application Support/ClaudeCode/managed-settings.json"}
 
-// claudeManagedSettingsDirs hold more of them, one file each.
-var claudeManagedSettingsDirs = []string{"/Library/Application Support/ClaudeCode/managed-settings.d"}
+// ClaudeManagedSettingsDirs hold more of them, one file each.
+var ClaudeManagedSettingsDirs = []string{"/Library/Application Support/ClaudeCode/managed-settings.d"}
 
-// claudeLinuxManagedSettings and claudeLinuxManagedSettingsDirs are the same
+// ClaudeLinuxManagedSettings and ClaudeLinuxManagedSettingsDirs are the same
 // administrator locations on Linux and WSL.
 var (
-	claudeLinuxManagedSettings     = []string{"/etc/claude-code/managed-settings.json"}
-	claudeLinuxManagedSettingsDirs = []string{"/etc/claude-code/managed-settings.d"}
+	ClaudeLinuxManagedSettings     = []string{"/etc/claude-code/managed-settings.json"}
+	ClaudeLinuxManagedSettingsDirs = []string{"/etc/claude-code/managed-settings.d"}
 )
 
-// claudeInner says why a Claude started with argv (its arguments, the program first or not) in cwd may run its
+// ClaudeInnerReason says why a Claude started with argv (its arguments, the program first or not) in cwd may run its
 // own sandbox (Claude Code's /sandbox, settings `sandbox.enabled`), "" when none of its settings turn it on: the
 // user's (settings.json in env's CLAUDE_CONFIG_DIR or ~/.claude, and in each of dirs: a shell launcher may set its own
 // CLAUDE_CONFIG_DIR, so the node passes every config directory it knows), the project's (.claude/settings.json and
 // settings.local.json in cwd and the folders above it), the administrator's (managed settings) and what argv passes
 // with --settings. A file that is there but cannot be read counts as on: not knowing is not wrapping.
-// It remains the default-text compatibility wrapper; agent starts persist claudeInnerReason's structured form.
-func claudeInner(argv, env []string, cwd, home string, dirs []string) string {
-	return claudeInnerReason(argv, env, cwd, home, dirs).Error()
-}
-
-func claudeInnerReason(argv, env []string, cwd, home string, dirs []string) *sandbox.StatusReason {
-	cfg := envValue(env, "CLAUDE_CONFIG_DIR")
+func ClaudeInnerReason(argv, env []string, cwd, home string, dirs []string) *sandbox.StatusReason {
+	cfg := codexstart.EnvValue(env, "CLAUDE_CONFIG_DIR")
 	if cfg == "" {
 		cfg = filepath.Join(home, ".claude")
 	}
@@ -228,8 +186,8 @@ func claudeInnerReason(argv, env []string, cwd, home string, dirs []string) *san
 			}
 		}
 	}
-	files = append(files, claudeManagedSettings...)
-	for _, d := range claudeManagedSettingsDirs {
+	files = append(files, ClaudeManagedSettings...)
+	for _, d := range ClaudeManagedSettingsDirs {
 		if ents, err := os.ReadDir(d); err == nil {
 			for _, e := range ents {
 				if strings.HasSuffix(e.Name(), ".json") {
@@ -276,12 +234,7 @@ func claudeInnerReason(argv, env []string, cwd, home string, dirs []string) *san
 	return nil
 }
 
-// claudeSandboxIn says why settings (named where) may turn Claude's own sandbox on, "" when they do not.
-// Its default text is unchanged; claudeSandboxInReason carries the same fact for localized persistence.
-func claudeSandboxIn(b []byte, where string) string {
-	return claudeSandboxInReason(b, where).Error()
-}
-
+// claudeSandboxInReason says why settings (named where) may turn Claude's own sandbox on, "" when they do not.
 func claudeSandboxInReason(b []byte, where string) *sandbox.StatusReason {
 	var s map[string]json.RawMessage
 	if err := json.Unmarshal(b, &s); err != nil {
@@ -306,10 +259,10 @@ func claudeSandboxInReason(b []byte, where string) *sandbox.StatusReason {
 	return sandbox.NewStatusReason("node-doctor.sandbox_claude_own", i18n.Args{"where": where})
 }
 
-// codexManagedConfig are an administrator's Codex settings: they can force a sandbox mode over the user's.
-var codexManagedConfig = []string{"/etc/codex/managed_config.toml", "/etc/codex/requirements.toml"}
+// CodexManagedConfig are an administrator's Codex settings: they can force a sandbox mode over the user's.
+var CodexManagedConfig = []string{"/etc/codex/managed_config.toml", "/etc/codex/requirements.toml"}
 
-// codexInner says why a Codex started with argv (codex and its arguments) in cwd may run its own sandbox or its tools
+// CodexInnerReason says why a Codex started with argv (codex and its arguments) in cwd may run its own sandbox or its tools
 // elsewhere, "" only when it is sure to run them itself with none (danger-full-access in its own process):
 //   - on an app-server of its own (--remote), or with no flag that keeps a 0.163 off the shared daemon
 //     (codexstart.OwnProcess), its tools run in a process Persona did not start: wrapping the TUI would not reach them;
@@ -317,25 +270,19 @@ var codexManagedConfig = []string{"/etc/codex/managed_config.toml", "/etc/codex/
 //   - otherwise its mode is, first to last: --dangerously-bypass-approvals-and-sandbox / --yolo, -s / --sandbox /
 //     --full-auto, the profile's sandbox_mode (-p, else config's profile), -c sandbox_mode, config's sandbox_mode,
 //     read-only.
-//
-// It remains the default-text compatibility wrapper; agent starts persist codexInnerReason's structured form.
-func codexInner(argv, env []string, cwd, home string) string {
-	return codexInnerReason(argv, env, cwd, home).Error()
-}
-
-func codexInnerReason(argv, env []string, cwd, home string) *sandbox.StatusReason {
-	if codexOnRemote(argv) {
+func CodexInnerReason(argv, env []string, cwd, home string) *sandbox.StatusReason {
+	if codexstart.OnRemote(argv) {
 		return sandbox.NewStatusReason("node-doctor.sandbox_codex_remote", nil)
 	}
 	if codexstart.OwnProcess(argv) == "" {
 		return sandbox.NewStatusReason("node-doctor.sandbox_codex_shared", nil)
 	}
-	for _, f := range codexManagedConfig {
+	for _, f := range CodexManagedConfig {
 		if _, err := os.Stat(f); err == nil {
 			return sandbox.NewStatusReason("node-doctor.sandbox_codex_managed_config", i18n.Args{"path": f})
 		}
 	}
-	codexHome := envValue(env, "CODEX_HOME")
+	codexHome := codexstart.EnvValue(env, "CODEX_HOME")
 	if codexHome == "" {
 		codexHome = filepath.Join(home, ".codex")
 	}
@@ -352,13 +299,13 @@ func codexInnerReason(argv, env []string, cwd, home string) *sandbox.StatusReaso
 			}
 		}
 	}
-	return codexSandboxModeReason(argv, env, home)
+	return CodexSandboxModeReason(argv, env, home)
 }
 
 // Resolve the local mode separately from the outer-sandbox compatibility decision:
 // the shared daemon also enforces workspace-write and needs the same preflight.
-func codexSandboxModeReason(argv, env []string, home string, configPaths ...string) *sandbox.StatusReason {
-	codexHome := proto.ExpandHome(envValue(env, "CODEX_HOME"), home)
+func CodexSandboxModeReason(argv, env []string, home string, configPaths ...string) *sandbox.StatusReason {
+	codexHome := proto.ExpandHome(codexstart.EnvValue(env, "CODEX_HOME"), home)
 	if codexHome == "" {
 		codexHome = filepath.Join(home, ".codex")
 	}
@@ -518,4 +465,20 @@ func tomlWord(v string) string {
 		}
 	}
 	return strings.TrimSpace(v)
+}
+
+var (
+	tomlTable = lazyre.New(`^\s*\[`)
+	tomlKV    = lazyre.New(`^\s*([A-Za-z0-9_-]+)\s*=\s*(.*)$`)
+)
+
+// LaunchHookGuard keeps the session-scoped reporting token out of an external
+// launch-exec hook even if a stale launch environment still carries it.
+func LaunchHookGuard(env []string) error {
+	for _, kv := range env {
+		if name, _, ok := strings.Cut(kv, "="); ok && name == nodeclient.ReadonlyReportTokenEnv {
+			return codexstart.NewReadonlyReportStartError("launch_hook_active", errors.New("local read-only reporting token cannot cross the external launch hook; start without the hook or without local reporting"))
+		}
+	}
+	return nil
 }

@@ -17,7 +17,7 @@ import (
 
 // Sessions answers identity and mode queries as each approval proceeds.
 type Sessions interface {
-	Origin(id string) string
+	AssistantOriginCwd(id string) (origin, launchCwd string)
 	CommandContext(session string, withOrigin bool) (mode, origin, launchCwd string)
 	CommandPivot(session string) (*proto.ContentTaint, string)
 	CommandRole(id string) (assistant, detachable bool)

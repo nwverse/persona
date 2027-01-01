@@ -1,4 +1,4 @@
-package nodekit
+package hooks
 
 import (
 	"cmp"
@@ -97,6 +97,9 @@ type persistedFoldGrantSession struct {
 	Touched time.Time `json:"touched"`
 	Names   []string  `json:"names"`
 }
+
+// FoldGrantsFile keeps node-local per-session "Always" grants for non-sensitive folded MCP tools.
+const FoldGrantsFile = "fold-grants.json"
 
 // FoldGrantTable is safe for concurrent use by hook goroutines. The zero value
 // is ready to use (a Node embeds it by value).

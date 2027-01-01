@@ -59,5 +59,5 @@ func (n *Node) WaitsOnNotice(id, text string) bool {
 
 // questionWaits: a hook or Persona's plugin waits for the answer to a question of session id.
 func (n *Node) questionWaits(id string) bool {
-	return n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id)
+	return n.flow.Asks().Active(id) || n.approvalLedger().HasActive(id)
 }

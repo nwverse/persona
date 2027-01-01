@@ -152,7 +152,7 @@ func codexWrapperProbeFn(path, home string) (string, string, map[string]string, 
 	return sp.Agent, sp.Program, sp.Env, sp.Args, sp.EnvUnknown, codexOnRemote(sp.Args) || launchers.CodexScriptHasRemote(path, home), true
 }
 
-func (n *Node) codexCanonicalBin() string {
+func (n *Node) CodexCanonicalBin() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
@@ -181,7 +181,7 @@ func (n *Node) codexLookupPATH() string {
 }
 
 func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
-	p := n.codexCanonicalBin()
+	p := n.CodexCanonicalBin()
 	if p == "" || codexdiscovery.IsCLIExecutable(p) {
 		return false, ""
 	}
@@ -191,7 +191,7 @@ func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
 // codexResumeSafeArgv rewrites bare "codex" in argv to a verified native Codex binary when
 // canonical PATH codex is an unsafe wrapper, preserving leading assignments and trailing args.
 func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
-	return codexwrapper.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, codexwrapper.ScriptShown(n.codexCanonicalBin(), n.home))
+	return codexwrapper.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, codexwrapper.ScriptShown(n.CodexCanonicalBin(), n.home))
 }
 
 // codexResumeLauncher is the launcher a thread started outside Persona is resumed with: the caller's when it runs
@@ -292,7 +292,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		}
 		st.launcher = n.codexResumeLauncher(ctx, launcher)
 		if st.launcher == "" {
-			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, codexwrapper.ScriptShown(n.codexCanonicalBin(), n.home), "")
+			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, codexwrapper.ScriptShown(n.CodexCanonicalBin(), n.home), "")
 		}
 		st.cwd = metaOf(src.Home(), path).cwd
 	}
