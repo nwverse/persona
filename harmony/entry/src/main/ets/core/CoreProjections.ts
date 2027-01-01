@@ -12,9 +12,9 @@ export interface CoreProjectionHooks {
   coreProjectNeedsYou?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
-  /** Optional replay only. Empty string means unavailable, while '[]' is a successful search. */
+  /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
   coreProjectSessionSearch?: (input: string) => string;
-  /** Replay only. An absent hook or empty string leaves the existing Inbox reader in control. */
+  /** The section bar can consume this projection after client-specific filtering. */
   coreProjectInbox?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;

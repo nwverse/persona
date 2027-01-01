@@ -16,6 +16,7 @@ android {
     buildFeatures { buildConfig = true }
     buildTypes.named("debug") {
         buildConfigField("boolean", "COMPARE_STORAGE", (providers.gradleProperty("persona.storage").orNull == "shadow").toString())
+        buildConfigField("boolean", "COMPARE_PROJECTIONS", (providers.gradleProperty("persona.projections").orNull == "shadow").toString())
     }
 }
 
@@ -24,6 +25,7 @@ dependencies {
     implementation(project(":core:domain"))
     implementation(project(":core:rustcore"))
     debugImplementation(project(":core:hub"))
+    debugImplementation(project(path = ":core:rustcore", configuration = "shadowRuntimeElements"))
     api(project(":core:inbox"))
     implementation(libs.androidx.core)
     implementation(libs.room.runtime)
