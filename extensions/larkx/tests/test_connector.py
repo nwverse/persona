@@ -4056,6 +4056,30 @@ class CalendarTest(unittest.TestCase):
             items = self.c.items_list({})["items"]
             self.assertEqual(items[8].get("content"), "reachable" if expected else None)
 
+    def test_doc_body_paces_long_read_within_budget(self):
+        from larkx_persona import docs
+        self.doc_hits("docx")
+        starts = []
+        now = 10.0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def read(url):
+            for _ in range(20):
+                docs.collection_guard.get()()
+                starts.append(now)
+                advance(0.05)
+            return self.raw_doc("complete")
+
+        self.backend.read_document = read
+        with mock.patch("time.monotonic", lambda: now), mock.patch("time.sleep", advance):
+            self.assertEqual(self.c.items_list({})["items"][0].get("content"), "complete")
+        self.assertEqual(len(starts), 20)
+        for a, b in zip(starts, starts[1:]):
+            self.assertAlmostEqual(b - a, 0.15)
+
     def test_doc_body_rotation_and_rate_limit(self):
         from larkx_persona.docs import DocError
         self.doc_hits(*(["docx"] * 6))

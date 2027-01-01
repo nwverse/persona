@@ -7132,7 +7132,7 @@ class Connector:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self._generation_active(generation, account):
                 raise TimeoutError
-            self._next_doc_request = time.monotonic() + 0.3
+            self._next_doc_request = time.monotonic() + 0.15
             return remaining
 
         if not candidates or not account or not self._history_lock.acquire(blocking=False):
