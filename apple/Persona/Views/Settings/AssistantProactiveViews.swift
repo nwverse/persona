@@ -984,8 +984,6 @@ struct AssistantTaskEditor: View {
         }
     }
 
-    /// Starts without asking (#8045): the kinds of task this task's own runs start without the plan card, each with Remove.
-    /// Not drawn while there are none: only ticking it on one of its runs' cards adds one.
     /// Where runs go (docs/assistant/assistant.md「Scheduled tasks」): the conversation it came from (Continue in Original Chat), else the task's own
     /// one, which the first run starts and the next ones continue; New Chat Next Time lets the next run start over.
     private var conversationSection: some View {
