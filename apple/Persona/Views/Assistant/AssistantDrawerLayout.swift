@@ -279,91 +279,162 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View, CodexRail: View>: View {
 
     var body: some View {
         GeometryReader { geo in
-            let fullWindowWidth = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
-            let activeCodexEdge = resolvedCodexEdge(fullWindowWidth: fullWindowWidth)
-            let codexOverlay = activeCodexEdge != nil
-            let width = (history || codexOverlay) ? geo.size.width : min(geo.size.width * 0.82, 380)
-            let inPlace = railEdge != nil || history || codexOverlay
-            let hasSideBars = !history && (sideBars || railEdge != nil || codexOverlay)
-            let sidebarTop = SplitTopPadState.pad(sideBars: hasSideBars, listSafeTop: 0,
-                                                  own: geo.safeAreaInsets.top, minimum: SplitTopPadState.minimum)
-            #if os(iOS)
-            let foldedCompactRail = CompactFloatingFoldedRailLayout.isActive(
-                preferenceEnabled: compactFloatingChrome,
-                isPhone: UIDevice.current.userInterfaceIdiom == .phone,
-                isCompactWidth: horizontalSizeClass == .compact,
-                railEdge: activeCodexEdge,
-                windowWidth: fullWindowWidth
-            )
-            let pageTop = CompactFloatingFoldedRailLayout.pageTopPad(
-                sideBars: hasSideBars,
-                ownSafeTop: geo.safeAreaInsets.top,
-                minimum: SplitTopPadState.minimum,
-                foldedCompactRail: foldedCompactRail
-            )
-            #else
-            let pageTop = sidebarTop
-            #endif
-            let travel = codexOverlay
-                ? width * Theme.Shell.codexDrawerDragShare
-                : (history ? width * Theme.PhoneChats.historyTravel : width)
-            ZStack(alignment: .leading) {
-                DrawerSidebarHost(drawer: drawer, content: sidebar.padding(.top, sidebarTop),
-                                  ground: inPlace && !history && !codexOverlay ? backdrop : nil)
-                    .frame(width: width)
-                    // Down under the faded tab bar, to the screen's own edge.
-                    .ignoresSafeArea(.container, edges: .bottom)
-                    .zIndex(inPlace ? 1 : 0)
-                if codexOverlay {
-                    #if os(iOS)
-                    page.padding(.top, pageTop)
-                        .modifier(DuoFoldedCodexPageOverlay(drawer: drawer))
-                    #else
-                    page.padding(.top, pageTop)
-                    #endif
-                } else if history {
-                    page
-                        .allowsHitTesting(!drawer.isOut)
-                        .accessibilityHidden(drawer.isOut)
-                        .overlay { HistoryVeil(drawer: drawer) }
-                } else {
-                    page.padding(.top, pageTop)
-                        .modifier(DrawerPageMotion(drawer: drawer, width: width, inPlace: inPlace))
-                }
-                #if os(iOS)
-                if let edge = activeCodexEdge, CodexRail.self != EmptyView.self {
-                    DuoFoldedCodexRailOverlay(drawer: drawer, edge: edge) {
-                        codexRail
-                    }
-                    .zIndex(2)
-                }
-                #endif
-            }
-            .environment(\.duoFoldedCodexEdge, activeCodexEdge)
-            .environment(\.duoFoldedCodexDrawer, codexOverlay ? drawer : nil)
-            .environment(\.duoFoldedCodexTopPad, codexOverlay ? pageTop : 0)
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
-            .background { (codexOverlay ? Theme.pageBackground : backdrop).ignoresSafeArea() }
-            #if os(iOS)
-            .gesture(DrawerPan(drawer: drawer, enabled: enabled, pager: pager, edgeOpens: edgeOpens,
-                               codexEdgeOpens: codexOverlay, firstPages: firstPages))
-            #endif
-            .background { DrawerTabBarProbe(drawer: drawer) }
-            .onAppear {
-                drawer.width = travel
-                drawer.inPlace = inPlace
-                drawer.history = history
-                drawer.codexOverlay = codexOverlay
-                drawer.codexOverlayOnLeading = activeCodexEdge == .leading
-                drawer.reduceMotion = reduceMotion
-            }
-            .onChange(of: travel) { drawer.width = travel }
-            .onChange(of: history) { drawer.history = history }
-            .onChange(of: codexOverlay) { drawer.codexOverlay = codexOverlay }
-            .onChange(of: activeCodexEdge) { drawer.codexOverlayOnLeading = activeCodexEdge == .leading }
-            .onChange(of: reduceMotion) { drawer.reduceMotion = reduceMotion }
-            .onChange(of: inPlace) { drawer.inPlace = inPlace }
+            drawerContent(geo: geo)
         }
+    }
+
+    /// Geometry-derived values shared by the drawer layers, the environment and the lifecycle sync. The explicit
+    /// types keep each helper below a small expression for the type checker (Xcode 26.0 times out on the whole
+    /// GeometryReader body otherwise).
+    private struct DrawerMetrics {
+        let activeCodexEdge: HorizontalEdge?
+        let codexOverlay: Bool
+        let width: CGFloat
+        let inPlace: Bool
+        let sidebarTop: CGFloat
+        let pageTop: CGFloat
+        let travel: CGFloat
+    }
+
+    private func drawerMetrics(geo: GeometryProxy) -> DrawerMetrics {
+        let fullWindowWidth: CGFloat = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
+        let activeCodexEdge: HorizontalEdge? = resolvedCodexEdge(fullWindowWidth: fullWindowWidth)
+        let codexOverlay: Bool = activeCodexEdge != nil
+        let width: CGFloat = (history || codexOverlay) ? geo.size.width : min(geo.size.width * 0.82, 380)
+        let inPlace: Bool = railEdge != nil || history || codexOverlay
+        let hasSideBars: Bool = !history && (sideBars || railEdge != nil || codexOverlay)
+        let sidebarTop: CGFloat = SplitTopPadState.pad(sideBars: hasSideBars, listSafeTop: 0,
+                                                       own: geo.safeAreaInsets.top, minimum: SplitTopPadState.minimum)
+        #if os(iOS)
+        let foldedCompactRail: Bool = CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: compactFloatingChrome,
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            isCompactWidth: horizontalSizeClass == .compact,
+            railEdge: activeCodexEdge,
+            windowWidth: fullWindowWidth
+        )
+        let pageTop: CGFloat = CompactFloatingFoldedRailLayout.pageTopPad(
+            sideBars: hasSideBars,
+            ownSafeTop: geo.safeAreaInsets.top,
+            minimum: SplitTopPadState.minimum,
+            foldedCompactRail: foldedCompactRail
+        )
+        #else
+        let pageTop: CGFloat = sidebarTop
+        #endif
+        let travel: CGFloat = codexOverlay
+            ? width * Theme.Shell.codexDrawerDragShare
+            : (history ? width * Theme.PhoneChats.historyTravel : width)
+        return DrawerMetrics(
+            activeCodexEdge: activeCodexEdge,
+            codexOverlay: codexOverlay,
+            width: width,
+            inPlace: inPlace,
+            sidebarTop: sidebarTop,
+            pageTop: pageTop,
+            travel: travel
+        )
+    }
+
+    private func drawerContent(geo: GeometryProxy) -> some View {
+        let metrics = drawerMetrics(geo: geo)
+        let chrome = drawerChrome(drawerLayers(metrics: metrics), geo: geo, metrics: metrics)
+        #if os(iOS)
+        let gestured = drawerWithPan(chrome, metrics: metrics)
+        #else
+        let gestured = chrome
+        #endif
+        let probed = drawerTabBarProbe(gestured)
+        return drawerStateSync(probed, metrics: metrics)
+    }
+
+    @ViewBuilder
+    private func drawerLayers(metrics m: DrawerMetrics) -> some View {
+        ZStack(alignment: .leading) {
+            drawerSidebarLayer(metrics: m)
+            drawerPageLayer(metrics: m)
+            #if os(iOS)
+            if let edge = m.activeCodexEdge, CodexRail.self != EmptyView.self {
+                drawerCodexRailLayer(edge: edge)
+            }
+            #endif
+        }
+    }
+
+    private func drawerSidebarLayer(metrics m: DrawerMetrics) -> some View {
+        DrawerSidebarHost(drawer: drawer, content: sidebar.padding(.top, m.sidebarTop),
+                          ground: m.inPlace && !history && !m.codexOverlay ? backdrop : nil)
+            .frame(width: m.width)
+            // Down under the faded tab bar, to the screen's own edge.
+            .ignoresSafeArea(.container, edges: .bottom)
+            .zIndex(m.inPlace ? 1 : 0)
+    }
+
+    @ViewBuilder
+    private func drawerPageLayer(metrics m: DrawerMetrics) -> some View {
+        if m.codexOverlay {
+            #if os(iOS)
+            page.padding(.top, m.pageTop)
+                .modifier(DuoFoldedCodexPageOverlay(drawer: drawer))
+            #else
+            page.padding(.top, m.pageTop)
+            #endif
+        } else if history {
+            page
+                .allowsHitTesting(!drawer.isOut)
+                .accessibilityHidden(drawer.isOut)
+                .overlay { HistoryVeil(drawer: drawer) }
+        } else {
+            page.padding(.top, m.pageTop)
+                .modifier(DrawerPageMotion(drawer: drawer, width: m.width, inPlace: m.inPlace))
+        }
+    }
+
+    #if os(iOS)
+    private func drawerCodexRailLayer(edge: HorizontalEdge) -> some View {
+        DuoFoldedCodexRailOverlay(drawer: drawer, edge: edge) {
+            codexRail
+        }
+        .zIndex(2)
+    }
+
+    private func drawerWithPan<V: View>(_ view: V, metrics m: DrawerMetrics) -> some View {
+        view.gesture(DrawerPan(drawer: drawer, enabled: enabled, pager: pager, edgeOpens: edgeOpens,
+                               codexEdgeOpens: m.codexOverlay, firstPages: firstPages))
+    }
+    #endif
+
+    private func drawerChrome<V: View>(_ layers: V, geo: GeometryProxy, metrics m: DrawerMetrics) -> some View {
+        layers
+            .environment(\.duoFoldedCodexEdge, m.activeCodexEdge)
+            .environment(\.duoFoldedCodexDrawer, m.codexOverlay ? drawer : nil)
+            .environment(\.duoFoldedCodexTopPad, m.codexOverlay ? m.pageTop : 0)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            .background { (m.codexOverlay ? Theme.pageBackground : backdrop).ignoresSafeArea() }
+    }
+
+    private func drawerTabBarProbe<V: View>(_ view: V) -> some View {
+        view.background { DrawerTabBarProbe(drawer: drawer) }
+    }
+
+    private func syncDrawerState(_ m: DrawerMetrics) {
+        drawer.width = m.travel
+        drawer.inPlace = m.inPlace
+        drawer.history = history
+        drawer.codexOverlay = m.codexOverlay
+        drawer.codexOverlayOnLeading = m.activeCodexEdge == .leading
+        drawer.reduceMotion = reduceMotion
+    }
+
+    private func drawerStateSync<V: View>(_ view: V, metrics m: DrawerMetrics) -> some View {
+        view
+            .onAppear { syncDrawerState(m) }
+            .onChange(of: m.travel) { drawer.width = m.travel }
+            .onChange(of: history) { drawer.history = history }
+            .onChange(of: m.codexOverlay) { drawer.codexOverlay = m.codexOverlay }
+            .onChange(of: m.activeCodexEdge) { drawer.codexOverlayOnLeading = m.activeCodexEdge == .leading }
+            .onChange(of: reduceMotion) { drawer.reduceMotion = reduceMotion }
+            .onChange(of: m.inPlace) { drawer.inPlace = m.inPlace }
     }
 }
 

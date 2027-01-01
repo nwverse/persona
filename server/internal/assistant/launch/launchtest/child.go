@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,17 @@ import (
 // ChildCase describes the caller at admission and the expected node request.
 type ChildCase struct {
 	Name, Ceiling, Current, Proof, Want, Mode string
+}
+
+// modelessAgents take no permission mode at start, so their requests name none.
+var modelessAgents = []string{"omp", "traex", "pi"}
+
+// Modeless reports whether the child's Agent takes no permission mode.
+func (tc ChildCase) Modeless() bool { return slices.Contains(modelessAgents, tc.Launcher()) }
+
+// Launchers is the target computer's list.
+func (tc ChildCase) Launchers() []proto.Launcher {
+	return []proto.Launcher{{Name: tc.Launcher(), Agent: tc.Launcher()}}
 }
 
 func ChildCases(tool, source string) []ChildCase {
@@ -60,6 +72,13 @@ func ChildCases(tool, source string) []ChildCase {
 			ChildCase{"prompting-no-mode", "workspace", "", "prompting", "workspace", "default"},
 			ChildCase{"prompting-unknown", "workspace", "unknown", "prompting", "workspace", "default"},
 		)
+		for _, agent := range modelessAgents {
+			cases = append(cases,
+				ChildCase{agent, "full", "bypassPermissions", "bypass", "full", "bypassPermissions"},
+				ChildCase{agent + "-accept", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"},
+				ChildCase{agent + "-missing", "full", "bypassPermissions", "", "", ""},
+			)
+		}
 		if tool == "a2a_send" {
 			cases = append(cases, ChildCase{"explicit-accept", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"})
 		}
@@ -110,6 +129,7 @@ func (tc ChildCase) Request(t *testing.T, tool, source, spawn string) (json.RawM
 	if tc.Name == "explicit-accept" {
 		raw = strings.Replace(raw, "{", `{"permission_mode":"acceptEdits",`, 1)
 	}
+	raw = strings.Replace(raw, `"launcher":"codex"`, `"launcher":"`+tc.Launcher()+`"`, 1)
 	return json.RawMessage(strings.ReplaceAll(raw, "/code/app", dir)), dir
 }
 
@@ -189,8 +209,12 @@ func (tc ChildCase) Check(t *testing.T, tool, source, dir string, starts []map[s
 		t.Fatal(text)
 	}
 	readonly := tc.Want == "readonly"
+	var sent any = tc.Mode
+	if tc.Modeless() {
+		sent = nil
+	}
 	for i, start := range starts {
-		if start["permission_mode"] != tc.Mode || (start["enforce_readonly"] == true) != readonly || start["cwd"] != dir || tc.Name == "planning" && start["plan_then"] != "acceptEdits" {
+		if start["permission_mode"] != sent || (start["enforce_readonly"] == true) != readonly || start["cwd"] != dir || tc.Name == "planning" && start["plan_then"] != "acceptEdits" {
 			t.Fatalf("start mode=%v readonly=%v then=%v cwd=%v receipt=%s", start["permission_mode"], start["enforce_readonly"], start["plan_then"], start["cwd"], text)
 		}
 		if tc.Name == "full" || tc.Name == "workspace" || tc.Name == "rechecked" {
@@ -201,7 +225,7 @@ func (tc ChildCase) Check(t *testing.T, tool, source, dir string, starts []map[s
 		}
 	}
 	observed := tc.Mode
-	if tc.Name == "unreported" {
+	if tc.Name == "unreported" || tc.Modeless() {
 		observed = "unverified"
 	}
 	for _, token := range []string{"capability=" + tc.Want, "permission_mode=" + tc.Mode, fmt.Sprintf("enforce_readonly=%t", readonly), "observed=" + observed} {
@@ -238,8 +262,8 @@ func commitChildFile(t *testing.T, dir, name string) {
 }
 
 func (tc ChildCase) Launcher() string {
-	if strings.HasPrefix(tc.Name, "claude-") {
-		return "claude"
+	if agent, _, _ := strings.Cut(tc.Name, "-"); agent == "claude" || slices.Contains(modelessAgents, agent) {
+		return agent
 	}
 	return "codex"
 }

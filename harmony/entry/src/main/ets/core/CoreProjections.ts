@@ -17,10 +17,11 @@ export interface CoreProjectionHooks {
   coreProjectEntries?: (input: string) => string;
   /** Optional replay only. Never overrides the manager's To-do list or counts. */
   coreProjectTriage?: (input: string) => string;
-  /** Optional host replay. Empty string signals failure, not an empty sidebar. */
+  /** Background ordering of scoped Recent candidates. Never a synchronous replacement for sidebar state. */
   coreProjectSidebarChats?: (input: string) => string;
-  /** Optional unfolded-run replays. Empty string is failure, never a summary with no matches. */
+  /** Successful, unfolded file changes. The client checks equivalence before caching. */
   coreProjectFoldChanges?: (input: string) => string;
+  /** Optional replay only. An empty string is failure, never a summary with no matches. */
   coreProjectFoldSources?: (input: string) => string;
   /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
   coreProjectBackgroundFold?: (input: string) => string;

@@ -42,7 +42,7 @@ func TestCommandGateReadsDoNotConfirmButWritesKeepTheirActionCard(t *testing.T) 
 	} {
 		t.Run(path, func(t *testing.T) {
 			n, fh, _ := gateReadDefaultNode(t)
-			decision, reason, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex GET "+path,
+			decision, reason, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), "ex GET "+path,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != "allow" || len(fh.interactions()) != 0 {
 				t.Fatalf("decision=%q reason=%q err=%v cards=%v, want a read without a card", decision, reason, err, fh.interactions())
@@ -51,7 +51,7 @@ func TestCommandGateReadsDoNotConfirmButWritesKeepTheirActionCard(t *testing.T) 
 	}
 
 	n, fh, _ := gateReadDefaultNode(t)
-	decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), `ex POST /conversations/1001/messages '{"text":"hello"}'`,
+	decision, _, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), `ex POST /conversations/1001/messages '{"text":"hello"}'`,
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	cards := fh.interactions()
 	if err != nil || decision != "deny" || len(cards) != 1 || !strings.Contains(cards[0].Summary, "发消息") {
@@ -74,7 +74,7 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 					n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Rules = rules.rules })
 					n.writeModes(testThread, "", mode, "", false, false)
 					fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(true)} }
-					decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex "+method+" /messages/om_1/recall",
+					decision, _, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), "ex "+method+" /messages/om_1/recall",
 						proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 					cards := fh.interactions()
 					want := 1
@@ -86,7 +86,7 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 					} else if err != nil || decision != "allow" || len(cards) != 1 || !strings.Contains(cards[0].Summary, "删除") {
 						t.Fatalf("deletion decision=%q err=%v cards=%v, want one confirmed deletion", decision, err, cards)
 					}
-					decision, _, err = n.larkCheck(context.Background(), testThread, t.TempDir(), "ex "+method+" /messages/om_1",
+					decision, _, err = n.commandGate().Check(context.Background(), testThread, t.TempDir(), "ex "+method+" /messages/om_1",
 						proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 					if err != nil || decision != "allow" || len(fh.interactions()) != want {
 						t.Fatalf("ordinary read decision=%q err=%v cards=%v, want no additional card", decision, err, fh.interactions())
@@ -106,7 +106,7 @@ func TestCommandGateConfirmedReadIsNotLabelledAWrite(t *testing.T) {
 	if summary := larkgate.LarkSummary(cfg.Gates, []larkgate.LarkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
 		t.Fatalf("read card summary = %q, want a read, not a write", summary)
 	}
-	decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex GET /links/open",
+	decision, _, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), "ex GET /links/open",
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	cards := fh.interactions()
 	if err != nil || decision != "deny" || len(cards) != 1 || !strings.Contains(cards[0].Summary, "读操作") || strings.Contains(cards[0].Summary, "写操作") {

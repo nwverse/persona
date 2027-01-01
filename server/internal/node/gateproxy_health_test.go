@@ -194,14 +194,15 @@ func TestKeptHealthConversationStillNeedsTheCardThroughTheNextConnection(t *test
 	r := newSpaceRig(t, sendAllowed)
 	keeper := residentOf(r.n)
 	base := r.processIn(filepath.Join(r.state, identity.SpaceHealth), "h1")
-	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, sharedGates: &keeper.gates, logger: log.New(io.Discard, "", 0)}
+	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, logger: log.New(io.Discard, "", 0)}
+	next.commands.Share(&keeper.gates)
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(r.api.URL, sendAllowed)}}, time.Now())
-	next.gates() // the proxy goes by the next connection's config from now on
+	next.commandLink().Proxy() // the proxy goes by the next connection's config from now on
 	url := base + "/api/v1/conversations/7123/messages"
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusForbidden {
 		t.Fatalf("a write no card confirmed, after the connection changed: %d", code)
 	}
-	next.gates().Issue(next.policy.Snapshot(), "h1", []larkgate.LarkCall{{Gate: 0, Method: "POST", Path: "/conversations/7123/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now())
+	next.commandLink().Proxy().Issue(next.commands.Policy().Snapshot(), "h1", []larkgate.LarkCall{{Gate: 0, Method: "POST", Path: "/conversations/7123/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now())
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusOK {
 		t.Fatalf("the write the next connection's phone confirmed: %d", code)
 	}
@@ -489,13 +490,31 @@ func fakeCodexHome(t *testing.T, thread string) (addrFile string) {
 	t.Setenv("HOME", home)
 	t.Setenv("ZDOTDIR", home)
 	t.Setenv("CODEX_HOME", "")
-	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	installTestToolPath(t, bin+":/usr/bin:/bin")
 	addrFile = filepath.Join(home, "address")
 	t.Setenv("PERSONA_FAKE_CODEX_THREAD", thread)
 	t.Setenv("PERSONA_FAKE_CODEX_ADDRESS", addrFile)
 	return addrFile
 }
 
+// addGate gives the node another command gate, as a second extension would.
+func (r *spaceRig) addGate(g proto.CommandGate) {
+	r.n.mu.Lock()
+	defer r.n.mu.Unlock()
+	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates = append(c.Gates, g) })
+}
+
+// processNamed is processIn for a process whose conversation has no id yet (a new Codex conversation): name gives it
+// one later. env is what the process got, with the address of each gate.
+func (r *spaceRig) processNamed(cwd string) (env []string, name func(id string)) {
+	r.t.Helper()
+	r.skillIn(cwd)
+	env, release, name := r.n.commandLaunch().Pending(cwd, "")
+	r.t.Cleanup(release)
+	return env, name
+}
+
+// skillIn puts the skill of every gate the node has in cwd, where Launch.Process looks for its script.
 func (r *spaceRig) skillIn(cwd string) {
 	r.t.Helper()
 	r.n.mu.Lock()

@@ -441,8 +441,7 @@ can still overlap the restart. This path does not guarantee interruption-free se
 Link/connector node updates retain their own idle and commit checks; direct SSH deployment instead
 replaces the program and restarts the node, so it can interrupt work. See [node-update.md](node-update.md).
 
-The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
-then runs tagged `go build`. Package targets include the Hub's platform and the last known
+The compile gate runs `npm ci`, then runs the Web type check and Pake/Vite build with bounded parallelism, followed by the sub-app builds. It generates runtime packages while dependency installation and Web compilation run, then builds tagged `go build` targets with at most two program/platform workers; compression overlaps the next build. Every build stage and target writes an elapsed-time line to `build.log`. Package targets include the Hub's platform and the last known
 OS and architecture of registered computers and independent assistants across all owners.
 The Hub uses the last handshake for an offline assistant, even if no computer shares its platform.
 Machines on the same platform share `personad` and `persona-node` builds. The Hub builds
@@ -869,7 +868,7 @@ releases retain their separate publishing workflow.
   - `GET /api/v1/health` returns `{ok, version, features}`; the WebSocket `hello` carries `server_version`;
   - when a node's version differs from the hub's, the machine list marks it and offers **Redeploy** (`devices/deploy.go`, using binaries in `~/.persona/bin/nodes/` on the hub machine).
 - The full/public build difference described during the rollout no longer exists:
-  - the interim full build embedded the non-redistributable Lark gateway skill with `go:embed` (`internal/assistantskills`, copied from upstream) and installed it from `node/larkgate_env.go`;
+  - the interim full build embedded the non-redistributable Lark gateway skill with `go:embed` (`internal/assistantskills`, copied from upstream) and installed it from `node/larkgate/approval/launch.go`;
   - the public build did not include it;
   - the embedding difference was removed when the full/public split was dropped (`files_public.go` / `files_bundled.go` merged into one embed); #1571 later deleted the interim Lark copy and its sync script, and the Lark skill is now provided by the Lark extension. One embed carries the four redistributable built-in skills in every build (`TestOneBuild`). The `public` build tag survives only as a marker for the privacy scan, not as a skill difference.
 - Publishing: `publish.sh` builds the public build for four platforms, gzips them and, together with `SHA256SUMS` and `VERSION`, uploads them with wrangler to `dl/` under `publish.site_url` (Cloudflare Workers static assets),

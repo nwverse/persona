@@ -73,7 +73,7 @@ The "Needs" column: unread = Lark's unread / read position; feed = the conversat
 | Reply (markdown, in the topic) | `+messages-reply` | Works |
 | `/agent` in document comments (`documents/recent` + comments) | No "recently opened documents" | Not in the first version |
 
-### Assistant (`node/larkgate.go`, `assistant/tools.go`)
+### Assistant (`node/larkgate/approval/review.go`, `assistant/tools.go`)
 
 | Today | lark-cli | Degraded |
 | --- | --- | --- |
@@ -164,7 +164,7 @@ This display path does not add image inference calls to Inbox triage or summarie
 
 ## Gate (done in the first step)
 
-The static gate in `node/larkgate.go` classifies `lark-cli` commands received from Assistant hooks. These are the default decisions.
+The static gate in `node/larkgate/approval/review.go` classifies `lark-cli` commands received from Assistant hooks. These are the default decisions.
 
 | Command | Handling |
 | --- | --- |
@@ -178,7 +178,7 @@ The static gate in `node/larkgate.go` classifies `lark-cli` commands received fr
 | A command the gate cannot parse (loops, `$(…)`) containing a lark-cli write | Phone confirmation for the whole command (same as `ol`) |
 
 The `lark_gate` rules in `hub.json` still match first; lark-cli calls are written as `{"method": "CLI", "path": "/im/+messages-send", "action": "allow"}` (the command's words joined with `/`).
-Codex app-server approvals use the same `larkCheck`.
+Codex app-server approvals use the same `Gate.Check`.
 
 ## Step-by-step plan
 

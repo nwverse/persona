@@ -60,7 +60,7 @@ func newOwnerTmuxTestNode(t *testing.T, status, plain, ansi string, withInbox, w
 
 	var plugin *fakePlugin
 	if withPlugin {
-		shortPluginWaits(t)
+		shortPluginWaits(n)
 		plugin = startFakePlugin(t, pluginSocket(t, n), sidA, transcript, "submit")
 		waitPolling(t, n, sidA)
 	}

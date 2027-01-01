@@ -67,7 +67,7 @@ func (n *Node) useRuntimeHost(rh *RuntimeHost) {
 func (n *Node) runtimePeer() *rpc.Peer                 { return n.peer }
 func (n *Node) runtimePaths() (string, string, string) { return n.home, n.bin, n.dir }
 func (n *Node) gateReleaser() func([]string) {
-	if gp := n.gateOwner().Existing(); gp != nil {
+	if gp := n.commands.Proxies().Existing(); gp != nil {
 		return gp.ReleaseSessions
 	}
 	return nil
@@ -233,7 +233,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeowner.Directory,
 		}
 		if h.RemoteAgent() {
 			reg.MarkRemote(p.SessionID)
-			n.gates().MarkRemote(p.SessionID)
+			n.commandLink().Proxy().MarkRemote(p.SessionID)
 		}
 		return n.assistantGateTool(ctx, g, p.SessionID, p.Args), nil
 	}

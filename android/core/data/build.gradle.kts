@@ -25,6 +25,8 @@ dependencies {
     implementation(project(":core:domain"))
     implementation(project(":core:rustcore"))
     debugImplementation(project(":core:hub"))
+    // Only the JNI integration test combines the shell parser with the headless observer.
+    add("testDebugImplementation", project(":core:navigation"))
     debugImplementation(project(path = ":core:rustcore", configuration = "shadowRuntimeElements"))
     api(project(":core:inbox"))
     implementation(libs.androidx.core)
