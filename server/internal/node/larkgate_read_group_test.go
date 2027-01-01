@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,7 +44,7 @@ func TestLarkReadGroupCommandsDefaultMode(t *testing.T) {
 			n.noteModes(testThread, "default", "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			raw, _ := json.Marshal(map[string]string{"command": tc.command})
-			out, err := preToolOutput(n.commandGate().Review(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
+			out, err := preToolOutput(n.commandGate().Review(context.Background(), hookwire.Input{SessionID: testThread, Cwd: cwd, ToolInput: raw}, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
 			if err != nil {
 				t.Fatal(err)
 			}

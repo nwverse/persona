@@ -69,6 +69,49 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(count, 0)
 
+    def test_prompt_example_placeholders_are_not_links(self):
+        errors, count = self.check_files({
+            'server/internal/prompts/bot/message.md': (
+                '![description](/absolute/path.png) '
+                '![説明](/絶対パス.png) ![说明](/绝对路径.png)'
+            ),
+            'server/internal/prompts/channel/message.md': (
+                '[label](/absolute/path) [表示名](/絶対パス) [文件名](/绝对路径)'
+            ),
+            'server/internal/prompts/inbox/reply_format.md': 'Do not use [text](url).',
+        })
+        self.assertEqual(errors, [])
+        self.assertEqual(count, 0)
+
+    def test_prompt_example_targets_are_checked_outside_prompt_files(self):
+        errors, count = self.check_files({
+            'docs/example.md': '![x](/absolute/path.png) [y](url)',
+        })
+        self.assertEqual(count, 2)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all('missing target' in error for error in errors))
+
+    def test_real_links_in_prompt_files_remain_checked(self):
+        errors, count = self.check_files({
+            'server/internal/prompts/example.md': '[real](real.md) [broken](missing.md)',
+            'server/internal/prompts/real.md': '# Ok',
+        })
+        self.assertEqual(count, 2)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('missing target', errors[0])
+        self.assertIn('missing.md', errors[0])
+
+    def test_prompt_example_match_is_exact(self):
+        errors, count = self.check_files({
+            'server/internal/prompts/example.md': (
+                '[a](/absolute/path.md) [b](/absolute/path/real.png) '
+                '[c](url.md) [d](/绝对路径.png/x) [e](/絶対パスy.png)'
+            ),
+        })
+        self.assertEqual(count, 5)
+        self.assertEqual(len(errors), 5)
+        self.assertTrue(all('missing target' in error for error in errors))
+
     def test_line_numbers_after_code_fences(self):
         errors, _ = self.check_files({'README.md': '```\nignored\n```\n[missing](missing.md)\n'})
         self.assertTrue(errors[0].startswith('README.md:4:'))

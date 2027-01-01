@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,7 +41,7 @@ func taskTerminalFixture(t *testing.T) (*Node, *fakeHerdr, devicewire.TaskTermin
 		t.Skip("the platform does not expose a process start identity")
 	}
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, Pane: target.PaneID})
-	n.bindPaneSeen(target.PaneID, sidA, time.Now)
+	n.BindPaneSeen(target.PaneID, sidA, time.Now)
 	f.reply("session.snapshot", taskTerminalSnapshot(target, cwd, "eligible"))
 	taskTerminalForeground(f, target.PID)
 	f.setScreen(target.PaneID, "Fixture finished.\n\n❯ \n")
@@ -101,7 +102,7 @@ func staysBound(t *testing.T, n *Node, pane string, grants ...string) {
 	if st, _ := recordtest.Get(n.state, sidA); boundTo(n, pane) != sidA || st.Pane != pane || st.ReclaimedHerdr {
 		t.Fatalf("%s is bound to %q, record in %q, reclaimed: %v", pane, boundTo(n, pane), st.Pane, st.ReclaimedHerdr)
 	}
-	if slices.ContainsFunc(grants, func(grant string) bool { return !n.readonlyReports.Make().Has(grant) }) {
+	if slices.ContainsFunc(grants, func(grant string) bool { return !n.reportGrants.Make().Has(grant) }) {
 		t.Fatalf("%s lost its grant with the close", pane)
 	}
 }
@@ -169,10 +170,10 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 				f.setScreen(target.PaneID, "❯ Owner draft")
 			case "viewer":
 				n.mu.Lock()
-				n.terms.Set(panePrefix+target.PaneID, &termStream{})
+				n.terms.Set(scan.PanePrefix+target.PaneID, &termStream{})
 				n.mu.Unlock()
 			case "rebound":
-				n.bindPaneSeen(target.PaneID, sidB, time.Now)
+				n.BindPaneSeen(target.PaneID, sidB, time.Now)
 			case "input in flight":
 				defer n.execution().Writes().Take(sidA)()
 			case "resume under way":

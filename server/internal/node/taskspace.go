@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -100,7 +101,7 @@ func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) re
 		at.Task = &recordwire.StartTask{ID: ts.taskID(), Label: ts.label, Adopted: ts.adopted, Workspace: ts.current}
 	}
 	if h, ok := launch.(*orcaHost); ok {
-		at.TaskHost, at.Owner, at.Backend = host.Orca, h.ClaimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
+		at.TaskHost, at.Owner, at.Backend = host.Orca, h.agentTabs.Claim(&h.mu, pane, id), localws.LaunchFrom(ctx) != nil
 	}
 	at.Legs, at.SwitchedFrom = switchflow.EngineHistoryOf(ctx)
 	return record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx))
@@ -179,7 +180,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 		if (space.Cwd != "" && realPath(space.Cwd) == dir) ||
 			(space.Worktree != nil && space.Worktree.CheckoutPath != "" && realPath(space.Worktree.CheckoutPath) == dir) {
 			id := target.Qualify(space.ID)
-			created, err := createStartSlotWithDir(ctx, h, n.dir, id, cwd, tabLabel(tabName, n.tabLabels(ctx, h, id)))
+			created, err := createStartSlotWithDir(ctx, h, n.dir, id, cwd, scan.TabLabel(tabName, n.tabLabels(ctx, h, id)))
 			if err == nil && created.SpaceID == "" {
 				created.SpaceID = id
 			}
@@ -192,7 +193,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 	}
 	created := classic.FromHerdrCreated(target.SessionName(), c)
 	if created.SlotID != "" {
-		_ = renameSlot(ctx, h, created.SlotID, tabLabel(tabName, nil))
+		_ = renameSlot(ctx, h, created.SlotID, scan.TabLabel(tabName, nil))
 	}
 	return created, nil
 }

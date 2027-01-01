@@ -7,6 +7,7 @@
 # deep links (110 + 12 owner paths), side fold (15), pending cards (33 + 4 direction and review cases),
 # background folds (20), link classification (50), permission titles (16), model names (164),
 # file kinds (208 extensions in two spellings + 10 plain files), kept views and token counts (14 + 26),
+# navigation (5 + both alias spellings), usage windows (4) and agent names (10 singles + batches),
 # tool names (81), reply language (22), straight RGBA from five PNGs (host zlib), filed to-do counts (11),
 # preference scope (9), file types (2 byte probes and extension checks), answer and display_answer (15 + 9 cases),
 # stream_chunks (21), stream_repair (80 complete objects, #9241),
@@ -41,7 +42,7 @@ mkdir -p "$OUT"
   "$WORK/tests/deep_links_manifest.json" "$WORK/tests/side_fold_manifest.json" "$WORK/tests/card_actions_manifest.json" \
   "$WORK/tests/background_fold_manifest.json" "$WORK/tests/link_routing_permission_title_manifest.json" \
   "$WORK/tests/counts_manifest.json" "$WORK/tests/tool_names_manifest.json" \
-  "$WORK/tests/reply_language_look_colors_manifest.json" \
+  "$WORK/tests/reply_language_look_colors_manifest.json" "$WORK/tests/sidebar_usage_manifest.json" \
   "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys

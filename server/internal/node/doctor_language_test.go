@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
 func TestDoctorRPCLocaleIsOptIn(t *testing.T) {
@@ -198,17 +199,17 @@ func TestAgentSandboxReasonsSpeakDoctorLanguage(t *testing.T) {
 			probeReason := sandbox.NewStatusReason("extension-status.sandbox_no_bwrap", nil)
 			agentSandboxFakes(t, sandbox.Support{OS: "linux", Why: probeReason.Error(), Reason: probeReason})
 			n := agentNode(t, false)
-			if got := doctor.CheckAgentSandbox(n.dir, tc.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); !strings.Contains(got.Detail, probeReason.Text(tc.lang)) {
+			if got := doctor.CheckAgentSandbox(n.dir, tc.lang, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus); !strings.Contains(got.Detail, probeReason.Text(tc.lang)) {
 				t.Errorf("live probe reason is not localized: %+v; want %q", got, probeReason.Text(tc.lang))
 			}
 
 			n = agentNode(t, true)
-			n.notePaneStart("claude")
-			record := readAgentSandboxStatus(n.dir)[paneStartWhere]
+			secgate.NotePaneStart(n.dir, "claude", &n.managed)
+			record := doctor.ReadSandboxStatus(n.dir)[secgate.PaneStartWhere]
 			if record.Reason == nil || record.Reason.Key != "node-doctor.sandbox_pane_start" {
 				t.Fatalf("new pane record has no structured reason: %+v", record)
 			}
-			got := doctor.CheckAgentSandbox(n.dir, tc.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
+			got := doctor.CheckAgentSandbox(n.dir, tc.lang, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus)
 			if want := record.Reason.Text(tc.lang); !strings.Contains(got.Detail, want) {
 				t.Errorf("persisted reason is not localized: %+v; want %q", got, want)
 			}
@@ -222,13 +223,13 @@ func TestAgentSandboxLegacyReasonStaysVerbatim(t *testing.T) {
 	// Deliberately use text that also has a catalog entry. Without metadata it is an opaque legacy value, not input
 	// for reverse translation, and every requested language must retain these exact bytes.
 	why := i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap")
-	recordAgentSandbox(n.dir, paneStartWhere, sandbox.AgentStatus{State: sandbox.AgentSkipped, Why: why})
+	secgate.RecordAgentSandbox(n.dir, secgate.PaneStartWhere, sandbox.AgentStatus{State: sandbox.AgentSkipped, Why: why})
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja, i18n.Resolve("fr")} {
-		if got := doctor.CheckAgentSandbox(n.dir, lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort); !strings.Contains(got.Detail, why) {
+		if got := doctor.CheckAgentSandbox(n.dir, lang, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus); !strings.Contains(got.Detail, why) {
 			t.Errorf("%s changed legacy why %q: %+v", lang, why, got)
 		}
 	}
-	raw, err := os.ReadFile(filepath.Join(n.dir, agentSandboxStatusFile))
+	raw, err := os.ReadFile(filepath.Join(n.dir, doctor.SandboxStatusFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,8 +240,8 @@ func TestAgentSandboxLegacyReasonStaysVerbatim(t *testing.T) {
 
 func TestAgentSandboxReasonMetadataIsAdditive(t *testing.T) {
 	n := agentNode(t, true)
-	n.notePaneStart("claude")
-	record := readAgentSandboxStatus(n.dir)[paneStartWhere]
+	secgate.NotePaneStart(n.dir, "claude", &n.managed)
+	record := doctor.ReadSandboxStatus(n.dir)[secgate.PaneStartWhere]
 	if record.Reason == nil {
 		t.Fatalf("missing reason metadata: %+v", record)
 	}
@@ -248,7 +249,7 @@ func TestAgentSandboxReasonMetadataIsAdditive(t *testing.T) {
 	if record.Why != wantWhy {
 		t.Fatalf("canonical why changed: got %q, want %q", record.Why, wantWhy)
 	}
-	raw, err := os.ReadFile(filepath.Join(n.dir, agentSandboxStatusFile))
+	raw, err := os.ReadFile(filepath.Join(n.dir, doctor.SandboxStatusFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,7 @@ func TestAgentSandboxReasonMetadataIsAdditive(t *testing.T) {
 	if err := json.Unmarshal(raw, &old); err != nil {
 		t.Fatal(err)
 	}
-	if got := old[paneStartWhere]; got.State != sandbox.AgentSkipped || got.Why != wantWhy {
+	if got := old[secgate.PaneStartWhere]; got.State != sandbox.AgentSkipped || got.Why != wantWhy {
 		t.Errorf("old reader sees %+v, want state %q and why %q; JSON: %s", got, sandbox.AgentSkipped, wantWhy, raw)
 	}
 }
@@ -295,7 +296,7 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 					writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"sandbox":{"enabled":true}}`)
 				}
 				_, _, _, started := launchers.NewCommand(kind.agent).Exec(sandboxLauncher, "/opt/bin/"+kind.agent, []string{kind.agent}, nil)
-				record := readAgentSandboxStatus(dir)[kind.where]
+				record := doctor.ReadSandboxStatus(dir)[kind.where]
 				if started.State != sandbox.AgentSkipped || record.State != sandbox.AgentSkipped ||
 					record.Reason == nil || record.Reason.Key != kind.key {
 					t.Fatalf("start %+v; persisted %+v; want skipped reason %q", started, record, kind.key)
@@ -305,15 +306,15 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 				}
 				switch kind.agent {
 				case "claude":
-					if got := claudeInner(nil, nil, home, home, nil); got != record.Why {
+					if got := secgate.ClaudeInnerReason(nil, nil, home, home, nil).Error(); got != record.Why {
 						t.Errorf("legacy claudeInner = %q, persisted why = %q", got, record.Why)
 					}
 				case "codex":
-					if got := codexInner([]string{"codex"}, nil, home, home); got != record.Why {
+					if got := secgate.CodexInnerReason([]string{"codex"}, nil, home, home).Error(); got != record.Why {
 						t.Errorf("legacy codexInner = %q, persisted why = %q", got, record.Why)
 					}
 				}
-				got := doctor.CheckAgentSandbox(dir, language.lang, agentSandboxOn, agentSandboxProbe, sandboxStatusPort)
+				got := doctor.CheckAgentSandbox(dir, language.lang, doctor.SandboxOn, secgate.AgentSandboxProbe, doctor.ReadSandboxStatus)
 				if want := record.Reason.Text(language.lang); !strings.Contains(got.Detail, want) {
 					t.Errorf("doctor does not contain %q: %+v", want, got)
 				}

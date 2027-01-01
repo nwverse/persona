@@ -145,7 +145,7 @@ func (c *Component) followDefaults(ctx context.Context, out *assistantwire.Model
 }
 
 func (c *Component) serveConversationPicks(w http.ResponseWriter, r *http.Request) {
-	ctx := c.withInheritanceSnapshot(c.host.WithRequestDeviceMemo(r.Context()))
+	ctx := c.withInheritanceSnapshot(WithRequestDeviceMemo(r.Context()))
 	inputs, err := c.inheritanceInputs(ctx)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)

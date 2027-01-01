@@ -120,7 +120,7 @@ func TestResidentUsesIsolatedWindowsSocketWithProtectedDACL(t *testing.T) {
 	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
 	_, stop := tr.sockets.startLocal(ctx, config, rh, newStandby(nil, t.Logf), t.Logf)
 	defer stop()
-	if tr.sockets.binding(wantSock) == nil {
+	if tr.sockets.Binding(wantSock) == nil {
 		t.Fatal("the resident did not bind the isolated endpoint")
 	}
 	if err := nodekit.VerifyPrivateDirDACL(filepath.Dir(wantSock)); err != nil {

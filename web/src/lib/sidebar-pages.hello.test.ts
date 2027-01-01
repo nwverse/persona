@@ -17,6 +17,9 @@ async function setup() {
   auth.setPairedToken("test-owner");
   const pages = { ...(await import("./sidebar-pages")), ...(await import("./sidebar-page-more")) };
   await import("./start-page");
+  // Preload the lazy navigation-sync chunk so synchronous fake-timer/microtask assertions observe reads/writes without awaiting module resolution.
+  const navSync = await import("./navigation-sync");
+  (await import("./start-page")).primeNavigationSync(navSync);
   pages.adoptSidebarPrefs(local);
   type Request = { body: { pages?: unknown }; resolve: (value: unknown) => void; reject: (error: Error) => void };
   const reads: Request[] = [], writes: Request[] = [];

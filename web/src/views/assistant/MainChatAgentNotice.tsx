@@ -10,7 +10,7 @@ import type { Session } from "../../lib/types";
 import { Button, IconButton } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { lazyOverlay } from "../LazyOverlay";
-import { assistantPickerKey } from "../chat/ModelPill";
+import { assistantPickerKey } from "../../lib/model-catalog-scope";
 
 const AssistantModelPanel = lazyOverlay(() => import("../chat/AssistantModelPanel").then((m) => m.AssistantModelPanel));
 

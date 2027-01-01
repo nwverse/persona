@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,5 +19,5 @@ func (n *Node) askCodexOwner(ctx context.Context, c *nodeassistant.CodexConn, ix
 		func(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 			return ownerOf(c.Process(), n).askOnce(ctx, ix)
 		},
-		func(err error) bool { return errors.Is(err, errNodeGone) }, c.Process().Exited())
+		func(err error) bool { return errors.Is(err, hooks.ErrDisconnected) }, c.Process().Exited())
 }

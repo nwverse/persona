@@ -166,6 +166,13 @@ internal object NativeBridge {
     /** Host/debug only. Straight sRGB RGBA8 in, JSON seed string out. Invalid buffers return an empty string. */
     @JvmStatic external fun projectLookColors(rgba: ByteArray): String
 
+    /** Off-thread host/debug replays only. A non-null empty string signals failure, not JSON null, false or []. */
+    @JvmStatic external fun projectNavigation(input: String): String
+
+    @JvmStatic external fun projectUsageWindows(input: String): String
+
+    @JvmStatic external fun projectAgentNames(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

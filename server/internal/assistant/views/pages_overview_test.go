@@ -27,9 +27,11 @@ func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
 type overviewHost struct{ *fakeHub }
 
-func (h *overviewHost) AssistantID() string                    { return assistantwire.AssistantID }
-func (h *overviewHost) DashboardsSetting(context.Context) bool { return true }
-func (h *overviewHost) SameMachine(a, b string) bool           { return a == b }
+func (h *overviewHost) AssistantID() string { return assistantwire.AssistantID }
+func (h *overviewHost) ViewSettings(context.Context) SettingsView {
+	return NewSettingsView(true, false, "UTC")
+}
+func (h *overviewHost) SameMachine(a, b string) bool { return a == b }
 func (h *overviewHost) ShowInSidebar(context.Context, []string) error {
 	return nil
 }

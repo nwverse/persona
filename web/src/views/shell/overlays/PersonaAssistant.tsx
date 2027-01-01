@@ -26,7 +26,7 @@ import { ChatView, Header } from "../chat/ChatView";
 import { MainRotationSlot, MainRuntimeSlot } from "../../assistant/MainRuntimeSlot";
 import { Composer, type Outgoing } from "../chat/Composer";
 import { collaborationRolesEnabled } from "../../chat/chat-context";
-import { AssistantModelPill } from "../../chat/ModelPill";
+import { AssistantModelPill } from "../../chat/ModelPillLazy";
 import { PersonaAvatar, usePersona } from "../../assistant/Persona";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate } from "../../assistant/Readiness";
 import { ShellHeaderSlots, ShellSwitch } from "../../ShellSwitch";

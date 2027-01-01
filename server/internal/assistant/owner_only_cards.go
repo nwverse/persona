@@ -64,7 +64,9 @@ type ownerOnlyAuditDetail struct {
 
 func (s *Service) auditOwnerOnly(ctx context.Context, extension string, ix proto.Interaction, card ownerOnlyCard, route string) {
 	extension = strings.TrimSpace(extension)
-	w, ok := s.store().(extensionAuditWriter)
+	w, ok := s.store().(interface {
+		AddExtensionAudit(context.Context, string, string, string, json.RawMessage) error
+	})
 	if extension == "" { // a scoped device credential: no extension's audit to keep it in
 		s.logf("scoped credential: answer to owner-only card %s refused (%s)", ix.ID, card.reason)
 		return

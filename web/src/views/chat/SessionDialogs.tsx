@@ -4,7 +4,7 @@
 import { useEffect, useRef } from "react";
 import { api, errorText, sessionPath } from "../../lib/api";
 import { renameUnifiedBody } from "../../lib/session-actions";
-import { agentCatalogScope, assistantCatalogScope } from "../../lib/session-models";
+import { agentCatalogScope, assistantCatalogScope } from "../../lib/model-catalog-scope";
 import type { QueueStep } from "../../lib/session-panel";
 import { getSession, refreshAssistant, upsertSession } from "../../lib/store";
 import type { Session } from "../../lib/types";

@@ -96,7 +96,7 @@ func (s *Component) PageCallerOf(ctx context.Context, machine, session string, l
 	if outward || !starting && s.host.OutwardReader(ctx, machine, session) {
 		return PageCaller{}, RefusePage("a conversation that writes to other people (the Inbox's, Lark /agent's, an extension's) does not make dashboards; the owner can ask for one in the main conversation.")
 	}
-	if s.host.IsBackground(ctx, s.host.SupervisionHoldKey(ctx, session)) {
+	if s.host.IsBackgroundSupervisor(ctx, session) {
 		return PageCaller{}, RefusePage("the background supervisor does not make dashboards.")
 	}
 	if routine, err := s.host.PageRoutines().RoutineConversation(ctx, machine, session); err != nil || routine || startingRoutine {

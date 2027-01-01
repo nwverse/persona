@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -576,14 +577,14 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 		MachineID: "mac", SessionID: "sub-1",
 		Agent: "claude", Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: at,
 	})
-	records := map[string]agentArchive{}
+	records := map[string]archiveread.Record{}
 	for i := range listedArchCount {
 		sess := proto.Session{
 			MachineID: "mac", SessionID: fmt.Sprintf("listed-arch-%03d", i),
 			Agent: "claude", Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: at,
 		}
 		rows = append(rows, sess)
-		records[runtimeListID("mac", sess.SessionID)] = agentArchive{
+		records[archiveread.RuntimeListID("mac", sess.SessionID)] = archiveread.Record{
 			Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: true, ChangedAt: at.Add(time.Hour),
 		}
 	}
@@ -592,7 +593,7 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 			MachineID: "mac", SessionID: fmt.Sprintf("tail-arch-%03d", i),
 			Agent: "codex", Cwd: "/code/app", Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: at.Add(-48 * time.Hour),
 		}
-		records[runtimeListID("mac", sess.SessionID)] = agentArchive{
+		records[archiveread.RuntimeListID("mac", sess.SessionID)] = archiveread.Record{
 			Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: true, ChangedAt: at.Add(-24 * time.Hour),
 		}
 	}
@@ -600,10 +601,10 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 		MachineID: "mac", SessionID: "tail-restored-1",
 		Agent: "codex", Cwd: "/code/app", Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: at.Add(-24 * time.Hour),
 	}
-	records[runtimeListID("mac", restoredSess.SessionID)] = agentArchive{
+	records[archiveread.RuntimeListID("mac", restoredSess.SessionID)] = archiveread.Record{
 		Session: archiveread.KeepSession(archiveread.Snapshot(restoredSess)), Archived: false, ChangedAt: at.Add(-12 * time.Hour),
 	}
-	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, records); err != nil {
 		tb.Fatal(err)
 	}
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
@@ -630,8 +631,8 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 
 	// Add a cross-machine archived row on mac referencing box so we verify decoratedApart
 	// retains it in cache without pulling it into crossParents or foldMeta.
-	var records map[string]agentArchive
-	if _, err := st.Setting(ctx, agentArchivesKey, &records); err != nil {
+	var records map[string]archiveread.Record
+	if _, err := st.Setting(ctx, agentarchive.SettingKey, &records); err != nil {
 		t.Fatal(err)
 	}
 	crossArch := proto.Session{
@@ -642,10 +643,10 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	}
 	crossArch.SetSubagentProvenance("box", "task-cross-arch", proto.SubagentOriginA2A)
 	rows = append(rows, crossArch)
-	records[runtimeListID("mac", crossArch.SessionID)] = agentArchive{
+	records[archiveread.RuntimeListID("mac", crossArch.SessionID)] = archiveread.Record{
 		Session: archiveread.KeepSession(archiveread.Snapshot(crossArch)), Archived: true, ChangedAt: crossArch.UpdatedAt.Add(time.Hour),
 	}
-	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, records); err != nil {
 		t.Fatal(err)
 	}
 	d.setSessions("mac", rows)
@@ -654,14 +655,14 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	s.decorateSubagents(ctx, "box", []proto.Session{{MachineID: "box", SessionID: "box-live-1", Status: proto.StatusIdle}})
 
 	// Cold pass: publish (decoratedApart) then live refresh (decoratedInto).
-	shown, archived, _ := s.decoratedApart("mac", s.archiveMark())
+	shown, archived, _ := s.decoratedApart("mac", s.archives().Mark())
 	for _, row := range shown {
 		if row.Archived && !row.Assistant {
 			t.Fatalf("decoratedApart leaked archived row %s into shown", row.SessionID)
 		}
 	}
-	if len(archived.Rows) != 3 || len(archived.Keys) != 3 {
-		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.Rows), len(archived.Keys))
+	if len(archived.Rows()) != 3 || archived.TailLen() != 3 {
+		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.Rows()), archived.TailLen())
 	}
 	// Archived cross-machine row must NOT enter foldMeta or crossParents during decoratedApart.
 	hasCrossParent := len(s.fleet.foldBook.CrossParents("mac")) > 0
@@ -731,20 +732,22 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	}
 
 	// Removing an archived record from storage prunes it on the next decoratedApart pass.
-	delete(records, runtimeListID("mac", "tail-arch-002"))
-	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
+	delete(records, archiveread.RuntimeListID("mac", "tail-arch-002"))
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, records); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.agentArchives.lock(ctx); err != nil {
-		t.Fatal(err)
+	// Prime the checked cache on a fresh manager before its first archive read.
+	cold, dev, _, _ := archivedSubagentCacheFixture(t, 3, 2, 3)
+	cold.setStore(func() Store { return st })
+	dev.setSessions("mac", prunedRows)
+	cold.decorateSubagents(ctx, "mac", []proto.Session{{MachineID: "mac", SessionID: "tail-arch-002"}, {MachineID: "mac", SessionID: "tail-arch-000"}})
+	if !subagentChecked(cold, "mac", "tail-arch-002") || !subagentChecked(cold, "mac", "tail-arch-000") {
+		t.Fatal("archive tail cache not primed")
 	}
-	s.agentArchives.loaded = false
-	s.agentArchives.tails = nil
-	s.agentArchives.unlock()
-	s.publishList("mac")
+	cold.publishList("mac")
 
-	hasRemovedTailArch := subagentChecked(s, "mac", "tail-arch-002")
-	stillHasTailArch := subagentChecked(s, "mac", "tail-arch-000")
+	hasRemovedTailArch := subagentChecked(cold, "mac", "tail-arch-002")
+	stillHasTailArch := subagentChecked(cold, "mac", "tail-arch-000")
 	if hasRemovedTailArch || !stillHasTailArch {
 		t.Fatalf("removed archive tail entry prune mismatch: removed=%v kept=%v", hasRemovedTailArch, stillHasTailArch)
 	}

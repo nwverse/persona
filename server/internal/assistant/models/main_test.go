@@ -15,6 +15,7 @@ import (
 // here may write the default ~/.persona. Each test gets the root package's five minutes, so a test that moved here
 // from the root still fails by name when it hangs.
 func TestMain(m *testing.M) {
+	testkit.LoopbackOnly()                 // a stored provider at a vendor's real address is never called
 	testkit.LimitEachTest(5 * time.Minute) // a hung test fails by name, not the run at -timeout (#24464)
 	os.Exit(testhome.Main(func() int { return dbtest.Main(m) }))
 }

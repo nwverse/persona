@@ -85,7 +85,7 @@ func runLarkEditHookForToolUse(t *testing.T, r *spaceRig, cwd, command, toolUseI
 	for key, value := range extra {
 		input[key] = value
 	}
-	raw, err := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: testThread, ToolName: "Bash",
+	raw, err := json.Marshal(hookwire.Input{HookEventName: "PreToolUse", SessionID: testThread, ToolName: "Bash",
 		ToolUseID: hookwire.ToolUseID(toolUseID), Cwd: cwd, ToolInput: hookwire.Payload(mustRaw(input))})
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func runLarkEditHookForToolUse(t *testing.T, r *spaceRig, cwd, command, toolUseI
 	r.n.mu.Lock()
 	r.n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Cwd: cwd}))
 	r.n.mu.Unlock()
-	out, err := r.n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: raw, Attempt: "edit-attempt"})
+	out, err := r.n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw, Attempt: "edit-attempt"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

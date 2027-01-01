@@ -20,16 +20,8 @@ import (
 
 type tierAliasHost struct{ *applyBindingHost }
 
-func (h tierAliasHost) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
-	return h.Device(ctx, name)
-}
-func (h tierAliasHost) PlacementHit(context.Context, string, string, i18n.Args)      {}
-func (h tierAliasHost) AgentStartListTimeout() time.Duration                         { return time.Second }
-func (h tierAliasHost) WithRequestDeviceMemo(ctx context.Context) context.Context    { return ctx }
-func (h tierAliasHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context { return ctx }
-func (h tierAliasHost) WithRequestDevices(ctx context.Context, _ ...assistantwire.Device) context.Context {
-	return ctx
-}
+func (h tierAliasHost) PlacementHit(context.Context, string, string, i18n.Args) {}
+func (h tierAliasHost) AgentStartListTimeout() time.Duration                    { return time.Second }
 
 // tierAliasComponent is a computer with plain Claude Code and Codex, Model Settings › Agents as binding, and Claude
 // Code's model list read once, as New Agent's form reads it. The list has the alias rows opus and sonnet with what

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -107,7 +109,7 @@ func TestForceArchiveHTTPAndQuestionBoundary(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/?force=1", nil)
 	r.SetPathValue("sid", row.SessionID)
 	r.Header.Set(RoleHeader, roleFull)
-	ft.s.setAgentSessionArchive(w, r, "mac", true)
+	ft.s.archives().SetHTTP(w, r, "mac", true)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"closed":true`) {
 		t.Fatalf("forced HTTP close: %d %s", w.Code, w.Body)
 	}
@@ -156,7 +158,7 @@ func TestForceArchiveCloseFailureAndHTTPRole(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/?force=1", nil)
 		r.SetPathValue("sid", row.SessionID)
 		r.Header.Set(RoleHeader, role)
-		ft.s.setAgentSessionArchive(w, r, "mac", true)
+		ft.s.archives().SetHTTP(w, r, "mac", true)
 		if role == roleAnswer && w.Code != http.StatusForbidden {
 			t.Fatalf("answer-only: %d", w.Code)
 		}
@@ -178,7 +180,7 @@ type forceArchiveWindowStore struct {
 }
 
 func (s *forceArchiveWindowStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == agentArchivesKey && s.afterArchive == nil && s.beforeFinalize != nil {
+	if key == agentarchive.SettingKey && s.afterArchive == nil && s.beforeFinalize != nil {
 		check := s.beforeFinalize
 		s.beforeFinalize = nil
 		check()
@@ -186,7 +188,7 @@ func (s *forceArchiveWindowStore) PutSetting(ctx context.Context, key string, va
 	if err := s.DB.PutSetting(ctx, key, value); err != nil {
 		return err
 	}
-	if key == agentArchivesKey && s.afterArchive != nil {
+	if key == agentarchive.SettingKey && s.afterArchive != nil {
 		check := s.afterArchive
 		s.afterArchive = nil
 		check()
@@ -226,11 +228,11 @@ func TestForceArchiveCloseWriteWindowDatabase(t *testing.T) {
 	ft.s.setStore(func() Store { return overrideDB(window.DB, window) })
 	ft.d.setArchiveCall(row.MachineID, func(method string, raw json.RawMessage) (any, error) {
 		if method == "session.close" {
-			var records map[string]agentArchive
-			if _, err := database.Setting(ctx, agentArchivesKey, &records); err != nil {
+			var records map[string]archiveread.Record
+			if _, err := database.Setting(ctx, agentarchive.SettingKey, &records); err != nil {
 				t.Fatal(err)
 			}
-			rec := records[runtimeListID("mac", row.SessionID)]
+			rec := records[archiveread.RuntimeListID("mac", row.SessionID)]
 			if !rec.Archived || !rec.ClosedAt.After(time.Now()) {
 				t.Error("close began without a durable future ClosedAt fence")
 			}
@@ -253,7 +255,7 @@ func TestForceArchiveCloseWriteWindowDatabase(t *testing.T) {
 		}})
 	}
 	before := time.Now()
-	if err := ft.s.forceArchiveConfirmation(ctx, "mac", row.SessionID); err != nil {
+	if err := ft.s.archives().ForceClose(ctx, "mac", row.SessionID); err != nil {
 		t.Fatal(err)
 	}
 	if !closed || resolved != 3 {
@@ -263,11 +265,11 @@ func TestForceArchiveCloseWriteWindowDatabase(t *testing.T) {
 	if !archivedIDs(t, ft.s)[row.SessionID] {
 		t.Fatal("stale blocked snapshot restored the running manager's archive")
 	}
-	var records map[string]agentArchive
-	if _, err := database.Setting(ctx, agentArchivesKey, &records); err != nil {
+	var records map[string]archiveread.Record
+	if _, err := database.Setting(ctx, agentarchive.SettingKey, &records); err != nil {
 		t.Fatal(err)
 	}
-	at := records[runtimeListID("mac", row.SessionID)].ClosedAt
+	at := records[archiveread.RuntimeListID("mac", row.SessionID)].ClosedAt
 	if at.Before(before) || at.After(time.Now()) {
 		t.Fatalf("ClosedAt was not finalized to the real close time: %v", at)
 	}
@@ -299,25 +301,25 @@ func TestForceArchiveCloseFailureClearsFenceDatabase(t *testing.T) {
 		if method != "session.close" {
 			return map[string]any{}, nil
 		}
-		var records map[string]agentArchive
-		if _, err := database.Setting(context.Background(), agentArchivesKey, &records); err != nil {
+		var records map[string]archiveread.Record
+		if _, err := database.Setting(context.Background(), agentarchive.SettingKey, &records); err != nil {
 			t.Fatal(err)
 		}
-		rec := records[runtimeListID("mac", row.SessionID)]
+		rec := records[archiveread.RuntimeListID("mac", row.SessionID)]
 		if !rec.Archived || !rec.ClosedAt.After(time.Now()) {
 			t.Fatal("no persisted close fence before failing RPC")
 		}
 		cancel()
 		return nil, errors.New("close refused")
 	})
-	if err := ft.s.forceArchiveConfirmation(ctx, "mac", row.SessionID); err == nil || !strings.Contains(err.Error(), "close refused") {
+	if err := ft.s.archives().ForceClose(ctx, "mac", row.SessionID); err == nil || !strings.Contains(err.Error(), "close refused") {
 		t.Fatalf("lost close failure: %v", err)
 	}
-	var records map[string]agentArchive
-	if _, err := database.Setting(context.Background(), agentArchivesKey, &records); err != nil {
+	var records map[string]archiveread.Record
+	if _, err := database.Setting(context.Background(), agentarchive.SettingKey, &records); err != nil {
 		t.Fatal(err)
 	}
-	rec, ok := records[runtimeListID("mac", row.SessionID)]
+	rec, ok := records[archiveread.RuntimeListID("mac", row.SessionID)]
 	if !ok || rec.Archived || !rec.ClosedAt.IsZero() {
 		t.Fatalf("failed close did not leave a restored generation without a fence: %+v present=%v", rec, ok)
 	}
@@ -342,13 +344,31 @@ func TestForceArchiveCloseFailureClearsFenceDatabase(t *testing.T) {
 	t.Log("cancelled close request: durable fence removed, Agent visible, permission/plan/screen still pending")
 }
 
+type archiveFailStore struct {
+	*fleetMem
+	failRead, failWrite bool
+}
+
+func (s *archiveFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == agentarchive.SettingKey && s.failRead {
+		return false, errors.New("archive read failed")
+	}
+	return s.fleetMem.Setting(ctx, key, out)
+}
+func (s *archiveFailStore) PutSetting(ctx context.Context, key string, value any) error {
+	if key == agentarchive.SettingKey && s.failWrite {
+		return errors.New("archive write failed")
+	}
+	return s.fleetMem.PutSetting(ctx, key, value)
+}
+
 func TestForceArchiveFenceWriteFailureKeepsAgent(t *testing.T) {
 	ft, row := closeTestService(t, func(s *proto.Session) { s.Status = proto.StatusBlocked; s.State = proto.StateNeedsYou })
 	store := &archiveFailStore{fleetMem: ft.st, failWrite: true}
 	ft.s.setStore(func() Store { return store })
 	ix := proto.Interaction{ID: "keep-card", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxScreen}
 	pendCard(ft.s, cardbooktest.Card{Ix: ix})
-	if err := ft.s.forceArchiveConfirmation(context.Background(), "mac", row.SessionID); err == nil {
+	if err := ft.s.archives().ForceClose(context.Background(), "mac", row.SessionID); err == nil {
 		t.Fatal("failed fence write claimed success")
 	}
 	if len(ft.d.callsTo("mac", "session.close")) != 0 || len(ft.s.pendingInteractions()) != 1 || archivedIDs(t, ft.s)[row.SessionID] {
@@ -423,7 +443,7 @@ func TestForceArchiveOnlyResolvesCapturedPrecheckInteractions(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	})
-	if err := ft.s.forceArchiveConfirmation(context.Background(), "mac", row.SessionID); err != nil || !origResolved || lateResolved {
+	if err := ft.s.archives().ForceClose(context.Background(), "mac", row.SessionID); err != nil || !origResolved || lateResolved {
 		t.Fatalf("forceArchiveConfirmation err=%v orig=%v late=%v", err, origResolved, lateResolved)
 	}
 }

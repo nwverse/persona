@@ -127,9 +127,10 @@ var movedClusters = []struct {
 		"claudepeer_windows.go", "claudepeer_"}, nil},
 	// The gate owns policy epochs and approvals. The hook and Claude plugin
 	// packages own local requests and plugin interactions, respectively.
-	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv"}},
+	{"node", "node/larkgate/approval", []string{"larkgate.go", "larkgate_edit.go", "larkgate_env.go"}, []string{"larkCheck", "larkCheckOutcomeCore", "larkCheckOutcome", "assistantLarkEnv", "assistantLarkEnvWithLease", "assistantLarkEnvNamed", "assistantRuntimeEnv", "dispatchReadonlyClassifier"}},
 	{"node", "node/larkgate", []string{"larkgate_refresh.go", "larkgate_host_methods.go"}, []string{"inboxLarkOutbound", "larkCLIOnlyCommand", "larkCLIReadonlyReply"}},
-	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go"}, []string{"scriptInteractionID", "notifyBodyMost", "cutRunes"}},
+	{"node", "node/hooks", []string{"scriptcli.go", "local_routes.go", "inbox_policy.go", "hooks.go", "closeout_start.go", "closeout_stop.go", "allowwatch.go"},
+		[]string{"scriptInteractionID", "notifyBodyMost", "cutRunes", "hookInput", "errNodeGone", "toolSummary", "hookFlights", "closeoutBriefs", "allowWatches", "newHookTurns"}},
 	{"node", "node/agentexec/claude/ccplugin", []string{"globalhooks_shim.go", "ccplugin.go", "ccplugin_perm.go", "ccplugin_peer_other.go", "ccplugin_peer_unix.go", "ccplugin_peer_windows.go"},
 		[]string{"installGlobalHooks", "uninstallGlobalHooks", "globalHookEvents", "splitOwned", "stripGroup", "pluginAsks", "pluginAskPane", "pluginAskKeeper", "ccPluginPermDoneRequest", "ccPluginPermissionDone", "ccPluginPermission"}},
 	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
@@ -203,7 +204,7 @@ var movedClusters = []struct {
 	// W8-2c (#33387) folded node/bgmatch into the transcript leaf domain as transcript/bgmatch.
 	{"node", "transcript/bgmatch", []string{"bgmatch"}, nil},
 	// The "answer again" turn restart moved whole from assistant_answer_again.go (#29817); assistant.go,
-	// assistant_start.go, hooks.go and node.go keep the turn wiring.
+	// assistant_start.go, hook_socket.go and node.go keep the turn wiring.
 	{"node", "node/turnresume", []string{"assistant_answer_again"}, nil},
 	// The Lark permission-tier gateway and its pass/readonly/redact parts were retired from the root and re-homed in
 	// larkgateport (#16558, retirement #33414). The permission_tier_gateway family must not reappear.
@@ -256,11 +257,10 @@ var movedClusters = []struct {
 	// the node root's pure secret-redaction engine (secgate.SecretScrubber). W8-2b-1 #33387 moved the inbox read-only Bash
 	// four-layer classifier (L0 precheck, mvdan AST whitelist, command/subcommand allowlists, operand and recursive
 	// credential scans) into secgate behind the InboxBashHost / InboxGateVerdict port; the root keeps the thin
-	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The node root
-	// command-gate rule engine and the Codex sandbox guard stay in the root for now: they close over the Lark gate
-	// shim (a would-be secgate→larkgate import cycle) and the Codex launch wiring, and move with later W8-2b
-	// boundary work. The automatic export check locks every secgate export out of the root.
-	{"node", "node/secgate", nil, nil},
+	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The agent sandbox and execution
+	// boundaries live in secgate. Read-only launch, report grants and socket checks belong to readonlyreport.
+	{"node", "node/secgate", []string{"agentsandbox.go"}, nil},
+	{"node", "node/secgate/readonlyreport", []string{"readonly_reports.go", "readonly_start.go", "readonly_tools_other.go", "readonly_tools_windows.go"}, []string{"readonlyReportArgs", "codexReadonlyConflict", "refreshReadonlySocket", "readonlySocketRestricted"}},
 	// How a secret reaches a command or an Agent (#33387): the hand-offs' keys, tickets, values and scrubber, the password
 	// card's commands and the 1Password CLI gate, with all their state. The root keeps secrets_rpc.go, which hands over
 	// the requests, whether the node is resident and what it knows of a launcher.
@@ -371,6 +371,22 @@ var movedClusters = []struct {
 		"toWireCapture", "fromWireCapture", "toDBCaptureFilter", "toWireCaptureFilter",
 		"toDBStatuses", "toWireStatuses",
 		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
+	}},
+	// Workspace board, activity journal, and machine snapshot persistence (#34788, #52638): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/workspaceboard from internal/db.
+	{"db", "workspaceboard/boardstore", []string{"workspace_board"}, []string{
+		"ErrWorkspaceBoardConflict", "seedWorkspaceBoard", "readWorkspaceBoard", "decodeWorkspaceBoard",
+		"WorkspaceBoard", "WorkspaceBoardInUse", "SaveWorkspaceBoard",
+		"WorkspaceBoardActivity", "WorkspaceBoardActivityDetail",
+		"ListWorkspaceSnapshots", "SaveWorkspaceSnapshot",
+	}},
+	// KB durable source events and consumer retain checkpoints (#34788, #52689): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/kbwire from internal/db.
+	{"db", "kb/eventstore", []string{"kb_durable_events", "kb_retain_checkpoint"}, []string{
+		"AppendKBDurableEvents", "KBDurableEventFrontier", "KBDurableEventsAfter",
+		"KBEventCheckpoint", "AdvanceKBEventCheckpoint",
+		"KBRetainCheckpoint", "KBRetainPurgeCandidates",
+		"SaveKBRetainProgress", "DiscardKBPurgeRetainProgress",
 	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
