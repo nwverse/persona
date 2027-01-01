@@ -38,7 +38,7 @@ import (
 var hookPeerPID = peer.SocketPeerPID
 
 func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBinding) {
-	if n.restrictReadonlySocket(ctx, c) {
+	if readonlyreport.RestrictSocket(ctx, c, n.serveReadonlyTool) {
 		c.Close()
 		return
 	}
@@ -59,7 +59,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			_ = json.NewEncoder(c).Encode(readonlyreport.FailureResult(req.Kind, readonlyreport.PeerRefusalMessage))
 			return
 		}
-		_ = json.NewEncoder(c).Encode(n.readonlyReportSocketRPC(ctx, req, pid))
+		_ = json.NewEncoder(c).Encode(n.reports().SocketRPC(ctx, req, pid, readonlyreport.NodePeer(processExecPath, updateProcessArgv), portSources{n}))
 		return
 	}
 	if req.Kind == agyProfileDrainKind {
@@ -100,7 +100,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	}
 
 	if req.Kind == "hook" && n.replayed != nil {
-		n.ahead.Note(req) // a deferred replay leaves newer live hooks alone
+		n.flow.Ahead().Note(req) // a deferred replay leaves newer live hooks alone
 	}
 
 	var resp any
@@ -127,10 +127,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			p := n.processes.Session(id)
 			return p.ProvesHooks()
 		}
-		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
-			out, postWrite = n.toolGate.Receipts().Attach(ctx, id, tool, out, owns, n.peer.Call)
-			return out
-		})
+		return n.hookRequest(ctx, req, owns, &postWrite)
 	}
 	if result, handled := hooks.RouteHook(ctx, req, live, n.toolGate.Authorizer()); handled {
 		if result.Output != nil {
@@ -189,13 +186,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), "node-larkgate.runtime_denied")}
 			}
 		case "ask":
-			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Ask(ctx, req, n.localOwner(ctx, c), n.ask)
+			resp = hooks.NewScripts(n.peer, n.flow.Outbox(), n).Ask(ctx, req, n.localOwner(ctx, c), n.ask)
 		case "notify":
-			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Notify(ctx, req, n.localOwner(ctx, c), n.spool, n.replay)
+			resp = hooks.NewScripts(n.peer, n.flow.Outbox(), n).Notify(ctx, req, n.localOwner(ctx, c), n.flow.Spool(), n.replay)
 		case "direction.create", "direction.progress", "conversation.quiet_send", "conversation.daemon_alert", nodeclient.DirectionFileKind, nodeclient.DirectionFilingKind:
 			resp = hooks.Direction(ctx, n.peer, req, n.localOwner(ctx, c), n)
 		case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
-			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Decision(ctx, req, n.localOwner(ctx, c))
+			resp = hooks.NewScripts(n.peer, n.flow.Outbox(), n).Decision(ctx, req, n.localOwner(ctx, c))
 		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
 			if !n.localOwner(ctx, c) {
 				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: hooks.ScriptRefusal}

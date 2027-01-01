@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot/snapshottest"
@@ -154,7 +155,7 @@ func (st *durableDeletionCountingStore) PutConversationDeletion(ctx context.Cont
 	st.dmu.Lock()
 	defer st.dmu.Unlock()
 	rows := st.ledgerLocked(ctx)
-	rows[runtimeListID(machine, session)] = row
+	rows[archiveread.RuntimeListID(machine, session)] = row
 	return st.memStore.PutSetting(ctx, deletedConversationsKey, rows)
 }
 
@@ -171,7 +172,7 @@ func (st *durableDeletionCountingStore) ConversationDeletion(ctx context.Context
 	}
 	st.dmu.Lock()
 	defer st.dmu.Unlock()
-	raw, ok := st.ledgerLocked(ctx)[runtimeListID(machine, session)]
+	raw, ok := st.ledgerLocked(ctx)[archiveread.RuntimeListID(machine, session)]
 	return raw, ok, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -106,7 +107,7 @@ func (s *Service) goFinishTaskTerminal(ctx context.Context, t Todo) {
 // finishTaskTerminal claims one close attempt in the plan before it can reach
 // the node. A lost reply leaves the outcome pending and cannot cause a resend.
 func (s *Service) finishTaskTerminal(ctx context.Context, t Todo, accepted bool) string {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentArchiveCloseTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentarchive.CloseTimeout)
 	defer cancel()
 	task, i, err := s.taskTerminalPlan(ctx, t)
 	if err != nil {
@@ -116,7 +117,7 @@ func (s *Service) finishTaskTerminal(ctx context.Context, t Todo, accepted bool)
 		return terminalCleanupStatus(task)
 	}
 	if !task.CloseTabOnAccept {
-		if accepted && s.closeEndedTerminals(ctx) {
+		if accepted && s.archives().ClosesEnded(ctx, s.agentArchiveHost()) {
 			return s.closeRuntimeTaskOnAccept(ctx, t, i)
 		}
 		return terminalCleanupStatus(task)
@@ -307,7 +308,7 @@ func (s *Service) closeRuntimeTaskOnAccept(ctx context.Context, t Todo, planInde
 			return status
 		}
 	}
-	closed, err := s.closeEndedTerminal(ctx, machine, session, proto.StopTaskCompleted)
+	closed, err := s.archives().CloseEnded(ctx, s.agentArchiveHost(), machine, session, proto.StopTaskCompleted)
 	status := devicewire.TaskTerminalSkipped
 	switch {
 	case err == nil && closed:

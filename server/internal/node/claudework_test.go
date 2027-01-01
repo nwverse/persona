@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -224,12 +225,12 @@ func TestPeerMessageStartsATurn(t *testing.T) {
 		}
 		// A session Persona started runs its hooks: they saw the last turn's Stop an hour ago and no prompt since (the
 		// peer's message fires none), and the transcript's open turn written after it says working.
-		n.hooks = newHookTurns()
-		n.hooks.Prompt(id, now.Add(-time.Hour))
-		n.hooks.Stop(id, now.Add(-time.Hour+time.Second))
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
+		n.flow.Turns().Prompt(id, now.Add(-time.Hour))
+		n.flow.Turns().Stop(id, now.Add(-time.Hour+time.Second))
 		if got := n.liveStatusIn(id, host2(proto.StatusIdle), now, nil); got != proto.StatusWorking {
 			t.Fatalf("%s, with hooks: %s, want working", name, got)
 		}
-		n.hooks = nil
+		n.flow = hooks.State{}
 	}
 }

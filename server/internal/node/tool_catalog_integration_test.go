@@ -144,7 +144,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		t.Fatalf("denied runtime gate ran: %+v", result)
 	}
 	input, _ := json.Marshal(map[string]string{"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": compat.MCPToolNames([]string{"example_api"})[1]})
-	out, err := n.handleHook(ctx, sockRequest{Kind: "hook", Input: input})
+	out, err := n.hookRequest(ctx, sockRequest{Kind: "hook", Input: input}, nil, nil)
 	raw, _ := json.Marshal(out)
 	if err != nil || !strings.Contains(string(raw), `"permissionDecision":"deny"`) {
 		t.Fatalf("the MCP hook allowed a denied alias: %s (%v)", raw, err)
@@ -159,7 +159,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 	} {
 		adapterRule.Store(&tc.rule)
 		input, _ := json.Marshal(map[string]string{"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "mcp__persona__task_dispatch"})
-		out, err := n.handleHook(ctx, sockRequest{Kind: "hook", Input: input})
+		out, err := n.hookRequest(ctx, sockRequest{Kind: "hook", Input: input}, nil, nil)
 		raw, _ := json.Marshal(out)
 		if err != nil || strings.Contains(string(raw), `"permissionDecision":"deny"`) != tc.deny {
 			t.Fatalf("task_dispatch hook with %+v: %s (%v)", tc.rule, raw, err)

@@ -119,7 +119,7 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 }
 
 func (n *Node) allowRuntimeToken(h *runtimeowner.Conn, id string) error {
-	if n.state != nil && !n.recordsLoaded() {
+	if n.state != nil && !n.RecordsLoaded() {
 		return errors.New("A2A MCP is temporarily unavailable")
 	}
 	if guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); guest || !n.runtimeMayAsk(context.Background(), h, id, false) {

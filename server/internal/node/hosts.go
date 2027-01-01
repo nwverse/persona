@@ -136,7 +136,7 @@ func (n *Node) bottomRead(ctx context.Context, pane string) (s string, colored b
 // opens it (screen.DialogWhole): then it is the dialog a whole screen shows, its revision the same whatever rows fit.
 // A dialog cut by those rows is unreadable (herdr.ErrTruncated) as before: its card would show part of it, a
 // permission's command cut, and its revision would cover only what is shown.
-func (n *Node) dialogScreen(ctx context.Context, pane string) (string, error) {
+func (n *Node) DialogScreen(ctx context.Context, pane string) (string, error) {
 	text, err := n.readPane(ctx, pane, "visible", screen.DialogLines)
 	for _, lines := range []int{30, 24, 16, 12} {
 		if !errors.Is(err, herdr.ErrTruncated) {
@@ -156,7 +156,7 @@ func (n *Node) dialogScreen(ctx context.Context, pane string) (string, error) {
 // then the prompt from its top rule, so the card shows the whole command and its revision covers it (#23323). Only
 // such a prompt costs the second read.
 func (n *Node) cardScreen(ctx context.Context, pane string) (string, error) {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	if err != nil {
 		return text, err
 	}
@@ -174,7 +174,7 @@ func (n *Node) dialogRead(card bool) func(context.Context, string) (string, erro
 	if card {
 		return n.cardScreen
 	}
-	return n.dialogScreen
+	return n.DialogScreen
 }
 
 // wholePrompt is the permission prompt on pane read from its top rule (screen.DialogRead), when the whole visible

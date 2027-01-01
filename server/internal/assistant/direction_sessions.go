@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -80,7 +81,7 @@ func restoreOf(e directionFiling, ok bool, now time.Time) *directionFiling {
 type directionSessionsBook struct {
 	mu     sync.Mutex
 	loaded bool
-	// m is by runtimeListID(machine, session). An entry made before its computer's id was absorbed by another keeps the
+	// m is by archiveread.RuntimeListID(machine, session). An entry made before its computer's id was absorbed by another keeps the
 	// old id until the session's next write (directionEntries).
 	m map[string]*directionFiling
 }
@@ -612,7 +613,7 @@ func (s *Service) directionEntries(records map[string]directionFiling) map[[2]st
 		}
 		k := [2]string{s.canonical(tuple[0]), tuple[1]}
 		e := directionEntry{key: key, directionFiling: record}
-		if had, ok := out[k]; ok && !directionNewer(e, had, runtimeListID(k[0], k[1])) {
+		if had, ok := out[k]; ok && !directionNewer(e, had, archiveread.RuntimeListID(k[0], k[1])) {
 			continue
 		}
 		out[k] = e
@@ -649,7 +650,7 @@ type directionFilingWrite struct {
 // replaces as its Was; an entry taken out stays, marked removed, for its Undo. An unchanged placement still writes when
 // the session's entry is not only under its canonical key: the entry stays, under that key alone.
 func (s *Service) planDirectionFiling(records map[string]directionFiling, k [2]string, next *directionFiling, now time.Time) directionFilingWrite {
-	p := directionFilingWrite{drop: s.directionKeysOf(records, k), key: runtimeListID(k[0], k[1])}
+	p := directionFilingWrite{drop: s.directionKeysOf(records, k), key: archiveread.RuntimeListID(k[0], k[1])}
 	var current *directionFiling // the session's entry, nil: none (or one taken out)
 	e, ok := s.directionEntries(records)[k]
 	if ok && e.live() {

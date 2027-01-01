@@ -2,7 +2,7 @@
 import { showFullSidebar } from "../test/placed-entries";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { refreshAgentSessions, type AgentSession } from "../lib/agents";
 import { personalAgentDraftKey } from "../lib/agent-more";
@@ -16,6 +16,9 @@ import { getState, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./shell/navigation/SidebarRows";
+import { preloadWaitDetail } from "../lib/sidebar-lazy-helpers";
+
+beforeAll(() => preloadWaitDetail());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

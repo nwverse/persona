@@ -216,7 +216,7 @@ func TestA2AArchiveClosesTheTaskAndTellsTheSender(t *testing.T) {
 	a2aProcessOne(t, s, st, cfg, task.ID)
 	row := h.sessions[child.Machine][0]
 	row.MachineID = child.Machine
-	if err := s.noteAgentArchive(ctx, row, true); err != nil {
+	if err := s.archives().Record(ctx, row, true); err != nil {
 		t.Fatal(err)
 	}
 	setStatus(h.fakeHub, parent.Ref.Machine, parent.Ref.Session, proto.StatusIdle)
@@ -361,7 +361,7 @@ func TestA2AJSONRPCTaskOwnershipAndCancel(t *testing.T) {
 	}
 	row := h.sessions[child.Machine][0]
 	row.MachineID = child.Machine
-	if err := s.noteAgentArchive(t.Context(), row, true); err != nil {
+	if err := s.archives().Record(t.Context(), row, true); err != nil {
 		t.Fatal(err)
 	}
 	got := call("first", "GetTask", params)

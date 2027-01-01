@@ -29,10 +29,13 @@ import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
 import { CompactDivider, turnErrorHelp } from "../after-paint";
+import { onDemand } from "../../lib/on-demand";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { summarizeBackgroundRound, supervisionRoundTaskTitle } from "./background-round-summary";
 import { rowLoading } from "../../ui/row-loading";
+
+const backgroundRoundSummary = onDemand(() => import("./background-round-summary"));
+export const preloadBackgroundRoundSummary = () => backgroundRoundSummary.load();
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPart(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
@@ -172,7 +175,8 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}supervision:${line.id}`);
   const ids = useMemo(() => lineItemIds(line), [line]);
-  const summary = useMemo(() => summarizeBackgroundRound(line), [line]);
+  const summaryMod = backgroundRoundSummary.useModule(true);
+  const summary = useMemo(() => summaryMod?.summarizeBackgroundRound(line), [summaryMod, line]);
   const source = line.source ?? { kind: line.foldCategory ?? "supervision" };
   const role = source.kind === "supervision";
   const rpgIcons = useRpgRoleIcons();
@@ -188,7 +192,7 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   }, manager);
   const name = activity ? resolvedRole.name : sourceLabel(source);
   const binding = activity ? roleActivityBinding(resolvedRole.engine, last?.replyModel?.answered) : undefined;
-  const taskTitle = useMemo(() => (activity && !summary ? supervisionRoundTaskTitle(line) : undefined), [activity, summary, line]);
+  const taskTitle = useMemo(() => (activity && !summary ? summaryMod?.supervisionRoundTaskTitle(line) : undefined), [activity, summary, summaryMod, line]);
   const title = activity
     ? (summary?.kind === "review"
         ? t("chat-supervision.activity_review", { title: summary.title })

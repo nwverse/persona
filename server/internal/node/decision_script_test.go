@@ -36,7 +36,7 @@ func TestDecisionScriptSocketStrictEnvelope(t *testing.T) {
 	}
 	for _, tail := range []string{"{}", "null", "!"} {
 		req := sockRequest{Kind: assistantwire.MethodDecisionRaise, Input: json.RawMessage(`{` + field + `}` + tail)}
-		if reply := hooks.NewScripts(hub.n.peer, &hub.n.hookOut, hub.n).Decision(t.Context(), req, true); reply.Code != "invalid_decision" {
+		if reply := hooks.NewScripts(hub.n.peer, hub.n.flow.Outbox(), hub.n).Decision(t.Context(), req, true); reply.Code != "invalid_decision" {
 			t.Errorf("accepted trailing input %q", tail)
 		}
 	}

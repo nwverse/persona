@@ -519,7 +519,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				guessedCodex[a.PaneID] = id
 			}
 		}
-		grants := n.sweepingGrants(n.resolveCodexRows(curM))
+		grants := n.reports().SweepingGrants(n.reports().ResolveCodexRows(curM))
 		releasedBindings = releasedBindings[:0]
 		n.mu.Lock()
 		plan, moves, then := n.judgeScanWithRestartedLocked(view, epoch, gen, curM, onList, manual, heard, restartedCodex)

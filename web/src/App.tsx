@@ -21,7 +21,6 @@ import { lazyPage, preloadPages } from "./lib/lazy-page";
 import type { ToastLiftProps } from "./ui/toast-lift";
 import { drawerA11y, focusBack, useDrawerDrag } from "./lib/drawer";
 import { focusPageFallback, pageOpener } from "./lib/page-focus";
-import { acceptHubs, rememberHub, takeHubs } from "./lib/hubs";
 import { hubToRemember } from "./lib/desktop-hub-rosters";
 import { holdImportLink, takeImportLink } from "./lib/import-link";
 import { stripBase } from "./lib/base";
@@ -218,11 +217,15 @@ const linked = typeof window === "undefined" ? null : takeToken(window.location.
 if (linked) window.history.replaceState(window.history.state, "", linked.rest);
 
 // Switching from another hub's page hands its list of hubs over in the fragment (`#hubs=`, lib/hubs.ts): take it into
-// this browser's list and out of the address bar the same way.
-const carried = typeof window === "undefined" ? null : takeHubs(window.location.href);
-if (carried) {
-  acceptHubs(carried.hubs, carried.removed);
-  window.history.replaceState(window.history.state, "", carried.rest);
+// this browser's list and out of the address bar the same way, loading lib/hubs.ts only when `#hubs=` is actually present.
+if (typeof window !== "undefined" && /(?:^|[#&])hubs=/.test(window.location.hash)) {
+  const hrefAtBoot = window.location.href;
+  void import("./lib/hubs").then(({ acceptHubs, takeHubs }) => {
+    const carried = takeHubs(hrefAtBoot);
+    if (!carried) return;
+    acceptHubs(carried.hubs, carried.removed);
+    if (window.location.href === hrefAtBoot) window.history.replaceState(window.history.state, "", carried.rest);
+  }).catch(() => {});
 }
 
 // An opening at the root address shows the start page the user chose (lib/start-page.ts), before the first paint.
@@ -573,7 +576,10 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);
   // this hub goes on the list of hubs to switch between, under the name it gives itself
   const hubName = useStore((s) => s.hubName);
-  useEffect(() => void rememberHub(hubToRemember(), hubName), [hubName]);
+  useEffect(() => {
+    const target = hubToRemember();
+    void import("./lib/hubs").then(({ rememberHub }) => { rememberHub(target, hubName); }).catch(() => {});
+  }, [hubName]);
   // the conversation on the page: a session's (`/s/…`), or the pane a tab (`/t/…`) opens on
   const target = useStore((s) => pageTarget(s, route));
   const loaded = useStore((s) => s.loaded);

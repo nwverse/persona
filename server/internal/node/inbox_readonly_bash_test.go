@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -105,7 +106,7 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 	t.Run("Claude PreToolUse allows readonly and PermissionRequest keeps zero tool:Bash AlwaysKeys (#15267)", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
 		safeInput, _ := json.Marshal(map[string]any{"command": "git -C " + filepath.ToSlash(f.repo) + " status"})
-		rawPreSafe, _ := json.Marshal(hookInput{
+		rawPreSafe, _ := json.Marshal(hookwire.Input{
 			SessionID:      testThread,
 			HookEventName:  "PreToolUse",
 			ToolName:       "Bash",
@@ -113,7 +114,7 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 			Cwd:            f.repo,
 			PermissionMode: proto.ModeDefault,
 		})
-		out, err := f.n.handleHook(context.Background(), sockRequest{Input: rawPreSafe})
+		out, err := f.n.hookRequest(context.Background(), sockRequest{Input: rawPreSafe}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -127,7 +128,7 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 
 		// Mutating command must fall through to PermissionRequest with zero AlwaysKeys.
 		writeInput, _ := json.Marshal(map[string]any{"command": "sed -i 's/a/b/' " + filepath.Join(f.repo, "f")})
-		rawPreWrite, _ := json.Marshal(hookInput{
+		rawPreWrite, _ := json.Marshal(hookwire.Input{
 			SessionID:      testThread,
 			HookEventName:  "PreToolUse",
 			ToolName:       "Bash",
@@ -135,11 +136,11 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 			Cwd:            f.repo,
 			PermissionMode: proto.ModeDefault,
 		})
-		out, err = f.n.handleHook(context.Background(), sockRequest{Input: rawPreWrite})
+		out, err = f.n.hookRequest(context.Background(), sockRequest{Input: rawPreWrite}, nil, nil)
 		if err != nil || out != nil {
 			t.Fatalf("Claude PreToolUse mutation got out=%v err=%v, want nil fallthrough", out, err)
 		}
-		rawPermWrite, _ := json.Marshal(hookInput{
+		rawPermWrite, _ := json.Marshal(hookwire.Input{
 			SessionID:      testThread,
 			HookEventName:  "PermissionRequest",
 			ToolName:       "Bash",
@@ -147,7 +148,7 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 			Cwd:            f.repo,
 			PermissionMode: proto.ModeDefault,
 		})
-		_, err = f.n.handleHook(context.Background(), sockRequest{Input: rawPermWrite})
+		_, err = f.n.hookRequest(context.Background(), sockRequest{Input: rawPermWrite}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

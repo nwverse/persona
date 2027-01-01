@@ -5,7 +5,12 @@ import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
+import { preloadAssistantSwitcher } from "./AssistantSwitcherLazy";
+import { preloadSidebarTree } from "./SidebarTreeLazy";
+
+beforeAll(() => Promise.all([preloadSidebarPageList(), preloadAssistantSwitcher(), preloadSidebarTree()]));
 // the feature modules (the health page is one: docs/web/web.md "Modules")
 import { moduleListed } from "../modules";
 // jsdom has no matchMedia (the sidebar's modules read it when they load) and no ResizeObserver (its highlight)

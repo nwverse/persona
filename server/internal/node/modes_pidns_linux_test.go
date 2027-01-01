@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,7 +51,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	t.Run("session-id launch translates container PID via NSpid and restarts into bypass", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusWorking, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			containerPID = 1802499
@@ -125,7 +126,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	t.Run("resume launch with colliding plain host claude translates via container namespace", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			containerPID = 1802500
@@ -198,7 +199,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 
 	t.Run("session-id launch already carrying bypass flag switches directly via shift+tab", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			containerPID = 1802510
@@ -255,7 +256,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	t.Run("sibling PID namespace invisible to host /proc still restarts through herdr", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const containerPID = 1802599
 		run := withProcesses(t)
@@ -305,7 +306,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 	t.Run("unknown herdr PID namespace never looks up herdr PIDs as host PIDs", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const collidingPID = 1802700
 		run := withProcesses(t)

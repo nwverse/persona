@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,33 +86,7 @@ func TestPlatformReasonAndConfig(t *testing.T) {
 		t.Fatal("thread enabled tools")
 	}
 	AddThreadConfig(params, peerBinary, "", "") // empty token is a no-op
-	if err := LaunchHookGuard([]string{"PATH=/bin", nodeclient.ReadonlyReportTokenEnv + "=" + strings.Repeat("a", 64)}); err == nil {
-		t.Fatal("LaunchHookGuard accepted a token")
-	} else {
-		var ee *codexstart.ReadonlyReportStartError
-		if !errorsAs(err, &ee) || ee.Reason() != "launch_hook_active" {
-			t.Fatalf("LaunchHookGuard error = %v", err)
-		}
-	}
-	if err := LaunchHookGuard([]string{"PATH=/bin"}); err != nil {
-		t.Fatalf("LaunchHookGuard without token = %v", err)
-	}
-}
 
-func errorsAs(err error, target **codexstart.ReadonlyReportStartError) bool {
-	for err != nil {
-		if v, ok := err.(*codexstart.ReadonlyReportStartError); ok {
-			*target = v
-			return true
-		}
-		type unwrapper interface{ Unwrap() error }
-		u, ok := err.(unwrapper)
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
 }
 
 func statusReplyJSON(runtimeStatus, toolsError string, tools ...string) []byte {
@@ -536,7 +509,7 @@ func (h *reportHost) Discover(context.Context, json.RawMessage, string, bool) (a
 	return assistantwire.MCPToolsReply{Tools: h.tools, ToolVisibility: &assistantwire.ToolVisibilityDecision{}}, nil
 }
 func (h *reportHost) GuestOf(string) bool { return false }
-func (h *reportHost) AcceptReport(_ context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {
+func (h *reportHost) AcceptReport(_ context.Context, session, pane, opID string, args json.RawMessage, guest bool) proto.ToolResult {
 	h.calls = append(h.calls, "report_to_supervisor:"+session+":"+pane+":"+opID+":"+string(args))
 	return proto.TextResult("accepted", false)
 }

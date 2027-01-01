@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 )
 
 // compactRecoveryHookOutput is consumed only after its socket reply is written. A hook that cannot reach the
@@ -14,7 +15,7 @@ type compactRecoveryHookOutput struct {
 	session, checkpoint string
 }
 
-func (n *Node) compactRecoveryStart(parent context.Context, req sockRequest, in hookInput) *compactRecoveryHookOutput {
+func (n *Node) compactRecoveryStart(parent context.Context, req sockRequest, in hookwire.Input) *compactRecoveryHookOutput {
 	if req.ReportOnly || in.HookEventName != "SessionStart" || in.Source != "compact" || in.AgentID != "" || in.SessionID == "" || n.peer == nil || !n.isAssistantSession(string(in.SessionID)) {
 		return nil
 	}
