@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -1950,19 +1951,19 @@ func inlineQuoteMentionsDotEnvFile(quoted, object, open string) bool {
 		if start < 1 || quoted[start-1] == '\\' || quoted[start-1] == '{' {
 			return true
 		}
-		expr := start + len(open)
-		lead := len(quoted[expr:]) - len(strings.TrimLeft(quoted[expr:], " \t"))
-		if !strings.HasPrefix(quoted[expr+lead:], object) || expr+lead+strings.Index(object, ".env") != at {
+		expr := strings.TrimLeftFunc(quoted[start+len(open):], unicode.IsSpace)
+		lead := len(quoted) - len(expr)
+		if !strings.HasPrefix(expr, object) || lead+strings.Index(object, ".env") != at {
 			return true
 		}
-		off = skipInlineEnvProperty(quoted, expr+lead+len(object))
+		off = skipInlineEnvProperty(quoted, lead+len(object))
 	}
 }
 
 // skipInlineEnvProperty returns the offset after a property read at i, so a key such as ENVIRONMENT is not taken for
-// a file extension.
+// a file extension. Like inlineEnvStaticKey, it allows spaces and newlines before the dot.
 func skipInlineEnvProperty(s string, i int) int {
-	property, ok := strings.CutPrefix(strings.TrimPrefix(s[i:], "?"), ".")
+	property, ok := strings.CutPrefix(strings.TrimPrefix(strings.TrimLeftFunc(s[i:], unicode.IsSpace), "?"), ".")
 	if !ok {
 		return i
 	}
