@@ -99,6 +99,23 @@ export function hostLookColors(rgba) {
   return send(15, rgba);
 }
 
+export function hostTodoCounts(input) {
+  return project(12, 'todo_counts', input);
+}
+
+export function hostPrefScope(input) {
+  return project(12, 'pref_scope', input);
+}
+
+export function hostFileTypesExt(input) {
+  return project(12, 'file_types_ext', input);
+}
+
+export function hostFileTypes(head) {
+  if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
+  return send(16, head);
+}
+
 function project(command, kind, input) {
   // Validate a single JSON document without discarding duplicate keys in the raw host replay.
   JSON.parse(input);

@@ -120,7 +120,11 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectTokenCount', 'persona_core_project_token_count',
                                'Java_persona_core_rustcore_NativeBridge_projectToolNames', 'persona_core_project_tool_names',
                                'Java_persona_core_rustcore_NativeBridge_projectReplyLanguage', 'persona_core_project_reply_language',
-                               'Java_persona_core_rustcore_NativeBridge_projectLookColors', 'persona_core_project_look_colors'):
+                               'Java_persona_core_rustcore_NativeBridge_projectLookColors', 'persona_core_project_look_colors',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
+                               'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertNotEqual(result.returncode, 0)

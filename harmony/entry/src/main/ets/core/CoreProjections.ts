@@ -48,6 +48,11 @@ export interface CoreProjectionHooks {
   /** Off-thread replay only. A null language or a gray seed is a success, not a failed call. */
   coreProjectReplyLanguage?: (input: string) => string;
   coreProjectLookColors?: (rgba: Uint8Array) => string;
+  /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
+  coreProjectTodoCounts?: (input: string) => string;
+  coreProjectPrefScope?: (input: string) => string;
+  coreProjectFileTypesExt?: (input: string) => string;
+  coreProjectFileTypes?: (head: Uint8Array) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -94,6 +99,10 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectToolNames) next.coreProjectToolNames = source.coreProjectToolNames;
   if (source.coreProjectReplyLanguage) next.coreProjectReplyLanguage = source.coreProjectReplyLanguage;
   if (source.coreProjectLookColors) next.coreProjectLookColors = source.coreProjectLookColors;
+  if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
+  if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
+  if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
+  if (source.coreProjectFileTypes) next.coreProjectFileTypes = source.coreProjectFileTypes;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -152,6 +161,10 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectToolNames) merged.coreProjectToolNames = hooks.coreProjectToolNames;
   if (hooks.coreProjectReplyLanguage) merged.coreProjectReplyLanguage = hooks.coreProjectReplyLanguage;
   if (hooks.coreProjectLookColors) merged.coreProjectLookColors = hooks.coreProjectLookColors;
+  if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
+  if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
+  if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
+  if (hooks.coreProjectFileTypes) merged.coreProjectFileTypes = hooks.coreProjectFileTypes;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -227,6 +240,29 @@ export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => stri
   return replayOrFallback(activeHooks.coreProjectLookColors, rgba, (json: string): string | undefined => {
     const seed = JSON.parse(json) as string;
     return typeof seed === 'string' && /^#[0-9A-F]{6}$/.test(seed) ? seed : undefined;
+  }, pureTS);
+}
+
+export function projectTodoCountsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoCounts, input, decode, pureTS);
+}
+
+export function projectPrefScopeOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPrefScope, input, decode, pureTS);
+}
+
+export function projectFileTypesExtOrFallback(input: string, pureTS: () => boolean): boolean {
+  return replayOrFallback(activeHooks.coreProjectFileTypesExt, input, (json: string): boolean | undefined => {
+    const matched = JSON.parse(json) as boolean;
+    return typeof matched === 'boolean' ? matched : undefined;
+  }, pureTS);
+}
+
+/** An empty MIME string is a successful unknown result, unlike an empty native return. */
+export function projectFileTypesOrFallback(head: Uint8Array, pureTS: () => string): string {
+  return replayOrFallback(activeHooks.coreProjectFileTypes, head, (json: string): string | undefined => {
+    const mime = JSON.parse(json) as string;
+    return mime === 'text/typescript' || mime === 'video/mp2t' || mime === '' ? mime : undefined;
   }, pureTS);
 }
 

@@ -29,6 +29,7 @@ pub mod counts_views;
 pub mod deep_links;
 pub mod entries;
 pub mod file_kinds;
+pub mod file_types;
 pub mod fold_changes;
 pub mod fold_sources;
 #[rustfmt::skip]
@@ -43,6 +44,7 @@ pub mod markdown;
 pub mod model_names;
 pub mod needs_you;
 pub mod permission_title;
+pub mod pref_scope;
 pub mod recents;
 pub mod reply_language;
 #[cfg(feature = "session-search")]
@@ -55,6 +57,7 @@ pub mod stream_chunks;
 pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
+pub mod todo_counts;
 pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;

@@ -199,6 +199,14 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectReplyLanguage(input));
   hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
     (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
+  hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
+    (input: string): string => native.coreProjectTodoCounts(input));
+  hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
+    (input: string): string => native.coreProjectPrefScope(input));
+  hooks.coreProjectFileTypesExt = displayReplay(() => typeof native.coreProjectFileTypesExt === 'function',
+    (input: string): string => native.coreProjectFileTypesExt(input));
+  hooks.coreProjectFileTypes = displayReplay(() => typeof native.coreProjectFileTypes === 'function',
+    (head: Uint8Array): string => native.coreProjectFileTypes(head));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -414,6 +422,10 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectReplyLanguage) names.push('coreProjectReplyLanguage');
   if (hooks.coreProjectLookColors) names.push('coreProjectLookColors');
+  if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
+  if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
+  if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');
+  if (hooks.coreProjectFileTypes) names.push('coreProjectFileTypes');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

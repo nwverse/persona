@@ -675,6 +675,52 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLookColors
     })
 }
 
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTodoCounts<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::todo_counts::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPrefScope<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::pref_scope::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileTypesExt<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::file_types::project_ext_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileTypes<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    head: JByteArray<'a>,
+) -> JString<'a> {
+    use persona_core_domain::file_types;
+    replay_string(env, |env| {
+        if head.is_null() || usize::try_from(env.get_array_length(&head).ok()?).ok()? > file_types::MAX_REPLAY_BYTES {
+            return None;
+        }
+        file_types::project_json(&env.convert_byte_array(&head).ok()?).ok()
+    })
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]

@@ -148,6 +148,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/reply_language_look_colors_manifest.json"))
             .withPropertyName("replyLanguageLookColorsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/todo_counts_pref_scope_file_types_manifest.json"))
+            .withPropertyName("todoCountsPrefScopeFileTypesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

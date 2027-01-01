@@ -70,7 +70,7 @@ PersonaCoreBytes persona_core_project_sort(const uint8_t *input, size_t length);
 // a refusal carries only a reason code and protocol key names. Pure function, no core handle or payload projection.
 PersonaCoreBytes persona_core_transport_frame(const uint8_t *input, size_t length);
 
-// The pure projections below share the sort contract: one UTF-8 JSON document in (except look_colors), one JSON document out, no
+// The pure projections below share the sort contract: UTF-8 JSON in (except look_colors and file_types), JSON out, no
 // core handle, and an empty buffer on any decode, projection or encode failure. The caller frees every returned
 // buffer with persona_core_bytes_free, including an empty one.
 
@@ -135,6 +135,16 @@ PersonaCoreBytes persona_core_project_reply_language(const uint8_t *input, size_
 // Raw straight sRGB RGBA8 (not PNG or JSON) -> JSON string "#RRGGBB". Borrowed for this call only.
 // Rejects null, zero bytes, partial pixels and more than 1024 * 1024 pixels before reading. Run off-thread.
 PersonaCoreBytes persona_core_project_look_colors(const uint8_t *rgba, size_t length);
+// Off-thread host/debug replays, all excluded from Android Release.
+// One {rows, projects?} or {managers: [{manager, rows, projects?}, ...]} -> TodoPlaces {counts, places}.
+PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);
+// {enabled?, preference} -> resolution. For operation resolve_all or drift, use preferences -> {items}.
+PersonaCoreBytes persona_core_project_pref_scope(const uint8_t *input, size_t length);
+// {ext} -> JSON boolean; takes a lower-case extension including its dot, not a filename.
+PersonaCoreBytes persona_core_project_file_types_ext(const uint8_t *input, size_t length);
+// Borrow raw probe bytes (0..65536), not JSON -> JSON string "text/typescript", "video/mp2t" or "".
+// A non-null, zero-length probe is text. Null or oversized inputs return the empty failure buffer.
+PersonaCoreBytes persona_core_project_file_types(const uint8_t *head, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

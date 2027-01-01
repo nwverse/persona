@@ -6,7 +6,7 @@
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
 //! link classification, permission titles, reply language, model names, file kinds, tool names, Needs You, answer/display, stream chunks, task
-//! indexes and turns. Only a device build
+//! indexes, turns, filed to-do counts, preference scope and file extensions. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
@@ -34,6 +34,7 @@
 //! | 13 | sync | handle `i64`, `SyncCommand` bytes | the matching `SyncReply` bytes |
 //! | 14 | drain launch | handle `i64`, scope as UTF-8 | the scope's `LaunchPatch` bytes |
 //! | 15 | look colors | straight sRGB RGBA8 bytes | the primary seed as a JSON string |
+//! | 16 | file types | raw probe bytes, possibly empty | the MIME type as a JSON string, empty if unknown |
 //!
 //! Wire types for `reencode`: 1 `Action`, 2 `ChatEvent`, 3 `ChatPatch`, 4 `ChatSnapshot`, 5 `Config`, 6 `Effect`,
 //! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`, 11–25 the sync types listed in `reencode`, 26 `CoreConfig`,
@@ -110,6 +111,7 @@ const PROJECTION: u8 = 12;
 const SYNC: u8 = 13;
 const DRAIN_LAUNCH: u8 = 14;
 const LOOK_COLORS: u8 = 15;
+const FILE_TYPES: u8 = 16;
 
 const OK: u8 = 1;
 const ERROR: u8 = 2;
@@ -434,6 +436,11 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
     let kind = kind.as_str();
     match kind {
+        "todo_counts" => return persona_core::todo_counts::project_json(frame.input.get()).map_err(str::to_owned),
+        "pref_scope" => return persona_core::pref_scope::project_json(frame.input.get()).map_err(str::to_owned),
+        "file_types_ext" => {
+            return persona_core::file_types::project_ext_json(frame.input.get()).map_err(str::to_owned);
+        }
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }
@@ -1214,6 +1221,13 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
                     persona_core::look_colors::project_json(fields("look colors").rest())
                 }))
                 .unwrap_or(Err("look_colors: projection panicked"));
+                write_result(output, result.map(String::into_bytes))?;
+            }
+            FILE_TYPES => {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    persona_core::file_types::project_json(fields("file types").rest())
+                }))
+                .unwrap_or(Err("file_types: projection panicked"));
                 write_result(output, result.map(String::into_bytes))?;
             }
             other => return Err(format!("unknown command {other}")),
