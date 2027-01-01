@@ -5,7 +5,7 @@ use std::cell::LazyCell;
 
 use serde::Deserialize;
 
-use super::{Context, Query, Record, Time, markdown, valid_machine, web_whitespace};
+use super::{Context, Query, Record, Time, valid_machine, web_whitespace};
 use crate::agent_view_wire::{AgentPhase, AgentReason, AgentView};
 use crate::ids_wire::{MachineID, SessionID};
 use crate::state::{AgentState, LegacySession, infer_view};
@@ -338,8 +338,8 @@ impl Session {
             .join("\n")
             .to_lowercase()
         });
-        let answer = LazyCell::new(|| markdown::words(&self.last_text));
-        let work = LazyCell::new(|| markdown::words(self.shown_work(state)));
+        let answer = LazyCell::new(|| crate::visible_text::plain(&self.last_text).to_lowercase());
+        let work = LazyCell::new(|| crate::visible_text::plain(self.shown_work(state)).to_lowercase());
         let mut score = 60;
         for &term in &q.terms {
             if place.contains(term) {

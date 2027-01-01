@@ -371,4 +371,13 @@ mod binding {
     pub fn core_project_markdown(input: String) -> Result<String> {
         to_json(&persona_core::markdown::project(&from_json(&input)?))
     }
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_bots(input: String) -> Result<String> {
+        persona_core::agent_bots::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_attention(input: String) -> Result<String> {
+        persona_core::attention::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
 }

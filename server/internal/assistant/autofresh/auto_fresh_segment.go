@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -31,7 +32,9 @@ func (s *Component) Loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			s.host.Convswitch().Rotations().Sweep(ctx, s, now)
+			if sw := s.convswitch(); sw != nil {
+				sw.Rotations().Sweep(ctx, s, now)
+			}
 		}
 	}
 }
@@ -39,13 +42,13 @@ func (s *Component) Loop(ctx context.Context) {
 // Ready says whether a sweep may run now: a store that switches logical conversations, a manager that is neither
 // stopping nor on standby, and segments switched on.
 func (s *Component) Ready(ctx context.Context) bool {
-	if s.host.Store() == nil || s.host.IsStopping() || s.host.Hello(ctx).Assistant.Standby {
+	if s.host.Store() == nil || s.isStopping() || s.host.Hello(ctx).Assistant.Standby {
 		return false
 	}
 	if _, ok := s.host.Store().(ports.LogicalSwitchStore); !ok {
 		return false
 	}
-	return s.host.SegmentsEnabled(ctx)
+	return s.segmentsEnabled(ctx)
 }
 
 // Policy is the rotation policy in force (the root's, from the owner's settings and the manager's config).
@@ -91,7 +94,7 @@ func (s *Component) ProbeMetrics(ctx context.Context, seg segmentrotate.ActiveSe
 			if policy.MinCompactions() <= 0 || itemCount == 0 {
 				return 0, itemCount, true
 			}
-			readCtx, cancel := context.WithTimeout(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceAutofresh()), s.host.HistoryTimeout())
+			readCtx, cancel := context.WithTimeout(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceAutofresh()), s.historyTimeout())
 			rows, readErr := hs.ConversationItems(readCtx, phys.Machine(), phys.Session(), hist.History, 0, *hist.TailSeq, segmentrotate.ProbeItemsLimit, true)
 			cancel()
 			if readErr == nil {
@@ -105,10 +108,10 @@ func (s *Component) ProbeMetrics(ctx context.Context, seg segmentrotate.ActiveSe
 		}
 	}
 
-	readCtx, cancel := context.WithTimeout(ctx, s.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, s.historyTimeout())
 	defer cancel()
 	var page durablehistory.Page
-	if err := s.host.LogicalHistory().PhysicalCall(readCtx, phys.Machine(), assistantwire.DeviceSessionItems, map[string]any{
+	if err := s.physicalHistoryCall(readCtx, phys.Machine(), assistantwire.DeviceSessionItems, map[string]any{
 		"session_id": phys.Session(), "limit": segmentrotate.ProbeItemsLimit, "lazy_images": true,
 	}, &page); err != nil {
 		return 0, 0, false
@@ -152,10 +155,10 @@ func (s *Component) candidate(ctx context.Context, ref segmentrotate.Ref, now ti
 	}
 	logicalMachine, sid := ref.Machine(), ref.Session()
 	row, known := s.host.Session(ctx, logicalMachine, sid)
-	if !known || !idleAssistant(&row) || s.host.ConversationSwitchBusy(logicalMachine, sid, row) {
+	if !known || !idleAssistant(&row) || s.conversationSwitchBusy(logicalMachine, sid, row) {
 		return candidate{}, false
 	}
-	if s.host.IsGuest(ctx, logicalMachine, sid) || s.host.QueuedFor(sid) > 0 || s.host.MeetingTurnNow(logicalMachine, sid) || s.host.HasPendingMainInteraction(logicalMachine, sid) {
+	if s.isGuest(ctx, logicalMachine, sid) || s.queuedFor(sid) > 0 || s.meetingTurnNow(logicalMachine, sid) || s.hasPendingMainInteraction(logicalMachine, sid) {
 		return candidate{}, false
 	}
 	last := row.UpdatedAt
@@ -163,7 +166,10 @@ func (s *Component) candidate(ctx context.Context, ref segmentrotate.Ref, now ti
 		last = started
 	}
 	if s.host.Roles(ctx).isMain(logicalMachine, sid) {
-		compacting, lastIn, lastEnd := s.host.MainAutoCompact().Activity(maincompact.NewRef(logicalMachine, sid))
+		if s.mainAutoCompact == nil {
+			return candidate{}, false
+		}
+		compacting, lastIn, lastEnd := s.mainAutoCompact.Activity(maincompact.NewRef(logicalMachine, sid))
 		if lastIn.After(last) {
 			last = lastIn
 		}
@@ -201,13 +207,13 @@ func (s *Component) candidate(ctx context.Context, ref segmentrotate.Ref, now ti
 			return candidate{}, false
 		}
 		active, ok := c.Active()
-		if !ok || s.host.IsZeroTurnPreparedSegment(ctx, c, active) {
+		if !ok || s.isZeroTurnPreparedSegment(ctx, c, active) {
 			return candidate{}, false
 		}
 		epoch = c.Epoch
 		phys = segmentrotate.NewRef(active.MachineID, active.SessionID)
 		if phys != ref {
-			if s.host.HasPendingMainInteraction(phys.Machine(), phys.Session()) || s.host.ConversationSwitchBusy(phys.Machine(), phys.Session(), row) {
+			if s.hasPendingMainInteraction(phys.Machine(), phys.Session()) || s.conversationSwitchBusy(phys.Machine(), phys.Session(), row) {
 				return candidate{}, false
 			}
 		}
@@ -218,11 +224,11 @@ func (s *Component) candidate(ctx context.Context, ref segmentrotate.Ref, now ti
 	if unresolved, err := st.ConversationUnresolvedInput(ctx, logicalMachine, sid); err != nil || unresolved != nil {
 		return candidate{}, false
 	}
-	current := s.host.ExecutionNow(logicalMachine, row, c)
+	current := models.ExecutionNow(logicalMachine, row, c)
 	if current.Machine == "" || current.Launcher == "" || current.Machine != phys.Machine() {
 		return candidate{}, false
 	}
-	if _, bad := s.host.Models().LauncherUnusable(ctx, current.Machine, current.Launcher); bad {
+	if s.launcherUnusable(ctx, current.Machine, current.Launcher) {
 		return candidate{}, false
 	}
 	tokens := int64(row.ContextTokens) + int64(row.OutputTokensValue())
@@ -233,7 +239,10 @@ func (s *Component) candidate(ctx context.Context, ref segmentrotate.Ref, now ti
 }
 
 func (s *Component) start(ctx context.Context, ref segmentrotate.Ref, now time.Time, policy segmentrotate.Policy, trigger segmentrotate.Trigger, recovery *time.Time) bool {
-	sw := s.host.Convswitch()
+	sw := s.convswitch()
+	if sw == nil {
+		return false
+	}
 	state, _, err := sw.Load(ctx)
 	if err != nil || convswitch.Pending(state, ref.Machine(), ref.Session()) || sw.Rotations().CoolingDown(ref, now) ||
 		autoFreshPersistedCoolingDown(state, ref.Machine(), ref.Session(), now, policy, recovery) {
@@ -269,8 +278,12 @@ func (s *Component) start(ctx context.Context, ref segmentrotate.Ref, now time.T
 
 // Valid is called only after receipt recovery has ruled out an already started operation.
 func (s *Component) Valid(ctx context.Context, state convswitch.ConversationSwitchState, item convswitch.ConversationSwitchItem, af convswitch.ConversationSwitchAutoFresh) bool {
+	sw := s.convswitch()
+	if sw == nil {
+		return false
+	}
 	ref := segmentrotate.NewRef(item.Machine, item.ConversationID)
-	book := s.host.Convswitch().Rotations()
+	book := sw.Rotations()
 	now, policy := book.Now(), s.Policy()
 	if !s.Ready(ctx) || book.CoolingDown(ref, now) || autoFreshPersistedCoolingDown(state, item.Machine, item.ConversationID, now, policy, af.CompactionAt) {
 		return false
@@ -287,7 +300,11 @@ func (s *Component) Valid(ctx context.Context, state convswitch.ConversationSwit
 
 // Settle stages the timestamp in the same conditional write as the terminal outcome.
 func (s *Component) Settle(_ context.Context, state *convswitch.ConversationSwitchState, _ time.Time) bool {
-	now := s.host.Convswitch().Rotations().Now()
+	sw := s.convswitch()
+	if sw == nil {
+		return false
+	}
+	now := sw.Rotations().Now()
 	changed := false
 	for _, b := range state.Batches {
 		if af := b.AutoFresh; af != nil && !af.Settled && convswitch.ItemsSettled(b.Items) {
@@ -300,7 +317,11 @@ func (s *Component) Settle(_ context.Context, state *convswitch.ConversationSwit
 
 // Committed updates the in-memory backoff only for the writer that settled this batch.
 func (s *Component) Committed(b convswitch.ConversationSwitchBatch) {
-	book, policy := s.host.Convswitch().Rotations(), s.Policy()
+	sw := s.convswitch()
+	if sw == nil {
+		return
+	}
+	book, policy := sw.Rotations(), s.Policy()
 	for _, it := range b.Items {
 		ref := segmentrotate.NewRef(it.Machine, it.ConversationID)
 		switch it.Outcome {
@@ -400,7 +421,11 @@ func (s *Component) lastSegmentOrdinal(ctx context.Context, c *db.LogicalConvers
 	if err != nil || ordinal > 0 {
 		return ordinal
 	}
-	state, _, err := s.host.Convswitch().Load(ctx)
+	sw := s.convswitch()
+	if sw == nil {
+		return 0
+	}
+	state, _, err := sw.Load(ctx)
 	if err != nil {
 		return 0
 	}
