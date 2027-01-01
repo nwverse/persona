@@ -525,3 +525,31 @@ func TestTrackedWakesJoinTheWaitingRound(t *testing.T) {
 		}
 	})
 }
+
+// stopUnknownStore cannot say what a stopped task's Agents did.
+type stopUnknownStore struct{ outboxStore }
+
+func (s stopUnknownStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	return acceptanceUnavailableStore{s.backlogStore}.Setting(ctx, key, out)
+}
+
+// A stop that cannot be checked now waits by itself. It does not hold back the tracked review it waits with.
+func TestUncheckedStopDoesNotHoldATrackedReview(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRoundFixture(t, 2, proto.StatusWorking)
+		r.st.supervision[0].State = "pending_review"
+		review, key := r.tracked(map[string]any{"Todo": roundTask(0), "Kind": supervisequeue.SigReview, "Key": "done", "At": r.base}, "review")
+		stop := map[string]any{"Todo": roundTask(1), "Kind": supervisequeue.SigAllStopped, "Key": "stopped", "At": r.base}
+		r.st.seedSetting(relaySettingKey, map[string]any{"queue": map[string]any{roundConversation: []any{r.waiting(0, review, "delivery-1"), r.waiting(1, stop, "")}}})
+		r.svc, r.hub = newBacklogService(stopUnknownStore{outboxStore{r.st}}, r.session(roundConversation, proto.StatusWorking))
+		if got := r.turns(3); !slices.EqualFunc(got, [][]int{{0}}, slices.Equal) {
+			t.Errorf("rounds tell of %v, want the review alone", got)
+		}
+		if r.settled([]todoruntime.Key{key}) != 1 {
+			t.Error("the review's delivery is not settled")
+		}
+		if state := string(r.st.rawSetting(relaySettingKey)); !strings.Contains(state, "all_stopped") {
+			t.Errorf("the stop is lost: %s", state)
+		}
+	})
+}

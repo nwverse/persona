@@ -76,6 +76,9 @@ func (msg Message) Backlog(inDoubt bool) ([]supervisequeue.Signal, bool) {
 	if !structured || len(signals) == 0 || slices.ContainsFunc(signals, supervisequeue.Signal.ToldAlone) {
 		return nil, false
 	}
+	if m.TodoDeliveryID != "" && !slices.ContainsFunc(signals, supervisequeue.Signal.HasTodoDelivery) {
+		return nil, false // no signal says what the delivery is of, so it cannot be recorded under another message
+	}
 	return signals, true
 }
 
