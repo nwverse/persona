@@ -129,8 +129,11 @@ func TestSupersedeDispatchedOwnerDateUsesUnifiedResolution(t *testing.T) {
 
 func TestSupersedeOldOwnerDateWinsAgainstNewerCallOrder(t *testing.T) {
 	c := lockedCurator(t)
-	oldOwner := act(entry.World, "owner later correction", "agents/host-a/ses-owner", "2026-12-30", "verify the source first")
-	newOwner := act(entry.World, "owner earlier correction", "agents/host-a/ses-owner", "2026-12-24", "change the mode")
+	oldOwner := act(entry.World, "owner later correction", "agents/host-a/ses-owner", "2026-12-24", "verify the source first")
+	newOwner := act(entry.World, "owner earlier correction", "agents/host-a/ses-owner", "2026-12-20", "change the mode")
+	newOwner.Evidence = append(newOwner.Evidence, entry.Evidence{
+		Source: entry.SrcAssistant, Ref: "chats/ai", Day: "2026-12-31", Role: "assistant", Quote: "later AI repetition",
+	})
 	for _, e := range []*entry.Entry{oldOwner, newOwner} {
 		e.Evidence[0].Who = entry.WhoSelf
 		e.Evidence[0].Authority = entry.AuthDirectSelfCorrection

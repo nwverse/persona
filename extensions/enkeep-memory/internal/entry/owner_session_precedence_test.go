@@ -109,7 +109,7 @@ func TestScheduledAndProgramSpeakerShareEveryReadersVeto(t *testing.T) {
 func TestDispatchedCodingAndInvalidOwnerRowsStayManaged(t *testing.T) {
 	base := Evidence{
 		Source: SrcAgent, Ref: "agents/host-a/ses-dev", Who: WhoSelf, Role: "user",
-		Authority: AuthDirectSelfCorrection, SessionClass: SessionCodingAgent,
+		Authority: AuthDirectSelfCorrection, SessionClass: SessionDirectHuman,
 		Quote: "Run the requested repository task.",
 	}
 	for _, hintClass := range []SessionClass{SessionDispatchedTask, SessionMetaDev} {
@@ -129,6 +129,18 @@ func TestDispatchedCodingAndInvalidOwnerRowsStayManaged(t *testing.T) {
 			if !IsAutomatedOwnerQuote(ev, hint, ProfileDefault) {
 				t.Fatalf("%s/%s must remain an automated owner-quote exclusion", hintClass, name)
 			}
+		}
+	}
+	unknown := base
+	unknown.Authority = ""
+	unknown.SessionClass = SessionClass("unexpected-class")
+	for _, hint := range []SessionQuoteHint{{}, {SessionClass: SessionCodingAgent}} {
+		p := ResolveEvidenceSessionProvenance(unknown, hint)
+		if p.Class != "" || p.Managed {
+			t.Fatalf("invalid class with hint=%+v provenance=%+v, want empty unmanaged class", hint, p)
+		}
+		if got := ClassifyOwnerQuote(unknown, hint, ProfileStrict); got == OwnerQuoteDirect {
+			t.Fatalf("invalid class with hint=%+v classified as direct owner", hint)
 		}
 	}
 }
