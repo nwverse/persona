@@ -6,6 +6,7 @@ import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { VoiceLintReport } from "./voice-lint-wire";
+import type { PermissionMigrationView, PermissionPolicyProjection } from "./permission-policy";
 // The hub's wire types (docs/protocol/protocol.md). Only the fields the web client reads.
 
 /** Frozen Session.state and the host-state filters on older paging endpoints. */
@@ -1918,6 +1919,16 @@ export interface AssistantInfo extends TodoReadMetadata {
   permission_tier_explicit?: boolean;
   /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
   permission_tiers?: string[];
+  /** Canonical 3 + 1 permission policy projected by the server (omitted by older managers). */
+  permission_policy?: PermissionPolicyProjection;
+  /** Migration projection beside the canonical policy (omitted by older managers). */
+  permission_migration?: PermissionMigrationView;
+  /** Derived legacy fields the server keeps consistent beside the canonical policy. */
+  default_permission_mode?: string;
+  orchestration_policy?: string;
+  permission_tier_migration_hint?: string;
+  legacy_mixed?: boolean;
+  reconciliation_required?: boolean;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   sidebar_keep_place?: UILabChoice;

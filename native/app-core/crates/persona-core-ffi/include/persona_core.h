@@ -155,6 +155,9 @@ PersonaCoreBytes persona_core_project_forward(const uint8_t *input, size_t lengt
 PersonaCoreBytes persona_core_project_time_rule(const uint8_t *input, size_t length);
 // {encoding: "go" | "sdk", json: string} -> bounded JSON bytes, not a quoted string. No changes to source bytes.
 PersonaCoreBytes persona_core_project_input_clip(const uint8_t *input, size_t length);
+// Off-thread {operation: "eligibility" | "rewind_points" | "branch_view", input} -> edit decision,
+// rewind point or read-only branch projection. Never executes a rewind. No Android Release export.
+PersonaCoreBytes persona_core_project_rewind_edit(const uint8_t *input, size_t length);
 // Off-thread host/debug replays, all excluded from Android Release.
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.

@@ -58,6 +58,7 @@ pub mod permission_title;
 pub mod pref_scope;
 pub mod recents;
 pub mod reply_language;
+pub mod rewind_edit;
 #[cfg(feature = "session-search")]
 pub mod session_search;
 pub mod side_fold;

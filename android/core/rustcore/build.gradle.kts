@@ -148,6 +148,11 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.files(coreWorkspace.file("tests/message_projection_manifest.json"), coreWorkspace.file("tests/message_projection_cases.py"))
             .withPropertyName("messageProjectionCases").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/rewind_edit_manifest.json"))
+            .withPropertyName("rewindEditManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        providers.gradleProperty("personaRewindTrace").orNull?.let { trace ->
+            jvmArgumentProviders.add(FileContentProperty("persona.rewind.trace", files(trace)))
+        }
         inputs.file(coreWorkspace.file("tests/reply_language_look_colors_manifest.json"))
             .withPropertyName("replyLanguageLookColorsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/injected_star_prompt_manifest.json"))

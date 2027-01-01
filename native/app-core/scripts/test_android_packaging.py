@@ -129,6 +129,7 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectForward', 'persona_core_project_forward',
                                'Java_persona_core_rustcore_NativeBridge_projectTimeRule', 'persona_core_project_time_rule',
                                'Java_persona_core_rustcore_NativeBridge_projectInputClip', 'persona_core_project_input_clip',
+                               'Java_persona_core_rustcore_NativeBridge_projectRewindEdit', 'persona_core_project_rewind_edit',
                                'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',

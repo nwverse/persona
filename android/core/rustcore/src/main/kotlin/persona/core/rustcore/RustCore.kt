@@ -186,6 +186,9 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInputClip(input: String): String
 
+    /** Off-thread host/debug rewind decisions and branch views. Failure is a non-null empty string. */
+    @JvmStatic external fun projectRewindEdit(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

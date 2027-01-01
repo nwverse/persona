@@ -755,6 +755,16 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInputClip<
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectRewindEdit<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::rewind_edit::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTodoCounts<'a>(
     env: JNIEnv<'a>,
     _class: JClass<'a>,
