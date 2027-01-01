@@ -11,6 +11,9 @@ import { isMainConversationAddress } from "./first-screen-gate";
 import { chosenManager, defaultKnown, defaultManager, MANAGER_HEADER, managerHeaderFor } from "./manager-choice";
 import type { AssistantInfo, ItemsPage } from "./types";
 
+// Keep the startup page at two turns: it matches the early-read preload query byte-for-byte and protects the
+// first-screen budget. Folded supervision chats fill the remaining viewport through the bounded automatic
+// auto-earlier fill loop and memory-buffered loadEarlier, so a larger initial page is not required.
 export const PAGE = "turns=2&fold_work=1&lazy_images=1";
 
 export interface ItemsTimelineQuery {

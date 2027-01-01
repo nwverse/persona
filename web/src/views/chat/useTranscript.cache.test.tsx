@@ -35,6 +35,7 @@ vi.mock("../../lib/store", async (original) => ({
 let root: Root;
 let shown: Transcript;
 let renders: { loading: boolean; ids: string[] }[];
+let loadingEarlierStates: boolean[];
 let histories: (string | undefined)[]; // each render's
 let scope: string;
 const item = (id: string, seq: number, text = id, role: Item["role"] = "assistant"): Item => ({ id, seq, role, kind: "text", text });
@@ -51,6 +52,7 @@ function Probe({ sid = "main", main = true, manager = "", isFollowing, viewsDown
     : main ? { scope, manager } : undefined;
   shown = useTranscript("m", sid, { cache, isFollowing, viewsDown, readOnly, updatedAt, rev, clearFloorSeq, foldBackground, timeline, skipCacheSave });
   renders.push({ loading: shown.loading, ids: shown.items.map((row) => row.id) });
+  loadingEarlierStates.push(shown.loadingEarlier);
   histories.push(shown.history);
   return <div>{shown.items.map((row) => row.text).join("|")}</div>;
 }
@@ -71,6 +73,7 @@ beforeEach(() => {
   scope = feedCacheScope()!;
   calls.length = 0;
   renders = [];
+  loadingEarlierStates = [];
   histories = [];
   root = createRoot(document.createElement("div"));
 });
@@ -85,7 +88,7 @@ afterEach(() => {
 });
 
 describe("main conversation first-screen cache", () => {
-  it("keeps complete line groups in the following window and pages evicted turns back", async () => {
+  it("keeps complete line groups in the following window and restores evicted turns from the continuous cache", async () => {
     let following = true;
     render({ isFollowing: () => following });
     await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
@@ -99,11 +102,14 @@ describe("main conversation first-screen cache", () => {
     expect(shown.items.at(-1)?.id).toBe("67#1");
     expect(shown.items.slice(0, 2).map(row => row.id)).toEqual([`${shown.items[0].seq}#0`, `${shown.items[0].seq}#1`]);
     expect(shown.hasMore).toBe(true);
-    const first = shown.items[0].seq;
+    loadingEarlierStates = [];
     following = false;
     act(() => { void shown.loadEarlier(); });
-    expect(calls[0].path).toContain(`before_seq=${first}`);
-    await answer({ history: "v1", items: [item("first", 1), ...turns.filter(row => row.seq < first)], has_more: false });
+    // Restored synchronously from the in-memory continuous window: no HTTP request and no loadingEarlier spinner.
+    expect(calls).toHaveLength(0);
+    expect(loadingEarlierStates.every((loading) => loading === false)).toBe(true);
+    expect(shown.items[0]?.id).toBe("first");
+    expect(shown.hasMore).toBe(false);
     push({ history: "v1", items: [item("next", 68, "Next", "user")], from_seq: 67, to_seq: 68 });
     expect(shown.items[0]?.id).toBe("first");
     expect(shown.hasMore).toBe(false);
@@ -210,9 +216,14 @@ describe("main conversation first-screen cache", () => {
     expect(shown.items[0].id).toMatch(/^ask-/);
     expect(shown.hasMore).toBe(true);
     const first = shown.items[0].seq;
-    act(() => { void shown.loadEarlier(); });
-    expect(calls[0].path).toContain(`before_seq=${first}`);
-    await answer({ history: "v1", items: rows.filter((row) => row.seq < first), has_more: false });
+    loadingEarlierStates = [];
+    for (let guard = 0; shown.hasMore && guard < 8; guard++) {
+      act(() => { void shown.loadEarlier(); });
+    }
+    // Older turns come back from the in-memory continuous window synchronously, with no request or spinner.
+    expect(calls).toHaveLength(0);
+    expect(loadingEarlierStates.every((loading) => loading === false)).toBe(true);
+    expect(shown.items[0]?.seq).toBeLessThan(first);
     expect(ids()).toEqual([...rows.map((row) => row.id), "next"]);
   });
 
@@ -1933,6 +1944,54 @@ describe("Batch 2 cached continuation and reconcile fencing", () => {
     await answer({ history: "v1", items: [item("fresh-1", 1, "Fresh", "user")], to_seq: 1, has_more: false });
     await settle();
     expect(ids()).toEqual(["fresh-1"]);
+  });
+
+  it("keeps the previous frame visible when a cached reconcile reports a history rotation", async () => {
+    const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
+    const originalRun = runner.run;
+    vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) => {
+      if (op === 6) return Promise.resolve({ status: "authoritative", reason: "history" });
+      return originalRun(op, ...args);
+    });
+
+    seedComplete();
+    render();
+    expect(calls[0].path).toContain("after_seq=11");
+    await answer({ history: "v1", items: [item("late-12", 12)], to_seq: 12 });
+    await settle();
+
+    // The previous frame stays visible in replacing state until the replacement page commits.
+    expect(ids()).toEqual(["question", "answer"]);
+    expect(shown.replacing).toBe(true);
+    expect(calls[0].path).toContain("turns=2");
+
+    await answer({ history: "v2", items: [item("fresh-1", 1, "Fresh", "user")], to_seq: 1, has_more: false });
+    await settle();
+    expect(ids()).toEqual(["fresh-1"]);
+    expect(shown.replacing).toBe(false);
+  });
+
+  it("hides the stale frame immediately when a cached reconcile reports a clear boundary", async () => {
+    const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
+    const originalRun = runner.run;
+    vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) => {
+      if (op === 6) return Promise.resolve({ status: "authoritative", reason: "clear" });
+      return originalRun(op, ...args);
+    });
+
+    seedComplete();
+    render();
+    expect(calls[0].path).toContain("after_seq=11");
+    await answer({ history: "v1", items: [item("late-12", 12)], to_seq: 12 });
+    await settle();
+
+    expect(ids()).toEqual([]);
+    expect(shown.replacing).toBe(false);
+    expect(calls[0].path).toContain("turns=2");
+
+    await answer({ history: "v2", items: [item("after-clear-1", 1)], to_seq: 1, has_more: false, clear_floor_seq: 20 });
+    await settle();
+    expect(ids()).toEqual(["after-clear-1"]);
   });
 
   it("falls back to the authoritative page when the lazy reconcile chunk fails to load and never commits an empty delta", async () => {

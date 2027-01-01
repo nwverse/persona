@@ -110,6 +110,20 @@ const quietBackgroundItems: Item[] = [
   },
 ];
 
+// One folded supervision round: the newest auto-fresh segment paints a single compact row while older pages remain.
+const foldedSupervisionItems: Item[] = [
+  {
+    id: "sup-u#0", seq: 100, ts: "2026-12-07T08:00:00Z", role: "user", kind: "text",
+    text: "Check background tasks", source: { kind: "supervision" },
+    injected: { kind: "system", state: "supervise", line: "Supervision" },
+  },
+  { id: "sup-th#0", seq: 101, ts: "2026-12-07T08:00:01Z", role: "assistant", kind: "thinking", text: "Checking." },
+  {
+    id: "fold:sup#0", seq: 100, ts: "2026-12-07T08:00:02Z", role: "assistant", kind: "fold",
+    fold: { items: 1, tools: 0, thoughts: 1, through_seq: 101, supervision_user: true },
+  },
+];
+
 const flush = async (rounds = 6) => {
   for (let i = 0; i < rounds; i++) {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
@@ -190,28 +204,51 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     expect(host.querySelector("[data-testid='quiet-background-hint']")).toBeNull();
   });
 
-  it("keeps the rewrite cascade guard for visible rows, but an upward wheel on a non-scrollable view pages directly", async () => {
+  it("auto-fills an under-filled rewrite even when one visible row paints", async () => {
     const loadEarlier = vi.fn(() => Promise.resolve(undefined));
     Object.assign(transcript, { loadEarlier });
     renderChat();
     await flush();
     expect(loadEarlier).not.toHaveBeenCalled();
 
-    // Rewrite to a short page that still paints the owner exchange: the cascade guard must stay locked.
+    // The rewrite paints a visible row but leaves the viewport under-filled with older history remaining.
     size = { scrollHeight: 350, clientHeight: 800 };
     top = 0;
     Object.assign(transcript, { items: visibleItems, history: "h2", replaceEpoch: 1 });
     renderChat();
     await flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("auto-fills a rewrite whose only visible surface is one folded supervision row", async () => {
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    Object.assign(transcript, { loadEarlier });
+    renderChat();
+    await flush();
     expect(loadEarlier).not.toHaveBeenCalled();
 
-    // An explicit upward wheel over the non-scrollable pane (the browser sends no scroll event) releases the guard
-    // and pages the previous history through the gesture path.
-    act(() => {
-      scroller().dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }));
-    });
-    await flush(2);
+    // One folded supervision row is visible but tiny; older pages remain and must fill the viewport automatically.
+    size = { scrollHeight: 36, clientHeight: 800 };
+    top = 0;
+    Object.assign(transcript, { items: foldedSupervisionItems, history: "h2", replaceEpoch: 1 });
+    renderChat();
+    await flush();
     expect(loadEarlier).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the rewrite cascade guard when the replacement already fills the viewport with safe headroom", async () => {
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    Object.assign(transcript, { loadEarlier });
+    renderChat();
+    await flush();
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    size = { scrollHeight: 2000, clientHeight: 800 };
+    top = 1200;
+    Object.assign(transcript, { items: visibleItems, history: "h2", replaceEpoch: 1 });
+    renderChat();
+    await flush();
+    expect(loadEarlier).not.toHaveBeenCalled();
   });
 
   it("pages on PageUp when the rewritten view cannot scroll", async () => {
@@ -225,7 +262,8 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     Object.assign(transcript, { items: visibleItems, history: "h2", replaceEpoch: 1 });
     renderChat();
     await flush();
-    expect(loadEarlier).not.toHaveBeenCalled();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    loadEarlier.mockClear();
 
     act(() => {
       scroller().dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp", bubbles: true, cancelable: true }));
@@ -300,10 +338,10 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     await flush(2);
     expect(scroller().textContent).toContain(queuedText);
 
-    // The rewrite lands on a page of only hidden background rounds. The temporary visible outbox bubble is the sole
-    // rendered surface, so the rewrite guard locks and no cascade paging happens.
-    size = { scrollHeight: 300, clientHeight: 800 };
-    top = 0;
+    // The rewrite lands on a filled page whose temporary visible outbox bubble is the sole rendered surface, so the
+    // rewrite guard locks and no cascade paging happens.
+    size = { scrollHeight: 1100, clientHeight: 800 };
+    top = 300;
     Object.assign(transcript, { items: quietBackgroundItems, history: "h2", replaceEpoch: 1 });
     renderChat();
     await flush();
@@ -336,15 +374,15 @@ describe("ChatView blank main timeline after a background-only history rewrite (
     await flush(2);
     expect(scroller().textContent).toContain(queuedText);
 
-    size = { scrollHeight: 300, clientHeight: 800 };
-    top = 0;
+    size = { scrollHeight: 1100, clientHeight: 800 };
+    top = 300;
     Object.assign(transcript, { items: quietBackgroundItems, history: "h2", replaceEpoch: 1 });
     renderChat();
     await flush();
     expect(loadEarlier).not.toHaveBeenCalled();
     expect(scroller().textContent).toContain(queuedText);
 
-    // A light tap on the short pane is a touchstart without any move. The reader-move listener releases the
+    // A light tap on the pane is a touchstart without any move. The reader-move listener releases the
     // suppress lock, but it must not disarm the rewrite-origin marker: clearing it here used to make the zero-surface
     // recovery bail after the bubble vanished, leaving the pane blank with zero paging (#25188).
     act(() => {
@@ -389,8 +427,8 @@ describe("ChatView short-page reader gestures are filtered by target and fold (#
   const touchEvent = (type: string, clientY: number) =>
     new TouchEvent(type, { touches: [{ clientY } as Touch], bubbles: true, cancelable: true });
 
-  // Renders the protected short page: a rewrite that still paints the owner exchange keeps suppressAutoEarlier locked
-  // until the gesture listener clears it. Geometry makes the scroller fit the viewport (no scroll range).
+  // Renders the protected short page: an under-filled rewrite auto-fills once, then each test observes only its own
+  // reader gesture. Geometry makes the scroller fit the viewport (no scroll range).
   const renderProtectedShortPage = async (loadEarlier: ReturnType<typeof vi.fn>) => {
     Object.assign(transcript, { loadEarlier });
     renderChat();
@@ -400,7 +438,8 @@ describe("ChatView short-page reader gestures are filtered by target and fold (#
     Object.assign(transcript, { items: visibleItems, history: "h2", replaceEpoch: 1 });
     renderChat();
     await flush();
-    expect(loadEarlier).not.toHaveBeenCalled();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    loadEarlier.mockClear();
   };
 
   const appendEditable = (kind: "textarea" | "input" | "contenteditable"): HTMLElement => {
@@ -579,8 +618,8 @@ describe("ChatView split-pane keyboard ownership (#25188)", () => {
   const paneScroller = (id: string) => paneCard(id).querySelector<HTMLElement>("[data-chat-scroll]")!;
   const paneButton = (testid: string) => host.querySelector<HTMLButtonElement>(`[data-testid="${testid}"]`)!;
 
-  // Mounts two short rewritten pages that each still paint the owner exchange, so each rewrite arms its guard and
-  // neither auto-pages. The global geometry mock makes every scroller fit the viewport (no scroll range).
+  // Mounts two short rewritten pages that each still paint the owner exchange. Each under-filled rewrite auto-fills
+  // once; the test then observes only the reader gesture. The geometry mock makes every scroller fit the viewport.
   const renderSplitShortPages = async (loadA: ReturnType<typeof vi.fn>, loadB: ReturnType<typeof vi.fn>) => {
     Object.assign(transcript, { loadEarlier: loadA });
     Object.assign(transcriptSplitB, {
@@ -610,8 +649,10 @@ describe("ChatView split-pane keyboard ownership (#25188)", () => {
     act(() => root.render(<SplitHarness />));
     await flush();
 
-    expect(loadA).not.toHaveBeenCalled();
-    expect(loadB).not.toHaveBeenCalled();
+    expect(loadA).toHaveBeenCalledTimes(1);
+    expect(loadB).toHaveBeenCalledTimes(1);
+    loadA.mockClear();
+    loadB.mockClear();
     expect(paneScroller(PANE_A)).not.toBeNull();
     expect(paneScroller(PANE_B)).not.toBeNull();
   };
