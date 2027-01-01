@@ -671,7 +671,6 @@ func (n *Node) AssistantExited(p *nodeassistant.Process, waitErr error) {
 	id, _ := nodeassistant.ExitSnapshot(p) // "": its start says itself that it failed
 	owner, wasSpare, recovery := n.detachReaped(p)
 	p.CleanUp()
-	n.seat().Forget(p, false) // kept by a handover while its group was being swept
 	if wasSpare || id == "" {
 		return
 	}

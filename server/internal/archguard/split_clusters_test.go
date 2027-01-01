@@ -363,6 +363,15 @@ var movedClusters = []struct {
 		"SupervisedJobsByProbe", "SupervisorJobs", "SupervisedJob", "SupervisedJobByDedupKey",
 		"DueSupervisedJobs", "SupervisedJobsWritable", "SaveSupervisedJob", "WakeSupervisedJobs",
 	}},
+	// Quick-capture persistence (#34788, #52623): extracted out of internal/db onto db.Executor / db.NewExecutor(d)
+	// directly implementing captureswire.Store, removing internal/captureswire and db.CapturesWireStore from internal/db.
+	{"db", "assistant/captures/capturestore", []string{"captures.go", "captures_wire.go"}, []string{
+		"Capture", "CaptureFilter", "CapturesWireStore", "NewCapturesWireStore",
+		"captureColumns", "scanCapture", "nullJSON",
+		"toWireCapture", "fromWireCapture", "toDBCaptureFilter", "toWireCaptureFilter",
+		"toDBStatuses", "toWireStatuses",
+		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

@@ -243,6 +243,75 @@ type ApprovalMessagePreview struct {
 	OriginalRunes    int                       `json:"original_runes,omitempty"`
 }
 
+// OutboundReviewState classifies what an outward approval card authorizes and whether its content is complete
+// enough to be reviewed without a canonical message preview. It is a closed set: an unrecognized non-empty wire
+// value decodes to OutboundReviewStateUnknown, and every non-message state stays fail-closed.
+type OutboundReviewState string
+
+const (
+	// OutboundReviewStateMessage is an outward message whose body must come from the canonical preview.
+	OutboundReviewStateMessage OutboundReviewState = "message"
+	// OutboundReviewStateExternalOperationComplete is a complete non-message operation whose untruncated summary
+	// describes the whole operation.
+	OutboundReviewStateExternalOperationComplete OutboundReviewState = "external_operation_complete"
+	// OutboundReviewStateExternalOperationIncomplete is a non-message operation whose summary omits or truncates
+	// approval-critical details.
+	OutboundReviewStateExternalOperationIncomplete OutboundReviewState = "external_operation_incomplete"
+	// OutboundReviewStateOpaqueAgentProxy wraps an opaque agent or proxy whose effects cannot be summarized;
+	// it stays fail-closed and is never exempt from the review floor.
+	OutboundReviewStateOpaqueAgentProxy OutboundReviewState = "opaque_agent_proxy"
+	// OutboundReviewStateUnknown is an absent or unrecognized declaration; it always fails closed.
+	OutboundReviewStateUnknown OutboundReviewState = "unknown"
+)
+
+// OutboundReviewStates are the closed set's values, in order.
+var OutboundReviewStates = []OutboundReviewState{
+	OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete,
+	OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown,
+}
+
+// Valid reports whether s is one of the five closed wire values.
+func (s OutboundReviewState) Valid() bool {
+	switch s {
+	case OutboundReviewStateMessage, OutboundReviewStateExternalOperationComplete,
+		OutboundReviewStateExternalOperationIncomplete, OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown:
+		return true
+	}
+	return false
+}
+
+// ParseOutboundReviewState maps a wire string to its closed value: known values stay as they are, empty stays
+// empty (an absent declaration), and any other non-empty value becomes OutboundReviewStateUnknown rather than
+// being treated as a real state or silently dropped.
+func ParseOutboundReviewState(raw string) OutboundReviewState {
+	s := OutboundReviewState(raw)
+	if s == "" || s.Valid() {
+		return s
+	}
+	return OutboundReviewStateUnknown
+}
+
+// UnmarshalJSON decodes a closed OutboundReviewState. An explicit null or any unrecognized non-empty value
+// decodes to OutboundReviewStateUnknown; an absent field keeps the zero empty value.
+func (s *OutboundReviewState) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*s = OutboundReviewStateUnknown
+		return nil
+	}
+	var raw string
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	*s = ParseOutboundReviewState(raw)
+	return nil
+}
+
+// MarshalJSON writes the closed value as its JSON string, normalizing an unrecognized non-empty value to unknown.
+func (s OutboundReviewState) MarshalJSON() ([]byte, error) {
+	return json.Marshal(string(ParseOutboundReviewState(string(s))))
+}
+
 // OutwardMessageChannel reports whether channel names one of the eight outward preview channels.
 func OutwardMessageChannel(channel string) bool {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
@@ -311,10 +380,52 @@ func MessagePreviewMentionsEveryone(p *ApprovalMessagePreview) bool {
 	return false
 }
 
-// EnforceMessagePreviewReviewFloor marks an outward card for full review when its canonical preview is
-// missing, truncated or empty and the card carries no editable text. It is the additive U1-V3 fail-closed floor.
+// NormalizeOutboundReviewState resolves and validates the trusted outbound review state on ix in priority order:
+// an outward gated command, one of the eight outward message channels or a canonical message preview is always message; a
+// declared external_operation_complete with a blank summary downgrades to external_operation_incomplete; any
+// unrecognized non-empty declaration becomes unknown. A card that declares no state keeps it empty so the baseline
+// message floor still applies. It never trusts tool-name heuristics for non-message cards.
+func (ix *Interaction) NormalizeOutboundReviewState() {
+	if ix == nil {
+		return
+	}
+	if (ix.GatedCommand != nil && ix.OutwardWrite) || OutwardMessageChannel(ix.ToolName) || ix.MessagePreview != nil {
+		ix.OutboundReviewState = OutboundReviewStateMessage
+		return
+	}
+	switch ix.OutboundReviewState {
+	case OutboundReviewStateMessage, OutboundReviewStateExternalOperationIncomplete,
+		OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown:
+		return
+	case OutboundReviewStateExternalOperationComplete:
+		if strings.TrimSpace(ix.Summary) == "" {
+			ix.OutboundReviewState = OutboundReviewStateExternalOperationIncomplete
+		}
+	case "":
+		// An absent declaration stays empty for the baseline message floor (editable text may satisfy it);
+		// connector and extension declarations resolve a missing state to unknown before reaching here.
+	default:
+		ix.OutboundReviewState = OutboundReviewStateUnknown
+	}
+}
+
+// EnforceMessagePreviewReviewFloor marks an outward card for full review. Every non-message outbound review
+// state (external_operation_complete, external_operation_incomplete, opaque_agent_proxy and unknown) and a
+// message state whose canonical preview is missing, truncated or empty without editable text all require
+// review; only a message card with a complete canonical preview stays out of review. It is the additive U1-V3
+// fail-closed floor.
 func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
-	if ix == nil || !ix.IsOutwardCard() {
+	if ix == nil {
+		return
+	}
+	ix.NormalizeOutboundReviewState()
+	switch ix.OutboundReviewState {
+	case OutboundReviewStateExternalOperationComplete, OutboundReviewStateExternalOperationIncomplete,
+		OutboundReviewStateOpaqueAgentProxy, OutboundReviewStateUnknown:
+		ix.RequiresReview = true
+		return
+	}
+	if ix.OutboundReviewState != OutboundReviewStateMessage && !ix.IsOutwardCard() {
 		return
 	}
 	p := ix.MessagePreview
@@ -561,6 +672,11 @@ type Interaction struct {
 	// the owner (node/larkgate.go). Runtimes cannot declare it (node/runtimes_events.go clears it), and the
 	// manager honors it only on permission cards.
 	OutwardWrite bool `json:"outward_write,omitempty"`
+	// OutboundReviewState is the server-authenticated outward review state classification: message,
+	// external_operation_complete, external_operation_incomplete, opaque_agent_proxy or unknown. Untrusted
+	// runtimes, nodes and extensions cannot set it directly; only the trusted hub card builders resolve it.
+	// Unknown or absent declarations fail closed.
+	OutboundReviewState OutboundReviewState `json:"outbound_review_state,omitempty"`
 	// DecisionClass identifies which of the owner's six decision classes this trusted server-produced card
 	// belongs to. Runtimes and nodes cannot declare it (node/runtimes_events.go and assistant/fleet_ix.go clear it).
 	DecisionClass DecisionClass `json:"decision_class,omitempty"`

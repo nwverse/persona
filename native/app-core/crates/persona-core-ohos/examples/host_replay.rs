@@ -5,7 +5,7 @@
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! link classification, permission titles, model names, file kinds, tool names, Needs You, answer/display, stream chunks, task
+//! link classification, permission titles, reply language, model names, file kinds, tool names, Needs You, answer/display, stream chunks, task
 //! indexes and turns. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
@@ -33,6 +33,7 @@
 //! | 12 | projection | UTF-8 JSON `{kind, input}` | the projection's complete result JSON |
 //! | 13 | sync | handle `i64`, `SyncCommand` bytes | the matching `SyncReply` bytes |
 //! | 14 | drain launch | handle `i64`, scope as UTF-8 | the scope's `LaunchPatch` bytes |
+//! | 15 | look colors | straight sRGB RGBA8 bytes | the primary seed as a JSON string |
 //!
 //! Wire types for `reencode`: 1 `Action`, 2 `ChatEvent`, 3 `ChatPatch`, 4 `ChatSnapshot`, 5 `Config`, 6 `Effect`,
 //! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`, 11–25 the sync types listed in `reencode`, 26 `CoreConfig`,
@@ -108,6 +109,7 @@ const STATE: u8 = 11;
 const PROJECTION: u8 = 12;
 const SYNC: u8 = 13;
 const DRAIN_LAUNCH: u8 = 14;
+const LOOK_COLORS: u8 = 15;
 
 const OK: u8 = 1;
 const ERROR: u8 = 2;
@@ -432,6 +434,9 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
     let kind = kind.as_str();
     match kind {
+        "reply_language" => {
+            return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
+        }
         "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
         "model_names" => return persona_core::model_names::project_json(frame.input.get()).map_err(str::to_owned),
         "file_kinds" => return persona_core::file_kinds::project_json(frame.input.get()).map_err(str::to_owned),
@@ -1202,6 +1207,13 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
             PROJECTION => {
                 let result = catch_unwind(AssertUnwindSafe(|| projection_json(fields("projection").rest())))
                     .unwrap_or_else(|_| Err("projection: projection panicked".to_owned()));
+                write_result(output, result.map(String::into_bytes))?;
+            }
+            LOOK_COLORS => {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    persona_core::look_colors::project_json(fields("look colors").rest())
+                }))
+                .unwrap_or(Err("look_colors: projection panicked"));
                 write_result(output, result.map(String::into_bytes))?;
             }
             other => return Err(format!("unknown command {other}")),

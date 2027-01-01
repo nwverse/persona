@@ -165,10 +165,12 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			if p.ApprovalProtocol == "" {
 				grant = nil
 			}
-			return DescribeResult{Action: act, Summary: summary, Preview: act.Preview, AutoConfirm: grant}, err
+			return DescribeResult{Action: act, Summary: summary, Preview: act.Preview, AutoConfirm: grant,
+				OutboundReviewState: act.OutboundReviewState}, err
 		}
 		act, summary, err := a.Describe(p.context(ctx), p.Name, p.Args)
-		return DescribeResult{Action: act, Summary: summary, Preview: act.Preview}, err
+		return DescribeResult{Action: act, Summary: summary, Preview: act.Preview,
+			OutboundReviewState: act.OutboundReviewState}, err
 	case MThread:
 		th, ok := connector.As[connector.Threads](c)
 		if !ok {
