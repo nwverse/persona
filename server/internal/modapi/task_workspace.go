@@ -20,6 +20,10 @@ const TaskWorkspacePath = assistantwire.TaskWorkspacePath
 type WorkspaceTenureID string
 
 type WorkspaceDirectionID = wireids.ConversationID
+
+// WorkspaceDirectionKey is the id a direction keeps when another conversation takes it over. It is a type of its own so
+// that no conversation's id is stored or compared in its place; empty is no direction.
+type WorkspaceDirectionKey string
 type WorkspaceRepositoryID = assistantwire.TodoRepositoryID
 
 // WorkspaceBoardQuery selects the matching tasks and the board's child presentation.
@@ -203,6 +207,9 @@ type WorkspaceDirection struct {
 	// TenureID is manager-scoped and changes when the same conversation returns to office.
 	// Empty means there is no authoritative seat. It is never accepted from client JSON.
 	TenureID WorkspaceTenureID `json:"-"`
+	// Key is the id the direction keeps when another conversation takes it over: what a module stores by, never ID. It is
+	// not sent to anyone.
+	Key WorkspaceDirectionKey `json:"-"`
 	// Lead is the conversation in the seat, the only one that may act for the direction; empty for an external one,
 	// whose seat SessionID holds. It is not ID, which names the direction.
 	Lead      wireids.ConversationID `json:"-"`

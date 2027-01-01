@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"pgregory.net/rapid"
 )
 
@@ -34,13 +36,16 @@ func seatDB(t *testing.T) seatStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	empty := func() {
-		if err := st.TruncateForTest(context.Background()); err != nil {
-			t.Error(err)
-		}
+	if err := st.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	empty()
-	t.Cleanup(func() { empty(); st.Close() })
+	t.Cleanup(func() {
+		defer st.Close()
+		if again, err := db.Open(context.Background(), url, db.ManagerSet); err == nil { // a test may close its own
+			defer again.Close()
+			_ = again.TruncateForTest(context.Background())
+		}
+	})
 	return seatStore{t, st}
 }
 
@@ -146,12 +151,10 @@ func TestDirectionKeepsItsIDAcrossLeads(t *testing.T) {
 	s.handOver("y", "w", "o")
 	s.reaches("and passes it on: y goes back to what it led last", "w:o>w", "o:o>w", "y:x>y")
 
-	missing := errors.New("missing")
-	for id, want := range map[string]string{"y": "y", "x": "x", "o": "w", "nobody": ""} {
-		got, err := FindDirection(t.Context(), Open(s.DB, "main-1", "", nil), []string{"w", "x", "y", "z"}, func(s string) string { return s }, id, missing)
-		if got != want || errors.Is(err, missing) != (want == "") {
-			t.Errorf("find %s: %q %v, want %q", id, got, err, want)
-		}
+	list, _, err := Identify(t.Context(), Open(s.DB, "main-1", "", nil), func(context.Context) ([]string, error) { return []string{"w", "x", "y", "z"}, nil }, func(s string) string { return s },
+		func(lead string, key modapi.WorkspaceDirectionKey) string { return lead + "=" + string(key) })
+	if want := []string{"w=o", "x=" + own, "y=x", "z=z"}; err != nil || !slices.Equal(list, want) {
+		t.Errorf("identified %v (%v), want %v", list, err, want)
 	}
 }
 
@@ -223,21 +226,16 @@ func TestIdentitiesRefuseABrokenSuccession(t *testing.T) {
 			t.Errorf("a takeover without its seats is stored: %v", err)
 		}
 	}
-	missing := errors.New("missing")
 	unreadable := func(when string, ctx context.Context) {
 		t.Helper()
 		d := Open(s.DB, "main-1", "", nil)
 		if ids, err := d.Identities(ctx, []string{"o", "y"}); err == nil || ids.Of("y") != direction("") {
 			t.Errorf("%s: y leads %v (%v)", when, ids.Of("y"), err)
 		}
-		found, err := FindDirection(ctx, d, []string{"o", "y"}, func(s string) string { return s }, "y", missing)
-		if found != "" || err == nil || errors.Is(err, missing) {
-			t.Errorf("%s: found %q, %v", when, found, err)
-		}
 	}
-	gone, cancel := context.WithCancel(t.Context())
-	cancel()
-	unreadable("the read fails", gone)
+	if _, ok := Open(s.DB, "main-1", "", nil).ActiveSupervisor(t.Context(), "y"); !ok {
+		t.Error("no seat to read")
+	}
 	if err := exec(`UPDATE assistant_direction_successions SET direction_id='o'`); err != nil {
 		t.Fatal(err)
 	}
@@ -250,6 +248,8 @@ func TestIdentitiesRefuseABrokenSuccession(t *testing.T) {
 		t.Fatal(err)
 	}
 	unreadable("the seat taken over is no direction's", t.Context())
+	s.Close()
+	unreadable("the read fails", t.Context())
 }
 
 // Without seats every direction is its conversation's.
