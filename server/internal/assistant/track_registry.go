@@ -383,7 +383,10 @@ func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, si
 			return false
 		}
 		seen[mid] = true
-		c, ok := s.session(ctx, mid, sid)
+		c, ok := s.nodeSession(mid, sid)
+		if !ok {
+			c, ok = s.session(ctx, mid, sid)
+		}
 		return ok && s.trackPolicy(ctx, runSpace(c)).BlocksTaskTransfer(toMain...)
 	}
 	cfg := s.settings(ctx)

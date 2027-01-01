@@ -269,6 +269,28 @@ func TestInheritFullAccessOverBareWorkspace(t *testing.T) {
 	}
 }
 
+func TestCallerBlocksFullAccessInheritance(t *testing.T) {
+	if CallerBlocksFullAccessInheritance(false, false, false, false, false) {
+		t.Fatal("clean caller must not block full-access inheritance")
+	}
+	for _, tc := range []struct {
+		name                                     string
+		guest, waking, external, meeting, failed bool
+	}{
+		{name: "guest", guest: true},
+		{name: "external watch wake", waking: true},
+		{name: "external origin", external: true},
+		{name: "active meeting turn", meeting: true},
+		{name: "trust lookup failed", failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !CallerBlocksFullAccessInheritance(tc.guest, tc.waking, tc.external, tc.meeting, tc.failed) {
+				t.Fatalf("CallerBlocksFullAccessInheritance(%s) = false, want true", tc.name)
+			}
+		})
+	}
+}
+
 func TestTodoHasReadonlyHistory(t *testing.T) {
 	errNotInPlan := errors.New("not in plan")
 	errStore := errors.New("store read error")

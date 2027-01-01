@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -111,8 +112,7 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string,
 		if _, err := st.Setting(ctx, settingsKey, &live); err != nil {
 			return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithTrustVerificationError(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
 		}
-		eff = s.effective(ctx, live)
-		policy = eff.Permissions.Policy()
+		eff, policy = s.effective(ctx, live), s.effective(ctx, live).Permissions.Policy()
 	}
 	if machine == "" || session == "" {
 		return autonomy.EvaluateCaller(autonomy.NewCallerContext(policy, machine, session).WithUnauthenticated(true).WithContentProvenance(autonomy.CallerProvenance(autonomy.ContentTaintFromContext(ctx), autonomy.IsExternalDataTurnContext(ctx), false, false, false)))
@@ -121,13 +121,11 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string,
 	allowChannel := len(ownerChannel) > 0 && ownerChannel[0]
 	cc := autonomy.NewCallerContext(policy, canon, session).WithWebBundleReview(extwire.IsWebBundleReviewSession(session))
 	restrictions := s.callerRestrictions(ctx, canon, session, allowChannel)
-	isMain := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine())
-	isLeader := s.runtimeLeadEligible(ctx, session)
+	isMain, isLeader, isBg := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine()), s.runtimeLeadEligible(ctx, session), s.isBackgroundCallerOn(ctx, canon, session)
 	if isLeader {
 		lead := s.directionMachine(ctx, eff, session)
 		isLeader = lead == "" || s.sameMachine(canon, lead)
 	}
-	isBg := s.isBackgroundCallerOn(ctx, canon, session)
 	supervised, sched, owner, trustErr, originErr := false, false, false, false, false
 	if !isMain && !isLeader && !isBg {
 		if supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session); !supervised && !trustErr {
@@ -141,7 +139,11 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string,
 }
 
 type callerRestrictions struct {
-	guest, waking, external, tainted, failed bool
+	guest, waking, external, meeting, tainted, failed bool
+}
+
+func (r callerRestrictions) blocksFullAccessInheritance() bool {
+	return dispatchcap.CallerBlocksFullAccessInheritance(r.guest, r.waking, r.external, r.meeting, r.failed)
 }
 
 func (s *Service) callerRestrictions(ctx context.Context, canon, session string, ownerChannel ...bool) callerRestrictions {
@@ -160,11 +162,9 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string,
 			outward = false
 		}
 	}
-	extOrigin := meetingRefused || outward || s.inboxAccess().IsModelCall(ctx, canon, session, "") || s.isInboxAgent(session) || inboxAgent ||
-		s.isInboxOrigin(ctx, canon, session, true) || s.isAsideModelCall(ctx, canon, session, "") || s.isPageRoutineConversation(ctx, canon, session)
-	extDataTurn := meetingRunning || s.meetingHooks().TurnNow(canon, session) || s.meetingHooks().JustMeNow(canon, session) ||
-		autonomy.IsExternalDataTurnContext(ctx) || s.autonomyEngine().HasExternalDataTurn(canon, session, time.Now())
-	return callerRestrictions{guest: isGuest, waking: waking, external: extOrigin, tainted: extDataTurn, failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
+	extOrigin := meetingRefused || outward || s.inboxAccess().IsModelCall(ctx, canon, session, "") || s.isInboxAgent(session) || inboxAgent || s.isInboxOrigin(ctx, canon, session, true) || s.isAsideModelCall(ctx, canon, session, "") || s.isPageRoutineConversation(ctx, canon, session)
+	meetingTurn := meetingRunning || s.meetingHooks().TurnNow(canon, session) || s.meetingHooks().JustMeNow(canon, session)
+	return callerRestrictions{guest: isGuest, waking: waking, external: extOrigin, meeting: meetingTurn, tainted: meetingTurn || autonomy.IsExternalDataTurnContext(ctx) || s.autonomyEngine().HasExternalDataTurn(canon, session, time.Now()), failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
 }
 
 func (s *Service) ownerTurnCaller(ctx context.Context, machine, session string) bool {
@@ -190,10 +190,7 @@ func (s *Service) autonomyOriginRole(ctx context.Context, machine, session strin
 }
 
 func (s *Service) isTrustedSupervisorID(ctx context.Context, eff Settings, sid string) bool {
-	if sid == "" || sid == conversationhistory.OriginInbox || s.isRoom(sid) {
-		return false
-	}
-	return sid == eff.Main || sid == eff.BackgroundSupervisor || s.runtimeLeadEligible(ctx, sid) || s.trustedOrdinaryOwnerSupervisor(ctx, eff, sid)
+	return sid != "" && sid != conversationhistory.OriginInbox && !s.isRoom(sid) && (sid == eff.Main || sid == eff.BackgroundSupervisor || s.runtimeLeadEligible(ctx, sid) || s.trustedOrdinaryOwnerSupervisor(ctx, eff, sid))
 }
 func (s *Service) trustedOrdinaryOwnerSupervisor(ctx context.Context, eff Settings, sid string) bool {
 	if !s.ordinarySideEligible(ctx, sid) {
