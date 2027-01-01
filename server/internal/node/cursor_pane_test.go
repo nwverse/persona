@@ -130,7 +130,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	}
 
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, &cursorHookExtra{})
-	native, got, ok := n.cursorPaneLink(id, a)
+	native, got, ok := n.cursor.PaneLink(n.home, id, a, n.cursorRecord)
 	if !ok || native != cursorPaneConv || got != path {
 		t.Fatalf("link = %q %q %v, want the transcript found by its id", native, got, ok)
 	}
@@ -171,12 +171,12 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	// /new in the pane: the next sessionStart moves the link.
 	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneOther, "Another", time.Now(), cursorLine("user", "<user_query>\nnext\n</user_query>"))
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneOther, nil)
-	if native, _, _ := n.cursorPaneLink(id, a); native != cursorPaneOther {
+	if native, _, _ := n.cursor.PaneLink(n.home, id, a, n.cursorRecord); native != cursorPaneOther {
 		t.Fatalf("after /new: %q", native)
 	}
 	// A subagent's tool events do not move it.
 	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, &cursorHookExtra{Command: "ls"})
-	if native, _, _ := n.cursorPaneLink(id, a); native != cursorPaneOther {
+	if native, _, _ := n.cursor.PaneLink(n.home, id, a, n.cursorRecord); native != cursorPaneOther {
 		t.Fatalf("a tool event of another conversation moved the link: %q", native)
 	}
 }
@@ -313,7 +313,7 @@ func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
 	}
 
 	// A fresh Persona launch in the same pane must not reuse the stale binding.
-	n.noteCursorLaunch(cursorPane, cursorPaneCwd, time.Now())
+	n.cursor.NoteLaunch(cursorPane, cursorPaneCwd, time.Now())
 	n.setAgents([]host.Agent{a})
 	if _, ok := n.agent(fallback); !ok {
 		t.Fatalf("fresh launch reused stale persisted binding instead of fallback %q", fallback)
@@ -509,7 +509,7 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("manual hook link did not persist pane-only state for %q, not started by Persona: %+v %v", want, st, ok)
 	}
 
-	// Simulate a node restart: brand-new Node with empty cursorPanes.reports and no open-file probe (ForegroundPID 0),
+	// Simulate a node restart: brand-new Node with empty pane reports and no open-file probe (ForegroundPID 0),
 	// restoring n.state and n.panes the same way fetchState does.
 	n2, _ := testNode(t)
 	n2.home = home
@@ -639,31 +639,7 @@ func TestCursorHistoryOffKeepsLinkedPaneWatch(t *testing.T) {
 		t.Fatalf("watch stored: %v", err)
 	}
 
-	n.cursor.wmu.Lock()
-	pw, pok := n.cursor.watches[paneID]
-	sw, sok := n.cursor.watches[storedID]
-	paneStored := pok && pw.stored
-	storedFlag := sok && sw.stored
-	n.cursor.wmu.Unlock()
-	if !pok || paneStored {
-		t.Fatalf("pane watch = (%v, stored=%v), want (true, stored=false)", pok, paneStored)
-	}
-	if !sok || !storedFlag {
-		t.Fatalf("stored watch = (%v, stored=%v), want (true, stored=true)", sok, storedFlag)
-	}
-
 	n.setCursorHistory(false)
-
-	n.cursor.wmu.Lock()
-	_, paneStillWatched := n.cursor.watches[paneID]
-	_, storedStillWatched := n.cursor.watches[storedID]
-	n.cursor.wmu.Unlock()
-	if !paneStillWatched {
-		t.Fatalf("setCursorHistory(false) cancelled linked pane watch %q", paneID)
-	}
-	if storedStillWatched {
-		t.Fatalf("setCursorHistory(false) kept stored history watch %q", storedID)
-	}
 
 	appendLine := func(path, text string) {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)

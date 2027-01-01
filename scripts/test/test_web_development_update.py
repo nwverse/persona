@@ -210,14 +210,40 @@ if program == 'npm' and args == ['run', 'build:development'] and pathlib.Path.cw
     pathlib.Path('dist').mkdir(); pathlib.Path('dist/index.html').write_text('fixture web')
 if program == 'node':
     if any(arg.endswith('typecheck.mjs') for arg in args):
+        role = 'typecheck'
+    elif any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+        role = 'vite'
+    else:
+        role = None
+    overlap_dir = os.environ.get('FIXTURE_OVERLAP_DIR')
+    directory = pathlib.Path(overlap_dir) if role and overlap_dir else None
+    started = time.monotonic() if directory is not None else None
+    if directory is not None:
+        # Rendezvous at entry: the peer only needs its marker, which is written before any work, so a serial run
+        # deadlocks here and fails instead of relying on wall-clock thresholds (#52574).
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / (role + '.ready')).write_text(str(os.getpid()), encoding='utf-8')
+        peer = 'vite' if role == 'typecheck' else 'typecheck'
+        deadline = time.monotonic() + 20
+        peer_ready = directory / (peer + '.ready')
+        while time.monotonic() < deadline and not peer_ready.exists():
+            time.sleep(0.01)
+        if not peer_ready.exists():
+            raise SystemExit(role + ' never observed ' + peer + ' running')
+    if role == 'typecheck':
         subprocess.check_call([sys.executable, '../scripts/privacy_check.py'])
         if os.environ.get('FIXTURE_TYPECHECK_SLEEP'):
             time.sleep(float(os.environ['FIXTURE_TYPECHECK_SLEEP']))
-    if any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+    if role == 'vite':
         pathlib.Path('dist').mkdir(exist_ok=True)
-        pathlib.Path('dist/index.html').write_text('fixture web')
+        pathlib.Path('dist/index.html').write_text('fixture web', encoding='utf-8')
         if os.environ.get('FIXTURE_VITE_SLEEP'):
             time.sleep(float(os.environ['FIXTURE_VITE_SLEEP']))
+    if directory is not None:
+        with open(directory / 'timings.jsonl', 'a', encoding='utf-8') as log:
+            log.write(json.dumps({'role': role, 'started': started,
+                                  'rendezvous': time.monotonic(),
+                                  'finished': time.monotonic()}) + '\\n')
     if os.environ.get('FIXTURE_NODE_SLEEP'):
         time.sleep(float(os.environ['FIXTURE_NODE_SLEEP']))
 if program == 'go' and args[0] == 'build':
@@ -503,11 +529,10 @@ if args == ['tool', 'dist', 'list']:
                 self.error = error
                 self.failed.set()
 
-        started = time.monotonic()
         with patch.object(webdev, "run_timed", side_effect=fake_run):
             webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=True)
+        # The lock-protected peak concurrency is the deterministic overlap proof; no wall-clock bound.
         self.assertGreaterEqual(max_active, 2)
-        self.assertLess(time.monotonic() - started, 0.5)
 
     def test_early_go_waits_for_web_on_low_memory(self):
         root = self.root / "pool-low-memory"
@@ -623,15 +648,29 @@ if args == ['tool', 'dist', 'list']:
         work = self.root / "web-parallel"
         work.mkdir()
         commit = self.git("rev-parse", "HEAD")
-        started = time.monotonic()
+        overlap_dir = self.root / "overlap"
         with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
                 patch.dict(os.environ, {
-                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1"}):
+                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1",
+                    "FIXTURE_OVERLAP_DIR": str(overlap_dir)}):
             webdev.build({
                 "platforms": [], "work": str(work), "candidate": {"commit": commit},
                 "version": "web-dev-fixture", "build": 202611130001, "platform": "linux-amd64",
             }, webdev.Progress("building"))
-        self.assertLess(time.monotonic() - started, 1.8)
+        # The fixture processes rendezvous through their ready markers and record monotonic intervals.
+        # Both markers and the overlapping intervals prove real concurrency without a wall-clock total.
+        records = {}
+        for line in (overlap_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            records[record["role"]] = record
+        self.assertEqual(set(records), {"typecheck", "vite"})
+        typecheck = records["typecheck"]
+        vite = records["vite"]
+        self.assertLess(max(typecheck["started"], vite["started"]),
+                        min(typecheck["finished"], vite["finished"]),
+                        "typecheck and vite ran sequentially, not concurrently")
+        self.assertTrue((overlap_dir / "typecheck.ready").is_file())
+        self.assertTrue((overlap_dir / "vite.ready").is_file())
 
     def test_process_registry_terminates_child_group(self):
         process = subprocess.Popen(

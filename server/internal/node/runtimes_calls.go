@@ -511,7 +511,7 @@ func (n *Node) hasOwnSession(id string) bool {
 	if n.TranscriptPath(id) != "" {
 		return true
 	}
-	if n.cursor.on.Load() && n.cursor.history.Handles(n.home, id) {
+	if n.cursor.HistoryEnabled() && n.cursor.Handles(n.home, id) {
 		return true
 	}
 	for _, p := range []string{n.codexPath(id), n.traexPath(id)} {
