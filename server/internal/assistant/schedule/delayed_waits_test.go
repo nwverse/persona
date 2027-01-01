@@ -102,7 +102,9 @@ func (h *deferredWakeHost) armedIDs() []string {
 func newDeferredWakeComponent(t *testing.T) (*Component, *deferredWakeHost) {
 	t.Helper()
 	h := &deferredWakeHost{store: newMemSettingsCAS()}
-	return New(h), h
+	c := New(h)
+	c.nextFanoutSlot = h.NextFanoutSlot
+	return c, h
 }
 
 func fanoutDocWaits(t *testing.T, c *Component) []DelayedWait {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -150,5 +151,44 @@ func TestSQLHandleTransactionContextEnforcesReentrantGuard(t *testing.T) {
 	})
 	if !errors.Is(err, ErrReentrantPoolAcquire) {
 		t.Fatalf("re-entrant SQLHandle.QueryRow inside TransactionContext = %v, want ErrReentrantPoolAcquire", err)
+	}
+}
+
+func TestRequireWriterLeaseTxFailClosedWithoutLease(t *testing.T) {
+	if err := RequireWriterLeaseTx(context.Background(), nil); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("RequireWriterLeaseTx(nil) = %v, want ErrWriterLeaseLost", err)
+	}
+}
+
+func TestRequireWriterLeaseTxEnforcesLiveEpoch(t *testing.T) {
+	d := open(t)
+	exec := NewExecutor(d)
+	ctx := t.Context()
+
+	// Unleased DB must fail closed inside Transaction.
+	if err := exec.Transaction(ctx, func(tx pgx.Tx) error {
+		return RequireWriterLeaseTx(ctx, tx)
+	}); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("unleased RequireWriterLeaseTx = %v, want ErrWriterLeaseLost", err)
+	}
+
+	lease, err := d.AcquireManagerWriterLease(ctx, "exec-test", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetWriterLease(lease)
+	if err := exec.Transaction(ctx, func(tx pgx.Tx) error {
+		return RequireWriterLeaseTx(ctx, tx)
+	}); err != nil {
+		t.Fatalf("active lease RequireWriterLeaseTx = %v, want nil", err)
+	}
+
+	if _, err := connectTestDB(t).TakeoverManagerWriterLease(ctx, "exec-next", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Transaction(ctx, func(tx pgx.Tx) error {
+		return RequireWriterLeaseTx(ctx, tx)
+	}); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("superseded lease RequireWriterLeaseTx = %v, want ErrWriterLeaseLost", err)
 	}
 }

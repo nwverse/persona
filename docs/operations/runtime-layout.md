@@ -76,6 +76,8 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the former extension location. |
 | `plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Transient process directories at the former extension location. |
 | `plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the former extension location. |
+| `assistant/tmp/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Temporary Agent working files and repository clones inside the built-in Assistant workspace; they can be recreated or fetched again. |
+| `assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Temporary Agent working files and repository clones inside another Manager's Assistant workspace; they can be recreated or fetched again. |
 | `health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations survive in place. |
 | `managers/*/health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations for a local Manager survive in place. |
 | `managers/*/cache/` | [Manager image and media services](../../server/internal/assistant/main.go) | No | No | Derived images and other rebuildable Manager caches. |

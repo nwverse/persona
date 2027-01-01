@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -24,11 +25,14 @@ type repoListSnapshot struct {
 	byTodo   map[string][]repository.TaskRepository
 }
 
+type bgJobStore = jobstore.Store
+
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
 type Store struct {
 	*db.DB
 	*externalsourcestore.Store
+	*bgJobStore
 
 	repoListGen atomic.Uint64
 	repoListMu  sync.RWMutex
@@ -69,7 +73,7 @@ func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []str
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database)}
 }
 
 // The database carries binding and link provenance alongside the existing wire fields.
