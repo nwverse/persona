@@ -67,6 +67,7 @@ import { HostedManagersList } from "./HostedManagersList";
 import { lazyOverlay } from "../LazyOverlay";
 import { homeUser, LinkSwitch } from "./LinkSwitch";
 import { BrowserSection } from "./BrowserSection";
+import { parseBrowserSigninsHash } from "../../lib/cookies";
 import { ComputerSection } from "./ComputerSection";
 import { DesktopSection } from "./DesktopSection";
 import { IPhoneSection } from "./IPhoneSection";
@@ -198,9 +199,17 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
     card?.focus({ preventScroll: true });
     card?.scrollIntoView?.({ behavior: scrollBehavior() });
   };
+  const signinsProfile = management ? parseBrowserSigninsHash(location.hash) : undefined;
+  const scrollToSignins = () => {
+    const card = document.getElementById("browser-signins");
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView?.({ behavior: scrollBehavior() });
+  };
   useEffect(() => {
-    if (management && m && location.hash === "#agy-accounts") scrollToAccounts();
-  }, [management, m?.id]);
+    if (!management || !m) return;
+    if (location.hash === "#agy-accounts") scrollToAccounts();
+    if (signinsProfile) scrollToSignins();
+  }, [management, m?.id, signinsProfile]);
   const [launcherError, setLauncherError] = useState("");
   const [channelHealth, setChannelHealth] = useState<LauncherHealthRecord[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
@@ -638,7 +647,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         </Suspense>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
-        {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} />}
+        {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} remoteBrowserCookies={m.remote_browser_cookies === true} initialCookieProfile={signinsProfile} />}
         {m.desktop && <DesktopSection mid={mid} desktop={m.desktop} online={online} screenModule={standaloneOn(SCREEN_PAGE)} />}
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
 

@@ -96,5 +96,6 @@
   "transport_label": "Preview mode: {transport}",
   "transport_webrtc": "Live video",
   "transport_connecting": "Connecting…",
-  "transport_cdp": "Standard view"
+  "transport_cdp": "Standard view",
+  "browser_signins": "Browser sign-ins"
 }

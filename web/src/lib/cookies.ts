@@ -29,6 +29,41 @@ export interface ParsedCookies {
   bad: number; // lines or entries that are no cookie
 }
 
+/** Which browser jar a sign-ins panel or request targets: "" is the default assistant browser, the remote profiles
+ *  are the two isolated browsers used for remote URLs (strict blocks local network sites; private allowed lets them in). */
+export type BrowserCookieProfile = "" | "remote_strict" | "remote_private_allowed";
+export type RemoteBrowserCookieProfile = Exclude<BrowserCookieProfile, "">;
+export const REMOTE_BROWSER_COOKIE_PROFILES: readonly RemoteBrowserCookieProfile[] = ["remote_strict", "remote_private_allowed"];
+
+export function isRemoteBrowserCookieProfile(value: unknown): value is RemoteBrowserCookieProfile {
+  return value === "remote_strict" || value === "remote_private_allowed";
+}
+
+/** The hub route for one profile. The assistant browser keeps the legacy route with no profile parameter; a remote
+ *  profile uses the distinct profiles route so an older hub never silently runs it against the assistant jar. */
+export function browserCookiesPath(mid: string, profile: BrowserCookieProfile): string {
+  const id = encodeURIComponent(mid);
+  return isRemoteBrowserCookieProfile(profile) ? `/machines/${id}/browser/profiles/${profile}/cookies` : `/machines/${id}/browser/cookies`;
+}
+
+/** Import body: no profile for the assistant browser, the selected remote profile otherwise. */
+export function browserCookieImportBody(profile: BrowserCookieProfile, cookies: Cookie[]): { cookies: Cookie[]; profile?: RemoteBrowserCookieProfile } {
+  return isRemoteBrowserCookieProfile(profile) ? { profile, cookies } : { cookies };
+}
+
+export function browserSigninsHash(profile: RemoteBrowserCookieProfile): string {
+  return `#browser-signins=${profile}`;
+}
+
+/** The remote profile a machine-page hash asks Browser sign-ins to open on, if any. */
+export function parseBrowserSigninsHash(hash: string): RemoteBrowserCookieProfile | undefined {
+  return REMOTE_BROWSER_COOKIE_PROFILES.find((profile) => hash === browserSigninsHash(profile));
+}
+
+export function browserSigninsPath(mid: string, profile: RemoteBrowserCookieProfile): string {
+  return `/machines/${encodeURIComponent(mid)}/management${browserSigninsHash(profile)}`;
+}
+
 /** A site with cookies in ego lite now (GET …/browser/cookies). */
 export interface CookieSiteNow {
   domain: string;

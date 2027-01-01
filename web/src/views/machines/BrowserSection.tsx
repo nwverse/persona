@@ -6,6 +6,7 @@
 // Only the latest answer for the Mac shown now lands: one for a Mac opened before, or an older one, is dropped.
 import { pastHub } from "../../lib/api";
 import { browserView, browserWatching, type BrowserAction, type BrowserStep, type MachineBrowser } from "../../lib/browser";
+import type { RemoteBrowserCookieProfile } from "../../lib/cookies";
 import { Button, cx, EASE, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Switch } from "../settings/SettingsParts";
@@ -13,7 +14,13 @@ import { BrowserLogins } from "./BrowserLogins";
 import { useMachineExtensionControl } from "./useMachineExtensionControl";
 import { t } from "../../i18n";
 
-export function BrowserSection({ mid, browser, online }: { mid: string; browser: MachineBrowser; online: boolean }) {
+export function BrowserSection({ mid, browser, online, remoteBrowserCookies = false, initialCookieProfile }: {
+  mid: string;
+  browser: MachineBrowser;
+  online: boolean;
+  remoteBrowserCookies?: boolean;
+  initialCookieProfile?: RemoteBrowserCookieProfile;
+}) {
   const { shown, enabled, saving, acting, checking, toggle, postAction, recheck } = useMachineExtensionControl({
     mid,
     resource: "browser",
@@ -106,7 +113,9 @@ export function BrowserSection({ mid, browser, online }: { mid: string; browser:
           )}
         </div>
       </section>
-      {shown.set_up && <BrowserLogins mid={mid} online={online} />}
+      {(shown.set_up || remoteBrowserCookies) && (
+        <BrowserLogins mid={mid} online={online} remoteBrowserCookies={remoteBrowserCookies} initialProfile={initialCookieProfile} />
+      )}
     </>
   );
 }

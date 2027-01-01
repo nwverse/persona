@@ -18,6 +18,7 @@ interface MockSocket {
 }
 
 const sockets = vi.hoisted(() => ({ list: [] as MockSocket[] }));
+const capability = vi.hoisted(() => ({ remoteBrowserCookies: true as boolean | undefined }));
 let phoneScope = false;
 
 // Default production placements: the optional link-routing picker entry is hidden, with no override in either scope.
@@ -66,7 +67,9 @@ vi.mock("../../lib/store", async (original) => {
   const state = {
     ...real.getState(),
     sessions: {},
-    machines: [{ id: "m1", name: "MacBook", online: true, preview_url: true }],
+    get machines() {
+      return [{ id: "m1", name: "MacBook", online: true, preview_url: true, remote_browser_cookies: capability.remoteBrowserCookies }];
+    },
   };
   return { ...real, useStore: <T,>(select: (s: typeof state) => T): T => select(state) };
 });
@@ -96,6 +99,8 @@ class RemoteSocket implements MockSocket {
 beforeEach(() => {
   sockets.list = [];
   phoneScope = false;
+  capability.remoteBrowserCookies = true;
+  window.history.replaceState(null, "", "/");
   sessionStorage.clear();
   localStorage.clear();
   vi.stubGlobal("matchMedia", (query: string) => ({
@@ -324,6 +329,47 @@ describe("PreviewPanel remote URL mode", () => {
     expect(host.textContent).not.toContain(t("preview.open_failed"));
     const sentTypes = second.sent.map((raw) => (JSON.parse(raw) as { t?: string }).t);
     expect(sentTypes).toContain("features");
+  });
+
+  it("hides the browser sign-ins entry when the machine does not advertise remote browser cookies", async () => {
+    capability.remoteBrowserCookies = false;
+    act(() => root.render(<PreviewPanel key="signins-missing" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+  });
+
+  it("hides the browser sign-ins entry outside remote URL mode", async () => {
+    capability.remoteBrowserCookies = true;
+    act(() => root.render(<PreviewPanel key="signins-port" mid="m1" sid="s1" cwd="" port={5173} path="/app" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+  });
+
+  it("opens the machine's browser sign-ins preselected to the strict remote profile", async () => {
+    capability.remoteBrowserCookies = true;
+    let closed = 0;
+    act(() => root.render(<PreviewPanel key="signins-strict" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => { closed++; }} />));
+    await flush();
+    const entry = host.querySelector<HTMLButtonElement>('[data-testid="preview-browser-signins"]');
+    expect(entry).toBeTruthy();
+    expect(entry?.getAttribute("aria-label")).toBe(t("preview.browser_signins"));
+    act(() => entry!.click());
+    await flush();
+    expect(closed).toBe(1);
+    expect(location.pathname).toBe("/machines/m1/management");
+    expect(location.hash).toBe("#browser-signins=remote_strict");
+  });
+
+  it("opens the machine's browser sign-ins preselected to the private-network profile", async () => {
+    capability.remoteBrowserCookies = true;
+    act(() => root.render(<PreviewPanel key="signins-private" mid="m1" sid="s1" cwd="" url="http://127.0.0.1:8080/app" allowPrivateNetwork onClose={() => {}} />));
+    await flush();
+    const entry = host.querySelector<HTMLButtonElement>('[data-testid="preview-browser-signins"]');
+    expect(entry).toBeTruthy();
+    act(() => entry!.click());
+    await flush();
+    expect(location.pathname).toBe("/machines/m1/management");
+    expect(location.hash).toBe("#browser-signins=remote_private_allowed");
   });
 
   it("keeps the port/path preview mode alongside URL mode", async () => {

@@ -33,6 +33,7 @@ import { FILE_PREVIEW_PORT, projectFilePreviewToolbar } from "./files/file-previ
 import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
 import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
+import { PreviewBrowserSignins } from "./PreviewBrowserSignins";
 import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
 import {
   nodePreviewWebRTCAdvertised, PreviewRTCClient, RTC_CONNECT_TIMEOUT_MS, rtcSignalPath,
@@ -322,27 +323,32 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
         subtitle={subtitle}
         onClose={onClose}
         actions={
-          (options.length > 0 || live) && previewPortVis !== "hidden" && (
-            previewPortVis === "more" ? (
-              <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
-                {/* projected core/files.preview-port overflow trigger */}
-                <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode} />
-              </span>
-            ) : (
-              // projected core/files.preview-port switcher
-              <button
-                type="button"
-                data-ui-placement={FILE_PREVIEW_PORT}
-                onClick={menu.open}
-                disabled={remoteMode}
-                aria-haspopup="menu"
-                className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-              >
-                {t("preview.servers")}
-                <Icon name="chevron" size={12} />
-              </button>
-            )
-          )
+          <>
+            {remoteMode && machine?.remote_browser_cookies === true && (
+              <PreviewBrowserSignins mid={mid} profile={remotePrivateAllowed ? "remote_private_allowed" : "remote_strict"} onClose={onClose} />
+            )}
+            {(options.length > 0 || live) && previewPortVis !== "hidden" && (
+              previewPortVis === "more" ? (
+                <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
+                  {/* projected core/files.preview-port overflow trigger */}
+                  <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode} />
+                </span>
+              ) : (
+                // projected core/files.preview-port switcher
+                <button
+                  type="button"
+                  data-ui-placement={FILE_PREVIEW_PORT}
+                  onClick={menu.open}
+                  disabled={remoteMode}
+                  aria-haspopup="menu"
+                  className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                >
+                  {t("preview.servers")}
+                  <Icon name="chevron" size={12} />
+                </button>
+              )
+            )}
+          </>
         }
       />
       {menu.anchor && (

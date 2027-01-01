@@ -439,3 +439,158 @@ describe("BrowserLogins", () => {
     expect(listed()).toEqual(["imported.example"]);
   });
 });
+
+describe("BrowserLogins remote browser profiles", () => {
+  type Seen = { method: string; path: string; search: string; body?: Record<string, unknown> };
+  const legacyPath = "/api/v1/machines/mac/browser/cookies";
+  const expectedPath = (profile: string) => profile ? `/api/v1/machines/mac/browser/profiles/${profile}/cookies` : legacyPath;
+  const selectProfile = (value: string) => {
+    const select = host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")!;
+    const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+    set.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const pickCookieFile = async () => {
+    const fileInput = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const cookieJson = JSON.stringify([{ name: "sid", value: "v1", domain: "imported.example", path: "/" }]);
+    const file = new File([cookieJson], "cookies.json", { type: "application/json" });
+    Object.defineProperty(file, "text", { value: async () => cookieJson });
+    Object.defineProperty(fileInput, "files", { configurable: true, value: [file] });
+    act(() => { fileInput.dispatchEvent(new Event("change", { bubbles: true })); });
+    await flush();
+    const importCheckbox = document.body.querySelector<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!;
+    act(() => importCheckbox.click());
+    await flush();
+    const importBtn = [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.includes("导入 1"));
+    expect(importBtn).toBeTruthy();
+    act(() => importBtn!.click());
+    await flush();
+  };
+  const clearImportedSite = async () => {
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="imported.example 的更多操作"]')!.click());
+    await flush();
+    const item = [...document.body.querySelectorAll<HTMLElement>("[role=menuitem]")].find((e) => e.textContent?.includes("清除登录"));
+    act(() => item!.click());
+    await flush();
+    act(() => button("清除")!.click());
+    await flush();
+  };
+
+  it("hides the profile selector and keeps legacy routes for machines without the capability", async () => {
+    const seen: Seen[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (url.pathname !== legacyPath) return Promise.resolve(json({ error: "not found" }, 404));
+      if (init?.method === "POST") return Promise.resolve(json({ sites: [{ domain: "imported.example", count: 1 }], imported: 1 }));
+      return Promise.resolve(json({ sites: [{ domain: "a.example", count: 1 }] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online initialProfile="remote_strict" />));
+    await flush();
+    expect(host.querySelector("select[data-browser-logins-profile-select]")).toBeNull();
+    expect(seen[0]).toMatchObject({ method: "GET", path: legacyPath, search: "" });
+    await pickCookieFile();
+    const post = seen.find((r) => r.method === "POST")!;
+    expect(post.path).toBe(legacyPath);
+    expect(Object.keys(post.body ?? {})).toEqual(["cookies"]);
+    expect(post.body?.profile).toBeUndefined();
+  });
+
+  it("shows the selector only with the capability and loads each profile's cookie list", async () => {
+    const seen: Seen[] = [];
+    const byPath: Record<string, CookieSiteNow[]> = {
+      [legacyPath]: [{ domain: "assistant.example", count: 1 }],
+      "/api/v1/machines/mac/browser/profiles/remote_strict/cookies": [{ domain: "strict.example", count: 2 }],
+      "/api/v1/machines/mac/browser/profiles/remote_private_allowed/cookies": [{ domain: "private.example", count: 3 }],
+    };
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: "GET", path: url.pathname, search: url.search });
+      return Promise.resolve(byPath[url.pathname] ? json({ sites: byPath[url.pathname] }) : json({ error: "not found" }, 404));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies />));
+    await flush();
+    const select = host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")!;
+    expect(select).toBeTruthy();
+    expect([...select.options].map((o) => o.value)).toEqual(["", "remote_strict", "remote_private_allowed"]);
+    expect(select.value).toBe("");
+    expect(listed()).toEqual(["assistant.example"]);
+    const hint = () => host.querySelector("[data-browser-logins-profile-hint]")?.textContent ?? "";
+    expect(hint()).toBe("");
+    act(() => selectProfile("remote_strict"));
+    await flush();
+    expect(select.value).toBe("remote_strict");
+    expect(seen.at(-1)?.path).toBe("/api/v1/machines/mac/browser/profiles/remote_strict/cookies");
+    expect(seen.at(-1)?.search).toBe("");
+    expect(listed()).toEqual(["strict.example"]);
+    const strictHint = hint();
+    expect(strictHint).not.toBe("");
+    act(() => selectProfile("remote_private_allowed"));
+    await flush();
+    expect(seen.at(-1)?.path).toBe("/api/v1/machines/mac/browser/profiles/remote_private_allowed/cookies");
+    expect(listed()).toEqual(["private.example"]);
+    expect(hint()).not.toBe(strictHint);
+    expect(seen.filter((r) => r.path.includes("/profiles/")).every((r) => r.search === "")).toBe(true);
+  });
+
+  it("opens directly on a preselected remote profile and ignores it on older nodes", async () => {
+    const seen: Seen[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: "GET", path: url.pathname, search: url.search });
+      return Promise.resolve(json({ sites: [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies initialProfile="remote_private_allowed" />));
+    await flush();
+    expect(host.querySelector<HTMLSelectElement>("select[data-browser-logins-profile-select]")?.value).toBe("remote_private_allowed");
+    expect(seen.at(-1)?.path).toBe("/api/v1/machines/mac/browser/profiles/remote_private_allowed/cookies");
+    expect(host.textContent).toContain("这个浏览器中尚无已登录的网站");
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies={false} initialProfile="remote_private_allowed" />));
+    await flush();
+    expect(host.querySelector("select[data-browser-logins-profile-select]")).toBeNull();
+    expect(seen.at(-1)?.path).toBe(legacyPath);
+    expect(host.textContent).toContain("ego lite 中尚无已登录的网站");
+  });
+
+  it.each(["", "remote_strict", "remote_private_allowed"] as const)("imports and clears through the %s profile contract", async (profile) => {
+    const seen: Seen[] = [];
+    const path = expectedPath(profile);
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub");
+      seen.push({ method: init?.method ?? "GET", path: url.pathname, search: url.search, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (url.pathname !== path) return Promise.resolve(json({ error: "not found" }, 404));
+      if (init?.method === "POST") return Promise.resolve(json({ sites: [{ domain: "imported.example", count: 1 }], imported: 1 }));
+      if (init?.method === "DELETE") return Promise.resolve(json({ sites: [], removed: 1 }));
+      return Promise.resolve(json({ sites: [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies initialProfile={profile || undefined} />));
+    await flush();
+    expect(seen[0]).toMatchObject({ method: "GET", path, search: "" });
+    await pickCookieFile();
+    const post = seen.find((r) => r.method === "POST")!;
+    expect(post.path).toBe(path);
+    expect(post.body?.cookies).toMatchObject([{ name: "sid", value: "v1", domain: "imported.example" }]);
+    if (profile) {
+      expect(post.body?.profile).toBe(profile);
+    } else {
+      expect(Object.keys(post.body ?? {})).toEqual(["cookies"]);
+    }
+    expect(listed()).toEqual(["imported.example"]);
+    await clearImportedSite();
+    if (profile) expect(document.body.textContent).not.toContain("ego lite");
+    const del = seen.find((r) => r.method === "DELETE")!;
+    expect(del.path).toBe(path);
+    expect(del.search).toBe("?site=imported.example");
+  });
+
+  it("renders and requests the profile selector without feature modules (core-only compatible)", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://hub");
+      return Promise.resolve(json({ sites: url.pathname.includes("/profiles/remote_strict/") ? [{ domain: "core.example", count: 1 }] : [] }));
+    }));
+    act(() => root.render(<BrowserLogins mid="mac" online remoteBrowserCookies initialProfile="remote_strict" />));
+    await flush();
+    expect(host.querySelector("select[data-browser-logins-profile-select]")).toBeTruthy();
+    expect(listed()).toEqual(["core.example"]);
+  });
+});
