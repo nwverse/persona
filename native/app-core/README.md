@@ -47,6 +47,13 @@ pending work, open sessions and undrained patches for that scope only. Do not re
   immediate flush with no clock keeps the host's `saved_at_unix`. Dispatch
   `FlushStorage` on backgrounding, before closing the handle. A queue `flush` alone waits but never advances time or
   forces a launch write. An explicit storage flush reports failure via a content-free rejection.
+- On a single-scope worker without dirty chats, queued saves to the same launch file can share one durable commit
+  **only through another explicit storage flush**. A later unflushed save stays pending. The worker looks ahead
+  without waiting, at most 63 more actions and 4 MiB of encoded input. Only equal-sized snapshots participate.
+  A restore, clock tick, scope change, malformed input, chat action, sync call or stop ends the run. An independent
+  file reader may skip intermediate snapshots; it never sees a partial file. No covered action completes before
+  the file sync, rename and parent sync succeed. On failure the worker rejects the current flush and processes
+  the original queued messages in order, including their individual retries. Neither dispatch nor drain does IO.
 
 `persona_core::cache_window` and `cache_format` do no IO. Each binary file contains `PCACHE01`, kind, little-endian
 payload CRC32 and the existing fixed-width bincode representation. Rebuild only the JSON array delimiters, never an
@@ -872,15 +879,16 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs three ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs five ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
 same machine with the same CPU affinity and without other builds running. Run the Android checks **separately**:
 Gradle's `buildHostCore` also writes to Cargo's debug target directory and can replace libraries during doctests.
 
-Each row has 100 warm-ups, 1,000 timed iterations (5,152 for each prefix sweep) and a separate allocation pass over the
-same inputs. The test binaries wrap `System`; the counter is off while timing. Calls count allocations, zeroed
+In-memory rows have 100 warm-ups, 1,000 timed iterations (5,152 for each prefix sweep) and a separate allocation pass
+on the same inputs. The disk backlog uses 24 bursts in each of the three passes, including warm-up. The test
+binaries wrap `System`; the counter is off while timing. Calls count allocations, zeroed
 allocations and reallocations **on the measured thread**; bytes count requested sizes, including the full new size
 on realloc, not live heap, RSS or bytes copied. Input preparation, checks and the final returned value's destruction
 are outside the clock. Corpus rows time the entire loop, including dropping each projection. No pass/fail timing gate.
