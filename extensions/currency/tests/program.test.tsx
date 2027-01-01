@@ -184,12 +184,14 @@ test("large unit conversion renders exact decimal display without binary float r
     await h.call("ui.page.event", { session, ticket: "host-ticket", interaction: interaction(snapshot, "currency-convert", { amount: "99999999999999901", from: "cm", to: "m" }) });
     const frame2 = await until(
       () => h.call("ui.page.snapshot", { session }),
-      frame => !!frame.error || (JSON.stringify(frame.result).includes("99999999999999901") && JSON.stringify(frame.result).includes("currency-local")),
+      frame => !!frame.error || (JSON.stringify(frame.result).includes("99999999999999901") && JSON.stringify(frame.result).includes("999,999,999,999,999.01 m")),
     );
     assert.equal(frame2.error, undefined, JSON.stringify(frame2));
     snapshot = frame2.result;
-    const m2 = metricOf(snapshot);
-    assert.equal(m2.value, "999,999,999,999,999.01 m");
+    assert.deepEqual(metricOf(snapshot), {
+      label: "99,999,999,999,999,901 cm",
+      value: "999,999,999,999,999.01 m",
+    });
     assert.equal(h.fixture.hits.size, 0);
     await h.call("ui.page.dispose", { session });
 
