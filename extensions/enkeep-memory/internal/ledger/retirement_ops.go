@@ -416,10 +416,14 @@ func (s *State) otherRetiredRulesSharingEvidence(excludeRuleID string, evIDs []s
 func (s *State) nextRetirementOpID(preferred string) string {
 	s.init()
 	s.RetirementOpSeq++
-	if p := strings.TrimSpace(preferred); p != "" && s.findRetirementOpIndex(p) < 0 {
-		return p
+	id := strings.TrimSpace(preferred)
+	if id == "" || s.findRetirementOpIndex(id) >= 0 {
+		id = NewLocalRetirementOpID(s.RetirementOpSeq - 1)
 	}
-	return NewLocalRetirementOpID(s.RetirementOpSeq)
+	if seq, ok := parseRetirementOpSeq(id); ok && seq > s.RetirementOpSeq {
+		s.RetirementOpSeq = seq
+	}
+	return id
 }
 
 func (op RetirementOperation) isHalfUndone() bool {

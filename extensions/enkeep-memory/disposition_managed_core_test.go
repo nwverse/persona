@@ -271,3 +271,102 @@ func TestDispositionDuplicateBatchIdempotentAndResubmittableAfterUndo(t *testing
 		t.Fatalf("resubmit after undo returned old op: %v", third)
 	}
 }
+
+func TestDispositionHardenDemoteRehardenAppliesAndUndoesVerbatim(t *testing.T) {
+	for _, viaSystem := range []bool{false, true} {
+		name := "supervisor_demote"
+		if viaSystem {
+			name = "system_demote"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := dispRule("rule-reapply", ledger.StatusActive)
+			a, _ := newDispositionApp(t, nil, r)
+
+			// 1. Harden rule A.
+			first, err := callDecide(a, dispositionDecision{
+				Action: "harden", RuleID: r.ID, ExpectedRevision: dispRev(0),
+			})
+			if err != nil {
+				t.Fatalf("first harden: %v", err)
+			}
+			firstOpID := first["op_id"].(string)
+			revAfterFirst := a.ledgerSnapshot().Rules[r.ID].Revision
+
+			// 2. Demote rule A (either via supervisor batch or direct DemoteRule).
+			if viaSystem {
+				if err := a.ledgerHolder().Update(func(ls *ledger.State) (bool, error) {
+					return ls.DemoteRule(r.ID, "2026-12-29"), nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := callDecide(a, dispositionDecision{
+					Action: "demote", RuleID: r.ID, Reason: "step down before re-harden",
+					ExpectedRevision: dispRev(revAfterFirst),
+				}); err != nil {
+					t.Fatalf("demote: %v", err)
+				}
+			}
+			afterDemote := a.ledgerSnapshot().Clone().Rules[r.ID]
+			if afterDemote.Status != ledger.StatusDemoted {
+				t.Fatalf("status after demote = %s, want demoted", afterDemote.Status)
+			}
+
+			// Stale retry with the original revision must NOT be treated as duplicate.
+			staleRaw, _ := json.Marshal(dispositionArgs{
+				LedgerID:  dispositionLedgerID,
+				Decisions: []dispositionDecision{{Action: "harden", RuleID: r.ID, ExpectedRevision: dispRev(0)}},
+			})
+			if _, err := a.describe("enkeep_correction_decide", staleRaw, "leader"); err == nil {
+				t.Fatal("describe accepted stale harden after demote as duplicate")
+			}
+			if _, err := callDecide(a, dispositionDecision{
+				Action: "harden", RuleID: r.ID, ExpectedRevision: dispRev(0),
+			}); err == nil {
+				t.Fatal("stale harden after demote was wrongly treated as duplicate")
+			}
+
+			// 3. Re-harden rule A with current revision: describe and execute must both treat it as a fresh write.
+			rehardenDec := dispositionDecision{
+				Action: "harden", RuleID: r.ID, ExpectedRevision: dispRev(afterDemote.Revision),
+			}
+			descRaw, _ := json.Marshal(dispositionArgs{
+				LedgerID:  dispositionLedgerID,
+				Decisions: []dispositionDecision{rehardenDec},
+			})
+			desc, err := a.describe("enkeep_correction_decide", descRaw, "leader")
+			if err != nil {
+				t.Fatalf("describe re-harden: %v", err)
+			}
+			if strings.Contains(desc, "已生效") || !strings.Contains(desc, "定成必须遵守 1") {
+				t.Fatalf("describe re-harden = %q, want fresh harden summary", desc)
+			}
+			third, err := callDecide(a, rehardenDec)
+			if err != nil {
+				t.Fatalf("third harden: %v", err)
+			}
+			thirdOpID := third["op_id"].(string)
+			if thirdOpID == firstOpID || third["duplicate"] == true {
+				t.Fatalf("third harden was wrongly deduplicated: %v", third)
+			}
+			afterThird := a.ledgerSnapshot().Rules[r.ID]
+			if afterThird.Status != ledger.StatusHard || afterThird.Revision <= afterDemote.Revision {
+				t.Fatalf("third harden did not take effect: %+v", afterThird)
+			}
+
+			// 4. Undo the third batch: rule A returns verbatim to its post-demote state (only Revision advances).
+			if err := callUndo(a, thirdOpID); err != nil {
+				t.Fatalf("undo third harden: %v", err)
+			}
+			restored := a.ledgerSnapshot().Rules[r.ID]
+			if restored.Revision <= afterThird.Revision {
+				t.Fatalf("undo revision %d did not advance past %d", restored.Revision, afterThird.Revision)
+			}
+			gotCopy := *restored
+			gotCopy.Revision = afterDemote.Revision
+			if !reflect.DeepEqual(&gotCopy, afterDemote) {
+				t.Fatalf("rule after undoing third harden differs from post-demote state:\n got=%+v\nwant=%+v", &gotCopy, afterDemote)
+			}
+		})
+	}
+}

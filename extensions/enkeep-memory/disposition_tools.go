@@ -83,7 +83,11 @@ func parseDispositionCall(raw json.RawMessage, roles []string) (dispositionArgs,
 }
 
 func dispositionBatchHash(ds []dispositionDecision) string {
-	b, _ := json.Marshal(ds)
+	norm := slices.Clone(ds)
+	for i := range norm {
+		norm[i].ExpectedRevision, norm[i].ExpectedRevisions = nil, nil
+	}
+	b, _ := json.Marshal(norm)
 	sum := sha256.Sum256(b)
 	return fmt.Sprintf("%x", sum[:])
 }
@@ -631,7 +635,7 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, cal
 		}
 	}
 	now, day := a.localNow().Format(time.RFC3339Nano), a.localDay()
-	op := ledger.RetirementOperation{ID: ledger.NewLocalRetirementOpID(0), At: now}
+	op := ledger.RetirementOperation{ID: ledger.NewLocalRetirementOpID(before.RetirementOpSeq), At: now}
 	results := []map[string]any{}
 	links := map[string]string{}
 	prepared := map[string]entry.Verdict{}

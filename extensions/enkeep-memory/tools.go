@@ -289,8 +289,7 @@ func listed(list []tool, name string) bool {
 	return slices.ContainsFunc(list, func(t tool) bool { return t.Name == name })
 }
 
-// callerRolesWireKey is a placeholder until the platform freezes the outer role wire key.
-const callerRolesWireKey = "caller_roles"
+const callerRolesWireKey = "caller_roles" // placeholder until platform freezes outer role wire key
 
 func decodeCallerRoles(raw json.RawMessage) (roles []string) {
 	var env map[string]json.RawMessage

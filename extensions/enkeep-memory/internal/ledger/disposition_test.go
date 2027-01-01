@@ -442,3 +442,49 @@ func TestDispositionRetention3MBHeapBudget(t *testing.T) {
 		t.Fatalf("3MB disposition retention heap delta %.2f MiB (%d B) exceeds 5 MiB budget", float64(heapDelta)/(1<<20), heapDelta)
 	}
 }
+
+func TestDispositionMissingErrorDistinguishesEvictedFutureNonSeqAndOtherOp(t *testing.T) {
+	s := dispLedgerState(dispLedgerRule("rule-err", StatusActive))
+	// Record an ordinary retirement op that stays in RetirementOps.
+	ordOp, ok := s.RetireRuleOperation("rule-err", RetireOpLedgerRule, "2026-12-29", "ordinary retire")
+	if !ok {
+		t.Fatal("ordinary retire failed")
+	}
+	// Existing non-disposition op must report plain not found (never evicted).
+	if err := s.DispositionMissingError(ordOp.ID); err == nil || err.Error() != "disposition operation not found" {
+		t.Fatalf("ordinary op error = %v, want plain not found", err)
+	}
+	// Record a disposition op with a custom non-seq preferred ID, then evict it past maxDispositionOps.
+	r2 := dispLedgerRule("rule-err-2", StatusActive)
+	s.Rules[r2.ID] = r2
+	firstBefore := dispLedgerState(cloneDispositionRule(r2))
+	r2.Text = "Synthetic preferred first"
+	r2.Revision++
+	customOp := RetirementOperation{ID: "custom-preferred-op", At: "2026-12-29T00:00:00Z"}
+	if err := s.FinishDisposition(&customOp, firstBefore, nil); err != nil {
+		t.Fatal(err)
+	}
+	var evictedSeqID string
+	for i := 0; i <= maxDispositionOps; i++ {
+		before := dispLedgerState(cloneDispositionRule(r2))
+		r2.Text = fmt.Sprintf("Synthetic seq round %d", i)
+		r2.Revision++
+		op := RetirementOperation{At: "2026-12-29T00:00:00Z"}
+		if err := s.FinishDisposition(&op, before, nil); err != nil {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		if i == 0 {
+			evictedSeqID = op.ID
+		}
+	}
+	if _, err := s.UndoDisposition(evictedSeqID, "2026-12-29T01:00:00Z", nil); err == nil || !strings.Contains(err.Error(), "outside undo retention window") {
+		t.Fatalf("evicted seq op error = %v, want evicted outside window", err)
+	}
+	if _, err := s.UndoDisposition("custom-preferred-op", "2026-12-29T01:00:00Z", nil); err == nil || !strings.Contains(err.Error(), "not found or outside undo retention window") {
+		t.Fatalf("evicted non-seq preferred op error = %v, want not found or outside window", err)
+	}
+	futureID := fmt.Sprintf("rop-%06d-abcdef123456", s.RetirementOpSeq+10)
+	if _, err := s.UndoDisposition(futureID, "2026-12-29T01:00:00Z", nil); err == nil || err.Error() != "disposition operation not found" {
+		t.Fatalf("future seq op error = %v, want plain not found", err)
+	}
+}

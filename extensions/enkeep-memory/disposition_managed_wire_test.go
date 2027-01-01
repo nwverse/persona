@@ -186,9 +186,10 @@ func TestDispositionConnectorAuthorizedRolesDedupAcrossRestartAndEvictedUndo(t *
 		t.Fatalf("status after undo = %s, want active", got.Status)
 	}
 
-	// Undoing an evicted operation ID returns explicit outside-window error.
+	// Undoing an evicted seq-numbered ID reports outside undo retention window;
+	// a future seq reports not found; a non-seq ID reports not found or outside window.
 	if err := restarted.ledgerHolder().Update(func(ls *ledger.State) (bool, error) {
-		ls.EvictedDispositionIDs = append(ls.EvictedDispositionIDs, "rop-000001-evicted")
+		ls.RetirementOpSeq = 50
 		return true, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -198,5 +199,17 @@ func TestDispositionConnectorAuthorizedRolesDedupAcrossRestartAndEvictedUndo(t *
 	}))
 	if err == nil || !strings.Contains(err.Error(), "outside undo retention window") {
 		t.Fatalf("evicted undo error = %v, want outside undo retention window", err)
+	}
+	_, err = restarted.connector(t.Context(), "actions.do", dispositionEnvelope("req-undo-future", []string{"leader"}, dispositionArgs{
+		LedgerID: dispositionLedgerID, UndoOpID: "rop-999999-future",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "disposition operation not found") || strings.Contains(err.Error(), "outside undo retention window") {
+		t.Fatalf("future undo error = %v, want plain not found", err)
+	}
+	_, err = restarted.connector(t.Context(), "actions.do", dispositionEnvelope("req-undo-nonseq", []string{"leader"}, dispositionArgs{
+		LedgerID: dispositionLedgerID, UndoOpID: "custom-non-seq",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "not found or outside undo retention window") {
+		t.Fatalf("non-seq undo error = %v, want not found or outside undo retention window", err)
 	}
 }

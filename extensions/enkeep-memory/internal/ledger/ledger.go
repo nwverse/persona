@@ -413,7 +413,6 @@ type State struct {
 	ProvenanceCacheVersion int                      `json:"provenance_cache_version,omitempty"`
 	RetirementOpSeq        uint64                   `json:"retirement_op_seq,omitempty"`
 	RetirementOps          []RetirementOperation    `json:"retirement_ops,omitempty"`
-	EvictedDispositionIDs  []string                 `json:"evicted_disposition_ids,omitempty"`
 }
 
 // NewState initializes an empty ledger State.
