@@ -389,6 +389,22 @@ describe("follow-up delivery while a reply is running", () => {
     expect(dockBar()?.getAttribute("data-running-background")).toBe("waiting");
   });
 
+  it("keeps the Antigravity queue hold for a legacy summary generic background count", async () => {
+    captured.session = {
+      ...working,
+      status: "done",
+      waiting: true,
+      background_working: true,
+      background_waiting: true,
+      background_count: 1,
+    };
+    setPreference(true);
+    await draw();
+
+    expectQueue(t("chat-chatview.queue_placeholder_background"));
+    expect(host.querySelector("[data-command-waiting]")).not.toBeNull();
+  });
+
   it.each(["claude", "codex"])("does not show a waiting row for %s with only supervised tasks", async (agent) => {
     captured.session = {
       ...working,

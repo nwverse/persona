@@ -514,4 +514,29 @@ describe("backgroundWaitLine (#6045)", () => {
     expect(hasBlockingBackgroundCommand(withShell)).toBe(true);
     expect(backgroundWaitLine(withShell)).toEqual({ what: "Watch CI checks", more: 0, since: "2026-12-02T09:00:00Z" });
   });
+
+  it("fails closed for legacy summary rows with only a generic background count", () => {
+    const legacyCount: Session = {
+      machine_id: "hub",
+      session_id: "legacy",
+      title: "Legacy",
+      cwd: "/tmp",
+      status: "done",
+      state: "working",
+      waiting: true,
+      background_working: true,
+      background_waiting: true,
+      background_count: 1,
+      state_since: "2026-12-02T09:00:00Z",
+    };
+    expect(hasBlockingBackgroundCommand(legacyCount)).toBe(true);
+    expect(backgroundWaitLine(legacyCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
+
+    expect(hasBlockingBackgroundCommand({ ...legacyCount, background_count: 0 })).toBe(false);
+    // A new summary's independent zero count wins even if its older generic total is retained.
+    expect(hasBlockingBackgroundCommand({
+      ...legacyCount,
+      background_tasks_count: 0,
+    })).toBe(false);
+  });
 });
