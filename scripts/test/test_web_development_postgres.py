@@ -16,7 +16,8 @@ import unittest
 from urllib.parse import quote, urlencode
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "server/internal/update"))
+sys.path[:0] = [str(ROOT / "scripts/test"), str(ROOT / "server/internal/update")]
+import fake_exe  # noqa: E402
 import webdev  # noqa: E402
 BIN = os.environ.get("PERSONA_TEST_POSTGRES_BIN")
 
@@ -60,10 +61,8 @@ class PostgreSQLBackup(unittest.TestCase):
         cls.shims.mkdir()
         cls.command_lines = cls.root / 'command-lines'
         for name in ('psql', 'pg_dump', 'pg_restore'):
-            shim = cls.shims / name
-            shim.write_text(f"#!/bin/sh\nprintf '%s ' {name} \"$@\" >>{shlex.quote(str(cls.command_lines))}\n"
-                            f"exec {shlex.quote(str(Path(BIN) / name))} \"$@\"\n")
-            shim.chmod(0o700)
+            fake_exe.write(cls.shims / name, f"#!/bin/sh\nprintf '%s ' {name} \"$@\" >>{shlex.quote(str(cls.command_lines))}\n"
+                           f"exec {shlex.quote(str(Path(BIN) / name))} \"$@\"\n")
         cls.env['PATH'] = os.pathsep.join((str(cls.shims), BIN, cls.env['PATH']))
         print('Real backup fixture:', subprocess.check_output([str(Path(BIN)/'pg_dump'), '--version'], text=True).strip(), flush=True)
 
@@ -182,9 +181,7 @@ class PostgreSQLBackup(unittest.TestCase):
         program = runtime/'personad'; program.write_bytes(b'synthetic installed program')
         # Resume only once another session is queued for an exclusive lock. It waits for the pin, the dump waits
         # behind it, and the pin waits for the dump. PostgreSQL sees no deadlock there.
-        resume = self.root / 'resume-queued'
-        resume.write_text(f"""#!{sys.executable}
-import subprocess, time
+        resume = fake_exe.write(self.root / 'resume-queued', fake_exe.PYTHON + f"""import subprocess, time
 psql = [{str(Path(BIN)/'psql')!r}, '-XAt', '-c']
 subprocess.Popen([*psql, 'ALTER TABLE history ADD COLUMN later int'], start_new_session=True,
                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -195,7 +192,6 @@ while time.monotonic() < deadline:
     time.sleep(.02)
 raise SystemExit(3)
 """)
-        resume.chmod(0o700)
         request = {'operation':'backup', 'runtime':str(runtime), 'hub_database':'queued', 'result':str(runtime/'result.json'),
                    'executables':{'personad':str(program)}, 'candidate':{'commit':'a'*40},
                    'config':{'backup':{'quiesce':[sys.executable,'-c','pass'], 'resume':[str(resume)]}}}
