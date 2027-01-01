@@ -479,6 +479,7 @@ func (ps *Sources) SourceUp(hp Runtime, p *extension.Extension) {
 				ps.logf("memory: standing_lkg_invalidated source=%s contribution=%s reason=restart", key.extension, key.contribution)
 			}
 		}
+		ps.preheat(p.Record.ID)
 	}
 }
 
@@ -621,6 +622,9 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 			if ps.logf != nil {
 				ps.logf("memory: standing_lkg_live source=%s contribution=%s duration_ms=%d entries=%d standing=%d healthy=%t",
 					r.Extension, r.Contribution, result.elapsed.Milliseconds(), liveEntries, liveStanding, liveErr == nil)
+			}
+			if liveErr != nil {
+				ps.maybeRefreshStandingLKG(b, targets[i], result, ledger, purgeRevision, liveErr)
 			}
 		}
 		if result.lkgServed {
@@ -780,7 +784,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 		}
 		return out
 	}
-	if scene == nil && binding == nil && memoryReadStanding(ctx) {
+	if scene == nil && binding == nil && memoryReadStanding(ctx) && !memoryLKGRefresh(ctx) {
 		out.lkgToken = ps.tracker.lkg.begin(key, out.generation, epoch, lease.order)
 	}
 	readCtx, stop := memoryReadContext(callCtx, lease.ctx)
@@ -803,7 +807,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 		tried = true
 	default:
 		tried = true
-		r.Pages, _, r.Err = readMemoryQueryCounted(readCtx, caller, &wire.MemoryEntriesParams{Contribution: src.Contribution}, b, &r.Drops)
+		r.Pages, _, r.Err = readMemoryQueryForStanding(readCtx, caller, &wire.MemoryEntriesParams{Contribution: src.Contribution}, b, &r.Drops, memoryReadStanding(ctx))
 	}
 	if binding == nil && scene == nil && gen == 0 && r.Err == nil {
 		ps.tracker.mu.Lock()
@@ -884,6 +888,14 @@ func readMemoryQuery(ctx context.Context, proc Caller, p *wire.MemoryEntriesPara
 }
 
 func readMemoryQueryCounted(ctx context.Context, proc Caller, p *wire.MemoryEntriesParams, b MemoryReadBounds, drops *map[string]int) ([]wire.MemoryEntriesResult, int, error) {
+	return readMemoryQueryForStanding(ctx, proc, p, b, drops, false)
+}
+
+// readMemoryQueryForStanding stops after the first page that crosses from the
+// documented standing prefix into ranked non-standing entries. The standing
+// assembly uses no later pages, so a 25,000-entry export does not turn every
+// standing turn into a full-pool scan.
+func readMemoryQueryForStanding(ctx context.Context, proc Caller, p *wire.MemoryEntriesParams, b MemoryReadBounds, drops *map[string]int, standing bool) ([]wire.MemoryEntriesResult, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.ReadTimeout)
 	defer cancel()
 	var pages []wire.MemoryEntriesResult
@@ -903,6 +915,9 @@ func readMemoryQueryCounted(ctx context.Context, proc Caller, p *wire.MemoryEntr
 			return nil, len(pages), fmt.Errorf("incomplete memory read: answers over %d bytes", b.TotalMost)
 		}
 		pages = append(pages, page)
+		if standing && page.StandingFirst && pageEndsStandingPrefix(page) {
+			return pages, len(pages), nil
+		}
 		if !page.HasMore || page.After == "" {
 			return pages, len(pages), nil
 		}
@@ -915,6 +930,18 @@ func readMemoryQueryCounted(ctx context.Context, proc Caller, p *wire.MemoryEntr
 		sent[page.After] = true
 		after = page.After
 	}
+}
+
+// pageEndsStandingPrefix reports whether the ordered page reached the first
+// non-standing row. Protocol order puts every standing row before the ranked
+// remainder, so later pages cannot add another standing row.
+func pageEndsStandingPrefix(page wire.MemoryEntriesResult) bool {
+	for _, entry := range page.Entries {
+		if !entry.Standing {
+			return true
+		}
+	}
+	return false
 }
 
 // memoryPage is one memory.entries call within b.CallTimeout, its answer checked (memoryPageOf).
