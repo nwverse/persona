@@ -221,6 +221,27 @@ pub(super) fn history() -> Vec<Case> {
             }
         }
     }
+    // Wait wakes keep their delivery ID even when an old client leaves the source in the text.
+    let wake = r#"<persona-context kind="message-source">{"kind":"notice","title":"Wait until"}</persona-context>"#;
+    let malformed = r#"<persona-context kind="message-source">{</persona-context>"#;
+    for (name, context, recognized) in [
+        ("plain", "", true),
+        ("notice", wake, true),
+        ("other", meta, true),
+        ("owner", OWNER, false),
+        ("malformed", malformed, false),
+    ] {
+        for id in ["wait-until:job-1", "wait-until-other", "app-send"] {
+            let mut item = opening(&format!("{context}\nWake check"));
+            item["client_msg_id"] = json!(id);
+            add_turn(
+                &mut rows,
+                &format!("wake/{name}/{id}"),
+                item,
+                (recognized && id == "wait-until:job-1").then_some("system"),
+            );
+        }
+    }
     let source =
         r#"<persona-context kind="message-source">{"kind":"supervision","relay_id":"relay-example"}</persona-context>"#;
     for (first, second) in [("user", "info"), ("info", "user"), ("triage", "user")] {
