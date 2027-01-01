@@ -1684,28 +1684,13 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewTopics", func(t *testing.T) {
 		full := TopicsPorts{
-			ConversationLink:         func(string, string) string { return "" },
-			AutoOn:                   func(context.Context) bool { return false },
-			ContextOn:                func(context.Context) bool { return false },
-			ConversationEvent:        func(context.Context, string, any) {},
-			HistoryEligible:          func(context.Context, string, string) bool { return false },
-			HistorySession:           func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			IsBackgroundSession:      func(context.Context, string) bool { return false },
-			IsGuest:                  func(context.Context, string, string) bool { return false },
-			KnowledgeModel:           func() topics.JSONModel { return nil },
-			LogicalChanged:           func() {},
-			LogicalConversationSpace: func(context.Context, *db.LogicalConversation) (string, bool) { return "", false },
-			LogicalFullItem: func(context.Context, *db.LogicalConversation, string, durablehistory.Params) (json.RawMessage, error) {
-				return nil, nil
-			},
-			LogicalHistoryPage: func(context.Context, topics.LogicalStore, *db.LogicalConversation, durablehistory.Params) (durablehistory.Page, error) {
-				return durablehistory.Page{}, nil
-			},
+			Settings:                   func(context.Context) topics.TopicSettings { return topics.TopicSettings{} },
+			ConversationEvent:          func(context.Context, string, any) {},
+			HistoryEligible:            func(context.Context, string, string) bool { return false },
+			HistorySession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
+			IsBackgroundSession:        func(context.Context, string) bool { return false },
 			NoteSpace:                  func(context.Context, string, string, proto.Session, bool) bool { return false },
 			Persistent:                 func(context.Context, string, string) bool { return false },
-			PhysicalAliases:            func(m string) []string { return []string{m} },
-			PhysicalHistoryCall:        func(context.Context, string, string, any, any) error { return nil },
-			PhysicalSameMachine:        func(a, b string) bool { return a == b },
 			RecoverySpace:              func(context.Context, assistantwire.ContextParams) (string, bool) { return "", false },
 			RequestMachine:             func(context.Context, string) string { return "m1" },
 			SourceExecutionIdentity:    func(context.Context, string, proto.Session, bool) (string, string) { return "", "" },
@@ -1717,29 +1702,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			TodoViews: func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
 				return nil
 			},
-			WithRequestDeviceMemo: func(ctx context.Context) context.Context { return ctx },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewTopics(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewTopics(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[TopicsPorts]{
-			{"ConversationLink", func(p *TopicsPorts) { p.ConversationLink = nil }},
-			{"AutoOn", func(p *TopicsPorts) { p.AutoOn = nil }},
-			{"ContextOn", func(p *TopicsPorts) { p.ContextOn = nil }},
+			{"Settings", func(p *TopicsPorts) { p.Settings = nil }},
 			{"ConversationEvent", func(p *TopicsPorts) { p.ConversationEvent = nil }},
 			{"HistoryEligible", func(p *TopicsPorts) { p.HistoryEligible = nil }},
 			{"HistorySession", func(p *TopicsPorts) { p.HistorySession = nil }},
 			{"IsBackgroundSession", func(p *TopicsPorts) { p.IsBackgroundSession = nil }},
-			{"IsGuest", func(p *TopicsPorts) { p.IsGuest = nil }},
-			{"KnowledgeModel", func(p *TopicsPorts) { p.KnowledgeModel = nil }},
-			{"LogicalChanged", func(p *TopicsPorts) { p.LogicalChanged = nil }},
-			{"LogicalConversationSpace", func(p *TopicsPorts) { p.LogicalConversationSpace = nil }},
-			{"LogicalFullItem", func(p *TopicsPorts) { p.LogicalFullItem = nil }},
-			{"LogicalHistoryPage", func(p *TopicsPorts) { p.LogicalHistoryPage = nil }},
 			{"NoteSpace", func(p *TopicsPorts) { p.NoteSpace = nil }},
 			{"Persistent", func(p *TopicsPorts) { p.Persistent = nil }},
-			{"PhysicalAliases", func(p *TopicsPorts) { p.PhysicalAliases = nil }},
-			{"PhysicalHistoryCall", func(p *TopicsPorts) { p.PhysicalHistoryCall = nil }},
-			{"PhysicalSameMachine", func(p *TopicsPorts) { p.PhysicalSameMachine = nil }},
 			{"RecoverySpace", func(p *TopicsPorts) { p.RecoverySpace = nil }},
 			{"RequestMachine", func(p *TopicsPorts) { p.RequestMachine = nil }},
 			{"SourceExecutionIdentity", func(p *TopicsPorts) { p.SourceExecutionIdentity = nil }},
@@ -1747,7 +1720,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"TodoJourney", func(p *TopicsPorts) { p.TodoJourney = nil }},
 			{"TodoOpen", func(p *TopicsPorts) { p.TodoOpen = nil }},
 			{"TodoViews", func(p *TopicsPorts) { p.TodoViews = nil }},
-			{"WithRequestDeviceMemo", func(p *TopicsPorts) { p.WithRequestDeviceMemo = nil }},
 		}, func(p TopicsPorts) { NewTopics(nonNilBase, nonNilRoutes, p) })
 		if NewTopics(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewTopics returned nil")

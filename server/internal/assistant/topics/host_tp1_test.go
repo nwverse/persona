@@ -108,14 +108,20 @@ func (h *tp1Host) nodeCall(_ context.Context, machine, method string, params any
 // newTestService(t, newFakeHub().withMachine()) is.
 func newTestServiceTP1(t *testing.T) *Component {
 	t.Helper()
-	return New(newTP1Host(t).withMachine())
+	return newComponentTP1(newTP1Host(t).withMachine())
 }
 
 // newStorelessServiceTP1 is the component on h with no database, as the root's newStorelessService is.
 func newStorelessServiceTP1(t *testing.T, h *tp1Host) *Component {
 	t.Helper()
 	h.SetStore(nil)
-	return New(h)
+	return newComponentTP1(h)
+}
+
+func newComponentTP1(h *tp1Host) *Component {
+	c := New(h, WithCollaborators(func() *logicalhistory.Component { return h.history }, nil, nil, nil))
+	c.logicalSpaceHook = h.logicalConversationSpace
+	return c
 }
 
 // RunCtx is the root's Service.runCtx before Run, which is what a test's Service has: the background context.
@@ -141,8 +147,12 @@ type logicalRefusalErrorTP1 struct {
 func (e *logicalRefusalErrorTP1) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalErrorTP1) Unwrap() error { return e.rpc }
 
-// AutoOn keeps the worker tests' automatic organization enabled.
-func (h *tp1Host) AutoOn(context.Context) bool { return true }
+// Settings keeps the worker tests' automatic organization enabled.
+func (h *tp1Host) Settings(context.Context) TopicSettings {
+	var s TopicSettings
+	s.Turn(AutoKey, true)
+	return s
+}
 
 // HistoryEligible is the root's historyEligible (logical_aliases.go) on what these tests set: none of their
 // conversations is deleted or shadowed by another assistant's, so it is the listed row's (an assistant's, outside a
@@ -164,9 +174,6 @@ func (h *tp1Host) HistoryEligible(ctx context.Context, machine, sid string) bool
 func (h *tp1Host) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.Session(ctx, machine, sid)
 }
-
-// The fake hub lists each physical machine under a single id.
-func (h *tp1Host) PhysicalAliases(machine string) []string { return []string{machine} }
 
 // SpaceConversationOnMachine is the root's spaceConversationOnMachine (conversations.go), which is its
 // lookupConversationOnMachines on the one machine: machine's listed assistant conversation id in the space in names
@@ -237,12 +244,12 @@ type conversationSpaceStoreTP1 interface {
 	ConversationSpaces(context.Context, []string) (map[string]string, error)
 }
 
-// LogicalConversationSpace is the root's logicalConversationSpace (logical_devices.go): the space noted for the
+// logicalConversationSpace is the root's logicalConversationSpace (logical_devices.go): the space noted for the
 // conversation's ids (logicalrow.ConversationSpaceIDs), read from the store as the root's notedSpaceForIDs and
 // readNotedSpaces read it (the root's in-memory book of spaces only saves that read). Of several noted spaces the
 // root takes the strictest by each space's track policy, a settings read; every space these tests note is the
 // assistant's own (""), so a test that notes another stops here instead of ranking it.
-func (h *tp1Host) LogicalConversationSpace(ctx context.Context, c *db.LogicalConversation) (string, bool) {
+func (h *tp1Host) logicalConversationSpace(ctx context.Context, c *db.LogicalConversation) (string, bool) {
 	if c == nil {
 		return "", false
 	}
@@ -274,12 +281,6 @@ func (h *tp1Host) LogicalConversationSpace(ctx context.Context, c *db.LogicalCon
 		}
 	}
 	return best, found
-}
-
-// LogicalHistoryPage is the root's logicalHistoryPage (logical_calls.go): a page cut by the logical history
-// component, over the host's node.
-func (h *tp1Host) LogicalHistoryPage(ctx context.Context, st LogicalStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
-	return h.history.Page(ctx, st, c, p)
 }
 
 // nilLogicalHistoryHostTP1 is the rest of the logical history's Host, nil, one level below the FakeBase.
@@ -508,7 +509,7 @@ func historyFixtureTP1(t *testing.T) (*Component, *tp1Host, *db.DB, *historyRunt
 	database := topicsTestDBTP1(t)
 	f := newTP1Host(t).withMachine()
 	f.SetStore(database)
-	s := New(f)
+	s := newComponentTP1(f)
 	f.mu.Lock()
 	f.main = "main-chat"
 	f.mu.Unlock()
