@@ -259,7 +259,7 @@ The `run/` directory lock serializes selection across processes; `.runner-root.t
 | `extra_roots` | Operator | Per root | When configured | Explicit file scope. A root inside the runtime contributes only that selected tree. The runtime policy still applies if a configured root contains the runtime home. |
 | `database-*.dump` | Hub and local Managers | Yes | Yes | Custom-format dumps of effective Postgres databases, plus configured `extra_databases`. Data in the Postgres volume is captured through the database dump. |
 | `program-*.gz` and `node-*.gz` | Hub updater | Yes | Yes | Installed Hub and Manager programs and matching platform Node packages. The updater saves these separately from the file archive. |
-| `files.tar.gz` | Hub updater | Yes | Yes | Selected runtime and operator-configured files, with a mapping from archive roots to original paths in `manifest.json`. |
+| `files.tar.zst` or `files.tar.gz` | Hub updater | Yes | Yes | Selected runtime and operator-configured files, with a mapping from archive roots to original paths in `manifest.json`. |
 
 A `web/` link into `web.prev/` brings in only the active target subtree. An explicitly configured source within
 `web.prev/` can also be collected. The stored link must point to a file or directory in the same archive root.
