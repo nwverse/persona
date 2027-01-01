@@ -63,7 +63,9 @@ function deferred<T = unknown>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-const DAY_MS = 86_400_000;
+function localYesterdayKey(now: Date): string {
+  return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() - 1)).toISOString().slice(0, 10);
+}
 
 function daysAnswer(yesterday: string, today: string, yesterdayTokens: number) {
   return {
@@ -110,8 +112,9 @@ afterEach(() => {
 
 describe("MorningSystem Tokens manager switching", () => {
   it("refetches /usage/days and /usage/day on assistant switch, clears stale data immediately, and ignores out-of-order responses", async () => {
-    const yesterday = localDayKey(new Date(Date.now() - DAY_MS));
-    const today = localDayKey(new Date());
+    const now = new Date();
+    const yesterday = localYesterdayKey(now);
+    const today = localDayKey(now);
     const pending = new Map<string, { gate: Deferred; signal?: AbortSignal }>();
     hub.respond = (path, init) => {
       if (path.startsWith("/usage/days") || path === "/usage/day") {

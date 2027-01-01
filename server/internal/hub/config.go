@@ -38,10 +38,7 @@ type MachineConfig = registry.Entry
 // for (docs/operations/node-update.md "Node packages", docs/operations/docker.md "Node builds"): URL is a release's dl/ (a mirror of the
 // publisher's), "" the hub build's own update URL, "off" never; Proxy an http://[user:pass@]host:port proxy for it
 // (internal/netproxy; "" direct, the environment's proxies are not used).
-type NodePackagesConfig struct {
-	URL   string `json:"url,omitempty"`
-	Proxy string `json:"proxy,omitempty"`
-}
+type NodePackagesConfig = registry.NodePackagesConfig
 
 // UpdateConfig is where the hub looks for its own releases (docs/operations/hub-update.md "Update source"): URL a
 // release's download directory (latest.json and the files it lists, e.g. a GitHub repository's

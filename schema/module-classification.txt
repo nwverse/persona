@@ -159,6 +159,7 @@ go server/internal/assistant/authrelay core
 go server/internal/assistant/autocompact core
 go server/internal/assistant/autofresh core
 go server/internal/assistant/autonomy core
+go server/internal/assistant/autonomy/agentbrowser core
 go server/internal/assistant/autonomy/integration core
 go server/internal/assistant/autonomy/taint core
 go server/internal/assistant/autopull core
@@ -800,8 +801,11 @@ go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
 go server/internal/devices/maintenance core
+go server/internal/devices/usagestore core
 go server/internal/devicewire core
 go server/internal/dialogwire core
+go server/internal/directionid core
+go server/internal/directionid/directionidadapt core
 go server/internal/domainkit/clock core
 go server/internal/domainkit/clock/clocktest core
 go server/internal/domainkit/defect core
@@ -831,6 +835,7 @@ go server/internal/extension/serve core
 go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
+go server/internal/extmgr/agentbrowser core
 go server/internal/extmgr/agentprefix core
 go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/autohandoff core
@@ -853,6 +858,7 @@ go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
+go server/internal/extmgr/marketseed core
 go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/moduleslot core
@@ -1056,6 +1062,7 @@ go server/internal/node/agentexec/claude/ultracode core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core
+go server/internal/node/agentexec/codex/codexask/codexdialog core
 go server/internal/node/agentexec/codex/codexclaims core
 go server/internal/node/agentexec/codex/codexcache core
 go server/internal/node/agentexec/codex/codexdaemon core
@@ -1072,7 +1079,9 @@ go server/internal/node/agentexec/codex/codexresume core
 go server/internal/node/agentexec/codex/codexrewrite core
 go server/internal/node/agentexec/codex/codexspare core
 go server/internal/node/agentexec/codex/codexstart core
+go server/internal/node/agentexec/codex/codexstart/codexterminal core
 go server/internal/node/agentexec/codex/codextakeover core
+go server/internal/node/agentexec/codex/codextakeover/codexhandoff core
 go server/internal/node/agentexec/codex/codexwrapper core
 go server/internal/node/agentexec/codex/traex core
 go server/internal/node/agentexec/cursor core
@@ -1126,7 +1135,6 @@ go server/internal/node/codexapptest core
 go server/internal/node/codexapptest/integration core
 go server/internal/node/codexqueue core
 go server/internal/node/codexrewrite core
-go server/internal/node/codexspare core
 go server/internal/node/compactbeforeinput core
 go server/internal/node/compactliveness core
 go server/internal/node/computerport core
@@ -1156,6 +1164,7 @@ go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core
 go server/internal/node/localext core
+go server/internal/node/localext/agentbrowsermcp core
 go server/internal/node/localext/pluginlease core
 go server/internal/node/localext/program core
 go server/internal/node/machineops core

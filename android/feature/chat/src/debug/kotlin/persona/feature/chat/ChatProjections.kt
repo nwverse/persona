@@ -40,6 +40,16 @@ private class Recent<T : Any>(private val same: (T, T) -> Boolean) {
 private val recentTools = Recent<Item> { a, b -> a === b }
 private val recentLinks = Recent<String> { a, b -> a == b }
 private val recentTitles = Recent<Interaction> { a, b -> a === b }
+private val recentReplies = Recent<Item> { a, b -> a === b }
+
+// Only the same finished assistant text that supplied the language decision. Never request a full reply.
+internal fun observeReplyLanguage(item: Item, locale: String, offered: Boolean,
+    submit: (String, Int, String?, String, Boolean) -> Unit = ProjectionAdapters::replyLanguage) {
+    val text = item.text ?: return
+    if (item.role != "assistant" || item.kind != "text" || item.withdrawn || text.isEmpty() || !recentReplies.admit(item)) return
+    submit(text, item.fullSize ?: 0, item.textLang, locale, offered)
+}
+
 private val sensitiveTools = setOf("secret_run", "secret_handoff", "command_input")
 
 internal fun observeToolPresentation(item: Item, submit: (String, JsonElement?) -> Unit = ProjectionAdapters::toolNames) {

@@ -2,13 +2,11 @@ package assembly
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
@@ -20,16 +18,12 @@ type ModelsPorts = modelsPorts
 
 type modelsPorts struct {
 	AdmissionLauncherGroups  func(ctx context.Context) ([]models.LauncherGroup, bool)
-	AssistantDefaultLauncher func(ctx context.Context) string
-	AssistantID              func() string
 	ModelPurposeAllowed      func(ctx context.Context, purpose string) bool
 	ConversationMachine      func(ctx context.Context, sid string, machine string) string
 	RootMachine              func(sid, machine string) string
 	SameConversationMachine  func(sid, a, b string) bool
 	DeviceLayer              func() models.DeviceLayer
-	ExternalScope            func(ctx context.Context, machine string, sid string) bool
-	ExternalStartScope       func(ctx context.Context, machine string, sid string, pick models.ModelPick) bool
-	GatewayPool              func(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool)
+	ExternalScope            func(ctx context.Context, machine string, sid string, pick models.ModelPick) (allowed, starting bool)
 	LogicalAdapterPick       func(ctx context.Context, machine string, row proto.Session, launcher string) error
 	LogicalExecutionMachine  func(ctx context.Context, machine string, session string) string
 	LogicalIndex             func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
@@ -40,22 +34,14 @@ type modelsPorts struct {
 	NameDesktopStart         func(machine string, started assistantwire.StartedSession)
 	NewLinkedTodo            func(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
 	NodeSessionsWhere        func(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	OrcaChatStarts           func(ctx context.Context, machine string) bool
 	PhysicalDeviceLayer      func() models.DeviceLayer
-	PlacementCandidate       func(ctx context.Context, machine string, rank *int)
-	PlacementHit             func(ctx context.Context, machine string, key string, args i18n.Args)
-	PlacementReason          func(ctx context.Context, key string)
 	ProfileChanged           func(ctx context.Context)
 	ModelPickChanged         func(ctx context.Context, sid string)
 	ReportedModelsChanged    func(ctx context.Context, launcher string)
-	SavedLauncher            func(ctx context.Context) (string, bool)
-	SecretRefs               func() models.LauncherSecrets
 	Settings                 func(ctx context.Context) models.SettingsView
 	SpaceDispatchDefaults    func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	Standalone               func() bool
 	StartEventWrite          func(write func())
 	StartResolvedFrom        func(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
-	StoreInstalled           func() bool
 	TaskModelOn              func(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
 	TaskTierCandidates       func(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
 	TaskViews                func(ctx context.Context) []assistantwire.TaskView
@@ -65,24 +51,23 @@ type modelsPorts struct {
 	IsDirectionLead          func(ctx context.Context, sid string) bool
 	DirectionPinPick         func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
 	FollowAcrossAgents       func(ctx context.Context) bool
-	HistoryTimeout           func() time.Duration
-	TaskStartTimeout         func() time.Duration
-	AgentStartListTimeout    func() time.Duration
 	WorkflowBudgetController func() *workflowbudget.Controller
 	OnWorkflowBudgetResumed  func(ctx context.Context, wf assistantwire.WorkflowID)
 }
 
-// NewModels constructs the models component on the root's narrow ports. Required policy, budget, direction, and
-// isolation ports are verified at construction time so none can be silently dropped.
-func NewModels(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) *models.Component {
+// NewModels constructs the models component on the root's narrow ports and construction options. Required policy,
+// budget, direction, and isolation ports are verified at construction time so none can be silently dropped.
+func NewModels(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts, opts ...models.Option) *models.Component {
 	requireModelsPorts(base, routes, sessions, request, p)
 	h := modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p}
-	return models.New(
-		h,
+	allOpts := make([]models.Option, 0, 3+len(opts))
+	allOpts = append(allOpts,
 		models.WithDirections(h),
 		models.WithConversationPolicy(h),
 		models.WithWorkflowBudget(h),
 	)
+	allOpts = append(allOpts, opts...)
+	return models.New(h, allOpts...)
 }
 
 func requireModelsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) {
@@ -95,7 +80,6 @@ func requireModelsPorts(base platform.Base, routes platform.Routes, sessions pla
 		portCheck{"ConversationMachine", p.ConversationMachine != nil},
 		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
 		portCheck{"ExternalScope", p.ExternalScope != nil},
-		portCheck{"ExternalStartScope", p.ExternalStartScope != nil},
 		portCheck{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
 		portCheck{"IsVisitorConversation", p.IsVisitorConversation != nil},
 		portCheck{"ModelPickChanged", p.ModelPickChanged != nil},
@@ -129,12 +113,6 @@ func (h modelsHost) AdmissionLauncherGroups(ctx context.Context) ([]models.Launc
 	return h.modelsPorts.AdmissionLauncherGroups(ctx)
 }
 
-func (h modelsHost) AssistantDefaultLauncher(ctx context.Context) string {
-	return h.modelsPorts.AssistantDefaultLauncher(ctx)
-}
-
-func (h modelsHost) AssistantID() string { return h.modelsPorts.AssistantID() }
-
 func (h modelsHost) ModelPurposeAllowed(ctx context.Context, purpose string) bool {
 	return h.modelsPorts.ModelPurposeAllowed(ctx, purpose)
 }
@@ -153,16 +131,8 @@ func (h modelsHost) SameConversationMachine(sid, a, b string) bool {
 
 func (h modelsHost) DeviceLayer() models.DeviceLayer { return h.modelsPorts.DeviceLayer() }
 
-func (h modelsHost) ExternalScope(ctx context.Context, machine string, sid string) bool {
-	return h.modelsPorts.ExternalScope(ctx, machine, sid)
-}
-
-func (h modelsHost) ExternalStartScope(ctx context.Context, machine string, sid string, pick models.ModelPick) bool {
-	return h.modelsPorts.ExternalStartScope(ctx, machine, sid, pick)
-}
-
-func (h modelsHost) GatewayPool(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool) {
-	return h.modelsPorts.GatewayPool(ctx, launcher)
+func (h modelsHost) ExternalScope(ctx context.Context, machine string, sid string, pick models.ModelPick) (bool, bool) {
+	return h.modelsPorts.ExternalScope(ctx, machine, sid, pick)
 }
 
 func (h modelsHost) LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error {
@@ -205,24 +175,8 @@ func (h modelsHost) NodeSessionsWhere(machine string, keep func(*proto.Session) 
 	return h.modelsPorts.NodeSessionsWhere(machine, keep)
 }
 
-func (h modelsHost) OrcaChatStarts(ctx context.Context, machine string) bool {
-	return h.modelsPorts.OrcaChatStarts(ctx, machine)
-}
-
 func (h modelsHost) PhysicalDeviceLayer() models.DeviceLayer {
 	return h.modelsPorts.PhysicalDeviceLayer()
-}
-
-func (h modelsHost) PlacementCandidate(ctx context.Context, machine string, rank *int) {
-	h.modelsPorts.PlacementCandidate(ctx, machine, rank)
-}
-
-func (h modelsHost) PlacementHit(ctx context.Context, machine string, key string, args i18n.Args) {
-	h.modelsPorts.PlacementHit(ctx, machine, key, args)
-}
-
-func (h modelsHost) PlacementReason(ctx context.Context, key string) {
-	h.modelsPorts.PlacementReason(ctx, key)
 }
 
 func (h modelsHost) ProfileChanged(ctx context.Context) { h.modelsPorts.ProfileChanged(ctx) }
@@ -235,12 +189,6 @@ func (h modelsHost) ReportedModelsChanged(ctx context.Context, launcher string) 
 	h.modelsPorts.ReportedModelsChanged(ctx, launcher)
 }
 
-func (h modelsHost) SavedLauncher(ctx context.Context) (string, bool) {
-	return h.modelsPorts.SavedLauncher(ctx)
-}
-
-func (h modelsHost) SecretRefs() models.LauncherSecrets { return h.modelsPorts.SecretRefs() }
-
 func (h modelsHost) Settings(ctx context.Context) models.SettingsView {
 	return h.modelsPorts.Settings(ctx)
 }
@@ -249,15 +197,11 @@ func (h modelsHost) SpaceDispatchDefaults(ctx context.Context, space string) ass
 	return h.modelsPorts.SpaceDispatchDefaults(ctx, space)
 }
 
-func (h modelsHost) Standalone() bool { return h.modelsPorts.Standalone() }
-
 func (h modelsHost) StartEventWrite(write func()) { h.modelsPorts.StartEventWrite(write) }
 
 func (h modelsHost) StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error) {
 	return h.modelsPorts.StartResolvedFrom(ctx, r, params, origin)
 }
-
-func (h modelsHost) StoreInstalled() bool { return h.modelsPorts.StoreInstalled() }
 
 func (h modelsHost) TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	return h.modelsPorts.TaskModelOn(ctx, machine, inherited)
@@ -293,14 +237,6 @@ func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (
 
 func (h modelsHost) FollowAcrossAgents(ctx context.Context) bool {
 	return h.modelsPorts.FollowAcrossAgents(ctx)
-}
-
-func (h modelsHost) HistoryTimeout() time.Duration { return h.modelsPorts.HistoryTimeout() }
-
-func (h modelsHost) TaskStartTimeout() time.Duration { return h.modelsPorts.TaskStartTimeout() }
-
-func (h modelsHost) AgentStartListTimeout() time.Duration {
-	return h.modelsPorts.AgentStartListTimeout()
 }
 
 func (h modelsHost) WorkflowBudgetController() *workflowbudget.Controller {

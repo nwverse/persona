@@ -24,7 +24,7 @@ func (n *Node) listenOnce(ctx context.Context) (net.Listener, error) {
 		return nil, err
 	}
 	context.AfterFunc(ctx, func() { owner.close(nil) })
-	readonlyreport.RefreshSocket(ctx, owner, path, codexHookSource{n}, n.codexPool, n.logger)
+	readonlyreport.RefreshSocket(ctx, owner, path, n.hookSource(), n.codexPool, n.logger)
 	go owner.serve(ctx, path, n.logf, nil, func(c net.Conn, binding *socketBinding) {
 		go n.serveHookConn(ctx, c, binding)
 	})

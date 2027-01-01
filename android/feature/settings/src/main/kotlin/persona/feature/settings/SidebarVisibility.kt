@@ -69,10 +69,12 @@ internal fun rememberSidebarVisibility(
                 }
             }
         }
-        pages.filter { page ->
+        val result = pages.filter { page ->
             val key = canonicalSidebarPageKey(page.key)
             canOmitSidebarPage(key) && !isSidebarPageVisible(key, enabledSet, omittedSet)
         }
+        if (persona.core.data.ProjectionAdapters.enabled) observeSidebarVisibility(pages, enabledSet, omittedSet, result)
+        result
     }
     val readOnly = state.syncStatus == NavigationSyncStatus.ReadOnly
     val editable = !readOnly && (

@@ -360,7 +360,7 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 		case stays[i] && !r.taken:
 			now = append(now, r.id)
 		}
-		if pictures := b.local.Pictures(r.images); len(pictures) > 0 {
+		if pictures := b.readPictures(r.images); len(pictures) > 0 {
 			if was.Images == nil {
 				was.Images = make([][]proto.Image, len(rows))
 			}

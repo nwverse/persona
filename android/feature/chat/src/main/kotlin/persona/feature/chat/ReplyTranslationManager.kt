@@ -537,8 +537,12 @@ internal class ReplyTranslationHost(
     /** Whether a reply has Translate at all: not while the owner keeps translation switched off, unless one is on it. */
     fun offered(itemId: String): Boolean = !manager.switchedOff || stateOf(itemId)?.activeForFooter == true
 
-    fun offersInlineButton(item: Item): Boolean =
-        offered(item.id) && ReplyLanguage.offersTranslation(item.textLang, uiLocaleTag) || stateOf(item.id)?.activeForFooter == true
+    fun offersInlineButton(item: Item): Boolean {
+        val eligible = offered(item.id)
+        val byLanguage = eligible && ReplyLanguage.offersTranslation(item.textLang, uiLocaleTag)
+        if (persona.core.data.ProjectionAdapters.enabled && eligible) observeReplyLanguage(item, uiLocaleTag, byLanguage)
+        return byLanguage || stateOf(item.id)?.activeForFooter == true
+    }
 
     fun toggle(item: Item, targetMessage: MessageTarget, fullTextLoader: (suspend (Item) -> String)?) {
         val loader: (suspend () -> String)? = if (item.fullSize != null && fullTextLoader != null) {

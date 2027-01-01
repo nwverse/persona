@@ -1,9 +1,10 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -20,7 +21,7 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 	home := t.TempDir()
 	claudePath := filepath.Join(home, ".claude", "projects", "-home", "s1.jsonl")
 	codexHome := filepath.Join(home, ".codex")
-	n := &Node{home: home, allowTempCodexHomes: true}
+	n := &Node{home: home}
 	resetCodexPool(n)
 	const thread = "abcdef01-1111-4222-8000-000000000020"
 	fixtureSource(n.codexPool, thread, codexdaemon.NewSource(codexHome, thread, ""))

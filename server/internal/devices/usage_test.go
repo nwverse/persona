@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -129,10 +130,10 @@ func (s *usageMemStore) AddUsage(_ context.Context, machine string, buckets []pr
 }
 func (s *usageMemStore) RollupUsage(context.Context, time.Time) (int64, error) { return 0, nil }
 func (s *usageMemStore) PruneUsage(context.Context, time.Time) (int64, error)  { return 0, nil }
-func (s *usageMemStore) UsageSeries(_ context.Context, machine string, from, to time.Time, step int) ([]db.UsageRow, error) {
+func (s *usageMemStore) UsageSeries(_ context.Context, machine string, from, to time.Time, step int) ([]usagestore.UsageRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []db.UsageRow
+	var out []usagestore.UsageRow
 	for _, w := range s.writes {
 		for _, b := range w.buckets {
 			if w.machine == machine && b.Minute >= from.Unix() && b.Minute < to.Unix() {
@@ -150,12 +151,12 @@ type usageBatchMemStore struct {
 	calls []int
 }
 
-func (s *usageBatchMemStore) PutUsages(ctx context.Context, writes []db.UsageWrite) ([]error, error) {
+func (s *usageBatchMemStore) PutUsages(ctx context.Context, writes []usagestore.UsageWrite) ([]error, error) {
 	s.mu.Lock()
 	s.calls = append(s.calls, len(writes))
 	s.mu.Unlock()
 	for _, w := range writes {
-		_ = s.PutUsage(ctx, w.Machine, w.Buckets, w.ReplaceFrom)
+		_ = s.PutUsage(ctx, string(w.Machine), w.Buckets, w.ReplaceFrom)
 	}
 	return nil, nil
 }
@@ -308,5 +309,41 @@ func TestUsageRoute(t *testing.T) {
 	}
 	if code, _ = get("/api/v1/machines/nope/usage"); code != http.StatusNotFound {
 		t.Fatalf("unknown machine: %d", code)
+	}
+}
+
+// A raw *db.DB passed via Options.Store (as assistant/main.go and carrier/carrier.go do in production)
+// must resolve every usage store capability without silently degrading to memory-only behavior.
+func TestResolveUsageStoreFromRawDB(t *testing.T) {
+	d := New(Options{Store: &db.DB{}})
+	if d.usageStore() == nil {
+		t.Fatal("usageStore() returned nil for *db.DB")
+	}
+	if _, ok := d.usageStore().(usageBatchStore); !ok {
+		t.Fatal("usageStore() for *db.DB does not implement usageBatchStore")
+	}
+	if _, ok := d.usageStore().(additiveUsageStore); !ok {
+		t.Fatal("usageStore() for *db.DB does not implement additiveUsageStore")
+	}
+	if _, ok := d.usageHistoryStore(); !ok {
+		t.Fatal("usageHistoryStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageProjectStore(); !ok {
+		t.Fatal("usageProjectStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageDirStore(); !ok {
+		t.Fatal("usageDirStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageBackfillStore(); !ok {
+		t.Fatal("usageBackfillStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageBackfillZstStore(); !ok {
+		t.Fatal("usageBackfillZstStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageDirectionStore(); !ok {
+		t.Fatal("usageDirectionStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageTaskStore(); !ok {
+		t.Fatal("usageTaskStore() returned false for *db.DB")
 	}
 }

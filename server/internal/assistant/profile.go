@@ -1042,9 +1042,6 @@ func (s *Service) MigrateRoutineRelayPushQuiet(ctx context.Context) {
 		func(v *Settings, quiet bool) { v.RoutineRelayPushQuiet = new(quiet) }, errAssistantSettingsUnread, s.logf)
 }
 
-// kbTopicsNow is kbTopics for the knowledge base loop: topic curation is always on.
-func (s *Service) kbTopicsNow() bool { return true }
-
 // launcherNow is the launcher new conversations start with: Model configuration › Main chat's, else the assistant's own.
 func (s *Service) launcherNow(ctx context.Context) string {
 	if rec, err := s.models().ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {

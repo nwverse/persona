@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
@@ -536,7 +539,7 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	var mu sync.Mutex
-	var file codexStartFile
+	var file codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
 			return
@@ -557,7 +560,7 @@ func TestGuardedCodexResumeKeepsItsOriginalReadOnlyMode(t *testing.T) {
 	mu.Lock()
 	args := strings.Join(file.Argv, " ")
 	mu.Unlock()
-	if !strings.Contains(args, strings.Join(codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), " ")) || strings.Contains(args, "--dangerously-bypass") ||
+	if !strings.Contains(args, strings.Join(codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), " ")) || strings.Contains(args, "--dangerously-bypass") ||
 		!strings.Contains(args, "--model gpt-7") || !strings.Contains(args, "resume "+startThread) {
 		t.Fatalf("guarded resume changed the original constraints: %s", args)
 	}

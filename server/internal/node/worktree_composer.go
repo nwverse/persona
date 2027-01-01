@@ -38,24 +38,6 @@ func rejectComposerFields(ctx context.Context, raw json.RawMessage) error {
 	return composerError(worktreeComposerContext(ctx, raw), "composer_required")
 }
 
-func (orcaLocal) ComposerRepo(ctx context.Context, path string) (proto.WorktreePrepare, error) {
-	repo, err := localws.RepoAt(ctx, path)
-	if err != nil {
-		return proto.WorktreePrepare{}, err
-	}
-	if err = localws.RequireCommit(ctx, repo); err != nil {
-		return proto.WorktreePrepare{}, err
-	}
-	return proto.WorktreePrepare{Root: repo.Root(), RepoName: repo.Name(), Branch: repo.Branch()}, nil
-}
-
-func (orcaLocal) CheckBranch(ctx context.Context, dir, branch string) error {
-	return localws.CheckBranch(ctx, dir, branch)
-}
-func (orcaLocal) BranchExists(ctx context.Context, dir, branch string) bool {
-	return localws.BranchExists(ctx, dir, branch)
-}
-
 // Composer operations use runtime identities, never a client-supplied checkout path. Legacy branch/path creation
 // remains available to old clients and other terminal hosts.
 func (n *Node) orcaWorkspace(ctx context.Context, kind, id string) (*orcahost.Host, orcahost.Worktree, []orcahost.Worktree, func(), error) {

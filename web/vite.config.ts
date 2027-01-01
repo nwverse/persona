@@ -19,6 +19,8 @@ import { earlyEntryIds, holdLazyImports } from "./hold-lazy-imports";
 import { pageTokensPlugin } from "./page-tokens";
 import { thirdPartyLicenses } from "./third-party-licenses";
 import { compatBootstrap } from "./compat-bootstrap";
+import { testFilesReadOnce } from "./test-first-reads";
+import { testModulesInMemory } from "./test-pool";
 import { testCompileCacheEnv, testWorkerLimit } from "./test-scheduling";
 import { CORE_ONLY, coreOnly } from "./core-only";
 import { configDefaults } from "vitest/config";
@@ -513,7 +515,7 @@ const SHARED_PROTECTED_DYNAMIC_ROOTS = [
 
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
-  plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
+  plugins: [coreOnly(), testWorkerLimit(), testModulesInMemory(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, testFilesReadOnce(), pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
     compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), lazyPreloads.plugin, sourceOffsets()],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   // Group-has selectors in a shape Chrome can narrow (src/lib/has-selectors.ts).

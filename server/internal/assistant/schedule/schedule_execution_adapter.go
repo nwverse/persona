@@ -289,7 +289,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			params, err := c.taskSourceParams(ctx, t, c.directionTaskPrompt(ctx, t, due, now, loc, manual, kb), sourceCwd, c.host.Lang(ctx))
 			if err == nil {
 				params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
-				if err := c.host.ValidateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
+				if err := c.validateTaskSelections(ctx, t.MachineID, t.SessionID, params, t.PromptSelections); err != nil {
 					return taskAttemptResult{task: t, run: run, err: err}
 				}
 			}
@@ -331,7 +331,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				run.MachineID, run.SessionID = t.MachineID, t.SessionID
 				run.Conversation = "source"
 				run.Execution = c.sourceTaskExecution(ctx, t, params)
-				c.host.ScheduledWake(t.SessionID, time.Now()) // a new chain of messages between conversations (#10099)
+				c.scheduledWake(t.SessionID, time.Now()) // a new chain of messages between conversations (#10099)
 				c.host.Logf("task %s ran %s after its time", t.ID, lateness(due, time.Now()))
 				startRun(&m)
 				return taskAttemptResult{sess: proto.Session{MachineID: t.MachineID, SessionID: t.SessionID}, handled: true}
@@ -440,7 +440,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				model.releaseProbe = nil // the node accepted the turn
 				run.Conversation = "resumed"
 				run.Execution = &resumed
-				c.host.ScheduledWake(t.RunSessionID, time.Now()) // a new chain of messages between conversations (#10099)
+				c.scheduledWake(t.RunSessionID, time.Now()) // a new chain of messages between conversations (#10099)
 				c.host.Logf("task %s ran %s after its time (its conversation %s)", t.ID, lateness(due, time.Now()), textfmt.Short(t.RunSessionID))
 				startRun(&m)
 				return taskAttemptResult{sess: proto.Session{MachineID: t.RunMachineID, SessionID: t.RunSessionID}, handled: true}
@@ -452,7 +452,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				return taskAttemptResult{err: errScheduledBusyDeferred, handled: true}
 			}
 			if !taskConversationUnavailable(err, t.RunSessionID) {
-				unknown := !preparationFailed && c.host.SendUnknown(err)
+				unknown := !preparationFailed && c.sendUnknown(err)
 				if unknown {
 					run.OriginMachineID, run.OriginSessionID = t.RunMachineID, t.RunSessionID
 				}

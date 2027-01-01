@@ -2,6 +2,15 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## An edit label is not a rewind decision (#52822)
+
+A busy conversation can still show Edit, and a message with images on an older node can show Edit as new
+while allowing a conversation rewind. Check both decisions independently. Only a peer advertising any-point
+rewind can offer a stop, and only owner text goes back into the composer.
+
+Older branch payloads can omit the anchor already present in the active version group. An empty anchor is
+explicit: it precedes the first message. Missing or invalid time hints must not hide explicitly anchored cards.
+
 ## A tool name must be a string (#52259)
 
 Serde can decode `{"Edit":null}` as the unit variant `Edit`. That would turn a malformed tool name into a
@@ -503,6 +512,9 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## Structural tool-input clipping must count its own marker (#2907)
 
+- Count bytes in the reader's own encoding (#52736). For example `1e20` costs four bytes on the incoming wire but
+  21 after `JSON.stringify`. A line separator costs three bytes in the SDK and six in Go. Check entire outputs from
+  both readers; a matching kept count alone can hide a wrong original size in the note.
 - A size-indexed clip pass must include the appended marker, its root comma and every change in the omission counts before
   deciding to stop. Excluding the marker makes an exactly full result cross the budget only when the final JSON is encoded.
   Keep the marker as a fixed root suffix: ordinary tail removal would otherwise delete it when the root is the widest object.

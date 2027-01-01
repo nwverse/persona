@@ -5,8 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -23,7 +21,7 @@ func SetSnapshotAgent(task *prompts.SnapshotTask, last proto.Session, now time.T
 	if doing := strings.TrimSpace(last.Activity); doing != "" && (working || task.Last == "") {
 		task.Doing = textfmt.Clip(textfmt.OneLine(doing), 80)
 		if working && last.ActivityAt != nil && now.Sub(*last.ActivityAt) >= time.Minute {
-			task.DoingFor = schedule.HumanDuration(now.Sub(*last.ActivityAt))
+			task.DoingFor = textfmt.HumanDuration(now.Sub(*last.ActivityAt))
 		}
 	}
 	for _, sa := range last.Subagents {
@@ -32,7 +30,9 @@ func SetSnapshotAgent(task *prompts.SnapshotTask, last proto.Session, now time.T
 		}
 	}
 	task.Workflows = SnapshotRunningWorkflows(last, now)
-	task.Plan = livesnapshot.Plan(last)
+	if p := last.Plan; p != nil && p.Total > 0 {
+		task.Plan = &prompts.SnapshotAgentPlan{Done: p.Done, Total: p.Total, Current: textfmt.Clip(textfmt.OneLine(p.Current), 60)}
+	}
 }
 
 // SnapshotRunningWorkflows are c's background workflow runs still running, as the snapshot tells them (#2935).
@@ -45,7 +45,7 @@ func SnapshotRunningWorkflows(c proto.Session, now time.Time) []prompts.Snapshot
 		sw := prompts.SnapshotWorkflow{Name: cmp.Or(w.Name, w.Summary, w.TaskID.String()), Phase: w.Phase.String(), PhaseIndex: w.PhaseIndex,
 			Phases: len(w.Phases), Done: w.AgentsDone, Started: w.AgentsStarted}
 		if d := now.Sub(w.StartedAt); !w.StartedAt.IsZero() && d >= time.Minute {
-			sw.For = schedule.HumanDuration(d)
+			sw.For = textfmt.HumanDuration(d)
 		}
 		out = append(out, sw)
 	}

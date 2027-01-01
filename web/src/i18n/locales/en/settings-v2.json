@@ -31,7 +31,7 @@
   "hint_memory": "About me, automatic memories, curation policies, and direction notes",
   "hint_knowledge": "Topic organization, chat and document rules, and retention",
   "hint_automation": "AI twin, session triage, routines, watches, and task dispatch",
-  "hint_safety": "Default permissions, approval confirmations, outbound rules, and standing grants",
+  "hint_safety": "Permission presets, workspace, personal domains, credentials, outbound rules, and standing grants",
   "hint_background_ai": "Switches, models, and usage for background agents, session triage, memory, and reviews",
   "hint_models": "Providers, runtimes, execution channels, and model routing",
   "hint_agents": "Agent preferences, list display, CLI engines, hidden folders, and named sessions",
@@ -466,5 +466,6 @@
   "usage_confirm": "Clear all counts",
   "usage_cleared": "Cleared",
   "usage_failed": "Could not update counts. Check the current setting.",
-  "usage_retry": "Check again"
+  "usage_retry": "Check again",
+  "copy_permission_boundary_note": "This copies only the five portable preferences above and does not copy permission tiers, approvals, secrets, or local paths."
 }

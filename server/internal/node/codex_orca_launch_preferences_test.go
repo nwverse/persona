@@ -14,7 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
@@ -34,9 +38,9 @@ type orcaCodexPreferenceFixture struct {
 func newOrcaCodexPreferenceFixture(t *testing.T, launchers map[string][]string) *orcaCodexPreferenceFixture {
 	t.Helper()
 	withCodexLaunchers(t, launchers)
-	oldWait := codexStartWait
-	codexStartWait = 5 * time.Second
-	t.Cleanup(func() { codexStartWait = oldWait })
+	oldWait := codexterminal.StartWait
+	codexterminal.StartWait = 5 * time.Second
+	t.Cleanup(func() { codexterminal.StartWait = oldWait })
 
 	n, _, o, _, home := orcaNode(t)
 	n.shellSettled = true
@@ -75,7 +79,7 @@ func (f *orcaCodexPreferenceFixture) capture(text string) error {
 	if err != nil {
 		return fmt.Errorf("read Codex start file: %w", err)
 	}
-	var file codexStartFile
+	var file codexstart.StartFile
 	if err := json.Unmarshal(b, &file); err != nil {
 		return fmt.Errorf("decode Codex start file: %w", err)
 	}
@@ -225,7 +229,7 @@ func TestOrcaCodexLaunchPreferencesBypassConfiguredLaunchersAndExplicitModes(t *
 		{
 			name: "explicit plan mode",
 			mode: "plan",
-			want: append([]string{"codex"}, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...),
+			want: append([]string{"codex"}, codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs()...),
 		},
 		{
 			name: "explicit bypass mode",

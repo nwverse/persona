@@ -690,7 +690,7 @@ pub(crate) fn timestamp_text(nanoseconds: i128) -> Option<String> {
 }
 
 // Howard Hinnant's inverse civil calendar calculation, with 1970-01-01 as day zero.
-fn civil_from_days(days: i128) -> (i128, i128, i128) {
+pub(crate) fn civil_from_days(days: i128) -> (i128, i128, i128) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days - era * 146_097;
