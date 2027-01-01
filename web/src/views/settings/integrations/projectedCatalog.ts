@@ -233,6 +233,35 @@ export function isExtensionProviderMissing(item: {
 }
 
 /**
+ * True when a catalog-only `builtin_extension` module was rejected at load time (no standalone extension exists
+ * to inspect). Detail routing keeps this failure on `BuiltinModuleDetail` so the user sees the load-failure reason
+ * and module recovery switch instead of hitting a missing `/extensions/<id>` record.
+ */
+export function isBuiltinExtensionLoadFailed(item: {
+  origin?: string;
+  module_lifecycle?: {
+    enabled?: boolean;
+    compiled?: boolean;
+    loaded?: boolean;
+    restart_required?: boolean;
+    reason?: string;
+  };
+  effective?: {
+    reason_code?: string;
+    provider_missing?: boolean;
+  };
+}): boolean {
+  const lifecycle = item.module_lifecycle;
+  return item.origin === "builtin_extension" &&
+    Boolean(lifecycle?.compiled) &&
+    !lifecycle?.loaded &&
+    !lifecycle?.restart_required &&
+    Boolean(lifecycle?.reason) &&
+    item.effective?.reason_code === "module_load_failed" &&
+    item.effective?.provider_missing !== true;
+}
+
+/**
  * Recomputes category counts when the client filters legacy provider-missing placeholders out of an
  * older Hub's catalog payload; passes through the Hub's category metadata unchanged when nothing was filtered.
  */

@@ -983,6 +983,52 @@ describe("Unified capability detail lifecycle, migrated configs, contributions &
     expect(host.querySelector('[data-integration-slot="module_lifecycle"] [data-module-lifecycle-row="recording"]')).not.toBeNull();
   });
 
+  it("keeps a rejected catalog-only builtin_extension failure on BuiltinModuleDetail without extension GETs", async () => {
+    const roster = makeRoster([{ id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true }]);
+    installRoster(roster);
+    const requestedPaths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/api/v1/managers") return Response.json(roster);
+      if (url.pathname === "/api/v1/assistant/capabilities/extension/recording") {
+        return Response.json({
+          item: {
+            ref: { manager: "assistant", kind: "extension", id: "recording" },
+            name: "Recording", origin: "builtin_extension", categories: ["apps"], tier: "featured",
+            availability: { state: "unavailable", reason: "runtime_error" },
+            module_lifecycle: {
+              module_id: "recording", enabled: true, loaded: false, compiled: true,
+              restart_required: false, hot_reload: false, reason: "Built-in module failed to load.",
+            },
+            effective: {
+              usable: false, state: "unavailable", reason_code: "module_load_failed",
+              reason: "Built-in module failed to load.", next_action: "inspect_error", provider_missing: false,
+            },
+          },
+          sections: [],
+        });
+      }
+      if (url.pathname.startsWith("/api/v1/extensions/recording")) {
+        return Response.json({ error: "missing" }, { status: 404 });
+      }
+      return Response.json({});
+    }));
+
+    await act(async () => root.render(
+      <Integrations
+        route={{ scope: { kind: "current" }, view: { kind: "extension", id: "recording" }, filter: "all" }}
+        onOpen={() => {}} onBack={() => {}}
+      />,
+    ));
+    await settle();
+
+    expect(requestedPaths.some((path) => path.startsWith("/api/v1/extensions/recording"))).toBe(false);
+    expect(host.querySelector("[data-module-provider-missing]")).toBeNull();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Built-in module failed to load.");
+    expect(host.querySelector('[data-settings-row="module-switch"] [role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+  });
+
   it("keeps an installed extension with a missing child dependency on ExtensionCapabilityDetail", async () => {
     const roster = makeRoster([{ id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true }]);
     installRoster(roster);

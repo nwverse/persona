@@ -12,7 +12,8 @@ import { MANAGER_HEADER, resetManagerChoice } from "../../../lib/manager-choice"
 import { resetRoster, setRoster } from "../../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
 import {
-  capabilityCatalogItem, isExtensionProviderMissing, projectedCatalogItem, visibleCapabilityCategories,
+  capabilityCatalogItem, isBuiltinExtensionLoadFailed, isExtensionProviderMissing, projectedCatalogItem,
+  visibleCapabilityCategories,
 } from "./projectedCatalog";
 import { groupIntegrationItems } from "./catalog";
 import { capabilityDetailModel, projectedDetailModel } from "./projectedDetail";
@@ -465,5 +466,40 @@ describe("retired extension provider-missing placeholders in the catalog list", 
     expect(row.alertTone).toBeUndefined();
     expect(row.statusText).toBe(t("settings-integrations.status_not_installed"));
     expect(groupIntegrationItems([row]).attention).toHaveLength(0);
+  });
+
+  it("identifies rejected catalog-only builtin_extension load failures without hijacking live or installed extensions", () => {
+    const rejected = {
+      origin: "builtin_extension",
+      availability: { state: "unavailable", reason: "runtime_error" },
+      module_lifecycle: {
+        module_id: capabilityModuleID("recording"), enabled: true, loaded: false, compiled: true,
+        restart_required: false, hot_reload: false, reason: "Failed to load module.",
+      },
+      effective: {
+        usable: false, state: "unavailable", reason_code: "module_load_failed",
+        next_action: "inspect_error", provider_missing: false,
+      },
+    };
+    expect(isBuiltinExtensionLoadFailed(rejected)).toBe(true);
+    // Turning the rejected module off still keeps detail routing on BuiltinModuleDetail while unloaded.
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      module_lifecycle: { ...rejected.module_lifecycle, enabled: false },
+    })).toBe(true);
+    // Installed extensions, live builtin_extension hosts, and provider_missing placeholders do not match.
+    expect(isBuiltinExtensionLoadFailed({ ...rejected, origin: "installed_extension" })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      module_lifecycle: { ...rejected.module_lifecycle, loaded: true },
+    })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      effective: { ...rejected.effective, provider_missing: true },
+    })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      effective: { ...rejected.effective, reason_code: "runtime_error" },
+    })).toBe(false);
   });
 });
