@@ -146,6 +146,7 @@ emulator results never fill the physical-device column.
 | `forward` / `time_rule` / `input_clip` | [12 forward operations](../../spec/fixtures/forward/README.md), [12 time forms](../../spec/fixtures/time-rule/README.md), [21 arguments per encoder](../../spec/fixtures/input-clip/README.md) and bounded matrices | All 66 under CheckJNI, debug/test only | All 66, independent C11 client | | All 66 through both the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52736) | No device run |
 | `rewind_edit` | [36 edit decisions, 26 rewind points and 8 branch views](../../spec/fixtures/rewind-edit/README.md), bounded matrices and malformed inputs | All 70 under CheckJNI, plus Kotlin edit and branch comparisons | All 70, independent C11 client | | All 70 through the helper, optional hook and TypeScript fallback | Compile and declaration checks only | No production reader switch (#52822) | No device run |
 | `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52893) | No device run |
+| `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52938) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `timeline_highlights` / `todo_wait` / `onboarding` | [7 transcripts and 3 cold overlays](../../spec/fixtures/timeline-highlights/README.md), [14 wait reasons](../../spec/fixtures/todo-wait/README.md), [8 setup traces](../../spec/fixtures/onboarding/cases.json) and bounded matrices | All 32 under CheckJNI, host/debug only | All 32, independent C11 client | | All 32 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52876) | No device run |
@@ -1118,6 +1119,49 @@ PERSONA_GRAPH_TRACE="$trace_dir/graphs.json" cargo test --locked -p persona-core
 ../../android/gradlew -p ../../android -PpersonaGraphTrace="$trace_dir/graphs.json" :feature:settings:testDebugUnitTest --tests '*ExtensionGraphLayoutTest'
 ```
 
+## Session detail, provider import links and retained Inbox sources (#52938)
+
+For native maintainers checking existing contracts without a running hub. All three off-thread projections take
+`{operation, input}` (at most 512 KiB of UTF-8). A malformed request returns an empty C buffer, an empty JNI string
+or a NAPI error. The optional ArkTS hooks run the supplied TypeScript reader once on missing symbols, call failure
+or rejected results. No screen calls them. Android Release excludes all three pairs of C and JNI exports.
+
+- `session_info` takes `target: {machine_id, session_id}` inside `input`. `detail` adds `lookup` and the original
+  JSON `body`. Reject conflicting IDs before reading deletion markers, archives or capabilities. Fill a missing
+  machine on an archived Agent, never on unlisted history. An unlisted row needs an explicit read grant and send
+  denial. Replace its capability table rather than merging it. `errors` takes the HTTP `status` and body **text**:
+  only a readable, confirmed not-found response allows a prefix lookup. A 200 tombstone has no row; its native
+  `deleted` classification is not an instruction to clear an outbox. Web records deletion only on a matching
+  404/410 error. `server` replays `ResolveInfo` with the owner, listed row if present, optional deletion ledger
+  and either `raw_body` or `call_error`. Keep the original body on passthrough. The hub treats a null session ID as
+  absent and an empty status as unspecified. A failed RPC returns the archived row's own machine ID (empty for an
+  old snapshot); a client fills the machine on accepting that row. A zero archive timestamp never replaces a node
+  timestamp. Native clients clear pending switches on unlisted rows; Web retains that metadata without enabling it.
+- `provider_import_link` accepts `encode` with a listed provider and an optional separately pasted key. It never
+  reads a stored key. Preserve insertion order, compact UTF-8 and unpadded base64url. Try model details, IDs only,
+  then no models. A non-shareable provider returns `payload: null`. The copy dialog follows browser URL syntax;
+  the hub rejects malformed path escapes and percent-encoded ASCII host letters when importing. `links` accepts
+  `{text}` and returns format, ordered draft fields and notes. Validate all endpoints before picking one. A valid
+  payload with a shell expression in its endpoint names the provider in `url_shell`, not the rejected address;
+  omit a name that itself resembles a credential or contains the pasted key. Never log the request, fragment or
+  reply: a valid link may carry a key. This reader never opens a URL or runs a command. The hub remains the
+  authority for parsing and saving. Shell and configuration-file imports are outside the link contract.
+- `inbox_sources` accepts `presence` with a map of offers, including false entries, and optional `stored_sources`.
+  Unknown retention keeps an entry visible. Source IDs come from the caller, not a compiled connector list.
+  `options` trims and deduplicates `source_options` in wire order and returns the name, label and display label.
+
+The [fixture adapter](tests/session_provider_inbox_cases.py) expands the [ordered manifest](tests/session_provider_inbox_manifest.json)
+without calling Rust. Each host compares complete results, not only the decision tags. The optional
+[differential](tests/session_provider_inbox_differential.mjs) also drives Go through test overlays and Kotlin through
+isolated test sources, with no feature dependency in Core. It compares the real Web readers and ArkTS Inbox helpers.
+It checks non-links separately when the general paste route goes on to parse a shell assignment after `&`.
+From `native/app-core` with Go, JDK 21, the Android SDK, Node.js 24, Python 3 and the locked Web dependencies:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/session_provider_inbox_differential.mjs
+```
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1552,6 +1596,8 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 `persona_core_project_rewind_edit` for 36 eligibility decisions, 26 rewind points and eight branch views,
 `persona_core_project_graph_layout` for 19 graphs, `persona_core_project_minutes_wait` for 17 lines and ten
 published snapshots, `persona_core_project_prompt_cache` for six estimates,
+`persona_core_project_session_info` for 53 lookups, `persona_core_project_provider_import_link` for seven encodes
+and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and one list of choices,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -1593,7 +1639,8 @@ sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
 file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
 injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, rewind/edit, forwarding, relative
-time, tool input clipping, filed to-do counts, preference scope, raw file probes, extension checks, state and
+time, tool input clipping, session details, provider links, source choices, filed to-do counts, preference scope,
+raw file probes, extension checks, state and
 static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the
 complete expected objects for two `session_state` and eleven `hub_state` fixtures through `NativeBridge.projectState`.
 The pure fixture adapter in `persona_core::state` is shared with the ArkTS host helper; no second state machine,

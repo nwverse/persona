@@ -1,4 +1,4 @@
-package db
+package sentstore
 
 import (
 	"context"
@@ -12,15 +12,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
-	d := open(t)
+	s, _, exec := openSentStore(t)
 	ctx := context.Background()
 
 	// 1. Legacy N-1 row (settled_seq IS NULL): COALESCE(settled_seq, id) provides seamless monotonic ordering.
 	var legacyID int64
-	if err := d.pool.QueryRow(ctx, `
+	if err := exec.QueryRow(ctx, `
 		INSERT INTO sent_as_user (connector, action, target, text, summary, origin, let_through)
 		VALUES ('conn_legacy', 'message_send', '{"chat":"legacy_1","account_scope":"acct_1","target_kind":"group"}'::jsonb,
 			'legacy send', 'legacy send', '{}'::jsonb, '{"outcome":"sent"}'::jsonb)
@@ -28,7 +29,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	`).Scan(&legacyID); err != nil {
 		t.Fatalf("insert legacy row: %v", err)
 	}
-	legacySeq, err := d.CurrentSentAsUserSeq(ctx)
+	legacySeq, err := s.CurrentSentAsUserSeq(ctx)
 	if err != nil || legacySeq < legacyID {
 		t.Fatalf("CurrentSentAsUserSeq after legacy = %d (legacyID=%d), err=%v", legacySeq, legacyID, err)
 	}
@@ -45,7 +46,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			id, _, err := d.RecordSentAsUserIntent(ctx, SentAsUser{
+			id, _, err := s.RecordSentAsUserIntent(ctx, SentAsUser{
 				Connector:       "conn_a",
 				Action:          "message_send",
 				Target:          json.RawMessage(`{"chat":"chat_race","account_scope":"acct_1","target_kind":"group"}`),
@@ -78,7 +79,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	// 2b. Oversized (>128 byte) outbound_event_id is truncated BEFORE locking/lookup so replays deduplicate
 	// and let_through->>'outbound_event_id' stays synced with the stored column.
 	longEv := connectorwire.OutboundEventID("obe_" + strings.Repeat("a", 160))
-	idLong1, exLong1, err := d.RecordSentAsUserIntent(ctx, SentAsUser{
+	idLong1, exLong1, err := s.RecordSentAsUserIntent(ctx, SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"chat_long","account_scope":"acct_1","target_kind":"group"}`),
@@ -90,7 +91,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	if err != nil || exLong1 {
 		t.Fatalf("first long event intent = (%d, %v, %v)", idLong1, exLong1, err)
 	}
-	idLong2, exLong2, err := d.RecordSentAsUserIntent(ctx, SentAsUser{
+	idLong2, exLong2, err := s.RecordSentAsUserIntent(ctx, SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"chat_long","account_scope":"acct_1","target_kind":"group"}`),
@@ -102,7 +103,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	if err != nil || !exLong2 || idLong2 != idLong1 {
 		t.Fatalf("oversized event replay = (%d, %v, %v), want (%d, true, nil)", idLong2, exLong2, err, idLong1)
 	}
-	gotLong, okLong, err := d.SentAsUserByID(ctx, idLong1)
+	gotLong, okLong, err := s.SentAsUserByID(ctx, idLong1)
 	if err != nil || !okLong || len(gotLong.OutboundEventID) != 128 {
 		t.Fatalf("gotLong = %+v (ok=%v err=%v)", gotLong, okLong, err)
 	}
@@ -116,7 +117,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	// Send A started FIRST (still pending). Send B starts SECOND and settles FIRST.
 	// Draft snapshots CurrentSentAsUserSeq() == B.settled_seq.
 	// Send A settles SECOND -> A.settled_seq MUST be strictly greater than draftSeq (B.settled_seq)!
-	idB, existingB, err := d.RecordSentAsUserIntent(ctx, SentAsUser{
+	idB, existingB, err := s.RecordSentAsUserIntent(ctx, SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"chat_race","account_scope":"acct_1","target_kind":"group"}`),
@@ -131,34 +132,34 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	}
 
 	// Cursor pagination PendingSentAsUsersAfter returns A then B without looping.
-	page1, err := d.PendingSentAsUsersAfter(ctx, 0, 1)
+	page1, err := s.PendingSentAsUsersAfter(ctx, 0, 1)
 	if err != nil || len(page1) != 1 || page1[0].ID != idA {
 		t.Fatalf("PendingSentAsUsersAfter page1 = %+v (err=%v), want [%d]", page1, err, idA)
 	}
-	page2, err := d.PendingSentAsUsersAfter(ctx, idA, 10)
+	page2, err := s.PendingSentAsUsersAfter(ctx, idA, 10)
 	if err != nil || len(page2) != 1 || page2[0].ID != idB {
 		t.Fatalf("PendingSentAsUsersAfter page2 = %+v (err=%v), want [%d]", page2, err, idB)
 	}
 
 	// Reject non-terminal or invalid outcomes on SetSentAsUserSettlementSeq.
 	for _, badOutcome := range []string{"", "pending", "bogus_status"} {
-		if _, _, err := d.SetSentAsUserSettlementSeq(ctx, idB, badOutcome, "", "", nil); err == nil {
+		if _, _, err := s.SetSentAsUserSettlementSeq(ctx, idB, badOutcome, "", "", nil); err == nil {
 			t.Fatalf("SetSentAsUserSettlementSeq accepted invalid/non-terminal outcome %q", badOutcome)
 		}
 	}
 
 	// Settle B first.
-	seqB, transB, err := d.SetSentAsUserSettlementSeq(ctx, idB, "sent", "msg_b", "", nil)
+	seqB, transB, err := s.SetSentAsUserSettlementSeq(ctx, idB, "sent", "msg_b", "", nil)
 	if err != nil || !transB || seqB <= idB {
 		t.Fatalf("settle B = (%d, %v, %v), want seqB > %d", seqB, transB, err, idB)
 	}
-	draftSeq, err := d.CurrentSentAsUserSeq(ctx)
+	draftSeq, err := s.CurrentSentAsUserSeq(ctx)
 	if err != nil || draftSeq != seqB {
 		t.Fatalf("draftSeq = %d, want %d (err=%v)", draftSeq, seqB, err)
 	}
 
 	// Settle A second (even though idA < idB!) and verify reserved target keys cannot be overwritten.
-	seqA, transA, err := d.SetSentAsUserSettlementSeq(ctx, idA, "sent", "msg_a", "", map[string]string{
+	seqA, transA, err := s.SetSentAsUserSettlementSeq(ctx, idA, "sent", "msg_a", "", map[string]string{
 		"conversation":    "canon_race",
 		"chat_scope":      "bot_dm",
 		"account_scope":   "evil_acct",
@@ -172,11 +173,11 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	}
 
 	// Replay settlement on A is strictly idempotent: outcome, message_ref, and settled_seq NEVER mutate!
-	seqAReplay, transAReplay, err := d.SetSentAsUserSettlementSeq(ctx, idA, "outcome_unknown", "msg_overwrite", "", nil)
+	seqAReplay, transAReplay, err := s.SetSentAsUserSettlementSeq(ctx, idA, "outcome_unknown", "msg_overwrite", "", nil)
 	if err != nil || transAReplay || seqAReplay != seqA {
 		t.Fatalf("replay settle A = (%d, %v, %v), want (%d, false, nil)", seqAReplay, transAReplay, err, seqA)
 	}
-	gotA, found, err := d.SentAsUserByID(ctx, idA)
+	gotA, found, err := s.SentAsUserByID(ctx, idA)
 	if err != nil || !found || gotA.MessageRef != "msg_a" || gotA.SettledSeq != seqA || gotA.OutboundEventID != eventA {
 		t.Fatalf("gotA after replay = %+v (found=%v err=%v)", gotA, found, err)
 	}
@@ -188,7 +189,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 	}
 
 	// AfterSettledSeq finds rows across both legacy NULL settled_seq and new settled_seq > legacyID.
-	afterLegacy, err := d.QuerySendFacts(ctx, SendFactQuery{AfterSettledSeq: legacyID, DeliveredOnly: true})
+	afterLegacy, err := s.QuerySendFacts(ctx, SendFactQuery{AfterSettledSeq: legacyID, DeliveredOnly: true})
 	if err != nil {
 		t.Fatalf("QuerySendFacts AfterSettledSeq: %v", err)
 	}
@@ -202,7 +203,7 @@ func TestSentAsUserIntentIdempotencyAndOutOfOrderSettlementSeq(t *testing.T) {
 }
 
 func TestSettleSendingToUnknownAndAtomicReconcilePending(t *testing.T) {
-	d := open(t)
+	s, d, _ := openSentStore(t)
 	ctx := context.Background()
 
 	if _, err := d.ClaimSend(ctx, "inbox:sending-1", "m1", "s1"); err != nil {
@@ -211,7 +212,7 @@ func TestSettleSendingToUnknownAndAtomicReconcilePending(t *testing.T) {
 	if _, err := d.ClaimSend(ctx, "inbox:delivered-1", "m1", "s1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.SettleSend(ctx, "inbox:delivered-1", SendStateDelivered); err != nil {
+	if err := d.SettleSend(ctx, "inbox:delivered-1", db.SendStateDelivered); err != nil {
 		t.Fatal(err)
 	}
 
@@ -220,7 +221,7 @@ func TestSettleSendingToUnknownAndAtomicReconcilePending(t *testing.T) {
 		t.Fatalf("SettleSendingToUnknown(sending) = (%v, %v), want (true, nil)", changed, err)
 	}
 	state, err := d.SendState(ctx, "inbox:sending-1")
-	if err != nil || state != SendStateUnknown {
+	if err != nil || state != db.SendStateUnknown {
 		t.Fatalf("state after transition = %q (err=%v), want unknown", state, err)
 	}
 
@@ -230,7 +231,7 @@ func TestSettleSendingToUnknownAndAtomicReconcilePending(t *testing.T) {
 		t.Fatalf("SettleSendingToUnknown(delivered) = (%v, %v), want (false, nil)", changedDeliv, err)
 	}
 	stateDeliv, err := d.SendState(ctx, "inbox:delivered-1")
-	if err != nil || stateDeliv != SendStateDelivered {
+	if err != nil || stateDeliv != db.SendStateDelivered {
 		t.Fatalf("delivered state mutated = %q (err=%v)", stateDeliv, err)
 	}
 
@@ -238,7 +239,7 @@ func TestSettleSendingToUnknownAndAtomicReconcilePending(t *testing.T) {
 	if _, err := d.ClaimSend(ctx, "inbox:atomic-1", "m1", "s1"); err != nil {
 		t.Fatal(err)
 	}
-	rowID, _, err := d.RecordSentAsUserIntent(ctx, SentAsUser{
+	rowID, _, err := s.RecordSentAsUserIntent(ctx, SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"c_atomic","account_scope":"acct_1","target_kind":"group"}`),
@@ -250,23 +251,23 @@ func TestSettleSendingToUnknownAndAtomicReconcilePending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq, transitioned, err := d.ReconcilePendingSentAsUser(ctx, rowID, "inbox:atomic-1")
+	seq, transitioned, err := s.ReconcilePendingSentAsUser(ctx, rowID, "inbox:atomic-1")
 	if err != nil || !transitioned || seq <= rowID {
 		t.Fatalf("ReconcilePendingSentAsUser = (%d, %v, %v)", seq, transitioned, err)
 	}
 	stAfter, err := d.SendState(ctx, "inbox:atomic-1")
-	if err != nil || stAfter != SendStateUnknown {
+	if err != nil || stAfter != db.SendStateUnknown {
 		t.Fatalf("atomic claim state = %q (err=%v), want unknown", stAfter, err)
 	}
 	// Replay returns transitioned=false without mutating settled_seq.
-	seq2, trans2, err := d.ReconcilePendingSentAsUser(ctx, rowID, "inbox:atomic-1")
+	seq2, trans2, err := s.ReconcilePendingSentAsUser(ctx, rowID, "inbox:atomic-1")
 	if err != nil || trans2 || seq2 != seq {
 		t.Fatalf("atomic replay = (%d, %v, %v), want (%d, false, nil)", seq2, trans2, err, seq)
 	}
 }
 
 func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 
 	// 0. COLLATE "C" check: mixed-case and underscore pairs that disagree under non-C collations
@@ -287,7 +288,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 			right: OutboundTargetAliasEndpoint{Connector: "conn_c", Target: "chat_1", Thread: "t_lower"},
 		},
 	} {
-		st, conf, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+		st, conf, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 			AccountScope:   "acct_collate",
 			Kind:           connectorwire.TargetKindGroup,
 			Left:           pair.left,
@@ -306,7 +307,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	epBThr := OutboundTargetAliasEndpoint{Connector: "conn_b", Target: "canon_1", Thread: "thr_b1"}
 
 	// 1. Canonical ordering: inserting (A, B) then (B, A) shares ONE PK row.
-	status, conflicted, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	status, conflicted, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "acct_1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epA,
@@ -316,7 +317,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	if err != nil || conflicted || status != connectorwire.AliasStatusActive {
 		t.Fatalf("upsert (A,B) = (%q, %v, %v)", status, conflicted, err)
 	}
-	status, conflicted, err = d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	status, conflicted, err = s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "acct_1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epB,
@@ -326,29 +327,29 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	if err != nil || conflicted || status != connectorwire.AliasStatusActive {
 		t.Fatalf("upsert (B,A) = (%q, %v, %v)", status, conflicted, err)
 	}
-	all, err := d.ListOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
+	all, err := s.ListOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
 	if err != nil || len(all) != 1 || all[0].Status != connectorwire.AliasStatusActive {
 		t.Fatalf("expected 1 canonical row, got %+v (err=%v)", all, err)
 	}
 
 	// 2. Account isolation: acct_1 alias NEVER appears under acct_2.
-	exp1, err := d.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
+	exp1, err := s.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
 	if err != nil || len(exp1) != 1 || exp1[0] != epB {
 		t.Fatalf("expand acct_1 = %+v (err=%v)", exp1, err)
 	}
-	exp2, err := d.ExpandOutboundTargetAliases(ctx, "acct_2", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
+	exp2, err := s.ExpandOutboundTargetAliases(ctx, "acct_2", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
 	if err != nil || len(exp2) != 0 {
 		t.Fatalf("expand acct_2 leaked acct_1: %+v (err=%v)", exp2, err)
 	}
 
 	// 3. Kind isolation: group alias NEVER appears under user_p2p or bot_p2p.
-	expDM, err := d.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindUserP2P, epA.Connector, epA.Target, "")
+	expDM, err := s.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindUserP2P, epA.Connector, epA.Target, "")
 	if err != nil || len(expDM) != 0 {
 		t.Fatalf("expand user_p2p leaked group alias: %+v (err=%v)", expDM, err)
 	}
 
 	// 4. Thread isolation: chat-level alias does NOT expand thread-level query; thread-level edge requires BOTH thread_ids.
-	if _, _, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	if _, _, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "acct_1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epA,
@@ -357,7 +358,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	}); !errors.Is(err, ErrInvalidTargetAlias) {
 		t.Fatalf("mixed chat/thread accepted: %v", err)
 	}
-	if stThr, confThr, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	if stThr, confThr, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "acct_1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epAThr,
@@ -366,7 +367,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	}); err != nil || confThr || stThr != connectorwire.AliasStatusActive {
 		t.Fatalf("thread-scoped alias failed: (%q, %v, %v)", stThr, confThr, err)
 	}
-	expThr, err := d.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epAThr.Connector, epAThr.Target, epAThr.Thread)
+	expThr, err := s.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epAThr.Connector, epAThr.Target, epAThr.Thread)
 	if err != nil || len(expThr) != 1 || expThr[0] != epBThr {
 		t.Fatalf("thread expand leaked chat-level peer: %+v (err=%v)", expThr, err)
 	}
@@ -377,17 +378,17 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		{AccountScope: "acct_1", Kind: "unknown", Left: epA, Right: epB, EvidenceSource: connectorwire.AliasEvidencePrepareCanonical},
 		{AccountScope: "acct_1", Kind: connectorwire.TargetKindGroup, Left: epA, Right: epA, EvidenceSource: connectorwire.AliasEvidencePrepareCanonical},
 	} {
-		if _, _, err := d.UpsertOutboundTargetAlias(ctx, bad); !errors.Is(err, ErrInvalidTargetAlias) {
+		if _, _, err := s.UpsertOutboundTargetAlias(ctx, bad); !errors.Is(err, ErrInvalidTargetAlias) {
 			t.Fatalf("invalid edge %+v accepted: err=%v", bad, err)
 		}
 	}
-	if _, err := d.QuerySendFacts(ctx, SendFactQuery{Targets: []SendFactTargetFilter{{}}}); !errors.Is(err, ErrInvalidTargetAlias) {
+	if _, err := s.QuerySendFacts(ctx, SendFactQuery{Targets: []SendFactTargetFilter{{}}}); !errors.Is(err, ErrInvalidTargetAlias) {
 		t.Fatalf("empty SendFactTargetFilter must fail closed with ErrInvalidTargetAlias, got %v", err)
 	}
 
 	// 6. QuerySendFacts + SentAsUserWatermark across aliased multi-account <-> single-account peers,
 	// strict account_scope isolation, and strict target_kind isolation!
-	idSentA, err := d.RecordSentAsUser(ctx, SentAsUser{
+	idSentA, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_a",
 		Action:          "message_send",
@@ -402,7 +403,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		t.Fatal(err)
 	}
 	// Single-account peer conn_b delivered send with account_scope="default" AND one with omitted account_scope.
-	idSentBDefault, err := d.RecordSentAsUser(ctx, SentAsUser{
+	idSentBDefault, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_b",
 		Action:          "message_send",
@@ -416,7 +417,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	idSentBOmitted, err := d.RecordSentAsUser(ctx, SentAsUser{
+	idSentBOmitted, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_b",
 		Action:          "message_send",
@@ -431,7 +432,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		t.Fatal(err)
 	}
 	// Peer row explicitly owned by acct_2 MUST NEVER appear in acct_1 query!
-	if _, err := d.RecordSentAsUser(ctx, SentAsUser{
+	if _, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_b",
 		Action:          "message_send",
@@ -445,7 +446,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		t.Fatal(err)
 	}
 	// Untagged multi-account row (account_scope="" and target_kind="") MUST NOT be swallowed by default or kind queries!
-	if _, err := d.RecordSentAsUser(ctx, SentAsUser{
+	if _, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_a",
 		Action:          "message_send",
@@ -459,7 +460,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		t.Fatal(err)
 	}
 	// Outcome unknown send must not advance watermark.
-	if _, err := d.RecordSentAsUser(ctx, SentAsUser{
+	if _, err := s.RecordSentAsUser(ctx, SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_b",
 		Action:          "message_send",
@@ -484,11 +485,11 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 			{Connector: epB.Connector, Target: epB.Target, AllowDefaultAccount: true},
 		},
 	}
-	facts, err := d.QuerySendFacts(ctx, q)
+	facts, err := s.QuerySendFacts(ctx, q)
 	if err != nil || len(facts) != 3 || facts[0].ID != idSentA || facts[1].ID != idSentBDefault || facts[2].ID != idSentBOmitted {
 		t.Fatalf("QuerySendFacts(acct_1 + aliased default/omitted peer) = %+v (err=%v), want [%d, %d, %d]", facts, err, idSentA, idSentBDefault, idSentBOmitted)
 	}
-	wm, err := d.SentAsUserWatermark(ctx, q)
+	wm, err := s.SentAsUserWatermark(ctx, q)
 	if err != nil || wm != idSentBOmitted {
 		t.Fatalf("SentAsUserWatermark = %d (err=%v), want %d", wm, err, idSentBOmitted)
 	}
@@ -500,7 +501,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		DeliveredOnly: true,
 		Targets:       []SendFactTargetFilter{{Connector: epA.Connector, Target: epA.Target}},
 	}
-	if facts2, err := d.QuerySendFacts(ctx, qAcct2); err != nil || len(facts2) != 0 {
+	if facts2, err := s.QuerySendFacts(ctx, qAcct2); err != nil || len(facts2) != 0 {
 		t.Fatalf("QuerySendFacts(acct_2 on conn_a) leaked acct_1: %+v (err=%v)", facts2, err)
 	}
 
@@ -510,7 +511,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		DeliveredOnly: true,
 		Targets:       []SendFactTargetFilter{{Connector: epA.Connector, Target: epA.Target}},
 	}
-	if factsDef, err := d.QuerySendFacts(ctx, qDefault); err != nil || len(factsDef) != 0 {
+	if factsDef, err := s.QuerySendFacts(ctx, qDefault); err != nil || len(factsDef) != 0 {
 		t.Fatalf("QuerySendFacts(default) swallowed untagged multi-account row: %+v (err=%v)", factsDef, err)
 	}
 	qDefaultB := SendFactQuery{
@@ -519,7 +520,7 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 		DeliveredOnly: true,
 		Targets:       []SendFactTargetFilter{{Connector: epB.Connector, Target: epB.Target}},
 	}
-	if factsDefB, err := d.QuerySendFacts(ctx, qDefaultB); err != nil || len(factsDefB) != 1 || factsDefB[0].ID != idSentBDefault {
+	if factsDefB, err := s.QuerySendFacts(ctx, qDefaultB); err != nil || len(factsDefB) != 1 || factsDefB[0].ID != idSentBDefault {
 		t.Fatalf("QuerySendFacts(default on epB without AllowDefaultAccount) = %+v (err=%v), want only [%d] (excluding omitted %d)", factsDefB, err, idSentBDefault, idSentBOmitted)
 	}
 
@@ -530,14 +531,14 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 			DeliveredOnly: true,
 			Targets:       []SendFactTargetFilter{{Connector: epA.Connector, Target: epA.Target}},
 		}
-		if fk, err := d.QuerySendFacts(ctx, qKind); err != nil || len(fk) != 0 {
+		if fk, err := s.QuerySendFacts(ctx, qKind); err != nil || len(fk) != 0 {
 			t.Fatalf("QuerySendFacts(kind=%s) leaked group/untagged row: %+v (err=%v)", kind, fk, err)
 		}
 	}
 
 	// 7. Bidirectional conflict quarantine: adding (epA -> epB2) conflicts with active (epA -> epB);
 	// BOTH edges become 'conflicted' and NEITHER is returned by ExpandOutboundTargetAliases!
-	stConf, isConf, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	stConf, isConf, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "acct_1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epA,
@@ -547,12 +548,12 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 	if err != nil || !isConf || stConf != connectorwire.AliasStatusConflicted {
 		t.Fatalf("conflicting edge = (%q, %v, %v), want (conflicted, true, nil)", stConf, isConf, err)
 	}
-	expAfterConflict, err := d.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
+	expAfterConflict, err := s.ExpandOutboundTargetAliases(ctx, "acct_1", connectorwire.TargetKindGroup, epA.Connector, epA.Target, "")
 	if err != nil || len(expAfterConflict) != 0 {
 		t.Fatalf("quarantined alias still expanded: %+v (err=%v)", expAfterConflict, err)
 	}
 	// Re-inserting quarantined edge (epA, epB) NEVER resurrects it!
-	stRes, isConfRes, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	stRes, isConfRes, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "acct_1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epA,
@@ -565,13 +566,13 @@ func TestOutboundTargetAliasesInvariantsCollateCQuarantineAndQuerySendFacts(t *t
 }
 
 func TestOutboundTargetAliasesDefaultAccountSymmetricAndNewestFirstPostgres(t *testing.T) {
-	d := open(t)
+	s, _, _ := openSentStore(t)
 	ctx := context.Background()
 
 	// 1. Symmetric default-account lookup returns active edge when a SINGLE unambiguous non-default account owns it.
 	epLark1 := OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_sym_1"}
 	epCLI := OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_sym_1"}
-	if _, _, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	if _, _, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "1",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epLark1,
@@ -580,14 +581,14 @@ func TestOutboundTargetAliasesDefaultAccountSymmetricAndNewestFirstPostgres(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	symRows, err := d.ExpandOutboundTargetAliasesForDefaultAccount(ctx, connectorwire.TargetKindGroup, "larkcli", "oc_sym_1", "")
+	symRows, err := s.ExpandOutboundTargetAliasesForDefaultAccount(ctx, connectorwire.TargetKindGroup, "larkcli", "oc_sym_1", "")
 	if err != nil || len(symRows) != 1 || symRows[0].AccountScope != "1" {
 		t.Fatalf("unambiguous default-account expansion = %+v (err=%v), want 1 row for acct 1", symRows, err)
 	}
 
 	// 2. When a SECOND distinct non-default account also claims (larkcli, oc_sym_1), expansion MUST fail closed!
 	epLark2 := OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_sym_2"}
-	if _, _, err := d.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
+	if _, _, err := s.UpsertOutboundTargetAlias(ctx, OutboundTargetAlias{
 		AccountScope:   "2",
 		Kind:           connectorwire.TargetKindGroup,
 		Left:           epLark2,
@@ -596,7 +597,7 @@ func TestOutboundTargetAliasesDefaultAccountSymmetricAndNewestFirstPostgres(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ambigRows, err := d.ExpandOutboundTargetAliasesForDefaultAccount(ctx, connectorwire.TargetKindGroup, "larkcli", "oc_sym_1", "")
+	ambigRows, err := s.ExpandOutboundTargetAliasesForDefaultAccount(ctx, connectorwire.TargetKindGroup, "larkcli", "oc_sym_1", "")
 	if err != nil || len(ambigRows) != 0 {
 		t.Fatalf("ambiguous multi-account expansion must fail closed: got %+v (err=%v)", ambigRows, err)
 	}
@@ -610,7 +611,7 @@ func TestOutboundTargetAliasesDefaultAccountSymmetricAndNewestFirstPostgres(t *t
 		if i == 60 {
 			tgt = `{"chat":"oc_busy","target_kind":"group"}` // omitted account_scope
 		}
-		id, err := d.RecordSentAsUser(ctx, SentAsUser{
+		id, err := s.RecordSentAsUser(ctx, SentAsUser{
 			At:         baseAt.Add(time.Duration(i) * time.Second),
 			Connector:  "larkcli",
 			Action:     "message_send",
@@ -621,12 +622,12 @@ func TestOutboundTargetAliasesDefaultAccountSymmetricAndNewestFirstPostgres(t *t
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := d.SetSentAsUserSettlementSeq(ctx, id, string(connectorwire.SendFactOutcomeSent), fmt.Sprintf("om_busy_%d", i), "", nil); err != nil {
+		if _, _, err := s.SetSentAsUserSettlementSeq(ctx, id, string(connectorwire.SendFactOutcomeSent), fmt.Sprintf("om_busy_%d", i), "", nil); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, id)
 	}
-	newest5, err := d.QuerySendFacts(ctx, SendFactQuery{
+	newest5, err := s.QuerySendFacts(ctx, SendFactQuery{
 		AccountScope:  "default",
 		TargetKind:    connectorwire.TargetKindGroup,
 		DeliveredOnly: true,
@@ -646,7 +647,7 @@ func TestOutboundTargetAliasesDefaultAccountSymmetricAndNewestFirstPostgres(t *t
 }
 
 func TestQuerySendFactsKeysetPaginationAndTiedSeqPostgres(t *testing.T) {
-	d := open(t)
+	s, _, exec := openSentStore(t)
 	ctx := context.Background()
 
 	// Insert 11 delivered rows, then engineer BOTH tie directions on COALESCE(settled_seq, id):
@@ -657,7 +658,7 @@ func TestQuerySendFactsKeysetPaginationAndTiedSeqPostgres(t *testing.T) {
 	baseAt := time.Now().UTC().Add(-10 * time.Minute)
 	var ids []int64
 	for i := 1; i <= 11; i++ {
-		id, err := d.RecordSentAsUser(ctx, SentAsUser{
+		id, err := s.RecordSentAsUser(ctx, SentAsUser{
 			At:         baseAt.Add(time.Duration(i) * time.Second),
 			Connector:  "larkcli",
 			Action:     "message_send",
@@ -668,28 +669,28 @@ func TestQuerySendFactsKeysetPaginationAndTiedSeqPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := d.SetSentAsUserSettlementSeq(ctx, id, string(connectorwire.SendFactOutcomeSent), fmt.Sprintf("om_ks_%d", i), "", nil); err != nil {
+		if _, _, err := s.SetSentAsUserSettlementSeq(ctx, id, string(connectorwire.SendFactOutcomeSent), fmt.Sprintf("om_ks_%d", i), "", nil); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, id)
 	}
 	// Tie 1: (NULL, ids[2]) < (ids[2], ids[3])
-	if _, err := d.pool.Exec(ctx, `UPDATE sent_as_user SET settled_seq = NULL WHERE id = $1`, ids[2]); err != nil {
+	if _, err := exec.Exec(ctx, `UPDATE sent_as_user SET settled_seq = NULL WHERE id = $1`, ids[2]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.pool.Exec(ctx, `UPDATE sent_as_user SET settled_seq = $1 WHERE id = $2`, ids[2], ids[3]); err != nil {
+	if _, err := exec.Exec(ctx, `UPDATE sent_as_user SET settled_seq = $1 WHERE id = $2`, ids[2], ids[3]); err != nil {
 		t.Fatal(err)
 	}
 	// Tie 2: (ids[6], ids[5]) < (NULL, ids[6])
-	if _, err := d.pool.Exec(ctx, `UPDATE sent_as_user SET settled_seq = $1 WHERE id = $2`, ids[6], ids[5]); err != nil {
+	if _, err := exec.Exec(ctx, `UPDATE sent_as_user SET settled_seq = $1 WHERE id = $2`, ids[6], ids[5]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.pool.Exec(ctx, `UPDATE sent_as_user SET settled_seq = NULL WHERE id = $1`, ids[6]); err != nil {
+	if _, err := exec.Exec(ctx, `UPDATE sent_as_user SET settled_seq = NULL WHERE id = $1`, ids[6]); err != nil {
 		t.Fatal(err)
 	}
 	// Tie 3: (ids[8]+100, ids[8]) < (ids[8]+100, ids[9])
 	tie3Seq := ids[8] + 100
-	if _, err := d.pool.Exec(ctx, `UPDATE sent_as_user SET settled_seq = $1 WHERE id IN ($2, $3)`, tie3Seq, ids[8], ids[9]); err != nil {
+	if _, err := exec.Exec(ctx, `UPDATE sent_as_user SET settled_seq = $1 WHERE id IN ($2, $3)`, tie3Seq, ids[8], ids[9]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -702,7 +703,7 @@ func TestQuerySendFactsKeysetPaginationAndTiedSeqPostgres(t *testing.T) {
 		Targets:         []SendFactTargetFilter{{Connector: "larkcli", Target: "oc_keyset", AllowDefaultAccount: true}},
 		Limit:           100,
 	}
-	wantAll, err := d.QuerySendFacts(ctx, baseQ)
+	wantAll, err := s.QuerySendFacts(ctx, baseQ)
 	if err != nil || len(wantAll) != 11 {
 		t.Fatalf("full scan = %d rows (err=%v), want 11", len(wantAll), err)
 	}
@@ -717,7 +718,7 @@ func TestQuerySendFactsKeysetPaginationAndTiedSeqPostgres(t *testing.T) {
 			q.AfterSettledSeq = afterSeq
 			q.AfterRowID = afterID
 			q.Limit = pageSize
-			page, err := d.QuerySendFacts(ctx, q)
+			page, err := s.QuerySendFacts(ctx, q)
 			if err != nil {
 				t.Fatalf("pageSize=%d page=%d err=%v", pageSize, pages, err)
 			}

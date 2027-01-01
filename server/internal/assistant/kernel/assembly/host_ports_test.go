@@ -47,7 +47,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 	"net/http"
 	"strings"
@@ -1155,15 +1154,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewMachineHandoff", func(t *testing.T) {
 		full := MachineHandoffPorts{
-			Store:            func() platform.Store { return nil },
-			Logf:             func(string, ...any) {},
-			Device:           func(context.Context, string) (assistantwire.Device, bool) { return assistantwire.Device{}, false },
-			DeviceList:       func(context.Context) []assistantwire.Device { return nil },
-			SameMachine:      func(a, b string) bool { return a == b },
-			Handle:           func(string, http.HandlerFunc) {},
-			Wake:             func() chan struct{} { return make(chan struct{}, 1) },
-			FeedItem:         func(context.Context, string) (*assistantwire.FeedItem, error) { return nil, nil },
-			DecoratedSession: func(string, string) (proto.Session, bool) { return proto.Session{}, false },
+			SameMachine: func(a, b string) bool { return a == b },
 			AppendFeedItem: func(context.Context, string, bool, string, string, string, any, time.Time) (assistantwire.FeedItem, bool, error) {
 				return assistantwire.FeedItem{}, false, nil
 			},
@@ -1174,27 +1165,20 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ExecuteHandoff: func(context.Context, string, string, string, assistantwire.SessionRef) (*assistantwire.TodoContextHandoff, string, error) {
 				return nil, "", nil
 			},
-			Main: func(context.Context) (string, error) { return "", nil },
 		}
+		assertMissingPortPanic(t, "Base", func() { NewMachineHandoff(nil, nonNilRoutes, nonNilSessions, full) })
+		assertMissingPortPanic(t, "Routes", func() { NewMachineHandoff(nonNilBase, nil, nonNilSessions, full) })
+		assertMissingPortPanic(t, "SessionLookup", func() { NewMachineHandoff(nonNilBase, nonNilRoutes, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[MachineHandoffPorts]{
-			{"Store", func(p *MachineHandoffPorts) { p.Store = nil }},
-			{"Logf", func(p *MachineHandoffPorts) { p.Logf = nil }},
-			{"Device", func(p *MachineHandoffPorts) { p.Device = nil }},
-			{"DeviceList", func(p *MachineHandoffPorts) { p.DeviceList = nil }},
 			{"SameMachine", func(p *MachineHandoffPorts) { p.SameMachine = nil }},
-			{"Handle", func(p *MachineHandoffPorts) { p.Handle = nil }},
-			{"Wake", func(p *MachineHandoffPorts) { p.Wake = nil }},
-			{"FeedItem", func(p *MachineHandoffPorts) { p.FeedItem = nil }},
-			{"DecoratedSession", func(p *MachineHandoffPorts) { p.DecoratedSession = nil }},
 			{"AppendFeedItem", func(p *MachineHandoffPorts) { p.AppendFeedItem = nil }},
 			{"BroadcastFeedItem", func(p *MachineHandoffPorts) { p.BroadcastFeedItem = nil }},
 			{"EnsureTodosLoaded", func(p *MachineHandoffPorts) { p.EnsureTodosLoaded = nil }},
 			{"HandoffTodo", func(p *MachineHandoffPorts) { p.HandoffTodo = nil }},
 			{"HandoffByOp", func(p *MachineHandoffPorts) { p.HandoffByOp = nil }},
 			{"ExecuteHandoff", func(p *MachineHandoffPorts) { p.ExecuteHandoff = nil }},
-			{"Main", func(p *MachineHandoffPorts) { p.Main = nil }},
-		}, func(p MachineHandoffPorts) { NewMachineHandoff(p) })
-		if NewMachineHandoff(full) == nil {
+		}, func(p MachineHandoffPorts) { NewMachineHandoff(nonNilBase, nonNilRoutes, nonNilSessions, p) })
+		if NewMachineHandoff(nonNilBase, nonNilRoutes, nonNilSessions, full) == nil {
 			t.Fatal("NewMachineHandoff returned nil")
 		}
 	})
@@ -1686,12 +1670,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewUrgentCall", func(t *testing.T) {
 		full := UrgentCallPorts{
-			ChannelsCopied:   func(string, string, string, string) {},
-			ChannelsPushed:   func(string, string, string, string) {},
-			ExitRedacts:      func(context.Context, string, string, string) bool { return false },
-			JustMeNow:        func(string, string) bool { return false },
 			MainConversation: func(context.Context) (string, string) { return "", "" },
-			NorthStarNoted:   func() {},
 			PendingIx:        func(string) (proto.Interaction, bool) { return proto.Interaction{}, false },
 			Presence: func(context.Context, time.Time, string) assistantwire.UrgentCallPresence {
 				return assistantwire.UrgentCallPresence{}
@@ -1699,34 +1678,21 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			PushResult: func(context.Context, assistantwire.Notification) (assistantwire.NotifyResult, error) {
 				return assistantwire.NotifyResult{}, nil
 			},
-			RecordNotify:   func(context.Context, string, string, string) {},
-			RedactedNotice: func(context.Context, i18n.Lang, string) (string, string) { return "", "" },
-			ReviewCallLive: func(context.Context, db.UrgentCall, string, wireids.DeviceID, time.Time) {},
-			Ringer:         func() urgentcall.CallRinger { return nil },
-			SelfSpace:      func(context.Context, string) (string, bool) { return "", false },
-			ToolsChanged:   func() {},
-			TrackRedacts:   func(context.Context, string) bool { return false },
-			WorkEvent:      func(string, string, string, map[string]any) {},
+			RedactNotice: func(_ context.Context, _, title, body string) (string, string, urgentcall.NoticeRedaction) {
+				return title, body, urgentcall.NoticeUnredacted
+			},
+			SyncChannels: func(urgentcall.ChannelSyncKind, string, string, string, string) {},
+			WorkEvent:    func(string, string, string, map[string]any) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewUrgentCall(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewUrgentCall(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[UrgentCallPorts]{
-			{"ChannelsCopied", func(p *UrgentCallPorts) { p.ChannelsCopied = nil }},
-			{"ChannelsPushed", func(p *UrgentCallPorts) { p.ChannelsPushed = nil }},
-			{"ExitRedacts", func(p *UrgentCallPorts) { p.ExitRedacts = nil }},
-			{"JustMeNow", func(p *UrgentCallPorts) { p.JustMeNow = nil }},
 			{"MainConversation", func(p *UrgentCallPorts) { p.MainConversation = nil }},
-			{"NorthStarNoted", func(p *UrgentCallPorts) { p.NorthStarNoted = nil }},
 			{"PendingIx", func(p *UrgentCallPorts) { p.PendingIx = nil }},
 			{"Presence", func(p *UrgentCallPorts) { p.Presence = nil }},
 			{"PushResult", func(p *UrgentCallPorts) { p.PushResult = nil }},
-			{"RecordNotify", func(p *UrgentCallPorts) { p.RecordNotify = nil }},
-			{"RedactedNotice", func(p *UrgentCallPorts) { p.RedactedNotice = nil }},
-			{"ReviewCallLive", func(p *UrgentCallPorts) { p.ReviewCallLive = nil }},
-			{"Ringer", func(p *UrgentCallPorts) { p.Ringer = nil }},
-			{"SelfSpace", func(p *UrgentCallPorts) { p.SelfSpace = nil }},
-			{"ToolsChanged", func(p *UrgentCallPorts) { p.ToolsChanged = nil }},
-			{"TrackRedacts", func(p *UrgentCallPorts) { p.TrackRedacts = nil }},
+			{"RedactNotice", func(p *UrgentCallPorts) { p.RedactNotice = nil }},
+			{"SyncChannels", func(p *UrgentCallPorts) { p.SyncChannels = nil }},
 			{"WorkEvent", func(p *UrgentCallPorts) { p.WorkEvent = nil }},
 		}, func(p UrgentCallPorts) { NewUrgentCall(nonNilBase, nonNilRoutes, p) })
 		if NewUrgentCall(nonNilBase, nonNilRoutes, full) == nil {

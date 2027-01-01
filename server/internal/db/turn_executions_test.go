@@ -318,6 +318,134 @@ func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 	}
 }
 
+// Two settlements read the same row. What the slower one writes must not undo the refusal that the other one's
+// attempt left: the one retry depends on it.
+func TestStaleTurnSnapshotKeepsARefusal(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "m", "chat", "seg-1", "agy", "src"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordSystemTurnInput(ctx, "m", "chat", "sys-turn:relay", 1, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	load := func() TurnExecution {
+		t.Helper()
+		rows, err := d.RecoverableTurns(ctx, "m", "chat", 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows=%d err=%v", len(rows), err)
+		}
+		return rows[0]
+	}
+	claim := func(token string) *TurnResumeClaim {
+		t.Helper()
+		row := load()
+		claim, err := d.ClaimTurnResume(ctx, TurnResumeFence{
+			Machine: row.Machine, Session: row.Session, ClientMsgID: row.ClientMsgID,
+			Epoch: row.Epoch, SegmentID: row.SegmentID, SegmentMachine: row.SegmentMachine, SegmentSession: row.SegmentSession,
+			OwnerGeneration: row.OwnerGeneration, StopGeneration: row.StopGeneration,
+			CheckpointSeq: 12, CheckpointRef: "item#12",
+		}, token, time.Minute)
+		if err != nil || claim == nil {
+			t.Fatalf("claim: %+v %v", claim, err)
+		}
+		return claim
+	}
+	pending := load()
+	if ok, err := d.MarkTurnCheckpoint(ctx, pending, 12, "item#12", TurnRecoverable, ""); err != nil || !ok {
+		t.Fatalf("first checkpoint: ok=%v err=%v", ok, err)
+	}
+	recoverable := load()
+	if got := claim("tok-1"); got.Reason != TurnClaimOK {
+		t.Fatalf("first claim: %+v", got)
+	}
+	if ok, err := d.ReopenRefusedTurn(ctx, load()); err != nil || !ok {
+		t.Fatalf("reopen: ok=%v err=%v", ok, err)
+	}
+	for name, stale := range map[string]TurnExecution{"pending": pending, "recoverable": recoverable} {
+		if ok, err := d.MarkTurnCheckpoint(ctx, stale, 12, "item#12", TurnRecoverable, ""); err != nil || ok {
+			t.Fatalf("checkpoint from the %s snapshot: ok=%v err=%v, want it refused", name, ok, err)
+		}
+		if ok, err := d.HoldTurn(ctx, stale, "waiting"); err != nil || ok {
+			t.Fatalf("hold from the %s snapshot: ok=%v err=%v, want it refused", name, ok, err)
+		}
+	}
+	if row := load(); row.State != TurnRecoverable || row.Reason != TurnResumeRefused {
+		t.Fatalf("state=%q reason=%q, want the refusal kept", row.State, row.Reason)
+	}
+	if ok, err := d.MarkTurnCheckpoint(ctx, load(), 12, "item#12", TurnRecoverable, TurnResumeRefused); err != nil || !ok {
+		t.Fatalf("checkpoint from the current row: ok=%v err=%v", ok, err)
+	}
+	if got := claim("tok-2"); got.Reason != TurnClaimOK {
+		t.Fatalf("retry claim: %+v", got)
+	}
+}
+
+func TestInterruptedTurnsIncludesExpiredCurrentProcessResumingRows(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	started := time.Now().Add(-10 * time.Minute)
+	for _, chat := range []string{"chat-pending", "chat-held", "chat-released", "chat-recoverable", "chat-active-claim", "chat-expired-claim"} {
+		if err := d.AdoptConversation(ctx, "m", chat, "seg-"+chat, "agy", "src-"+chat); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordSystemTurnInput(ctx, "m", chat, "sys-turn:"+chat, 1, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, chat := range []string{"chat-recoverable", "chat-active-claim", "chat-expired-claim"} {
+		rows, err := d.RecoverableTurns(ctx, "m", chat, 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("load %s: rows=%d err=%v", chat, len(rows), err)
+		}
+		row := rows[0]
+		ok, err := d.MarkTurnCheckpoint(ctx, row, 12, "item#12", TurnRecoverable, "")
+		if err != nil || !ok {
+			t.Fatalf("checkpoint %s: ok=%v err=%v", chat, ok, err)
+		}
+		if chat == "chat-recoverable" {
+			continue
+		}
+		ttl := 5 * time.Minute
+		if chat == "chat-expired-claim" {
+			ttl = -time.Minute
+		}
+		claim, err := d.ClaimTurnResume(ctx, TurnResumeFence{
+			Machine: row.Machine, Session: row.Session, ClientMsgID: row.ClientMsgID,
+			Epoch: row.Epoch, SegmentID: row.SegmentID, SegmentMachine: row.SegmentMachine, SegmentSession: row.SegmentSession,
+			OwnerGeneration: row.OwnerGeneration, StopGeneration: row.StopGeneration,
+			CheckpointSeq: 12, CheckpointRef: "item#12",
+		}, "tok-"+chat, ttl)
+		if err != nil || claim == nil || claim.Reason != TurnClaimOK {
+			t.Fatalf("claim %s: claim=%+v err=%v", chat, claim, err)
+		}
+	}
+	for chat, reasons := range map[string][]string{"chat-held": {"waiting"}, "chat-released": {"waiting", ""}} {
+		for _, reason := range reasons {
+			rows, err := d.RecoverableTurns(ctx, "m", chat, 1)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("load %s: rows=%d err=%v", chat, len(rows), err)
+			}
+			if ok, err := d.HoldTurn(ctx, rows[0], reason); err != nil || !ok {
+				t.Fatalf("hold %s with %q: ok=%v err=%v", chat, reason, ok, err)
+			}
+		}
+	}
+	rows, err := d.InterruptedTurns(ctx, started, TurnExecution{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.Session+":"+r.State)
+	}
+	slices.Sort(got)
+	want := []string{"chat-expired-claim:" + TurnResuming, "chat-held:" + TurnPending, "chat-recoverable:" + TurnRecoverable}
+	if !slices.Equal(got, want) {
+		t.Fatalf("InterruptedTurns = %v, want %v", got, want)
+	}
+}
+
 // A refusal before delivery allows one further claim; the count and the reason are the row's,
 // so any later manager reads the same budget.
 func TestReopenRefusedTurnAllowsOneMoreClaim(t *testing.T) {

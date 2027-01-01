@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +35,7 @@ type watchFakeStore struct {
 	claim    bool
 	claimErr error
 	claims   []string
-	audits   []db.SentAsUser
+	audits   []connectorwire.SentAsUser
 	auditErr error
 	results  []string
 	saveErr  error
@@ -130,7 +129,7 @@ func (s *watchFakeStore) ClaimExternalWatchAck(_ context.Context, id w.ExternalW
 	return s.claim, s.claimErr
 }
 
-func (s *watchFakeStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *watchFakeStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.note("record")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -833,7 +832,7 @@ func (s *outcomeOnlyStore) ClaimExternalWatchAck(ctx context.Context, id w.Exter
 	return s.inner.ClaimExternalWatchAck(ctx, id, threadKey, now)
 }
 
-func (s *outcomeOnlyStore) RecordSentAsUser(ctx context.Context, row db.SentAsUser) (int64, error) {
+func (s *outcomeOnlyStore) RecordSentAsUser(ctx context.Context, row connectorwire.SentAsUser) (int64, error) {
 	return s.inner.RecordSentAsUser(ctx, row)
 }
 

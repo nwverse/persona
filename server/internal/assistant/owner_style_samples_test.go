@@ -21,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -121,7 +121,7 @@ func TestDraftReplyInjectsAndOmitsOwnerStyleSamples(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ledger.addSent(db.SentAsUser{
+	ledger.addSent(connectorwire.SentAsUser{
 		ID: 1, At: now.Add(-10 * time.Minute), Connector: "lark",
 		Target: json.RawMessage(`{"chat":"f_draft"}`), Text: "您好，我这边已经为您记录，请稍候。", MessageRef: "a1", // i18n-ignore: test fixture
 	})
@@ -199,7 +199,7 @@ func TestInboxAgentInjectsAndOmitsOwnerStyleSamples(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ledger.addSent(db.SentAsUser{
+	ledger.addSent(connectorwire.SentAsUser{
 		ID: 1, At: now.Add(-5 * time.Minute), Connector: "lark",
 		Target: json.RawMessage(`{"chat":"f_agent"}`), Text: "您好，我这边已为您处理完毕。", MessageRef: "a1", // i18n-ignore: test fixture
 	})
@@ -294,19 +294,19 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		// P0-1: Real RFC 5322 Message-IDs on sent_as_user MUST NOT skip Pass 2 against IMAP UIDs;
 		// subjects containing "】" and >4000-rune "…"-clipped archive bodies MUST all be excluded.
 		ledger.addSent(
-			db.SentAsUser{
+			connectorwire.SentAsUser{
 				ID: 1, At: now.Add(-30 * time.Minute).Add(20 * time.Second), Connector: "mail", Action: "mail_send",
 				MessageRef: "<msg-id-1@example.com>",
 				Target:     json.RawMessage(`{"account_id":"acc1","to":["Alice@Example.com"],"subject":"Release"}`),
 				Text:       "您好，我已经帮您确认了发布排期。", // i18n-ignore: test fixture
 			},
-			db.SentAsUser{
+			connectorwire.SentAsUser{
 				ID: 2, At: now.Add(-20 * time.Minute).Add(15 * time.Second), Connector: "mail", Action: "mail_send",
 				MessageRef: "<msg-id-2@example.com>",
 				Target:     json.RawMessage(`{"account_id":"acc1","to":["alice@example.com"],"subject":"[P0]【紧急】发布单"}`), // i18n-ignore: test fixture
 				Text:       "您好，这边已完成回滚验证。",                                                                             // i18n-ignore: test fixture
 			},
-			db.SentAsUser{
+			connectorwire.SentAsUser{
 				ID: 3, At: now.Add(-10 * time.Minute).Add(10 * time.Second), Connector: "mail", Action: "mail_send",
 				MessageRef: "<msg-id-3@example.com>",
 				Target:     json.RawMessage(`{"account_id":"acc1","to":["alice@example.com"],"subject":"Checklist"}`),
@@ -328,7 +328,7 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		ledger.addSent(db.SentAsUser{
+		ledger.addSent(connectorwire.SentAsUser{
 			ID: 4, At: now.Add(-5 * time.Minute).Add(10 * time.Second), Connector: "mail", Action: "mail_send",
 			MessageRef: "<msg-id-4@example.com>",
 			Target:     json.RawMessage(`{"account_id":"acc1","to":["bob@example.com"],"subject":"Sync"}`),

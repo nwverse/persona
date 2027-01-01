@@ -1,4 +1,4 @@
-package db
+package sentstore
 
 import (
 	"bytes"
@@ -15,15 +15,12 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The ledger of what was written as the user (migrations/0420_sent_as_user.sql, docs/extensions/connectors.md "Sent as the user").
-
-// SentAsUser is one write that went out through a connector's gate (connectorwire.SentAsUser, which the knowledge-history
-// module reads too).
-type SentAsUser = connectorwire.SentAsUser
 
 // How many rows one read of the ledger gives: by default, and at most.
 const (
@@ -35,8 +32,12 @@ const (
 // unset voice-gate observability fields are stored as SQL NULL, and invalid non-empty enum values are rejected.
 // Already-settled post-send inserts stamp settled_seq = id atomically from sent_as_user_id_seq; pre-send rows
 // with let_through.outcome = "pending" keep settled_seq NULL until settlement.
-func (d *DB) RecordSentAsUser(ctx context.Context, s SentAsUser) (int64, error) {
-	return insertSentAsUser(ctx, d.pool.QueryRow, s)
+func (s *Store) RecordSentAsUser(ctx context.Context, row SentAsUser) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
+	return insertSentAsUser(ctx, exec.QueryRow, row)
 }
 
 // RecordSentAsUserIntent durably records a pre-send intent row idempotently by
@@ -44,36 +45,42 @@ func (d *DB) RecordSentAsUser(ctx context.Context, s SentAsUser) (int64, error) 
 // index on sent_as_user for N-1 compatibility). If a row with the same
 // outbound_event_id already exists, it returns (existingID, true, nil) without
 // inserting a duplicate.
-func (d *DB) RecordSentAsUserIntent(ctx context.Context, s SentAsUser) (id int64, existing bool, err error) {
-	eventID := normalizeSentAsUserEventID(s)
+func (s *Store) RecordSentAsUserIntent(ctx context.Context, row SentAsUser) (id int64, existing bool, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, false, err
+	}
+	eventID := normalizeSentAsUserEventID(row)
 	if eventID == "" {
-		id, err = insertSentAsUser(ctx, d.pool.QueryRow, s)
+		id, err = insertSentAsUser(ctx, exec.QueryRow, row)
 		return id, false, err
 	}
-	tx, err := d.pool.Begin(ctx)
+	err = exec.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('sent_as_user_intent:' || $1, 0))`, eventID); err != nil {
+			return err
+		}
+		var existingID int64
+		qErr := tx.QueryRow(ctx, `SELECT id FROM sent_as_user WHERE outbound_event_id = $1 ORDER BY id ASC LIMIT 1`, eventID).Scan(&existingID)
+		if qErr == nil {
+			id = existingID
+			existing = true
+			return nil
+		}
+		if !errors.Is(qErr, pgx.ErrNoRows) {
+			return qErr
+		}
+		insertedID, insErr := insertSentAsUser(ctx, tx.QueryRow, row)
+		if insErr != nil {
+			return insErr
+		}
+		id = insertedID
+		existing = false
+		return nil
+	})
 	if err != nil {
 		return 0, false, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('sent_as_user_intent:' || $1, 0))`, eventID); err != nil {
-		return 0, false, err
-	}
-	var existingID int64
-	err = tx.QueryRow(ctx, `SELECT id FROM sent_as_user WHERE outbound_event_id = $1 ORDER BY id ASC LIMIT 1`, eventID).Scan(&existingID)
-	if err == nil {
-		return existingID, true, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, err
-	}
-	id, err = insertSentAsUser(ctx, tx.QueryRow, s)
-	if err != nil {
-		return 0, false, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, false, err
-	}
-	return id, false, nil
+	return id, existing, nil
 }
 
 func insertSentAsUser(ctx context.Context, queryRow func(context.Context, string, ...any) pgx.Row, s SentAsUser) (int64, error) {
@@ -363,16 +370,16 @@ func nullableSentText(raw string, maxBytes int) any {
 
 // SetSentAsUserOutcome completes a durable, pre-send audit attempt. A pending
 // attempt after a crash deliberately says nothing about whether delivery occurred.
-func (d *DB) SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error {
-	return d.SetSentAsUserResult(ctx, id, outcome, "")
+func (s *Store) SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error {
+	return s.SetSentAsUserResult(ctx, id, outcome, "")
 }
 
 // SetSentAsUserResult completes a durable, pre-send audit attempt with its
 // outcome and optional message_ref in a single update. A non-empty message_ref
 // is written only while message_ref is still empty, so repeated updates never
 // overwrite an already-recorded receipt and an empty ref leaves it untouched.
-func (d *DB) SetSentAsUserResult(ctx context.Context, id int64, outcome, messageRef string) error {
-	return d.SetSentAsUserSettlement(ctx, id, outcome, messageRef, "", nil)
+func (s *Store) SetSentAsUserResult(ctx context.Context, id int64, outcome, messageRef string) error {
+	return s.SetSentAsUserSettlement(ctx, id, outcome, messageRef, "", nil)
 }
 
 const (
@@ -387,8 +394,8 @@ const (
 // metadata merged into the existing JSONB target object in one atomic update.
 // Once a row leaves 'pending', outcome, settled_seq, message_ref, action, and
 // target never mutate again (strictly idempotent on replay).
-func (d *DB) SetSentAsUserSettlement(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) error {
-	_, _, err := d.SetSentAsUserSettlementSeq(ctx, id, outcome, messageRef, action, targetMerge)
+func (s *Store) SetSentAsUserSettlement(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) error {
+	_, _, err := s.SetSentAsUserSettlementSeq(ctx, id, outcome, messageRef, action, targetMerge)
 	return err
 }
 
@@ -397,7 +404,11 @@ func (d *DB) SetSentAsUserSettlement(ctx context.Context, id int64, outcome, mes
 // sent_as_user_id_seq at settlement time. Replays after leaving 'pending' return
 // the existing settled_seq with transitioned=false without mutating the row or
 // advancing the sequence. Non-terminal or unknown outcome values are rejected.
-func (d *DB) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) (settledSeq int64, transitioned bool, err error) {
+func (s *Store) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) (settledSeq int64, transitioned bool, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, false, err
+	}
 	parsedOutcome := connectorwire.SendFactOutcome(strings.TrimSpace(outcome))
 	if !parsedOutcome.Terminal() {
 		return 0, false, fmt.Errorf("sent_as_user: non-terminal or invalid settlement outcome %q", outcome)
@@ -406,7 +417,7 @@ func (d *DB) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, 
 	ref := proto.CleanMessageRef(messageRef)
 	act := cleanSentAsUserRecallAction(action)
 	mergeJSON := cleanSentAsUserTargetMerge(targetMerge)
-	err = d.pool.QueryRow(ctx, `UPDATE sent_as_user
+	err = exec.QueryRow(ctx, `UPDATE sent_as_user
 		SET let_through = let_through || jsonb_build_object('outcome', $2::text),
 			settled_seq = CASE
 				WHEN settled_seq IS NULL
@@ -425,7 +436,7 @@ func (d *DB) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, 
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, err
 	}
-	err = d.pool.QueryRow(ctx, `SELECT COALESCE(settled_seq, id) FROM sent_as_user WHERE id = $1`, id).Scan(&settledSeq)
+	err = exec.QueryRow(ctx, `SELECT COALESCE(settled_seq, id) FROM sent_as_user WHERE id = $1`, id).Scan(&settledSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -439,8 +450,12 @@ func (d *DB) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, 
 // outcome_unknown (allocating settled_seq) and, in the same transaction when the
 // row actually transitions, moves its associated sent_messages claim from 'sending'
 // to 'unknown' (never altering an already-'delivered' claim).
-func (d *DB) ReconcilePendingSentAsUser(ctx context.Context, id int64, claimKey string) (settledSeq int64, transitioned bool, err error) {
-	err = d.fencedWriteTx(ctx, "sent_messages", func(ctx context.Context, tx pgx.Tx) error {
+func (s *Store) ReconcilePendingSentAsUser(ctx context.Context, id int64, claimKey string) (settledSeq int64, transitioned bool, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, false, err
+	}
+	err = db.FencedWriteTx(ctx, exec, "sent_messages", func(ctx context.Context, tx pgx.Tx) error {
 		qErr := tx.QueryRow(ctx, `UPDATE sent_as_user
 			SET let_through = let_through || jsonb_build_object('outcome', $2::text),
 				settled_seq = CASE
@@ -462,7 +477,7 @@ func (d *DB) ReconcilePendingSentAsUser(ctx context.Context, id int64, claimKey 
 			return qErr
 		}
 		if ck := strings.TrimSpace(claimKey); ck != "" {
-			if _, err := tx.Exec(ctx, `UPDATE sent_messages SET state = $2 WHERE client_msg_id = $1 AND state = $3`, ck, SendStateUnknown, SendStateSending); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE sent_messages SET state = $2 WHERE client_msg_id = $1 AND state = $3`, ck, db.SendStateUnknown, db.SendStateSending); err != nil {
 				return err
 			}
 		}
@@ -652,12 +667,16 @@ func scanSentAsUser(r pgx.Row) (SentAsUser, error) {
 // SentAsUsers are the ledger's rows newest first (by id): those before the id before (0: from the newest), at most
 // limit (SentAsUserDefault when below 1, at most SentAsUserMost), of connector when it is set. next is the id to ask
 // for the page after this one (before = next), 0 when this is the last.
-func (d *DB) SentAsUsers(ctx context.Context, before int64, limit int, connector string) (rows []SentAsUser, next int64, err error) {
+func (s *Store) SentAsUsers(ctx context.Context, before int64, limit int, connector string) (rows []SentAsUser, next int64, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, 0, err
+	}
 	if limit < 1 {
 		limit = SentAsUserDefault
 	}
 	limit = min(limit, SentAsUserMost)
-	res, err := d.pool.Query(ctx, `SELECT `+sentAsUserColumns+`
+	res, err := exec.Query(ctx, `SELECT `+sentAsUserColumns+`
 		FROM sent_as_user WHERE ($1::bigint = 0 OR id < $1::bigint) AND ($2 = '' OR connector = $2) ORDER BY id DESC LIMIT $3`,
 		before, connector, limit+1)
 	if err != nil {
@@ -679,11 +698,15 @@ const sentAsUsersForArchiveSQL = `SELECT ` + sentAsUserColumns + ` FROM sent_as_
 
 // SentAsUsersForInteractions returns ledger rows whose approved card interaction is one of ids, newest first. The
 // 24-hour caller window uses sent_as_user_at; the JSON interaction id then filters the candidate rows exactly.
-func (d *DB) SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]SentAsUser, error) {
+func (s *Store) SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]SentAsUser, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	res, err := d.pool.Query(ctx, `SELECT `+sentAsUserColumns+`
+	res, err := exec.Query(ctx, `SELECT `+sentAsUserColumns+`
 		FROM sent_as_user
 		WHERE at >= $1
 		  AND let_through->>'interaction_id' = ANY($2)
@@ -697,8 +720,12 @@ func (d *DB) SentAsUsersForInteractions(ctx context.Context, ids []string, since
 // SentAsUsersForArchive reads one connector's ledger in [since, until), oldest first.
 // Archive matching needs every candidate, including recalled messages still present in the archive;
 // the settings page's pagination limit does not apply here.
-func (d *DB) SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]SentAsUser, error) {
-	rows, err := d.pool.Query(ctx, sentAsUsersForArchiveSQL, connector, since, until)
+func (s *Store) SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]SentAsUser, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := exec.Query(ctx, sentAsUsersForArchiveSQL, connector, since, until)
 	if err != nil {
 		return nil, err
 	}
@@ -707,17 +734,25 @@ func (d *DB) SentAsUsersForArchive(ctx context.Context, connector string, since,
 
 // HasSentAsUserMessage checks the exact source receipt, including recalled
 // messages. Text or an approximately matching timestamp is insufficient.
-func (d *DB) HasSentAsUserMessage(ctx context.Context, messageRef string, since time.Time) (bool, error) {
+func (s *Store) HasSentAsUserMessage(ctx context.Context, messageRef string, since time.Time) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
 	var found bool
-	err := d.pool.QueryRow(ctx, `SELECT EXISTS (
+	err = exec.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM sent_as_user WHERE at >= $2 AND message_ref = $1
 	)`, messageRef, since).Scan(&found)
 	return found, err
 }
 
 // PruneSentAsUser deletes every row written before before and says how many there were.
-func (d *DB) PruneSentAsUser(ctx context.Context, before time.Time) (int64, error) {
-	tag, err := d.pool.Exec(ctx, `DELETE FROM sent_as_user WHERE at < $1`, before)
+func (s *Store) PruneSentAsUser(ctx context.Context, before time.Time) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
+	tag, err := exec.Exec(ctx, `DELETE FROM sent_as_user WHERE at < $1`, before)
 	if err != nil {
 		return 0, err
 	}
@@ -725,8 +760,12 @@ func (d *DB) PruneSentAsUser(ctx context.Context, before time.Time) (int64, erro
 }
 
 // SentAsUserByID is the row with the id id; ok is false when there is none.
-func (d *DB) SentAsUserByID(ctx context.Context, id int64) (row SentAsUser, ok bool, err error) {
-	row, err = scanSentAsUser(d.pool.QueryRow(ctx, `SELECT `+sentAsUserColumns+` FROM sent_as_user WHERE id = $1`, id))
+func (s *Store) SentAsUserByID(ctx context.Context, id int64) (row SentAsUser, ok bool, err error) {
+	exec, err := s.executor()
+	if err != nil {
+		return SentAsUser{}, false, err
+	}
+	row, err = scanSentAsUser(exec.QueryRow(ctx, `SELECT `+sentAsUserColumns+` FROM sent_as_user WHERE id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SentAsUser{}, false, nil
 	}
@@ -735,8 +774,12 @@ func (d *DB) SentAsUserByID(ctx context.Context, id int64) (row SentAsUser, ok b
 
 // MarkSentAsUserRecalled sets recalled_at of the row with the id id to at and says whether it did: not when the row is
 // gone, or was marked before (the first time stays, whoever asks again).
-func (d *DB) MarkSentAsUserRecalled(ctx context.Context, id int64, at time.Time) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE sent_as_user SET recalled_at = $2 WHERE id = $1 AND recalled_at IS NULL`, id, at)
+func (s *Store) MarkSentAsUserRecalled(ctx context.Context, id int64, at time.Time) (bool, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return false, err
+	}
+	tag, err := exec.Exec(ctx, `UPDATE sent_as_user SET recalled_at = $2 WHERE id = $1 AND recalled_at IS NULL`, id, at)
 	if err != nil {
 		return false, err
 	}
@@ -745,20 +788,24 @@ func (d *DB) MarkSentAsUserRecalled(ctx context.Context, id int64, at time.Time)
 
 // PendingSentAsUsers returns rows currently in let_through.outcome = 'pending',
 // oldest first, using the partial sent_as_user_pending_id index.
-func (d *DB) PendingSentAsUsers(ctx context.Context, limit int) ([]SentAsUser, error) {
-	return d.PendingSentAsUsersAfter(ctx, 0, limit)
+func (s *Store) PendingSentAsUsers(ctx context.Context, limit int) ([]SentAsUser, error) {
+	return s.PendingSentAsUsersAfter(ctx, 0, limit)
 }
 
 // PendingSentAsUsersAfter returns pending sent_as_user rows with id > afterID,
 // oldest first, using the partial sent_as_user_pending_id index.
-func (d *DB) PendingSentAsUsersAfter(ctx context.Context, afterID int64, limit int) ([]SentAsUser, error) {
+func (s *Store) PendingSentAsUsersAfter(ctx context.Context, afterID int64, limit int) ([]SentAsUser, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 500
 	}
 	if limit > 2000 {
 		limit = 2000
 	}
-	rows, err := d.pool.Query(ctx, `SELECT `+sentAsUserColumns+`
+	rows, err := exec.Query(ctx, `SELECT `+sentAsUserColumns+`
 		FROM sent_as_user
 		WHERE let_through->>'outcome' = 'pending'
 		  AND id > $1
@@ -781,41 +828,17 @@ func (d *DB) PendingSentAsUsersAfter(ctx context.Context, afterID int64, limit i
 // was allocated before this query may commit slightly afterward with S <= watermark.
 // Callers snapshotting draft.seq MUST pair watermark comparisons with authoritative
 // target-scoped QuerySendFacts / TargetWatermark re-checks at confirmation time.
-func (d *DB) CurrentSentAsUserSeq(ctx context.Context) (int64, error) {
+func (s *Store) CurrentSentAsUserSeq(ctx context.Context) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	var seq int64
-	err := d.pool.QueryRow(ctx, `SELECT GREATEST(
+	err = exec.QueryRow(ctx, `SELECT GREATEST(
 		COALESCE((SELECT MAX(settled_seq) FROM sent_as_user WHERE settled_seq IS NOT NULL), 0),
 		COALESCE((SELECT MAX(id) FROM sent_as_user WHERE settled_seq IS NULL AND COALESCE(let_through->>'outcome', '') <> 'pending'), 0)
 	)`).Scan(&seq)
 	return seq, err
-}
-
-// SendFactTargetFilter matches one scoped connector target (and optional thread) in QuerySendFacts.
-// When AllowDefaultAccount is true (set only for explicitly aliased cross-connector peer targets
-// when AccountScope is a non-default account), rows on that single-account peer connector with
-// empty or 'default' account_scope also match (while rows with any other explicit account never do).
-type SendFactTargetFilter struct {
-	Connector           string
-	Target              string
-	Thread              string
-	AccountScope        string
-	AllowDefaultAccount bool
-}
-
-// SendFactQuery parameterizes authoritative Postgres reads over sent_as_user.
-type SendFactQuery struct {
-	Targets         []SendFactTargetFilter
-	AccountScope    string
-	TargetKind      connectorwire.TargetKind
-	Since           time.Time
-	Until           time.Time
-	AfterSettledSeq int64
-	AfterRowID      int64
-	DeliveredOnly   bool
-	IncludePending  bool
-	ExcludeRecalled bool
-	NewestFirst     bool
-	Limit           int
 }
 
 const sendFactRowAccountExpr = `COALESCE(NULLIF(target->>'account_scope', ''), NULLIF(target->>'account_id', ''), NULLIF(target->>'account', ''), '')`
@@ -914,7 +937,11 @@ func buildSendFactWhere(filter SendFactQuery) (string, []any, error) {
 // QuerySendFacts executes an authoritative Postgres query over sent_as_user ordered by
 // monotonic COALESCE(settled_seq, id) ascending. When NewestFirst is true, Postgres selects
 // the newest Limit rows (ORDER BY DESC) and this method reverses them back to ascending order.
-func (d *DB) QuerySendFacts(ctx context.Context, filter SendFactQuery) ([]SentAsUser, error) {
+func (s *Store) QuerySendFacts(ctx context.Context, filter SendFactQuery) ([]SentAsUser, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	where, args, err := buildSendFactWhere(filter)
 	if err != nil {
 		return nil, err
@@ -933,7 +960,7 @@ func (d *DB) QuerySendFacts(ctx context.Context, filter SendFactQuery) ([]SentAs
 	}
 	sqlQuery := fmt.Sprintf(`SELECT %s FROM sent_as_user WHERE %s %s LIMIT $%d`,
 		sentAsUserColumns, where, order, len(args))
-	rows, err := d.pool.Query(ctx, sqlQuery, args...)
+	rows, err := exec.Query(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -950,7 +977,11 @@ func (d *DB) QuerySendFacts(ctx context.Context, filter SendFactQuery) ([]SentAs
 // SentAsUserWatermark returns the authoritative max(COALESCE(settled_seq, id)) across
 // committed delivered sends matching filter (0 when none exist). See CurrentSentAsUserSeq
 // for the MVCC concurrent-commit visibility boundary.
-func (d *DB) SentAsUserWatermark(ctx context.Context, filter SendFactQuery) (int64, error) {
+func (s *Store) SentAsUserWatermark(ctx context.Context, filter SendFactQuery) (int64, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return 0, err
+	}
 	filter.DeliveredOnly = true
 	filter.IncludePending = false
 	where, args, err := buildSendFactWhere(filter)
@@ -958,6 +989,6 @@ func (d *DB) SentAsUserWatermark(ctx context.Context, filter SendFactQuery) (int
 		return 0, err
 	}
 	var seq int64
-	err = d.pool.QueryRow(ctx, `SELECT COALESCE(MAX(COALESCE(settled_seq, id)), 0) FROM sent_as_user WHERE `+where, args...).Scan(&seq)
+	err = exec.QueryRow(ctx, `SELECT COALESCE(MAX(COALESCE(settled_seq, id)), 0) FROM sent_as_user WHERE `+where, args...).Scan(&seq)
 	return seq, err
 }

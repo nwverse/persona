@@ -42,7 +42,7 @@ type draftServiceMemStore struct {
 	mu       sync.Mutex
 	inbox    map[string][]byte
 	done     map[string]*time.Time
-	sentRows []db.SentAsUser
+	sentRows []connectorwire.SentAsUser
 	sentErr  error
 }
 
@@ -247,13 +247,13 @@ func (s *draftServiceMemStore) PurgeInboxItems(context.Context, time.Time) (int6
 	return 0, nil
 }
 
-func (s *draftServiceMemStore) SentAsUsersForArchive(_ context.Context, _ string, _, _ time.Time) ([]db.SentAsUser, error) {
+func (s *draftServiceMemStore) SentAsUsersForArchive(_ context.Context, _ string, _, _ time.Time) ([]connectorwire.SentAsUser, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sentErr != nil {
 		return nil, s.sentErr
 	}
-	out := make([]db.SentAsUser, len(s.sentRows))
+	out := make([]connectorwire.SentAsUser, len(s.sentRows))
 	copy(out, s.sentRows)
 	return out, nil
 }
@@ -856,7 +856,7 @@ func TestServiceDraftProvenanceDecouplingEndToEnd(t *testing.T) {
 	}
 
 	st.mu.Lock()
-	st.sentRows = []db.SentAsUser{
+	st.sentRows = []connectorwire.SentAsUser{
 		{
 			ID: 1, At: now.Add(-16 * time.Minute), Connector: "lark",
 			Target: json.RawMessage(`{"chat":"f_e2e_m3a"}`), Text: "收到",

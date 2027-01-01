@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -126,7 +127,7 @@ func TestGitHubNamedActionsPostgres(t *testing.T) {
 	if _, err := revoked.Apply(ctx, answer); !errors.Is(err, approval.ErrNotApplied) || posts.Load() != 2 {
 		t.Fatalf("write grant removed: %v posts=%d", err, posts.Load())
 	}
-	rows, _, err := store.SentAsUsers(ctx, 0, 10, "github")
+	rows, _, err := sentstore.NewFromDB(store).SentAsUsers(ctx, 0, 10, "github")
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("ledger: %+v %v", rows, err)
 	}

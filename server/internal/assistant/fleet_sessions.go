@@ -175,13 +175,9 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		// Register inline persona-view blocks when an assistant session advances without a normal turn-end settle:   - stopped -> stopped (for example an unexported runtime turn flushing final persisted item ids), or   - working -> working / stopped -> working (continuous queued turns or wakes keeping StatusWorking).
 		isAsst := sess.Assistant || (hasMachine && fleetIsAssistant(fm, sess))
 		if hasInlineStore && isAsst {
-			if (prev == proto.StatusDone || prev == proto.StatusIdle) &&
-				(sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
-				(sess.Rev != wasRev || sess.LastText != wasLastText) {
+			if was.RestingRowAdvanced(&sess) {
 				inlineUpdates = append(inlineUpdates, SessionRef{MachineID: machine, SessionID: sess.SessionID})
-			} else if sess.Status == proto.StatusWorking &&
-				(wasWorking || prev == proto.StatusDone || prev == proto.StatusIdle) &&
-				(sess.Rev != wasRev || sess.LastText != wasLastText || (sess.Rev == 0 && !sess.UpdatedAt.Equal(wasUpdatedAt)) || (sess.WokeByTask && !wasWokeByTask)) {
+			} else if was.WorkingRowAdvanced(&sess) {
 				workingInlineUpdates = append(workingInlineUpdates, views.WorkingInlineUpdate{
 					Ref:          SessionRef{MachineID: machine, SessionID: sess.SessionID},
 					Agy:          views.IsAntigravityInlineSession(sess.SessionID, sess),
@@ -250,6 +246,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	for _, sess := range standalone {
 		go s.reconnectedTurnEnd(endCtx, machine, sess, now)
 	}
+	s.turnResumeComponent().SettleStoppedRows(s.runCtx(), machine, o.StopsPastTurnEnd(list, func(row *proto.Session) bool { return hasMachine && fleetIsAssistant(fm, *row) }))
 	for todo, group := range byTask {
 		go s.reconnectedTaskEnd(endCtx, machine, todo, connected, group, now)
 	}
@@ -303,7 +300,7 @@ func (s *Service) reconnectedTurnEnd(ctx context.Context, machine string, sess p
 	items, read := s.lastTurnItems(ctx, machine, sess.SessionID)
 	_, closed := turnEndForSession(sess, items)
 	if !read || !closed || taskapp.TurnEndInterrupted(items) {
-		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(sess.SessionID))
+		s.turnResumeComponent().StopNotTurnEnd(s.runCtx(), machine, sess)
 		return
 	}
 	if taskapp.ProvenStoppedRow(sess) || sess.Status == proto.StatusUnknown {
@@ -333,7 +330,7 @@ func (s *Service) reconnectedTaskEnd(ctx context.Context, machine, todo string, 
 	}
 	rep, _, ok := s.verifyReconnectRows(ctx, machine, todo, conn, group, true)
 	if !ok {
-		s.logf("agent %s/%s listed stopped as its node connected again, with no turn end in its transcript: not taken as one", machine, short(group[0].SessionID))
+		s.turnResumeComponent().StopNotTurnEnd(s.runCtx(), machine, group...)
 		return
 	}
 	prev, present := s.fleet.list.Previous(machine).Lookup(rep.SessionID)

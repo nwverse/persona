@@ -256,8 +256,12 @@ func (s *recoveryStore) drainPuts() {
 	}
 }
 
-func newService(t *testing.T, hub assistant.Hub, st assistant.Store) *assistant.Service {
+func newService(t *testing.T, hub assistant.Hub, st assistant.Store, own ...assistant.Devices) *assistant.Service {
 	t.Helper()
+	var devs assistant.Devices // the manager's own connections to the computers, when the test has them
+	if len(own) > 0 {
+		devs = own[0]
+	}
 	var logMu sync.Mutex
 	closed := false
 	t.Cleanup(func() {
@@ -268,6 +272,7 @@ func newService(t *testing.T, hub assistant.Hub, st assistant.Store) *assistant.
 	return assistant.New(assistant.Options{
 		ID:      "assistant",
 		Hub:     hub,
+		Devices: devs,
 		Store:   func() assistant.Store { return st },
 		Modules: []modapi.Module{},
 		Logf: func(format string, args ...any) {

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // The route that takes back a message the ledger has a row for (docs/protocol.md "Connector API", docs/connectors.md
@@ -62,7 +62,7 @@ type recallFlight struct {
 	waiters  int
 	canceled bool
 	finished bool
-	row      db.SentAsUser
+	row      connectorwire.SentAsUser
 	err      error
 }
 
@@ -71,7 +71,7 @@ type recallFlight struct {
 // leader disconnect never aborts an active recall for remaining live waiters. A caller arriving
 // while a fully-canceled flight is still unwinding waits for it to finish before returning its
 // success or starting a fresh flight, keeping at most one recall in flight per row.
-func (l *recallLocks) do(ctx context.Context, id int64, run func(context.Context) (db.SentAsUser, error)) (row db.SentAsUser, err error) {
+func (l *recallLocks) do(ctx context.Context, id int64, run func(context.Context) (connectorwire.SentAsUser, error)) (row connectorwire.SentAsUser, err error) {
 	for {
 		l.mu.Lock()
 		if f := l.busy[id]; f != nil {
@@ -84,7 +84,7 @@ func (l *recallLocks) do(ctx context.Context, id int64, run func(context.Context
 					}
 					continue
 				case <-ctx.Done():
-					return db.SentAsUser{}, ctx.Err()
+					return connectorwire.SentAsUser{}, ctx.Err()
 				}
 			}
 			f.waiters++
@@ -122,7 +122,7 @@ func (l *recallLocks) do(ctx context.Context, id int64, run func(context.Context
 	}
 }
 
-func (l *recallLocks) wait(ctx context.Context, f *recallFlight) (db.SentAsUser, error) {
+func (l *recallLocks) wait(ctx context.Context, f *recallFlight) (connectorwire.SentAsUser, error) {
 	select {
 	case <-f.done:
 		return f.row, f.err
@@ -140,7 +140,7 @@ func (l *recallLocks) wait(ctx context.Context, f *recallFlight) (db.SentAsUser,
 		if shouldCancel {
 			f.cancel()
 		}
-		return db.SentAsUser{}, ctx.Err()
+		return connectorwire.SentAsUser{}, ctx.Err()
 	}
 }
 
@@ -174,9 +174,9 @@ func (h *Manager) sentRecallRoutes(api *http.ServeMux) {
 			return
 		}
 		leaderCtx := context.WithoutCancel(r.Context())
-		row, err := h.recalls.do(r.Context(), id, func(flightCtx context.Context) (db.SentAsUser, error) {
+		row, err := h.recalls.do(r.Context(), id, func(flightCtx context.Context) (connectorwire.SentAsUser, error) {
 			// confirm:true on the user's own full device is the user's agreement, already checked above.
-			got, rerr := h.RecallSent(flightCtx, id, func(context.Context, db.SentAsUser) error { return nil })
+			got, rerr := h.RecallSent(flightCtx, id, func(context.Context, connectorwire.SentAsUser) error { return nil })
 			if rerr == nil {
 				// Who took it back, like a sign-in or a switch is recorded: the connector in the plugin column, and
 				// which row and kind of message; never its text. Recording inside the flight writes exactly one audit
@@ -193,7 +193,7 @@ func (h *Manager) sentRecallRoutes(api *http.ServeMux) {
 				if status, ok := recallStatus[re.Code]; ok {
 					var extra map[string]any
 					if re.Code == RecallAlreadyRecalled { // the row, as the ledger has it now, for a screen that was behind
-						extra = map[string]any{"item": h.sentItems(r.Context(), []db.SentAsUser{row})[0]}
+						extra = map[string]any{"item": h.sentItems(r.Context(), []connectorwire.SentAsUser{row})[0]}
 					}
 					writeCode(w, status, re.Code, re.Error(), extra)
 					return
@@ -202,6 +202,6 @@ func (h *Manager) sentRecallRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "item": h.sentItems(r.Context(), []db.SentAsUser{row})[0]})
+		writeJSON(w, map[string]any{"ok": true, "item": h.sentItems(r.Context(), []connectorwire.SentAsUser{row})[0]})
 	})
 }

@@ -143,27 +143,31 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 	return err
 }
 
+// readonlyWork reports whether t was given out, or last started, read-only.
+func (t PlanTask) readonlyWork() bool {
+	return taskapp.IsReadonlyTask(t.Readonly, cmp.Or(t.StartPermission, t.Permission), t.Capability)
+}
+
+// readonlyPlanHistory reports whether a started plan other than except gave the to-do read-only work, or could not be read.
+func (s *Service) readonlyPlanHistory(ctx context.Context, todoID, except string) bool {
+	plans, err := s.planAssignmentCandidates(ctx, todoID)
+	return err != nil || slices.ContainsFunc(plans, func(p *TaskPlan) bool {
+		return p.ID != except && slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todoID && t.readonlyWork() })
+	})
+}
+
 func todoHasReadonlyHistory(ctx context.Context, s *Service, todo Todo) (bool, error) {
 	st, stErr := s.readonlyReportStage(ctx, todo.ID)
 	pred, hasPred := s.todoPredecessor(ctx, todo)
-	isRO := func(p PlanTask) bool {
-		return taskapp.IsReadonlyTask(p.Readonly, cmp.Or(p.StartPermission, p.Permission), p.Capability)
-	}
 	return dispatchcap.TodoHasReadonlyHistory(st.Readonly, st.ReadonlyOrigin, stErr, hasPred && pred.executionNeedsApproval(),
 		len(todo.Agents), func(i int) bool {
 			r, ok := s.resolvedLaunchFor(ctx, todo.Agents[i].MachineID, todo.Agents[i].SessionID)
 			return ok && r.Todo == todo.ID && r.Capability == "readonly"
-		}, todo.PlanID != "" || todo.Origin != "",
-		func() (bool, error) {
+		}, todo.PlanID != "" || todo.Origin != "", func() (bool, error) {
 			plan, at, err := s.currentPlanAssignment(ctx, todo)
-			return err == nil && plan != nil && at >= 0 && at < len(plan.Tasks) && isRO(plan.Tasks[at]), err
+			return err == nil && plan != nil && at >= 0 && at < len(plan.Tasks) && plan.Tasks[at].readonlyWork(), err
 		}, func(err error) bool { return errors.Is(err, errTaskNotInPlan) },
-		func() (bool, error) {
-			plans, err := s.planAssignmentCandidates(ctx, todo.ID)
-			return slices.ContainsFunc(plans, func(pl *TaskPlan) bool {
-				return slices.ContainsFunc(pl.Tasks, func(p PlanTask) bool { return p.TodoID == todo.ID && isRO(p) })
-			}), err
-		})
+		func() (bool, error) { return s.readonlyPlanHistory(ctx, todo.ID, ""), nil })
 }
 
 func (s *Service) observeReadonlyGuard(todo Todo, caller string) {
