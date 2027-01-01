@@ -247,8 +247,12 @@ object OkrMapper {
 
     fun table(wire: OkrMetricTableWire?): OkrMetricTable? {
         if (wire == null) return null
-        val columns = cleanStrings(wire.columns)
-        val rows = wire.rows.map { row -> cleanStrings(row) }.filter { it.isNotEmpty() }
+        // Preserve column positions, including empty cells/headings: dropping blanks would shift
+        // later values under the wrong heading. Only non-array rows are discarded.
+        val columns = wire.columns.map { it.trim() }
+        val rows = wire.rows
+            .map { row -> row.map { it.trim() } }
+            .filter { it.isNotEmpty() }
         if (columns.isEmpty() && rows.isEmpty()) return null
         return OkrMetricTable(
             title = optionalText(wire.title),

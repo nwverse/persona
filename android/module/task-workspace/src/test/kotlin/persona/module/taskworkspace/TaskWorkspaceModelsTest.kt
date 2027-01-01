@@ -408,6 +408,22 @@ class TaskWorkspaceModelsTest {
     }
 
     @Test
+    fun tableMappingPreservesEmptyCellPositionsAndBlankHeadings() {
+        val table = OkrMapper.table(
+            OkrMetricTableWire(
+                title = "By day",
+                columns = listOf("", "P95"),
+                rows = listOf(listOf("", "42"), listOf("Mon", "")),
+            ),
+        )
+        assertEquals(listOf("", "P95"), table?.columns)
+        assertEquals(listOf(listOf("", "42"), listOf("Mon", "")), table?.rows)
+
+        // A wholly empty table is still dropped.
+        assertNull(OkrMapper.table(OkrMetricTableWire(columns = emptyList(), rows = emptyList())))
+    }
+
+    @Test
     fun modelLoadsDirectionSnapshotAndClearsExpansionOnDirectionSwitch() = runTest {
         val calls = mutableListOf<String>()
         val fake = FakeTaskWorkspaceApi(

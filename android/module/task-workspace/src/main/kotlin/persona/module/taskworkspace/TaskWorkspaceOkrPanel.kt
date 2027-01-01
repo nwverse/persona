@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -28,7 +27,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
@@ -41,6 +39,7 @@ import persona.core.designsystem.JSparkline
 import persona.core.designsystem.JStatusDot
 import persona.core.designsystem.JTag
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.SparkSize
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tone
 import persona.core.designsystem.Tokens
@@ -613,7 +612,7 @@ private fun OkrMetricCard(
                 spark = JSpark(values = chartValues, fill = true),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .height(SparkSize.height)
                     .testTag("task-workspace-okr-spark-${metric.id}")
                     .semantics {
                         contentDescription = chartDescription
@@ -697,12 +696,11 @@ private fun OkrTableCell(text: String, header: Boolean) {
     val palette = PersonaTheme.palette
     Box(
         modifier = Modifier
-            .width(120.dp)
-            .heightIn(min = 32.dp)
+            .width(Tokens.Size.box120)
             .padding(horizontal = Tokens.Space.s, vertical = Tokens.Space.xs),
     ) {
         Text(
-            text = text.ifBlank { "—" },
+            text = text,
             style = if (header) PersonaTheme.type.labelSmall else PersonaTheme.type.caption,
             color = if (header) palette.ink2 else palette.ink,
             fontWeight = if (header) FontWeight.SemiBold else null,
