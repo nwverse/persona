@@ -9,12 +9,14 @@ import (
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -506,5 +508,100 @@ func BenchmarkLogicalDevicesSessionsWhere(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+type projectionHub struct{}
+
+func (projectionHub) Notify(string, any) error                     { return nil }
+func (projectionHub) Call(context.Context, string, any, any) error { return context.Canceled }
+
+// Load an in-memory handover so the concrete device registry owns the rows,
+// with no node connection or database. Run inside a synctest bubble.
+func physicalProjection(t *testing.T) (*LogicalDevices, *devices.Devices, devicewire.Config) {
+	t.Helper()
+	ld, _, _, st := newProjCacheFixture(t, true, 0)
+	st.rows = nil
+	store := &platformtest.MemStore{}
+	rows := []proto.Session{
+		{SessionID: "first", Title: "Original"},
+		{SessionID: "middle"},
+		{SessionID: "last"},
+	}
+	if err := store.PutSetting(t.Context(), "hub.warm_machines", map[string]any{
+		"saved_at": time.Now(),
+		"machines": map[string]any{"box-a": map[string]any{"sessions": rows}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d := devices.New(devices.Options{Hub: projectionHub{}, Store: store, MachineAliases: map[string]string{"legacy": "box-a"}})
+	ld.Devices = d
+	cfg := devicewire.Config{Machines: []json.RawMessage{json.RawMessage(`{"id":"box-a","kind":"link"}`)}}
+	d.Configure(cfg)
+	go func() { _ = d.Run(t.Context()) }()
+	synctest.Wait()
+	return ld, d, cfg
+}
+
+func TestSessionsWhereColdPhysicalRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ld, d, _ := physicalProjection(t)
+		rows, known := d.Sessions("box-a")
+		if !known || len(rows) != 3 {
+			t.Fatal("missing physical snapshot")
+		}
+		visits := 0
+		got, known := ld.SessionsWhere("box-a", func(row *proto.Session) bool {
+			visits++
+			return row.SessionID != "middle"
+		})
+		if !known || visits != len(rows) || !reflect.DeepEqual(got, []proto.Session{rows[0], rows[2]}) {
+			t.Fatalf("unexpected physical result after %d visits", visits)
+		}
+		got[0].Title = "Caller edit"
+		again, _ := d.Sessions("box-a")
+		if !reflect.DeepEqual(again, rows) {
+			t.Fatal("editing a match changed the physical snapshot")
+		}
+		none := func(*proto.Session) bool { return false }
+		allocs := testing.AllocsPerRun(50, func() {
+			if matches, ok := ld.SessionsWhere("box-a", none); !ok || len(matches) != 0 {
+				t.Fatal("unexpected zero-match result")
+			}
+		})
+		if allocs != 0 || len(ld.s.logical.projCache.entries) != 0 {
+			t.Fatalf("cold reads allocated %v times or populated the projection cache", allocs)
+		}
+	})
+}
+
+func TestProjectionCacheAliasTargetRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ld, d, cfg := physicalProjection(t)
+		check := func(wantKnown bool) {
+			t.Helper()
+			_, known := ld.Sessions("legacy")
+			entry, ok := ld.s.logical.projCache.entries["legacy"]
+			if !ok || known != wantKnown || entry.known != wantKnown || entry.key.machineVer != d.MachineSessionsVersion("box-a") {
+				t.Fatalf("alias projection not refreshed: known=%v cached=%v version=%d", known, entry.known, entry.key.machineVer)
+			}
+		}
+		check(true)
+		d.Configure(devicewire.Config{})
+		check(false)
+		d.Configure(cfg)
+		check(true)
+	})
+}
+
+func TestProjectionCacheIgnoresEmptySegmentMachine(t *testing.T) {
+	ld, _, devs, st := newProjCacheFixture(t, true, 1)
+	st.rows[0].Segments = append(st.rows[0].Segments, logwire.Segment{ID: "incomplete", SessionID: "old", State: "retired"})
+	_, _ = ld.Sessions("box-a")
+	ops := devs.snapshotOps.Load()
+	_, _ = ld.Sessions("box-a")
+	entry, ok := ld.s.logical.projCache.entries["box-a"]
+	if _, empty := entry.dependencies[""]; !ok || empty || devs.snapshotOps.Load() != ops {
+		t.Fatal("an empty segment machine disabled projection caching")
 	}
 }

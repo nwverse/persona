@@ -1424,12 +1424,13 @@ func (d *Devices) FleetSessionsVersion() uint64 {
 }
 
 // MachineSessionsVersion returns the last fleet sequence that changed this
-// machine. An alias follows its current owner. Zero means tracking is unavailable.
+// machine. Follow configured aliases even while their target is absent so
+// removal and re-addition advance the same version. Zero means no tracking.
 func (d *Devices) MachineSessionsVersion(id string) uint64 {
-	if d == nil {
+	if d == nil || id == "" {
 		return 0
 	}
-	id = d.Canonical(id)
+	id = d.Canonical(d.aliasMachineID(id))
 	d.sessionVerMu.RLock()
 	defer d.sessionVerMu.RUnlock()
 	return d.sessionVersions[id] + 1
@@ -1448,6 +1449,9 @@ func (d *Devices) bumpSessionsSeq(ids ...string) {
 	}
 	seq := d.sessionsSeq.Add(1)
 	for _, id := range ids {
+		if id == "" {
+			continue
+		}
 		d.sessionVersions[id] = seq
 	}
 }

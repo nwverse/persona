@@ -950,7 +950,9 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 					out := appendProjection(dst, cached.list, keep)
 					return out, cached.known, cached.complete, cached.sourceListed, cached.sourceComplete
 				}
-				logical = projectionRows(rows, d.s.devices.PhysicalAliases(machine))
+				if len(rows) != 0 {
+					logical = projectionRows(rows, d.s.devices.PhysicalAliases(machine))
+				}
 			}
 		}
 	}
@@ -1019,7 +1021,7 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 			if cacheKey.indexVer != 0 {
 				for j := range c.Segments {
 					id := c.Segments[j].MachineID
-					if id != machine && dependencies[id] == 0 {
+					if id != "" && id != machine && dependencies[id] == 0 {
 						if dependencies == nil {
 							dependencies = make(map[string]uint64)
 						}
@@ -1111,8 +1113,8 @@ func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]
 }
 
 // SessionsWhere calls keep once per public row, after alias resolution, hiding
-// private segments and merging recent starts. As in ports.Devices, keep must
-// neither modify nor retain its argument.
+// private segments and merging recent starts. Cold reads can hold the machine
+// lock, so keep must not modify or retain its argument, block, or call the devices.
 func (d *logicalDevices) SessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
 	rows, index, err := d.s.ReadLogicalIndex(false)
 	if err != nil {
