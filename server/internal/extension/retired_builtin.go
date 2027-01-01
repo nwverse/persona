@@ -92,9 +92,10 @@ func (e RetiredEvidence) Ref() string { return e.ref }
 // RetiredBuiltin pairs the frozen manifest with either backfill evidence
 // or an explicit request to run the existing importer after retirement.
 type RetiredBuiltin struct {
-	manifest     json.RawMessage
-	evidence     []RetiredEvidence
-	importLegacy bool
+	manifest            json.RawMessage
+	evidence            []RetiredEvidence
+	importLegacy        bool
+	moduleContributions []string
 }
 
 // NewRetiredImport leaves the decision to persist a row to the slot's importer.
@@ -107,6 +108,13 @@ func NewRetiredBuiltin(manifest json.RawMessage, evidence ...RetiredEvidence) Re
 	return RetiredBuiltin{manifest: manifest, evidence: evidence}
 }
 
+// WithModuleContributions declares the contributions an official standalone replacement must provide to
+// claim the retired built-in module's catalog slot (composition root metadata).
+func (b RetiredBuiltin) WithModuleContributions(contributions ...string) RetiredBuiltin {
+	b.moduleContributions = slices.Clone(contributions)
+	return b
+}
+
 // Manifest returns the frozen last manifest bytes.
 func (b RetiredBuiltin) Manifest() json.RawMessage {
 	return append(json.RawMessage(nil), b.manifest...)
@@ -115,6 +123,12 @@ func (b RetiredBuiltin) Manifest() json.RawMessage {
 // Evidence returns a copy of the entry's proofs.
 func (b RetiredBuiltin) Evidence() []RetiredEvidence {
 	return append([]RetiredEvidence(nil), b.evidence...)
+}
+
+// ModuleContributions returns a copy of the contributions required for an official package to supply
+// this retired built-in module.
+func (b RetiredBuiltin) ModuleContributions() []string {
+	return slices.Clone(b.moduleContributions)
 }
 
 // RetiredBuiltinBackfillStore is the persistence seam the registry uses before
@@ -144,6 +158,7 @@ func SetRetiredBuiltins(entries map[string]RetiredBuiltin, hasProgram func(strin
 	retiredBuiltins = make(map[string]RetiredBuiltin, len(entries))
 	for id, entry := range entries {
 		entry.manifest, entry.evidence = entry.Manifest(), entry.Evidence()
+		entry.moduleContributions = entry.ModuleContributions()
 		retiredBuiltins[id] = entry
 	}
 }
@@ -171,6 +186,16 @@ func retiredBuiltin(id string) (RetiredBuiltin, bool) {
 func RetiredBuiltinManifest(id string) (json.RawMessage, bool) {
 	entry, ok := retiredBuiltin(id)
 	return entry.Manifest(), ok
+}
+
+// RetiredModuleContributions returns the required contributions declared by the composition root for a
+// retired built-in module that fuses onto its standalone official extension.
+func RetiredModuleContributions(id string) ([]string, bool) {
+	entry, ok := retiredBuiltin(id)
+	if !ok || len(entry.moduleContributions) == 0 {
+		return nil, false
+	}
+	return entry.ModuleContributions(), true
 }
 
 // A failed or held registration does not remove a program from the build.

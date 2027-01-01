@@ -393,6 +393,12 @@ describe("host-protected background Stop fallback (#33413)", () => {
     expect(host.querySelector('[data-testid="composer-stop"]')).toBeNull();
   });
 
+  it("does not duplicate the Stop control when a supervised wait row is suppressed", async () => {
+    await openRound({ session: { background_working: true, background_waiting: true } });
+    expect(dockInterrupt()).not.toBeNull();
+    expect(fallbackWrap()).toBeNull();
+  });
+
   it.each(composerModes)("keeps foreground Stop outside the collapsed Agent composer (%s)", async (mode) => {
     media.add(NARROW);
     captured.placements = composerPlacements(mode);
