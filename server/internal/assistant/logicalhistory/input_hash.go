@@ -78,6 +78,9 @@ func InputReceiptError(seen string, err error) error {
 	return err
 }
 
+// deviceAssistantAside matches aside.DeviceAssistantAside without coupling logicalhistory to aside.
+const deviceAssistantAside = "assistant.aside"
+
 // CloneLogicalParams returns a shallow copy of p targeted at active's physical session.
 func CloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any {
 	out := maps.Clone(p)
@@ -85,5 +88,44 @@ func CloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any
 		out = map[string]any{}
 	}
 	out["session_id"] = active.SessionID
+	return out
+}
+
+// CloneLogicalMethodParams returns a shallow copy of p targeted at active's physical session.
+// For assistant.aside on a switched segment, it also supplies optional side_of naming the public
+// logical conversation ID so updated nodes persist the logical parent directly (older nodes ignore it).
+func CloneLogicalMethodParams(method string, p map[string]any, logicalID string, active logwire.Segment) map[string]any {
+	out := CloneLogicalParams(p, active)
+	if method == deviceAssistantAside && logicalID != "" && logicalID != active.SessionID {
+		if cur, _ := out["side_of"].(string); cur == "" {
+			out["side_of"] = logicalID
+		}
+	}
+	return out
+}
+
+// PublicBranchOrAsideReply keeps the newly created branch or side chat's session_id intact while
+// rewriting an assistant.aside reply's parent field from the hidden physical segment ID back to
+// the public logical conversation ID.
+func PublicBranchOrAsideReply(method string, raw json.RawMessage, logicalID string) json.RawMessage {
+	if method != deviceAssistantAside || logicalID == "" {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return raw
+	}
+	if _, ok := obj["parent"]; !ok {
+		return raw
+	}
+	encoded, err := json.Marshal(logicalID)
+	if err != nil {
+		return raw
+	}
+	obj["parent"] = encoded
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
 	return out
 }

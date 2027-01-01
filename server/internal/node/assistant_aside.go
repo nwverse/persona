@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,9 +36,10 @@ func init() {
 }
 
 type assistantAsideParams struct {
-	SessionID    string `json:"session_id"`     // the conversation the side is opened from (its current segment)
-	NewSessionID string `json:"new_session_id"` // the copy's id for a Claude Code conversation
-	Title        string `json:"title"`          // the copy's name
+	SessionID    string `json:"session_id"`        // the conversation the side is opened from (its current segment)
+	NewSessionID string `json:"new_session_id"`    // the copy's id for a Claude Code conversation
+	Title        string `json:"title"`             // the copy's name
+	SideOf       string `json:"side_of,omitempty"` // optional public logical parent id when SessionID is a switched segment
 }
 
 // assistantAsideResult: a copy (SessionID, MidTurn when it ends before a turn still running) or, when the conversation
@@ -74,7 +76,7 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 			return assistantAsideResult{}, err
 		}
 		n.notifySessions()
-		copied.Agent, copied.Parent = agent, parent.SessionID
+		copied.Agent, copied.Parent = agent, firstNonEmpty(copied.Parent, nodekit.AsideParentID(parent.SessionID, p.SideOf, copied.SessionID))
 		return *copied, nil
 	}
 	st, _ := n.state.Get(parent.SessionID)
@@ -83,17 +85,14 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	m, _ := n.settings.View(parent.SessionID)
 	n.mu.Unlock()
 	mode := firstValidMode(agent, side.sideMode(parent.SessionID), parent.PermissionMode)
-	launcher, cwd := firstNonEmpty(parent.Launcher, st.Launcher()), firstNonEmpty(parent.Cwd, st.Cwd())
-	launcher = firstNonEmpty(launcher, side.sideLauncher(parent))
+	launcher, cwd := firstNonEmpty(parent.Launcher, st.Launcher(), side.sideLauncher(parent)), firstNonEmpty(parent.Cwd, st.Cwd())
 	model := modelswitch.InheritedModelForAgent(agent, parent.SourceKind, parent.RequestedModel, firstNonEmpty(n.pickedModel(parent.SessionID), st.Model()), parent.Model, owned)
-	notedEffort := m.EffortFor(model)
-	modelEffort := modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
 	effort := ""
 	if !proto.IsOrchestratorModelID(model) {
-		effort = firstValidEffort(agent, parent.Effort, notedEffort, st.AppEffort(), modelEffort)
+		effort = firstValidEffort(agent, parent.Effort, m.EffortFor(model), st.AppEffort(), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel))
 	}
 	return assistantAsideResult{Record: n.sideRecord(ctx, parent), Agent: agent, Launcher: launcher, Model: model,
-		Parent: parent.SessionID, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
+		Parent: nodekit.AsideParentID(parent.SessionID, p.SideOf, p.NewSessionID), Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
 }
 
 // asideRefusal is the agent of assistant conversation s, or why it cannot have a side chat.
@@ -140,9 +139,9 @@ type sideSource interface {
 
 func (claudeCLI) hasSides(proto.Session) bool { return true }
 func (c claudeCLI) copySide(ctx context.Context, parent proto.Session, p assistantAsideParams) (*assistantAsideResult, error) {
-	id, midTurn, err := c.n.forkWith(ctx, parent.SessionID, "", forkOptions{newID: p.NewSessionID, title: strings.TrimSpace(p.Title), asideOf: parent.SessionID})
+	id, midTurn, err := c.n.forkWith(ctx, parent.SessionID, "", forkOptions{newID: p.NewSessionID, title: strings.TrimSpace(p.Title), asideOf: nodekit.AsideParentID(parent.SessionID, p.SideOf, p.NewSessionID)})
 	if err == nil {
-		return &assistantAsideResult{SessionID: id, MidTurn: midTurn}, nil
+		return &assistantAsideResult{SessionID: id, MidTurn: midTurn, Parent: nodekit.AsideParentID(parent.SessionID, p.SideOf, id)}, nil
 	}
 	if code := runtimeextras.RPCCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
 		return nil, nil // its only turn still running, or a transcript the copy cannot read

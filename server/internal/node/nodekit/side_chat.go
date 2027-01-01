@@ -23,6 +23,15 @@ func SideRefusal(s proto.Session, assistant bool, subagentSep string) string {
 	return ""
 }
 
+// AsideParentID chooses the parent ID persisted on a side chat: requested when it names a public
+// logical conversation distinct from child, otherwise the node's own physical parent session ID.
+func AsideParentID(parent, requested, child string) string {
+	if requested != "" && requested != child {
+		return requested
+	}
+	return parent
+}
+
 // SideRunning reports whether session s is mid-turn (or waiting on the user within one).
 func SideRunning(s proto.Session) bool {
 	return s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked

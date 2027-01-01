@@ -8,6 +8,7 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -108,5 +109,44 @@ func TestInputTransportTimeoutOnlyAffectsDispatch(t *testing.T) {
 	}
 	if identity.Submission != call.Submission || queued.Submission != call.Submission {
 		t.Fatal("transport lost submission provenance")
+	}
+}
+
+func TestCloneLogicalMethodParamsAside(t *testing.T) {
+	active := logwire.Segment{ID: "seg-2", Ordinal: 2, MachineID: "box", SessionID: "phys-seg-2", State: "active"}
+	same := logwire.Segment{ID: "seg-1", Ordinal: 1, MachineID: "box", SessionID: "logical-1", State: "active"}
+
+	got := CloneLogicalMethodParams("assistant.aside", map[string]any{"session_id": "logical-1", "title": "q"}, "logical-1", active)
+	if got["session_id"] != "phys-seg-2" || got["side_of"] != "logical-1" {
+		t.Fatalf("switched aside params = %+v, want session_id=phys-seg-2 side_of=logical-1", got)
+	}
+	if unchanged := CloneLogicalMethodParams("assistant.aside", map[string]any{"session_id": "logical-1"}, "logical-1", same); unchanged["side_of"] != nil {
+		t.Fatalf("unswitched aside added unexpected side_of: %+v", unchanged)
+	}
+	if send := CloneLogicalMethodParams("session.send", map[string]any{"session_id": "logical-1"}, "logical-1", active); send["side_of"] != nil {
+		t.Fatalf("non-aside method added unexpected side_of: %+v", send)
+	}
+	if preset := CloneLogicalMethodParams("assistant.aside", map[string]any{"session_id": "logical-1", "side_of": "custom"}, "logical-1", active); preset["side_of"] != "custom" {
+		t.Fatalf("existing side_of overwritten: %+v", preset)
+	}
+}
+
+func TestPublicBranchOrAsideReply(t *testing.T) {
+	raw := json.RawMessage(`{"session_id":"new-side-id","parent":"phys-seg-2","record":"rec","agent":"agy"}`)
+	got := PublicBranchOrAsideReply("assistant.aside", raw, "logical-1")
+	var decoded map[string]any
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["session_id"] != "new-side-id" || decoded["parent"] != "logical-1" || decoded["record"] != "rec" {
+		t.Fatalf("rewritten aside reply = %+v", decoded)
+	}
+	fork := json.RawMessage(`{"session_id":"branch-id","parent":"phys-seg-2"}`)
+	if string(PublicBranchOrAsideReply("session.fork", fork, "logical-1")) != string(fork) {
+		t.Fatalf("session.fork reply unexpectedly altered: %s", PublicBranchOrAsideReply("session.fork", fork, "logical-1"))
+	}
+	noParent := json.RawMessage(`{"session_id":"new-side-id"}`)
+	if string(PublicBranchOrAsideReply("assistant.aside", noParent, "logical-1")) != string(noParent) {
+		t.Fatalf("reply without parent unexpectedly altered: %s", PublicBranchOrAsideReply("assistant.aside", noParent, "logical-1"))
 	}
 }

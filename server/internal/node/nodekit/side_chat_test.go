@@ -63,3 +63,19 @@ func TestSideRefusalAndRunning(t *testing.T) {
 		}
 	}
 }
+
+func TestAsideParentID(t *testing.T) {
+	for _, tc := range []struct {
+		name, parent, requested, child, want string
+	}{
+		{"uses requested logical root", "phys-seg", "logical-root", "new-side", "logical-root"},
+		{"empty request falls back to physical", "phys-seg", "", "new-side", "phys-seg"},
+		{"self-referential request falls back to physical", "phys-seg", "new-side", "new-side", "phys-seg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AsideParentID(tc.parent, tc.requested, tc.child); got != tc.want {
+				t.Fatalf("AsideParentID(%q, %q, %q) = %q, want %q", tc.parent, tc.requested, tc.child, got, tc.want)
+			}
+		})
+	}
+}

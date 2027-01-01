@@ -459,7 +459,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				return logicalRefusal(ctx, "explicit_switch_required")
 			}
 		}
-		physical := logicalhistory.CloneLogicalParams(p, active)
+		physical := logicalhistory.CloneLogicalMethodParams(method, p, current.SessionID, active)
 		if withDiagnostic && active.MachineID == machine && active.SessionID == id {
 			// This delivery neither queues nor changes the verified recipient, under the same execution lease.
 			physical["text"] = diagnostic.block + p["text"].(string)
@@ -598,8 +598,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		return nil, true, managerhost.FinishLogicalError(err, dispatched, sideEffect)
 	}
 	if method == "session.fork" || method == DeviceAssistantAside {
-		// The response identifies the newly created branch (or side chat), not its source.
-		return out, true, nil
+		return logicalhistory.PublicBranchOrAsideReply(method, out, c.SessionID), true, nil
 	}
 	if method == proto.MethodSessionSwarm {
 		return swarmboard.RewriteLogicalBoard(out, c.MachineID, c.SessionID, active.MachineID, active.SessionID), true, nil

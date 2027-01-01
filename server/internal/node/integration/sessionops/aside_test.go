@@ -471,3 +471,75 @@ func TestAsideNotPromotedWhileAPluginAnswers(t *testing.T) {
 	agy.listsRows(agySideRow(id, map[string]any{"launcher": "agy", "cwd": "/work", "rev": 9}))
 	n.until("the side to be kept", func() bool { return n.ask(asChat, id, nil).code == "" })
 }
+
+// When assistant.aside targets a switched physical segment and supplies side_of naming the public logical
+// conversation, Claude forks persist side_of as the logical parent while copying the active segment's transcript
+// and settings, record-based engines echo side_of as parent, and promotion cleanly detaches both.
+func TestAsideSideOfLogicalParent(t *testing.T) {
+	const logicalRoot = "33333333-4444-4555-8666-777777777777"
+
+	t.Run("Claude fork persists logical side_of and promotes cleanly", func(t *testing.T) {
+		n, path, _ := asideNode(t, map[string]any{
+			"model": "opus", "app_mode": proto.ModeDefault, "app_mode_explicit": true, "app_effort": "high",
+		}, false)
+		have := n.ask(openAside, asideParent, map[string]any{
+			"new_session_id": asideID,
+			"title":          "Check switched segment",
+			"side_of":        logicalRoot,
+		})
+		var got aside
+		if have.result == "" || json.Unmarshal([]byte(have.result), &got) != nil {
+			t.Fatalf("%s: %+v", openAside, have)
+		}
+		if got.SessionID != asideID || got.Parent != logicalRoot {
+			t.Fatalf("aside reply = %+v, want session_id=%s parent=%s", got, asideID, logicalRoot)
+		}
+		if gotUUIDs := uuids(t, filepath.Join(filepath.Dir(path), asideID+".jsonl"), asideID); !slices.Contains(gotUUIDs, "a4") {
+			t.Fatalf("forked transcript missing parent turns: %v", gotUUIDs)
+		}
+		state := n.stored(asideID)
+		if state["side_of"] != logicalRoot || state["origin"] != "aside" || state["model"] != "opus" {
+			t.Fatalf("stored side state = %v, want side_of=%s origin=aside model=opus", state, logicalRoot)
+		}
+		n.until("forked side row listed", func() bool { return n.row(asideID).SessionID == asideID })
+		if have := n.ask(asChat, asideID, nil); have.code != "" || have.message != "" {
+			t.Fatalf("promote failed: %+v", have)
+		}
+		n.untilStored("promoted logical fork side", asideID, func(st map[string]any) bool {
+			of := st["side_of"]
+			return st["origin"] == "user" && (of == nil || of == "") && st["side_promoted"] == true
+		})
+	})
+
+	t.Run("Antigravity record echoes logical side_of and links/promotes cleanly", func(t *testing.T) {
+		const agySeg = "agy-11111111-2222-4333-8444-555555555521"
+		const agySide = "agy-11111111-2222-4333-8444-555555555522"
+		n := startNodeWith(t, nil, map[string]any{
+			agySeg:  map[string]any{"cwd": "/work", "launcher": "agy", "runtime_assistant": true},
+			agySide: map[string]any{"cwd": "/work", "launcher": "agy", "runtime_assistant": true, "origin": "aside", "origin_known": true},
+		})
+		n.configure()
+		agy := n.connect(sides("agy"))
+		agy.listsRows(
+			agySideRow(agySeg, map[string]any{"launcher": "agy", "cwd": "/work"}),
+			agySideRow(agySide, map[string]any{"launcher": "agy", "cwd": "/work"}),
+		)
+		have := n.ask(openAside, agySeg, map[string]any{"new_session_id": "unused", "title": "q", "side_of": logicalRoot})
+		var got aside
+		if have.result == "" || json.Unmarshal([]byte(have.result), &got) != nil {
+			t.Fatalf("%s: %+v", openAside, have)
+		}
+		if got.SessionID != "" || got.Parent != logicalRoot {
+			t.Fatalf("record reply = %+v, want empty session_id and parent=%s", got, logicalRoot)
+		}
+		read(t, n.ask(linkAside, agySide, map[string]any{"side_of": got.Parent}), done)
+		n.untilStored("linked logical side_of", agySide, func(st map[string]any) bool { return st["side_of"] == logicalRoot })
+		if have := n.ask(asChat, agySide, nil); have.code != "" || have.message != "" {
+			t.Fatalf("promote failed: %+v", have)
+		}
+		n.untilStored("promoted logical record side", agySide, func(st map[string]any) bool {
+			of := st["side_of"]
+			return st["origin"] == "user" && (of == nil || of == "") && st["side_promoted"] == true
+		})
+	})
+}
