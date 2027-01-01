@@ -76,6 +76,44 @@ func RestoreAsideParent(row *proto.Session) {
 	}
 }
 
+// RestoreAsideParents restores ParentAgentID from OriginRef across list for unpromoted assistant side chats.
+// Empty ParentAgentID values are always restored (covering side chats created before nodes persisted SideOf or
+// when a logical parent's retired root segment is no longer listed on the node). On a complete machine snapshot,
+// an unpromoted assistant side chat whose ParentAgentID does not name any live assistant row in list is also
+// repaired to its authoritative OriginRef when that parent is listed, while preserving listed alias-resolved
+// parents and never re-linking promoted (origin != "aside") conversations.
+func RestoreAsideParents(list []proto.Session, complete bool) {
+	var assistantIDs map[string]struct{}
+	if complete {
+		for i := range list {
+			if list[i].Assistant && list[i].SessionID != "" && !list[i].IsDeleted() {
+				if assistantIDs == nil {
+					assistantIDs = make(map[string]struct{}, len(list))
+				}
+				assistantIDs[list[i].SessionID] = struct{}{}
+			}
+		}
+	}
+	for i := range list {
+		row := &list[i]
+		if !row.Assistant || row.Origin != "aside" || row.OriginRef == "" || row.OriginRef == row.SessionID {
+			continue
+		}
+		cur := row.ParentAgentID()
+		if cur == "" {
+			row.SetParentAgentID(row.OriginRef)
+			continue
+		}
+		if complete && cur != row.OriginRef {
+			if _, curListed := assistantIDs[cur]; !curListed {
+				if _, refListed := assistantIDs[row.OriginRef]; refListed {
+					row.SetParentAgentID(row.OriginRef)
+				}
+			}
+		}
+	}
+}
+
 // NormalizeAssistantSubagent marks internal assistant subagents so they stay out of both assistant
 // conversation lists and top-level Agents lists, Live Activity, auto-naming, and finished-turn pushes.
 // It handles both backfilled OriginSubagent ledger entries (even when IsAssistantSession already cleared

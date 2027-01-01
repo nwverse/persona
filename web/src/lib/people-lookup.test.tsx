@@ -1,7 +1,26 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+type FixtureString = string | { prefix: string; repeat: string; count: number };
+
+function expandFixtureString(v: FixtureString): string {
+  return typeof v === "string" ? v : v.prefix + v.repeat.repeat(v.count);
+}
+
+const peopleLookupBoundsFixture = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, "../../../spec/fixtures/people-lookup-bounds/cases.json"), "utf8"),
+) as {
+  version: number;
+  client_wire_cases: {
+    name: string;
+    input: { supports_sourceless_uri: boolean; queries: FixtureString[] };
+    expected: { wire_queries: FixtureString[] };
+  }[];
+};
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -255,5 +274,57 @@ describe("people-lookup reconnect cache invalidation", () => {
     await flush();
     expect(sentBatches).toEqual([["persona://person/alice"]]);
     expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
+
+    // Direct askPeople callers with a 120-rune source-less URI:
+    // - On an older hub, the bare 120-rune fallback fits within 128 runes and resolves.
+    // - On a newer hub, the 137-rune wire URI is skipped individually without failing sibling queries.
+    const longId120 = "u".repeat(120);
+    const longUri = `persona://person/${longId120}`;
+
+    sentBatches.length = 0;
+    supportsSourceless = false;
+    resetPeopleLookup();
+    askPeople([longUri, "persona://person/alice"]);
+    await flush();
+    expect(sentBatches).toEqual([[longId120, "alice"]]);
+    expect(resolvedPerson(longUri)?.query).toBe(longUri);
+    expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
+
+    sentBatches.length = 0;
+    supportsSourceless = true;
+    resetPeopleLookup();
+    askPeople([longUri, "persona://person/alice"]);
+    await flush();
+    expect(sentBatches).toEqual([["persona://person/alice"]]);
+    expect(resolvedPerson(longUri)).toBeUndefined();
+    expect(resolvedPerson("persona://person/alice")?.name).toBe("Alice");
+  });
+
+  it("replays every shared spec/fixtures/people-lookup-bounds client_wire case", async () => {
+    expect(peopleLookupBoundsFixture.version).toBe(1);
+    expect(peopleLookupBoundsFixture.client_wire_cases.length).toBeGreaterThan(0);
+
+    for (const tc of peopleLookupBoundsFixture.client_wire_cases) {
+      const sentBatches: string[][] = [];
+      hub.apiMock.mockImplementation((path: string, opts?: { json?: { queries?: string[] } }) => {
+        if (path === "/people-lookup/state") {
+          return Promise.resolve({
+            available: true,
+            ...(tc.input.supports_sourceless_uri ? { supports_sourceless_uri: true } : {}),
+            providers: [{ extension: "larkx", contribution: "larkx", name: "Lark", prefixes: ["lark"] }],
+          });
+        }
+        if (path === "/people-lookup/resolve") {
+          const queries = opts?.json?.queries ?? [];
+          sentBatches.push(queries);
+          return Promise.resolve({ matches: [] });
+        }
+        return Promise.resolve({});
+      });
+      resetPeopleLookup();
+      askPeople(tc.input.queries.map(expandFixtureString));
+      await flush();
+      expect(sentBatches, tc.name).toEqual([tc.expected.wire_queries.map(expandFixtureString)]);
+    }
   });
 });

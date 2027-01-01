@@ -11,7 +11,7 @@ import (
 )
 
 func (n *Node) toolCLI() toolgate.CLI[runtimeowner.Conn] {
-	transport := gateHost{n}
+	transport := portSources{n}
 	return toolgate.NewCLI(n.agentCallers(), n.catalog(), &n.preparations, n.home, callerTools, toolMailSaveAttachment, portSources{n}, portSources{n}, transport, transport)
 }
 
@@ -24,21 +24,21 @@ func (s portSources) CallerDirectory(c net.Conn, id string) string { return s.n.
 func (s portSources) GuestPeer(c net.Conn) bool                    { return s.n.guestCaller(c) }
 func (s portSources) AwaitStateLoaded(ctx context.Context) error   { return s.n.awaitStateLoaded(ctx) }
 
-func (h gateHost) WorkerTarget(id string) (bool, string) {
+func (h portSources) WorkerTarget(id string) (bool, string) {
 	return h.n.workerReportAllowed(id), h.n.reportTodo(id)
 }
 
-func (h gateHost) QueueReport(ctx context.Context, session, thread string, req sockRequest, fallback proto.ToolResult) proto.ToolResult {
+func (h portSources) QueueReport(ctx context.Context, session, thread string, req sockRequest, fallback proto.ToolResult) proto.ToolResult {
 	return h.n.queueCLIReport(ctx, session, thread, req, fallback)
 }
 
-func (h gateHost) SaveAttachment(ctx context.Context, args json.RawMessage, session string) proto.ToolResult {
+func (h portSources) SaveAttachment(ctx context.Context, args json.RawMessage, session string) proto.ToolResult {
 	return h.n.saveMailAttachment(ctx, args, session, true, false)
 }
 
 // SendTool supplies socket provenance and strips views against the same owner
 // even if the session changes hands while the hub is replying.
-func (h gateHost) SendTool(ctx context.Context, c net.Conn, req sockRequest, session string, params map[string]any) (proto.ToolResult, error) {
+func (h portSources) SendTool(ctx context.Context, c net.Conn, req sockRequest, session string, params map[string]any) (proto.ToolResult, error) {
 	n := h.n
 	n.putMCPCallerCwd(c, params, session)
 	n.putSourcePermission(c, params, session, req.Name, req.Args)

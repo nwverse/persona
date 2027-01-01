@@ -1,25 +1,81 @@
 // Sends that later pages and dialogs hand to the outbox: a question for Persona, a handoff, a start. The outbox itself is outbox.ts.
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
-import { ApiError, credentialOwner, isEdgeAuthError } from "./api";
+import { ApiError, credentialOwner, isEdgeAuthError, sessionPath } from "./api";
+import { pickedLauncher, pickedModel } from "./assistant-chat";
 import { showLauncherNote } from "./assistant-start";
+import { conversationDeleted } from "./conversation-deleted";
 import type { Seen } from "./echo";
 import { sessionCan, uuid } from "./format";
 import { chosenManager, noteConversation, otherManager } from "./manager-choice";
-import { beginMessageSend } from "./message-send";
+import { beginMessageSend, unknownWriteError } from "./message-send";
+import { apiOp } from "./ops";
 import {
-  clearFailure, deliver, doubtInChat, failedWith, failureText, forgetOutgoing, homes, keepFailed, lastUsers, list, noteWritten,
-  outboxEntry, outboxKey, postEntry, queueEvidenceScope, recoverEdgeAuthToDraft, relayNotice, update, write,
+  bindSender, checkOutbox, clearFailure, doubtInChat, failedWith, failureText, forgetOutgoing, homes, inSendOrder, keepFailed, lastUsers, list, noteWritten,
+  outboxEntry, outboxKey, outboxSession, queueEvidenceScope, recoverEdgeAuthToDraft, relayNotice, update, wentInIds, write,
   type DeliveryReply, type OutboxImage, type OutboxEntry,
 } from "./outbox";
 import { canResumeOnSend, resumeMessageBody } from "./stopped-resume";
 import { getState } from "./store";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 
+/** Both message routes use the ID and credentials captured before the write was queued. */
+function postEntry<T>(
+  mid: string,
+  sid: string,
+  id: string,
+  request: ReturnType<typeof beginMessageSend>["request"],
+  json: unknown,
+  resume = false,
+  beforeRetry?: (lastError: unknown) => unknown | Promise<unknown>,
+) {
+  return apiOp<T>(resume ? "/sessions" : `${sessionPath(mid, sid)}/messages`, { ...request, method: "POST", opId: id, beforeRetry, json });
+}
+
+/** Resolves the launcher/model a retried outbox entry should send: on a hub that keeps conversation picks
+ *  (`assistant_model_pick`), assistant chats let the hub's current `model_pick` / defaults apply instead of replaying
+ *  a stale launcher frozen when the send failed; on older hubs, a current page-local pick overrides the failed one,
+ *  and a launcher-missing refusal drops the stale launcher when the page returned to defaults. */
+function retrySelection(mid: string, sid: string, e: Pick<OutboxEntry, "launcher" | "model" | "code">): { launcher?: string; model?: string } {
+  const st = getState();
+  const key = outboxKey(mid, sid);
+  const row = outboxSession(mid, sid);
+  const isAssistant = Boolean(row?.assistant || (st.assistant?.main && st.assistant.main === sid && st.assistant.machine_id === mid));
+  if (st.features?.includes("assistant_model_pick") && isAssistant) {
+    return { launcher: undefined, model: undefined };
+  }
+  const currentLauncher = pickedLauncher(key);
+  const currentModel = pickedModel(key);
+  if (currentLauncher || currentModel) {
+    return { launcher: currentLauncher, model: currentModel };
+  }
+  if (e.code === "launcher_missing" || e.code === "launcher_out_of_scope" || e.code === "launcher_own_service") {
+    return { launcher: undefined, model: undefined };
+  }
+  return { launcher: e.launcher, model: e.model };
+}
+
 /** Send under the original operation ID once the conversation's earlier writes have settled. */
 export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight: ReturnType<typeof beginMessageSend>, previous?: OutboxEntry, clearDraft?: string): Promise<boolean | "check"> {
   const key = outboxKey(mid, sid);
+  const selection = previous && e.id !== previous.id ? retrySelection(mid, sid, previous) : { launcher: e.launcher, model: e.model };
+  if (selection.launcher !== e.launcher || selection.model !== e.model) {
+    update(key, e.id, selection);
+    e = list(key).find((x) => x.id === e.id) ?? { ...e, ...selection };
+  }
+  const beforeRetry = (lastError: unknown) => {
+    const cur = list(key).find((x) => x.id === e.id);
+    return flight.recheckRetry(lastError, outboxSession(mid, sid), Boolean(cur && cur.state === "sending" && !cur.autoRetryBlocked));
+  };
   try {
+    if (!flight.current()) {
+      if (list(key).includes(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));
+      else doubtInChat(mid, sid, e.id);
+      return true;
+    }
+    if (flight.settled() || flight.queued() || flight.hasReceipt() || conversationDeleted(mid, sid)) {
+      throw new DOMException("Stopped before post", "AbortError");
+    }
     const st = getState();
     const row = st.sessions?.[mid]?.find((s) => s.session_id === sid);
     const machine = st.machines?.find((m) => m.id === mid);
@@ -35,7 +91,7 @@ export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight
       reuse_images_from_item_id: e.reuseImagesFromItemId || undefined,
     };
     const r = await postEntry<({ queued?: boolean; launcher_note?: string; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>(
-      mid, sid, e.id, flight.request, json, resume);
+      mid, sid, e.id, flight.request, json, resume, beforeRetry);
     assertDelivered(r); // a bare operation receipt is no delivery (#10194)
     if (!flight.current()) {
       if (list(key).includes(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));
@@ -65,7 +121,28 @@ export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight
     if (relayed) toast(relayed, "info");
     return true;
   } catch (err) {
-    if (flight.current() && flight.settled()) return true;
+    if (flight.current() && flight.settled()) {
+      if (flight.snapshot().flight.withdrawn) {
+        write(key, list(key).filter((x) => x.id !== e.id));
+        forgetOutgoing(key, e.id);
+      } else if (list(key).some((x) => x.id === e.id && x.state === "sending")) {
+        wentInIds.add(e.id);
+        write(key, list(key).filter((x) => x.id !== e.id));
+      }
+      return true;
+    }
+    if (flight.current() && flight.queued()) {
+      flight.finish("queued");
+      update(key, e.id, {
+        ...clearFailure,
+        state: "sent",
+        acceptedAt: Date.now(),
+        clearable: undefined,
+        queued: true as const,
+        queuedScope: queueEvidenceScope(key),
+      });
+      return true;
+    }
     if (isEdgeAuthError(err)) {
       if (flight.current()) flight.finish("failed");
       if (previous) {
@@ -83,19 +160,24 @@ export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight
       return false;
     }
     if (!flight.current()) {
-      if (list(key).includes(e)) keepFailed(mid, sid, e, err);
+      const retired = err instanceof DOMException && err.name === "AbortError" ? unknownWriteError() : err;
+      if (list(key).includes(e)) keepFailed(mid, sid, e, retired);
       else doubtInChat(mid, sid, e.id);
       return false;
     }
-    flight.finish("failed");
+    if (flight.hasReceipt()) flight.finish();
+    else flight.finish("failed");
+    const outcome = err instanceof DOMException && err.name === "AbortError" ? unknownWriteError() : err;
     // The try before had no answer, and this refusal is no word on it (docs/web/web.md "Bots kept to Orca").
-    if (previous && !previous.newId && !previous.code && err instanceof ApiError && err.code === "bot_blocked") err.body.delivered = "unknown";
-    update(key, e.id, failedWith(err));
+    if (previous && !previous.newId && !previous.code && outcome instanceof ApiError && outcome.code === "bot_blocked") outcome.body.delivered = "unknown";
+    update(key, e.id, failedWith(outcome));
     // The chat has its words: whoever sent it hears that it failed, and may send it again, only when the hub says so.
     if (!flight.echoed() || outboxEntry(mid, sid, e.id)?.newId) return false;
     return "check";
   }
 }
+
+bindSender(sendEntry);
 
 /** What the chat showed last of its user messages, for a receipt check (outbox-receipts.ts). */
 export const usersShown = (mid: string, sid: string): Seen[] => lastUsers.get(outboxKey(mid, sid)) ?? [];
@@ -109,10 +191,13 @@ export function sendToSession(mid: string, sid: string, out: { text: string; ima
 export function queueToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string } = {}): { id: string; sent: Promise<boolean> } {
   const key = outboxKey(mid, sid);
   const e: OutboxEntry = { id: uuid(), text: out.text, images: out.images ?? [], at: Date.now(), state: "sending", launcher: opts.launcher, model: opts.model };
-  const flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0 });
+  const flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0, session: outboxSession(mid, sid) });
   noteWritten(e.id, e.at);
   write(key, [...list(key), e]);
-  return { id: e.id, sent: deliver(mid, sid, e, flight, sendEntry) };
+  const sent = inSendOrder(key, () => sendEntry(mid, sid, e, flight))
+    .then((outcome) => outcome === "check" ? checkOutbox(mid, sid, e.id).then((r) => r !== "not_applied") : outcome)
+    .finally(() => flight.finish());
+  return { id: e.id, sent };
 }
 
 /** Shows an accepted Inbox turn until its manager confirms delivery. */

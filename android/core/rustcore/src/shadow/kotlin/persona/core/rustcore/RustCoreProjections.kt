@@ -5,4 +5,7 @@ object RustCoreProjections {
     fun needsYou(input: String): String = NativeBridge.projectNeedsYou(input)
     fun sessionSearch(input: String): String = NativeBridge.projectSessionSearch(input)
     fun inbox(input: String): String = NativeBridge.projectInbox(input)
+    fun entries(input: String): String = NativeBridge.projectEntries(input)
+    fun triage(input: String): String = NativeBridge.projectTriage(input)
+    fun deepLinks(input: String): String = NativeBridge.projectDeepLinks(input)
 }

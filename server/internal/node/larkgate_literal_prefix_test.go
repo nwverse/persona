@@ -38,10 +38,10 @@ func TestLarkLiteralPrefixPermissionModes(t *testing.T) {
 			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			n.writeModes(testThread, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().MarkSpace(testThread)
+				n.commandLink().Proxy().MarkSpace(testThread)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
-			decision, reason, err := n.larkCheck(context.Background(), testThread, cwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want || len(fh.interactions()) != tc.cards {
 				t.Fatalf("decision=%q reason=%q cards=%d err=%v; want %q/%d", decision, reason, len(fh.interactions()), err, tc.want, tc.cards)
@@ -80,10 +80,10 @@ func TestLarkLiteralConcatSubshellPermissionModes(t *testing.T) {
 			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			n.writeModes(testThread, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().MarkSpace(testThread)
+				n.commandLink().Proxy().MarkSpace(testThread)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
-			decision, reason, err := n.larkCheck(context.Background(), testThread, cwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want || len(fh.interactions()) != tc.cards {
 				t.Fatalf("decision=%q reason=%q cards=%d err=%v; want %q/%d", decision, reason, len(fh.interactions()), err, tc.want, tc.cards)
@@ -125,10 +125,10 @@ func TestLarkLiteralFileOutputPermissionModes(t *testing.T) {
 			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			n.writeModes(testThread, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().MarkSpace(testThread)
+				n.commandLink().Proxy().MarkSpace(testThread)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
-			decision, reason, err := n.larkCheck(context.Background(), testThread, cwd, tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), testThread, cwd, tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want || len(fh.interactions()) != tc.cards {
 				t.Fatalf("decision=%q reason=%q cards=%d err=%v; want %q/%d", decision, reason, len(fh.interactions()), err, tc.want, tc.cards)

@@ -22,7 +22,7 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 	n.mu.Unlock()
 	c := p.NativeCodex()
 	return c.HandlePreToolHook(req.Input, func(id, launchDir, cwd, tool, toolUse, turn, command string, rawInput json.RawMessage, launched proto.AssistantWriteBoundary, isMain bool) nodeclient.CodexBoundaryReply {
-		snap := n.policySnapshot(ctx)
+		snap := n.commandLink().Snapshot(ctx)
 		cfg := snap.Config()
 		_, generation, known := snap.Boundary()
 		writeBoundary := isMain && (!cfg.WriteBoundary.IsZero() || (!known && !launched.IsZero()))
@@ -43,13 +43,13 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 			ToolName: tool, ToolInput: rawInput, CreatedAt: now, ExpiresAt: now.Add(nodeclient.CodexBoundaryBudget),
 			SessionTitle: n.assistantTitle(id, launchDir)}
 		remember := func(cmd string, paths []string) {
-			if now, nowGeneration, current := n.policySnapshot(ctx).Boundary(); current && nowGeneration == generation && now.Equal(cfg.WriteBoundary) {
+			if now, nowGeneration, current := n.commandLink().Snapshot(ctx).Boundary(); current && nowGeneration == generation && now.Equal(cfg.WriteBoundary) {
 				c.RememberBoundaryApproval(toolUse, turn, cwd, cmd, paths, cfg.WriteBoundary, generation)
 			}
 		}
 		switch tool {
 		case "Bash":
-			decision, reason, err := n.larkCheck(ctx, id, cwd, command, ix)
+			decision, reason, err := n.commandGate().Check(ctx, id, cwd, command, ix)
 			if err != nil {
 				return nodeclient.NewCodexBoundaryReply(false, nodeclient.CodexBoundaryUnavailable)
 			}
@@ -64,8 +64,8 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 				return nodeclient.NewCodexBoundaryReply(true, "")
 			}
 			paths := codexhooks.PatchPaths(command)
-			d := n.fileBoundaryDecision(ctx, id, cwd, tool, rawInput, paths)
-			if res, handled, err := n.resolveWriteBoundary(ctx, ix, d); handled || err != nil {
+			d := n.FileBoundaryDecision(ctx, id, cwd, tool, rawInput, paths)
+			if res, handled, err := n.ResolveWriteBoundary(ctx, ix, d); handled || err != nil {
 				if err != nil || res.Allow == nil || !*res.Allow {
 					return nodeclient.NewCodexBoundaryReply(false, res.Message)
 				}

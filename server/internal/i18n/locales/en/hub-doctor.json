@@ -70,6 +70,8 @@
   "proxy_protocol_idle": "Applies only to the TLS port, but public.tls_listen is off, so it has no effect now",
   "proxy_protocol_invalid": "Misconfigured, so the Persona server can’t start: {error}",
   "proxy_protocol_ok": "Reads PROXY headers from {sources}; once it works, internet sources in the Persona server’s log no longer show as loopback",
+  "trusted_proxy_invalid": "Misconfigured, so the Persona server can’t start: {error}",
+  "trusted_proxy_ok": "Accepts Ed25519 JWS assertions in {header} from {sources} ({keys} verification key(s))",
   "public_plaintext_off": "Off",
   "public_plaintext_on": "Plain HTTP from the internet is on; set it to false, restart the Persona server and connect over HTTPS from the internet",
   "push_bad_one": "{way}; {count} device can’t get pushes or its last push didn’t go out (see below)",

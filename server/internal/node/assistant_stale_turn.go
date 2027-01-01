@@ -188,7 +188,7 @@ func (n *Node) endQuietCodexTurn(p *nodeassistant.Process, turn agentexec.QuietT
 		return false
 	}
 	if recycle {
-		p.KeepLaunch(&n.policy)
+		p.KeepLaunch(n.commands.Policy())
 		n.seat().Forget(p, false) // n->k while Node.mu is held; p and c locks are released
 	}
 	return true

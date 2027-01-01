@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- Passing the token examples did not show that the readers disagreed at `1005` and `Int64.max` (#52479).
+  Send integer request text to every reader before parsing it in JavaScript: converting it to `Number` can move a
+  value across a decimal rounding boundary before the formatter runs. Check ties on both sides of zero.
+
 - In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
   If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
   preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
@@ -809,6 +813,13 @@ A new `schema/wire` definition's name must be new in every language the schema g
 Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture checks for new Go wire fields (#29753).
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
+
+## Compare the common contract and known policy differences separately (#52421)
+
+An offline link check needs the same fake resolver as the Go fixture. The node blocks more metadata addresses
+than Web, and the client title tables cover different routes. Compare every shared row, then pin each reader's
+result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
+lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
 
 ## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
 

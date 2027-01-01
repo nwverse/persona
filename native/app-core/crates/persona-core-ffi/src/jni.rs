@@ -526,6 +526,110 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardAction
     .unwrap_or_default()
 }
 
+#[cfg(not(feature = "release-android"))]
+fn replay_value(run: impl FnOnce() -> Option<String>) -> String {
+    catch_unwind(AssertUnwindSafe(run)).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(all(test, not(feature = "release-android")))]
+#[test]
+fn replay_failure_keeps_the_empty_string_sentinel() {
+    assert_eq!(replay_value(|| panic!("projection failed")), "");
+    assert_eq!(replay_value(|| None), "");
+    assert_eq!(replay_value(|| Some("false".into())), "false");
+}
+
+#[cfg(not(feature = "release-android"))]
+fn replay_json<'a>(
+    mut env: JNIEnv<'a>,
+    input: JString<'a>,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> JString<'a> {
+    let output = replay_value(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
+        let input: String = env.get_string(&input).ok()?.into();
+        project(&input).ok()
+    });
+    // Conversion or projection may have failed without a JVM exception. In that
+    // case Kotlin still needs a real empty string. Never allocate with an exception
+    // pending, and never retry a failed NewStringUTF.
+    catch_unwind(AssertUnwindSafe(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLinkRouting<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::link_routing::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPermissionTitle<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::permission_title::project_json)
+}
+
+/// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectModelNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::model_names::project_json)
+}
+
+/// Host/debug only. An unknown extension still returns a complete JSON result.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileKinds<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::file_kinds::project_json)
+}
+
+/// Host/debug only. Replay a single event without touching any stored views.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCountsViews<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::counts_views::project_json)
+}
+
+/// Host/debug only. Carry the signed count as JSON, never a floating-point JNI argument.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTokenCount<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::token_count::project_json)
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]

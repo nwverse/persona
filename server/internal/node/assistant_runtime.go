@@ -32,12 +32,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -186,7 +188,7 @@ func (n *Node) assistantEnvForRuntimeLease(h *runtimeowner.Conn, cwd, session st
 	if h == nil || !h.AssistantEnvironment() {
 		return nil, func() {}, func(string) {}
 	}
-	entries, release, bind := n.assistantRuntimeEnv(cwd, session)
+	entries, release, bind := n.commandLaunch().Runtime(cwd, session)
 	return nodekit.RuntimeEnv(entries), release, bind
 }
 
@@ -553,7 +555,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	var memDir string
 	var writer bool
 	if !noOwnerData && origin != originInbox {
-		cfg := n.assistantLark(ctx)
+		cfg := n.commandLink().Config(ctx)
 		shared := nodeassistant.OneMemory(cwd)
 		writer = shared && cfg.PrimaryMemoryWriter
 		if !shared || !cfg.AutoMemoryOff {
@@ -605,7 +607,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		return "", channelErr
 	}
 	turn.Model, turn.Effort, turn.Orchestrator = pickedModel, pickedEffort, orch
-	var inboxPolicy *inboxRuntimePolicy
+	var inboxPolicy *inboxpolicy.RuntimePolicy
 	if origin == originInbox && !noOwnerData {
 		p := n.inboxRuntimePolicy(cwd)
 		inboxPolicy = &p
@@ -769,7 +771,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		}
 	}
 	if remote {
-		n.gates().MarkRemote(id)
+		n.commandLink().Proxy().MarkRemote(id)
 	}
 	// Defer persisting st.Origin and mode changes across an origin-policy transition until session.send succeeds (or
 	// session.attest_origin atomically persists Origin=inbox), so a failed send neither weakens an existing Inbox
@@ -1346,14 +1348,6 @@ func (n *Node) assistantRuntimeSkills(cwd string) {
 	nodeassistant.AssistantRuntimeSkills(w123GateDeps{n}, cwd)
 }
 
-// gateScript finds a command gate's skill in this runtime view, the owner's skills, or the main assistant.
-func (n *Node) gateScript(cwd string, g *proto.CommandGate) string {
-	if g == nil {
-		return ""
-	}
-	return assistantskills.GateScript(cwd, assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"), assistantskills.UserDir(), g.Script)
-}
-
 // gateTool is the command gate offering the runtime tool name, nil when none does.
 func (n *Node) gateTool(name string) *proto.CommandGate {
 	return nodeassistant.GateTool(w123GateDeps{n}, name)
@@ -1392,9 +1386,11 @@ func (d w123GateDeps) PrepareCommand(cmd *exec.Cmd) {
 	killGroupOnCancel(cmd)
 	osproc.MSYSCmdLine(cmd)
 }
-func (d w123GateDeps) Lark(ctx context.Context) proto.AssistantLark { return d.n.assistantLark(ctx) }
+func (d w123GateDeps) Lark(ctx context.Context) proto.AssistantLark {
+	return d.n.commandLink().Config(ctx)
+}
 func (d w123GateDeps) GateScript(cwd string, g *proto.CommandGate) string {
-	return d.n.gateScript(cwd, g)
+	return approval.Script(d.n.dir, d.n.home, cwd, g)
 }
 func (d w123GateDeps) StateCwd(session string) string {
 	st, _ := d.n.state.Get(session)
@@ -1402,7 +1398,7 @@ func (d w123GateDeps) StateCwd(session string) string {
 }
 func (d w123GateDeps) Home() string { return d.n.home }
 func (d w123GateDeps) LarkEnv(cwd, session string) ([]string, func()) {
-	return d.n.assistantLarkEnv(cwd, session)
+	return d.n.commandLaunch().Process(cwd, session)
 }
 func (d w123GateDeps) RuntimeTitle(session string) (string, bool) {
 	if row, _, ok := d.n.runtimes.RowOf(session); ok {
@@ -1414,7 +1410,7 @@ func (d w123GateDeps) RuntimeTitle(session string) (string, bool) {
 	return "", false
 }
 func (d w123GateDeps) EditableCall(cfg proto.AssistantLark, command, cwd string) (any, string, bool) {
-	call, _, original, editable := d.n.editableLarkCall(cfg, command, cwd)
+	call, _, original, editable := d.n.commandGate().EditableCall(cfg, command, cwd)
 	return call, original, editable
 }
 func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
@@ -1426,15 +1422,15 @@ func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command st
 			ctx = hooks.WithWriteBoundaryVouched(ctx)
 		}
 	}
-	out, err := d.n.larkCheckOutcome(ctx, session, cwd, command, ix)
+	out, err := d.n.commandGate().Evaluate(ctx, session, cwd, command, ix)
 	if err != nil {
 		return nodeassistant.LarkGateOutcome{}, err
 	}
-	return nodeassistant.NewLarkGateOutcome(out.decision, out.reason, out.userNote,
-		out.editedText, out.editedFrom, out.card, out.pending, out.dismiss, out.userDenied), nil
+	return nodeassistant.NewLarkGateOutcome(out.Decision(), out.Reason(), out.UserNote(),
+		out.EditedText(), out.EditedFrom(), out.Card(), out.Pending(), out.Dismiss(), out.UserDenied()), nil
 }
 func (d w123GateDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
-	return d.n.applyLarkProxyEdit(ctx, cfg, session, card, call.(larkgate.LarkCall), edited)
+	return d.n.commandGate().ApplyProxyEdit(ctx, cfg, session, card, call.(larkgate.LarkCall), edited)
 }
 func (d w123GateDeps) DirectoryPrepared(cwd string) bool { return d.n.preparations.Prepared(cwd) }
 func (d w123GateDeps) InstructionPrepared(cwd string) bool {

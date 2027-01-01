@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -170,7 +171,11 @@ func TestNativeCodexBypassMCPGateToolsAndUploadConfirm(t *testing.T) {
 
 	origPath := os.Getenv("PATH")
 	n := startNode(t, nil)
-	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+origPath)
+	toolPath := os.Getenv("PATH") + string(os.PathListSeparator) + origPath
+	t.Setenv("PATH", toolPath)
+	prevNodePath := workspace.NodePath.Current()
+	workspace.NodePath.Reset(toolPath)
+	t.Cleanup(func() { workspace.NodePath.Reset(prevNodePath) })
 	n.setOnRequest(func(_ context.Context, method string, params json.RawMessage) (any, bool, error) {
 		mu.Lock()
 		defer mu.Unlock()

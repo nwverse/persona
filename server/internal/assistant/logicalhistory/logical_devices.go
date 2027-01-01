@@ -200,10 +200,18 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 			if !ld.namesRoot(c, machine, session) {
 				return proto.Session{}, false
 			}
-			return ld.logicalRow(c, false)
+			row, ok := ld.logicalRow(c, false)
+			if ok {
+				ld.projectParentAgent(c.MachineID, &row, index)
+			}
+			return row, ok
 		}
 	}
-	return ld.Devices.Session(machine, session)
+	row, ok := ld.Devices.Session(machine, session)
+	if ok && index != nil {
+		ld.projectParentAgent(machine, &row, index)
+	}
+	return row, ok
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
@@ -721,11 +729,15 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 			return proto.Session{}, false, nil
 		}
 		row, ok := d.logicalRow(c, true)
+		if ok {
+			d.projectParentAgent(c.MachineID, &row, index)
+		}
 		return row, ok, nil
 	}
 	row, ok := d.Devices.Session(machine, session)
 	if ok {
 		d.s.logical.recentStarts.Forget("", session)
+		d.projectParentAgent(machine, &row, index)
 		return row, true, nil
 	}
 	if started, found := d.s.logical.recentStarts.Lookup(machine, session, time.Now(), d.sameMachine); found {
@@ -739,6 +751,50 @@ func (d *logicalDevices) sameMachine(a, b string) bool {
 		return false
 	}
 	return a == b || d.Devices.Canonical(a) == d.Devices.Canonical(b)
+}
+
+func (d *logicalDevices) projectParentAgentWith(machine string, row *proto.Session, lookup conversationhistory.LogicalLookup) {
+	if row == nil || lookup == nil {
+		return
+	}
+	parentID := row.ParentAgentID()
+	if parentID == "" {
+		return
+	}
+	c, err := lookup(machine, parentID)
+	if err != nil || c == nil || c.Deleted || !d.sameMachine(c.MachineID, machine) {
+		return
+	}
+	if c.SessionID == "" || c.SessionID == row.SessionID || c.SessionID == parentID {
+		return
+	}
+	row.SetParentAgentID(c.SessionID)
+}
+
+func (d *logicalDevices) projectParentAgent(machine string, row *proto.Session, index map[[2]string]*db.LogicalConversation) {
+	if row == nil || row.ParentAgentID() == "" || len(index) == 0 {
+		return
+	}
+	d.projectParentAgentWith(machine, row, func(m, id string) (*db.LogicalConversation, error) {
+		return d.s.devices.PhysicalLogicalIndex(index, m, id)
+	})
+}
+
+func (d *logicalDevices) projectParentAgents(machine string, rows []proto.Session, index map[[2]string]*db.LogicalConversation) {
+	if len(rows) == 0 || len(index) == 0 {
+		return
+	}
+	var lookup conversationhistory.LogicalLookup
+	for i := range rows {
+		if rows[i].ParentAgentID() == "" {
+			continue
+		}
+		if lookup == nil {
+			aliases := d.s.devices.PhysicalAliases(machine)
+			lookup = conversationhistory.IndexLookup(index, func(string) []string { return aliases })
+		}
+		d.projectParentAgentWith(machine, &rows[i], lookup)
+	}
 }
 
 func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
@@ -980,6 +1036,7 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 			}
 		}
 	}
+	d.projectParentAgents(machine, out[len(dst):], index)
 	hasPlaceholderSpace := false
 	for i := start; i < len(out); i++ {
 		if out[i].LogicalPlaceholder && out[i].Assistant && out[i].Space == "" {
