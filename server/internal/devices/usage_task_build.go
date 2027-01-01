@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/usageattrib"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -22,7 +23,7 @@ var taskEventKinds = []string{
 
 func normalizeBucketStep(step int16) int64 {
 	if step <= 0 {
-		return db.UsageMinuteStep
+		return usagestore.UsageMinuteStep
 	}
 	return int64(step)
 }
@@ -41,10 +42,9 @@ func alignUnixStep(t time.Time, step int64) int64 {
 // loadDeduplicatedRecords reads the usage universe (buckets + conserved session
 // shards) and deduplicates it without loading todo bindings or running
 // attribution. Shared by loadAttribution and buildCoverageGaps.
-func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery, from, to time.Time) (
+func (d *Devices) loadDeduplicatedRecords(ctx context.Context, st usageTaskStore, q usageTaskQuery, from, to time.Time) (
 	[]usageattrib.Record, usageattrib.DedupStats, error) {
 
-	st := d.opts.Store.(usageTaskStore)
 	rows, err := st.UsageBucketsRange(ctx, from, to, q.Machines, q.Models, q.Agents, nil)
 	if err != nil {
 		return nil, usageattrib.DedupStats{}, err
@@ -67,7 +67,7 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 	// RollupUsage), aligning shard timestamps with the same epoch floor as
 	// Postgres date_bin so rolled-up buckets still match their minute shards.
 	type parentKey struct {
-		machine  string
+		machine  wireids.MachineID
 		tsSec    int64
 		tsNsec   int32
 		model    string
@@ -79,14 +79,14 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 	for _, r := range rows {
 		stepRowCounts[normalizeBucketStep(r.Step)]++
 	}
-	shardsByStep := make(map[int64]map[parentKey][]db.UsageSessionShardRow, len(stepRowCounts))
+	shardsByStep := make(map[int64]map[parentKey][]usagestore.UsageSessionShardRow, len(stepRowCounts))
 	if len(shards) > 0 {
 		for step, rowCount := range stepRowCounts {
-			m := make(map[parentKey][]db.UsageSessionShardRow, rowCount)
+			m := make(map[parentKey][]usagestore.UsageSessionShardRow, rowCount)
 			for _, sh := range shards {
 				var tsSec int64
 				var tsNsec int32
-				if step == db.UsageMinuteStep {
+				if step == usagestore.UsageMinuteStep {
 					tsSec = sh.Ts.Unix()
 					tsNsec = int32(sh.Ts.Nanosecond())
 				} else {
@@ -105,7 +105,7 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 	records := make([]usageattrib.Record, 0, capHint)
 	for _, r := range rows {
 		if q.ProjectKey != "" {
-			key, _, _ := dirMap.projectOf(r.MachineID, r.Dir)
+			key, _, _ := dirMap.projectOf(string(r.MachineID), r.Dir)
 			if key != q.ProjectKey {
 				continue
 			}
@@ -113,7 +113,7 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 		step := normalizeBucketStep(r.Step)
 		var tsSec int64
 		var tsNsec int32
-		if step == db.UsageMinuteStep {
+		if step == usagestore.UsageMinuteStep {
 			tsSec = r.Ts.Unix()
 			tsNsec = int32(r.Ts.Nanosecond())
 		} else {
@@ -137,14 +137,13 @@ func (d *Devices) loadDeduplicatedRecords(ctx context.Context, q usageTaskQuery,
 // intervals from the existing stores. It returns the deduplicated records,
 // the binding intervals, the raw attribution results, the reconciliation and
 // the cross-source deduplication stats.
-func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, to time.Time) (
+func (d *Devices) loadAttribution(ctx context.Context, st usageTaskStore, q usageTaskQuery, from, to time.Time) (
 	[]usageattrib.Record, []usageattrib.Binding, []usageattrib.Result, usageattrib.Reconciliation, usageattrib.DedupStats, error) {
 
-	records, dedup, err := d.loadDeduplicatedRecords(ctx, q, from, to)
+	records, dedup, err := d.loadDeduplicatedRecords(ctx, st, q, from, to)
 	if err != nil {
 		return nil, nil, nil, usageattrib.Reconciliation{}, dedup, err
 	}
-	st := d.opts.Store.(usageTaskStore)
 	agents, err := st.ListAllTodoAgents(ctx)
 	if err != nil {
 		return nil, nil, nil, usageattrib.Reconciliation{}, dedup, err
@@ -160,11 +159,11 @@ func (d *Devices) loadAttribution(ctx context.Context, q usageTaskQuery, from, t
 // stored rows are aggregated buckets (no session/request identity), so the
 // association is machine-time unless the row carries one (it never does today).
 // The model is the Agent-reported id, the same key the usage page shows.
-func bucketToRecord(r db.UsageBucketRow) usageattrib.Record {
+func bucketToRecord(r usagestore.UsageBucketRow) usageattrib.Record {
 	rec := usageattrib.Record{
 		Source:      "usage_bucket",
 		DedupKey:    "", // aggregated rows are already unique at their PK; never collapse across steps
-		MachineID:   wireids.MachineID(r.MachineID),
+		MachineID:   r.MachineID,
 		Start:       r.Ts,
 		Model:       r.Model,
 		Agent:       r.Agent,
@@ -189,11 +188,11 @@ func bucketToRecord(r db.UsageBucketRow) usageattrib.Record {
 // attribution. Empty session shards are the node's unsplit remainder; they are
 // emitted without a session identity so the core leaves them unattributed, but
 // still counted once in reconciliation.
-func shardRecordsForBucket(parent db.UsageBucketRow, shards []db.UsageSessionShardRow) ([]usageattrib.Record, bool) {
+func shardRecordsForBucket(parent usagestore.UsageBucketRow, shards []usagestore.UsageSessionShardRow) ([]usageattrib.Record, bool) {
 	if len(shards) == 0 {
 		return nil, false
 	}
-	var sum db.UsageSessionShardRow
+	var sum usagestore.UsageSessionShardRow
 	for _, s := range shards {
 		sum.Input += s.Input
 		sum.CacheWrite += s.CacheWrite
@@ -210,8 +209,8 @@ func shardRecordsForBucket(parent db.UsageBucketRow, shards []db.UsageSessionSha
 	for _, s := range shards {
 		rec := usageattrib.Record{
 			Source:      "usage_session_shard",
-			MachineID:   wireids.MachineID(s.MachineID),
-			SessionID:   wireids.SessionID(s.SessionID),
+			MachineID:   s.MachineID,
+			SessionID:   s.SessionID,
 			Start:       s.Ts,
 			WholeMinute: true,
 			Model:       s.Model,

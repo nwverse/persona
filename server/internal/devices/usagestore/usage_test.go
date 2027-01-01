@@ -1,4 +1,4 @@
-package db
+package usagestore
 
 import (
 	"context"
@@ -12,7 +12,9 @@ import (
 )
 
 func TestMachineUsage(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, exec := openUsageStore(t)
+	_ = exec
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	minute := func(ago time.Duration) int64 { return now.Add(-ago).Unix() }
 	b := func(ago time.Duration, model, launcher string, out int64) proto.UsageBucket {
@@ -87,7 +89,8 @@ func TestMachineUsage(t *testing.T) {
 // the minutes an older write left, what changed after it replaces its minute. A write Postgres rejects costs only
 // itself.
 func TestPutUsagesOneTransaction(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, exec := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	b := func(ago time.Duration, model, launcher string, out int64) proto.UsageBucket {
 		return proto.UsageBucket{Minute: now.Add(-ago).Unix(), Model: model, Launcher: launcher, Output: out, Requests: 1}
@@ -121,7 +124,7 @@ func TestPutUsagesOneTransaction(t *testing.T) {
 		t.Fatalf("rows = %v, want %v", rows, want)
 	}
 	var xmins int
-	if err := d.pool.QueryRow(ctx, `SELECT count(DISTINCT xmin::text) FROM machine_usage`).Scan(&xmins); err != nil || xmins != 1 {
+	if err := exec.QueryRow(ctx, `SELECT count(DISTINCT xmin::text) FROM machine_usage`).Scan(&xmins); err != nil || xmins != 1 {
 		t.Fatalf("%d transactions (%v), want one", xmins, err)
 	}
 
@@ -144,7 +147,8 @@ func TestPutUsagesOneTransaction(t *testing.T) {
 // Past a week the ten-minute rows roll up into one row an hour; the calendar sums every machine's rows (or each
 // machine's) into spans of time, each row in the span its start is in.
 func TestUsageHistory(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, exec := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	b := func(at time.Time, model string, out int64) proto.UsageBucket {
 		return proto.UsageBucket{Minute: at.Unix(), Model: model, Launcher: "claude", Input: 1, CacheRead: 10, Output: out, Requests: 1}
@@ -166,7 +170,7 @@ func TestUsageHistory(t *testing.T) {
 	var steps map[int]int
 	if err := func() error {
 		steps = map[int]int{}
-		rows, err := d.pool.Query(ctx, `SELECT step, count(*) FROM machine_usage GROUP BY step`)
+		rows, err := exec.Query(ctx, `SELECT step, count(*) FROM machine_usage GROUP BY step`)
 		if err != nil {
 			return err
 		}
@@ -212,7 +216,8 @@ func TestUsageHistory(t *testing.T) {
 // A backfill stores an hour only when the machine had no row in it (the live meter's count stays), adds nothing
 // when sent again, and records how far it got.
 func TestUsageBackfill(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, _ := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	h1, h2, h3 := now.Add(-40*time.Hour), now.Add(-39*time.Hour), now.Add(-38*time.Hour)
 	if err := d.PutUsage(ctx, "m1", []proto.UsageBucket{{Minute: h2.Add(10 * time.Minute).Unix(), Model: "opus", Output: 5, Requests: 1}}, time.Time{}); err != nil {
@@ -257,7 +262,8 @@ func TestUsageBackfill(t *testing.T) {
 // UsageSpans by model (#23284): each model's rows apart, across machines and launchers; the other splits leave Model
 // empty.
 func TestUsageByModel(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, _ := openUsageStore(t)
+	ctx := context.Background()
 	old := time.Now().Truncate(time.Hour).Add(-12 * 24 * time.Hour) // hours no other test here uses
 	b := func(minute int, model, launcher string, out int64) proto.UsageBucket {
 		return proto.UsageBucket{Minute: old.Add(time.Duration(minute) * time.Minute).Unix(), Model: model, Launcher: launcher,
@@ -285,7 +291,8 @@ func TestUsageByModel(t *testing.T) {
 }
 
 func TestUsageByAgent(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, _ := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	old := now.Add(-9 * 24 * time.Hour) // hours no other test here uses
 	b := func(at time.Time, agent string, out int64) proto.UsageBucket {
@@ -357,7 +364,8 @@ func TestUsageByAgent(t *testing.T) {
 // hours via PutUsageBackfillZst while preserving legacy agent=” rows and existing same-hour rows, remaining idempotent
 // on replay, and keeping legacy records synced on fresh installs for safe rollback (#32513).
 func TestUsageBackfillZstRepairAndIdempotency(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, _ := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	base := now.Add(-15 * 24 * time.Hour) // isolated hours no other test uses
 	h1, h2, h3, h4, h5 := base, base.Add(time.Hour), base.Add(2*time.Hour), base.Add(3*time.Hour), base.Add(4*time.Hour)
@@ -472,7 +480,8 @@ func TestUsageBackfillZstRepairAndIdempotency(t *testing.T) {
 // Token usage by project (#16530): a bucket's directory is part of its key through the minute, ten-minute and hour
 // rows and the backfill, the nodes' resolutions are kept (the latest of each), and UsageDirSpans sums by directory.
 func TestUsageByDir(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, _ := openUsageStore(t)
+	ctx := context.Background()
 	now := time.Now().Truncate(time.Hour)
 	old := now.Add(-12 * 24 * time.Hour) // hours no other test here uses
 	b := func(at time.Time, dir string, out int64) proto.UsageBucket {
@@ -553,7 +562,8 @@ func TestUsageByDir(t *testing.T) {
 // A temporary folder's temp never replaces another resolution of its directory (a worktree removed since keeps its
 // repository), while a repository replaces temp (#16827).
 func TestUsageDirsTempKeepsRepository(t *testing.T) {
-	d, ctx := open(t), context.Background()
+	d, _ := openUsageStore(t)
+	ctx := context.Background()
 	wt := proto.UsageDir{Dir: "/tmp/app-lane-x", Project: "git:github.com/acme/app", Name: "acme/app", Host: "github.com", Place: "/tmp/app-lane-x", Worktree: true}
 	if err := d.PutUsageDirs(ctx, "m", []proto.UsageDir{wt, {Dir: "/tmp/scratch", Project: "temp"}}); err != nil {
 		t.Fatal(err)

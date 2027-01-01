@@ -9,9 +9,11 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices/maintenance"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Token usage by machine (docs/server/machines.md "Token usage", #4973). The nodes meter their transcripts per minute,
@@ -41,30 +43,109 @@ type usageStore interface {
 	PutUsage(ctx context.Context, machine string, buckets []proto.UsageBucket, replaceFrom time.Time) error
 	RollupUsage(ctx context.Context, before time.Time) (int64, error)
 	PruneUsage(ctx context.Context, before time.Time) (int64, error)
-	UsageSeries(ctx context.Context, machine string, from, to time.Time, step int) ([]db.UsageRow, error)
+	UsageSeries(ctx context.Context, machine string, from, to time.Time, step int) ([]usagestore.UsageRow, error)
 }
 
-// usageBatchStore stores several writes in one transaction, in order (db.PutUsages); a store without it gets one
+// usageBatchStore stores several writes in one transaction, in order (usagestore.PutUsages); a store without it gets one
 // PutUsage a write.
 type usageBatchStore interface {
-	PutUsages(ctx context.Context, writes []db.UsageWrite) (rejected []error, err error)
+	PutUsages(ctx context.Context, writes []usagestore.UsageWrite) (rejected []error, err error)
 }
 
 type additiveUsageStore interface {
 	AddUsage(ctx context.Context, machine string, buckets []proto.UsageBucket) error
 }
 
+// resolveUsageStore returns a *usagestore.Store adapted from d.opts.Store when d.opts.Store is a *db.DB,
+// db.SQLHandle, or exposes UsageStore() *usagestore.Store; otherwise nil so custom test fakes keep matching
+// their narrow interfaces directly.
+func (d *Devices) resolveUsageStore() *usagestore.Store {
+	if d == nil || d.opts.Store == nil {
+		return nil
+	}
+	return usagestore.StoreOf(d.opts.Store)
+}
+
 func (d *Devices) usageStore() usageStore {
 	if s, ok := d.opts.Store.(usageStore); ok {
+		return s
+	}
+	if s := d.resolveUsageStore(); s != nil {
 		return s
 	}
 	return nil
 }
 
+func (d *Devices) usageHistoryStore() (usageHistoryStore, bool) {
+	if s, ok := d.opts.Store.(usageHistoryStore); ok {
+		return s, true
+	}
+	if s := d.resolveUsageStore(); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
+func (d *Devices) usageProjectStore() (usageProjectStore, bool) {
+	if s, ok := d.opts.Store.(usageProjectStore); ok {
+		return s, true
+	}
+	if s := d.resolveUsageStore(); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
+func (d *Devices) usageDirStore() (usageDirStore, bool) {
+	if s, ok := d.opts.Store.(usageDirStore); ok {
+		return s, true
+	}
+	if s := d.resolveUsageStore(); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
+func (d *Devices) usageBackfillStore() (usageBackfillStore, bool) {
+	if s, ok := d.opts.Store.(usageBackfillStore); ok {
+		return s, true
+	}
+	if s := d.resolveUsageStore(); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
+func (d *Devices) usageBackfillZstStore() (usageBackfillZstStore, bool) {
+	if s, ok := d.opts.Store.(usageBackfillZstStore); ok {
+		return s, true
+	}
+	if s := d.resolveUsageStore(); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
+func (d *Devices) usageDirectionStore() (usageDirectionStore, bool) {
+	if s, ok := d.opts.Store.(usageDirectionStore); ok {
+		return s, true
+	}
+	if s := d.resolveUsageStore(); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
 func (d *Devices) restoreRuntimeUsage(ctx context.Context, now time.Time) {
-	store, ok := d.opts.Store.(interface {
+	type recentRuntimeUsageStore interface {
 		RecentRuntimeUsage(context.Context, time.Time) (map[string][]proto.UsageBucket, error)
-	})
+	}
+	store, ok := d.opts.Store.(recentRuntimeUsageStore)
+	if !ok {
+		if s := d.resolveUsageStore(); s != nil {
+			store, ok = s, true
+		}
+	}
 	if !ok {
 		return
 	}
@@ -272,9 +353,29 @@ func (d *Devices) saveUsage(ctx context.Context, st usageStore, writes []usageWr
 		return
 	}
 	owners, deferred := d.usageOwners(ctx, writes)
-	batch := make([]db.UsageWrite, len(writes))
+	var ownerLookup func(wireids.MachineID, wireids.SessionID, int64) devicewire.UsageOwner
+	if owners != nil {
+		ownerLookup = func(machine wireids.MachineID, session wireids.SessionID, minute int64) devicewire.UsageOwner {
+			return owners(string(machine), string(session), minute)
+		}
+	}
+	batch := make([]usagestore.UsageWrite, len(writes))
 	for i, w := range writes {
-		batch[i] = db.UsageWrite{Machine: w.machine, Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: w.sessionShards, OwnerLookup: owners, DeferOwnership: deferred}
+		var typedShards []map[wireids.SessionID]proto.UsageCounts
+		if len(w.sessionShards) > 0 {
+			typedShards = make([]map[wireids.SessionID]proto.UsageCounts, len(w.sessionShards))
+			for j, m := range w.sessionShards {
+				if len(m) == 0 {
+					continue
+				}
+				tm := make(map[wireids.SessionID]proto.UsageCounts, len(m))
+				for sid, c := range m {
+					tm[wireids.SessionID(sid)] = c
+				}
+				typedShards[j] = tm
+			}
+		}
+		batch[i] = usagestore.UsageWrite{Machine: wireids.MachineID(w.machine), Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: typedShards, OwnerLookup: ownerLookup, DeferOwnership: deferred}
 	}
 	wctx, cancel := context.WithTimeout(ctx, usageWriteTimeout)
 	defer cancel()

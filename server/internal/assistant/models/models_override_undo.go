@@ -62,7 +62,7 @@ func overrideParents(p ModelPurpose) []assistantwire.ModelPurposeID {
 }
 
 func (c *Component) overrideManager() assistantwire.ManagerID {
-	return assistantwire.ManagerID(cmp.Or(c.host.AssistantID(), assistantwire.AssistantID))
+	return assistantwire.ManagerID(cmp.Or(c.assistantID(), assistantwire.AssistantID))
 }
 
 func (c *Component) overrideUndoKey() ([]byte, error) {
