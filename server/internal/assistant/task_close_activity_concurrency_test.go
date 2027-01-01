@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -121,7 +122,7 @@ func TestTaskReviewDoesNotWaitForOwnerActivityPersistence(t *testing.T) {
 			}
 			var times map[string]time.Time
 			if _, err := st.DB.Setting(ctx, taskActivityKey, &times); err != nil ||
-				times[runtimeListID(agent.MachineID, agent.SessionID)].IsZero() {
+				times[archiveread.RuntimeListID(agent.MachineID, agent.SessionID)].IsZero() {
 				t.Fatalf("the owner activity was not eventually persisted: %v", err)
 			}
 		})

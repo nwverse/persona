@@ -39,7 +39,7 @@ func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string
 		func(ctx context.Context, conv string) bool {
 			return agySummaryIdle(ctx, n.agyRootKnownFor(conv), conv)
 		},
-		n.dialogScreen,
+		n.DialogScreen,
 		func() bool {
 			view := n.panes.View()
 			return view.AgyReport(a.PaneID) == report && view.AgyReported(panebind.PaneRow(a)).Agreed() == conversation

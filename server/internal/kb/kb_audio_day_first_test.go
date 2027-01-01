@@ -12,6 +12,7 @@ import (
 
 func newDayAudioRangeStore(t *testing.T, id string) *Store {
 	t.Helper()
+	t.Setenv(dayAudioFirstChunkTTLEnv, "")
 	st := newAudioRangeTestStoreFor(t, id)
 	raw := []byte(`{"kind":"day"}` + "\n")
 	if err := os.WriteFile(st.Path(KindRecording, id, "meta.json"), raw, 0o600); err != nil {
@@ -49,11 +50,18 @@ func TestAudioDayFirstChunkCreatesAndReuses36HourWindow(t *testing.T) {
 	if want := now.Add(36 * time.Hour); !due.Equal(want) {
 		t.Fatalf("deadline = %s, want %s", due, want)
 	}
+	if !state.until.Equal(due) {
+		t.Fatalf("PUT state deadline = %s, want %s", state.until, due)
+	}
 
 	// A retry/later chunk at a different time never extends the deadline.
 	later := now.Add(6 * time.Hour)
-	if _, err := st.AudioAppendDayFirstChunk(id, 40, audioPCM(40, 10), later); err != nil {
+	second, err := st.AudioAppendDayFirstChunk(id, 40, audioPCM(40, 10), later)
+	if err != nil {
 		t.Fatalf("second chunk: %v", err)
+	}
+	if !second.until.Equal(due) {
+		t.Fatalf("later state deadline = %s, want unchanged %s", second.until, due)
 	}
 	_, again := readDayDeadline(t, st, id)
 	if string(again) != string(marker) {
@@ -197,6 +205,87 @@ func TestAudioDayFirstChunkDoesNotReviveOrExtendOldState(t *testing.T) {
 			t.Fatalf("closed marker = %q err=%v", got, err)
 		}
 	})
+}
+
+func TestParseDayAudioFirstChunkTTL(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want time.Duration
+	}{
+		{name: "unset", raw: "", want: 36 * time.Hour},
+		{name: "blank", raw: "   ", want: 36 * time.Hour},
+		{name: "malformed", raw: "thirty-six hours", want: 36 * time.Hour},
+		{name: "valid", raw: "72h", want: 72 * time.Hour},
+		{name: "whitespace", raw: " 72h\n", want: 72 * time.Hour},
+		{name: "minimum accepted", raw: "1h", want: time.Hour},
+		{name: "maximum accepted", raw: "168h", want: 168 * time.Hour},
+		{name: "below minimum clamped", raw: "59m", want: time.Hour},
+		{name: "zero clamped", raw: "0s", want: time.Hour},
+		{name: "negative clamped", raw: "-2h", want: time.Hour},
+		{name: "above maximum clamped", raw: "169h", want: 168 * time.Hour},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseDayAudioFirstChunkTTL(tc.raw); got != tc.want {
+				t.Fatalf("parseDayAudioFirstChunkTTL(%q) = %s, want %s", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAudioDayFirstChunkConfiguredTTLIsUsedOnce(t *testing.T) {
+	st := newDayAudioRangeStore(t, audioRangeTestID)
+	t.Setenv(dayAudioFirstChunkTTLEnv, "72h")
+	id := audioRangeTestID
+	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	state, err := st.AudioPutRangeDayFirstChunk(id, 0, audioPCM(0, 20), now)
+	if err != nil {
+		t.Fatalf("first chunk: %v", err)
+	}
+	want := now.Add(72 * time.Hour)
+	if !state.until.Equal(want) {
+		t.Fatalf("state deadline = %s, want %s", state.until, want)
+	}
+	due, marker := readDayDeadline(t, st, id)
+	if !due.Equal(want) {
+		t.Fatalf("marker deadline = %s, want %s", due, want)
+	}
+
+	// Changing the operator value after the window exists neither moves nor
+	// re-creates it, including for a duplicate/later first-chunk request.
+	t.Setenv(dayAudioFirstChunkTTLEnv, "1h")
+	second, err := st.AudioPutRangeDayFirstChunk(id, 0, audioPCM(0, 20), now.Add(6*time.Hour))
+	if err != nil {
+		t.Fatalf("duplicate chunk: %v", err)
+	}
+	if !second.until.Equal(want) {
+		t.Fatalf("duplicate state deadline = %s, want unchanged %s", second.until, want)
+	}
+	_, after := readDayDeadline(t, st, id)
+	if string(after) != string(marker) {
+		t.Fatalf("configured TTL changed existing marker: %q -> %q", marker, after)
+	}
+}
+
+func TestAudioDayFirstChunkAtDeadlineIsRejectedWithoutExtension(t *testing.T) {
+	st := newDayAudioRangeStore(t, audioRangeTestID)
+	id := audioRangeTestID
+	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	if err := os.MkdirAll(st.dayAudioDir(recordingwire.ID(id)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(st.dayAudioDir(recordingwire.ID(id)), recordingwire.DayAudioDeadlineFile)
+	raw := now.UTC().Format(time.RFC3339Nano)
+	if err := os.WriteFile(markerPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AudioPutRangeDayFirstChunk(id, 0, audioPCM(0, 10), now); !errors.Is(err, recordingwire.ErrTranscriptionFinal) {
+		t.Fatalf("write at deadline = %v, want final", err)
+	}
+	if got, err := os.ReadFile(markerPath); err != nil || string(got) != raw {
+		t.Fatalf("deadline marker changed to %q err=%v", got, err)
+	}
 }
 
 // TestAudioDayFirstChunkSyncFaultKeepsDeadline proves a durability failure is

@@ -248,13 +248,29 @@ func reading(p ext.Pressure) (r Reading, known bool) {
 	default:
 		return Reading{}, false
 	}
+	hasBackground, onlyNonStop := false, true
 	for _, reason := range p.Reasons {
 		if reason == ext.PressureReasonUnsupported || reason == ext.PressureReasonUnknownTier {
 			continue
 		}
-		if reason = clip(reason); reason != "" && !slices.Contains(r.Reasons, reason) && len(r.Reasons) < maxReasons {
+		raw := strings.TrimSpace(reason)
+		if raw == "" {
+			continue
+		}
+		switch raw {
+		case "io_psi", "cpu_psi", "load":
+			hasBackground = true
+		case "fg_active", "db_lock_contention":
+			// Host pressure caps fg_active and db_lock_contention at L1, so they never trigger L2 on their own.
+		default:
+			onlyNonStop = false
+		}
+		if reason = clip(raw); !slices.Contains(r.Reasons, reason) && len(r.Reasons) < maxReasons {
 			r.Reasons = append(r.Reasons, reason)
 		}
+	}
+	if r.Tier == L2 && hasBackground && onlyNonStop {
+		r.Tier = L1
 	}
 	if p.RetryAfterMS > 0 {
 		r.RetryAfter = time.Duration(min(p.RetryAfterMS, maxRetryAfterMS)) * time.Millisecond

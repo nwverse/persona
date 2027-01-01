@@ -145,7 +145,7 @@ func (c agyCLI) segmentSettled(id, status string) (string, bool) {
 }
 
 func (n *Node) segmentHasInteraction(id string) bool {
-	return n.hasPendingInteraction(id) || n.activeAskTable().Active(id)
+	return n.hasPendingInteraction(id) || n.flow.Asks().Active(id)
 }
 
 func (n *Node) SegmentPending(id string) (interaction, compacting bool) {

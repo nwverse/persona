@@ -121,6 +121,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectToolNames', 'persona_core_project_tool_names',
                                'Java_persona_core_rustcore_NativeBridge_projectReplyLanguage', 'persona_core_project_reply_language',
                                'Java_persona_core_rustcore_NativeBridge_projectLookColors', 'persona_core_project_look_colors',
+                               'Java_persona_core_rustcore_NativeBridge_projectNavigation', 'persona_core_project_navigation',
+                               'Java_persona_core_rustcore_NativeBridge_projectUsageWindows', 'persona_core_project_usage_windows',
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentNames', 'persona_core_project_agent_names',
                                'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
                                'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')

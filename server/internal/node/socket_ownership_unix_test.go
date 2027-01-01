@@ -76,7 +76,7 @@ func TestSocketOwnerPathReplacement(t *testing.T) {
 			}
 
 			err := o.check(t.Context(), path, false, 0)
-			fresh := o.binding(path)
+			fresh := o.Binding(path)
 			switch {
 			case tc.repair:
 				if err != nil || fresh == old || !fresh.matchesPath() || os.SameFile(before, socketFile(t, path)) {
@@ -140,7 +140,7 @@ func TestSocketRepairRechecksEntryAndCancellationAfterProbe(t *testing.T) {
 					return false
 				})
 			})
-			if err == nil || !os.SameFile(before, socketFile(t, path)) || o.binding(path) != nil {
+			if err == nil || !os.SameFile(before, socketFile(t, path)) || o.Binding(path) != nil {
 				t.Fatalf("obsolete check changed the endpoint: %v", err)
 			}
 		})
@@ -244,14 +244,14 @@ func TestStandaloneContendersClaimWholePair(t *testing.T) {
 	if a.err != nil {
 		a, b = b, a
 	}
-	if a.err != nil || b.err == nil || b.owner.binding(config.HookPath) != nil || b.owner.binding(config.RuntimePath) != nil {
+	if a.err != nil || b.err == nil || b.owner.Binding(config.HookPath) != nil || b.owner.Binding(config.RuntimePath) != nil {
 		t.Fatalf("expected one full pair and one refusal: %v / %v", a.err, b.err)
 	}
 
 	// Starting the resident does not take the run lock away from the live pair's listeners.
 	openTestResident(t)
 	for _, path := range []string{config.HookPath, config.RuntimePath} {
-		if binding := a.owner.binding(path); binding == nil || !binding.matchesPath() {
+		if binding := a.owner.Binding(path); binding == nil || !binding.matchesPath() {
 			t.Fatalf("standalone lost %s", path)
 		}
 	}
@@ -409,14 +409,14 @@ func TestResidentStartupYieldsToARespondingStandalone(t *testing.T) {
 	ctx := t.Context()
 	path := tr.config.HookPath
 	before := socketFile(t, path)
-	if err := tr.sockets.check(ctx, path, true, 0); err == nil || tr.sockets.binding(path) != nil ||
+	if err := tr.sockets.check(ctx, path, true, 0); err == nil || tr.sockets.Binding(path) != nil ||
 		!os.SameFile(before, socketFile(t, path)) || answeredBy(t) != "live" {
 		t.Fatalf("startup disturbed an answering standalone: %v", err)
 	}
 
 	_ = live.Close()
 	_ = deadAt(t) // accepts the probe but sends no node ping on its abandoned endpoint
-	if err := tr.sockets.check(ctx, path, true, 0); err != nil || tr.sockets.binding(path) == nil {
+	if err := tr.sockets.check(ctx, path, true, 0); err != nil || tr.sockets.Binding(path) == nil {
 		t.Fatalf("resident did not acquire the unresponsive hook endpoint: %v", err)
 	}
 }

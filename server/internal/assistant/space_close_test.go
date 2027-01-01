@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -147,7 +148,7 @@ func TestSpaceCloseConfirmClosesAgentsThenTheWorkspace(t *testing.T) {
 	if code != http.StatusOK || body["undo_token"] == "" || body["undo_expires_at"] == nil {
 		t.Fatalf("confirm: %d %+v", code, body)
 	}
-	if got := outcomesOf(t, body); got["a1"] != archiveCloseClosed || got["a2"] != archiveCloseClosed || got["outside"] != archiveCloseNotRunning {
+	if got := outcomesOf(t, body); got["a1"] != agentarchive.CloseClosed || got["a2"] != agentarchive.CloseClosed || got["outside"] != agentarchive.CloseNotRunning {
 		t.Fatalf("outcomes: %v", got)
 	}
 	if ws, _ := body["workspace"].(map[string]any); ws["action"] != spaceCloseWorkspaceDone {
@@ -211,7 +212,7 @@ func TestSpaceCloseKeepsTheWorkspaceWhileAnAgentStaysOpen(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("confirm: %d %+v", code, body)
 	}
-	if got := outcomesOf(t, body); got["a1"] != archiveCloseRefused || got["a2"] != archiveCloseRefused {
+	if got := outcomesOf(t, body); got["a1"] != agentarchive.CloseRefused || got["a2"] != agentarchive.CloseRefused {
 		t.Fatalf("outcomes: %v", got)
 	}
 	ws, _ := body["workspace"].(map[string]any)

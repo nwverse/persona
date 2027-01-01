@@ -115,7 +115,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		termflow.CloseNewTab(ctx, adoptedPane(ctx) != nil, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
-	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
+	n.BindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
 	owner, err := light.WaitForExtension(ctx, piResumeWait, func() (*runtimeowner.Conn, bool) {
 		r, owner, ok := n.runtimes.RowOf(id)
 		return owner, ok && isNewOwner(owner) && r.Status != proto.StatusOffline

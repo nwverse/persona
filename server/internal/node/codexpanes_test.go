@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -54,7 +55,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	}
 	resumed := pane("w:p5", "参考时区替换能力 | repo", proto.StatusWorking)
 	resumed.AgentSession = &host.AgentSession{Kind: "id", Value: staleStart} // a /resume in Codex since
-	n.panes.Bind(n.paneGrants(), "w:p9", staleStart)
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "w:p9", staleStart)
 	n.setAgents([]host.Agent{
 		pane("w:p9", "Unrecognised current title | repo", proto.StatusBlocked),
 		pane("w:p1", "repo", proto.StatusIdle), // no thread name or identity yet

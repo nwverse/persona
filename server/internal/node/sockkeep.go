@@ -250,7 +250,7 @@ func (o *socketOwner) hasEndpoint(path string) bool {
 	return ok
 }
 
-func (o *socketOwner) binding(path string) *socketBinding {
+func (o *socketOwner) Binding(path string) *socketBinding {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.endpoints[path].binding
@@ -262,7 +262,7 @@ func (o *socketOwner) check(ctx context.Context, path string, hook bool, wait ti
 }
 
 func (o *socketOwner) checkReason(ctx context.Context, path string, hook bool, wait time.Duration) (string, error) {
-	if b := o.binding(path); b != nil && b.matchesPath() {
+	if b := o.Binding(path); b != nil && b.matchesPath() {
 		return "", nil
 	}
 	var reason string
@@ -370,7 +370,7 @@ func (o *socketOwner) serve(ctx context.Context, path string, logf func(string, 
 	if start != nil && ctx.Err() == nil {
 		start()
 	}
-	for b := o.binding(path); ctx.Err() == nil; {
+	for b := o.Binding(path); ctx.Err() == nil; {
 		stopped := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			// Leave the listener and its kernel backlog with the owner.
@@ -381,10 +381,21 @@ func (o *socketOwner) serve(ctx context.Context, path string, logf func(string, 
 		if !stop() {
 			<-stopped
 		}
-		next := o.binding(path)
+		next := o.Binding(path)
 		if b == next {
 			return
 		}
 		b = next
 	}
+}
+
+// WithBinding holds the endpoint writer while the operating system changes
+// access to the same socket. A rebind invalidates the previous capability.
+func (o *socketOwner) WithBinding(ctx context.Context, b *socketBinding, apply func(string) error) error {
+	return o.write(ctx, 0, func() error {
+		if o.endpoints[b.path].binding != b || !b.matchesPath() {
+			return net.ErrClosed
+		}
+		return apply(b.path)
+	})
 }

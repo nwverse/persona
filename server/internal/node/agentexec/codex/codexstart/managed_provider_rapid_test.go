@@ -182,7 +182,7 @@ func TestRapidManagedProviderArgs(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		c := drawProviderArgs(rt, true, false)
 		chosen, explicit, websockets, compactionOverride := providerExpected(c.options)
-		base := rapid.SampledFrom([]string{"", "https://gateway.example/v1"}).Draw(rt, "base URL")
+		base := rapid.SampledFrom([]string{"", "https://gateway.example", "https://gateway.example/", "https://gateway.example/v1", "https://gateway.example/api/v1/"}).Draw(rt, "base URL")
 		var env []string
 		if base != "" {
 			env = []string{"OPENAI_BASE_URL=" + base, "OPENAI_API_KEY=test"}
@@ -213,6 +213,9 @@ func TestRapidManagedProviderArgs(t *testing.T) {
 			rt.Fatalf("decode %q: %v", got[3], err)
 		}
 		table := decoded["model_providers"].(map[string]any)["persona-launcher"].(map[string]any)
+		if table["base_url"] != proto.CanonicalProtocolURL(base, "responses") {
+			rt.Fatalf("base=%q table base_url=%q, want %q", base, table["base_url"], proto.CanonicalProtocolURL(base, "responses"))
+		}
 		_, hasWebsockets := table["supports_websockets"]
 		if websockets {
 			if hasWebsockets {
@@ -228,6 +231,57 @@ func TestRapidManagedProviderArgs(t *testing.T) {
 			}
 		} else if hasCapabilities != (options.RemoteCompaction != "") {
 			rt.Fatalf("compaction field presence with args=%q table=%q", c.original, got[3])
+		}
+	})
+}
+
+func TestRapidProviderArgsCanonicalBaseURL(t *testing.T) {
+	schemes := []string{"http", "https", "HTTPS"}
+	hosts := []string{"gateway.example", "Gateway.Example", "127.0.0.1:9", "user:pass@gateway.example"}
+	paths := []string{"", "/", "/v1", "/v1/", "/api/v1", "/v1beta", "/v1/responses", "/v1/responses/"}
+	queries := []string{"", "?api-version=1", "?next=https://other.example/"}
+	fragments := []string{"", "#frag"}
+	rapid.Check(t, func(rt *rapid.T) {
+		var base string
+		if rapid.Bool().Draw(rt, "arbitrary") {
+			base = rapid.String().Draw(rt, "raw base URL")
+		} else {
+			base = rapid.SampledFrom(schemes).Draw(rt, "scheme") + "://" +
+				rapid.SampledFrom(hosts).Draw(rt, "host") +
+				rapid.SampledFrom(paths).Draw(rt, "path") +
+				rapid.SampledFrom(queries).Draw(rt, "query") +
+				rapid.SampledFrom(fragments).Draw(rt, "fragment")
+		}
+		args := ProviderArgs(base, true, "", nil, proto.CodexProviderOptions{})
+		var decoded map[string]any
+		if err := toml.Unmarshal([]byte(args[3]), &decoded); err != nil {
+			rt.Fatalf("decode %q for base %q: %v", args[3], base, err)
+		}
+		table := decoded["model_providers"].(map[string]any)["persona-launcher"].(map[string]any)
+		got, ok := table["base_url"].(string)
+		if !ok {
+			rt.Fatalf("base %q: table base_url missing in %q", base, args[3])
+		}
+		want := proto.CanonicalProtocolURL(base, "responses")
+		if got != want {
+			rt.Fatalf("base %q: table base_url=%q, want %q", base, got, want)
+		}
+		if again := proto.CanonicalProtocolURL(got, "responses"); again != got {
+			rt.Fatalf("base %q: canonical base_url not idempotent: %q -> %q", base, got, again)
+		}
+		repeat := ProviderArgs(got, true, "", nil, proto.CodexProviderOptions{})
+		var decodedAgain map[string]any
+		if err := toml.Unmarshal([]byte(repeat[3]), &decodedAgain); err != nil {
+			rt.Fatalf("decode repeat %q: %v", repeat[3], err)
+		}
+		if againBase := decodedAgain["model_providers"].(map[string]any)["persona-launcher"].(map[string]any)["base_url"]; againBase != got {
+			rt.Fatalf("base %q: ProviderArgs not idempotent: %q -> %q", base, got, againBase)
+		}
+		if base != "" {
+			env := []string{"OPENAI_BASE_URL=" + base, "OPENAI_API_KEY=test"}
+			if managed := ManagedProviderArgs(nil, env, "", proto.CodexProviderOptions{}); !slices.Equal(managed, args) {
+				rt.Fatalf("base %q: ManagedProviderArgs=%q, want ProviderArgs=%q", base, managed, args)
+			}
 		}
 	})
 }

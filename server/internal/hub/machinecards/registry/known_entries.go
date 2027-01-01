@@ -44,3 +44,13 @@ func (s *service[M, C]) KnownEntries() []Entry {
 	}
 	return out
 }
+
+// MissingEntry is the first known entry without a machine.
+func (s *service[M, C]) MissingEntry() (id string, missing bool) {
+	for _, entry := range s.KnownEntries() {
+		if s.MachineByID(entry.ID) == zeroMachine[M]() {
+			return entry.ID, true
+		}
+	}
+	return "", false
+}

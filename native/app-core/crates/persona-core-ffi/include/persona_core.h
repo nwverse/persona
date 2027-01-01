@@ -136,6 +136,13 @@ PersonaCoreBytes persona_core_project_reply_language(const uint8_t *input, size_
 // Raw straight sRGB RGBA8 (not PNG or JSON) -> JSON string "#RRGGBB". Borrowed for this call only.
 // Rejects null, zero bytes, partial pixels and more than 1024 * 1024 pixels before reading. Run off-thread.
 PersonaCoreBytes persona_core_project_look_colors(const uint8_t *rgba, size_t length);
+// Off-thread replays only, absent from Android Release. Free every returned buffer, even on failure.
+// {catalog,record} -> {shown,more,visible_keys,sections}, or {pages} -> normalized preferences.
+PersonaCoreBytes persona_core_project_navigation(const uint8_t *input, size_t length);
+// {now,accounts} -> {visible,rows} with original window indices, or {now,account} -> stale boolean.
+PersonaCoreBytes persona_core_project_usage_windows(const uint8_t *input, size_t length);
+// {kind,label?,display_name?} or {kinds}, with optional reader. JSON null is an unattributed usage row.
+PersonaCoreBytes persona_core_project_agent_names(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

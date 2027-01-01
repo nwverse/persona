@@ -148,6 +148,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("toolNamesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/reply_language_look_colors_manifest.json"))
             .withPropertyName("replyLanguageLookColorsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/sidebar_usage_manifest.json"))
+            .withPropertyName("sidebarUsageManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/agent_summaries_manifest.json"))
             .withPropertyName("agentSummariesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {

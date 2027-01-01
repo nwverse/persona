@@ -17,6 +17,7 @@ mod visible_text;
 #[cfg(feature = "agent-bots")]
 pub mod agent_bots;
 
+pub mod agent_names;
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
 pub mod agent_view_wire;
@@ -47,6 +48,7 @@ pub mod look_colors;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod model_names;
+pub mod navigation;
 pub mod needs_you;
 pub mod permission_title;
 pub mod recents;
@@ -67,6 +69,7 @@ pub mod tool_names;
 pub mod transport;
 pub mod triage;
 pub mod turns;
+pub mod usage_windows;
 pub mod viewed_images;
 pub mod wire_envelope;
 

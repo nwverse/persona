@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -305,7 +306,7 @@ func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
 
 	want := cursor.IDPrefix + cursorPaneConv
-	n.bindPaneSeen(cursorPane, want, time.Now)
+	n.BindPaneSeen(cursorPane, want, time.Now)
 
 	fallback, a := cursorPaneAgent(proto.StatusIdle, "Restored")
 	n.setAgents([]host.Agent{a})
@@ -330,10 +331,10 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
 	found, bound := cursor.IDPrefix+cursorPaneConv, cursor.IDPrefix+sidB
 	recordtest.Put(n.state, bound, recordtest.Row{Cwd: home, StartedAt: time.Now().Add(-time.Hour)})
-	n.bindPaneSeen(cursorPane, bound, time.Now)
+	n.BindPaneSeen(cursorPane, bound, time.Now)
 	for _, tc := range [][2]string{{cursorPane, bound}, {cursorPane, sidC}, {"w9:p9", bound}} { // bound again, another's, or gone
 		relabelPane(n, cursorPane, found) // the scan's
-		n.bindPaneSeen(tc[0], tc[1], time.Now)
+		n.BindPaneSeen(tc[0], tc[1], time.Now)
 		n.state.RecordPaneMove(found, cursorPane, time.Now, n.bindings().Observe, bound)
 		if _, wrote := recordtest.Get(n.state, found); recordtest.Of(n.state, bound).Pane != tc[0] || wrote != (tc[0] != cursorPane) {
 			t.Fatalf("%s bound: %s recorded in %q, and what the scan found written: %v", tc, bound, recordtest.Of(n.state, bound).Pane, wrote)
@@ -341,11 +342,11 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 	}
 	recordtest.OnSave(n.state, func(string, recordtest.Row) { runtime.Gosched() })
 	for range 1000 {
-		n.bindPaneSeen(cursorPane, bound, time.Now)
+		n.BindPaneSeen(cursorPane, bound, time.Now)
 		cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 		var both sync.WaitGroup
 		both.Go(func() { n.setAgents([]host.Agent{a}) })
-		both.Go(func() { n.bindPaneSeen(cursorPane, bound, time.Now) })
+		both.Go(func() { n.BindPaneSeen(cursorPane, bound, time.Now) })
 		both.Wait()
 		now := n.panes.View().Session(cursorPane)
 		if st, _ := recordtest.Get(n.state, now); st.Pane != cursorPane || n.state.Panes()[cursorPane] != now {
@@ -379,7 +380,7 @@ func TestCursorScanHandsTheStartRecordOver(t *testing.T) {
 			go func() { n.setAgents([]host.Agent{a}); close(scanned) }()
 			waitFor(t, "the scan's binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.View().Session(cursorPane) == found })
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrants(), tc.pane, tc.session)
+			n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), tc.pane, tc.session)
 			n.mu.Unlock()
 			release()
 			<-scanned
@@ -454,7 +455,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 				if old, _ := recordtest.Get(n.state, fallback); old.Pane != "" || old.StartOpID+old.CreationID+old.TodoCreationID+old.ParentSessionID != "" {
 					t.Errorf("%s still has %+v", fallback, old)
 				}
-				if st.Launcher != kind || st.Pane != a.PaneID || !n.sessionFlags().Visitor(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
+				if st.Launcher != kind || st.Pane != a.PaneID || !n.sessionFlags().Visitor(real) || !n.SessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
 					st.StartOpID != "op" || st.CreationID != "creation" || st.TodoCreationID != "todo_1" || st.ParentSessionID != sidB {
 					t.Errorf("%s: limits %+v, taint %+v, record %+v", real, st.BoundaryConstraints, st.ContentTaint, st)
 				}
@@ -859,7 +860,7 @@ func cursorJudgeCommit(t *testing.T, n *Node, agents map[string]host.Agent) []fu
 	defer n.mu.Unlock()
 	v := n.panes.View()
 	plan, moves, after := n.judgeScanLocked(v, v.Epoch(), 0, agents, nil, nil, nil)
-	if got := n.panes.CommitScan(seedGrants{n.paneGrants()}, plan); got != panes.ScanCommitted {
+	if got := n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, plan); got != panes.ScanCommitted {
 		t.Fatalf("scan outcome = %v, want committed", got)
 	}
 	n.followScanLocked(slices.Collect(maps.Values(agents)), moves)
@@ -1039,7 +1040,7 @@ func TestPiScanRejectedStartReleasesPane(t *testing.T) {
 			}
 			seedLiveAgents(n, map[string]host.Agent{fallback: a})
 			if tc.claimed {
-				n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, map[string]host.Agent{fallback: a}, map[string]bool{}).
+				n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, map[string]host.Agent{fallback: a}, map[string]bool{}).
 					WithAlias(fallback, panes.NewAlias(sidC, pane)))
 			}
 			relabelPane(n, pane, sidA)
@@ -1077,7 +1078,7 @@ func TestScanMoveCannotInheritTask(t *testing.T) {
 	}
 
 	// The live window is gone: the book drops the binding and its placeholder alias, and the records release the pane.
-	n.panes.EvictPane(n.paneGrants(), cursorPane)
+	n.panes.EvictPane(readonlyreport.NewPaneGrants(&n.reportGrants), cursorPane)
 	n.state.ForgetTab(cursorPane)
 	// The same pane comes back reported as the placeholder.
 	seedLiveAgents(n, map[string]host.Agent{fallback: a})

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -530,7 +531,7 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 			} else {
 				b := &e.s.deletedConversations
 				b.mu.Lock()
-				b.rows, b.loaded = map[string]deletedConversation{runtimeListID("server", "c0"): row}, true
+				b.rows, b.loaded = map[string]deletedConversation{archiveread.RuntimeListID("server", "c0"): row}, true
 				b.mu.Unlock()
 			}
 			e.sessions("server", without("c0")...)

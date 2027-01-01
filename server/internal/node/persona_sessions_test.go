@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -284,7 +285,7 @@ func TestStoredObservationOnlyRecordsAreNotPersonas(t *testing.T) {
 	if _, ours := recordtest.Get(n.state, reportSession); ours {
 		t.Fatal("an observation-only record read as Persona's session")
 	}
-	if !n.takesReport(hookInput{SessionID: reportSession, HookEventName: "Stop"}) {
+	if !n.flow.Observation(n, n, bashGate{n}).TakesReport(hookwire.Input{SessionID: reportSession, HookEventName: "Stop"}) {
 		t.Fatal("its global hooks' reports are dropped")
 	}
 	row := proto.Session{SessionID: reportSession, Agent: "claude", Status: proto.StatusOffline}
@@ -316,7 +317,7 @@ func TestResumedBranchIsStartedByPersona(t *testing.T) {
 			recordtest.Put(n.state, startID, recordtest.Row{Launcher: "claude", Cwd: cwd})
 		}, true},
 		{"observed before", func(n *Node, _ string) {
-			n.ultraSwitches().Hooked(hookInput{SessionID: startID, HookEventName: "SessionStart", Source: "startup"})
+			n.ultraSwitches().Hooked(hookwire.Input{SessionID: startID, HookEventName: "SessionStart", Source: "startup"})
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

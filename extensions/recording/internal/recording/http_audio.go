@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/audioport"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/capturelive"
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/dayaudio"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/kbport"
 	"github.com/nwverse/persona/sdk/go/kbdoc"
@@ -431,6 +433,13 @@ func (a *recordingAPI) handleAudioPut(w http.ResponseWriter, r *http.Request) {
 
 func (a *recordingAPI) handleDayAudioPut(w http.ResponseWriter, r *http.Request, id string, state *audioRecordState,
 	query map[string][]string, raw []byte) {
+	logf := a.app.logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	outcome, responseWriter := dayaudio.Start(w, r, id, len(raw))
+	defer outcome.Logf(logf)
+	w = responseWriter
 	if state.meta.Trimmed() {
 		writeAPIError(w, http.StatusConflict, "transcript_expired", "recording transcript has expired")
 		return
@@ -468,9 +477,8 @@ func (a *recordingAPI) handleDayAudioPut(w http.ResponseWriter, r *http.Request,
 	if held == nil {
 		held = [][2]float64{}
 	}
-	writeJSON(w, http.StatusOK, struct {
-		Held [][2]float64 `json:"held"`
-	}{Held: held})
+	*outcome.UntilDestination() = st.AudioUntil()
+	outcome.WriteJSON(w, held)
 }
 
 func writeAudioPutError(w http.ResponseWriter, err error) {

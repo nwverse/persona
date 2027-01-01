@@ -153,7 +153,7 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 // first turn is confirmed. A switch retains ownership of its adopted pane.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
 	startedAt, remote, hookActive := time.Now(), codexOnRemote(argv), launchhook.Configured(os.Environ())
-	doubt, script := n.codexWrapperDoubt(launcher, argv, false)
+	doubt, script := n.CodexWrapperDoubt(launcher, argv, false)
 	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && (remote || doubt != "") {
 		return nil, fmt.Errorf("%s", i18n.T(i18n.From(ctx), "node-codex-start.readonly_remote"))
 	}
@@ -203,7 +203,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	runs := n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, execution)
 	readOnly := codexModeIsReadOnly(mode) || execution.EnforceReadonly
-	reason := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode, execution.EnforceReadonly)
+	reason := n.reportLaunch().UnavailableReason(runtime.GOOS, launcher, argv, mode, execution.EnforceReadonly)
 	if reason != "" && readOnly {
 		n.logf("codex %s: local read-only reporting channel unavailable: %s", launcher, reason)
 	}
@@ -213,12 +213,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	var reportToken string
 	if localReports {
 		var err error
-		if reportToken, err = n.issueReadonlyReports(); err != nil {
+		if reportToken, err = n.reports().Issue(); err != nil {
 			return nil, err
 		}
 		defer func() {
 			if !reportKeep {
-				n.readonlyReports.Make().Revoke(reportToken)
+				n.reportGrants.Make().Revoke(reportToken)
 			}
 		}()
 	}
@@ -428,7 +428,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		s := n.openCodexWait(ctx, pane, cwd, launcher, mode, execution, began, reportToken)
 		keep, reportKeep = true, true
 		if readOnly && !execution.Visitor && readonlyreport.SupportedPlatform(runtime.GOOS) {
-			readonlyreport.RecordStartChannel(ctx, reportToken != "" && n.readonlyReports.Make().Verified(reportToken))
+			readonlyreport.RecordStartChannel(ctx, reportToken != "" && n.reportGrants.Make().Verified(reportToken))
 		}
 		return s, nil
 	}
@@ -440,10 +440,10 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if execution.Visitor && !n.state.ReserveVisitor(id, recordwire.VisitorStart{Launcher: launcher, Cwd: cwd}) {
 		return nil, n.startTabFailed(ctx, launch, created, ws, "", nodekit.ErrVisitorMismatch)
 	}
-	n.bindPaneSeen(pane, id, time.Now)
+	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
 	n.state.StartCodex(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, execution.terminal(), execution.Source, codexStartFacts(mode, execution, began, dedicatedInstructions))
-	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
+	n.panes.BindGrant(readonlyreport.NewPaneGrants(&n.reportGrants), reportToken, pane, id, 0)
 	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
 	n.codexPool.JoinPanes(ctx, n.codexPool.ObserveExits(&n.codexPanes))
@@ -473,11 +473,11 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		// Commit the grant only after every prepared-start check and first send succeeds; failures revoke.
 		reportKeep = reportToken != ""
 		if reportKeep {
-			n.readonlyReports.Make().MarkVerified(reportToken)
+			n.reportGrants.Make().MarkVerified(reportToken)
 		}
 	}
 	if readOnly && !execution.Visitor && readonlyreport.SupportedPlatform(runtime.GOOS) {
-		readonlyreport.RecordStartChannel(ctx, reportKeep && (prepared != nil || n.readonlyReports.Make().Verified(reportToken)))
+		readonlyreport.RecordStartChannel(ctx, reportKeep && (prepared != nil || n.reportGrants.Make().Verified(reportToken)))
 	}
 	a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
 	s := n.sessionFor(id, a)
@@ -508,21 +508,21 @@ func codexOnRemote(argv []string) bool { return codexstart.OnRemote(argv) }
 
 // codexScriptRemote reports whether launcher (or an absolute script path in argv) is a
 // wrapper script that passes remote flags or contains an invocation that cannot be statically audited.
-func (n *Node) codexScriptRemote(launcher string, argv []string) bool {
-	doubt, _ := n.codexWrapperDoubt(launcher, argv, false)
+func (n *Node) CodexScriptRemote(launcher string, argv []string) bool {
+	doubt, _ := n.CodexWrapperDoubt(launcher, argv, false)
 	return doubt != ""
 }
 
-func (n *Node) codexWrapperDoubt(launcher string, argv []string, readOnly bool) (reason, where string) {
+func (n *Node) CodexWrapperDoubt(launcher string, argv []string, readOnly bool) (reason, where string) {
 	if _, managed := n.managed.Launcher(launcher); managed {
 		return "", ""
 	}
 	return codexwrapper.CodexWrapperDoubt(launcher, argv, n.bin, n.home, launchers.ScriptMaxSize, readOnly, codexdiscovery.IsCLIExecutable,
 		func(p string) (bool, bool, bool, bool) { return launchers.CodexScriptStaticAudit(p, n.home) },
-		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.codexCanonicalBin())
+		n.CodexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.CodexCanonicalBin())
 }
 
-func (n *Node) codexScriptProgram(path string) (string, string, bool) {
+func (n *Node) CodexScriptProgram(path string) (string, string, bool) {
 	sp, err := launchers.ScriptProbeIn(path, n.home, nil)
 	return sp.Agent, sp.Program, err == nil
 }
@@ -697,7 +697,7 @@ func (codexBoundary) Hook(ctx context.Context, exe string, argv, env []string) (
 func (codexBoundary) Sandbox(argv, run, env []string) ([]string, []string, sandbox.AgentStatus) {
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
-	inner := func() *sandbox.StatusReason { return codexInnerReason(argv, env, cwd, home) }
-	return wrapAgent("codex-start", home, identity.DataDir(home), cwd, nil, inner, run, env,
+	inner := func() *sandbox.StatusReason { return secgate.CodexInnerReason(argv, env, cwd, home) }
+	return secgate.WrapAgent("codex-start", home, identity.DataDir(home), cwd, nil, inner, run, env,
 		func(format string, a ...any) { codexstart.StartNotef(os.Stderr, format, a...) })
 }

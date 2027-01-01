@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -63,16 +62,15 @@ func (h *cardHost) Handle(pattern string, fn http.HandlerFunc) {
 
 func (h *cardHost) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
 
-// OwnerWordsProgress is the module's progress port: its Apply takes only the keys of its own cards (CardPrefix), and
-// none of these tests' cards is one, so every answer is the one modapi.NoOwnerWordsProgress gives.
-func (h *cardHost) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
-	return modapi.NoOwnerWordsProgress{}
+// HandleModuleCardAction handles no cards in these tests: none of these tests' cards belongs to Health or owner-words progress.
+func (h *cardHost) HandleModuleCardAction(http.ResponseWriter, *http.Request, ViewActionStore, string, string, wire.ViewActionInput) bool {
+	return false
 }
 
 // pagesSettings are the fields of the root's Settings that the views read in these tests (Service.settings): the
 // Dashboards switch. pagesTestService also saves the assistant's machine, the main conversation main-1 on "server" and
-// the time zone UTC; no method these tests reach reads them (MainChat and ZoneName are left to the nil Host), and the
-// root's location in UTC is the FakeBase's.
+// the time zone UTC; no method these tests reach reads MainChat (left to the nil Host), and the root's location in UTC
+// is the FakeBase's.
 type pagesSettings struct {
 	Dashboards *bool
 }
@@ -92,11 +90,11 @@ func (h *pagesHost) Store() platform.Store { return h.store }
 // AssistantID is the root's Service.id: none, as newServiceOn passes Options{}.
 func (h *pagesHost) AssistantID() string { return "" }
 
-// DashboardsSetting is the root's dashboardsSetting: the owner turned Dashboards on.
-func (h *pagesHost) DashboardsSetting(context.Context) bool {
+// ViewSettings is the root's ViewSettings for pagesTestService: Dashboards from h.set, UTC timezone.
+func (h *pagesHost) ViewSettings(context.Context) SettingsView {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.set.Dashboards != nil && *h.set.Dashboards
+	return NewSettingsView(h.set.Dashboards != nil && *h.set.Dashboards, false, "UTC")
 }
 
 // The page routines the pages call when a page is removed or deleted (pageroutine's Removed and Deleted,

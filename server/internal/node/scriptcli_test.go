@@ -220,14 +220,14 @@ func TestDecisionScriptRejectsBeforeForwarding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := assistantwire.OutsideDecisionReply{Code: tc.code, Error: tc.message}
-			if got := hooks.NewScripts(h.n.peer, &h.n.hookOut, h.n).Decision(t.Context(), sockRequest{Kind: tc.method, Input: json.RawMessage(tc.input)}, true); got != want {
+			if got := hooks.NewScripts(h.n.peer, h.n.flow.Outbox(), h.n).Decision(t.Context(), sockRequest{Kind: tc.method, Input: json.RawMessage(tc.input)}, true); got != want {
 				t.Errorf("reply = %+v, want %+v", got, want)
 			}
 		})
 	}
 	h.n.peer.SuspendCalls()
 	want := assistantwire.OutsideDecisionReply{Code: "unavailable", Error: rpc.ErrSuspended.Error()}
-	if got := hooks.NewScripts(h.n.peer, &h.n.hookOut, h.n).Decision(t.Context(), sockRequest{Kind: "decision.get", Input: json.RawMessage(`{"id":"odc_example"}`)}, true); got != want {
+	if got := hooks.NewScripts(h.n.peer, h.n.flow.Outbox(), h.n).Decision(t.Context(), sockRequest{Kind: "decision.get", Input: json.RawMessage(`{"id":"odc_example"}`)}, true); got != want {
 		t.Errorf("suspended peer reply = %+v, want %+v", got, want)
 	}
 	h.mu.Lock()

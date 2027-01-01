@@ -72,7 +72,7 @@ func TestSessionClearClaude(t *testing.T) {
 		if c.Method == "pane.process_info" && token == "" && len(drove(f)) > 0 { // it quit, and another session's hook took the pane
 			token = bindReadonlyReport(t, n, clearPaneID, sidC)
 		} else if c.Method == "pane.send_input" && token != "" && bound == "" {
-			bound, ended = boundTo(n, clearPaneID), !n.readonlyReports.Make().Has(token)
+			bound, ended = boundTo(n, clearPaneID), !n.reportGrants.Make().Has(token)
 		}
 	})
 
@@ -323,8 +323,8 @@ func TestSessionClearRollback(t *testing.T) {
 			n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{old}, false)
 		}
 		st, _ := recordtest.Get(n.state, id)
-		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.readonlyReports.Make().Has(token) || st.Pane != clearPaneID {
-			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.readonlyReports.Make().Has(token), st.Pane)
+		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.reportGrants.Make().Has(token) || st.Pane != clearPaneID {
+			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.reportGrants.Make().Has(token), st.Pane)
 		}
 		n.mu.Lock()
 		n.panes = boundPanes(n.state.Panes()) // a restart

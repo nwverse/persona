@@ -163,7 +163,7 @@ func TestHerdrSendEvictsPaneAfterCodexFallbackPaste(t *testing.T) {
 			n, f, rollout := codexNode(t, proto.StatusBlocked)
 			codex := agentOf("codex", cxID, proto.StatusBlocked, cxPane, "w1:t1", "w1", filepath.Dir(rollout), "")
 			f.reply("session.snapshot", snapshot(nil, nil, []any{codex}, []any{codex}))
-			n.bindPaneSeen(cxPane, cxID, time.Now)
+			n.BindPaneSeen(cxPane, cxID, time.Now)
 			listSessions(t, n)
 			if a, ok := n.agent(cxID); !ok || a.PaneID != cxPane || !n.browser().HasPane(cxPane) {
 				t.Fatalf("initial Codex placement = %+v, %v", a, ok)
@@ -192,7 +192,7 @@ func TestHerdrSendEvictsPaneAfterCodexFallbackPaste(t *testing.T) {
 				want = append(want, call("pane.send_keys", map[string]any{"pane_id": cxPane, "keys": []string{"enter"}}))
 			}
 			assertTrace(t, f.trace("agent.prompt", "pane.send_text", "pane.send_keys"), want)
-			if _, ok := n.agent(cxID); ok || n.browser().HasPane(cxPane) || boundTo(n, cxPane) != "" || n.readonlyReports.Make().Has(token) {
+			if _, ok := n.agent(cxID); ok || n.browser().HasPane(cxPane) || boundTo(n, cxPane) != "" || n.reportGrants.Make().Has(token) {
 				t.Fatal("send left the missing Codex pane visible or bound")
 			}
 		})

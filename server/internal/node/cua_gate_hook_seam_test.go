@@ -56,11 +56,11 @@ func TestCuaGateHookThroughPort(t *testing.T) {
 	const agent = "33333333-3333-4333-8333-333333333333"
 	hook := func(tool, input string) string {
 		t.Helper()
-		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: agent, ToolName: tool, ToolUseID: "toolu_1",
+		raw, _ := json.Marshal(hookwire.Input{HookEventName: "PreToolUse", SessionID: agent, ToolName: tool, ToolUseID: "toolu_1",
 			ToolInput: hookwire.Payload(input)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+		out, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,11 +111,11 @@ func TestCuaGateHookAbsentPortIsInert(t *testing.T) {
 	t.Cleanup(func() { cuaGateFor = old })
 
 	const agent = "33333333-3333-4333-8333-333333333333"
-	raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: agent, ToolName: "mcp__cua-driver__click", ToolUseID: "toolu_1",
+	raw, _ := json.Marshal(hookwire.Input{HookEventName: "PreToolUse", SessionID: agent, ToolName: "mcp__cua-driver__click", ToolUseID: "toolu_1",
 		ToolInput: hookwire.Payload(`{"app": "System Settings"}`)})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+	out, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
