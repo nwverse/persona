@@ -1,8 +1,8 @@
-// Wave 12-3 memory-tool core: the shared assistant memory read/write tool
-// and its symlink-safe target resolution. The node root owns session state,
-// the memory directory merge and the memory mutex; this package holds the
-// validation and file workflow behind the narrow MemoryDeps port. The tool
-// is a generic assistant capability shared by every agent runtime.
+// Memory-tool core: the shared assistant memory read/write tool and its
+// symlink-safe target resolution. The node root owns session state and the
+// memory directory merge owner; this package holds the validation and file
+// workflow behind narrow ports. The tool is a generic assistant capability
+// shared by every agent runtime.
 package assistant
 
 import (
@@ -17,6 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/assistant/memory"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,22 +31,22 @@ const (
 	MemoryToolMaxBytes = 64 * 1024
 )
 
-// MemoryDeps is the node-owned state the memory tool core needs. The node
-// implementation keeps the memory mutex and the merged directory on its side;
-// MergedMemoryDir is called with LockMemory held.
-type MemoryDeps interface {
+// MemorySessionDeps is the session-eligibility view SessionAllowsMemoryTools needs.
+type MemorySessionDeps interface {
 	OriginInbox(session string) bool
 	IsVisitor(session string) bool
 	IsGuest(session string) bool
 	RecordedCwd(session string) string
 	AutoMemoryOff() bool
+}
+
+// MemoryToolDeps is the node-owned state AssistantMemoryTool needs. The memory
+// owner keeps its serialization mutex private and exposes only WithMemoryDir to
+// run the file workflow against the merged directory atomically.
+type MemoryToolDeps interface {
+	MemorySessionDeps
 	Mode(session string) string
-	LockMemory()
-	UnlockMemory()
-	MergedMemoryDir(cwd string) string
-	OpenFile(root *os.Root, name string) (*os.File, error)
-	ValidName(name string) bool
-	InboxWriteRefusal() string
+	WithMemoryDir(cwd string, fn func(dir string))
 }
 
 // IsMemoryTool reports whether name is one of the shared memory tools.
@@ -54,17 +57,12 @@ func IsMemoryTool(name string) bool {
 // OneMemory reports whether cwd is an assistant's own directory whose memory
 // is shared by every profile, rather than a space's directory.
 func OneMemory(cwd string) bool {
-	cwd = filepath.Clean(cwd)
-	if identity.IsAssistantDir(cwd) {
-		return identity.SpaceOf(cwd) == ""
-	}
-	real, err := filepath.EvalSymlinks(cwd)
-	return err == nil && identity.IsAssistantDir(real) && identity.SpaceOf(real) == ""
+	return memory.OneMemory(cwd)
 }
 
 // SessionAllowsMemoryTools reports whether session may use the shared memory
 // tools and returns the resolved assistant workspace cwd.
-func SessionAllowsMemoryTools(d MemoryDeps, session string) (string, bool) {
+func SessionAllowsMemoryTools(d MemorySessionDeps, session string) (string, bool) {
 	if session == "" || d.OriginInbox(session) || d.IsVisitor(session) {
 		return "", false
 	}
@@ -95,8 +93,8 @@ func MemoryTools() []proto.Tool {
 }
 
 // AssistantMemoryTool validates and executes a memory tool call. File work
-// runs under the node-owned memory mutex.
-func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage) proto.ToolResult {
+// runs inside WithMemoryDir under the memory owner's private mutex.
+func AssistantMemoryTool(d MemoryToolDeps, tool, session string, raw json.RawMessage) proto.ToolResult {
 	if session == "" {
 		return proto.TextResult("Memory tools require an assistant session", true)
 	}
@@ -107,7 +105,7 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 		return proto.TextResult("Memory tools are not available in visitor sessions", true)
 	}
 	if d.OriginInbox(session) {
-		return proto.TextResult(d.InboxWriteRefusal(), true)
+		return proto.TextResult(hooks.InboxMemoryWriteRefusal, true)
 	}
 	cwd, ok := SessionAllowsMemoryTools(d, session)
 	if !ok {
@@ -126,7 +124,7 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 	if dec.More() {
 		return proto.TextResult("Invalid memory tool arguments: unexpected trailing data", true)
 	}
-	if !d.ValidName(args.Name) {
+	if !memory.ValidName(args.Name) {
 		return proto.TextResult("Invalid memory filename: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\\.md$", true)
 	}
 
@@ -144,16 +142,21 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 		return proto.TextResult("memory_read does not accept content", true)
 	}
 
-	d.LockMemory()
-	defer d.UnlockMemory()
+	var result proto.ToolResult
+	d.WithMemoryDir(cwd, func(dir string) {
+		result = runMemoryToolInDir(dir, tool, args.Name, args.Content)
+	})
+	return result
+}
 
-	dir := d.MergedMemoryDir(cwd)
+// runMemoryToolInDir executes a validated memory read or write inside dir.
+func runMemoryToolInDir(dir, tool, name string, content *string) proto.ToolResult {
 	if dir == "" {
 		return proto.TextResult("Assistant memory directory is unavailable", true)
 	}
 
 	if tool == MemoryReadTool {
-		resolvedDir, _, lstatInfo, err := ResolveMemoryTarget(dir, args.Name, false)
+		resolvedDir, _, lstatInfo, err := ResolveMemoryTarget(dir, name, false)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return proto.TextResult("", false)
@@ -168,7 +171,7 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 			return proto.TextResult("Cannot open memory directory: "+err.Error(), true)
 		}
 		defer root.Close()
-		f, err := d.OpenFile(root, args.Name)
+		f, err := localpath.OpenNoBlockInRoot(root, name)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return proto.TextResult("", false)
@@ -200,7 +203,7 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 		return proto.TextResult(string(data), false)
 	}
 
-	resolvedDir, target, _, err := ResolveMemoryTarget(dir, args.Name, true)
+	resolvedDir, target, _, err := ResolveMemoryTarget(dir, name, true)
 	if err != nil {
 		return proto.TextResult("Cannot write memory file: "+err.Error(), true)
 	}
@@ -220,7 +223,7 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 		_ = tmp.Close()
 		return proto.TextResult("Cannot set memory file permissions: "+err.Error(), true)
 	}
-	if _, err := tmp.WriteString(*args.Content); err != nil {
+	if _, err := tmp.WriteString(*content); err != nil {
 		_ = tmp.Close()
 		return proto.TextResult("Cannot write memory file: "+err.Error(), true)
 	}
@@ -234,7 +237,7 @@ func AssistantMemoryTool(d MemoryDeps, tool, session string, raw json.RawMessage
 		return proto.TextResult("Cannot commit memory file: "+err.Error(), true)
 	}
 	keep = true
-	return proto.TextResult(fmt.Sprintf("Wrote %s (%d bytes).", args.Name, len(*args.Content)), false)
+	return proto.TextResult(fmt.Sprintf("Wrote %s (%d bytes).", name, len(*content)), false)
 }
 
 // ResolveMemoryTarget resolves the memory directory through any configured
