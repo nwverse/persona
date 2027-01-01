@@ -112,8 +112,12 @@ func builtinCall(ctx context.Context, id, method string, params json.RawMessage,
 			return bridge.DownloadInfo(params)
 		case "download_chunk":
 			return bridge.DownloadChunk(params)
-		case "cookies.list", "cookies.import", "cookies.clear":
-			return bridge.Cookies(ctx, "browser."+method, params)
+		case "cookies.list":
+			return bridge.Cookies(ctx, computerport.CookieList, params)
+		case "cookies.import":
+			return bridge.Cookies(ctx, computerport.CookieImport, params)
+		case "cookies.clear":
+			return bridge.Cookies(ctx, computerport.CookieClear, params)
 		case "cookies.export":
 			return bridge.CookiesExport(ctx, params)
 		}
