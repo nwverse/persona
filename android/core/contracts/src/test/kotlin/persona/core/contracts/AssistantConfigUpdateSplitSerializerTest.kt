@@ -33,7 +33,8 @@ class AssistantConfigUpdateSplitSerializerTest {
         "agent_card_supervision", "agent_cards_to_owner", "owner_reply_approval",
         "persistent_owner_action_cards", "owner_reply_approval_phrases",
         "conversation_order", "dashboards", "auto_supervision_messages",
-        "auto_supervision_mode", "supervision_digest_enabled",
+        "auto_supervision_mode", "supervision_frequency", "supervision_intensity",
+        "supervision_digest_enabled",
         "supervision_batch_minutes", "supervision_todo_interval_minutes",
         "supervision_dedup_window_minutes", "memory_extension_standing_bytes",
         "memory_dreaming", "orchestration_policy", "prompt_runtime_slim",
@@ -63,7 +64,7 @@ class AssistantConfigUpdateSplitSerializerTest {
 
     @Test fun flattenedDescriptorKeepsAllWireNamesInOrder() {
         val descriptor = AssistantConfigUpdateSerializer.descriptor
-        assertEquals(88, descriptor.elementsCount)
+        assertEquals(90, descriptor.elementsCount)
         val actual = (0 until descriptor.elementsCount).map { descriptor.getElementName(it) }
         assertEquals(expectedWireNames, actual)
     }
@@ -83,6 +84,8 @@ class AssistantConfigUpdateSplitSerializerTest {
             permissionTier = persona.core.contracts.api.PermissionTier.AcceptEdits,
             agentCardSupervision = "all",
             agentCardsToOwner = false,
+            supervisionFrequency = persona.core.contracts.api.SupervisionFrequency.Every30,
+            supervisionIntensity = persona.core.contracts.api.SupervisionIntensity.Close,
             supervisionBatchMinutes = 15,
             memoryDreaming = true,
             orchestrationPolicy = persona.core.contracts.api.OrchestrationPolicy.Autonomous,

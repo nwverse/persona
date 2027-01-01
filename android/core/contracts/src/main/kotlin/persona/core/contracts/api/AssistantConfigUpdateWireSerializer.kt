@@ -61,6 +61,8 @@ internal data class AssistantConfigUpdateSupervisionMemoryGroup(
     @SerialName("dashboards") val dashboards: Boolean? = null,
     @SerialName("auto_supervision_messages") val autoSupervisionMessages: Boolean? = null,
     @SerialName("auto_supervision_mode") val autoSupervisionMode: AutoSupervisionMode? = null,
+    @SerialName("supervision_frequency") val supervisionFrequency: SupervisionFrequency? = null,
+    @SerialName("supervision_intensity") val supervisionIntensity: SupervisionIntensity? = null,
     @SerialName("supervision_digest_enabled") val supervisionDigestEnabled: Boolean? = null,
     @SerialName("supervision_batch_minutes") val supervisionBatchMinutes: Int? = null,
     @SerialName("supervision_todo_interval_minutes") val supervisionTodoIntervalMinutes: Int? = null,
@@ -197,7 +199,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         val obj = jsonDecoder.decodeJsonElement() as? JsonObject
             ?: throw SerializationException("AssistantConfigUpdate requires a JSON object")
         val json = jsonDecoder.json
-        // Each projection only knows its own slice of the flat 88-key object. Feed it
+        // Each projection only knows its own slice of the flat 90-key object. Feed it
         // that slice so a key owned by another group is not seen as unknown when the
         // caller's Json is strict (ignoreUnknownKeys = false). Genuinely unknown top-level
         // keys keep the generated serializer's strict behavior: let a group decoder raise
@@ -294,6 +296,8 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         dashboards = this.dashboards,
         autoSupervisionMessages = this.autoSupervisionMessages,
         autoSupervisionMode = this.autoSupervisionMode,
+        supervisionFrequency = this.supervisionFrequency,
+        supervisionIntensity = this.supervisionIntensity,
         supervisionDigestEnabled = this.supervisionDigestEnabled,
         supervisionBatchMinutes = this.supervisionBatchMinutes,
         supervisionTodoIntervalMinutes = this.supervisionTodoIntervalMinutes,
@@ -400,6 +404,8 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         dashboards = supervisionMemory.dashboards,
         autoSupervisionMessages = supervisionMemory.autoSupervisionMessages,
         autoSupervisionMode = supervisionMemory.autoSupervisionMode,
+        supervisionFrequency = supervisionMemory.supervisionFrequency,
+        supervisionIntensity = supervisionMemory.supervisionIntensity,
         supervisionDigestEnabled = supervisionMemory.supervisionDigestEnabled,
         supervisionBatchMinutes = supervisionMemory.supervisionBatchMinutes,
         supervisionTodoIntervalMinutes = supervisionMemory.supervisionTodoIntervalMinutes,

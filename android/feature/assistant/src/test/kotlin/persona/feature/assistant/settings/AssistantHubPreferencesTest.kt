@@ -50,6 +50,8 @@ import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.HubManager
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.StandingMemoryBytes
+import persona.core.contracts.api.SupervisionFrequency
+import persona.core.contracts.api.SupervisionIntensity
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalManagerRoster
 import persona.core.designsystem.PersonaTheme
@@ -223,9 +225,71 @@ class AssistantHubPreferencesTest {
         rule.waitForIdle()
 
         rule.onNodeWithTag("assistant-supervision-mode").assertDoesNotExist()
+        rule.onNodeWithTag("assistant-supervision-frequency").assertDoesNotExist()
+        rule.onNodeWithTag("assistant-supervision-intensity").assertDoesNotExist()
         rule.onNodeWithTag("assistant-standing-memory").assertDoesNotExist()
         rule.onNodeWithTag("assistant-orchestration-policy").assertDoesNotExist()
         rule.onNodeWithTag("assistant-follow-up-behavior").assertDoesNotExist()
+    }
+
+    @Test fun followUpRowsShowCustomWithoutOfferingItAndBringTheirDependentSettingsAlong() {
+        val values = mutableMapOf(
+            "assistant" to AssistantConfig(
+                manager = "assistant", machineId = "server", autoSupervisionMode = AutoSupervisionMode.Outcomes,
+                supervisionFrequency = SupervisionFrequency.Custom, supervisionIntervalMinutes = 45,
+                supervisionIntensity = SupervisionIntensity.Custom, supervisionDigestEnabled = true, supervisionBatchMinutes = 10,
+            ),
+        )
+        val hub = AssistantSettingsManagerTest.Hub(values)
+        rule.setContent {
+            CompositionLocalProvider(LocalManagerRoster provides roster) {
+                PersonaTheme(reduceMotion = true) {
+                    AssistantSettingsScreen(hub, emptyList(), onBack = {})
+                }
+            }
+        }
+        AssistantManagerChoice.choose("hub", null, "assistant")
+        rule.waitForIdle()
+
+        // Directly above the supervision mode, in order.
+        rule.onNodeWithTag("assistant-supervision-mode").performScrollTo()
+        val tops = listOf("assistant-supervision-frequency", "assistant-supervision-intensity", "assistant-supervision-mode")
+            .map { rule.onNodeWithTag(it).assertIsDisplayed().fetchSemanticsNode().positionInRoot.y }
+        assertEquals(tops.sorted(), tops)
+
+        rule.onNodeWithText("Custom, 45 min").assertExists()
+        rule.onNodeWithTag("assistant-digest-batch").assertExists()
+        rule.onNodeWithTag("assistant-supervision-frequency").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasText("Custom, 45 min") and hasNoClickAction()).assertExists()
+        rule.onNodeWithText("As it happens (default)").assertIsEnabled()
+        rule.onNodeWithText("Every 10 minutes").assertIsEnabled()
+        rule.onNodeWithText("Every hour").assertIsEnabled()
+        rule.onNodeWithText("Every 30 minutes").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Every 30 minutes").assertExists()
+        rule.onAllNodesWithText("Custom, 45 min").assertCountEquals(0)
+        assertEquals(30, values.getValue("assistant").supervisionIntervalMinutes)
+        // The older digest gave way to the choice, so its minutes are gone too.
+        rule.onNodeWithTag("assistant-digest-batch").assertDoesNotExist()
+
+        rule.onNodeWithTag("assistant-supervision-intensity").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNode(hasText("Custom") and hasNoClickAction()).assertExists()
+        rule.onNodeWithText("Standard (default)").assertIsEnabled()
+        rule.onNodeWithText("Close").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Close").assertExists()
+        // The mode row follows what the hub set with the level.
+        rule.onNodeWithText("All (default)").assertExists()
+        assertEquals(AutoSupervisionMode.All, values.getValue("assistant").autoSupervisionMode)
+        assertEquals(
+            listOf(
+                AssistantConfigUpdate(supervisionFrequency = SupervisionFrequency.Every30),
+                AssistantConfigUpdate(supervisionIntensity = SupervisionIntensity.Close),
+            ),
+            hub.updates.filter { it.supervisionFrequency != null || it.supervisionIntensity != null },
+        )
     }
 
     @Test fun digestSwitchAndMinutesWriteThroughAndOlderHubHidesThem() {

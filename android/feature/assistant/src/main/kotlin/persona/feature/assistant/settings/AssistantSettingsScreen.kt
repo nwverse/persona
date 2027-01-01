@@ -27,6 +27,8 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.StandingMemoryBytes
+import persona.core.contracts.api.SupervisionFrequency
+import persona.core.contracts.api.SupervisionIntensity
 import persona.core.contracts.api.AssistantPagesFeature
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.BackgroundSupervisor
@@ -303,6 +305,8 @@ private fun AssistantSettingsDetails(
             superviseOwn = { scope.launch { controller.setMainSupervisesOwnTasks(it) } },
             orchestrationPolicy = { scope.launch { controller.chooseOrchestrationPolicy(it) } },
             promptSlim = { switch, on -> scope.launch { controller.setPromptSlim(switch, on) } },
+            supervisionFrequency = { scope.launch { controller.setSupervisionFrequency(it) } },
+            supervisionIntensity = { scope.launch { controller.setSupervisionIntensity(it) } },
             autoSupervisionMode = { scope.launch { controller.setAutoSupervisionMode(it) } },
             digestEnabled = { scope.launch { controller.setSupervisionDigestEnabled(it) } },
             digestMinutes = { field, minutes -> scope.launch { controller.setSupervisionDigestMinutes(field, minutes) } },
@@ -526,6 +530,8 @@ private fun SettingsHome(
     superviseOwn: (Boolean) -> Unit = {},
     orchestrationPolicy: (OrchestrationPolicy) -> Unit = {},
     promptSlim: (PromptSlimSwitch, Boolean) -> Unit = { _, _ -> },
+    supervisionFrequency: (SupervisionFrequency) -> Unit = {},
+    supervisionIntensity: (SupervisionIntensity) -> Unit = {},
     autoSupervisionMode: (AutoSupervisionMode) -> Unit = {},
     digestEnabled: (Boolean) -> Unit = {},
     digestMinutes: (SupervisionDigestMinutesField, Int) -> Unit = { _, _ -> },
@@ -739,10 +745,12 @@ private fun SettingsHome(
             }
 
             // #4927 / #5084 / #16475 / #18766: task follow-up (main supervises own tasks, orchestration policy, automatic supervision mode, background supervisor model).
+            // #52161: how often and how closely to follow up, above the supervision mode; an older hub reports neither.
+            val followUpRows = supervisionFollowUpRows(config, ownerReady, supervisionFrequency, supervisionIntensity)
             val supervisionMode = config.effectiveSupervisionMode
             val policy = config.effectiveOrchestrationPolicy
             val showOrchestrationRow = unifiedTier != null || policy != null
-            if (config.mainSupervisesOwnTasks != null || supervisionMode != null || showOrchestrationRow) {
+            if (config.mainSupervisesOwnTasks != null || supervisionMode != null || showOrchestrationRow || followUpRows.isNotEmpty()) {
                 item("supervise") { JSectionHeader(stringResource(R.string.assistant_settings_supervise_header)) }
                 if (unifiedTier != null) {
                     item("orchestration-policy") {
@@ -770,6 +778,7 @@ private fun SettingsHome(
                             leadingIcon = PersonaIcons.todo, enabled = !state.busy)
                     }
                 }
+                superviseRows += followUpRows
                 if (supervisionMode != null) {
                     superviseRows += {
                         AssistantSupervisionModeRow(supervisionMode, config.supervisionModeChoices, ownerReady, autoSupervisionMode)
@@ -811,6 +820,9 @@ private fun SettingsHome(
                 rows("supervise", superviseRows)
                 if (config.mainSupervisesOwnTasks != null) {
                     item("supervise-caption") { Caption(stringResource(R.string.assistant_settings_supervise_caption)) }
+                }
+                if (followUpRows.isNotEmpty()) {
+                    item("supervision-follow-up-caption") { SupervisionFollowUpCaption(config) }
                 }
                 if (supervisionMode != null) {
                     item("supervision-mode-caption") { Caption(stringResource(R.string.assistant_settings_auto_supervision_mode_caption)) }

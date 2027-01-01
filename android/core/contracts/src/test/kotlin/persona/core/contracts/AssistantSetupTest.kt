@@ -30,6 +30,8 @@ import persona.core.contracts.api.OrchestrationPolicy
 import persona.core.contracts.api.ConversationTagFilters
 import persona.core.contracts.api.PermissionTier
 import persona.core.contracts.api.StandingMemoryBytes
+import persona.core.contracts.api.SupervisionFrequency
+import persona.core.contracts.api.SupervisionIntensity
 
 class AssistantSetupTest {
     @Test fun recentTaskChatsIsOptionalAndWritesOnlyItself() {
@@ -168,6 +170,70 @@ class AssistantSetupTest {
         val emptyUpdate = JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject
         assertFalse("auto_supervision_mode" in emptyUpdate)
         assertFalse("auto_supervision_messages" in emptyUpdate)
+    }
+
+    @Test fun supervisionFrequencyDecodesKnownCustomUnknownAbsentAndWritesOnlyItsName() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.supervisionFrequency)
+        assertNull(older.effectiveSupervisionFrequency)
+        assertNull(older.supervisionIntervalMinutes)
+        val blank = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("supervision_frequency", "") })
+        assertNull(blank.effectiveSupervisionFrequency)
+
+        for ((wire, expected) in listOf(
+            "immediate" to SupervisionFrequency.Immediate,
+            "every_10" to SupervisionFrequency.Every10,
+            "every_30" to SupervisionFrequency.Every30,
+            "every_60" to SupervisionFrequency.Every60,
+            "custom" to SupervisionFrequency.Custom,
+            "every_120" to SupervisionFrequency.Unknown("every_120"),
+        )) {
+            val read = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject {
+                put("supervision_frequency", wire)
+                put("supervision_interval_minutes", 45)
+            })
+            assertEquals(expected, read.effectiveSupervisionFrequency)
+            assertEquals(wire, read.supervisionFrequency?.wire)
+            assertEquals(45, read.supervisionIntervalMinutes)
+        }
+        // Custom is what a hub reports, never a choice.
+        assertEquals(listOf("immediate", "every_10", "every_30", "every_60"), SupervisionFrequency.CHOICES.map { it.wire })
+
+        for (choice in SupervisionFrequency.CHOICES) {
+            val update = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(supervisionFrequency = choice)).jsonObject
+            assertEquals(setOf("supervision_frequency"), update.keys)
+            assertEquals(choice.wire, update.getValue("supervision_frequency").jsonPrimitive.content)
+        }
+        assertFalse("supervision_frequency" in JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject)
+    }
+
+    @Test fun supervisionIntensityDecodesKnownCustomUnknownAbsentAndWritesOnlyItsName() {
+        val older = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { })
+        assertNull(older.supervisionIntensity)
+        assertNull(older.effectiveSupervisionIntensity)
+        val blank = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("supervision_intensity", "") })
+        assertNull(blank.effectiveSupervisionIntensity)
+
+        for ((wire, expected) in listOf(
+            "light" to SupervisionIntensity.Light,
+            "standard" to SupervisionIntensity.Standard,
+            "close" to SupervisionIntensity.Close,
+            "custom" to SupervisionIntensity.Custom,
+            "forensic" to SupervisionIntensity.Unknown("forensic"),
+        )) {
+            val read = JsonCodec.decodeFromJsonElement<AssistantConfig>(buildJsonObject { put("supervision_intensity", wire) })
+            assertEquals(expected, read.effectiveSupervisionIntensity)
+            assertEquals(wire, read.supervisionIntensity?.wire)
+        }
+        assertEquals(listOf("light", "standard", "close"), SupervisionIntensity.CHOICES.map { it.wire })
+
+        // The hub refuses a level beside auto_supervision_mode, so the level goes alone.
+        for (choice in SupervisionIntensity.CHOICES) {
+            val update = JsonCodec.encodeToJsonElement(AssistantConfigUpdate(supervisionIntensity = choice)).jsonObject
+            assertEquals(setOf("supervision_intensity"), update.keys)
+            assertEquals(choice.wire, update.getValue("supervision_intensity").jsonPrimitive.content)
+        }
+        assertFalse("supervision_intensity" in JsonCodec.encodeToJsonElement(AssistantConfigUpdate()).jsonObject)
     }
 
     @Test fun supervisionDigestFieldsDecodeOnlyWhenPresentAndWriteSparseUpdates() {

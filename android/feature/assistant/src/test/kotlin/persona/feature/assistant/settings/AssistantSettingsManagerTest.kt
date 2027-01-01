@@ -69,8 +69,23 @@ class AssistantSettingsManagerTest {
                 timezone = update.timezone ?: previous.timezone,
                 recentTaskChats = update.recentTaskChats ?: previous.recentTaskChats,
                 dashboards = update.dashboards ?: previous.dashboards,
-                autoSupervisionMode = update.autoSupervisionMode ?: previous.autoSupervisionMode,
-                supervisionDigestEnabled = update.supervisionDigestEnabled ?: previous.supervisionDigestEnabled,
+                // As the hub (#52161): a frequency also sets the minutes and ends the older digest, a closeness also sets the mode.
+                autoSupervisionMode = when (update.supervisionIntensity) {
+                    null -> update.autoSupervisionMode ?: previous.autoSupervisionMode
+                    SupervisionIntensity.Light -> AutoSupervisionMode.Outcomes
+                    else -> AutoSupervisionMode.All
+                },
+                supervisionFrequency = update.supervisionFrequency ?: previous.supervisionFrequency,
+                supervisionIntervalMinutes = when (update.supervisionFrequency) {
+                    null -> previous.supervisionIntervalMinutes
+                    SupervisionFrequency.Every10 -> 10
+                    SupervisionFrequency.Every30 -> 30
+                    SupervisionFrequency.Every60 -> 60
+                    else -> 0
+                },
+                supervisionIntensity = update.supervisionIntensity ?: previous.supervisionIntensity,
+                supervisionDigestEnabled = if (update.supervisionFrequency != null) previous.supervisionDigestEnabled?.let { false }
+                else update.supervisionDigestEnabled ?: previous.supervisionDigestEnabled,
                 supervisionBatchMinutes = update.supervisionBatchMinutes ?: previous.supervisionBatchMinutes,
                 supervisionTodoIntervalMinutes = update.supervisionTodoIntervalMinutes ?: previous.supervisionTodoIntervalMinutes,
                 supervisionDedupWindowMinutes = update.supervisionDedupWindowMinutes ?: previous.supervisionDedupWindowMinutes,
