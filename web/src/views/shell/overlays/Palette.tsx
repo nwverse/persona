@@ -14,7 +14,7 @@ import { appCommands, commandKeys, contextCommands, filterCommands, palettePages
 import { inboxHits, orderGroups, placeHits, terminalHits, type InboxHit, type MachinePanes, type PlaceHit, type TerminalHit } from "../../../lib/palette-search";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../../../lib/inbox";
 import type { SidebarPrefs } from "../../../lib/sidebar-pages";
-import { useNavPages } from "../navigation/Sidebar";
+import { useNavPages } from "../../SidebarParts";
 import type { UIPlace } from "../../../lib/extension-ui-slots";
 import { toggleExtensionPanel } from "../../../lib/panel";
 import { NavPageIcon } from "../../extensions/NavPageIcon";

@@ -1,4 +1,4 @@
-import { canonicalLauncher, sessionActualLauncher } from "../../lib/assistant-models";
+import { canonicalLauncher, sessionActualLauncher } from "../../lib/model-catalog-scope";
 import { explicitLauncherModel } from "../../lib/compatibility";
 import { activityOf } from "../../lib/format";
 import type { Session } from "../../lib/types";

@@ -7,7 +7,7 @@ import { Suspense, useEffect, useState, type ComponentProps } from "react";
 import { lazyPage } from "../../lib/lazy-page";
 import { canAddComputer, canConfirmComputer, pendingToConfirm } from "../../lib/computer-reads";
 import { NEW_CONVERSATION, usePickedLauncher } from "../../lib/assistant-chat";
-import { canonicalLauncher } from "../../lib/assistant-models";
+import { assistantPickerKey, canonicalLauncher } from "../../lib/model-catalog-scope";
 import { mainConversationMachine } from "../../lib/feed-cache";
 import { requestModelPicker } from "../../lib/model-switch";
 import {
@@ -16,7 +16,6 @@ import {
 } from "../../lib/readiness";
 import { navigate } from "../../lib/router";
 import { getSession, getState, useStore } from "../../lib/store";
-import { assistantPickerKey } from "../chat/ModelPill";
 import type { PendingComputer } from "../machines/AddComputer";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 

@@ -25,9 +25,9 @@ import { Icon } from "../../../ui/icons";
 import { formatChord, jumpHint, useBindings } from "../../../lib/shortcuts";
 import { takeFocusHandoff, toggleSidebarColumn } from "../../../lib/layout";
 import { DOT_CLASS, morePagesLabel, morePagesMenu, pageLabel, type NavPage, pageIconStyle, useActiveKey, useGo, useNavPages } from "../../SidebarParts";
-import { AssistantSwitcher } from "../../AssistantSwitcher";
+import { AssistantSwitcher } from "../../AssistantSwitcherLazy";
 import { NavPageIcon } from "../../extensions/NavPageIcon";
-import { arrangePageList, railPageRuns } from "../../SidebarPageList";
+import { arrangePageList, railPageRuns } from "../../SidebarPageListLazy";
 import { requestDirectWaiting } from "../../../lib/direct-waiting";
 import { needsYouAutoOpen } from "../../../lib/needs-you-auto-open";
 import { mainScopeCounts, sidebarHomes, useMainWaiting } from "../../assistant/use-main-waiting";
@@ -38,7 +38,7 @@ import { useEffectiveSidebarAgentsPlacement } from "../../../lib/sidebar-agents-
 import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "../../sidebar-placements";
 import { countUse, withUse } from "../../../lib/ui-placement-activation";
 import { SIDEBAR_CONTROL } from "../../SidebarAtoms";
-import { NavHistoryArrows } from "./NavHistoryArrows";
+import { NavHistoryArrows } from "./NavHistoryArrowsLazy";
 export { SIDEBAR_CONTROL };
 
 /** The button that folds the sidebar to the rail and opens it again (⌘⌥B by default; the hint follows a rebinding). */

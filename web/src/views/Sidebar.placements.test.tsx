@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { preloadSubtaskBadge } from "./shell/navigation/SubtaskBadgeLazy";
+
+beforeAll(async () => {
+  await preloadSubtaskBadge();
+});
 import type { PublicPlacements } from "../lib/ui-placements-client";
 import {
   uIPlacementEntryVariantID,

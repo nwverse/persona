@@ -153,4 +153,27 @@ describe("first-screen code loaded on demand", () => {
       expect(afterPaint, spec).toContain(spec);
     }
   });
+
+  it("keeps heavy chat, assistant, and sidebar secondary modules off the cold app-first closure", () => {
+    const chatView = read("../views/shell/chat/ChatView.tsx");
+    for (const mod of ["ModelPill", "PermissionPicker", "WorkGroup", "Tasks", "session-models"]) {
+      expect(chatView, `ChatView -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    const composer = read("../views/shell/chat/Composer.tsx");
+    expect(composer).not.toMatch(valueImport("ComposerDictation"));
+
+    const segmentView = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ContextGroup", "Quote", "Messages", "WorkGroup", "MessageActions"]) {
+      expect(segmentView, `SegmentView -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    const sidebar = read("../views/shell/navigation/Sidebar.tsx");
+    for (const mod of ["SidebarTree", "SidebarDirections", "SidebarPageList", "AssistantSwitcher", "SectionAdd", "AgentsAdd", "NavHistoryArrows"]) {
+      expect(sidebar, `Sidebar -> ${mod}`).not.toMatch(valueImport(mod));
+    }
+
+    const sidebarRows = read("../views/shell/navigation/SidebarRows.tsx");
+    expect(sidebarRows).not.toMatch(valueImport("SubtaskBadge"));
+  });
 });

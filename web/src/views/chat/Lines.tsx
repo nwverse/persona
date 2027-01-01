@@ -30,7 +30,7 @@ import { lazyPage } from "../../lib/lazy-page";
 
 import { CompactDivider, turnErrorHelp } from "../after-paint";
 import { OverlayBoundary } from "../LazyOverlay";
-import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
+import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, useRoleActivityBinding } from "./CollaborationHeaderLazy";
 import { summarizeBackgroundRound, supervisionRoundTaskTitle } from "./background-round-summary";
 import { rowLoading } from "../../ui/row-loading";
 
@@ -187,7 +187,7 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
     handle: "supervise", builtInName: t("chat-messages.source_supervision"), engine: last?.engineSwitch?.to ?? props.launcher,
   }, manager);
   const name = activity ? resolvedRole.name : sourceLabel(source);
-  const binding = activity ? roleActivityBinding(resolvedRole.engine, last?.replyModel?.answered) : undefined;
+  const binding = useRoleActivityBinding(activity, resolvedRole.engine, last?.replyModel?.answered);
   const taskTitle = useMemo(() => (activity && !summary ? supervisionRoundTaskTitle(line) : undefined), [activity, summary, line]);
   const title = activity
     ? (summary?.kind === "review"

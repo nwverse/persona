@@ -14,10 +14,18 @@ import {
 } from "../../lib/persona";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent } from "../../lib/store";
-import { MochiFace } from "./MochiFace";
+import { onDemand } from "../../lib/on-demand";
 import { personaAccent, setPersonaAccent } from "../../ui/look";
 import { currentLanguage, t } from "../../i18n";
 import { setLookIcon } from "../../lib/look-icon";
+
+const mochiMod = onDemand(() => import("./MochiFace"));
+export const preloadMochiFace = () => mochiMod.load();
+function LazyMochiFace(props: { size: number; state?: PersonaState; className?: string }) {
+  const mod = mochiMod.useModule(true);
+  if (mod) return <mod.MochiFace {...props} />;
+  return <span aria-hidden className={props.className} style={{ display: "inline-block", width: props.size, height: props.size }} />;
+}
 
 // Use `lazy(() => import(...))` while keeping lazyPage's retry-on-failure and warm-render semantics so UI governance
 // (`web_host_guard`) statically tracks PersonaFaces.tsx from the header reachability graph.
@@ -301,7 +309,7 @@ function useFacePersona(persona?: PersonaInfo | null) {
 export function PersonaAvatar({ size, persona, fallback, className }: { size: number; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
   const face = useFacePersona(persona);
   const current = face.current || (persona === null && !fallback);
-  const standIn = current ? <MochiFace size={size} className={className} /> : <>{fallback}</>;
+  const standIn = current ? <LazyMochiFace size={size} className={className} /> : <>{fallback}</>;
   if (!face.persona) return standIn;
   return (
     <Suspense fallback={standIn}>
@@ -317,7 +325,7 @@ export function PersonaAvatar({ size, persona, fallback, className }: { size: nu
  */
 export function PersonaDot({ size, state, persona, fallback, className }: { size: number; state: PersonaState; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
   const face = useFacePersona(persona);
-  const standIn = face.current ? <MochiFace size={size} state={state} className={className} /> : <>{fallback}</>;
+  const standIn = face.current ? <LazyMochiFace size={size} state={state} className={className} /> : <>{fallback}</>;
   if (!face.persona) return standIn;
   return (
     <Suspense fallback={standIn}>

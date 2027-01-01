@@ -33,7 +33,6 @@ import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share"
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/card-reply";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
-import { InjectedHint, MergedBubble } from "../shell/chat/Messages";
 import type { ReplyModel } from "../../lib/model-change";
 import { CardReplyNote, ContextGroup, EngineSwitchDivider, ForwardBlock, ForwardCards, LoopTick, ModelChangeDivider, PeerMessage, QuoteStack, ReplyModelLabel, SideRequestFrame } from "../after-paint";
 import type { InlineBubbleContent } from "./InlineUserBubble";
@@ -42,7 +41,7 @@ import { AttachedPhotos } from "./LazyPhotos";
 import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
-import { MessageActions } from "../shell/chat/MessageActions";
+import { MessageActions } from "../shell/chat/MessageActionsLazy";
 import { replyTranslationId } from "../../lib/reply-translation-memory";
 import { useChatActions, type ChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
@@ -58,7 +57,7 @@ import { Icon } from "../../ui/icons";
 import { rowLoading } from "../../ui/row-loading";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
-import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
+import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroupLazy";
 import { turnChanges, turnChangesHeight } from "../../lib/turn-changes";
 import { useTurnChangesShown } from "../../lib/turn-changes-read";
 import type { Step } from "../../lib/turns";
@@ -90,6 +89,9 @@ const BotmuxPart = lazy(() => import("./BotmuxMessages"));
 // Out-of-band tool views (UI v12 route maps, etc.): lazy-loaded only when a turn carries Fold.tool_views or tool_result.tool_views
 const ToolViews = lazy(() => import("./ToolViews").then((m) => m.TurnToolViews));
 const InlineUserBubble = reactLazy(() => import("./InlineUserBubble").catch(() => ({ default: ({ render }: { render: () => ReactNode }) => render() })));
+const loadMessages = () => import("../shell/chat/Messages");
+const InjectedHint = lazy(() => loadMessages().then((m) => m.InjectedHint));
+const MergedBubble = lazy(() => loadMessages().then((m) => m.MergedBubble));
 
 /** A folded message: ten lines high, scrolling inside (the chat scrolls on at its top and end). */
 const FOLDED = "max-h-[10lh] overflow-y-auto";
@@ -260,7 +262,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
-        {contexts.length > 0 && <ContextGroup contexts={contexts} />}
+        {contexts.length > 0 && <Suspense fallback={null}><ContextGroup contexts={contexts} /></Suspense>}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
         {full.more}
         {delivery}
@@ -284,7 +286,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {/* the composer's order (#29430): pictures, files, context chips, then forwards, quotes and comments in the bubble */}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
-        {remaining.length > 0 && <ContextGroup contexts={remaining} />}
+        {remaining.length > 0 && <Suspense fallback={null}><ContextGroup contexts={remaining} /></Suspense>}
         {editNode ?? ((displayText || forwards.length > 0) && (
           <MessageActions text={displayText} loadFull={loadFullText} editText={displayTrailer
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
@@ -360,7 +362,7 @@ function BubbleText({ text, quotes, forwards, blocks, fromCard, side, ts, mid, s
       {quotes || forwards.length ? (
         <div className={`flex max-w-full flex-col gap-1.5 rounded-[12px] ${fill} px-4 py-2.5 text-ink ${dimmed ? "opacity-60" : ""}`} title={clock(ts)} data-hit-target>
           {forwards.length > 1 ? <ForwardCards blocks={blocks} count={forwards.length} /> : forwards.map((c, i) => <ForwardBlock key={i} c={c} />)}
-          {quotes && <QuoteStack blocks={quotes} mid={mid} sid={sid} images={images} />}
+          {quotes && <Suspense fallback={null}><QuoteStack blocks={quotes} mid={mid} sid={sid} images={images} /></Suspense>}
           {words}
         </div>
       ) : (
@@ -768,7 +770,7 @@ export const SegmentView = memo(function SegmentView({
       {engineSwitch && <EngineSwitchDivider sw={engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
       {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
           approvalResult || seg.user.injected?.kind === "extension_event" && !seg.user.promotedRelay
-          ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
+          ? <Suspense fallback={null}><InjectedHint msg={seg.user} mid={mid} sid={sid} /></Suspense>
           : seg.user.source ? (
             <Suspense fallback={<div aria-hidden="true" className={seg.user.promotedRelay ? "h-10" : "h-24"} />}>
               <SourceMessage msg={seg.user} mid={mid} sid={sid} roleActivity={collaborationRoles && seg.user.source.kind === "supervision" && !seg.user.compactAutomated ? {
@@ -776,9 +778,9 @@ export const SegmentView = memo(function SegmentView({
               } : undefined} />
             </Suspense>
           )
-          : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.injected ? <Suspense fallback={null}><InjectedHint msg={seg.user} mid={mid} sid={sid} /></Suspense>
           : seg.user.botmux ? <Suspense fallback={rowLoading}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={!turnDone} />} /></Suspense>
-          : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />
+          : seg.user.parts ? <Suspense fallback={rowLoading}><MergedBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} /></Suspense>
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={(live || seg.turnWaiting === true) && !seg.steps.length && !seg.answer} />))}

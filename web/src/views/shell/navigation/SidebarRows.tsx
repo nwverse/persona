@@ -84,7 +84,7 @@ import { BADGE_CLASS, CURRENT_ROW, type GoFn, GroupCount, type RegFn, ROW_TITLE_
 import { InGroupFill, NAV_ROW_CLASS, NavRowInner, SIDEBAR_FOOTER_ROW_BASE } from "../../SidebarAtoms";
 export { InGroupFill };
 import { sidebarRowHover } from "../../SidebarRowHover";
-import { useSubtaskPreview } from "./SubtaskBadge";
+import { useSubtaskPreview } from "./SubtaskBadgeLazy";
 import { requestDirectWaiting, requestRunningTray } from "../../../lib/direct-waiting";
 import { needsYouAutoOpen } from "../../../lib/needs-you-auto-open";
 import type { UIColor } from "../../../lib/extension-ui-v6";

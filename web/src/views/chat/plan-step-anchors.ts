@@ -6,7 +6,7 @@ import { prefersReducedMotion, scrollBehavior } from "../../ui/stream/motion";
 import { openExpanded } from "./expanded";
 import { openToCall } from "./jump";
 import { headOf, workHeadCover } from "./work-head";
-import { workActionRow, workTaskCard, workWorkflowCard } from "./WorkGroup";
+import { workActionRow, workTaskCard, workWorkflowCard } from "./work-detail-loaders";
 
 const loadWorkDetails = () => Promise.allSettled([workActionRow.load(), workWorkflowCard.load(), workTaskCard.load()]);
 

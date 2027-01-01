@@ -4,10 +4,14 @@
 // an open side panel and the page room.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CHAT_MIN, getSidebarWidth, PANEL_GAP, PANEL_MIN, resetSidebarWidth, setSidebarWidth, SIDEBAR_DEFAULT, SIDEBAR_WIDTH_KEY } from "../lib/layout";
 import { closePanel, openPanel } from "../lib/panel";
-import { SIDEBAR_VAR, SidebarResize } from "./SidebarResize";
+import { preloadSidebarResizeHandle, SIDEBAR_VAR, SidebarResize } from "./SidebarResize";
+
+beforeAll(async () => {
+  await preloadSidebarResizeHandle();
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

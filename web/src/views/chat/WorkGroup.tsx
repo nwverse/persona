@@ -19,6 +19,8 @@ import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
 import { useStore } from "../../lib/store";
 import { onDemand } from "../../lib/on-demand";
+import { preloadWorkDetails, workActionRow, workNoticeRow, workTaskCard, workWorkflowCard } from "./work-detail-loaders";
+export { preloadWorkDetails, workActionRow, workTaskCard, workWorkflowCard };
 import { assignAwaitingSteps, candidatesFromToolSteps, NO_AWAITING, reuseAwaiting } from "../../lib/approval-wait";
 import { AwaitingMapContext } from "../../lib/awaiting-context";
 import type { LatestPlan } from "./latest-plan";
@@ -34,14 +36,6 @@ import { t } from "../../i18n";
 
 // Tool rows, workflow call cards and their grouped task shell stay behind the collapsed summary (super rule 2) and
 // preload on pointer/focus intent over the summary header so opening stays immediate without suspending the chat.
-export const workActionRow = onDemand(() => import("./ActionRow"));
-export const workWorkflowCard = onDemand(() => import("./WorkflowCard"));
-export const workTaskCard = onDemand(() => import("./TaskCard"));
-const workNoticeRow = onDemand(() => import("./Steps"));
-
-/** Preloads the opened-summary row and task card chunks (used by tests that assert synchronously after expand). */
-export const preloadWorkDetails = () => Promise.all([workActionRow.load(), workWorkflowCard.load(), workTaskCard.load(), workNoticeRow.load()]);
-
 function ActionRow(props: ComponentProps<typeof import("./ActionRow").ActionRow>) {
   const mod = workActionRow.useModule(true);
   return mod ? <mod.ActionRow {...props} /> : null;

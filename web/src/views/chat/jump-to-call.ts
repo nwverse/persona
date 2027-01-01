@@ -3,7 +3,7 @@ import type { Item } from "../../lib/types";
 import { openFoldRange } from "./expanded";
 import { openToCall } from "./jump";
 import { escapeAttr, highlightLanded } from "./plan-step-anchors";
-import { workActionRow, workTaskCard, workWorkflowCard } from "./WorkGroup";
+import { workActionRow, workTaskCard, workWorkflowCard } from "./work-detail-loaders";
 
 const loadWorkDetails = () => Promise.allSettled([workActionRow.load(), workWorkflowCard.load(), workTaskCard.load()]);
 

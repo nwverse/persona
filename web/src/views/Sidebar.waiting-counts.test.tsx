@@ -35,6 +35,12 @@ import { Sidebar } from "./shell/navigation/Sidebar";
 import { SidebarRail } from "./shell/navigation/SidebarRail";
 import { AssistantActionBar } from "./assistant/Tasks";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
+import { preloadSubtaskBadge } from "./shell/navigation/SubtaskBadgeLazy";
+import { preloadSidebarDirections } from "./SidebarDirectionsLazy";
+
+beforeAll(async () => {
+  await Promise.all([preloadSubtaskBadge(), preloadSidebarDirections()]);
+});
 import { startConversationWaitObserver } from "./use-conversation-subtask-status";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

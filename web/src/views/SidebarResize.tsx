@@ -3,13 +3,16 @@
 // The width reaches the column as a CSS variable this sets on it, so a drag moves only the column and the page beside
 // it: the shell, the sidebar's rows and the page are not rendered again on each pointer move.
 import { useEffect, useLayoutEffect, useState } from "react";
-import { CHAT_MIN, PANEL_GAP, PANEL_MIN, resetSidebarWidth, setSidebarWidth, SIDEBAR_MIN, sidebarWidth, useSidebarWidth } from "../lib/layout";
+import { CHAT_MIN, PANEL_GAP, PANEL_MIN, sidebarWidth, useSidebarWidth } from "../lib/layout";
+import { onDemand } from "../lib/on-demand";
 import { usePanel } from "../lib/panel";
-import { t } from "../i18n";
-import { ResizeHandle } from "../ui/ResizeHandle";
 
 /** The column's width, read by its `lg:w-[var(--sidebar-w,284px)]` (App.tsx). */
 export const SIDEBAR_VAR = "--sidebar-w";
+
+const handleMod = onDemand(() => import("./SidebarResizeHandle"));
+/** Preloads the resize handle chunk (used in tests and after-paint warmups). */
+export const preloadSidebarResizeHandle = () => handleMod.load();
 
 /**
  * `column` is the id of the sidebar's column (its handle's aria-controls too). Looked up by id, not by the column's ref:
@@ -28,25 +31,11 @@ export function SidebarResize({ column }: { column: string }) {
   // Reserve the outer right inset (PANEL_GAP), plus the inter-card gap and minimum width when a side panel is open.
   const room = windowWidth - CHAT_MIN - PANEL_GAP - (panel ? PANEL_MIN + PANEL_GAP : 0);
   const shown = sidebarWidth(want, room);
-  const draw = (w: number) => document.getElementById(column)?.style.setProperty(SIDEBAR_VAR, `${w}px`);
   // before paint, so the column never shows another width first; only when it changes, so another render in the middle
   // of a drag (a panel opening) leaves the dragged width alone
   useLayoutEffect(() => {
     document.getElementById(column)?.style.setProperty(SIDEBAR_VAR, `${shown}px`);
   }, [column, shown]);
-  return (
-    <ResizeHandle
-      edge="right"
-      value={shown}
-      min={SIDEBAR_MIN}
-      max={sidebarWidth(Infinity, room)}
-      onResize={draw}
-      onCommit={setSidebarWidth}
-      onReset={resetSidebarWidth}
-      label={t("sidebar.resize_label")}
-      title={t("sidebar.resize_title")}
-      controls={column}
-      className="hidden lg:flex"
-    />
-  );
+  const mod = handleMod.useModule(true);
+  return mod ? <mod.SidebarResizeHandle column={column} shown={shown} room={room} /> : null;
 }

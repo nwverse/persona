@@ -218,11 +218,11 @@ import { CONVERSATION_QUESTION_OUTLINE, projectConversationChrome } from "../../
 import { ComposerBottomActionSlot, ComposerLayout, ComposerStatus } from "./composer-layout/host";
 import { resolveComposerLayout } from "../../chat/composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "../../chat/header";
-import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "../../chat/ModelPill";
-import { mainDefault, modelList, replyAliases, sessionModelHost, subscribeModelLists, switchRefused } from "../../../lib/session-models";
+import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "../../chat/ModelPillLazy";
+import { readLoadedMainDefault, readLoadedModelList, readLoadedReplyAliases, sessionModelHost, subscribeLoadedModelLists, switchRefused } from "../../../lib/model-catalog-scope";
 import { NARROW, PHONE, SHORT, useFinePointer, useMedia } from "../../../lib/viewport";
 import { Answer, UserBubble } from "../../chat/SegmentView";
-import { SessionAwaitingProvider } from "../../chat/WorkGroup";
+import { SessionAwaitingProvider } from "../../chat/WorkGroupLazy";
 import { LatestMessageTime } from "../../chat/latest-message-time";
 import { scrollsAFold } from "../../chat/fold-scroll";
 import type { CommentMarks as CommentMarksComponent } from "../../chat/CommentMarks";
@@ -259,7 +259,7 @@ import { dayRowKey, withDayDividers } from "../../chat/day-dividers";
 import type { AutoFreshSection } from "../../chat/AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "../../chat/mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, useTitleEditor } from "../../chat/SessionDialogs";
-import { PermissionPicker, usePlanMode } from "../../chat/PermissionPicker";
+import { PermissionPicker, usePlanMode } from "../../chat/PermissionPickerLazy";
 import { sessionLauncher, stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial as launchAgentSpatial } from "../../AgentMenus";
@@ -331,7 +331,8 @@ import { CardReplyPlaces, cardReplyPlaces } from "../../../lib/card-reply-place"
 import { sessionMarkName } from "../../../ui/AgentMark";
 import { avatarParts, CodingAgentAvatar } from "../../../ui/CodingAgentAvatar";
 import { sessionAgentName } from "../../../lib/agent-kind";
-import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../../assistant/Tasks";
+import { DayLine } from "../../chat/DayLine";
+import { AssistantActionBar, FeedLineView, QuickResultCard, RouteChip } from "../../assistant/TasksLazy";
 import type { DecisionScroll } from "../../assistant/decision-scroll";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../../lib/decision-pager";
@@ -4201,10 +4202,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
   // Reuse the pill's catalog without starting a read or following a pending switch. An embedded or direction-leader
   // assistant chat shows the assistant pill without the `assistant` prop, so follow the same classification.
-  const replyCatalog = useSyncExternalStore(subscribeModelLists, () => session && askedModel
-    ? modelList(isAssistantChat ? displayMachineId : mid, sessionLauncher(session), isAssistantChat ? "assistant" : undefined, sessionModelHost(session)).list
+  const replyCatalog = useSyncExternalStore(subscribeLoadedModelLists, () => session && askedModel
+    ? readLoadedModelList(isAssistantChat ? displayMachineId : mid, sessionLauncher(session), isAssistantChat ? "assistant" : undefined, sessionModelHost(session))
     : undefined, () => undefined);
-  const askedAliases = useMemo(() => replyAliases(replyCatalog?.models, askedModel), [askedModel, replyCatalog]);
+  const askedAliases = useMemo(() => readLoadedReplyAliases(replyCatalog?.models, askedModel), [askedModel, replyCatalog]);
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const reportedModels = liveModelState ? session?.reported_models : undefined;
@@ -6026,7 +6027,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // suggested reply, so the card stays the one place to answer it (#23226).
   const cardWaits = docked.length > 0 || taskDecisions.length > 0 || Boolean(decisionTodo && !decisionDeferred);
   const waitsForBackground = heldBackground.length > 0 || (state === "working" && commandQueueHeld);
-  const mainSetup = useSyncExternalStore(subscribeModelLists, () => isMain ? mainDefault(displayMachineId) : undefined, () => undefined);
+  const mainSetup = useSyncExternalStore(subscribeLoadedModelLists, () => isMain ? readLoadedMainDefault(displayMachineId) : undefined, () => undefined);
   const claudeVersion = useStore((s) => isAssistantMode && session?.agent === "claude"
     ? s.machines.find((m) => m.id === displayMachineId)?.claude_version : undefined);
   const activeManager = mainCache?.manager || session?.manager || shownManager;

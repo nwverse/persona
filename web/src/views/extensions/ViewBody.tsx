@@ -29,8 +29,9 @@ import { SegmentedTrack } from "../../ui/Segmented";
 import { colorOf, hue, hueTint } from "../../lib/extension-ui-v6";
 import { Badge, Carousel, DateInput, glyphOf, Grid, ImageItem, MultiChoice, MultilineInput, SliderLine, Sparkline, TrailingControl, useImage, useRowMenu, type V6Handlers } from "./ViewBody6";
 import { PINNED_BREAK, pinnedBadgeInk, usePinnedCardLook } from "./pinned-look";
-import { ViewTable } from "./ViewTable";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
+
+const ViewTable = lazyPage(() => import("./ViewTable").then((m) => m.ViewTable));
 
 const ViewBody14Item = lazyPage<{
   item: UIItem;
@@ -528,7 +529,7 @@ function NativeItem({ item: it, compact, unified, values, setValue, busy, onPres
     case "markdown":
       return <ViewMarkdown text={it.text ?? ""} compact={compact} />;
     case "table":
-      return <ViewTable item={it} compact={compact} readOnly={readOnly || exportMode} />;
+      return <CodeItem><ViewTable item={it} compact={compact} readOnly={readOnly || exportMode} /></CodeItem>;
     case "empty":
       return <Empty item={it} compact={compact} busy={busy} onPress={onPress} />;
     case "loading":

@@ -64,10 +64,17 @@ export const STARTUP_AFTER_PAINT: readonly string[] = [
   "app-after-render.ts",
   "lib/feed-cache-idb.ts",
   "ui/toast-lift.tsx",
+  "views/AssistantSwitcher.tsx",
+  "views/SectionAdd.tsx",
+  "views/SidebarDirections.tsx",
+  "views/SidebarPageList.tsx",
+  "views/SidebarResizeHandle.tsx",
   "views/SidebarSpaces.tsx",
   "views/SidebarTagGroups.tsx",
+  "views/SidebarTree.tsx",
   "views/UsageBars.tsx",
   "views/agents/AgentIntroducedUnreadControl.tsx",
+  "views/agents/AgentsAdd.tsx",
   "views/agents/ClearSeenButton.tsx",
   "views/agents/HerdrNotices.tsx",
   "views/agents/PinnedQuickChip.tsx",
@@ -75,11 +82,19 @@ export const STARTUP_AFTER_PAINT: readonly string[] = [
   "views/assistant/AssistantLoadFailed.tsx",
   "views/assistant/MainChatAgentNotice.tsx",
   "views/assistant/MainRuntimeBadge.tsx",
+  "views/assistant/MochiFace.tsx",
+  "views/assistant/Tasks.tsx",
   "views/assistant/urgent-calls.ts",
   "views/chat/ChatEmptyState.tsx",
   "views/chat/ChatNavRail.tsx",
   "views/chat/CommentMarks.tsx",
+  "views/chat/ComposerDictation.tsx",
   "views/chat/ConversationTopicsBar.tsx",
+  "views/chat/ModelPill.tsx",
+  "views/chat/PermissionPicker.tsx",
+  "views/chat/WorkGroup.tsx",
+  "views/shell/chat/MessageActions.tsx",
+  "views/shell/navigation/NavHistoryArrows.tsx",
   "views/shell/navigation/PhoneTabBar.tsx",
 ];
 
@@ -971,7 +986,19 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // clean Linux Node v22.16.0 build measures en 488,880 B, ja 490,621 B, zh-Hans 489,509 B. Move the ceiling to
 // measured ja plus the standard 10 B room: 488,938 -> 490,631 (+1,693). Accounting only; the counting rule is
 // unchanged.
-export const FIRST_SCREEN_BUDGET = 490_631;
+// 2027-01-01 Web first-screen structural slimming: move non-first-paint chat, assistant, and sidebar subtrees behind
+// thin on-demand lazy wrappers (Tasks, ModelPill, PermissionPicker, WorkGroup, MessageActions, ComposerDictation,
+// CollaborationHeader, MochiFace, SidebarTree, SidebarDirections, SidebarPageList, AssistantSwitcher, SectionAdd,
+// NavHistoryArrows, AgentsAdd, SubtaskBadge, SidebarResizeHandle), decouple first-screen passive model readers via
+// lib/model-catalog-scope.ts and WorkGroup detail loaders via work-detail-loaders.ts, extract useAssistantTurnFix to
+// lib/assistant-turn-fix.ts, lazy-load ViewTable inside ViewBody to preserve IDLE_TIER_BUDGET headroom, drop 63 newly
+// surplus startup-namespaces.json entries, and register startup-mounted lazy roots in STARTUP_AFTER_PAINT so the
+// offline `/` shell remains intact.
+// Paired clean Linux Node v22.16.0 production builds at main 0be156dbb6 measure:
+//   - main:   en 488,435 B, ja 489,601 B, zh-Hans 488,503 B
+//   - branch: en 454,301 B, ja 455,416 B, zh-Hans 454,353 B (-34,185 B ja)
+// Tighten FIRST_SCREEN_BUDGET to 458,500 B (490,631 -> 458,500, -32,131 B), leaving 3,084 B of headroom (above FIRST_SCREEN_LOW_ROOM).
+export const FIRST_SCREEN_BUDGET = 458_500;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
