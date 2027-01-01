@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Plugin } from "vite";
@@ -49,7 +49,10 @@ export class ModuleFiles {
     const path = join(this.dir, String(this.count++));
     const done = this.last.then(async () => {
       await writeFile(path, code);
-      await readFile(path); // a new file's first read can wait as well: not in a worker (test-first-reads.ts)
+      // A read is a write too while the access time is no later than the change (test-first-reads.ts). Reading the file
+      // here would not do: both times can fall in one tick of the clock.
+      const now = Date.now() / 1000;
+      await utimes(path, now + 60, now);
       module.path = path;
     });
     this.last = done.catch(() => {});

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
@@ -38,6 +38,8 @@ it("names a module's file only once the file holds it", async () => {
   const { r } = files.answer(first) as { r: { cached: boolean; tmp: string; id: string; code?: string } };
   expect(r).toMatchObject({ cached: true, id: "/src/a.ts" });
   expect(r).not.toHaveProperty("code");
+  const { atimeMs, mtimeMs, ctimeMs } = statSync(r.tmp);
+  expect(atimeMs).toBeGreaterThan(Math.max(mtimeMs, ctimeMs)); // so that no worker's read has to write
   expect(readFileSync(r.tmp, "utf8")).toBe("one");
   // edited in watch mode: never the old file
   const edited = reply("two");
