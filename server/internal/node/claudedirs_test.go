@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -399,7 +400,7 @@ func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	cur := filepath.Join(projects, "-src-other", id+".jsonl")
 	_ = os.MkdirAll(filepath.Dir(cur), 0o700)
 	_ = os.WriteFile(old, []byte(lines("1", "before")), 0o600)
-	n.rememberTranscript(hookInput{SessionID: id, TranscriptPath: old})
+	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
 	f, err := n.file(id)
 	if err != nil {
 		t.Fatal(err)

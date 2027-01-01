@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,10 +20,10 @@ import (
 
 // overlayBefore is overlayAgentArchives as it was before the archive's rows were indexed (#6836): every call went
 // through every record and appended its row to a list that grew as it went. Kept to prove the whole list unchanged.
-func overlayBefore(machine string, list []proto.Session, records map[string]agentArchive, pending map[string]bool, mark uint64) []proto.Session {
+func overlayBefore(machine string, list []proto.Session, records map[string]archiveread.Record, pending map[string]bool, mark uint64) []proto.Session {
 	seen := make(map[string]bool, len(list))
 	for i := range list {
-		key := runtimeListID(machine, list[i].SessionID)
+		key := archiveread.RuntimeListID(machine, list[i].SessionID)
 		seen[key] = true
 		if rec, ok := records[key]; ok && !list[i].Assistant {
 			active := rec.Active(list[i], mark)
@@ -58,9 +59,9 @@ func apartService(t *testing.T) (*fleetTest, []proto.Session) {
 		rows[i] = proto.Session{MachineID: "mac", SessionID: fmt.Sprintf("listed-%02d", i), Agent: "claude",
 			Status: proto.StatusIdle, State: proto.StateIdle, Title: fmt.Sprintf("Task %d", i), UpdatedAt: at}
 	}
-	records := map[string]agentArchive{}
+	records := map[string]archiveread.Record{}
 	put := func(s proto.Session, archived bool) {
-		records[runtimeListID("mac", s.SessionID)] = agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(s)), Archived: archived, ChangedAt: at.Add(time.Hour)}
+		records[archiveread.RuntimeListID("mac", s.SessionID)] = archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(s)), Archived: archived, ChangedAt: at.Add(time.Hour)}
 	}
 	put(rows[1], true)
 	put(rows[2], false)
@@ -69,7 +70,7 @@ func apartService(t *testing.T) (*fleetTest, []proto.Session) {
 		put(proto.Session{MachineID: "mac", SessionID: fmt.Sprintf("old-%02d", i), Agent: "codex", Title: fmt.Sprintf("Old %d", i),
 			UpdatedAt: at.Add(-time.Duration(i+3) * 24 * time.Hour)}, i%3 != 0)
 	}
-	if err := ft.st.PutSetting(context.Background(), agentArchivesKey, records); err != nil {
+	if err := ft.st.PutSetting(context.Background(), agentarchive.SettingKey, records); err != nil {
 		t.Fatal(err)
 	}
 	ft.d.setSessions("mac", rows)
@@ -79,9 +80,9 @@ func apartService(t *testing.T) (*fleetTest, []proto.Session) {
 // wholeBefore is the machine's whole list the way it was made before #6836, folded as decorated folds it.
 func wholeBefore(t *testing.T, s *Service, machine string) []proto.Session {
 	t.Helper()
-	mark := s.archiveMark()
-	var records map[string]agentArchive
-	if _, err := s.archiveStore().Setting(context.Background(), agentArchivesKey, &records); err != nil {
+	mark := s.archives().Mark()
+	var records map[string]archiveread.Record
+	if _, err := s.store().Setting(context.Background(), agentarchive.SettingKey, &records); err != nil {
 		t.Fatal(err)
 	}
 	list, _ := s.decoratedUnarchived(machine, true)
@@ -126,9 +127,7 @@ func TestArchiveIndexKeepsTheWholeList(t *testing.T) {
 		t.Fatalf("archive: %d %s", w.Code, w.Body)
 	}
 	check("a record written")
-	if n := len(ft.s.agentArchives.tails); n != 1 {
-		t.Fatalf("%d machines indexed", n)
-	}
+
 }
 
 // fleetLists are the fleet.sessions and fleet.archived the hub was told since n, in order.

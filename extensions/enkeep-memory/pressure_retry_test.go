@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 type switchPressure struct{ high atomic.Bool }
@@ -242,5 +243,58 @@ func TestSuspensionCoolOffDoublesUpToItsBound(t *testing.T) {
 	}
 	if len(a.tried) != 1 || a.tried[0] != "backfill@2026-12-01" {
 		t.Fatalf("tried = %v", a.tried)
+	}
+}
+
+func TestTickResumesSuspendedDailyUnderBackgroundOnlyL2(t *testing.T) {
+	a, _ := toolApp(t)
+	now := time.Date(2026, 12, 7, 13, 30, 0, 0, time.UTC)
+	a.c.Now = func() time.Time { return now }
+	a.c.Cfg.DailyAt, a.c.Cfg.WeeklyAt, a.c.Cfg.FastMinutes, a.c.Cfg.BackfillDays, a.c.Cfg.RerunRange = "03:30", "", 0, 0, ""
+	a.hubLoc = time.UTC
+
+	var mu sync.Mutex
+	cur := ext.Pressure{Tier: ext.PressureL2, Reasons: []string{"io_psi", "mem_soft_limit"}, RetryAfterMS: 5000}
+	clientNow := now
+	cli := pressure.NewClient(func(context.Context) (ext.Pressure, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, nil
+	}, nil)
+	cli.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clientNow
+	}
+	a.c.Pressure = cli
+
+	const day = "2026-12-06"
+	a.mu.Lock()
+	a.suspended = map[string]suspendedPass{
+		day: {wait: suspendCoolOff, next: now.Add(-time.Second), owed: true},
+	}
+	a.mu.Unlock()
+
+	var starts []string
+	a.startPassForTest = func(_ context.Context, kind, period string) bool {
+		starts = append(starts, kind+" "+period)
+		return true
+	}
+
+	// Stop reason present: stays held even after cool-off.
+	a.tick(t.Context())
+	if len(starts) != 0 {
+		t.Fatalf("started while stop reason held L2: %v", starts)
+	}
+
+	// Background-only L2 (with L1-only fg_active): downgraded to L1, so the suspended day resumes.
+	mu.Lock()
+	cur = ext.Pressure{Tier: ext.PressureL2, Reasons: []string{"io_psi", "fg_active", "load"}, RetryAfterMS: 5000}
+	clientNow = clientNow.Add(2 * pressure.DefaultTTL)
+	mu.Unlock()
+
+	a.tick(t.Context())
+	if len(starts) != 1 || starts[0] != "daily "+day {
+		t.Fatalf("starts under background-only L2 = %v, want [daily %s]", starts, day)
 	}
 }

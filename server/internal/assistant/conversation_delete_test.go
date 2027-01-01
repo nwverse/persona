@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -174,11 +176,11 @@ func TestSecretStoreVerifySessionLedgers(t *testing.T) {
 		ft.s.deletedConversations.mu.Unlock()
 	}
 	tomb := deletedConversation{Machine: "mac", ID: deleted.SessionID, At: time.Now().UTC()}
-	if err := ft.st.PutSetting(t.Context(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", deleted.SessionID): tomb}); err != nil {
+	if err := ft.st.PutSetting(t.Context(), deletedConversationsKey, map[string]deletedConversation{archiveread.RuntimeListID("mac", deleted.SessionID): tomb}); err != nil {
 		t.Fatal(err)
 	}
 	resetLedger()
-	if err := ft.s.noteAgentArchive(t.Context(), archived, true); err != nil {
+	if err := ft.s.archives().Record(t.Context(), archived, true); err != nil {
 		t.Fatal(err)
 	}
 	if row, found, absent, err := h(t.Context(), "mac", live.SessionID, false); !found || absent || err != nil || row.SessionID != live.SessionID {
@@ -191,15 +193,13 @@ func TestSecretStoreVerifySessionLedgers(t *testing.T) {
 			}
 		}
 	}
-	if err := ft.s.agentArchives.lock(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	ft.s.agentArchives.loaded = false // the next read goes to the store
-	ft.s.agentArchives.unlock()
-	ft.st.FailKey(agentArchivesKey, errors.New("synthetic archive read failure"))
-	resetLedger()
+	cold := newFleetTest(t)
+	cold.s.setStore(func() Store { return ft.st })
+	cold.d.setSessions("mac", []proto.Session{live, deleted, archived})
+	h = cold.s.verifySecretSession
+	ft.st.FailKey(agentarchive.SettingKey, errors.New("synthetic archive read failure"))
 	ft.st.FailKey(deletedConversationsKey, errors.New("synthetic read failure"))
-	for _, key := range []string{deletedConversationsKey, agentArchivesKey} {
+	for _, key := range []string{deletedConversationsKey, agentarchive.SettingKey} {
 		for _, assume := range []bool{false, true} {
 			if _, found, _, err := h(t.Context(), "mac", live.SessionID, assume); found || err == nil {
 				t.Fatalf("unreadable %s (assumePresent=%v): found=%v err=%v, want an error", key, assume, found, err)
@@ -515,7 +515,7 @@ func BenchmarkDeletionRowsDurable(b *testing.B) {
 			m = "other"
 		}
 		sid := fmt.Sprintf("deleted-%03d", i)
-		ledger[runtimeListID(m, sid)] = deletedConversation{
+		ledger[archiveread.RuntimeListID(m, sid)] = deletedConversation{
 			Hidden:  i == 0,
 			Machine: m,
 			ID:      sid,

@@ -18,7 +18,7 @@ func legacyBuiltinMethod(name string) (id, method string) {
 		"computer.clipboard", "computer.cursor", "computer.nolock", "computer.lock":
 		return "cua", strings.TrimPrefix(name, "computer.")
 	case "browser.status", "browser.install", "browser.open", "browser.cancel", "browser.call",
-		"browser.download_info", "browser.download_chunk", "browser.cookies.list", "browser.cookies.import", "browser.cookies.clear", "browser.cookies.export":
+		"browser.download_info", "browser.download_chunk", "browser.cookies.list", "browser.cookies.import", "browser.cookies.clear", "browser.cookies.export", "browser.storage_state.import":
 		return "ego", strings.TrimPrefix(name, "browser.")
 	case "connector.list", "connector.chats", "connector.older", "connector.changes", "connector.search":
 		return imessagewire.ID, name

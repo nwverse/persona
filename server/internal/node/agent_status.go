@@ -120,7 +120,7 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	text, err := n.dialogScreen(rctx, pane)
+	text, err := n.DialogScreen(rctx, pane)
 	if err != nil {
 		return false
 	}
@@ -138,13 +138,13 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 	if !claude.AdvancedPastBlock(m.turnOpen, m.turnClosed, m.turnActivityAt, m.lastTextAt, blockedSince, now) {
 		return false
 	}
-	if n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
+	if n.flow.Asks().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
 		return false
 	}
 	if a.PaneID != "" && n.hosts != nil {
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		text, err := n.dialogScreen(rctx, a.PaneID)
+		text, err := n.DialogScreen(rctx, a.PaneID)
 		if err != nil || screen.ParseDialog(text) != nil || screen.Choosing(text) || n.claudeDialogOn(id, a, true) != "" {
 			return false
 		}
@@ -205,9 +205,9 @@ func (c claudeCLI) status(id string, a host.Agent, now time.Time, pass *listRoun
 	if hasFile && m.claudeTurn && !m.turnClosed && n.atRestOpen(id, a, m) {
 		return a.AgentStatus
 	}
-	if t, ok := n.hooks.Get(id); ok {
+	if t, ok := n.flow.Turns().Get(id); ok {
 		if t.Gone(processAlive) {
-			n.hooks.Forget(id) // a dead process' turn is over, and a reused pid is not it
+			n.flow.Turns().Forget(id) // a dead process' turn is over, and a reused pid is not it
 		} else {
 			switch t.Judge(spinner, claude.WaitingTitle(a.RawTitle), hasFile, mod, m.claudeTurn, m.turnClosed, now) {
 			case hooks.Working:

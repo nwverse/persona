@@ -92,8 +92,8 @@ func (n *Node) useBotmux(on, fallback bool) {
 	}
 	// Its sessions go now, not when the hosts next answer: a refresh nobody answers (herdr not running) keeps the
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
-	resolved := n.resolveCodexRows(nil)
-	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
+	resolved := n.reports().ResolveCodexRows(nil)
+	n.panes.RemoveBotmux(n.reports().SweepingGrants(resolved))
 	n.inventory.BumpGeneration(&n.outsideListGen)
 }
 

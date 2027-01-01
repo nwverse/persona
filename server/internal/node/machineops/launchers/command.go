@@ -22,7 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -150,7 +150,7 @@ func (c Command) Exec(wrap Sandbox, exe string, argv, env []string) (string, []s
 // through. When the hook wraps the command, Persona's built-in agent sandbox is skipped to avoid nested sandboxing.
 func (c Command) ExecWithHook(ctx context.Context, launcher string, wrap Sandbox, exe string, argv, env []string) (string, []string, []string, sandbox.AgentStatus, error) {
 	if launchhook.Configured(env) {
-		if err := readonlyreport.LaunchHookGuard(env); err != nil {
+		if err := secgate.LaunchHookGuard(env); err != nil {
 			return "", nil, nil, sandbox.AgentStatus{}, err
 		}
 		guarded, err := c.family.beforeHook(ctx, exe, argv, env)

@@ -119,7 +119,7 @@ the same functions. Changes to the rule are made with #22324, not here.
 ### 5.3 The node's private report
 
 A new node-to-manager report, sent only to the manager and never in the session events the apps receive (today
-`node/hooks.go` `promptSource` sends no text for exactly that reason):
+`node/hooks/hook.go` `HookPromptSource` sends no text for exactly that reason):
 
 - computer, session id, runtime, herdr workspace and tab title, directory, session title;
 - time, text, the transcript item id;

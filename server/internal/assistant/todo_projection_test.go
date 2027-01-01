@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -362,12 +363,12 @@ func TestProjectionReadsOnlyTheLinkedRunsOnTheFleet(t *testing.T) {
 	s := New(Options{Hub: newFakeHub(), Devices: d, Store: func() Store { return st }, Logf: func(string, ...any) {}})
 	ctx := context.Background()
 	gone := time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC)
-	archive := map[string]agentArchive{}
+	archive := map[string]archiveread.Record{}
 	for _, sid := range []string{"gone", "old1", "old2"} {
-		archive[runtimeListID("box", sid)] = agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(proto.Session{MachineID: "box", SessionID: sid,
+		archive[archiveread.RuntimeListID("box", sid)] = archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(proto.Session{MachineID: "box", SessionID: sid,
 			Title: "Ferry booking", UpdatedAt: gone})), Archived: true, ChangedAt: gone}
 	}
-	if err := st.PutSetting(ctx, agentArchivesKey, archive); err != nil {
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, archive); err != nil {
 		t.Fatal(err)
 	}
 	began := time.Now().UTC().Add(-time.Minute)

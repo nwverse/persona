@@ -2856,24 +2856,23 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   devices). The root's switch tests run it through a whole `Service` and reach the queue through `hooks.go`; both
   tools' moves and refusals, the plans, the batch, and the queue's runs, drops, retries and load are the component's
   own tests, on a fake `Host`.
-- **The native archive** is `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`): an archive or
-  restore the user makes in Persona is asked of the tool that owns the session too (`session.archive` /
-  `session.unarchive` on its node), what the tool answered is kept per session under the `sessions.archived.native`
-  setting, a pending one is tried again with a backoff when its computer's session list comes in, a refusal is asked
-  again when the node lists new evidence about the session, and a restore Persona makes by itself on new activity is
-  followed, unless the archive was Persona's alone. `agent_archive_native.go`'s body moved with the codemod
-  (`server/scripts/assistant_extract/nativearchive.map` has the replay command and the hand edits). Its state is the
-  `Service`'s `agentNative` field, whose type `agentNativeBook` is an alias of the component's `Book`, so the `Service`
-  gains no field: the root makes the component at each use on that field through `s.nativeArchives()`. The root keeps
-  `agent_archive_native.go` for its side: the alias, the node's methods and the states under their old names, the
-  accessor, the `Host` adapter, and one-line forwarders that keep `agent_archives.go`, `agent_archive_close.go`,
-  `agent_archive_idle.go`, `agent_archive_tools.go` and `service.go` unchanged. Its `Host` names the store, the log,
-  the node call, the node's own listing of a session (the root reads the physical devices), the read receipt, and
-  Persona's own archive records, which the adapter hands over as one loaded snapshot per session list, so no root
-  type is in the `Host`. The root's native archive tests run it through a whole `Service` and reach the records' key,
-  the records' read after a restart, a book read with one pending archive and one call of the worker through
-  `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
-  answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
+- **Agent archives and terminal shutdown** live in `assistant/agent/archive`. The manager wires one owner for
+  each service. It owns the archive records, pending restores, tail index, write generations, native worker and
+  idle audit. Fleet and task readers use `Published`. A list keeps an opaque version for comparison and a read-only
+  partition for deferred rows. The ledger gate precedes the publication lock. Readers of a published list can
+  finish while a storage write is pending.
+  A guarded idle close takes a session reservation, checks the session and archive generation, then asks the task
+  side to check open links and responsibility and reserve the close under its write lock. The task side releases
+  that lock before returning. The owner rechecks the computer, session activity, interactions and archive generation
+  before calling the node. Only the writer of the current provisional generation can roll it back. Task writers
+  wait on the fence outside their write lock. Automatic archival also respects pinned and snoozed conversations.
+- **The native archive** lives in `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`). The archive
+  owner creates the worker and its book together. The worker asks the tool that owns the session to archive or
+  restore it (`session.archive` or `session.unarchive`) and saves the result under `sessions.archived.native`.
+  A new computer list retries pending requests with backoff. A refusal waits for new evidence about the session.
+  Automatic restores follow new activity unless the original archive applied only to Persona. The worker reads
+  a single published snapshot per list via the owner's adapter. The manager tests exercise the complete wiring,
+  while the archive and native worker packages test stale replies and competing requests.
 - **The extension memory read** is `assistant/memoryread` (#7891, `docs/extensions/extensions.md` "Assistant memory"):
   what an extension granted `assistant.memory.read` reads of the assistant's memory (`assistant.memory`), the memory
   files of every space it may be shown, the main track's first, without the index, with their frontmatter read and,
@@ -2930,8 +2929,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   handler keeps it. The root keeps `space_close.go` for its side: the alias, the outcomes its tests compare under their
   old names, the forwarder `spaceCloseRoutes` (which keeps `service.go` unchanged) and the `Host` adapter. Its `Host`
   embeds nothing: it names the `platform.Base` methods it uses (`Call`, `Logf`), the route, the machine's id and its
-  list as the archive sees it, and the archive's rules and operations, which stay in `agent_archives.go` and
-  `agent_archive_close.go`: whether an Agent is busy, the archive-and-close answered as its outcome, reason key and
+  list as the archive sees it, and the operations of `assistant/agent/archive`. These include the busy check,
+  the archive-and-close result with its outcome, reason key and
   detail, a refusal's status and code, a restore, the archive's error answer, the list's publish and the archive's
   source. The list timeout and the three archive-and-close outcomes it reads are `New`'s arguments, not copies. The
   root's space close tests run the route through a whole `Service`; the tokens' expiry, the outcomes of the preview, the

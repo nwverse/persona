@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
@@ -145,13 +146,13 @@ var lateCodexWait = 5 * time.Minute
 // (ReleaseForStart).
 func (c codexCLI) Unseen(m *switchflow.Move, prompt string) {
 	n, pane := c.n, m.Site().Agent().PaneID
-	opening := n.panes.ReleaseForStart(n.paneGrants(), pane, m.ID())
+	opening := n.panes.ReleaseForStart(readonlyreport.NewPaneGrants(&n.reportGrants), pane, m.ID())
 	look := n.switching().Late(m, lateCodexWait, func(ctx context.Context) string {
 		id, err := n.waitCodexThread(ctx, pane, m.Folder(), prompt, m.Began())
 		if err != nil {
 			return ""
 		}
-		n.bindPaneSeen(pane, id, time.Now)
+		n.BindPaneSeen(pane, id, time.Now)
 		return id
 	})
 	n.firstWait.Add(1)
@@ -193,7 +194,7 @@ func (n *Node) codexResumeArgv(ctx context.Context, launcher, mode, cwd string, 
 	if !ok {
 		return nil, nil, fmt.Errorf("launcher %s does not run Codex", launcher)
 	}
-	if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
+	if argv, err = n.reportLaunch().CodexArgs(launcher, argv, mode); err != nil {
 		return nil, nil, err
 	}
 	e = n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, e)

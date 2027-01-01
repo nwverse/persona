@@ -25,8 +25,8 @@ const picked = vi.hoisted(() => ({
   planSession: undefined as unknown,
   planAssistant: undefined as unknown,
 }));
-vi.mock("./ModelPill", async (load) => {
-  const real = await load<typeof import("./ModelPill")>();
+vi.mock("./ModelPillLazy", async (load) => {
+  const real = await load<typeof import("./ModelPillLazy")>();
   const { createElement } = await import("react");
   return {
     ...real,
@@ -34,8 +34,8 @@ vi.mock("./ModelPill", async (load) => {
     AgentModelPill: (p: ComponentProps<typeof real.AgentModelPill>) => (picked.agentPill++, createElement("div", { "data-stand-in": "agent-model-pill", "data-session": p.session.session_id })),
   };
 });
-vi.mock("./PermissionPicker", async (load) => {
-  const real = await load<typeof import("./PermissionPicker")>();
+vi.mock("./PermissionPickerLazy", async (load) => {
+  const real = await load<typeof import("./PermissionPickerLazy")>();
   const { createElement } = await import("react");
   return {
     ...real,

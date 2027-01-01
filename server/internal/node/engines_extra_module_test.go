@@ -579,7 +579,7 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 		defer n.mu.Unlock()
 		return n.terms.Of(scan.PanePrefix+"tern:11") == nil
 	})
-	if n.readonlyReports.Get().Has(token) {
+	if n.reportGrants.Get().Has(token) {
 		t.Fatal("the removed host's pane kept its grant")
 	}
 	if err := reader.Close(); err != nil {
