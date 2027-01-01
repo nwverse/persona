@@ -23,9 +23,9 @@ type SegmentRecords interface {
 	RestoreSegment(id string, epoch int64) (stale bool)
 }
 
-// W122SegmentRuntimeState is what the runtime that runs a conversation says of it at one moment. The zero one: no runtime
+// SegmentRuntimeState is what the runtime that runs a conversation says of it at one moment. The zero one: no runtime
 // does.
-type W122SegmentRuntimeState struct {
+type SegmentRuntimeState struct {
 	present bool
 	row     proto.Session
 	turn    bool
@@ -33,18 +33,18 @@ type W122SegmentRuntimeState struct {
 	settled func() (status string, ok bool)
 }
 
-// NewW122SegmentRuntimeState is conversation row's: turn and works are what its CLI knows beyond the row of a turn and of
+// NewSegmentRuntimeState is conversation row's: turn and works are what its CLI knows beyond the row of a turn and of
 // background work. settled says that nothing goes on there and the status to tell; it may read files, so it is asked only
 // when nothing else refuses, and never kept.
-func NewW122SegmentRuntimeState(row proto.Session, turn, works bool, settled func() (status string, ok bool)) W122SegmentRuntimeState {
-	return W122SegmentRuntimeState{present: true, row: row, turn: turn, works: works, settled: settled}
+func NewSegmentRuntimeState(row proto.Session, turn, works bool, settled func() (status string, ok bool)) SegmentRuntimeState {
+	return SegmentRuntimeState{present: true, row: row, turn: turn, works: works, settled: settled}
 }
 
 // SegmentActivity supplies observations from the runtime, interaction registry and task inventory.
 // SegmentRetired releases the previous segment's outstanding work after a successful commit.
 type SegmentActivity interface {
 	SegmentPending(id string) (interaction, compacting bool)
-	SegmentRuntime(id string) W122SegmentRuntimeState
+	SegmentRuntime(id string) SegmentRuntimeState
 	RefreshSegmentTasks(context.Context, *Process)
 	SegmentRetired(context.Context, string)
 }
@@ -85,9 +85,9 @@ func (d Segments) inputIdle(id string) bool {
 	return d.sessions.Execution().Input().Idle(id, 0)
 }
 
-// w122SegmentBusy builds the conversation-busy refusal with the given i18n key.
-func w122SegmentBusy(ctx context.Context, key string) error {
-	return queueRefusal(W122InterruptCodeBusy, i18n.T(i18n.From(ctx), key), nil)
+// segmentBusy builds the conversation-busy refusal with the given i18n key.
+func segmentBusy(ctx context.Context, key string) error {
+	return queueRefusal(InterruptCodeBusy, i18n.T(i18n.From(ctx), key), nil)
 }
 
 // Retire seals or retires a conversation segment after the busy gates pass.
@@ -97,26 +97,26 @@ func (d Segments) Retire(ctx context.Context, rows SegmentRecords, id string, ep
 		rows.SealSegment(id, superseded)
 		return map[string]bool{"ok": true}, nil
 	}
-	if err := W122SegmentEpochRefusal(ctx, rows, id, epoch, false); err != nil {
+	if err := SegmentEpochRefusal(ctx, rows, id, epoch, false); err != nil {
 		return nil, err
 	}
 	segUnlock, ok := d.sessions.Segments().Retire(id)
 	if !ok {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	defer segUnlock()
 	unlock, ok := d.sessions.Execution().Writes().TryTake(id)
 	if !ok {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	defer unlock()
 	life, ok := d.sessions.Life().TryTake(id)
 	if !ok {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	defer life()
 	if pending, compacting := d.activity.SegmentPending(id); pending || compacting || !d.inputIdle(id) {
-		return nil, w122SegmentBusy(ctx, "assistant-conversation_segments.busy")
+		return nil, segmentBusy(ctx, "assistant-conversation_segments.busy")
 	}
 	process := d.owner.Session(id)
 	if process != nil {
@@ -128,20 +128,20 @@ func (d Segments) Retire(ctx context.Context, rows SegmentRecords, id string, ep
 	if runtime := d.activity.SegmentRuntime(id); runtime.present {
 		row := runtime.row
 		if row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked || row.Starting ||
-			proto.HasQueuedInput(row) || len(row.Background) > 0 || W122InterruptRowSubagentRunning(row) ||
+			proto.HasQueuedInput(row) || len(row.Background) > 0 || InterruptRowSubagentRunning(row) ||
 			runtime.turn || runtime.works {
-			return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+			return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 		}
 	}
 	// A card or input can arrive while the runtime is answering the background inventory probe.
 	if pending, _ := d.activity.SegmentPending(id); pending || !d.inputIdle(id) {
-		return nil, w122SegmentBusy(ctx, "assistant-conversation_segments.busy")
+		return nil, segmentBusy(ctx, "assistant-conversation_segments.busy")
 	}
 	busy, stale := rows.RetireSegment(id, epoch, func(commit func()) bool {
 		return d.owner.withIdleProcess(id, process, commit)
 	})
 	if busy {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	if stale {
 		return nil, segmentStaleError(ctx, true)
@@ -152,12 +152,12 @@ func (d Segments) Retire(ctx context.Context, rows SegmentRecords, id string, ep
 
 // Restore lifts retirement after the fence and lock gates pass.
 func (d Segments) Restore(ctx context.Context, rows SegmentRecords, id string, epoch int64) (any, error) {
-	if err := W122SegmentEpochRefusal(ctx, rows, id, epoch, true); err != nil {
+	if err := SegmentEpochRefusal(ctx, rows, id, epoch, true); err != nil {
 		return nil, err
 	}
 	segUnlock, ok := d.sessions.Segments().Restore(id)
 	if !ok {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	defer segUnlock()
 	st := rows.SegmentState(id)
@@ -174,12 +174,12 @@ func (d Segments) Restore(ctx context.Context, rows SegmentRecords, id string, e
 	// cannot interleave with a close, compaction, or interrupt on the retired session.
 	unlock, ok := d.sessions.Execution().Writes().TryTake(id)
 	if !ok {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	defer unlock()
 	life, ok := d.sessions.Life().TryTake(id)
 	if !ok {
-		return nil, w122SegmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
+		return nil, segmentBusy(ctx, "rpc-errors.assistant_supervision_busy")
 	}
 	defer life()
 	if stale := rows.RestoreSegment(id, epoch); stale {

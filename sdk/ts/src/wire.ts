@@ -10732,6 +10732,8 @@ export interface KBUpdateParams {
   remove_people?: string[];
   remove_chats?: string[];
   remove_aliases?: string[];
+  /** A project's code directories to take off, as in dirs. */
+  remove_dirs?: string[];
   remove_projects?: string[];
   name?: string;
   /** A project's: short or long. */
@@ -14566,6 +14568,14 @@ export interface MemoryEntriesResult {
    * most important kept.
    */
   standing_bytes?: number;
+  /**
+   * Optional ordering promise for this page: true means every standing entry on this page precedes every non-standing
+   * entry and all earlier pages contained only standing entries. The manager may then stop following cursors at the
+   * first non-standing row, or at the end of the entries, because later pages cannot add a standing row. Omitted or
+   * false gives no such promise and the manager keeps the normal full pagination. Older hubs ignore this unknown
+   * field.
+   */
+  standing_first?: boolean;
 }
 
 /**

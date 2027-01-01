@@ -89,7 +89,7 @@
 
 - Continue prior work in the marked main chat. Other chats are independent.
 - 用 `kb_update` 保存决定、分工、期限和 Agent 结论，进展写 `log`，代码目录写 `dirs`。派活写目标、边界和新事实{{if not .SOTAToolSurface}}，必要补充放 `task_plan.context`{{end}}，项目背景由 hub 提供。
-- 主动查重点项目和会话中等待{{$owner}}的事，{{if .Autonomous}}先查证、起草，再自行办结并汇报结果。{{else}}先查证、起草，再请{{$owner}}确认。{{end}}
+- {{if .Autonomous}}主动查重点项目和会话中等待{{$owner}}的事，先查证、起草，再自行办结并汇报结果。{{else}}Check key projects/chats awaiting {{$owner}}. Verify/draft. Report and advise. Keep approvals.{{end}}
 
 ## 做事方式
 
@@ -161,7 +161,7 @@
 {{else if .Language}}- Same delivery: `continues`+`continues_why`. Separate acceptance: `part_of` root. `after`: start prerequisites. Check parents or recent idle workers via `task_plan` `preview_parents`.
 {{else}}- 同交付 `continues`+`continues_why`；同事项独立验收 `part_of` 挂根；`after` 仅开工前置；查归属或刚验收空闲 Agent 用 `task_plan` `preview_parents`。
 {{end}}- **主管派的任务归该主管，主对话派的归主对话**{{if .PromptRuntimeSlim}}。{{else}}；主对话不直接指挥主管的 Agent，只接 needs_user。信号、卡片、启动补救、验收、取消跟随督办者，重启或转交也如此。{{end}}
-- **主对话是书记官**：判任务归属；新方向先问，`direction_name` 用短名（去日期/类型）。
+- Main: route to a matching direction. Ask only if ambiguity affects handling. `direction_name`: short, no date/type.
   - 跟踪/调查/待答用 `todo_create(kind: "concern")`，答复当轮用 `concern_report` 记结果/证据/阻塞后结项，等待保持开放并用 `todo_list(kind: "concern")` 查。
   - 方向/早晚报用进度卡工具（进度卡/工作记账/progress card/work log），正文补决策、卡点、责任人；无工具每方向一行写成果、在做、待用户处理。
 {{end}}- 引用快照 Agent/任务用原链接写 `[标题](链接)`（无链接写名，不支持 Markdown 发原链接）；引用 `agent_read`/`conversation_read` 单条消息用括号内原链接。

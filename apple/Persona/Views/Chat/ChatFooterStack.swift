@@ -1014,6 +1014,9 @@ private struct ChatFooterQueueStripView: View {
 
 private struct ChatFooterComposerView: View {
     @Environment(\.shellChat) private var shellChat
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     let usesShellComposer: Bool
     let layout: ChatLayout
     let viewing: Subagent?
@@ -1022,12 +1025,26 @@ private struct ChatFooterComposerView: View {
     @Binding var mentionOpen: Bool
     let composer: () -> Composer
 
+    private var isCompactWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         composer()
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && StyleSpec.current.components != .beautiful)
-            .environment(\.phoneChatComposer, layout.reading && shellChat && viewing == nil && !inSpace)
+            .environment(\.phoneChatComposer, ChatLayout.usesPhoneComposer(
+                reading: layout.reading,
+                shellChat: shellChat,
+                viewingChild: viewing != nil,
+                inSpace: inSpace,
+                isCompactWidth: isCompactWidth
+            ))
             // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
             .environment(\.mentionRoom, footerRoom)
             .onPreferenceChange(MentionMenuOpen.self) { open in

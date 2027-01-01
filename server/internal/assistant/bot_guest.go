@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // StartGroupGuest starts the guest answering one chat/thread, registered before the node starts it.
@@ -50,7 +51,7 @@ func (s *Service) fetchGroupKBScope(ctx context.Context, chatID string, out *ass
 }
 func (s *Service) groupGuestListed(ctx context.Context, key string, allowed []string) []proto.Tool {
 	return kbtools.FilterGroupListed(s.larkModule().HandoffTools(), exttools.GuestConnectors(ctx, s.ext),
-		func() []proto.Tool { return s.mcpTools(ctx, true) }, allowed, kbtools.ResolveGroupKBScope(ctx, key, s.fetchGroupKBScope), isPrivateKnowledgeTool)
+		func() []proto.Tool { return s.mcpTools(ctx, true) }, allowed, kbtools.ResolveGroupKBScope(ctx, key, s.fetchGroupKBScope), toolcaps.PrivateKnowledge)
 }
 func (s *Service) unmatchedGuestRefusal(ctx context.Context, machine, session, name string, guestHint bool) (proto.ToolResult, bool) {
 	_, guest, err := s.guestOf(ctx, machine, session)
@@ -63,7 +64,7 @@ func (s *Service) groupGuestToolCall(ctx context.Context, machine, session, key,
 		return res
 	}
 	done := lark.GuestToolStep(ctx, key, name)
-	if name == "kb_search" && memoryapp.SceneConfigured(s.memoryExtension) {
+	if toolcaps.ForTool(name).Knowledge() == toolcaps.KnowledgeSearch() && memoryapp.SceneConfigured(s.memoryExtension) {
 		space, known := s.selfSpace(ctx, session)
 		ctx = kbrel.WithCaller(kbtools.WithGuestMemory(ctx, session), kbrel.Caller{Guest: true, Known: known, Space: space, NoKBWrite: true})
 	}

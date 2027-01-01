@@ -27,6 +27,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -153,13 +154,13 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, toolSet string, inbox boo
 	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
-			inboxRead, inboxDeny = n.inboxReadRules(), n.inboxSecretDenyRules() // inbox_policy.go
+			inboxRead, inboxDeny = inboxpolicy.BuildReadRules(n.home, n.dir), inboxpolicy.ReadRulesFromEntries(n.inboxSecretDenyEntries(false)) // secgate/inboxpolicy
 		} else if direct {
 			builtins = directBuiltinTools
 		}
-		extensions = n.assistantLark(context.Background()).MCPServers // assistant_mcp.go
+		extensions = n.commandLink().Config(context.Background()).MCPServers // assistant_mcp.go
 	} else {
-		builtins = nodeassistant.W123RoundBuiltinTools
+		builtins = nodeassistant.RoundBuiltinTools
 	}
 	return nodeassistant.BuildClaudeMCPFlags(n.bin, n.dir, id, cwd, toolSet, inbox, mounts,
 		builtins, n.assistantTools(), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd)) // healthdeny.go
@@ -464,7 +465,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	var gateEnv []string
 	releaseGates := func() {}
 	if !isolated {
-		gateEnv, releaseGates = n.assistantLarkEnv(cwd, id) // its addresses at the gate proxy go with the process
+		gateEnv, releaseGates = n.commandLaunch().Process(cwd, id) // its addresses at the gate proxy go with the process
 	}
 	categories, categoriesFile := categoriesFromEnv(gateEnv), ""
 	if !isolated && !proto.IsExternalLauncher(launcher) {
@@ -483,7 +484,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		}
 	}()
 	if runner != nil {
-		gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.gates().Addr())
+		gateEnv = nodeassistant.RunnerGateEnv(gateEnv, runner.Endpoints().GateBase, n.commandLink().Proxy().Addr())
 	}
 	env = identity.Environment(env, gateEnv...)
 	if guest {

@@ -209,6 +209,26 @@ func ExternalFilterMatches(filter *w.ExternalPreFilter, ev w.ExternalInboxEvent)
 	}) {
 		return false
 	}
+	if len(filter.Tags) > 0 {
+		for rawKey, wantedVals := range filter.Tags {
+			if len(wantedVals) == 0 {
+				// Fail closed: an empty tag predicate must never widen a rule to match globally.
+				return false
+			}
+			key := strings.ToLower(strings.TrimSpace(rawKey))
+			evVals := ev.Tags[key]
+			if len(evVals) == 0 {
+				return false
+			}
+			if !slices.ContainsFunc(wantedVals, func(wanted string) bool {
+				return slices.ContainsFunc(evVals, func(actual string) bool {
+					return strings.EqualFold(actual, wanted)
+				})
+			}) {
+				return false
+			}
+		}
+	}
 	if len(filter.Mentions) == 0 {
 		return true
 	}

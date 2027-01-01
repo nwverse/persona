@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tarfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -396,7 +397,7 @@ class RecoveryValidation(unittest.TestCase):
                 link.symlink_to(target)
                 with self.assertRaisesRegex(ValueError, "root-0/data/link"):
                     webdev.archive_history(webdev.HistoryScope((runtime, other), runtime), set(),
-                                          self.root / "archive.tar.gz", progress)
+                                          io.BytesIO(), progress, threading.Event())
                 link.unlink()
 
 

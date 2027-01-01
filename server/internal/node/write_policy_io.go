@@ -20,7 +20,7 @@ func (n *Node) writes() nodeassistant.Writes {
 	if n == nil {
 		return nodeassistant.Writes{}
 	}
-	return nodeassistant.NewWrites(n.bin, n.dir, n.home, n.memoryOwner().Dir, &n.policy, n.policySnapshot)
+	return nodeassistant.NewWrites(n.bin, n.dir, n.home, n.memoryOwner().Dir, n.commands.Policy(), n.commandLink().Snapshot)
 }
 
 func (n *Node) writeBoundaryMain(id string) (record.View, bool) {
@@ -28,7 +28,7 @@ func (n *Node) writeBoundaryMain(id string) (record.View, bool) {
 		return record.View{}, false
 	}
 	st, _ := n.state.Get(n.canonicalAssistantSession(id))
-	return st, nodeassistant.MainWriteSession(st, id, n.isRemoteRuntimeSession)
+	return st, nodeassistant.MainWriteSession(st, id, n.RemoteSession)
 }
 
 // writeBoundaryConfinementKey is what the process or runtime that runs session is confined to.
@@ -50,7 +50,7 @@ func (n *Node) writeBoundaryConfinementKey(ctx context.Context, session, convCwd
 }
 
 // fileBoundaryDecision holds the main conversation to the boundary, and one that only a protected hook vouches for.
-func (n *Node) fileBoundaryDecision(ctx context.Context, session, cwd, tool string, raw json.RawMessage, explicitPaths []string) writeboundary.Decision {
+func (n *Node) FileBoundaryDecision(ctx context.Context, session, cwd, tool string, raw json.RawMessage, explicitPaths []string) writeboundary.Decision {
 	st, main := n.writeBoundaryMain(session)
 	return n.writes().Check(ctx, main, st.Cwd(), cwd, tool, raw, explicitPaths, func() string {
 		return n.writeBoundaryConfinementKey(ctx, session, st.Cwd())
@@ -59,12 +59,12 @@ func (n *Node) fileBoundaryDecision(ctx context.Context, session, cwd, tool stri
 
 // hookWriteBoundary is zero when the write boundary has no say. A card that could not be asked is a refusal with the error.
 func (n *Node) hookWriteBoundary(ctx context.Context, in hookInput, ix proto.Interaction, raw json.RawMessage) (hooks.Decision, error) {
-	d := n.fileBoundaryDecision(ctx, string(in.SessionID), in.Cwd, in.ToolName, raw, nil)
-	res, handled, err := n.resolveWriteBoundary(ctx, ix, d)
+	d := n.FileBoundaryDecision(ctx, string(in.SessionID), in.Cwd, in.ToolName, raw, nil)
+	res, handled, err := n.ResolveWriteBoundary(ctx, ix, d)
 	return nodeassistant.HookWriteDecision(in.PermissionMode, d, res, handled, err)
 }
 
-func (n *Node) resolveWriteBoundary(ctx context.Context, ix proto.Interaction, d writeboundary.Decision) (proto.Resolution, bool, error) {
+func (n *Node) ResolveWriteBoundary(ctx context.Context, ix proto.Interaction, d writeboundary.Decision) (proto.Resolution, bool, error) {
 	action := nodeassistant.WriteAction(d)
 	if action == "" {
 		return proto.Resolution{}, false, nil

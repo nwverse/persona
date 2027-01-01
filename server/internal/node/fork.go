@@ -225,7 +225,12 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 		if n.state != nil {
 			mode, effort := n.currentModes(id, m)
 			from.Model, from.Fingerprint, from.Effort = forkModel, forkFP, forkEff
-			limits := recordwire.ForkLimits{Boundary: n.sessionBoundaryConstraints(id), Policy: exposure.ForFork(st, recorded, st.Launcher(), st.Cwd())}
+			bc := n.sessionBoundaryConstraints(id)
+			if o.asideOf != id {
+				from.Dispatch = from.Dispatch || n.isDispatchReadonly(o.asideOf)
+				bc = proto.MergeBoundaryConstraints(bc, n.sessionBoundaryConstraints(o.asideOf))
+			}
+			limits := recordwire.ForkLimits{Boundary: bc, Policy: exposure.ForFork(st, recorded, st.Launcher(), st.Cwd())}
 			n.state.ForkAside(newID, o.asideOf, from, mode, effort, limits, time.Now().UTC())
 		}
 		n.forkMade(newID, dst)

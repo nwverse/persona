@@ -309,25 +309,37 @@ class PeopleLookupRepository(
         // Rolling-upgrade compatibility (new client -> older hub): older hubs do not rewrite
         // source-less `persona://person/<id>` URIs before calling pre-upgrade providers, so fall
         // back to sending the bare `<id>` on the wire and map matches back to the original query key.
+        // Guard the final wire query against the hub's 128-rune bound so one overlong query
+        // (for example passed directly to `ask`) is skipped instead of failing the entire batch.
         val wireByOrig = LinkedHashMap<String, String>(queries.size)
         val wireQueries = ArrayList<String>(queries.size)
         val wireSeen = HashSet<String>(queries.size)
         for (q in queries) {
             val bare = if (!supportsSourceless) PersonRefs.sourcelessPersonaPersonId(q) else null
-            val wq = bare ?: q
+            val wq = (bare ?: q).trim()
+            if (wq.isEmpty() ||
+                wq.codePointCount(0, wq.length) > PersonRefs.MAX_QUERY_CODE_POINTS ||
+                wq.any { it == '\r' || it == '\n' || it == '\u0000' }
+            ) {
+                continue
+            }
             wireByOrig[q] = wq
             if (wireSeen.add(wq)) {
                 wireQueries.add(wq)
             }
         }
-        val matched: Map<String, ResolvedPerson>? = try {
-            api.resolve(wireQueries).associateBy { it.query }
-        } catch (cancelled: CancellationException) {
-            synchronized(lock) { asking.removeAll(queries.toSet()) }
-            throw cancelled
-        } catch (_: Exception) {
-            // Transient failure: leave plain text and do not write negative cache entries.
-            null
+        val matched: Map<String, ResolvedPerson>? = if (wireQueries.isEmpty()) {
+            emptyMap()
+        } else {
+            try {
+                api.resolve(wireQueries).associateBy { it.query }
+            } catch (cancelled: CancellationException) {
+                synchronized(lock) { asking.removeAll(queries.toSet()) }
+                throw cancelled
+            } catch (_: Exception) {
+                // Transient failure: leave plain text and do not write negative cache entries.
+                null
+            }
         }
         val at = now()
         var changed = false
@@ -336,8 +348,8 @@ class PeopleLookupRepository(
             if (gen != generation || matched == null) return
             for (q in queries) {
                 val prev = known[q]?.person
-                val wq = wireByOrig[q] ?: q
-                val rawHit = matched[wq]
+                val wq = wireByOrig[q]
+                val rawHit = if (wq != null) matched[wq] else null
                 val next = rawHit?.let { if (it.query == q) it else it.copy(query = q) }
                 known.remove(q)
                 known[q] = CacheEntry(person = next, at = at)

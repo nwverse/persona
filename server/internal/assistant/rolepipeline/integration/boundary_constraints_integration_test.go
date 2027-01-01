@@ -164,6 +164,7 @@ type roleBoundaryHub struct {
 	codexLauncher   bool // the computers list a Codex launcher too
 	agyLauncher     bool // and Antigravity's companion
 	landlock        bool // which can be held to read-only
+	otherLaunchers  []proto.Launcher
 	refuseStart     func(params map[string]any) error
 	gitStatus       func() any // what the author's checkout answers, unless it is clean
 	startReceipts   bool       // the node keeps start receipts, so a start it misses waits in the queue
@@ -220,7 +221,7 @@ func (h *roleBoundaryHub) DeviceCall(ctx context.Context, p assistant.DeviceCall
 		if h.agyLauncher {
 			launchers = append(launchers, proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: h.landlock})
 		}
-		return json.Marshal(map[string]any{"launchers": launchers})
+		return json.Marshal(map[string]any{"launchers": append(launchers, h.otherLaunchers...)})
 	case "workspace.resolve":
 		return json.Marshal(proto.Workspace{ID: "/code/app", Cwd: "/code/app", Available: true})
 	case "worktree.status":

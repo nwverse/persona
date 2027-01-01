@@ -682,7 +682,6 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 				publishedUnknownTags = true
 			}
 			list[i].SetListedInAgents(v.ListedInAgents && list[i].Space == "" && list[i].Origin != conversationhistory.OriginAside)
-			fleetinventory.RestoreAsideParent(&list[i])
 			models.PrepareAssistantModel(&list[i], v.ModelPick)
 			fleetinventory.ApplyQueuedAndUndelivered(&list[i], v.Queued, v.Undelivered)
 			fleetstate.ClearStoppedAgentFromAssistant(&list[i])
@@ -750,6 +749,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.decorateSubagents(context.Background(), machine, list)
 	s.models().DecorateReportedModels(context.Background(), list)
 	fleetinventory.BackfillSpawnParents(machine, list, s.sameMachine, s.canonical)
+	fleetinventory.RestoreAsideParents(list, complete)
 	s.decorateTodos(machine, list)
 	if len(list) > 0 && s.supervisedQuietUnreadEnabled() {
 		fleetinventory.ApplySupervisedQuietUnread(machine, list, s.supervisedSessionDigested)

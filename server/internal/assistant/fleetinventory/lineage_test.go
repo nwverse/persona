@@ -135,6 +135,66 @@ func TestRestoreSavedAsideParent(t *testing.T) {
 	}
 }
 
+func TestRestoreAsideParents(t *testing.T) {
+	mk := func(id, origin, ref, parent string, assistant bool) proto.Session {
+		row := proto.Session{SessionID: id, Assistant: assistant, Origin: origin, OriginRef: ref}
+		row.SetParentAgentID(parent)
+		return row
+	}
+	deletedParent := proto.Session{SessionID: "deleted-parent", Assistant: true}
+	deletedParent.SetDeleted(true)
+
+	t.Run("complete list repairs unlisted physical parent while keeping listed alias and promoted rows intact", func(t *testing.T) {
+		list := []proto.Session{
+			{SessionID: "logical-parent", Assistant: true},
+			{SessionID: "known-canonical", Assistant: true},
+			deletedParent,
+			mk("side-empty", "aside", "logical-parent", "", true),
+			mk("side-stale-phys", "aside", "logical-parent", "hidden-phys-seg", true),
+			mk("side-alias-listed", "aside", "alias-ref", "known-canonical", true),
+			mk("side-deleted-ref", "aside", "deleted-parent", "stale-seg", true),
+			mk("side-promoted", "user", "", "", true),
+			mk("side-promoted-with-ref", "user", "logical-parent", "", true),
+			mk("side-self", "aside", "side-self", "", true),
+			mk("agent-side", "aside", "logical-parent", "", false),
+		}
+		fleetinventory.RestoreAsideParents(list, true)
+		want := map[string]string{
+			"side-empty":             "logical-parent",
+			"side-stale-phys":        "logical-parent",
+			"side-alias-listed":      "known-canonical",
+			"side-deleted-ref":       "stale-seg",
+			"side-promoted":          "",
+			"side-promoted-with-ref": "",
+			"side-self":              "",
+			"agent-side":             "",
+		}
+		for _, r := range list {
+			if w, ok := want[r.SessionID]; ok && r.ParentAgentID() != w {
+				t.Errorf("%s: ParentAgentID=%q, want %q", r.SessionID, r.ParentAgentID(), w)
+			}
+		}
+	})
+
+	t.Run("partial list restores empty parent without overriding non-empty parent", func(t *testing.T) {
+		list := []proto.Session{
+			mk("side-empty", "aside", "logical-parent", "", true),
+			mk("side-existing", "aside", "logical-parent", "known-elsewhere", true),
+			mk("side-promoted", "user", "", "", true),
+		}
+		fleetinventory.RestoreAsideParents(list, false)
+		if list[0].ParentAgentID() != "logical-parent" {
+			t.Fatalf("side-empty = %q, want logical-parent", list[0].ParentAgentID())
+		}
+		if list[1].ParentAgentID() != "known-elsewhere" {
+			t.Fatalf("side-existing = %q, want known-elsewhere", list[1].ParentAgentID())
+		}
+		if list[2].ParentAgentID() != "" {
+			t.Fatalf("side-promoted = %q, want empty", list[2].ParentAgentID())
+		}
+	})
+}
+
 func TestNormalizeAssistantSubagent(t *testing.T) {
 	dir := "/home/u/.persona/assistant"
 	repoDir := "/home/u/repo"

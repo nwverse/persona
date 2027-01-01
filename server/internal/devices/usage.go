@@ -515,7 +515,7 @@ func (u *usageBook) card(machine string, now time.Time, loc *time.Location) *Usa
 		return nil
 	}
 	y, mo, dd := now.In(loc).Date()
-	today := time.Date(y, mo, dd, 0, 0, 0, 0, loc).Unix()
+	today := usageDayStart(y, mo, dd, loc).Unix()
 	minute := now.Unix() / 60 * 60
 	from := minute - tpmSpan*60
 	c := &UsageCard{Recent: make([]int64, 60)}

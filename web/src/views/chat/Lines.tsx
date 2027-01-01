@@ -24,12 +24,11 @@ import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { SegmentView, type RenderTraceInput } from "./SegmentView";
 import { LatestReplyId } from "./latest-message-time";
-import { CompactDivider } from "./CompactDivider";
 import { t } from "../../i18n";
 import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
-import { turnErrorHelp } from "../after-paint";
+import { CompactDivider, turnErrorHelp } from "../after-paint";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
 import { summarizeBackgroundRound, supervisionRoundTaskTitle } from "./background-round-summary";

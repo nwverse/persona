@@ -1312,7 +1312,7 @@
       "source": [
         "server/internal/node/larkgate/larkgate_message_preview.go:35",
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
-        "server/internal/node/larkgate.go:462"
+        "server/internal/node/larkgate/approval/review.go:447"
       ],
       "known_differences": [
         {
@@ -1403,8 +1403,8 @@
       ],
       "source": [
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
-        "server/internal/node/larkgate.go:382",
-        "server/internal/node/larkgate.go:462"
+        "server/internal/node/larkgate/approval/review.go:371",
+        "server/internal/node/larkgate/approval/review.go:447"
       ],
       "known_differences": [],
       "expected": {
@@ -1489,7 +1489,7 @@
       "source": [
         "server/internal/node/larkgate/larkgate_message_preview.go:41",
         "server/internal/node/larkgate/larkgate_message_preview.go:62",
-        "server/internal/node/larkgate.go:382"
+        "server/internal/node/larkgate/approval/review.go:371"
       ],
       "known_differences": [],
       "expected": {

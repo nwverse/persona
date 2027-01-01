@@ -45,7 +45,7 @@ type residentShare struct {
 	kept       *nodeassistant.Resident
 	recoveries *nodeassistant.Recoveries
 	warm       *nodeassistant.WarmPool
-	// gates is the process's gate proxy: the conversations kept hold their addresses at it (Node.gateOwner).
+	// gates is the process's gate proxy: the conversations kept hold their addresses at it (larkgate.Connection).
 	gates larkgate.Gates
 	// reviews is the connection a Codex review that outlived its own is asked on.
 	reviews sessionexec.LoadedConnection[reviewSeat]
@@ -58,7 +58,8 @@ func newResidentShare() *residentShare {
 
 // joins has n be one of its connections, before n serves.
 func (r *residentShare) joins(n *Node) {
-	n.handsOn, n.sharedGates, n.assistantState.recoveries, n.assistantState.cacheWarm, n.reviews = r.kept, &r.gates, r.recoveries, r.warm, &r.reviews
+	n.commands.Share(&r.gates)
+	n.handsOn, n.assistantState.recoveries, n.assistantState.cacheWarm, n.reviews = r.kept, r.recoveries, r.warm, &r.reviews
 }
 
 // end ends what is kept, after the last connection handed it over.
@@ -75,7 +76,7 @@ func (r *residentShare) end() {
 
 // seat is n's place among the connections of its node process.
 func (n *Node) seat() nodeassistant.Seat {
-	return nodeassistant.NewSeat(n.handsOn, n, &n.processes, &n.policy)
+	return nodeassistant.NewSeat(n.handsOn, n, &n.processes, n.commands.Policy())
 }
 
 func (n *Node) publishSession(p *nodeassistant.Process) bool {

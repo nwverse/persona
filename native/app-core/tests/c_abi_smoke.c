@@ -2115,6 +2115,69 @@ static void reject_swapped_names(const char *domain, const char *suite, const JV
     jfree(swapped);
 }
 
+/* Both policies return the fixture's exact JSON, including a bare class string or an empty title key. */
+static void check_link_and_title(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *domain, *file;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"link-routing", "url-classification.json", 50, persona_core_project_link_routing},
+        {"permission-title", "cases.json", 16, persona_core_project_permission_title},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 2) {
+        fail("link and title", "manifest", "expected two suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *domain = suites[s].domain;
+        Projection project = suites[s].project;
+        const int link = project == persona_core_project_link_routing;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/%s", fixtures, domain, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(domain, "manifest", "version, names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(domain, suites[s].file, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *expected = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = link ? jnew(J_OBJECT) : jclone(jget(row, "input"));
+            if (link && !jset(request, "url", jclone(jget(row, "url")))) fail(domain, name, "missing URL");
+            JValue *actual = project_case(project, request);
+            if (!actual || !jstr(link ? expected : jget(expected, "key")) || !jequal(actual, expected)) {
+                fail(domain, name, "complete result differs");
+            } else {
+                ++matched;
+                JValue *wrong = link ? jstring("wrong") : jclone(expected);
+                if (!wrong || (!link && !jset(wrong, "key", jstring("wrong"))) || jequal(actual, wrong))
+                    fail(domain, name, "wrong classification or title not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+            jfree(request);
+        }
+        expect_empty(project, domain, "invalid_utf8", "\xff");
+        expect_empty(project, domain, "invalid_json", "not JSON");
+        expect_empty(project, domain, "positional", link ? "[\"\"]" : "[\"\",\"\"]");
+        expect_empty(project, domain, "bad_field", link ? "{}" : "{\"command\":false}");
+        expect_empty(project, domain, "injected_result", link ? "{\"url\":\"\",\"expected\":\"public\"}" : "{\"key\":\"\"}");
+        if (matched != suites[s].count) fail(domain, suites[s].file, "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", domain, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 static void check_owner_paths(const char *fixtures) {
     const char *domain = "deep-links/owner-paths";
     char path[4096];
@@ -2204,6 +2267,70 @@ static void check_display_errors(Projection project, const char *domain) {
     expect_empty(project, domain, "invalid_json", "not JSON");
     expect_empty(project, domain, "missing", "{}");
     expect_empty(project, domain, "positional", "[\"a.rs\"]");
+}
+
+/* The view replay consumes only {given,when}; the label replay takes input as-is. Neither
+ * receives the case name or answer. Compare whole payloads, including row and card order. */
+static void check_counts(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *domain, *file; size_t count; Projection project; } suites[] = {
+        {"counts_views", "counts/views.json", 14, persona_core_project_counts_views},
+        {"token_count", "token-count/cases.json", 26, persona_core_project_token_count},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != 2) fail("counts", "manifest", "expected two suites");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *domain = suites[s].domain, *file = suites[s].file;
+        const int views = suites[s].project == persona_core_project_counts_views;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, domain);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(domain, file, "version, case name or order differs");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(domain, file, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *c = jat(cases, i), *expected = jget(c, views ? "then" : "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = views ? jnew(J_OBJECT) : jclone(jget(c, "input"));
+            if (views) {
+                jset(request, "given", jclone(jget(c, "given")));
+                jset(request, "when", jclone(jget(c, "when")));
+            }
+            JValue *actual = project_case(suites[s].project, request);
+            if (!actual || !expected || !jequal(actual, expected)) {
+                fail(domain, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(expected);
+                if (views) jset(jget(wrong, "totals"), "absent", jnumber(0));
+                else jset(wrong, "text", jstring("wrong"));
+                if (!wrong || jequal(actual, wrong)) fail(domain, name, "wrong result not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+            jfree(request);
+        }
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", file, matched, suites[s].count);
+        jfree(doc);
+        check_display_errors(suites[s].project, domain);
+    }
+    jfree(manifest);
+    expect_empty(persona_core_project_counts_views, "counts_views", "unknown_event",
+                 "{\"given\":{\"kept\":[]},\"when\":{\"event\":\"unknown\",\"hub\":\"h\"}}");
+    expect_empty(persona_core_project_counts_views, "counts_views", "missing_manager",
+                 "{\"given\":{\"kept\":[]},\"when\":{\"event\":\"leftRoster\",\"hub\":\"h\"}}");
+    expect_empty(persona_core_project_counts_views, "counts_views", "injected_result",
+                 "{\"given\":{\"kept\":[]},\"when\":{\"event\":\"signedOut\",\"hub\":\"h\"},\"then\":{}}");
+    expect_empty(persona_core_project_token_count, "token_count", "fraction", "{\"tokens\":1.5}");
+    expect_empty(persona_core_project_token_count, "token_count", "overflow", "{\"tokens\":9223372036854775808}");
+    expect_empty(persona_core_project_token_count, "token_count", "positional", "[123]");
+    expect_empty(persona_core_project_token_count, "token_count", "injected_result", "{\"tokens\":1,\"text\":\"2\"}");
 }
 
 static void check_model_names(const char *fixtures) {
@@ -2317,6 +2444,54 @@ static void check_file_kinds(const char *fixtures) {
     check_display_errors(persona_core_project_file_kinds, domain);
     expect_empty(persona_core_project_file_kinds, domain, "wrong_type", "{\"name\":false}");
     expect_empty(persona_core_project_file_kinds, domain, "injected", "{\"name\":\"x.key\",\"kind\":\"code\"}");
+}
+
+static void check_tool_names(const char *fixtures, const char *manifest_path) {
+    const char *domain = "tool-names";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/tool-names/cases.json", fixtures);
+    JValue *doc = load_json(path), *names = load_json(manifest_path);
+    const JValue *cases = jget(doc, "cases");
+    long version = 0;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || !ordered_manifest_matches(cases, names, 81)) {
+        fail(domain, "manifest", "version, case name, order or count differs");
+        jfree(doc);
+        jfree(names);
+        return;
+    }
+    reject_swapped_names(domain, "manifest", cases, names);
+    size_t matched = 0;
+    for (size_t i = 0; i < 81; ++i) {
+        const JValue *c = jat(cases, i), *expected = jget(c, "expected");
+        const char *name = jstr(jat(names, i));
+        JValue *request = jnew(J_OBJECT);
+        static const char *const keys[] = {"check", "input", "tool", "skipping"};
+        for (size_t k = 0; k < sizeof(keys) / sizeof(*keys); ++k) {
+            const JValue *v = jget(c, keys[k]);
+            if (v && !jset(request, keys[k], jclone(v))) fail(domain, name, "cannot build request");
+        }
+        JValue *actual = project_case(persona_core_project_tool_names, request);
+        if (!actual || !expected || !jequal(actual, expected)) {
+            fail(domain, name, "complete projection differs");
+        } else {
+            ++matched;
+            JValue *wrong = expected->kind == J_ARRAY ? jclone(expected) : jstring("wrong");
+            if (wrong && wrong->kind == J_ARRAY) jpush(wrong, jnew(J_OBJECT));
+            if (!wrong || jequal(actual, wrong)) fail(domain, name, "wrong expectation not detected");
+            jfree(wrong);
+        }
+        jfree(actual);
+        jfree(request);
+    }
+    jfree(doc);
+    jfree(names);
+    expect_empty(persona_core_project_tool_names, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_tool_names, domain, "invalid_json", "{");
+    expect_empty(persona_core_project_tool_names, domain, "unknown", "{\"check\":\"future\",\"input\":{}}");
+    expect_empty(persona_core_project_tool_names, domain, "missing_tool", "{\"check\":\"command_line\",\"input\":{}}");
+    expect_empty(persona_core_project_tool_names, domain, "bad_skip", "{\"check\":\"arguments\",\"input\":{},\"skipping\":[4]}");
+    expect_empty(persona_core_project_tool_names, domain, "injected_result", "{\"check\":\"subject\",\"input\":{},\"expected\":null}");
+    printf("c-abi: %s %zu/81 complete results, swapped manifest rejected\n", domain, matched);
 }
 
 static void check_deep_links(const char *fixtures, const char *manifest_path) {
@@ -3185,11 +3360,11 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 13) {
+    if (argc != 16) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
-                        "<background fold manifest>\n");
+                        "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3207,7 +3382,10 @@ int main(int argc, char **argv) {
         "side-fold/cases.json",
         "card-actions/cases.json", "card-actions/leader-and-review.json",
         "background-fold/cases.json",
+        "link-routing/url-classification.json", "permission-title/cases.json",
         "model-names/names.json", "file-kinds/kinds.json",
+        "counts/views.json", "token-count/cases.json",
+        "tool-names/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -3240,8 +3418,12 @@ int main(int argc, char **argv) {
     check_owner_paths(argv[1]);
     check_card_actions(argv[1], argv[11]);
     check_background_fold(argv[1], argv[12]);
+    check_link_and_title(argv[1], argv[13]);
+
     check_model_names(argv[1]);
     check_file_kinds(argv[1]);
+    check_counts(argv[1], argv[14]);
+    check_tool_names(argv[1], argv[15]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -3260,6 +3442,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, model-names 164, file-kinds 426, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, tool-names 81, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

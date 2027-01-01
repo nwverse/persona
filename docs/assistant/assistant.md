@@ -256,6 +256,21 @@ uses what it read at startup; new instructions take effect on its next start: af
 
 The manager also checks them right after it starts and every minute (`refreshInstructions`), and writes what differs from what it last gave that computer's directory, so an edit of About me reaches conversations that stay open. On the assistant's computer it checks the assistant's, the health space's and the tracks' directories. On every other online computer it checks only the assistant's own directory, and only while an unarchived conversation runs in it (a direction's lead, for example): a computer without one is never written to. Computers are checked side by side, so one that is slow or fails holds back no other; one that is offline or failed is written on the first round that reaches it. A health or track directory on another computer is still written only when a conversation starts there.
 
+For people asking the assistant or a supervisor to find records in different spaces, `instprep.Workspace`
+uses the directory's tool catalog and intersects the visibility rules for its readers. The same retrieval
+and source-coverage instructions accompany full, compact and indexed variants. A transcript answer must
+identify what was read this turn and disclose missing sources, incomplete pages and stale bodies.
+The main directory retains its role instructions. Ordinary spaces receive no About me text or main
+extension instructions. Their shared procedures come from explicitly marked, verified packaged skills.
+The generated instructions precede the existing `SPACE.md`, including its managed state and user edits.
+
+On refresh the node replaces the directory's shared rules. An already frozen conversation receives the
+current set as a single live snapshot section on its next ordinary turn. Further snapshots send changes
+only. A replacement supersedes removed procedures without rewriting the conversation's frozen opening.
+Guest, visitor and custom-profile sessions do not receive this update. Older nodes keep their existing
+instruction variants and ignore the optional workspace fields. Upgrade both ends for the shared baseline,
+verified excerpts and live refresh.
+
 The node keeps the signed-in connector list and CLI mappings from `assistant.prepare` **per assistant directory** (#5831), resolving symlinks so prepare and the running session use the same key.
 Preparing another directory, or signing a connector out there, leaves this directory's connector permissions and command wrappers intact. Skill synchronization uses the destination directory's list;
 connector CLI calls first identify the assistant process and then check its session directory's list. An unprepared directory has no connector permissions.
@@ -595,7 +610,7 @@ The current mechanisms are generic; specific commands, routes, and variables are
   Gated commands get a one-line wrapper in the assistant directory's command bin (the default assistant uses `~/.persona/assistant-bin/<command>`), first on the process PATH. Without the skill there is no command, and assistant CLAUDE.md mentions only MCP `lark_*`.
 - **Credentials**: hub gives them only to the assistant node (RPC `assistant.lark`), from extension `assistant.credentials`. They stay in node's local proxy (`node/larkgate/gate_proxy.go`);
   the assistant gets only a local-only address that still requires write confirmation. `env` / `printenv` can't expose credentials.
-- **Gate** (`node/larkgate.go`): the assistant uses separate hooks (plugin `assistant-hooks`, or `assistant-settings.json` for older Claude Code, `docs/integrations/claude-integration.md` ("Hooks")), with an extra Bash PreToolUse hook (herdr Agents unaffected).
+- **Gate** (`node/larkgate/approval/review.go`): the assistant uses separate hooks (plugin `assistant-hooks`, or `assistant-settings.json` for older Claude Code, `docs/integrations/claude-integration.md` ("Hooks")), with an extra Bash PreToolUse hook (herdr Agents unaffected).
   It reads the whole command:
   - With only gated commands (and output-only commands such as jq / head / grep / echo / cd / `timeout N`), check each: reads allowed directly; self-only actions (mark read, complete own to-dos) allowed;
     other writes (send / reply / recall / forward, reactions, docs, schedules, approvals, mail, group settings…) show a phone "Lark" approval card with action, chat name (extension `assistant.summary`),
@@ -605,7 +620,7 @@ The current mechanisms are generic; specific commands, routes, and variables are
     `sort -o` / `--output` / `--compress-program`, `date -s` / `--set` / positional clock-setting operands, and `uniq` with a second output-file operand are not treated as output-only filters.
     On Claude Code, local `assistant_environment` runtimes (such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`), one static authenticated send/reply with a top-level text body declares `editable_text`: the web may replace that text on a plain Allow or attach a denial note. When the text changes, the node skips granting the original call, validates the edited body against the current gate and rules, and grants only the edited call once with all other fields and call identity unchanged (rebuilding `updatedInput.command` on Claude Code, or rewriting the JSON body inside the gate proxy on local `assistant_environment` runtimes and `assistantGateTool`). Codex, remote/non-`assistant_environment` Bash runtimes, lark-cli, dynamic/file bodies and other routes keep ordinary Allow/Deny.
   - A write that went out through the proxy (the API answered 2xx) is kept in the sent-as-user ledger (`docs/extensions/connectors.md` "Sent as the user"): the node tells the manager (`lark.sent`) how the gate let it through. Not in it: lark-cli writes and gates without `auth`.
-  - A health conversation's writes are confirmed each time, rules' allow included (`docs/assistant/health.md` "Outbound"), at both entrances: `larkCheck` turns an allow into a card, and the proxy address opened for a process started in the health space
+  - A health conversation's writes are confirmed each time, rules' allow included (`docs/assistant/health.md` "Outbound"), at both entrances: `Gate.Check` turns an allow into a card, and the proxy address opened for a process started in the health space
     lets a write through only by taking the grant that card left (a conversation's own: a new Codex conversation's addresses are given its id once its thread starts, and take nothing before). Both decide the space from a record made when
     the process is started, not from the directory a hook reports (the model's `cd` moves it); a hook directory that is a health space's counts too, so a mix-up can only ask more. Reads go as everywhere.
   - Credential variables, `/proc/*/environ`, direct gateway curl, or flags exposing headers such as `-v` / `--trace` / `-w`: reject directly.
@@ -636,7 +651,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   Send / reply through the app bot (`--as bot`): user identity requires app permissions `im:message.send_as_user` and `im:message`, absent in the default app (measured 2026-11-04); other reads / writes use user identity.
   In CLI-only setups, a leftover gateway skill (copied by old personad) doesn't count: no gateway is available, so CLAUDE.md must not mention its commands
   (encountered deploying to the hub machine 2026-11-03: instructions recommended gateway commands then said no gateway existed).
-- **Gate** (`larkgate/larkcligate.go`, integrated with the `ol` gate in the same `larkCheck`, also used by Codex): lark-cli knows write commands; each `--help` prints
+- **Gate** (`larkgate/larkcligate.go`, integrated with the `ol` gate in the same `Gate.Check`, also used by Codex): lark-cli knows write commands; each `--help` prints
   `Risk: read / write / high-risk-write`. node asks once on first seeing a command (cached per command, about 50 ms):
   - `read` allowed directly; outside assistant bypass, `write`, `high-risk-write`, and unknown risk show a phone "Lark" card explaining actor (`--as bot`: "as the bot", otherwise "as you"), action (send, reply, react, recall…), and full command;
     high / unknown risk is separately marked. Denial returns user feedback; "Always allow in this session" remembers the command.
@@ -2821,7 +2836,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   | In doubt | the time ran out, or the link dropped while it went (`relayInDoubt`), and any answer that does not say that nothing was taken (`delivered` other than `none`) in a conversation that was switched | queued | looked for in the conversation, then tried again under the same `once_id` (#10690) |
   | Passes by itself | a node error with no code, `internal`, `node_closed`, a conversation or runtime that is busy, compacting, starting, restarting or away (`RelayBusyCodes`, `RelayWaitCodes`), `agy_mcp_unavailable`, `codex_writer_busy` | queued | stays queued for 24 hours, then ends as refused for good with `undelivered_24h` |
   | The computer is offline | `machine_offline`, also in the shapes the bus and the manager's own computers give it | queued | stays queued until the computer is back |
-  | Somebody puts it right | a launcher that is missing, signed out, not allowed there or at its limit, an outdated computer, a pick or model that can't run, a refusal of an external launcher's connection (`RelaySetupCodes`) | queued | stays queued until that is done |
+  | Somebody puts it right | a launcher that is missing, signed out, not allowed there or at its limit, an outdated computer, a pick or model that can't run, a refusal of an external launcher's connection (`RelaySetupCodes`), or a Codex resume `CODEX_HOME` mismatch (`assistant_start_failed` with `reason: "codex_home_mismatch"`, normalized to `codex_home_mismatch` in `RelayPausedSetupCodes` for N-1 rolling-upgrade compatibility) | queued | stays queued until that is done; `codex_home_mismatch` pauses timer retries completely until the launcher/segment/setup changes or the owner explicitly retries |
   | Gone | the conversation "is gone" | returned | dropped |
   | The manager's own | an error the manager raises without a code (a pick, model or connection that is gone or cannot be read) | returned | stays queued |
   | Refused for good | any other code, `assistant_supervision_runtime` included | returned | leaves delivery once, by its kind (below) |
@@ -3996,7 +4011,7 @@ Snapshots accompany each message as Claude does (first `turn/start` / `turn/stee
 | ask_user | Blocking MCP | Same tool, `wait: false` included (the answer then arrives as a message, "Asking without holding the turn"). MCP starts before thread id exists; environment carries `proc-…` key, replaced by node with session id on call (`resolveAssistantKey`) |
 | Native request_user_input | — | `item/tool/requestUserInput` → phone question card, answers keyed by question id |
 | Command / file permissions | PermissionRequest hook → phone | `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` / `item/permissions/requestApproval` → same phone `ask` |
-| Lark write confirmation | Bash PreToolUse (`larkgate.go`) | When command approvals are enabled, `larkCheck` classifies the original command through the same recursive wrapper and shell classifier as Bash PreToolUse: reads allowed, writes show Lark card, token access denied. Full access skips command approval callbacks; connector proxies and gated CLI wrappers still enforce business confirmations. Codex decline has no reason; phone feedback / gate explanation reaches model through `turn/steer`, shown as "(Not executed)…" |
+| Lark write confirmation | Bash PreToolUse (`node/larkgate/approval/review.go`) | When command approvals are enabled, `Gate.Check` classifies the original command through the same recursive wrapper and shell classifier as Bash PreToolUse: reads allowed, writes show Lark card, token access denied. Full access skips command approval callbacks; connector proxies and gated CLI wrappers still enforce business confirmations. Codex decline has no reason; phone feedback / gate explanation reaches model through `turn/steer`, shown as "(Not executed)…" |
 | Permission mode | `--permission-mode` / control requests | Each `turn/start` uses `codexPolicy`: Default / Accept edits = `untrusted` + workspace-write with network; Auto / `workspace` = `on-request` + workspace-write without network, escalation for sandbox escape / network passes gate; Plan / `readonly` = `never` + `readOnly` sandbox with `networkAccess: true` (disk writes kernel-denied, loopback reporting and HTTPS reads allowed; announced via `codex_readonly_network_v1`); Allow Everything / `full` = `never` + danger-full-access. The same mapping applies to `thread/start` and `thread/resume`. Switches apply at the next `turn/start`; an active turn keeps its existing policy. Persisted per-session choices win over older rollout settings, including historical `untrusted` + danger-full-access and `untrusted` + read-only turns. No machine defaults or other session settings are rewritten. Managed policy restrictions can still reject native settings and are returned as errors |
 | Effort | `--effort` / control | `turn/start` `effort`, low…max unchanged, gateway support depends on model |
 | Images | base64 image blocks | Files in `~/.persona/uploads/<date>/`, `localImage`; rollout path becomes App thumbnail |
@@ -4038,7 +4053,7 @@ AI twin / Lark `/agent` / scheduled tasks (all `assistant.send`).
 
 Differences:
 
-- **Lark**: credentials never enter runtime. Model uses extension-gate declared tools (`proto.CommandGate.Tool`, arguments are command words); node applies `larkCheck`, then
+- **Lark**: credentials never enter runtime. Model uses extension-gate declared tools (`proto.CommandGate.Tool`, arguments are command words); node applies `Gate.Check`, then
   runs skill scripts locally, credentials only in node proxy. Direct shell commands can't obtain credentials or bypass gates.
 - **Model / effort** selected in runtime (DSH Web GUI); model configuration doesn't select a specific model for these launchers. **Prewarming** unnecessary (persistent runtime).
 - Closing stops only the current turn, leaving the chat in runtime. Changing between runtime and Claude / Codex requires a new chat; another launcher specified on send still goes to the original runtime (`assistantResumeLauncher`).

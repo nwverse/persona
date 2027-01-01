@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"slices"
 	"strings"
@@ -190,7 +191,7 @@ func (s *Service) askLaterMessage(ctx context.Context, ix proto.Interaction, r p
 // renderAskLater writes the message for r, the end of ix's card.
 func (s *Service) renderAskLater(ctx context.Context, ix proto.Interaction, r proto.Resolution) string {
 	m := prompts.AskLater{Internal: questionOwnerSource(ix) == "", When: ix.CreatedAt.In(s.location(ctx)).Format("01-02 15:04")}
-	if ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission {
+	if toolcaps.ForQuestion(ix.ToolName).Park() && ix.Kind == proto.IxPermission {
 		m.Questions = []string{ix.Summary}
 		switch {
 		case r.UserAllowed() || r.UserDenied():

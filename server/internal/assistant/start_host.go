@@ -127,7 +127,7 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 		s.models().RecordStartFailure(ctx, mid, cmp.Or(launcher, r.LegacyLauncher, r.Runtime), err)
 	} else if res.Session.SessionID != "" {
 		s.recordCustodyResolvedLaunch(ctx, mid, res.Session.SessionID, r, custody)
-		if isSubagentOrigin(custody.Origin) && s.models().NamesMode(ctx, r) {
+		if isSubagentOrigin(custody.Origin) && params["permission_mode"] != nil {
 			custody.confirmed = &PlanTask{spawnedSubagent: true, Permission: r.LegacyMode, Capability: r.Capability}
 		}
 		err = s.checkStartedPermission(ctx, custody.confirmed, mid, res.Session, false)

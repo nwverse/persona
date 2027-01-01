@@ -31,6 +31,12 @@ func (c *Component) NamesMode(ctx context.Context, r assistantwire.ResolvedLaunc
 	return c.StartAgentForResolved(ctx, r).StartMode(r.LegacyMode) != ""
 }
 
+// TaskNamesMode is NamesMode for a task's own start, which names what TaskStartMode settles: a mode its launcher does
+// not list is named all the same.
+func (c *Component) TaskNamesMode(ctx context.Context, r assistantwire.ResolvedLaunchWire, mode, capability string, readonly bool) bool {
+	return c.StartAgentForResolved(ctx, r).TaskStartMode(mode, capability, r, nil, readonly, func() string { return proto.ModeDefault }) != ""
+}
+
 // TaskStartMode settles the final node mode after placement and any launcher switch.
 func (a StartAgent) TaskStartMode(mode, capability string, r assistantwire.ResolvedLaunchWire, caller *string, readonly bool, fallback func() string) string {
 	if !a.TakesModes() {

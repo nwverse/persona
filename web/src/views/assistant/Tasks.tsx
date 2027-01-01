@@ -69,7 +69,7 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
  *  was answered on it here (the line then says what was made, though the hub sent the card again without the field). */
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
-import { SentLine } from "./Sent";
+import { SentLine } from "../after-paint";
 import { HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
 import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 import { useShownManager } from "../../lib/manager-choice";

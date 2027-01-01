@@ -85,15 +85,9 @@ func TestRuntimeNewSessionPushedAfterHubReconnect(t *testing.T) {
 
 // While a new connection's listing gate remains closed (sessionListingPending=true), pushes are
 // suppressed, leave a rate-limited log entry that escalates to WARNING once the gate stays
-// closed past sessionGateWarnAt, and sessions.exists fails closed (unavailable). Once the gate
+// closed past the warning threshold, and sessions.exists fails closed (unavailable). Once the gate
 // opens via sessions.list, the row is visible, gate-open is logged, and sessions.exists answers true.
 func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
-	oldEvery, oldWarn := sessionGateLogEvery, sessionGateWarnAt
-	sessionGateLogEvery, sessionGateWarnAt = 120*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() {
-		sessionGateLogEvery, sessionGateWarnAt = oldEvery, oldWarn
-	})
-
 	rh := sharedHost(t)
 	a, _ := runtimeNodeOn(t, rh)
 	listed(t, a)
@@ -103,9 +97,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 	logs := &lockedLogBuffer{}
 	b.logger = log.New(logs, "", 0)
 	b.sessionListingPending.Store(true) // as Serve leaves it until the manager configures or lists
-	b.mu.Lock()
-	b.gateClosedSince = time.Now()
-	b.mu.Unlock()
+	b.listingDrops.Begin(time.Now())
 
 	fresh := "agy-33333333-3333-4333-8333-333333333333"
 	pushFresh := func(title string) {
@@ -132,12 +124,9 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 		t.Fatal("expected sessions.exists error while listing gate has never opened")
 	}
 
-	// Advance past sessionGateWarnAt and sessionGateLogEvery without sleeping, then trigger
+	// Advance past the warning threshold and the log window without sleeping, then trigger
 	// another suppressed push and verify it escalates to WARNING.
-	b.mu.Lock()
-	b.gateClosedSince = time.Now().Add(-2 * time.Minute)
-	b.gateDropLogAt = time.Now().Add(-2 * time.Minute)
-	b.mu.Unlock()
+	b.listingDrops.Begin(time.Now().Add(-2 * time.Minute))
 	pushFresh("after-warn")
 	waitFor(t, "escalated WARNING logged when gate stayed closed", func() bool {
 		return strings.Contains(logs.String(), "WARNING: session list publish blocked")
