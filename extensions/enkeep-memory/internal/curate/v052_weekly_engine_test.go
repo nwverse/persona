@@ -947,6 +947,9 @@ func TestReconcileCheckedDedupAndTransientErrorSafe(t *testing.T) {
 	if !strings.Contains(string(evRaw), "timeout-secret-quote") {
 		t.Fatal("transient-error chat quote was wrongly scrubbed from events.jsonl")
 	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
 	rejDisk := rejectionDiskBytes(t, dir)
 	if strings.Contains(string(rejDisk), "wd-reconcile-gone") || !strings.Contains(string(rejDisk), "wd-reconcile-keep") {
 		t.Fatalf("reconcile rejection disk retention mismatch: %s", rejDisk)

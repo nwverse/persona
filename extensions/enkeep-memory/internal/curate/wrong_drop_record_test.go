@@ -212,10 +212,13 @@ func TestColdWrongLineageTargetRecordsIncomingEvidence(t *testing.T) {
 
 func TestNearWrongLineageDropRecordsAtEntryGate(t *testing.T) {
 	c, e, _, _ := wrongDropFixture(t)
-	e.Text = "archive potting soil receipts in the garden binder carefully"
-	e.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "synthetic-project"}}
+	e.Facet = entry.Tools
+	e.Object = "fixture-kiln"
+	e.Scopes = []entry.Scope{{Kind: entry.ScopeObject, Name: "fixture-room"}}
+	rootText := "Inspect the ceramic filter gauge before starting the kiln at 800 degrees"
+	e.Text = strings.Replace(rootText, "starting", "heating", 1)
 	ts := entry.LineageTombstone{
-		TextFingerprint: "archive potting soil receipts in the garden binder careful",
+		TextFingerprint: rootText,
 		NearScope:       store.EntryObjectScope(e), MarkedAt: "2027-01-02",
 	}
 	c.St.S.WrongLineages = []entry.LineageTombstone{ts}
