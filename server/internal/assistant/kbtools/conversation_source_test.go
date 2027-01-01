@@ -262,6 +262,9 @@ func TestWorkerOwnerMainSearch(t *testing.T) {
 	}{
 		{"bound", "main", "atlas", 1},
 		{"unbound", "main", "", 1},
+		{"registered_former", "former", "atlas", 1},
+		{"former_off", "former", "atlas", 0},
+		{"former_unregistered", "former", "atlas", 0},
 		{"cross", "main", "", 1},
 		{"off", "main", "atlas", 0},
 		{"old_provider", "main", "atlas", 0},
@@ -277,7 +280,7 @@ func TestWorkerOwnerMainSearch(t *testing.T) {
 		{"mixed", "main", "atlas", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			enabled := tc.name != "off"
+			enabled := tc.name != "off" && tc.name != "former_off"
 			h.outward = tc.name == "outward"
 			opening := false
 			c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
@@ -299,7 +302,7 @@ func TestWorkerOwnerMainSearch(t *testing.T) {
 					page.Entries = []wire.MemoryEntry{row}
 				}
 				return []wire.MemoryEntriesResult{page}
-			}), WithSessionPlaces(h.SessionPlaces), WithWorkerOwnerMain(func(context.Context) bool { return enabled }), WithWorkerCrossProjectSearch(func(context.Context) bool { return tc.name == "cross" || tc.name == "sensitive_project" }))
+			}), WithSessionPlaces(h.SessionPlaces), WithWorkerOwnerMain(func(context.Context) bool { return enabled }, func(_ context.Context, id string) bool { return id == "former" && tc.name != "former_unregistered" }), WithWorkerCrossProjectSearch(func(context.Context) bool { return tc.name == "cross" || tc.name == "sensitive_project" }))
 			search := c.WorkerSearch(func(context.Context) (string, string) { return "task", tc.project }, t.Logf)
 			rows, _, _ := search(t.Context(), "Which color for delivery?")
 			if len(rows) != tc.want {

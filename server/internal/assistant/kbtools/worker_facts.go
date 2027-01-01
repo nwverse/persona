@@ -26,7 +26,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 			return nil, "", false
 		}
 		start := time.Now()
-		scope := workerScope{all: c.crossProjectSearch(ctx), main: c.workerOwnerMain != nil && c.workerOwnerMain(ctx)}
+		scope := workerScope{all: c.crossProjectSearch(ctx), former: c.formerMain, main: c.workerOwnerMain != nil && c.workerOwnerMain(ctx)}
 		timeout := semanticSearchTimeout
 		if scope.all {
 			timeout = memoryapp.SharedSearchTimeout

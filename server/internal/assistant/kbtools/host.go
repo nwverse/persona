@@ -104,6 +104,7 @@ type Component struct {
 	host               Host
 	sessionPlaces      sessionPlaceLookup
 	workerOwnerMain    func(context.Context) bool
+	formerMain         func(context.Context, string) bool
 	workerCrossProject func(context.Context) bool
 	syncSource         syncReader
 	memorySource       any
