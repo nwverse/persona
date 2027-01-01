@@ -16,4 +16,3 @@ computerport.CuaHostBridge.SetNoLock lock-method
 screenport.HelperInstaller.InstallHelper any-result
 screenport.Media.Dial any-result
 screenport.Media.Phone any-result
-secgate/readonlyreport.Host.AcceptReport any-result

@@ -759,6 +759,36 @@ pub unsafe extern "C" fn persona_core_project_agent_names(input: *const u8, leng
     unsafe { replay_json(input, length, persona_core_domain::agent_names::project_json) }
 }
 
+/// Read or write forwarded context blocks without opening their links.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_forward(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::forward::project_json) }
+}
+
+/// Classify an instant in a caller-provided calendar.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_time_rule(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::time_rule::project_json) }
+}
+
+/// Bound an encoded argument object, returning the JSON document itself.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::input_clip::project_json) }
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

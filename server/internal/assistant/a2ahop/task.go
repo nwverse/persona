@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -20,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
-	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -837,6 +838,24 @@ func (s *Engine) checkResolvedLaunchCeiling(ctx context.Context, launch *a2aLaun
 	return fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": exceeded, "ceiling": launch.CallerCeiling, "source": why}))
 }
 
+func sameReadScopeRequest(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == len(b)
+	}
+	type scopeReq struct {
+		Sources   []string `json:"sources"`
+		Tools     []string `json:"tools"`
+		ChatScope *struct {
+			AllowedChats       []string `json:"allowed_chats"`
+			ExcludeDirectChats *bool    `json:"exclude_direct_chats"`
+		} `json:"chat_scope"`
+	}
+	var x, y scopeReq
+	return jsonv2.Unmarshal(a, &x, jsonv2.RejectUnknownMembers(true)) == nil &&
+		jsonv2.Unmarshal(b, &y, jsonv2.RejectUnknownMembers(true)) == nil &&
+		reflect.DeepEqual(x, y)
+}
+
 func CheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	if err != nil {
 		return nil, err
@@ -855,7 +874,7 @@ func CheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake b
 			t.Launch.Runtime == launch.Runtime && t.Launch.Channel == launch.Channel && t.Launch.Model == launch.Model &&
 			t.Launch.Effort == launch.Effort && t.Launch.Speed == launch.Speed && t.Launch.Capability == launch.Capability &&
 			t.Launch.PermissionMode == launch.PermissionMode && t.Launch.Dispatch == launch.Dispatch && t.Launch.Branch == launch.Branch
-		targetMatches = targetMatches && toolscope.SameRequest(t.Launch.ReadRequest, launch.ReadRequest) && t.Launch.Tier == launch.Tier // the tier as named, not what it resolved to
+		targetMatches = targetMatches && sameReadScopeRequest(t.Launch.ReadRequest, launch.ReadRequest) && t.Launch.Tier == launch.Tier // the tier as named, not what it resolved to
 		if t.Launch.Dispatch {
 			textMatches = t.Launch.PromptHash == launch.PromptHash
 		}

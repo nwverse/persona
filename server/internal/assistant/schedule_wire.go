@@ -20,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -41,7 +40,8 @@ func (s *Service) schedule() *schedule.Component {
 		schedule.WithMachineFallback(host),
 		schedule.WithReadyGate(host),
 		schedule.WithTodoBook(host),
-		schedule.WithCollaborators(&s.fleet.done, &s.originDevices, &s.sendFanout.Woken, &s.titles, s.origins, &s.stopping, s.skillOwner()),
+		schedule.WithCollaborators(&s.fleet.done, &s.originDevices, &s.sendFanout.Woken, &s.titles, s.origins,
+			func() *relay.Ledger { return s.relays }, &s.humanSent.book, s.guestBook(), &s.writerLease, s.capabilityInventory, &s.storeFn, &s.stopping, s.skillOwner()),
 		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
@@ -111,23 +111,8 @@ func (h scheduleHost) IsDirectionLeader(ctx context.Context, sessionID string) b
 func (h scheduleHost) UnassignedDirectionTodos(ctx context.Context, lead string) string {
 	return h.s.directionUnassignedTodos(ctx, lead)
 }
-func (h scheduleHost) EnsureFanoutLoaded(ctx context.Context) { h.s.relays.EnsureLoaded(ctx) }
 func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
 	return h.s.exitPolicy(ctx, text, sid, space).Redacts()
-}
-
-func (h scheduleHost) HandedOver(id string) bool { return h.s.relays.HandedOver(id) }
-
-func (h scheduleHost) HumanSentFirst(session string, text string, line string) bool {
-	return h.s.humanSent.hasFirst(session, text, line)
-}
-
-func (h scheduleHost) HumanSentHas(session string, id string, text string, picture bool, line string) bool {
-	return h.s.humanSent.has(session, id, text, picture, line)
-}
-
-func (h scheduleHost) IsGuest(ctx context.Context, machine string, session string) bool {
-	return h.s.isGuest(ctx, machine, session)
 }
 
 func (h scheduleHost) IsInboxAgent(sessionID string) bool { return h.s.isInboxAgent(sessionID) }
@@ -138,16 +123,6 @@ func (h scheduleHost) IsInboxModelCall(ctx context.Context, machine string, sess
 
 func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool {
 	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
-}
-
-func (h scheduleHost) KeepNoticeLater(to string, src string, title string, text string) (int, bool) {
-	return h.s.keepRelayLater(to, relay.Message{
-		From:      src,
-		FromTitle: title,
-		Tool:      src,
-		Text:      text,
-		At:        time.Now().UTC(),
-	})
 }
 
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
@@ -207,14 +182,6 @@ func (h scheduleHost) NodeCall(ctx context.Context, machine string, method strin
 		return h.s.nodeCall(ctx, machine, method, params, out)
 	}
 	return h.s.call(ctx, machine, method, params, out)
-}
-
-func (h scheduleHost) ObserveStoreWriteErr(err error) { h.s.observeStoreWriteErr(err) }
-
-func (h scheduleHost) OwnerHold(now time.Time) func(schedule.Task, time.Time) time.Duration {
-	present := h.s.relays.Presence(now)
-	limits := h.s.relays.Timings()
-	return func(task schedule.Task, due time.Time) time.Duration { return runHold(limits, present, task, due, now) }
 }
 
 func (h scheduleHost) PrepareSpace(ctx context.Context, machine string, space string) (string, error) {
@@ -280,8 +247,6 @@ func (h scheduleHost) ScheduleFailureTarget(ctx context.Context, t schedule.Task
 	return h.s.scheduleFailureTarget(ctx, t)
 }
 
-func (h scheduleHost) ScheduledWake(id string, now time.Time) { h.s.relays.ScheduledWake(id, now) }
-
 func (h scheduleHost) SelfSpace(ctx context.Context, self string) (string, bool) {
 	return h.s.selfSpace(ctx, self)
 }
@@ -292,10 +257,6 @@ func (h scheduleHost) SendModel(ctx context.Context, machine string, sid string,
 
 func (h scheduleHost) SettingsMachineID(ctx context.Context) string {
 	return h.s.settingsMachineID(ctx)
-}
-
-func (h scheduleHost) SkillCatalogFor(ctx context.Context, machine string, sid string, params map[string]any) (assistantskills.Catalog, error) {
-	return h.s.skillCatalogFor(ctx, machine, sid, params)
 }
 
 func (h scheduleHost) SnapshotOld() { h.s.snapshotOld() }
@@ -320,8 +281,6 @@ func (s *Service) pageRoutineRunRecorded(ctx context.Context, routine, runID, ma
 	s.pageRoutine().RunRecorded(ctx, routine, runID, machine, session)
 }
 
-func (h scheduleHost) StoreInstalled() bool { return h.s.storeInstalled() }
-
 func (h scheduleHost) TaskKnowledge(ctx context.Context) (string, bool) {
 	if !h.s.kbReady(ctx) {
 		return "", false
@@ -333,16 +292,7 @@ func (h scheduleHost) TransientTriageOn(ctx context.Context) bool {
 	return h.s.triageSwitches(ctx).transientOn()
 }
 
-func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error {
-	return h.s.validateTaskSelections(ctx, machine, sid, params, promptSelections)
-}
-
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
-
-func (scheduleHost) SendUnknown(err error) bool { return sendUnknown(err) }
-func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
-	return withTaskViewMemo(ctx)
-}
 
 func (h scheduleHost) ReadinessAssess(ctx context.Context, probe bool, wait time.Duration) readiness.Readiness {
 	return h.s.readiness().Assess(ctx, probe, wait)

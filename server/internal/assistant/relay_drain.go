@@ -48,15 +48,7 @@ func (s *Service) holdMainBackground(ctx context.Context, to string, msg relay.M
 }
 
 func runHold(limits relay.Timing, present map[string]time.Time, t schedule.Task, due, now time.Time) time.Duration {
-	id := t.RunSessionID
-	if t.ContinuesSource() {
-		id = t.SessionID
-	}
-	if id == "" {
-		return 0
-	}
-	spoke, ok := present[id]
-	return supervisequeue.RunHold(spoke, ok, due, now, limits.Present, limits.Decision)
+	return schedule.RunHold(limits, present, t, due, now)
 }
 
 // drainRelays delivers the next queued message to every conversation of the machine that is not running (called

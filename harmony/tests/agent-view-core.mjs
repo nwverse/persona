@@ -102,6 +102,18 @@ export function hostReplyLanguage(input) {
   return project(12, 'reply_language', input);
 }
 
+export function hostForward(input) {
+  return project(12, 'forward', input);
+}
+
+export function hostTimeRule(input) {
+  return project(12, 'time_rule', input);
+}
+
+export function hostInputClip(input) {
+  return project(12, 'input_clip', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

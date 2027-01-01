@@ -7,7 +7,7 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -99,7 +99,7 @@ func HandleStart[T any](
 	}
 	ctx := ownerCtx(r.Context())
 	if in.ScheduleGrant {
-		ctx = schedule.ScheduleGranting(ctx)
+		ctx = scheduledrun.ScheduleGranting(ctx)
 	}
 	out, err := run(ctx, r.PathValue("id"), in.Tasks, in.Remember, in.SkipIndices, in.AllowOverlapIndices, MarkOwnerConfirmed(in.Permissions, in.ConfirmUnverified), in.StartReadyOnly)
 	if err != nil {
