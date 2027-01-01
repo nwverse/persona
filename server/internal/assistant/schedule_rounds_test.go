@@ -186,7 +186,7 @@ func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 				t.Fatalf("a %s step started before the owner's Start", step)
 			}
 			task, _ := taskByID(g.s, "deps")
-			if task.OwnerConfigTrust == nil || task.OwnerConfigTrust.Fingerprint == "" {
+			if !task.HasOwnerTrust() || task.OwnerTrustFingerprint() == "" {
 				t.Fatal("the owner fingerprint was lost from the schedule")
 			}
 
@@ -199,8 +199,8 @@ func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
 			}
 			waitFor(t, "the approved step's agent", func() bool { return startCount(g.f) == 1 })
 			again, _ := taskByID(g.s, "deps")
-			if again.OwnerConfigTrust == nil || again.OwnerConfigTrust.Fingerprint != task.OwnerConfigTrust.Fingerprint {
-				t.Fatalf("the Start changed the owner fingerprint: before=%+v after=%+v", task.OwnerConfigTrust, again.OwnerConfigTrust)
+			if !again.HasOwnerTrust() || again.OwnerTrustFingerprint() != task.OwnerTrustFingerprint() {
+				t.Fatalf("the Start changed the owner fingerprint: before=%q after=%q", task.OwnerTrustFingerprint(), again.OwnerTrustFingerprint())
 			}
 		})
 	}

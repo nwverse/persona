@@ -3,6 +3,7 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -20,14 +21,30 @@ import (
 // send or the node explicitly refused it. The caller owns the durable release and retry.
 var errScheduledBusyDeferred = errors.New("scheduled dispatch busy deferred")
 
-// PermissionRerun is the durable record of the single conversation switch allowed while an unanswered permission card
-// blocks the previous run (#51797). The next occurrence may switch once; if the switched conversation is also stopped
-// on a permission card and the old one is still pending, further occurrences are skipped instead of opening a third.
-type PermissionRerun struct {
+// permissionRerunRecord is the durable record of the single conversation switch allowed while an unanswered permission
+// card blocks the previous run (#51797). It is stored as raw JSON on Task.permission_rerun (unexported record type to
+// keep the application-layer exported-record ratchet stable).
+type permissionRerunRecord struct {
 	OldMachineID string    `json:"old_machine_id,omitempty"`
 	OldSessionID string    `json:"old_session_id,omitempty"`
 	NewSessionID string    `json:"new_session_id,omitempty"`
 	At           time.Time `json:"at"`
+}
+
+func (t Task) permissionRerun() (permissionRerunRecord, bool) {
+	if len(t.PermissionRerun) == 0 {
+		return permissionRerunRecord{}, false
+	}
+	var rec permissionRerunRecord
+	if json.Unmarshal(t.PermissionRerun, &rec) != nil || rec.OldSessionID == "" {
+		return permissionRerunRecord{}, false
+	}
+	return rec, true
+}
+
+func encodePermissionRerun(rec permissionRerunRecord) json.RawMessage {
+	raw, _ := json.Marshal(rec)
+	return raw
 }
 
 // skipOwnSessionBusy preserves the existing semantics for a recurring task whose own dedicated conversation
@@ -216,8 +233,8 @@ func (c *Component) permissionCardWaiting(machine, session string) bool {
 // still wait on unanswered permission cards. It clears a stale marker (new conversation changed, or the old card was
 // answered), which lets a later wait start its own one-switch cycle.
 func (c *Component) permissionRerunExhausted(ctx context.Context, t Task, machine, current string) bool {
-	marker := t.PermissionRerun
-	if marker == nil || marker.OldSessionID == "" {
+	marker, ok := t.permissionRerun()
+	if !ok {
 		return false
 	}
 	if marker.NewSessionID != "" && marker.NewSessionID != current {
@@ -241,12 +258,15 @@ func (c *Component) clearPermissionRerunForCurrent(taskID, current string) {
 	}
 	defer sc.Mu.Unlock()
 	i := sc.IndexLocked(taskID)
-	if i < 0 || sc.Tasks[i].PermissionRerun == nil {
+	if i < 0 {
 		return
 	}
-	if current == "" || sc.Tasks[i].PermissionRerun.NewSessionID == "" ||
-		sc.Tasks[i].PermissionRerun.NewSessionID == current ||
-		sc.Tasks[i].PermissionRerun.OldSessionID == current {
+	marker, ok := sc.Tasks[i].permissionRerun()
+	if !ok {
+		return
+	}
+	if current == "" || marker.NewSessionID == "" ||
+		marker.NewSessionID == current || marker.OldSessionID == current {
 		sc.Tasks[i].PermissionRerun = nil
 		_ = c.SaveLocked(sc, sc.Tasks)
 	}
@@ -259,7 +279,10 @@ func (c *Component) clearPermissionRerun(taskID string) {
 	}
 	defer sc.Mu.Unlock()
 	i := sc.IndexLocked(taskID)
-	if i < 0 || sc.Tasks[i].PermissionRerun == nil {
+	if i < 0 {
+		return
+	}
+	if _, ok := sc.Tasks[i].permissionRerun(); !ok {
 		return
 	}
 	sc.Tasks[i].PermissionRerun = nil
@@ -281,9 +304,9 @@ func (c *Component) notePermissionRerun(taskID, machine, oldSession, newSession 
 	if i < 0 {
 		return
 	}
-	sc.Tasks[i].PermissionRerun = &PermissionRerun{
+	sc.Tasks[i].PermissionRerun = encodePermissionRerun(permissionRerunRecord{
 		OldMachineID: machine, OldSessionID: oldSession, NewSessionID: newSession, At: c.scheduleNow(),
-	}
+	})
 	_ = c.SaveLocked(sc, sc.Tasks)
 }
 

@@ -36,8 +36,8 @@ func TestOwnerConfigTrustAppRoutes(t *testing.T) {
 		t.Fatal("task not stored")
 	}
 	want := schedule.OwnerConfigFingerprint(task)
-	if task.OwnerConfigTrust == nil || task.OwnerConfigTrust.Fingerprint != want {
-		t.Fatalf("app create did not stamp the owner fingerprint: %+v", task.OwnerConfigTrust)
+	if !task.HasOwnerTrust() || task.OwnerTrustFingerprint() != want {
+		t.Fatalf("app create did not stamp the owner fingerprint: %q", task.OwnerTrustFingerprint())
 	}
 	if strings.Contains(rec.Body.String(), "start_grant") || strings.Contains(rec.Body.String(), "config_fingerprint") {
 		t.Fatalf("the create response projects the internal trust record: %s", rec.Body.String())
@@ -57,8 +57,8 @@ func TestOwnerConfigTrustAppRoutes(t *testing.T) {
 		t.Fatalf("title edit: %d %s", edit.Code, edit.Body.String())
 	}
 	task, _ = taskByID(s, id)
-	if task.OwnerConfigTrust == nil || task.OwnerConfigTrust.Fingerprint != want {
-		t.Fatalf("a metadata-only edit rewrote the fingerprint: %+v want %s", task.OwnerConfigTrust, want)
+	if !task.HasOwnerTrust() || task.OwnerTrustFingerprint() != want {
+		t.Fatalf("a metadata-only edit rewrote the fingerprint: %q want %s", task.OwnerTrustFingerprint(), want)
 	}
 
 	// A prompt change from the app re-attests the new config.
@@ -68,8 +68,8 @@ func TestOwnerConfigTrustAppRoutes(t *testing.T) {
 	}
 	task, _ = taskByID(s, id)
 	want2 := schedule.OwnerConfigFingerprint(task)
-	if task.OwnerConfigTrust == nil || task.OwnerConfigTrust.Fingerprint != want2 || want2 == want {
-		t.Fatalf("an app prompt edit did not re-attest: %+v", task.OwnerConfigTrust)
+	if !task.HasOwnerTrust() || task.OwnerTrustFingerprint() != want2 || want2 == want {
+		t.Fatalf("an app prompt edit did not re-attest: %q", task.OwnerTrustFingerprint())
 	}
 }
 
@@ -96,8 +96,8 @@ func TestOwnerConfigTrustToolWriteConditions(t *testing.T) {
 		t.Fatal("created tool routine not found")
 	}
 	clean, _ := taskByID(s, id)
-	if clean.OwnerConfigTrust == nil || clean.OwnerConfigTrust.Fingerprint != schedule.OwnerConfigFingerprint(clean) {
-		t.Fatalf("a clean owner turn did not stamp: %+v", clean.OwnerConfigTrust)
+	if !clean.HasOwnerTrust() || clean.OwnerTrustFingerprint() != schedule.OwnerConfigFingerprint(clean) {
+		t.Fatalf("a clean owner turn did not stamp: %q", clean.OwnerTrustFingerprint())
 	}
 
 	// The same owner conversation now reads the web; its prompt edit is origin-allowed but must not re-attest.
@@ -111,8 +111,8 @@ func TestOwnerConfigTrustToolWriteConditions(t *testing.T) {
 		t.Fatalf("the origin conversation edit was rejected: %v", err)
 	}
 	tainted, _ := taskByID(s, id)
-	if tainted.OwnerConfigTrust == nil || tainted.OwnerConfigTrust.Fingerprint == schedule.OwnerConfigFingerprint(tainted) {
-		t.Fatalf("a tainted prompt edit was attested: %+v", tainted.OwnerConfigTrust)
+	if !tainted.HasOwnerTrust() || tainted.OwnerTrustFingerprint() == schedule.OwnerConfigFingerprint(tainted) {
+		t.Fatalf("a tainted prompt edit was attested: %q", tainted.OwnerTrustFingerprint())
 	}
 
 	// A local Bash call is not external content: a new routine from that turn is attested.
@@ -133,9 +133,9 @@ func TestOwnerConfigTrustToolWriteConditions(t *testing.T) {
 		}
 	}
 	local, ok := taskByID(s, localID)
-	if !ok || local.OwnerConfigTrust == nil ||
-		local.OwnerConfigTrust.Fingerprint != schedule.OwnerConfigFingerprint(local) {
-		t.Fatalf("a local-command turn should be attested: ok=%v trust=%+v", ok, local.OwnerConfigTrust)
+	if !ok || !local.HasOwnerTrust() ||
+		local.OwnerTrustFingerprint() != schedule.OwnerConfigFingerprint(local) {
+		t.Fatalf("a local-command turn should be attested: ok=%v trust=%q", ok, local.OwnerTrustFingerprint())
 	}
 }
 
@@ -146,7 +146,7 @@ func TestLegacyTaskWithoutFingerprintWaits(t *testing.T) {
 	if !ok {
 		t.Fatal("fixture task missing")
 	}
-	task.OwnerConfigTrust = nil
+	task.ClearOwnerTrust()
 	setTasks(g.s, task)
 	machine, session := g.round("deps", nil)
 	if _, out := g.plan(machine, session, "/wt/app/x"); !waitsForStart(out) {

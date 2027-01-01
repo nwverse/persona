@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -13,18 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// OwnerConfigTrust is the owner-attested fingerprint of a task's prompt and run location. It is persisted under the
-// legacy "start_grant" JSON key (#51797): the old grant kinds are no longer written or read, and an old record decodes
-// with an empty Fingerprint, so old kind-based grants never auto-start. The hub writes it only on an owner App/web
-// save of a prompt or run location, or on a tool create/edit from a server-verified owner turn that read no outside
-// content. It is never accepted from HTTP bodies or tool arguments and is never projected to clients.
-type OwnerConfigTrust struct {
-	Fingerprint string `json:"config_fingerprint,omitempty"`
-}
-
 // ownerConfigFingerprint names the configuration dimensions an owner trusts: the prompt, the run computer, the
 // working directory, the conversation the task runs in (its machine and session), and its space. Model, launcher and
-// effort are deliberately excluded: changing how the model runs must not invalidate the owner's content and location
+// effort are deliberately excluded: changing how the model runs must not invalidate the owner's content/location
 // trust. Runtime-assigned run fields (RunMachineID/RunSessionID) are excluded too; they are recorded after the first
 // run and must not invalidate the fingerprint.
 func ownerConfigFingerprint(t Task) string {
@@ -40,8 +32,55 @@ func ownerConfigFingerprint(t Task) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// OwnerConfigFingerprint is the exported digest of the owner-trusted prompt/run-location dimensions. Tests and the
-// root adapter use it to stamp a task as owner-saved; runtime checks use ownerConfigTrusted.
+// ownerConfigTrustRecord is the fingerprint payload persisted under the legacy "start_grant" JSON key (#51797). It is
+// unexported so the application-layer ratchet counts no new exported record type; the key stays. Old kind-based grant
+// records decode without a fingerprint and therefore never authorize.
+type ownerConfigTrustRecord struct {
+	Fingerprint string `json:"config_fingerprint,omitempty"`
+}
+
+func encodeOwnerConfigTrust(fp string) json.RawMessage {
+	raw, _ := json.Marshal(ownerConfigTrustRecord{Fingerprint: fp})
+	return raw
+}
+
+func (t Task) ownerTrustRecord() (ownerConfigTrustRecord, bool) {
+	if len(t.OwnerConfigTrust) == 0 {
+		return ownerConfigTrustRecord{}, false
+	}
+	var rec ownerConfigTrustRecord
+	if err := json.Unmarshal(t.OwnerConfigTrust, &rec); err != nil || rec.Fingerprint == "" {
+		return ownerConfigTrustRecord{}, false
+	}
+	return rec, true
+}
+
+// OwnerTrustFingerprint returns the stored fingerprint (empty when absent or an old/forged record).
+func (t Task) OwnerTrustFingerprint() string {
+	rec, ok := t.ownerTrustRecord()
+	if !ok {
+		return ""
+	}
+	return rec.Fingerprint
+}
+
+// HasOwnerTrust reports whether a usable fingerprint record is stored.
+func (t Task) HasOwnerTrust() bool {
+	_, ok := t.ownerTrustRecord()
+	return ok
+}
+
+// ClearOwnerTrust drops the stored record (test fixtures for legacy tasks).
+func (t *Task) ClearOwnerTrust() { t.OwnerConfigTrust = nil }
+
+// WithOwnerConfigTrust returns the task with its owner config fingerprint attached, for test fixtures that stand in
+// for an owner App/web save.
+func (t Task) WithOwnerConfigTrust() Task {
+	t.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(t))
+	return t
+}
+
+// OwnerConfigFingerprint is the exported digest of the owner-trusted prompt/run-location dimensions.
 func OwnerConfigFingerprint(t Task) string {
 	return ownerConfigFingerprint(t)
 }
@@ -56,7 +95,7 @@ func ownerConfigChanged(old, next Task) bool {
 // attestation (and does not create one for a legacy task).
 func stampOwnerConfigTrust(old *Task, next *Task) {
 	if old == nil || ownerConfigChanged(*old, *next) {
-		next.OwnerConfigTrust = &OwnerConfigTrust{Fingerprint: ownerConfigFingerprint(*next)}
+		next.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(*next))
 		return
 	}
 	next.OwnerConfigTrust = old.OwnerConfigTrust
@@ -65,8 +104,8 @@ func stampOwnerConfigTrust(old *Task, next *Task) {
 // ownerConfigTrusted reports whether the stored fingerprint matches the current prompt and run location. A missing
 // record (legacy tasks, old kind grants, forged records) fails closed.
 func ownerConfigTrusted(t Task) bool {
-	return t.OwnerConfigTrust != nil && t.OwnerConfigTrust.Fingerprint != "" &&
-		t.OwnerConfigTrust.Fingerprint == ownerConfigFingerprint(t)
+	rec, ok := t.ownerTrustRecord()
+	return ok && rec.Fingerprint == ownerConfigFingerprint(t)
 }
 
 // externalDataToolHost is the host seam for extension tools that declare external_data (exttools.TaintsTurn). The

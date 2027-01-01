@@ -655,11 +655,8 @@ func (g *grantFixture) setItems(items []proto.Item) {
 }
 
 func depsTask() schedule.Task {
-	t := schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the app's dependencies and open a PR", Repeat: schedule.RepeatDaily,
-		Time: "09:00", Enabled: true, CreatedBy: "assistant"}
-	// The fixture stands in for an owner App/web save: the owner attested this exact prompt and run location.
-	t.OwnerConfigTrust = &schedule.OwnerConfigTrust{Fingerprint: schedule.OwnerConfigFingerprint(t)}
-	return t
+	return schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the app's dependencies and open a PR", Repeat: schedule.RepeatDaily,
+		Time: "09:00", Enabled: true, CreatedBy: "assistant"}.WithOwnerConfigTrust()
 }
 
 // round runs task id the way the scheduler does and gives its conversation the turn that round started: what came before

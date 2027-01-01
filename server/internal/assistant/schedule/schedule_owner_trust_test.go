@@ -47,11 +47,11 @@ func TestOwnerConfigTrustedFailClosed(t *testing.T) {
 	if ownerConfigTrusted(task) {
 		t.Fatal("a task without a fingerprint was trusted")
 	}
-	task.OwnerConfigTrust = &OwnerConfigTrust{Fingerprint: "old"}
+	task.OwnerConfigTrust = encodeOwnerConfigTrust("old")
 	if ownerConfigTrusted(task) {
 		t.Fatal("a mismatched fingerprint was trusted")
 	}
-	task.OwnerConfigTrust.Fingerprint = ownerConfigFingerprint(task)
+	task.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(task))
 	if !ownerConfigTrusted(task) {
 		t.Fatal("a matching fingerprint was not trusted")
 	}
@@ -78,14 +78,12 @@ func TestOwnerConfigTrustRollbackShape(t *testing.T) {
 
 	// An old kind-based grant decodes to an empty new fingerprint and is treated as no trust.
 	oldRecord := `{"start_grant":{"kinds":["box|/wt|edit"],"basis":"old-basis","granted_at":"2026-12-31T00:00:00Z"}}`
-	var modern struct {
-		StartGrant *OwnerConfigTrust `json:"start_grant"`
-	}
-	if err := json.Unmarshal([]byte(oldRecord), &modern); err != nil {
+	var oldTask Task
+	if err := json.Unmarshal([]byte(oldRecord), &oldTask); err != nil {
 		t.Fatal(err)
 	}
-	if modern.StartGrant == nil || modern.StartGrant.Fingerprint != "" {
-		t.Fatalf("an old kind grant must yield no fingerprint: %+v", modern.StartGrant)
+	if ownerConfigTrusted(oldTask) {
+		t.Fatal("an old kind grant must not be trusted")
 	}
 	var task Task
 	if err := json.Unmarshal([]byte(`{"prompt":"p","start_grant":{"config_fingerprint":"`+ownerConfigFingerprint(Task{Prompt: "p"})+`"}}`), &task); err != nil {

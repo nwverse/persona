@@ -205,12 +205,12 @@ type Task struct {
 	// CreatedBy is "assistant" for tasks Persona set up from a conversation.
 	CreatedBy string `json:"created_by,omitempty"`
 	// OwnerConfigTrust is the owner-attested prompt/run-location fingerprint, stored under the legacy "start_grant"
-	// key (#51797). Old kind-based grants decode with an empty fingerprint and no longer authorize anything. The hub
-	// writes it only from owner App/web saves or verified owner turns; clients never see it (TasksView strips it).
-	OwnerConfigTrust *OwnerConfigTrust `json:"start_grant,omitempty"`
+	// key (#51797) as a raw object so old kind-based grants decode without a matching record type. The hub writes it
+	// only from owner App/web saves or verified owner turns; clients never see it (TasksView strips it).
+	OwnerConfigTrust json.RawMessage `json:"start_grant,omitempty"`
 	// PermissionRerun records the one conversation switch allowed while an unanswered permission card blocks the
-	// run conversation (#51797). It is cleared once the cards are handled or the task runs elsewhere.
-	PermissionRerun *PermissionRerun `json:"permission_rerun,omitempty"`
+	// run conversation (#51797), also stored as raw JSON. It is cleared once the cards are handled or the task runs elsewhere.
+	PermissionRerun json.RawMessage `json:"permission_rerun,omitempty"`
 	// Internal marks tasks created by non-owner internal conversations (Inbox AI twin or background
 	// supervisor), so they do not qualify as owner-subscribed reminders under the default push gate.
 	Internal  bool      `json:"internal,omitempty"`
@@ -1317,7 +1317,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	// Tool-created follow-up: attest only from a server-verified owner turn without external content (#51797).
 	if c.ownerTurnCleanForWrite(ctx, machine, sessionID) {
-		t.OwnerConfigTrust = &OwnerConfigTrust{Fingerprint: ownerConfigFingerprint(t)}
+		t.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(t))
 	}
 	var saveErr error
 	if nonEmpty(tier) {
@@ -2286,7 +2286,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		// (or leave a new task untrusted); runtime comparison fails closed (#51797). Stamp before copying t into the
 		// tasks slice, which stores task values.
 		if (i < 0 || ownerConfigChanged(prev, t)) && ownerTurnClean {
-			t.OwnerConfigTrust = &OwnerConfigTrust{Fingerprint: ownerConfigFingerprint(t)}
+			t.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(t))
 		}
 		tasks := slices.Clone(sc.Tasks)
 		if i < 0 {

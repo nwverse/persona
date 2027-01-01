@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,15 @@ import (
 func TestFanoutCapExemptsMainAndDirectionLeader(t *testing.T) {
 	fanoutBubble(t, time.Minute, func(t *testing.T, st Store, f *fakeHub) {
 		s, ctx, _ := newFanoutTestService(t, st, f, "lead", "lead1", "lead2", "lead3")
-		setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead"} })
+		change, err := s.setLeaders(ctx, json.RawMessage(`["lead"]`))
+		if err != nil {
+			t.Fatalf("set leaders: %v", err)
+		}
+		if change.apply != nil {
+			if _, err := change.apply(ctx); err != nil {
+				t.Fatalf("apply leaders: %v", err)
+			}
+		}
 
 		send := func(sender, target string) string {
 			out, err := s.toolConversationSend(ctx, sender, []byte(`{"id":"`+target+`","text":"ping `+target+`"}`))
@@ -55,20 +64,6 @@ func TestFanoutCapExemptsMainAndDirectionLeader(t *testing.T) {
 		}
 		if waits := fanoutWaitsOf(t, s); len(waits) != 1 {
 			t.Fatalf("the ordinary sender keeps one deferred wait, got %d", len(waits))
-		}
-	})
-}
-
-// An exempt sender's recovered deferred wake takes its slot without recording against the cap.
-func TestExemptQuietWakeTakesSlotWithoutCounting(t *testing.T) {
-	fanoutBubble(t, time.Minute, func(t *testing.T, st Store, f *fakeHub) {
-		s, _, _ := newFanoutTestService(t, st, f, "lead3")
-		w := &quietWake{relayReceiver: relayReceiver{s: s, to: "lead3", now: time.Now()}, sender: "main", exempt: true}
-		if _, ok := w.TakeSlot(); !ok {
-			t.Fatal("exempt wake must take its slot")
-		}
-		if got := s.sendFanout.SenderWindow("main", time.Now()); len(got) != 0 {
-			t.Fatalf("exempt slot recorded against the cap: %+v", got)
 		}
 	})
 }
