@@ -88,8 +88,15 @@ object PersonRefs {
 
     private val PASCAL_INTERNAL_UPPER_RE = Regex("^[A-Z][a-z]+[A-Z]")
 
+    /** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
+     *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
+    const val MAX_QUERY_CODE_POINTS = 128
+
+    // Up to 128 * 12 = 1536 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+    // before enforcing the decoded 128-code-point bound (full query for source-scoped URIs, bare ID for
+    // source-less URIs so older-hub bare-ID fallback in PeopleLookupRepository stays reachable).
     private val PERSONA_PERSON_RE = Regex(
-        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,128})$""",
+        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,1536})$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -108,7 +115,7 @@ object PersonRefs {
     )
 
     private val PERSONA_LINK_SCAN_RE = Regex(
-        """persona://person/(?:[a-z0-9][a-z0-9_-]{0,31}/)?[^/?#\s)"'`<>]{1,128}""",
+        """persona://person/(?:[a-z0-9][a-z0-9_-]{0,31}/)?[^/?#\s)"'`<>]+""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -134,7 +141,11 @@ object PersonRefs {
     }
 
     /** Parses an explicit `persona://person/<source>/<id>` or source-less `persona://person/<id>` URI,
-     *  preserving the full URI so providers keep explicit person intent. */
+     *  preserving the full URI so providers keep explicit person intent. Source-scoped URIs enforce the
+     *  128-code-point full-query bound immediately; source-less URIs enforce the 128-code-point bare ID
+     *  bound here so older hubs (which fall back to bare `<id>` in `PeopleLookupRepository.resolveBatch`)
+     *  can still resolve 112–128-code-point IDs, while `resolveBatch` enforces the final 128-code-point
+     *  wire bound after fallback. */
     fun parsePersonaPersonHref(href: String): PersonCandidate? {
         val m = PERSONA_PERSON_RE.matchEntire(href.trim()) ?: return null
         val source = m.groupValues[1].takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
@@ -142,8 +153,10 @@ object PersonRefs {
         val id = runCatching { URLDecoder.decode(rawId.replace("+", "%2B"), "UTF-8") }
             .getOrDefault(rawId)
             .trim()
-        if (id.isEmpty() || id.length > 128 || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        if (id.isEmpty() || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
         val query = if (source != null) "persona://person/$source/$id" else "persona://person/$id"
+        val bounded = if (source != null) query else id
+        if (bounded.codePointCount(0, bounded.length) > MAX_QUERY_CODE_POINTS) return null
         return PersonCandidate(query = query, source = source)
     }
 

@@ -43,6 +43,8 @@ RECORDS = [
     "function coreProjectPermissionTitle(input: string): string",
     "function coreProjectModelNames(input: string): string",
     "function coreProjectFileKinds(input: string): string",
+    "function coreProjectCountsViews(input: string): string",
+    "function coreProjectTokenCount(input: string): string",
     "function coreProjectToolNames(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",

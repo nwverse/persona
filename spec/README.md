@@ -83,6 +83,7 @@ spec/
     html-preview-reads/ which files beside an HTML page its preview reads with scripts and network on, checked by iOS and the web
     preview-rtc/      remote browser preview WebRTC signaling, reference fallback FSM model and rolling-upgrade cases, checked by the hub (Go)
     session-info/     exact /info read-only detail decoding and HTTP error classification across hub, web, Apple and Android
+    people-lookup-bounds/ 128-code-point people_lookup URI parsing, legacy bare-ID fallback and hub wire-rewriting bounds across hub (Go), web and Android
     tokens/           设计 token 的校验夹具（如该领域提供）
   tokens/             设计 token 的来源文件，见 D7
 ```
@@ -161,6 +162,7 @@ spec/
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
 | navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
+| people-lookup-bounds | [README](fixtures/people-lookup-bounds/README.md): 128-code-point `people_lookup` URI parsing, astral and percent-encoded UTF-8 bounds, older-hub bare-ID fallback, and Hub `providerWireQuery` rewriting bounds (#51808), replayed by Go (`service_test.go`), Web (`person-refs.test.ts`, `people-lookup.test.tsx`), and Android (`PersonRefsTest.kt`, `PeopleLookupRepositoryTest.kt`) |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |
 
 ## 夹具约定

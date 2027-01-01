@@ -78,6 +78,14 @@ export function hostFileKinds(input) {
   return project(12, 'file_kinds', input);
 }
 
+export function hostCountsViews(input) {
+  return project(12, 'counts_views', input);
+}
+
+export function hostTokenCount(input) {
+  return project(12, 'token_count', input);
+}
+
 export function hostToolNames(input) {
   return project(12, 'tool_names', input);
 }

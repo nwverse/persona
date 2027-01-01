@@ -423,6 +423,8 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         match kind {
             Some("model_names") => "model_names: invalid request",
             Some("file_kinds") => "file_kinds: invalid request",
+            Some("counts_views") => "counts_views: invalid request",
+            Some("token_count") => "token_count: invalid request",
             Some("background_fold") => "background_fold: invalid request",
             _ => "projection: expected exactly kind and input",
         }
@@ -433,6 +435,8 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "tool_names" => return persona_core::tool_names::project_json(frame.input.get()).map_err(str::to_owned),
         "model_names" => return persona_core::model_names::project_json(frame.input.get()).map_err(str::to_owned),
         "file_kinds" => return persona_core::file_kinds::project_json(frame.input.get()).map_err(str::to_owned),
+        "counts_views" => return persona_core::counts_views::project_json(frame.input.get()).map_err(str::to_owned),
+        "token_count" => return persona_core::token_count::project_json(frame.input.get()).map_err(str::to_owned),
         "background_fold" => {
             return persona_core::background_fold::project_json(frame.input.get()).map_err(str::to_owned);
         }

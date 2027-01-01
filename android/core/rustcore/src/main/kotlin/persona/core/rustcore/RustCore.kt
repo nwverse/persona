@@ -152,6 +152,11 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectFileKinds(input: String): String
 
+    /** Host/debug replays only. Invalid requests return an empty string. No Android Release exports. */
+    @JvmStatic external fun projectCountsViews(input: String): String
+
+    @JvmStatic external fun projectTokenCount(input: String): String
+
     /** Host/debug tool replay only. Failure is empty, unlike JSON null, an empty subject or an empty list. */
     @JvmStatic external fun projectToolNames(input: String): String
 

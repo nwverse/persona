@@ -25,6 +25,7 @@ pub mod card_actions_wire;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;
+pub mod counts_views;
 pub mod deep_links;
 pub mod entries;
 pub mod file_kinds;
@@ -52,6 +53,7 @@ pub mod stream_chunks;
 pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
+pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;
 pub mod transport;

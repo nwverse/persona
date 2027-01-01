@@ -32,6 +32,8 @@ import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
+import { parseAutomatedNotice, type ParsedAutomatedNotice } from "./automated-notice";
+import AutomatedNoticeCard, { localizeAutomatedSourceTitle, summarizeAutomatedNotice } from "./AutomatedNoticeCard";
 
 /** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
 export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
@@ -102,10 +104,13 @@ function compactSourceSummary(
   label: string,
   supervisionPrompt: SupervisionPrompt | undefined,
   rawSupervision: string,
+  automatedNotice: ParsedAutomatedNotice | null,
 ): string {
   const kind = msg.source?.kind;
   let summary = "";
-  if (kind === "supervision") {
+  if (automatedNotice) {
+    summary = summarizeAutomatedNotice(automatedNotice);
+  } else if (kind === "supervision") {
     const task = supervisionPrompt?.tasks[0];
     if (supervisionPrompt && supervisionPrompt.count > 1) summary = t("chat-supervision.activity_tasks", { count: supervisionPrompt.count });
     else if (task) summary = task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title }) : t("chat-supervision.activity_task", { title: task.title, signal: supervisionTriggerLabel(task) });
@@ -227,18 +232,27 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   // A folded scheduled prompt stays hidden in its trace. Promoted sources and Background Activity drawer disclose their original on request.
   const prompt = msg.promptHidden && !promoted && !reveal ? undefined : (coalescedPrompt || msg.injected?.detail);
   const text = collapsed ? "" : compactAutomated && extEvent ? (msg.injected?.detail || msg.injected?.line || "") : coalescedPrompt || parsed?.text || (prompt || (msg.injected?.line ?? msg.text));
+  const rawNoticeText = compactAutomated && extEvent ? "" : (coalescedPrompt || parsed?.text || prompt || msg.text);
   const hasSummary = !promoted && hasSystemEventSummary(text);
+  const automatedNotice = useMemo(
+    () => (!hasSummary && !extEvent ? parseAutomatedNotice(rawNoticeText) : null),
+    [hasSummary, extEvent, rawNoticeText],
+  );
+  const hasAutomatedNotice = Boolean(automatedNotice);
   // folded, the words are clamped to three whole lines (line-clamp counts them across the Markdown's paragraphs; a
   // height cut halved one, #23466); past them (measured, or by their length before a layout) the shared fold's "Show
   // full text" goes under them and the last line fades (DESIGN_SYSTEM 3.10.1). Both classes already ship (first screen).
-  const clamp = useClamped<HTMLDivElement>(open || hasSummary, "y", text);
-  const long = !hasSummary && (clamp.cut || text.length > 180 || text.split("\n").length > 3);
+  const clamp = useClamped<HTMLDivElement>(open || hasSummary || hasAutomatedNotice, "y", text);
+  const long = !hasSummary && (hasAutomatedNotice || clamp.cut || text.length > 180 || text.split("\n").length > 3);
   useReveal(scope, ids, () => {
     if (open) return;
     setOpen(true);
     return () => setOpen(false);
   });
-  const label = sourceLabel(promoted && !source.title && msg.injected?.title ? { ...source, title: msg.injected.title } : source);
+  const localizedSource = source.kind === "notice" && source.title
+    ? { ...source, title: localizeAutomatedSourceTitle(source.title) }
+    : source;
+  const label = sourceLabel(promoted && !localizedSource.title && msg.injected?.title ? { ...localizedSource, title: msg.injected.title } : localizedSource);
   const role = source.kind === "supervision";
   const rpgIcons = useRpgRoleIcons();
   const fallback = promoted && source.kind === "notice" && inboxForwardFallback(msg.text);
@@ -246,8 +260,8 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   const rawSupervision = compactAutomated && role ? (msg.injected?.detail || msg.rawInput?.find((item) => item.kind === "text")?.text || msg.text) : "";
   const supervisionPrompt = useMemo(() => (compactAutomated && role ? readSupervisionPrompt(rawSupervision) : undefined), [compactAutomated, role, rawSupervision]);
   const compactSummary = useMemo(
-    () => (compactAutomated ? compactSourceSummary(msg, header, label, supervisionPrompt, rawSupervision) : ""),
-    [compactAutomated, msg, header, label, supervisionPrompt, rawSupervision],
+    () => (compactAutomated ? compactSourceSummary(msg, header, label, supervisionPrompt, rawSupervision, automatedNotice) : ""),
+    [compactAutomated, msg, header, label, supervisionPrompt, rawSupervision, automatedNotice],
   );
   const headerClass = cx("chat-source-label", role && "text-accent-ink", promoted && "min-w-0", compactSummary && "shrink-0 max-w-[45%]");
   const contexts = (parsed?.contexts ?? msg.contexts).filter((context) => context.kind !== "message-source" && !isRelayContext(context));
@@ -290,7 +304,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
         </div>
       ) : sourceHeader}
       {collapsed && <div id={detail} hidden />}
-      {!collapsed && <div id={promoted ? detail : undefined} ref={clamp.ref} className={cx("chat-source-body", !open && !hasSummary && "line-clamp-3", !open && !hasSummary && clamp.cut && FADE)} data-source-folded={long && !open || undefined}>
+      {!collapsed && <div id={promoted ? detail : undefined} ref={clamp.ref} className={cx("chat-source-body", !open && !hasSummary && !hasAutomatedNotice && "line-clamp-3", !open && !hasSummary && !hasAutomatedNotice && clamp.cut && FADE)} data-source-folded={long && !open || undefined}>
         {compactAutomated && role ? (
           <Suspense fallback={null}>
             {supervisionPrompt || msg.rawInput?.length ? (
@@ -304,6 +318,8 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
           <Suspense fallback={<div className="h-16" aria-hidden="true" />}>
             <SystemEventSummaryText text={text} mid={mid} />
           </Suspense>
+        ) : automatedNotice ? (
+          <AutomatedNoticeCard text={rawNoticeText} notice={automatedNotice} compact={!open && !promoted} mid={mid} sid={sid} />
         ) : (
           <MarkdownOnDemand text={keepLineBreaks(text)} mid={mid} sid={sid} small />
         )}

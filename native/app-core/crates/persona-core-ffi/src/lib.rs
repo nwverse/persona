@@ -649,6 +649,26 @@ pub unsafe extern "C" fn persona_core_project_file_kinds(input: *const u8, lengt
     unsafe { replay_json(input, length, persona_core_domain::file_kinds::project_json) }
 }
 
+/// Replays a kept-view transition. No views is a successful result, not the failure sentinel.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_counts_views(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::counts_views::project_json) }
+}
+
+/// Formats one signed token count for display.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_token_count(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::token_count::project_json) }
+}
+
 /// Replays one tool display request. Even a missing label has an owned JSON result (`null`).
 ///
 /// # Safety

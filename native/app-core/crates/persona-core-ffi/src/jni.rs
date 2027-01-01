@@ -608,6 +608,28 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileKinds<
     replay_json(env, input, persona_core_domain::file_kinds::project_json)
 }
 
+/// Host/debug only. Replay a single event without touching any stored views.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCountsViews<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::counts_views::project_json)
+}
+
+/// Host/debug only. Carry the signed count as JSON, never a floating-point JNI argument.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTokenCount<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::token_count::project_json)
+}
+
 /// Off-thread tool display replay. The empty string signals failure, not JSON null or an empty subject.
 #[cfg(all(feature = "tool-names", not(feature = "release-android")))]
 #[unsafe(no_mangle)]

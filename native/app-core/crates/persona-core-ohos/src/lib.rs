@@ -199,6 +199,16 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_counts_views(input: String) -> Result<String> {
+        persona_core::counts_views::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_token_count(input: String) -> Result<String> {
+        persona_core::token_count::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_tool_names(input: String) -> Result<String> {
         persona_core::tool_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
