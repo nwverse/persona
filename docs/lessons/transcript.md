@@ -50,6 +50,11 @@ When comparing a settled round across readers (#52221), check the hub's lock sep
 An unpaired command has no failure to mark. Compare a page using the actual timeline entry, then replay the raw
 items too: a lock can conceal a broken local failure detector, and a raw read cannot recover every page verdict.
 
+A bound delivery is not by itself permission to fold (#52456). `prompts.StructuredItemSource` recognizes
+scheduler segments that raw `ItemSource` does not. Check the display mark with the recovered source on a copy,
+and the lock and both fold modes on the original. An unpaired owner action can also invalidate a later silent
+finish. Put a generation error after that receipt: testing the lock alone misses a lost failure mark.
+
 ## Inline HTML is not one Markdown node (#9420)
 
 An inline script or style can have its tags in separate raw HTML nodes and its body in ordinary text, emphasis or code-span nodes. Track the hidden element across nodes when building searchable prose, but keep literal code examples and ordinary preview formatting. Render separate source fields independently so an unclosed tag in one cannot hide text from another; test the real search index, not only the text helper.

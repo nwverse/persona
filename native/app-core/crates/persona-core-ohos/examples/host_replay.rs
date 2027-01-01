@@ -4,8 +4,9 @@
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
-//! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
-//! model names, file kinds, Needs You, answer/display, stream chunks, task indexes and turns. Only a device build
+//! bot rows and chats, attention, fold changes and sources, background folds, session and chat search, deep links,
+//! Inbox, side fold, pending cards, model names, file kinds, Needs You, answer/display, stream chunks, task indexes
+//! and turns. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing

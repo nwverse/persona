@@ -49,7 +49,7 @@ spec/
     provider-import-link/ provider import links: what the web builds and what the hub reads
     deep-links/       links to Persona's pages: the hub's paths and what each client opens for a link
     card-actions/     the hub's pending card classes and ordered secondary actions
-    agent-bots/       the row of an Orca bot in Agents → Bots: what the server decides and every client decodes
+    agent-bots/       bot rows, ordering and chat lists in Agents
     bot-sessions/     an Orca bot's session row (`bot` on Session, `state`, `awaits_reply`, `unseen_result`, `asks`) vs the same row without `bot`
     agent-names/      what every client calls each coding agent (names.json)
     model-names/      a model id as people read it, its context window, and whether a reply's model is the one picked (names.json)
@@ -101,7 +101,7 @@ spec/
 | injected | 见各自 [README](fixtures/injected/README.md)：hub 注入给模型的消息（任务通知、定时任务……）怎么认 |
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
-| attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app |
+| attention | [README](fixtures/attention/README.md): Persona Link's Needs you summary, checked by Go and Web. Rust, C11, host JNI and the ArkTS host compare all six ordered summaries. |
 | link-routing | Shared URL host classification (`url-classification.json`), replayed by the Go node policy and the Web link-routing engine, and the link-routing wire samples (`config.json`) checked by the hub and the web app |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
 | sidebar-chats | [Sidebar sections](fixtures/sidebar-chats/README.md): directions, pinned chats, ordered tag groups, Waiting and Recent. Web, Apple and [the Rust projection](../native/app-core/README.md#sidebar-chats-52106) share all 39 cases, replayed through C11, host JNI and the ArkTS host. Client-specific folding is separate. |
@@ -156,7 +156,7 @@ spec/
 | html-preview-reads | [README](fixtures/html-preview-reads/README.md): which files beside an `.html` page its preview reads when the page's scripts and network are both on: below the page's folder or the conversation's folder (not the home folder or above it), no hidden name, a web file type |
 | preview-rtc | [README](fixtures/preview-rtc/README.md): remote browser preview WebRTC signaling envelope, reference transport/fallback FSM model (`idle`/`connecting` -> `webrtc` -> `degraded_cdp`/`closed`, not yet instantiated by the Hub runtime) and `New Hub + Old Node` / `Old Hub + New Node` CDP fallback cases, replayed by `server/internal/hub/previeworigin` |
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
-| agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
+| agent-bots | [README](fixtures/agent-bots/README.md): 8 bot rows, 2 orders and 3 chat lists. Go produces the answers; Swift reads the rows and Web checks ordering and chat lists. Rust, C11, host JNI and the ArkTS host replay all 13. |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |
 | navigation | [README](fixtures/navigation/README.md): `/api/v1/navigation` `navigation_sidebar_visibility_v2` 跨端默认隐藏全部侧边栏页面（含内置页、`settings` 与扩展页）与 `sidebar_enabled` 显式开启/恢复默认契约（#44362、#44501），由服务端（Go `navprefs`）与 Web（`ui-placements-behavior-fixtures.test.ts`）重放验证 |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |

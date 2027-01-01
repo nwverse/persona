@@ -30,5 +30,6 @@ the user's (recorded, announced, back from a detach or a restart): the manager's
   keeps, and `notify` from the web app's system notification rule (`lookingOnly`, `isMuted`) for agents with a card; an
   agent without one must not notify (the push rule). It compares the set of items, not their order.
 - The Go test compares the items in order and checks texts, the cap of 20 and `more` separately (`TestLinkAttentionCapsAndClips`).
+- The [Rust replay](../../../native/app-core/README.md#bot-rows-and-attention-52456), C11, host JNI and the ArkTS registry compare the complete ordered result of each `input` against `expected` in [manifest order](../../../native/app-core/tests/agent_summaries_manifest.json). The optional replay `cap` defaults to 20, as on Persona Link. No client changes its live counts.
 - All data is made up.
 - Run: `cd server && go test ./internal/assistant -run LinkAttention` and `cd web && npx vitest run src/lib/attention-fixture.test.ts`.

@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `model_names` / `file_kinds` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `agent_bots` / `attention` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `model_names` / `file_kinds` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -125,6 +125,7 @@ emulator results never fill the physical-device column.
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
 | `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native with Debug comparison / old-hub badge fallback (#51762, #52150) | No domain-specific physical run; acceptance blocked |
+| `agent_bots` / `attention` | [8 bot rows, 2 orders and 3 chat lists](../../spec/fixtures/agent-bots/README.md), [6 Link summaries](../../spec/fixtures/attention/README.md) and bounded invariants | All 19, debug/test only | All 19, independent C11 client | | All 19 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52456) | No device run |
 | `entries` | [64 Assistant snapshots and 13 tray-only cases](../../spec/fixtures/entries/README.md), bounded ownership, plan scope, folded-child and triage matrices | Full 77, debug/test only | Full 77, independent C11 client | | Full 77 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873, #51978) | No device run |
 | `triage` | [75 decisions, 14 lists and 3 key sets](../../spec/fixtures/triage/README.md), precedence and grouping properties | All 92, debug/test only | All 92, independent C11 client | | All 92 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52131) | No device run |
 | `sidebar_chats` | [39 shared sidebar snapshots](../../spec/fixtures/sidebar-chats/README.md), malformed inputs and 4,704 bounded states | Full 39, debug/test only | Full 39, independent C11 client | | Full 39 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52106) | No device run |
@@ -183,6 +184,42 @@ local badge and bot tally only. `counts_view` still wins. Before the current int
 `Session.view`, beyond the synchronous adapter budget (200 session, card and quiet-key records combined), or on
 an absent or rejected hook, the app keeps its existing AgentView path without truncation. The `host_replay`
 projection `needs_you` runs the same Rust logic, not the device NAPI runtime.
+
+## Bot rows and attention (#52456)
+
+These are off-thread, input-only replays of existing hub decisions for native client developers. They neither
+contact a computer nor send a notification. The hub still handles permissions, live state and delivery.
+The [manifest](tests/agent_summaries_manifest.json) pins the case names and order, not the answers.
+
+`agent_bots` takes one tagged request. Supply the authorized roster or chat list **after** folder filtering.
+
+| `operation` | Other fields | Result |
+| --- | --- | --- |
+| `row` | `computer`, `roster` | `title`, `previewText?`, `canSend`, `rankTimeMs`, `bot`. The roster's `blocked` flag disables sending; `state: "blocked"` means a chat needs the user. |
+| `order` | `rows`, `pins` | `order` (row IDs) and `needsYou` (waiting bots, not the sum of their open items). Waiting leads, then pinned within each group, then most recent activity, then ID. An unfamiliar status reads as idle. |
+| `chats` | `machineId`, `node`, `mayCreate` | The first 200 chats in node order. `canCreate` requires both the node capability and the caller's grant. The machine ID comes from the registration, not the answer. |
+
+The default `agent-bots` feature shares the visible Markdown reader with session search without lowercasing
+labels. The Android Release build omits that feature. The projection drops empty optional fields, not zero counts.
+
+`attention` takes `{sessions, interactions, mutes, cap?}` from one manager. The sessions already carry `state`;
+all pending cards have been announced. Unlike `needs_you`, this is Persona Link's summary: muted agents, children
+and agents awaiting an assistant decision count. Hidden, quiet, assistant and supervisor-only rows do not.
+An eligible row uses its oldest standing card handed to the user, or its oldest standing card if none was handed
+over. A handed form alone can notify but cannot stand for the row. In that case, or without a card, the item is
+`screen`. The summary orders by UTC nanoseconds before rendering whole seconds. The default `cap` is 20;
+`needs_you` counts all rows and `more` counts the omitted ones, even for `cap: 0`.
+
+Run `PERSONA_AGENT_SUMMARIES_TRACE=1 cargo test --locked -p persona-core --test agent_summaries_projection -- --nocapture --test-threads=1`
+to emit requests only. Compare `agent_bots-input:` with Go's `RowOfBot` through `BotSource.Sessions`, `orderBots`
+and `Service.BotChats`; Web reads the rows, sorts with `personalOrder` and checks the chat responses. Compare
+`attention-input:` with `fleetlive.LinkAttention` after dropping texts and envelope metadata. For a custom cap,
+take the requested prefix of the full Go order. Web checks the badge, membership, mutes, notification and route,
+not the representative or ordering. The fixtures remain the shared, independent expectations.
+
+Rejected input returns an empty owned C buffer, an empty JNI string or a NAPI error. The optional HarmonyOS
+hooks use `projectAgentBotsOrFallback` and `projectAttentionOrFallback` with the caller's decoder and pure-TS
+fallback. No production page switches readers. Neither pair of C/JNI functions ships in Android Release.
 
 ## Assistant entries (#51873)
 
@@ -328,8 +365,16 @@ reject the request rather than borrowing another call's result.
 A closing answer takes precedence over the last failure for marking. Later work clears progress prose, not a
 failure. Every `schedule_run_quiet` call needs a valid receipt to suppress the closing answer. A clipped
 dispatch envelope invalidates that evidence and a clean supervision finish, even for a non-action tool.
-Only a clean supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A lock need
-not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
+Only a clean supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A
+missing `task_review`, `task_plan` or `ask_escalate` receipt is an owner alert attempt even before a later silent
+finish. A lock need not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
+
+A reaction segment must bind both `relay_id` and `reaction_id` to its delivery. A reaction without an independent
+class has an `unknown` timeline lock, even if the display copy marks a failure. Scheduler segments are a distinct
+case: `prompts.StructuredItemSource` recognizes bound patrol, follow-up and scheduled-task records, but raw
+`prompts.ItemSource` does not infer them from the segment alone. For those records check `FormalReplies` on a
+display copy carrying the recovered source. The raw reader without a template leaves the failure unmarked.
+Always check the fold and timeline lock on the original items: display provenance never authorizes a fold.
 
 The bounded tests cross four sources, prior errors, tool outcomes and final items, then vary silent receipts,
 tool failures and resumed work. Run `PERSONA_BACKGROUND_FOLD_TRACE=1 cargo test --locked -p persona-core --test background_fold_projection -- --nocapture --test-threads=1`
@@ -810,6 +855,7 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `tests/c_abi_smoke.c` as a separate C11 client against the checked-in header, dynamically links it to the exact release
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
+`persona_core_project_agent_bots` for 8 rows, 2 orders and 3 chat lists, `persona_core_project_attention` for 6 summaries,
 `persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 64 Assistant
 snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 14 lists and 3 related-key sets,
 `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
@@ -846,7 +892,8 @@ consume the C ABI; it is not a Swift importer, Apple ABI, NAPI/HAP, physical-dev
 inputs and the executable stay under the ignored `native/app-core/target/` directory.
 
 Android's `:core:rustcore` tests build a host copy of
-the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
+the library and replay the same continuity, transport, sort, Needs You, agent bots, attention, entries, triage,
+sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
 file kinds, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete

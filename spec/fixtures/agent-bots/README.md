@@ -24,3 +24,7 @@ The server decides all of it. A client decodes `row` and draws it, and never wor
 | Server (Go) | `server/internal/agents/bot_row_test.go` (`rows.json`), `server/internal/agents/bot_fixtures_test.go` (`order.json`, `chats.json`) |
 | Web (TypeScript) | `web/src/lib/agents.test.ts` (`order.json`), `web/src/lib/bot-chats.test.ts` (`chats.json`) |
 | iOS (Swift) | `apple/PersonaTests/PersonalAgentBotTests.swift` |
+| [Rust core and native hosts](../../../native/app-core/README.md#bot-rows-and-attention-52456) | `agent_summaries_projection.rs`, C11, host JNI and the ArkTS registry: all 13 in [manifest order](../../../native/app-core/tests/agent_summaries_manifest.json) |
+
+The native replay passes only the inputs and an `operation` tag. For `chats`, supply `machineId` separately:
+`studio` is the machine registered by Go's `chatService`, not a default in the core or a value read from `response`.
