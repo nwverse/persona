@@ -35,6 +35,10 @@ func TestLineTimeSpacedJSONAndTrailingNonDate(t *testing.T) {
 			name: "escaped valid timestamp inside message string",
 			line: `{"timestamp": "2026-05-01T12:34:56.789Z", "text": "quoted \"timestamp\":\"2020-01-01T00:00:00Z\""}`,
 		},
+		{
+			name: "nested timestamp object does not shadow top level",
+			line: `{"type":"assistant","timestamp":"2026-05-01T12:34:56.789Z","message":{"content":[{"type":"tool_use","input":{"timestamp":"2020-01-01T00:00:00Z"}}]}}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,6 +50,44 @@ func TestLineTimeSpacedJSONAndTrailingNonDate(t *testing.T) {
 	}
 	if got := LineTime([]byte(`{"timestamp": "not-a-date"}`)); !got.IsZero() {
 		t.Fatalf("LineTime(invalid) = %v, want zero", got)
+	}
+	if got := LineTime([]byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"timestamp":"2020-01-01T00:00:00Z"}}]}}`)); !got.IsZero() {
+		t.Fatalf("LineTime(nested-only timestamp) = %v, want zero", got)
+	}
+}
+
+func TestLargeLineShortcutRequiresTopLevelUserType(t *testing.T) {
+	line := []byte(`{"type":"assistant","timestamp":"2026-05-01T12:34:56.789Z","message":{"content":[{"type":"tool_use","input":{"type":"user","timestamp":"2020-01-01T00:00:00Z","text":"` + strings.Repeat("x", 12<<10) + `"}}]}}`)
+	if isSkippedLargeUserLine(line) || isSkippedLargeUserLineForWords(line) {
+		t.Fatal("nested user type selected the large-user shortcut")
+	}
+	bomUser := append([]byte{0xef, 0xbb, 0xbf}, []byte(`{"type":"user","timestamp":"2026-05-01T12:34:56.789Z","message":{"role":"user","content":"`+strings.Repeat("x", 12<<10)+`"}}`)...)
+	if !isSkippedLargeUserLine(bomUser) || !isSkippedLargeUserLineForWords(bomUser) {
+		t.Fatal("BOM-prefixed top-level user did not select the large-user shortcut")
+	}
+
+	var tm transcript.Meta
+	oldPrompt := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	tm.LastPromptAt = oldPrompt
+	if got := linePromptTime(line, tm); !got.IsZero() {
+		t.Fatalf("nested user type produced prompt timestamp %v", got)
+	}
+	Line(line, &tm, nil)
+	if !tm.LastPromptAt.Equal(oldPrompt) || tm.TurnOpen || tm.TurnClosed {
+		t.Fatalf("assistant tool input changed prompt/turn state: prompt=%v open=%v closed=%v", tm.LastPromptAt, tm.TurnOpen, tm.TurnClosed)
+	}
+}
+
+func TestTopLevelUserLineRejectsMalformedSeparators(t *testing.T) {
+	for name, line := range map[string][]byte{
+		"repeated comma": []byte(`{"type":"user",,"message":{"role":"user","content":"` + strings.Repeat("x", 12<<10) + `"}}`),
+		"missing value":  []byte(`{"type":"user","foo":}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if topLevelUserLine(line) || isSkippedLargeUserLine(line) {
+				t.Fatal("malformed top-level JSON was accepted")
+			}
+		})
 	}
 }
 
