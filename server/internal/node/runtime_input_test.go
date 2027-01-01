@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -43,7 +44,7 @@ func startInputRuntime(t *testing.T, n *Node, name string) *inputDriver {
 		return map[string]any{"session": proto.Session{SessionID: p.SessionID, Status: proto.StatusWorking}}, nil
 	}
 	rt.mu.Unlock()
-	s, _, err := n.runtimeStartOn(t.Context(), n.runtimes.launcherRuntime(name), runtimeStartParams{Launcher: name, SessionID: "toy-session"})
+	s, _, err := n.runtimeStartOn(t.Context(), n.runtimes.LauncherRuntime(name), runtimeStartParams{Launcher: name, SessionID: "toy-session"})
 	if err != nil || s.SessionID != "toy-session" {
 		t.Fatalf("runtime start: %v", err)
 	}
@@ -76,7 +77,7 @@ func nextInputCard(t *testing.T, n *Node, previous string) proto.Interaction {
 	t.Helper()
 	var card proto.Interaction
 	waitFor(t, "node-created runtime card", func() bool {
-		cards := n.runtimes.inputCards()
+		cards := n.runtimes.InputCards()
 		if len(cards) != 1 || cards[0].ID == previous {
 			return false
 		}
@@ -167,8 +168,8 @@ func TestRuntimeCommandInputOwnershipAndWithdrawal(t *testing.T) {
 	newer := inputRuntime(t, n, "next", false)
 	pushInputWait(t, newer, "one")
 	waitFor(t, "incapable owner hides old card", func() bool {
-		h := n.runtimes.ownerOf(old.SessionID)
-		return h != nil && h.id() == "next" && len(n.runtimes.inputCards()) == 0
+		h := n.runtimes.OwnerOf(old.SessionID)
+		return h != nil && h.ID() == "next" && len(n.runtimes.InputCards()) == 0
 	})
 	if err := answerRuntimeCard(t, n, old, true, "test"); refusalCode(err) != screen.PromptChanged {
 		t.Fatalf("owner changed: %v", err)
@@ -176,8 +177,8 @@ func TestRuntimeCommandInputOwnershipAndWithdrawal(t *testing.T) {
 	next := inputRuntime(t, n, "third", true)
 	next.binding = "unverified"
 	pushInputWait(t, next, "one")
-	waitFor(t, "replacement listed", func() bool { h := n.runtimes.ownerOf(old.SessionID); return h != nil && h.id() == "third" })
-	if len(n.runtimes.inputCards()) != 0 {
+	waitFor(t, "replacement listed", func() bool { h := n.runtimes.OwnerOf(old.SessionID); return h != nil && h.ID() == "third" })
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("unverified runtime was allowed to present a protected card")
 	}
 	if err := answerRuntimeCard(t, n, old, true, "test"); refusalCode(err) != screen.PromptChanged {
@@ -185,9 +186,9 @@ func TestRuntimeCommandInputOwnershipAndWithdrawal(t *testing.T) {
 	}
 	_ = next.conn.Close()
 	_ = newer.conn.Close()
-	waitFor(t, "original owner restored", func() bool { h := n.runtimes.ownerOf(old.SessionID); return h != nil && h.id() == "first" })
+	waitFor(t, "original owner restored", func() bool { h := n.runtimes.OwnerOf(old.SessionID); return h != nil && h.ID() == "first" })
 	pushInputWait(t, first, "")
-	waitFor(t, "withdrawal", func() bool { return len(n.runtimes.inputCards()) == 0 })
+	waitFor(t, "withdrawal", func() bool { return len(n.runtimes.InputCards()) == 0 })
 	if err := answerRuntimeCard(t, n, old, true, "test"); refusalCode(err) != screen.PromptChanged {
 		t.Fatalf("withdrawal: %v", err)
 	}
@@ -235,7 +236,7 @@ func TestRuntimeCommandInputRefusals(t *testing.T) {
 			t.Fatalf("delivery for %q: %s", tc.want, re.Data)
 		}
 	}
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("obsolete prompt still listed")
 	}
 }
@@ -252,7 +253,7 @@ func pushInputRevision(t *testing.T, n *Node, rt *inputDriver, rev int, status, 
 		t.Fatal(err)
 	}
 	waitFor(t, "input snapshot applied", func() bool {
-		s, _, ok := n.runtimes.rowOf("toy-session")
+		s, _, ok := n.runtimes.RowOf("toy-session")
 		return ok && s.Rev == int64(rev)
 	})
 }
@@ -266,12 +267,12 @@ func TestRuntimeCommandInputSnapshotAndReconnect(t *testing.T) {
 	if json.Unmarshal(card.ToolInput, &in) != nil || !in.Masked {
 		t.Fatal("Password prompt was not masked by default")
 	}
-	h := n.runtimes.ownerOf(card.SessionID)
-	h.peer.SuspendCalls()
+	h := n.runtimes.OwnerOf(card.SessionID)
+	h.Peer().SuspendCalls()
 	if err := answerRuntimeCard(t, n, card, true, "example"); refusalCode(err) != codeCommandInputUnreachable {
 		t.Fatalf("undispatched answer: %v", err)
 	}
-	h.peer.ResumeCalls()
+	h.Peer().ResumeCalls()
 	pushInputRevision(t, n, rt, 2, "working", "same")
 	updated := nextInputCard(t, n, card.ID)
 	if json.Unmarshal(updated.ToolInput, &in) != nil || in.Output != ".." {
@@ -282,21 +283,21 @@ func TestRuntimeCommandInputSnapshotAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	pushInputRevision(t, n, rt, 3, "working", "same")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("refresh reopened a declined occurrence")
 	}
 	_ = rt.conn.Close()
-	waitFor(t, "runtime disconnected", func() bool { return n.runtimes.ownerOf(card.SessionID) == nil })
+	waitFor(t, "runtime disconnected", func() bool { return n.runtimes.OwnerOf(card.SessionID) == nil })
 	again := inputRuntime(t, n, "toy", true)
 	again.binding = rt.binding // the same SDK process retained its node-issued proof
 	pushInputRevision(t, n, again, 4, "working", "same")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("same runtime instance reopened its declined occurrence")
 	}
 	pushInputRevision(t, n, again, 5, "working", "next")
 	next := nextInputCard(t, n, card.ID)
 	pushInputRevision(t, n, again, 6, "interrupted", "next")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("interrupted runtime still listed a card")
 	}
 	if err := answerRuntimeCard(t, n, next, true, "example"); refusalCode(err) != screen.PromptChanged {
@@ -347,7 +348,7 @@ func TestRuntimeCommandInputClaimSurvivesRefresh(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if len(n.runtimes.inputCards()) != 0 || len(rt.got("session.input")) != 1 {
+	if len(n.runtimes.InputCards()) != 0 || len(rt.got("session.input")) != 1 {
 		t.Fatal("wait did not close exactly once")
 	}
 }
@@ -358,7 +359,7 @@ func TestRuntimeCommandInputRelayedPeerNeedsStartProof(t *testing.T) {
 	pushInputWait(t, rt, "one")
 	old := nextInputCard(t, n, "")
 	_ = rt.conn.Close()
-	waitFor(t, "original runtime disconnected", func() bool { return n.runtimes.ownerOf(old.SessionID) == nil })
+	waitFor(t, "original runtime disconnected", func() bool { return n.runtimes.OwnerOf(old.SessionID) == nil })
 	// A byte relay can speak the local runtime protocol and repeat the hello
 	// and row. Neither the transport nor the reported instance is a grant.
 	nodeSide, relaySide := net.Pipe()
@@ -367,7 +368,7 @@ func TestRuntimeCommandInputRelayedPeerNeedsStartProof(t *testing.T) {
 		"runtime": "toy", "instance": "toy-instance", "caps": map[string]bool{"input": true},
 	})}
 	pushInputRevision(t, n, relay, 3, "working", "one")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("unbound relay published a protected card")
 	}
 	if err := answerRuntimeCard(t, n, old, true, "example"); refusalCode(err) != screen.PromptChanged {
@@ -409,7 +410,7 @@ func TestRuntimeCommandInputLostReplyAcrossReconnect(t *testing.T) {
 	again := inputRuntime(t, n, "toy", true)
 	again.binding = rt.binding
 	pushInputRevision(t, n, again, 2, "working", "one")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("new connection offered a second write after unknown delivery")
 	}
 	pushInputRevision(t, n, again, 3, "working", "next")
@@ -444,7 +445,7 @@ func TestRuntimeCommandInputStartMustConfirmRequestedSession(t *testing.T) {
 	rt.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := n.runtimeStartOn(t.Context(), n.runtimes.launcherRuntime("toy"), runtimeStartParams{Launcher: "toy", SessionID: "toy-session"})
+		_, _, err := n.runtimeStartOn(t.Context(), n.runtimes.LauncherRuntime("toy"), runtimeStartParams{Launcher: "toy", SessionID: "toy-session"})
 		done <- err
 	}()
 	select {
@@ -456,7 +457,7 @@ func TestRuntimeCommandInputStartMustConfirmRequestedSession(t *testing.T) {
 		t.Fatal("missing start binding")
 	}
 	pushInputRevision(t, n, rt, 1, "working", "one")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("input card before start confirmation")
 	}
 	release()
@@ -464,7 +465,7 @@ func TestRuntimeCommandInputStartMustConfirmRequestedSession(t *testing.T) {
 		t.Fatal(err)
 	} // ordinary starts can use the provider's ID
 	pushInputRevision(t, n, rt, 2, "working", "one")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("a different returned session authorized the requested session")
 	}
 }
@@ -484,17 +485,17 @@ func TestRuntimeCommandInputUnknownThenRefusedRetry(t *testing.T) {
 		t.Fatalf("rejected retry: %v", err)
 	}
 	_ = rt.conn.Close()
-	waitFor(t, "disconnected", func() bool { return n.runtimes.ownerOf(card.SessionID) == nil })
+	waitFor(t, "disconnected", func() bool { return n.runtimes.OwnerOf(card.SessionID) == nil })
 	again := inputRuntime(t, n, "toy", true)
 	again.binding = rt.binding
 	pushInputRevision(t, n, again, 1, "offline", "one")
 	// While the session stays listed, the SDK omits its wait. Advance past the
 	// old delivery-record lifetime before advertising the original wait again.
-	if cards := n.runtimes.inputCardsAt(time.Now().Add(2 * agyInputMaxAge)); len(cards) != 0 {
+	if cards := n.runtimes.InputCardsAt(time.Now().Add(2 * agyInputMaxAge)); len(cards) != 0 {
 		t.Fatal("offline session offered input")
 	}
 	pushInputRevision(t, n, again, 2, "working", "one")
-	if len(n.runtimes.inputCards()) != 0 {
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("the original occurrence was offered again after a quiet reconnect")
 	}
 	if err := answerRuntimeCard(t, n, card, true, "again"); refusalCode(err) != screen.PromptChanged {
@@ -508,23 +509,28 @@ func TestRuntimeCommandInputUnknownThenRefusedRetry(t *testing.T) {
 }
 
 func TestRuntimeCommandInputQuietReconnectPreservesBinding(t *testing.T) {
-	n, _ := runtimeNode(t)
+	var nowMu sync.Mutex
+	now := time.Now()
+	n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}))
 	rt := startInputRuntime(t, n, "toy")
 	pushInputWait(t, rt, "before")
 	card := nextInputCard(t, n, "")
 	_ = rt.conn.Close()
-	waitFor(t, "disconnected", func() bool { return n.runtimes.ownerOf(card.SessionID) == nil })
+	waitFor(t, "disconnected", func() bool { return n.runtimes.OwnerOf(card.SessionID) == nil })
 	again := inputRuntime(t, n, "toy", true)
 	again.binding = rt.binding
 	if err := again.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": card.SessionID}}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "quiet inventory", func() bool { return n.runtimes.ownerOf(card.SessionID) != nil })
-	b := n.runtimes
-	b.mu.Lock()
-	b.inputBindings[card.SessionID].seen = time.Now().Add(-2 * agyInputMaxAge)
-	b.mu.Unlock()
-	if len(b.inputCards()) != 0 {
+	waitFor(t, "quiet inventory", func() bool { return n.runtimes.OwnerOf(card.SessionID) != nil })
+	nowMu.Lock()
+	now = now.Add(2 * agyInputMaxAge)
+	nowMu.Unlock()
+	if len(n.runtimes.InputCards()) != 0 {
 		t.Fatal("quiet reconnect produced a card")
 	}
 	pushInputWait(t, again, "after")

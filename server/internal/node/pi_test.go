@@ -65,7 +65,7 @@ func piExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[stri
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the extension's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.ownerOf(r["session_id"].(string)) == nil {
+			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}
@@ -117,7 +117,7 @@ func TestPiRuntimeProvidesModelsWithoutOwningStart(t *testing.T) {
 	if len(runtime.got("launchers.models")) != 1 {
 		t.Fatalf("runtime catalog calls = %d", len(runtime.got("launchers.models")))
 	}
-	if n.runtimeOf("pi") != nil || n.runtimes.launcherRuntime("pi") != nil {
+	if n.runtimeOf("pi") != nil || n.runtimes.LauncherRuntime("pi") != nil {
 		t.Fatal("a models-only runtime took ownership of the pi start")
 	}
 	if _, _, _, started := n.runtimeStart(context.Background(), runtimeStartParams{Launcher: "pi"}); started {
@@ -444,7 +444,7 @@ func TestPiResumeWithoutAnEngineIsRefused(t *testing.T) {
 	files := dialRuntime(t, n, map[string]any{"runtime": "pi-files", "agent": "pi", "caps": map[string]any{"send": true}})
 	_ = files.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": piSID, "status": "offline",
 		"cwd": cwd, "resume_argv": []string{"pi", "--session", "/x_" + piSID + ".jsonl"}}}})
-	waitFor(t, "listed", func() bool { return n.runtimes.ownerOf(piSID) != nil })
+	waitFor(t, "listed", func() bool { return n.runtimes.OwnerOf(piSID) != nil })
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": piSID, "text": "hi", "client_msg_id": "m-4"})
 	if err == nil || !strings.Contains(err.Error(), "没在运行") {
 		t.Fatalf("send: %v", err)

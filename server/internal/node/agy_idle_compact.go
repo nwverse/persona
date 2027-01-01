@@ -1,7 +1,6 @@
 package node
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -12,60 +11,24 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type agyRuntimeSnapshot struct {
-	host *runtimeConn
-	row  proto.Session
-}
-
-func runtimeConnClosed(h *runtimeConn) bool {
-	if h == nil || h.peer == nil {
-		return false
-	}
-	select {
-	case <-h.peer.Done():
-		return true
-	default:
-		return false
-	}
-}
-
-func (b *runtimeRegistry) hasUnlistedAgyRuntime(rt string) bool {
-	if b == nil || rt == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, h := range b.conns {
-		if runtimeConnClosed(h) {
-			continue
-		}
-		h.mu.Lock()
-		pending := h.ready && agy.IdleRuntime(cmp.Or(h.hello.Agent, h.hello.Runtime)) && h.hello.Runtime == rt && !h.sessionsListed
-		h.mu.Unlock()
-		if pending {
-			return true
-		}
-	}
-	return false
-}
 
 // The ledger of Antigravity's automatic compactions, its thresholds and its timing are agy.IdleCompactor's. What follows
 // runs its steps: it reads the connection, the session record and the account gate, takes the write lock and starts the
 // compaction. The ledger's own lock is never held around any of them.
 
 // agyIdleOpen reports whether h is an open connection of a runtime whose sessions compact when idle.
-func agyIdleOpen(h *runtimeConn) bool {
-	return h != nil && h.peer != nil && !runtimeConnClosed(h) && agy.IdleRuntime(h.agent())
+func agyIdleOpen(h *runtimeowner.Conn) bool {
+	return h != nil && h.Peer() != nil && !runtimeowner.ConnClosed(h) && agy.IdleRuntime(h.Agent())
 }
 
 // ownsAgyIdle reports whether h is the current owner of session id. Several companions can list the same one.
-func (n *Node) ownsAgyIdle(h *runtimeConn, id string) bool {
-	return n.runtimes == nil || n.runtimes.ownerOf(id) == h
+func (n *Node) ownsAgyIdle(h *runtimeowner.Conn, id string) bool {
+	return n.runtimes == nil || n.runtimes.OwnerOf(id) == h
 }
 
 func (n *Node) agyIdleHardLimit(row proto.Session) int {
@@ -86,7 +49,7 @@ func (n *Node) agyIdleLimits(id string) agy.IdleThresholds {
 }
 
 func (n *Node) agyIdleManaged(id string) bool {
-	if n.isAssistantSession(id) || n.runtimes.wasStarted(id) {
+	if n.isAssistantSession(id) || n.runtimes.WasStarted(id) {
 		return true
 	}
 	if n.state != nil {
@@ -130,15 +93,15 @@ func (n *Node) agyIdleGuarded(id, cwd string, checkGuestCwd bool) bool {
 
 // agySessionSafeIdle reports whether row's session is at rest and h's, so an automatic compaction may touch it.
 // checkGuestCwd additionally rules out a guest session resolved by its working directory.
-func (n *Node) agySessionSafeIdle(h *runtimeConn, row proto.Session, checkGuestCwd bool) bool {
+func (n *Node) agySessionSafeIdle(h *runtimeowner.Conn, row proto.Session, checkGuestCwd bool) bool {
 	id := row.SessionID
 	return agyIdleOpen(h) && agy.RowSafeIdle(row) && !n.reload.Preparing() && n.ownsAgyIdle(h, id) &&
-		n.agyIdleManaged(id) && n.runtimes.activeCompaction(id) == nil && !n.segmentHasInteraction(id) &&
+		n.agyIdleManaged(id) && n.runtimes.ActiveCompaction(id) == nil && !n.segmentHasInteraction(id) &&
 		!n.agyIdleGuarded(id, row.Cwd, checkGuestCwd)
 }
 
 // agyIdleReady is the match that lets row's session compact now; one with a zero threshold starts nothing.
-func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, limits agy.IdleThresholds, now time.Time, proactive bool) (match agy.IdleMatch) {
+func (n *Node) agyIdleReady(h *runtimeowner.Conn, row proto.Session, limits agy.IdleThresholds, now time.Time, proactive bool) (match agy.IdleMatch) {
 	id, hardLimit := row.SessionID, 0
 	if !proactive && limits.Assistant() {
 		hardLimit = n.agyIdleHardLimit(row)
@@ -152,7 +115,7 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, limits agy.IdleTh
 		return match
 	}
 	safe, saved := n.agySessionSafeIdle(h, row, true), n.state.AgyIdleMarkers(id)
-	if runtimeConnClosed(h) || !n.ownsAgyIdle(h, id) {
+	if runtimeowner.ConnClosed(h) || !n.ownsAgyIdle(h, id) {
 		return match
 	}
 	match, save := n.agyIdle.Match(h, look, safe, retry, saved)
@@ -162,20 +125,20 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, limits agy.IdleTh
 
 // agyIdleRun is one admitted compaction: its attempt in the ledger and the account's permit, settled together.
 type agyIdleRun struct {
-	h       *runtimeConn
+	h       *runtimeowner.Conn
 	row     proto.Session
 	attempt agy.IdleAttempt
 	permit  compactbeforeinput.AgyQuotaPermit
 }
 
-func (n *Node) beginAgyIdle(h *runtimeConn, row proto.Session, match agy.IdleMatch, now time.Time) (agyIdleRun, bool) {
+func (n *Node) beginAgyIdle(h *runtimeowner.Conn, row proto.Session, match agy.IdleMatch, now time.Time) (agyIdleRun, bool) {
 	permit, ok := n.agyQuota.Reserve(agyIdleQuotaScope(h, row), now)
 	if !ok {
 		return agyIdleRun{}, false
 	}
 	// A reservation can cross a manager round trip. Recheck the owner before
 	// marking the session or dispatching work to a superseded companion.
-	if runtimeConnClosed(h) || !n.ownsAgyIdle(h, row.SessionID) {
+	if runtimeowner.ConnClosed(h) || !n.ownsAgyIdle(h, row.SessionID) {
 		n.agyQuota.Finish(permit, row.SessionID, n.agyNow(), false, false)
 		return agyIdleRun{}, false
 	}
@@ -185,9 +148,9 @@ func (n *Node) beginAgyIdle(h *runtimeConn, row proto.Session, match agy.IdleMat
 // settleAgyIdle ends run. A rejected send and a later settlement drive the same retry policy.
 func (n *Node) settleAgyIdle(run agyIdleRun, err error, trigger string) {
 	id, now := run.row.SessionID, n.agyNow()
-	stale := runtimeConnClosed(run.h) || !n.ownsAgyIdle(run.h, id)
+	stale := runtimeowner.ConnClosed(run.h) || !n.ownsAgyIdle(run.h, id)
 	n.agyQuota.Finish(run.permit, id, now, err == nil && !stale, !stale && agy.QuotaFailure(err))
-	row, _ := run.h.row(id)
+	row, _ := run.h.Row(id)
 	n.state.ObserveAgyIdle(id, n.agyIdle.Settle(id, run.attempt, stale, row.UpdatedAt, err, now))
 	if agy.UnreadableError(err) {
 		n.logger.Printf("agy %s: %s auto-compact skipped until activity (unreadable session): %v", id, trigger, err)
@@ -198,7 +161,7 @@ func (n *Node) settleAgyIdle(run agyIdleRun, err error, trigger string) {
 
 // runAgyIdleCompaction runs with a slot of the ledger already taken, which it hands to the settlement once the
 // compaction starts, under the session's write lock as take gives it: the sweep's TryTake, or the turn end's TakeIdle.
-func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id string, take func(string) (func(), bool)) {
+func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeowner.Conn, id string, take func(string) (func(), bool)) {
 	handOffSlot := false
 	defer func() {
 		if !handOffSlot {
@@ -210,10 +173,10 @@ func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id stri
 		return
 	}
 	defer unlock()
-	if ctx.Err() != nil || h == nil || runtimeConnClosed(h) || !n.ownsAgyIdle(h, id) {
+	if ctx.Err() != nil || h == nil || runtimeowner.ConnClosed(h) || !n.ownsAgyIdle(h, id) {
 		return
 	}
-	row, ok := h.row(id)
+	row, ok := h.Row(id)
 	if !ok {
 		return
 	}
@@ -243,7 +206,7 @@ func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id stri
 
 // observeAgySessions records every listed row's state, starts turn-end warm compactions, and forgets the sessions h
 // stopped listing.
-func (n *Node) observeAgySessions(h *runtimeConn, list []proto.Session) {
+func (n *Node) observeAgySessions(h *runtimeowner.Conn, list []proto.Session) {
 	if !agyIdleOpen(h) {
 		return
 	}
@@ -259,7 +222,7 @@ func (n *Node) observeAgySessions(h *runtimeConn, list []proto.Session) {
 		seen[id] = true
 		safe, limits, saved := n.agySessionSafeIdle(h, row, false), n.agyIdleLimits(id), n.state.AgyIdleMarkers(id)
 		// These read the disk: an older companion returning late must not overwrite a newer owner's state.
-		if runtimeConnClosed(h) {
+		if runtimeowner.ConnClosed(h) {
 			return
 		}
 		if !n.ownsAgyIdle(h, id) {
@@ -283,22 +246,22 @@ func (n *Node) observeAgySessions(h *runtimeConn, list []proto.Session) {
 
 // dropAgyIdle forgets gone sessions no connection owns, unless the runtime they ran on is back and has not listed yet.
 // listed also keeps those the recorded connection still has a row of.
-func (n *Node) dropAgyIdle(gone []agy.IdleCandidate[*runtimeConn], listed bool) {
-	n.agyIdle.Drop(slices.DeleteFunc(gone, func(g agy.IdleCandidate[*runtimeConn]) bool {
+func (n *Node) dropAgyIdle(gone []agy.IdleCandidate[*runtimeowner.Conn], listed bool) {
+	n.agyIdle.Drop(slices.DeleteFunc(gone, func(g agy.IdleCandidate[*runtimeowner.Conn]) bool {
 		h := g.Host()
-		if owned := n.runtimes.ownerOf(g.ID()) != nil; owned || h == nil {
+		if owned := n.runtimes.OwnerOf(g.ID()) != nil; owned || h == nil {
 			return owned
 		}
-		_, row := h.row(g.ID())
-		return listed && row && !runtimeConnClosed(h) || n.runtimes.hasUnlistedAgyRuntime(h.id())
+		_, row := h.Row(g.ID())
+		return listed && row && !runtimeowner.ConnClosed(h) || n.runtimes.HasUnlistedAgyRuntime(h.ID())
 	}))
 }
 
 // pruneAgyIdle moves live sessions to the connection that lists them now and forgets those no connection has.
-func (n *Node) pruneAgyIdle(live map[string]*runtimeConn) {
+func (n *Node) pruneAgyIdle(live map[string]*runtimeowner.Conn) {
 	moved, gone := n.agyIdle.Reconcile(live)
-	n.agyIdle.Adopt(slices.DeleteFunc(moved, func(m agy.IdleCandidate[*runtimeConn]) bool {
-		return runtimeConnClosed(m.Host()) || !n.ownsAgyIdle(m.Host(), m.ID())
+	n.agyIdle.Adopt(slices.DeleteFunc(moved, func(m agy.IdleCandidate[*runtimeowner.Conn]) bool {
+		return runtimeowner.ConnClosed(m.Host()) || !n.ownsAgyIdle(m.Host(), m.ID())
 	}))
 	n.dropAgyIdle(gone, true)
 }
@@ -308,38 +271,39 @@ func (n *Node) sweepAgyIdleCompactions(ctx context.Context, now time.Time) {
 	if n.reload.Preparing() || n.runtimes == nil {
 		return
 	}
-	snaps := n.runtimes.rowsOfAgent(agyAgent)
+	snaps := n.runtimes.RowsOfAgent(agyAgent)
 	n.agyQuota.Flush()
-	live := make(map[string]*runtimeConn, len(snaps))
+	live := make(map[string]*runtimeowner.Conn, len(snaps))
 	for _, snap := range snaps {
-		live[snap.row.SessionID] = snap.host
+		live[snap.Row().SessionID] = snap.Host()
 	}
 	n.pruneAgyIdle(live)
 	if !n.agyIdleCompactionPolicy().Enabled {
 		return
 	}
 	for _, snap := range snaps {
-		id := snap.row.SessionID
-		if n.agyIdleReady(snap.host, snap.row, n.agyIdleLimits(id), now, true).Threshold() == 0 {
+		row, host := snap.Row(), snap.Host()
+		id := row.SessionID
+		if n.agyIdleReady(host, row, n.agyIdleLimits(id), now, true).Threshold() == 0 {
 			continue
 		}
 		if !n.agyIdle.TryAcquireSlot() {
 			break
 		}
-		go n.runAgyIdleCompaction(ctx, snap.host, id, n.execution().Writes().TryTake)
+		go n.runAgyIdleCompaction(ctx, host, id, n.execution().Writes().TryTake)
 	}
 }
 
 // awaitSilentAgyCompaction waits for the checkpoint or end of an automatic silent compaction in flight, for example one
 // the sweep started right before this input. A warm one, started at a turn's end, does not hold the input unless the
 // context is close to the hard limit.
-func (n *Node) awaitSilentAgyCompaction(ctx context.Context, h *runtimeConn, id string) error {
-	active := n.runtimes.activeCompaction(id)
+func (n *Node) awaitSilentAgyCompaction(ctx context.Context, h *runtimeowner.Conn, id string) error {
+	active := n.runtimes.ActiveCompaction(id)
 	if active == nil || !active.Silent() {
 		return nil
 	}
 	if n.agyIdle.Warming(id) {
-		if row, _ := h.row(id); !proto.ContextNearlyFull(int(row.ContextTokens), n.agyIdleHardLimit(row)) {
+		if row, _ := h.Row(id); !proto.ContextNearlyFull(int(row.ContextTokens), n.agyIdleHardLimit(row)) {
 			return nil
 		}
 	}
@@ -354,8 +318,8 @@ func (n *Node) awaitSilentAgyCompaction(ctx context.Context, h *runtimeConn, id 
 
 // agyIdleCompactBeforeInput compacts a safe-idle session over its idle thresholds, or an Assistant conversation close
 // to its model's hard limit, before new input goes in. A failure is logged and never blocks the caller's message.
-func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id, text string, images []proto.Image, isAssistant, lockHeld bool) error {
-	if h == nil || !agy.IdleRuntime(h.agent()) || id == "" || agy.SkipIdleInput(text, len(images)) {
+func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeowner.Conn, id, text string, images []proto.Image, isAssistant, lockHeld bool) error {
+	if h == nil || !agy.IdleRuntime(h.Agent()) || id == "" || agy.SkipIdleInput(text, len(images)) {
 		return nil
 	}
 	if err := n.awaitSilentAgyCompaction(ctx, h, id); err != nil {
@@ -376,7 +340,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	if isGuest, _, _, _, _ := n.guests(nil).Lookup(id, "", false); isGuest {
 		return nil
 	}
-	row, ok := h.row(id)
+	row, ok := h.Row(id)
 	if !ok {
 		return nil
 	}
@@ -401,20 +365,20 @@ func (n *Node) agyRevokedGuest(id string) error {
 }
 
 // eligibleAgyCompact reports whether row on h may run an explicit require_idle_compact compaction before an input.
-func (n *Node) eligibleAgyCompact(h *runtimeConn, row proto.Session) bool {
+func (n *Node) eligibleAgyCompact(h *runtimeowner.Conn, row proto.Session) bool {
 	return h != nil && agy.RowExplicitCompact(row) && localAgyCompactionRuntime(h) &&
 		!n.agyIdleAssistant(row.SessionID) && n.agySessionSafeIdle(h, row, true)
 }
 
 // compactIdleAgyTask runs inside the delivery receipt and input lock. It owns
 // only the maintenance prompt. The original send still owns the user's input.
-func (n *Node) compactIdleAgyTask(ctx context.Context, h *runtimeConn, id string, gen, closeGen uint64) (string, error) {
+func (n *Node) compactIdleAgyTask(ctx context.Context, h *runtimeowner.Conn, id string, gen, closeGen uint64) (string, error) {
 	if h == nil {
 		return "", agyCompactFailed(ctx, "a running, idle local task is required")
 	}
-	row, ok := h.row(id)
+	row, ok := h.Row(id)
 	live := func() bool {
-		return ctx.Err() == nil && h.closeGenOf(id) == closeGen && n.ownsAgyIdle(h, id) && n.runtimes.ownsLiveAtGen(h, id, gen)
+		return ctx.Err() == nil && h.CloseGenOf(id) == closeGen && n.ownsAgyIdle(h, id) && n.runtimes.OwnsLiveAtGen(h, id, gen)
 	}
 	if !ok || !live() || !n.eligibleAgyCompact(h, row) {
 		return "", agyCompactFailed(ctx, "a running, idle local task is required")
@@ -428,7 +392,7 @@ func (n *Node) compactIdleAgyTask(ctx context.Context, h *runtimeConn, id string
 // compactAgyInput admits a compaction before an input and waits for it. The automatic path (live nil) lets the input in
 // at a checkpoint. An explicit one verifies its owner again after the account's admission and waits for the matching
 // final result.
-func (n *Node) compactAgyInput(ctx context.Context, h *runtimeConn, row proto.Session, limits agy.IdleThresholds, live func() bool) (string, error) {
+func (n *Node) compactAgyInput(ctx context.Context, h *runtimeowner.Conn, row proto.Session, limits agy.IdleThresholds, live func() bool) (string, error) {
 	id, now, explicit := row.SessionID, n.agyNow(), live != nil
 	refuse := func(why string) (string, error) {
 		if !explicit {
@@ -451,7 +415,7 @@ func (n *Node) compactAgyInput(ctx context.Context, h *runtimeConn, row proto.Se
 		return err
 	}
 	if explicit {
-		current, ok := h.row(id)
+		current, ok := h.Row(id)
 		if !ok || !live() || !n.eligibleAgyCompact(h, current) || current.Rev != row.Rev {
 			return "", finish(agyCompactFailed(ctx, "the session changed during admission"))
 		}
@@ -514,8 +478,8 @@ func (n *Node) hasPendingInteraction(id string) bool {
 	return m != nil && (*m)[id]
 }
 
-func agyIdleQuotaScope(h *runtimeConn, row proto.Session) string {
-	return agy.IdleQuotaScope(row.Launcher, h.helloLauncher(), h.id(), agyAgent, proto.RuntimeQuotaScope)
+func agyIdleQuotaScope(h *runtimeowner.Conn, row proto.Session) string {
+	return agy.IdleQuotaScope(row.Launcher, h.HelloLauncher(), h.ID(), agyAgent, proto.RuntimeQuotaScope)
 }
 
 func agyCompactFailed(ctx context.Context, detail string) error {

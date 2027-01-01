@@ -1,10 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="assistant_governance_tasks_header">タスク管理</string>
-    <string name="assistant_governance_readonly_mode">読み取り専用 Agent モード</string>
-    <string name="assistant_governance_readonly_sandbox">サンドボックス</string>
-    <string name="assistant_governance_readonly_prompt">プロンプトのみ</string>
-    <string name="assistant_governance_readonly_caption">読み取り専用タスクの制限方法です。サンドボックスはツール・OS 層で書き込みを禁止し、プロンプトのみは指示に依存します。</string>
     <string name="assistant_governance_start_requested">依頼したタスクを自動開始</string>
     <string name="assistant_governance_start_requested_caption">明示的に依頼した Agent タスクを確認カードなしで開始します。</string>
     <string name="assistant_governance_delivery_gate">完了ゲート</string>

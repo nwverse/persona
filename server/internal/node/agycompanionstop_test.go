@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -103,10 +104,9 @@ func TestAgyCompanionStopTwoPanesStayHard(t *testing.T) {
 // not_found. The ordinary stoppable ownership answer (no_terminal; not_retirable for retire) is preserved.
 func TestAgyCompanionStopRuntimeOwnedStaysHard(t *testing.T) {
 	n, _, home := herdrNode(t)
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	readyAs(rt, agyAgent, "")
-	n.runtimes.setSessions(rt, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(rt, []proto.Session{
 		{SessionID: agyCompanionStopID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking},
 	})
 
@@ -127,10 +127,9 @@ func TestAgyCompanionStopStoppedRuntimeRowAllowsNotFound(t *testing.T) {
 	for _, status := range []string{proto.StatusDone, proto.StatusIdle, proto.StatusOffline} {
 		t.Run(status, func(t *testing.T) {
 			n, _, home := herdrNode(t)
-			n.runtimes = newRuntimeRegistry()
-			rt := n.runtimes.add(nil)
-			readyAs(rt, agyAgent, "")
-			n.runtimes.setSessions(rt, []proto.Session{
+			n.runtimes = newRuntimeDir()
+			rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+			n.runtimes.SetSessions(rt, []proto.Session{
 				{SessionID: agyCompanionStopID, Agent: agyAgent, Cwd: home, Status: status},
 			})
 			_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})

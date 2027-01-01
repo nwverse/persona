@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,20 +56,6 @@ func publishRuntimeSessions(t *testing.T, n *Node, f *fakeRuntime, ids ...string
 		}
 		return true
 	})
-}
-
-func setRuntimeConnPID(t *testing.T, n *Node, runtimeID string, pid int) *runtimeConn {
-	t.Helper()
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(runtimeID)
-	n.runtimes.mu.Unlock()
-	if h == nil {
-		t.Fatalf("runtime %q not registered", runtimeID)
-	}
-	h.mu.Lock()
-	h.pid = pid
-	h.mu.Unlock()
-	return h
 }
 
 func dialLocalUnixPair(t *testing.T) (serverConn, clientConn net.Conn) {
@@ -128,20 +115,12 @@ func TestA2AAgentCallerRuntimeAgyAndSecurityBoundaries(t *testing.T) {
 		sessCustom  = "agy-b-" + rawCustom
 		codexVictim = "55555555-5555-4555-8555-555555555555"
 	)
-	agyRt, err := helloAt(t, n.runtimeHost.path, withInstance(agyTestHello(agyRuntimeID), "agy-main"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	agyRt := dialRuntimeAs(t, n, "", 1000, true, withInstance(agyTestHello(agyRuntimeID), "agy-main"))
 	publishRuntimeSessions(t, n, agyRt, sessA, sessB, sessAsst)
-	setRuntimeConnPID(t, n, agyRuntimeID, 1000)
 
 	// External Antigravity runtime using a custom session prefix ("agy-b-").
-	customRt, err := helloAt(t, n.runtimeHost.path, withInstance(agyTestHello("agy-b"), "agy-custom"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	customRt := dialRuntimeAs(t, n, "", 2000, true, withInstance(agyTestHello("agy-b"), "agy-custom"))
 	publishRuntimeSessions(t, n, customRt, sessCustom)
-	setRuntimeConnPID(t, n, "agy-b", 2000)
 
 	// Mark sessAsst as an assistant conversation so non-assistant callers can never claim it.
 	recordtest.Put(n.state, sessAsst, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
@@ -259,10 +238,10 @@ func TestA2AAgentCallerRuntimeAgyAndSecurityBoundaries(t *testing.T) {
 		t.Fatalf("external CLI process forged agy env and got %q", got)
 	}
 	// Negative: remote daemon runtime cannot vouch for local processes.
-	hMain := setRuntimeConnPID(t, n, agyRuntimeID, 1000)
-	hMain.mu.Lock()
-	hMain.daemon = "remote-daemon"
-	hMain.mu.Unlock()
+	_ = agyRt.conn.Close()
+	waitFor(t, "local agy gone", func() bool { return runtimeGone(n, agyRuntimeID) })
+	daemonH := linkDaemon(t, n.runtimes, nil, agyRuntimeID, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
+	n.runtimes.SetSessions(daemonH, []proto.Session{{SessionID: sessA, Agent: agyAgent, Status: proto.StatusIdle}})
 	if got := n.agentCallers().A2AAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != "" {
 		t.Fatalf("remote daemon runtime vouched for local process as %q", got)
 	}
@@ -496,8 +475,11 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. Bind agy runtime's process to ppid so this process is a strict descendant of the agy runtime.
-	setRuntimeConnPID(t, n, agyRuntimeID, ppid)
+	// 2. Reconnect agy runtime as ppid so this process is a strict descendant of the agy runtime.
+	_ = agyRt.conn.Close()
+	waitFor(t, "agy-sock gone", func() bool { return runtimeGone(n, agyRuntimeID) })
+	agyRt = dialRuntimeAs(t, n, "", ppid, true, withInstance(agyTestHello(agyRuntimeID), "agy-sock-pid"))
+	publishRuntimeSessions(t, n, agyRt, sessA, sessAsst)
 
 	// 2a. agy CLI (`personad tool`) with ANTIGRAVITY_CONVERSATION_ID succeeds with assistant=false.
 	paneEnv(map[string]string{agyConversationEnv: rawA})
@@ -533,7 +515,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	if err := agyRt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sessA, "status": "offline"}}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "sessA closed", func() bool { return !n.runtimes.ownsLive(n.runtimes.ownerOf(sessA), sessA) })
+	waitFor(t, "sessA closed", func() bool { return !n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessA), sessA) })
 	for _, kind := range []string{"cli.call", "mcp.call"} {
 		if res := serveOneSockCall(t, n, map[string]any{"kind": kind, "name": "secret_store", "session_id": sessA, "args": map[string]any{}}); !res.IsError {
 			t.Fatalf("closed runtime session %s secret_store succeeded: %+v", kind, res)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -163,8 +164,9 @@ func (b *Book) Backfill(ctx context.Context, machine string, list []proto.Sessio
 		ev = b.host.Evidence(ctx)
 	}
 	main := b.host.MainConversation(ctx)
-	guesses := b.guesses(ctx, machine, main, p, ev)
-	subagents := conversationhistory.FindOfflineSubagents(ctx, main, p.offline,
+	readCtx := devicewire.WithBackfillRead(ctx)
+	guesses := b.guesses(readCtx, machine, main, p, ev)
+	subagents := conversationhistory.FindOfflineSubagents(readCtx, main, p.offline,
 		func(id string) bool { return b.host.TitledBy(id) != "" },
 		func(ctx context.Context, machine, id string) bool {
 			_, subagent, ok := b.host.FirstMessage(ctx, machine, id)

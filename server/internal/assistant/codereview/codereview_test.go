@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,6 +146,11 @@ func TestValidateReadonlyReviewer(t *testing.T) {
 		{"codex cli", assistantwire.ResolvedLaunchWire{Runtime: "codex", LegacyLauncher: "codex"}, models.StartAgent{Agent: "codex", Source: "zshrc"}},
 		{"managed claude", assistantwire.ResolvedLaunchWire{Runtime: "claude", LegacyLauncher: "cc-gw"}, models.StartAgent{Agent: "claude", Source: "persona"}},
 		{"agy via companion host", assistantwire.ResolvedLaunchWire{Runtime: "agy", LegacyLauncher: "agy", Host: "companion"}, models.StartAgent{Agent: "agy", Source: "persona"}},
+		{"pi work agent", assistantwire.ResolvedLaunchWire{Runtime: "pi", LegacyLauncher: "pi"}, models.StartAgent{Agent: "pi", Source: "zshrc"}},
+		{"cursor work agent", assistantwire.ResolvedLaunchWire{Runtime: "cursor", LegacyLauncher: "cursor"}, models.StartAgent{Agent: "cursor", Source: "zshrc"}},
+		{"terminal agy without companion", assistantwire.ResolvedLaunchWire{Runtime: "agy", LegacyLauncher: "agy"}, models.StartAgent{Agent: "agy", Source: "path"}},
+		{"omp no-mode", assistantwire.ResolvedLaunchWire{Runtime: "omp", LegacyLauncher: "omp"}, models.StartAgent{Agent: "omp", Source: "zshrc"}},
+		{"runtime source claude", assistantwire.ResolvedLaunchWire{Runtime: "claude", LegacyLauncher: "paseo-cc"}, models.StartAgent{Agent: "claude", Source: "paseo"}},
 	}
 	for _, tc := range allowed {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
@@ -161,18 +165,8 @@ func TestValidateReadonlyReviewer(t *testing.T) {
 		resolved assistantwire.ResolvedLaunchWire
 		agent    models.StartAgent
 	}{
-		{"omp no-mode", assistantwire.ResolvedLaunchWire{Runtime: "omp", LegacyLauncher: "omp"}, models.StartAgent{Agent: "omp", Source: "zshrc"}},
-		{"traex no-mode", assistantwire.ResolvedLaunchWire{Runtime: "traex", LegacyLauncher: "traex"}, models.StartAgent{Agent: "traex", Source: "zshrc"}},
-		{"pi work agent", assistantwire.ResolvedLaunchWire{Runtime: "pi", LegacyLauncher: "pi"}, models.StartAgent{Agent: "pi", Source: "zshrc"}},
-		{"cursor work agent", assistantwire.ResolvedLaunchWire{Runtime: "cursor", LegacyLauncher: "cursor"}, models.StartAgent{Agent: "cursor", Source: "zshrc"}},
-		{"terminal agy without companion", assistantwire.ResolvedLaunchWire{Runtime: "agy", LegacyLauncher: "agy"}, models.StartAgent{Agent: "agy", Source: "path"}},
-		{"agy host not companion despite agy source", assistantwire.ResolvedLaunchWire{Runtime: "agy", LegacyLauncher: "agy", Host: ""}, models.StartAgent{Agent: "agy", Source: proto.HostAgy}},
-		{"agy engine host rejected", assistantwire.ResolvedLaunchWire{Runtime: "agy", LegacyLauncher: "agy", Host: "terminal"}, models.StartAgent{Agent: "agy", Source: proto.HostAgy}},
-		{"unknown other", assistantwire.ResolvedLaunchWire{Runtime: "unknown", LegacyLauncher: "other"}, models.StartAgent{}},
 		{"claude desktop", assistantwire.ResolvedLaunchWire{Runtime: "claude", LegacyLauncher: models.ClaudeDesktopLauncher}, models.StartAgent{Agent: "claude", Source: proto.SourceClaudeDesktop}},
 		{"codex app", assistantwire.ResolvedLaunchWire{Runtime: "codex", LegacyLauncher: "codex-app"}, models.StartAgent{Agent: "codex", Source: proto.SourceCodexApp}},
-		{"runtime source claude", assistantwire.ResolvedLaunchWire{Runtime: "claude", LegacyLauncher: "paseo-cc"}, models.StartAgent{Agent: "claude", Source: "paseo"}},
-		{"plan mode excluded", assistantwire.ResolvedLaunchWire{Runtime: "codex", LegacyLauncher: "codex-limited"}, models.StartAgent{Agent: "codex", Source: "zshrc", PermissionModes: proto.PermissionModeSetOf("default", "bypassPermissions")}},
 	}
 	for _, tc := range refused {
 		t.Run("refuse_"+tc.name, func(t *testing.T) {
@@ -214,19 +208,9 @@ func TestListReadonlyReviewers(t *testing.T) {
 	for _, opt := range got {
 		names = append(names, opt.Launcher)
 	}
-	want := []string{"claude", "codex", "agy", "managed-agy", "agy@work", "msg-gw"}
+	want := []string{"claude", "codex", "agy", "managed-agy", "agy@work", "paseo-agy", "agy-shell", "omp", "traex", "pi", "cursor", "codex-limited", "msg-gw"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("ListReadonlyReviewers = %v, want %v (%+v)", names, want, got)
-	}
-
-	unsandboxed := slices.Clone(launchers)
-	for i := range unsandboxed {
-		unsandboxed[i].EnforceReadonly = false
-	}
-	for _, opt := range codereview.ListReadonlyReviewers(unsandboxed, stored, nil, nil) {
-		if opt.Agent == "agy" {
-			t.Fatalf("listed %q, which this machine cannot hold read-only", opt.Launcher)
-		}
 	}
 
 	// Machine without a non-runtime Claude installation must not list managed Messages API providers.
@@ -235,7 +219,7 @@ func TestListReadonlyReviewers(t *testing.T) {
 		{Launcher: proto.Launcher{Name: "paseo-claude", Agent: "claude", Source: "paseo"}},
 	}
 	gotCodexOnly := codereview.ListReadonlyReviewers(codexOnly, stored, nil, func(models.StoredLauncher) bool { return true })
-	if len(gotCodexOnly) != 1 || gotCodexOnly[0].Launcher != "codex" {
+	if len(gotCodexOnly) != 2 || gotCodexOnly[0].Launcher != "codex" || gotCodexOnly[1].Launcher != "paseo-claude" {
 		t.Fatalf("codex-only machine listed unexpected reviewers: %+v", gotCodexOnly)
 	}
 }

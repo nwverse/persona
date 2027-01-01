@@ -89,13 +89,13 @@ func TestResolveWorkTurn1BackupTierSameLauncherCrossEngineReadonlyAndExcludeFami
 		t.Fatalf("exclude_families failover = (%v, %q, %q), want (true, gateway-b, gpt-5)", ok, toL, toM)
 	}
 
-	// 4. Readonly=true skips prompt-only agy, clears writable LegacyPermissionMode, and lands on readonly-compatible gateway-b (codex).
+	// 4. Readonly=true preserves candidate order without skipping agy, clears writable LegacyPermissionMode, and keeps capability readonly.
 	roReq := baseReq
 	roReq.Draft.Preset = "ro-tier"
 	roReq.Draft.LegacyPermissionMode = "bypassPermissions"
 	wire, _, toL, toM, _, ok := s.ResolveWorkTurn1Backup(ctx, roReq, "server", fl, fm, true, nil)
-	if !ok || toL != "gateway-b" || toM != "gpt-5" || wire.Capability != "readonly" {
-		t.Fatalf("readonly failover = (%v, %q, %q, cap=%q), want (true, gateway-b, gpt-5, readonly)", ok, toL, toM, wire.Capability)
+	if !ok || toL != "agy" || toM != "gemini-4-neon-high" || wire.Capability != "readonly" {
+		t.Fatalf("readonly failover = (%v, %q, %q, cap=%q), want (true, agy, gemini-4-neon-high, readonly)", ok, toL, toM, wire.Capability)
 	}
 
 	// 5. ExcludeFamilies never falls back to an excluded family even when all candidates are unavailable (cooling).

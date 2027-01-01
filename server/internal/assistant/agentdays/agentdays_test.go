@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -299,7 +300,10 @@ func TestReadIgnoresZeroSeqItemsWhenPagingBackward(t *testing.T) {
 		"mac": {{SessionID: "web", Title: "Web", Cwd: "/home/u/web", UpdatedAt: at(12, 0), Status: proto.StatusIdle}},
 	}}
 	h.SetDevices(assistantwire.Device{ID: "mac", Name: "Mac", Online: true, Reachable: true})
-	h.HandleCalls(func(_ context.Context, machine, method string, params any) (any, error) {
+	h.HandleCalls(func(ctx context.Context, machine, method string, params any) (any, error) {
+		if method == assistantwire.DeviceSessionItems && !devicewire.IsBackfillRead(ctx) {
+			t.Errorf("agentdays session.items call must carry explicit backfill mark")
+		}
 		req := params.(pageRequest)
 		h.mu.Lock()
 		h.asked = append(h.asked, fmt.Sprint("before ", req.BeforeSeq))

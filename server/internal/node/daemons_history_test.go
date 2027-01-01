@@ -7,21 +7,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
 
 // daemonReady waits until the daemon id said hello through its link.
-func daemonReady(t *testing.T, rh *RuntimeHost, id string) *runtimeConn {
+func daemonReady(t *testing.T, rh *RuntimeHost, id string) *runtimeowner.Conn {
 	t.Helper()
-	var h *runtimeConn
+	var h *runtimeowner.Conn
 	waitFor(t, "the daemon's hello", func() bool {
 		if h = daemonConn(rh, id); h == nil {
 			return false
 		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.ready
+		return h.Facts().Ready()
 	})
 	return h
 }
@@ -43,10 +42,7 @@ func TestDaemonHistoryIsListedInFullUnderItsIDs(t *testing.T) {
 	rh, _ := daemonHost(t, map[string]any{"id": "acme", "url": d.url(), "token": "tok"})
 	n, _ := runtimeNodeOn(t, rh)
 	h := daemonReady(t, rh, "acme")
-	h.mu.Lock()
-	declared := h.hello.Caps.History
-	h.mu.Unlock()
-	if !declared {
+	if !h.Facts().Hello().Caps.History {
 		t.Fatal("the link filtered caps.history out of the daemon's hello")
 	}
 

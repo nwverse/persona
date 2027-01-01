@@ -6,10 +6,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +27,13 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 		running  = "5d510000-0000-4000-8000-000000000003" // a session the runtime lists
 	)
 	t.Setenv("PERSONA_HOME", "")
-	n, _ := runtimeNode(t)
+	now := time.Now()
+	var nowMu sync.Mutex
+	n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}))
 	t.Cleanup(freshOffline)
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	for i, id := range []string{archived, helper, running} {
@@ -85,23 +94,14 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 		t.Fatal("the archived session went with the runtime at once")
 	}
 	// Away for longer than the list of sessions not running goes back: its word no longer stands.
-	n.runtimes.mu.Lock()
-	u := n.runtimes.unlisted["paseo"]
-	if u.Gone.IsZero() || !u.Set[archived] {
-		n.runtimes.mu.Unlock()
-		t.Fatalf("kept as %+v", u)
+	if got := n.runtimes.UnlistedTranscripts(); !got[archived] {
+		t.Fatalf("archived transcript not retained after disconnect: %v", got)
 	}
-	u.Gone = time.Now().Add(-runtimereg.UnlistedKeep - time.Second)
-	n.runtimes.unlisted["paseo"] = u
-	a := n.runtimes.away["paseo"]
-	a.Gone = u.Gone
-	n.runtimes.away["paseo"] = a
-	n.runtimes.mu.Unlock()
-	if got := n.runtimes.unlistedTranscripts(); got != nil {
+	nowMu.Lock()
+	now = now.Add(runtimereg.UnlistedKeep + time.Second)
+	nowMu.Unlock()
+	if got := n.runtimes.UnlistedTranscripts(); got != nil {
 		t.Fatalf("still named after it stayed away: %v", got)
-	}
-	if _, stale := n.runtimes.unlisted["paseo"]; stale {
-		t.Fatal("expired unlisted entry retained in place")
 	}
 	freshOffline()
 	if got := listed(t, n); got[archived].SessionID != "" || got[running].SessionID != "" {
@@ -117,7 +117,13 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 	const transcript = "5d510000-0000-4000-8000-0000000000a1"
 	t.Setenv("PERSONA_HOME", "")
-	n, _ := runtimeNode(t)
+	now := time.Now()
+	var nowMu sync.Mutex
+	n, _ := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}))
 	t.Cleanup(freshOffline)
 	writeClaudeRun(t, filepath.Join(n.home, ".claude", "projects", "-src-app"), transcript, time.Minute, "sdk-cli", "sdk-cli")
 	host := dialRuntime(t, n, paseoHello())
@@ -151,7 +157,7 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 
 	// A list that names the transcript as well: the row that names it is the conversation.
 	push(transcript)
-	waitFor(t, "named", func() bool { return n.runtimes.unlistedTranscripts()[transcript] })
+	waitFor(t, "named", func() bool { return n.runtimes.UnlistedTranscripts()[transcript] })
 	freshOffline()
 	if got := listed(t, n); got["paseo-a1"].Status != proto.StatusOffline || got[transcript].SessionID != "" {
 		t.Fatalf("listed %q and %q", got["paseo-a1"].Status, got[transcript].Status)
@@ -160,7 +166,7 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 	// The runtime away (Paseo stopped) after a list that names none: its row stays under its own id, not running and
 	// read from the transcript (runtimeaway.go), and the transcript is not listed under its own id meanwhile.
 	push()
-	waitFor(t, "named no more", func() bool { return n.runtimes.unlistedTranscripts() == nil })
+	waitFor(t, "named no more", func() bool { return n.runtimes.UnlistedTranscripts() == nil })
 	host.conn.Close()
 	waitFor(t, "the runtime left", func() bool { return runtimeGone(n, "paseo") })
 	freshOffline()
@@ -181,30 +187,40 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 // node/agentexec/runtimereg/unlisted_test.go.
 func TestUnlistedSet(t *testing.T) {
 	const a, b = "5d510000-0000-4000-8000-00000000000a", "5d510000-0000-4000-8000-00000000000b"
-	reg := newRuntimeRegistry()
-	h := reg.add(nil)
-	if reg.setUnlisted(h, runtimereg.UnlistedSet([]string{a}, validID)) || reg.unlistedTranscripts() != nil {
+	now := time.Now()
+	reg := runtimeowner.NewWith(nil, nil, runtimeowner.NewTiming().WithNow(func() time.Time { return now }))
+	name := func(h *runtimeowner.Conn, set map[string]bool) bool {
+		taken, _ := reg.TakeSessionList(h, runtimeowner.NewListPush(nil).WithExtras(&runtimewire.RowExtras{Unlisted: set, UnlistedSaid: true}), nil)
+		return taken.UnlistedChanged()
+	}
+	unready := reg.Add(nil)
+	if name(unready, runtimereg.UnlistedSet([]string{a}, validID)) || reg.UnlistedTranscripts() != nil {
 		t.Fatal("a connection that has not said hello named transcripts")
 	}
-	h.hello, h.ready = runtimeHello{Runtime: "paseo"}, true
+	reg.Remove(unready)
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "paseo"})
 	for _, c := range []struct {
 		set     []string
 		changed bool
 	}{{nil, false}, {[]string{a}, true}, {[]string{a}, false}, {[]string{b}, true}, {[]string{a, b}, true}, {[]string{b, a}, false}, {nil, true}, {nil, false}} {
-		if got := reg.setUnlisted(h, runtimereg.UnlistedSet(c.set, validID)); got != c.changed {
+		if got := name(h, runtimereg.UnlistedSet(c.set, validID)); got != c.changed {
 			t.Fatalf("set %v: changed %v, want %v", c.set, got, c.changed)
 		}
 	}
 	// Two connections of one runtime (it reconnected before the old one was gone): the one that leaves takes nothing.
-	reg.setUnlisted(h, runtimereg.UnlistedSet([]string{a}, validID))
-	again := reg.add(nil)
-	again.hello, again.ready = h.hello, true
-	reg.remove(h)
-	if u := reg.unlisted["paseo"]; !u.Gone.IsZero() || !u.Set[a] {
-		t.Fatalf("after the old connection left: %+v", u)
+	name(h, runtimereg.UnlistedSet([]string{a}, validID))
+	again := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "paseo"})
+	reg.Remove(h)
+	now = now.Add(runtimereg.UnlistedKeep + time.Second)
+	if !reg.UnlistedTranscripts()[a] {
+		t.Fatalf("after the old connection left while successor stayed: %v", reg.UnlistedTranscripts())
 	}
-	reg.remove(again)
-	if u := reg.unlisted["paseo"]; u.Gone.IsZero() || !reg.unlistedTranscripts()[a] {
-		t.Fatalf("after the runtime left: %+v", u)
+	reg.Remove(again)
+	if !reg.UnlistedTranscripts()[a] {
+		t.Fatalf("after the runtime left: %v", reg.UnlistedTranscripts())
+	}
+	now = now.Add(runtimereg.UnlistedKeep + time.Second)
+	if got := reg.UnlistedTranscripts(); got != nil {
+		t.Fatalf("after retention expired: %v", got)
 	}
 }

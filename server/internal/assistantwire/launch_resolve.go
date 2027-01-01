@@ -476,58 +476,47 @@ func claudeModelMatchesTier(model, tier string) bool {
 const ReadonlyModeInstructions = "instructions"
 
 // WithReadonlyMode records the assistant policy without changing the other resolved choices.
+// Deprecated: assistant.readonly_mode is retired; read-only tasks always use prompt constraints.
 func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
 	r.ReadonlyMode = mode
 	return r
 }
 
-// FollowReadonlyMode records the policy for an Agent that replaces or resumes the one launched as prior (zero: nothing
-// recorded). Only work that already ran on instructions alone follows the setting. Every other launch keeps an empty
-// mode, which is enforced. A session that resumes although its launch could not be resolved again names no capability,
-// and keeps the guard that prior needs.
-func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, setting string) ResolvedLaunchWire {
-	if prior.ReadonlyMode == ReadonlyModeInstructions { // what its Agent can do decides, not the setting
-		if r.ReadonlyMode == "" {
-			r.ReadonlyMode = ReadonlyModeInstructions
-		}
-		return r
+// FollowReadonlyMode preserves compatibility for callers replacing or resuming an Agent launched as prior.
+// Hard read-only enforcement is retired, so follow-ups keep prompt-based read-only constraints without enforcing
+// node-side hard read-only guards.
+func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, _ string) ResolvedLaunchWire {
+	if prior.ReadonlyMode == ReadonlyModeInstructions && r.ReadonlyMode == "" {
+		r.ReadonlyMode = ReadonlyModeInstructions
 	}
-	if prior.PromptOnlyReadonly() {
-		r, prior = r.WithReadonlyMode(setting), prior.WithReadonlyMode(setting)
-	}
-	if r.Capability == "" && prior.EnforcesReadonly() {
+	if r.Capability == "" && prior.Capability == "readonly" {
 		r.Capability = prior.Capability
 	}
 	return r
 }
 
-// PromptOnlyReadonly reports whether a read-only launch runs on instructions alone: Claude Code or Codex under the
-// owner's setting, or a pipeline review whose Agent cannot be held. Other read-only launches require hard protection.
+// PromptOnlyReadonly reports whether a resolved read-only launch uses prompt instructions without hard runtime
+// enforcement. Every read-only launch is now prompt-constrained.
 func (r ResolvedLaunchWire) PromptOnlyReadonly() bool {
-	return r.Capability == "readonly" && (r.ReadonlyMode == ReadonlyModeInstructions ||
-		r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex"))
+	return r.Capability == "readonly"
 }
 
 // EnforcesReadonly reports whether the resolved readonly capability requires the node's hard dispatch guard.
+// Hard read-only dispatch enforcement is retired; read-only work uses prompt instructions and normal permissions.
 func (r ResolvedLaunchWire) EnforcesReadonly() bool {
-	return r.Capability == "readonly" && !r.PromptOnlyReadonly()
+	return false
 }
 
-// TaskEnforcesReadonly keeps a missing resolved snapshot fail closed and shares launch and card policy.
-func TaskEnforcesReadonly(readonly bool, r *ResolvedLaunchWire) bool {
-	return readonly && (r == nil || r.EnforcesReadonly())
+// TaskEnforcesReadonly reports whether a task requires the node's hard read-only dispatch guard.
+// Hard read-only dispatch enforcement is retired; read-only work uses prompt instructions and normal permissions.
+func TaskEnforcesReadonly(_ bool, _ *ResolvedLaunchWire) bool {
+	return false
 }
 
 // ApplyToParams writes r onto node session.start params (exec turn + legacy compat fields)
 // and returns the effective legacy launcher name for fingerprint stamping.
 func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported bool) string {
-	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
-	// bypassPermissions while the hub still holds a readonly ceiling. Clear stale markers before resumes too.
-	if r.EnforcesReadonly() {
-		params["enforce_readonly"] = true
-	} else {
-		delete(params, "enforce_readonly")
-	}
+	delete(params, "enforce_readonly")
 	if resume, _ := params["resume_session_id"].(string); resume != "" {
 		if r.Runtime != "" {
 			params["exec"] = proto.ExecTurn{Spec: r.ExecSpec()}

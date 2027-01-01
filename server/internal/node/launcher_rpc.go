@@ -98,8 +98,8 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 	shellListMissing := ls == nil
 	ls = n.withAgyProfileLaunchers(ls)
 	overlay := slices.ContainsFunc(ls, func(l proto.Launcher) bool { return l.Source == agyProfileSource })
-	if bl := n.runtimes.launchers(); len(bl) > 0 {
-		ls, overlay = n.withRuntimeQuotaScopes(n.runtimes.withShell(bl, ls)), true
+	if bl := n.runtimes.Launchers(); len(bl) > 0 {
+		ls, overlay = n.withRuntimeQuotaScopes(n.runtimes.WithShell(bl, ls)), true
 	}
 	if !cacheOnly { // Desktop executable discovery can run through the login shell.
 		if withDesktop, added := n.withDesktopLauncher(ls); added {

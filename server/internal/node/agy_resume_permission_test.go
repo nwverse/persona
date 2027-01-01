@@ -606,7 +606,7 @@ func TestAgyCompanionSendOmitsModeOnLiveAutoBypassFallback(t *testing.T) {
 		}
 		_ = companion.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
 		waitFor(t, "companion row mode "+rowMode, func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == rowMode
 		})
 	}

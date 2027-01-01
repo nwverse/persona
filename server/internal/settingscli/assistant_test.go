@@ -66,7 +66,7 @@ func TestLegacyHealthMainChatIsReadOnly(t *testing.T) {
 func TestProtectedSettings(t *testing.T) {
 	run := fixture(t, func(http.ResponseWriter, *http.Request) { t.Error("protected write contacted hub") })
 	for _, key := range strings.Fields(`internal_fleet_autonomy orchestration_policy confirm_autonomous auto_approve_reversible_settings
- standing_authorizations permission_defaults default_permission_mode readonly_mode leader_acceptance_prompt auto_review_focus_prompt
+ standing_authorizations permission_defaults default_permission_mode leader_acceptance_prompt auto_review_focus_prompt
  refresh_token my_SECRET db_password service_api_key credential_file device_pairing`) {
 		for _, args := range [][]string{{"set", key, "true"}, {"enable", "labs." + key}, {"disable", "assistant." + key}, {"unset", key}} {
 			for _, apply := range []bool{false, true} {
@@ -136,12 +136,12 @@ func TestSettingsInspectionAndPreview(t *testing.T) {
 		if r.Method != "GET" {
 			t.Error("unexpected write")
 		}
-		io.WriteString(w, `{"focused_directions":null,"task_detail_tabs":null,"work_guide":true,"visual_answers_density":"auto","notes":"hello","minutes_days":7,"readonly_mode":"off","api_key":"fixture","nested":{"secret":"fixture"}}`)
+		io.WriteString(w, `{"focused_directions":null,"task_detail_tabs":null,"work_guide":true,"visual_answers_density":"auto","notes":"hello","minutes_days":7,"default_permission_mode":"default","api_key":"fixture","nested":{"secret":"fixture"}}`)
 	})
 	for _, tc := range []struct{ args, want string }{
 		{"remote ls work --labs --bool-only --json", `"key":"work_guide"`},
 		{"labs", "unset (default)"}, {"labs --json", `"group":"UI"`},
-		{"get assistant.readonly_mode", "protected"}, {"get labs.work_guide --json", `"value":true`},
+		{"get assistant.default_permission_mode", "protected"}, {"get labs.work_guide --json", `"value":true`},
 		{"get api_key", "[redacted]"}, {"get nested --json", "[redacted]"},
 		{"set minutes_days 15", "7 -> 15"},
 		{"set notes --json -- --apply", `"after":"--apply"`}, {"set notes hello --json", `"applied":false`},

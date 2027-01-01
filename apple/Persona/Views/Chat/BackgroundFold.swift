@@ -136,7 +136,7 @@ struct BackgroundFoldSummary: Equatable {
                 }
             case .feed(let item):
                 let category: BackgroundFoldCategory
-                if item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (") {
+                if ChatLines.FeedEvidence.isInboxAutoForward(item) {
                     category = .autoForward
                 } else if item.kind == .routed {
                     category = .autoRouted

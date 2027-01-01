@@ -17,6 +17,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -45,7 +46,7 @@ func (n *Node) isCursorACPSession(id string) bool {
 		return false
 	}
 	if n.runtimes != nil {
-		if h, _, _ := n.runtimes.belongs(id); h != nil && h.id() == cursor.ACPRuntimeID {
+		if h, _, _ := n.runtimes.Belongs(id); h != nil && h.ID() == cursor.ACPRuntimeID {
 			return true
 		}
 	}
@@ -57,15 +58,13 @@ func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume
 		return false
 	}
 	startCtx := withStartHost(ctx, host)
-	if _, engine := engineRuntimes[n.StartKind(startCtx)]; engine {
+	if engine := runtimeowner.IsEngine(n.StartKind(startCtx)); engine {
 		return false
 	}
 	if n.runtimes == nil {
 		return false
 	}
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(cursor.ACPRuntimeID)
-	n.runtimes.mu.Unlock()
+	h := n.runtimes.Runtime(cursor.ACPRuntimeID)
 	if h == nil {
 		return false
 	}
@@ -83,15 +82,13 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 	}
 	// Never intercept starts explicitly targeting an engine runtime (Paseo/Orca/Cindy/T3Code).
 	startCtx := withStartHost(ctx, host)
-	if _, engine := engineRuntimes[n.StartKind(startCtx)]; engine {
+	if engine := runtimeowner.IsEngine(n.StartKind(startCtx)); engine {
 		return nil, nil, false
 	}
 
-	h := (*runtimeConn)(nil)
+	h := (*runtimeowner.Conn)(nil)
 	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(cursor.ACPRuntimeID)
-		n.runtimes.mu.Unlock()
+		h = n.runtimes.Runtime(cursor.ACPRuntimeID)
 	}
 
 	if strings.EqualFold(strings.TrimSpace(rp.Model), "default") {
@@ -187,13 +184,11 @@ func (n *Node) activeCursorACPBridge() *cursor.ACPBridge {
 	return b
 }
 
-func (n *Node) cursorACPRuntime() *runtimeConn {
+func (n *Node) cursorACPRuntime() *runtimeowner.Conn {
 	if n == nil || n.runtimes == nil {
 		return nil
 	}
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(cursor.ACPRuntimeID)
-	n.runtimes.mu.Unlock()
+	h := n.runtimes.Runtime(cursor.ACPRuntimeID)
 	return h
 }
 
@@ -212,7 +207,7 @@ func (n *Node) cursorAssistantLauncher(launcher string) bool {
 	return managed && l.AgentType() == cursorAgent
 }
 
-func (n *Node) cursorAssistantRoute(id, launcher string) (*runtimeConn, bool) {
+func (n *Node) cursorAssistantRoute(id, launcher string) (*runtimeowner.Conn, bool) {
 	isSession := false
 	if id != "" && n.runtimeAssistant(id) {
 		if n.isCursorACPSession(id) {
@@ -229,13 +224,13 @@ func (n *Node) cursorAssistantRoute(id, launcher string) (*runtimeConn, bool) {
 	return n.cursorACPRuntime(), isSession
 }
 
-func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeConn, id string) error {
+func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeowner.Conn, id string) error {
 	if h == nil || id == "" {
 		return nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err := h.closer().Close(cctx, agentexec.SessionBinding(id), agentexec.CloseRequest{})
+	_, err := h.Closer().Close(cctx, agentexec.SessionBinding(id), agentexec.CloseRequest{})
 	return err
 }
 
@@ -285,7 +280,7 @@ func (h nodeCursorBridgeHost) IsAssistantOrRuntimeAssistant(sessionID string) bo
 }
 func (h nodeCursorBridgeHost) VerifyRuntimeSessionPID(sessionID string, workerPID int) bool {
 	rt := h.n.cursorACPRuntime()
-	return rt != nil && h.n.runtimes != nil && h.n.runtimes.owns(rt, sessionID) && h.n.runtimes.sessionForPID(rt, workerPID) == sessionID
+	return rt != nil && h.n.runtimes != nil && h.n.runtimes.Owns(rt, sessionID) && h.n.runtimes.SessionForPID(rt, workerPID) == sessionID
 }
 func (h nodeCursorBridgeHost) CursorAssistantSessionCwd(sessionID string) string {
 	if h.n.state == nil {
@@ -304,7 +299,7 @@ func (h nodeCursorBridgeHost) IsAuthoritativeCursorAssistantSession(sessionID st
 		strings.TrimSpace(st.Pane()) == "" && st.Origin() != originInbox && len(st.Guest()) == 0 && st.GuestKind() == "" && st.GuestRoomID() == ""
 }
 
-func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode, effort string, execution modelExecution, isMain, callerModeExplicit bool, origin string, originKnown bool, selected []assistantskills.Entry) (string, error) {
+func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *runtimeowner.Conn, id, cwd, launcher, text string, images []proto.Image, mode, effort string, execution modelExecution, isMain, callerModeExplicit bool, origin string, originKnown bool, selected []assistantskills.Entry) (string, error) {
 	if err := cursor.ValidateAssistantSend(ctx, n.cursorACPEnabled(), h != nil, origin == originInbox, execution.Strict, execution.ConfigDir != "", !execution.Orchestrator.Empty(), func(code, msg string, retryable bool, reason string) error {
 		data := map[string]any{"retryable": retryable}
 		if reason != "" {
@@ -322,7 +317,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 	}
 	if cwd == "" && st.Cwd() == "" {
 		if id != "" {
-			if row, _, ok := n.runtimes.rowOf(id); ok && row.Cwd != "" {
+			if row, _, ok := n.runtimes.RowOf(id); ok && row.Cwd != "" {
 				cwd = row.Cwd
 			}
 		}
@@ -402,7 +397,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 	wireText, deliveryImages := n.ensureOriginalImageNotes(text, true, images)
-	t.ThroughCursor(h.sender(), callerModeExplicit)
+	t.ThroughCursor(h.Sender(), callerModeExplicit)
 	res, err := t.Send(cctx, t.Binding(), agentexec.SendRequest{
 		Delivery: agentexec.Delivery{Text: wireText, Images: deliveryImages}, Context: live, Mode: mode, Model: resolvedModel, Effort: eff,
 	})

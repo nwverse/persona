@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -554,7 +555,7 @@ func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsh
 }
 
 func (n *Node) docPreparePermAllowed(ctx context.Context, sid, cwd string) bool {
-	if n.peer == nil || webBundleSessionReserved(sid) || n.processes.RoundParent(n.state, sid) != "" || isAgyDesktopSessionID(sid) || n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid) {
+	if n.peer == nil || webBundleSessionReserved(sid) || n.processes.RoundParent(n.state, sid) != "" || runtimeowner.IsAgyDesktopSessionID(sid) || n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid) {
 		return false
 	}
 	if n.state != nil {
