@@ -761,6 +761,16 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInputClip<
     replay_json(env, input, persona_core_domain::input_clip::project_json)
 }
 
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectRewindEdit<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::rewind_edit::project_json)
+}
+
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
 /// Release Android export, production adapter or persisted client state.
 #[cfg(not(feature = "release-android"))]

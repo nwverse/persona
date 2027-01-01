@@ -186,6 +186,9 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInputClip(input: String): String
 
+    /** Off-thread host/debug rewind decisions and branch views. Failure is a non-null empty string. */
+    @JvmStatic external fun projectRewindEdit(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

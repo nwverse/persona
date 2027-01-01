@@ -56,6 +56,7 @@ RECORDS = [
     "function coreProjectForward(input: string): string",
     "function coreProjectTimeRule(input: string): string",
     "function coreProjectInputClip(input: string): string",
+    "function coreProjectRewindEdit(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",

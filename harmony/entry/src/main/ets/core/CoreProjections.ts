@@ -62,6 +62,8 @@ export interface CoreProjectionHooks {
   coreProjectForward?: (input: string) => string;
   coreProjectTimeRule?: (input: string) => string;
   coreProjectInputClip?: (input: string) => string;
+  /** Optional rewind/edit replay only. The hub still decides whether a rewind executes. */
+  coreProjectRewindEdit?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -116,6 +118,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectForward) next.coreProjectForward = source.coreProjectForward;
   if (source.coreProjectTimeRule) next.coreProjectTimeRule = source.coreProjectTimeRule;
   if (source.coreProjectInputClip) next.coreProjectInputClip = source.coreProjectInputClip;
+  if (source.coreProjectRewindEdit) next.coreProjectRewindEdit = source.coreProjectRewindEdit;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -182,6 +185,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectForward) merged.coreProjectForward = hooks.coreProjectForward;
   if (hooks.coreProjectTimeRule) merged.coreProjectTimeRule = hooks.coreProjectTimeRule;
   if (hooks.coreProjectInputClip) merged.coreProjectInputClip = hooks.coreProjectInputClip;
+  if (hooks.coreProjectRewindEdit) merged.coreProjectRewindEdit = hooks.coreProjectRewindEdit;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -263,6 +267,10 @@ export function projectTimeRuleOrFallback<T>(input: string, decode: (json: strin
 
 export function projectInputClipOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectInputClip, input, decode, pureTS);
+}
+
+export function projectRewindEditOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectRewindEdit, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

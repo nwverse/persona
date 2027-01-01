@@ -249,6 +249,8 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectTimeRule(input));
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
+  hooks.coreProjectRewindEdit = displayReplay(() => typeof native.coreProjectRewindEdit === 'function',
+    (input: string): string => native.coreProjectRewindEdit(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -457,6 +459,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectForward) names.push('coreProjectForward');
   if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
   if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
+  if (hooks.coreProjectRewindEdit) names.push('coreProjectRewindEdit');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

@@ -46,6 +46,7 @@ export interface PersonaCoreNative {
   coreProjectForward(input: string): string;
   coreProjectTimeRule(input: string): string;
   coreProjectInputClip(input: string): string;
+  coreProjectRewindEdit(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

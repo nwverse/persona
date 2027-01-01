@@ -79,6 +79,7 @@ SIGNATURES = {
     "coreProjectForward": [("input", "string")],
     "coreProjectTimeRule": [("input", "string")],
     "coreProjectInputClip": [("input", "string")],
+    "coreProjectRewindEdit": [("input", "string")],
     "coreProjectAnswer": [("input", "string")],
     "coreDisplayAnswer": [("label", "string")],
     "coreProjectStreamChunks": [("input", "string")],

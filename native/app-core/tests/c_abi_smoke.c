@@ -3795,14 +3795,81 @@ static void check_messages(const char *cases_path, const char *manifest_path) {
     jfree(doc);
 }
 
+static void check_rewind_edit(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *operation, *flag;
+        size_t count;
+    } suites[] = {
+        {"eligibility", "can_edit_in_place", 36},
+        {"rewind_points", "restores_text", 26},
+        {"branch_view", "composer_read_only", 8},
+    };
+    Projection project = persona_core_project_rewind_edit;
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3) {
+        fail("rewind_edit", "manifest", "expected three suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *op = suites[s].operation;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/rewind-edit/%s.json", fixtures, op);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, op);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail("rewind_edit", op, "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names("rewind_edit", op, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = jnew(J_OBJECT);
+            if (!jset(request, "operation", jstring(op)) || !jset(request, "input", jclone(jget(row, "input")))) {
+                fail(op, name, "cannot encode request");
+                jfree(request);
+                continue;
+            }
+            JValue *actual = project_case(project, request);
+            int flag = 0;
+            if (!actual || !jbool(jget(want, suites[s].flag), &flag) || !jequal(actual, want)) {
+                fail(op, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(want);
+                if (!jset(wrong, suites[s].flag, jbool_value(!flag)) || jequal(actual, wrong))
+                    fail(op, name, "flipped decision not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+            jfree(request);
+        }
+        if (matched != suites[s].count) fail("rewind_edit", op, "incomplete replay");
+        printf("c-abi: rewind_edit/%s %zu/%zu complete results; swapped manifest rejected\n", op, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+    check_display_errors(project, "rewind_edit");
+    PersonaCoreBytes bad = project(NULL, 1);
+    if (bad.data || bad.length || bad.capacity) fail("rewind_edit", "null", "accepted null with nonzero length");
+    persona_core_bytes_free(bad);
+    expect_empty(project, "rewind_edit", "unknown operation", "{\"operation\":\"edit\",\"input\":{}}");
+    expect_empty(project, "rewind_edit", "wrong shape", "{\"operation\":\"eligibility\",\"input\":[]}");
+}
+
 int main(int argc, char **argv) {
-    if (argc != 21) {
+    if (argc != 22) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
                         "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest> "
                         "<reply language and look colors manifest> <injected and star manifest> "
-                        "<sidebar and usage manifest> <message cases> <message manifest>\n");
+                        "<sidebar and usage manifest> <message cases> <message manifest> <rewind edit manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -3827,6 +3894,7 @@ int main(int argc, char **argv) {
         "tool-names/cases.json", "reply-language/cases.json", "look-colors/cases.json",
         "navigation/sidebar-default-hidden.json", "navigation/sidebar-page-aliases.json",
         "usage-windows/visibility.json", "agent-names/names.json",
+        "rewind-edit/eligibility.json", "rewind-edit/rewind_points.json", "rewind-edit/branch_view.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -3869,6 +3937,7 @@ int main(int argc, char **argv) {
     check_injected_and_star(argv[1], argv[17]);
     check_sidebar_usage(argv[1], argv[18]);
     check_messages(argv[19], argv[20]);
+    check_rewind_edit(argv[1], argv[21]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
