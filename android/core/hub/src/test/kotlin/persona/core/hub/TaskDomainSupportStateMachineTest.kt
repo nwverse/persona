@@ -2297,16 +2297,14 @@ class TaskDomainSupportStateMachineTest {
         val sameRound = round != null && parseTime(since) == round
         return when (refAskRole(ask)) {
             StepAskRole.RETRY -> when {
-                // A modern manager omits `needs` while the leading To-dos ask kind is unknown to its contract.
-                // That omission is ambiguous unless `ask_pending: false` is an explicit withdrawal.
-                kind == null -> open.askPending != false
                 kind != "retry" -> false
                 round == null || since == null -> true
                 else -> sameRound
             }
-            StepAskRole.RUN -> if (kind == null) {
-                open.askPending != false
-            } else when (kind) {
+            StepAskRole.RUN -> when (kind) {
+                // An omitted leading need withdraws the cached run ask; an explicit unknown future kind is not
+                // proof of withdrawal and keeps it conservatively.
+                null -> false
                 "question", "plan", "tool", "secret", "form", "terminal" -> when {
                     round == null || since == null -> true
                     sameRound -> true
@@ -2478,7 +2476,7 @@ class TaskDomainSupportStateMachineTest {
             if (expected && truth.phase == CoreTaskPhase.PendingReview) counters.userCheckKept++
             if (expected && truth.phase == CoreTaskPhase.Idle) counters.idleRetryKept++
             if (!expected && truth.phase == CoreTaskPhase.NeedsYou && truth.needsKind == null &&
-                truth.askPending == false && stepInnerOf(ask).startsWith("run:")
+                stepInnerOf(ask).startsWith("run:")
             ) {
                 counters.runWithoutNeedEvicted++
             }
@@ -3226,35 +3224,43 @@ class TaskDomainSupportStateMachineTest {
         ))
         assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(withdrawn))).view?.asks)
 
-        // A modern Needs-you step whose `needs` is omitted for an unknown leading ask kind keeps its cached run ask
-        // while `ask_pending` is not false; `ask_pending=false` is an explicit withdrawal, and a known non-run need
-        // still withdraws it.
+        // A modern Needs-you step that omits `needs` withdraws its cached run ask whether `ask_pending` is true,
+        // omitted (the wire omits `ask_pending:false` as well) or false; a known non-run need also withdraws it.
         val needsYouRun = mapOf(
             "s1" to StepTruth(id = "s1", modernObserved = true, phase = CoreTaskPhase.NeedsYou),
             "s2" to StepTruth(id = "s2", modernObserved = true, phase = CoreTaskPhase.NeedsYou),
             "s3" to StepTruth(id = "s3", modernObserved = true, phase = CoreTaskPhase.NeedsYou, askPending = true),
         )
-        assertEquals(
-            listOf(runAsk),
-            requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(needsYouRun))).view?.asks,
-        )
-        val needsYouRunPendingUnknown = needsYouRun + ("s3" to StepTruth(
-            id = "s3",
-            modernObserved = true,
-            phase = CoreTaskPhase.NeedsYou,
-            askPending = null,
-        ))
-        assertEquals(
-            listOf(runAsk),
-            requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(needsYouRunPendingUnknown))).view?.asks,
-        )
-        val needsYouRunWithdrawn = needsYouRun + ("s3" to StepTruth(
-            id = "s3",
-            modernObserved = true,
-            phase = CoreTaskPhase.NeedsYou,
-            askPending = false,
-        ))
-        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(needsYouRunWithdrawn))).view?.asks)
+        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(needsYouRun))).view?.asks)
+        for (askPending in listOf<Boolean?>(null, false)) {
+            val needsYouRunWithdrawn = needsYouRun + ("s3" to StepTruth(
+                id = "s3",
+                modernObserved = true,
+                phase = CoreTaskPhase.NeedsYou,
+                askPending = askPending,
+            ))
+            assertNull(
+                "askPending=$askPending",
+                requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(needsYouRunWithdrawn))).view?.asks,
+            )
+        }
+        // An explicit unknown leading need kind (CoreTaskNeedsKind.Unknown) keeps the live run ask conservatively
+        // whether `ask_pending` is omitted or false.
+        for (askPending in listOf<Boolean?>(null, false)) {
+            val unknownKind = needsYouRun + ("s3" to StepTruth(
+                id = "s3",
+                modernObserved = true,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "future_ask",
+                needsSince = r1,
+                askPending = askPending,
+            ))
+            assertEquals(
+                "unknown/$askPending",
+                listOf(runAsk),
+                requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(unknownKind))).view?.asks,
+            )
+        }
         val needsYouRunKnownNonRun = needsYouRun + ("s3" to StepTruth(
             id = "s3",
             modernObserved = true,
@@ -3323,11 +3329,11 @@ class TaskDomainSupportStateMachineTest {
         val merged = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(advanced)))
         assertEquals(listOf(newRound, legacyAsk), merged.view?.asks)
 
-        // A modern return that omits `needs` for an unknown leading ask kind keeps the cached run ask; a known
-        // non-run leading need or an explicit ask_pending=false withdraws it until a view restores it.
+        // A modern return that omits `needs` withdraws the legacy step's cached run ask until a view restores it;
+        // a known non-run leading need or an explicit ask_pending=false withdraws it as well.
         val modern = advanced + ("s2" to StepTruth(id = "s2", modernObserved = true, phase = CoreTaskPhase.NeedsYou))
         val omitted = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(modern)))
-        assertEquals(listOf(newRound, legacyAsk), omitted.view?.asks)
+        assertEquals(listOf(newRound), omitted.view?.asks)
         val knownNonRun = advanced + ("s2" to StepTruth(
             id = "s2",
             modernObserved = true,
@@ -3558,8 +3564,9 @@ class TaskDomainSupportStateMachineTest {
             }
         }
     }
-    @Test fun witnessOmittedNeedsKeepsModernStepRunAndRetryAsksUntilExplicitWithdrawal() {
+    @Test fun witnessOmittedNeedsWithdrawsModernStepAsksAndUnknownLeadingKindKeepsRunAsk() {
         val r1 = "2026-12-30T05:00:00Z"
+        val r2 = "2026-12-30T05:10:00Z"
         val runAsk = stepRun("s1", r1, "question")
         val retryAsk = stepRetry("s2", r1)
         val parent = stepParentRow(CoreTaskPhase.NeedsYou, listOf(runAsk, retryAsk))
@@ -3569,6 +3576,7 @@ class TaskDomainSupportStateMachineTest {
         fun truths(
             askPending: Boolean?,
             needsKind: String? = null,
+            needsSince: String? = null,
             phase: CoreTaskPhase = CoreTaskPhase.NeedsYou,
             doneAt: String? = null,
             failedStartSuperseded: Boolean? = null,
@@ -3578,7 +3586,7 @@ class TaskDomainSupportStateMachineTest {
                 modernObserved = true,
                 phase = phase,
                 needsKind = needsKind,
-                needsSince = if (needsKind == "retry") r1 else null,
+                needsSince = needsSince,
                 askPending = askPending,
                 askKind = "question",
                 askRound = r1,
@@ -3590,7 +3598,7 @@ class TaskDomainSupportStateMachineTest {
                 modernObserved = true,
                 phase = phase,
                 needsKind = needsKind,
-                needsSince = if (needsKind == "retry") r1 else null,
+                needsSince = needsSince,
                 askPending = askPending,
                 askKind = "retry",
                 askRound = r1,
@@ -3598,16 +3606,38 @@ class TaskDomainSupportStateMachineTest {
                 failedStartSuperseded = failedStartSuperseded,
             ),
         )
-        for (askPending in listOf<Boolean?>(null, true)) {
-            val kept = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(truths(askPending))))
-            assertEquals(listOf(runAsk, retryAsk), kept.view?.asks)
+        // A modern Needs-you row that omits `needs` withdraws stale run and retry asks immediately, including when
+        // the wire also omits `ask_pending:false` (askPending=null) or carries it explicitly as false.
+        for (askPending in listOf<Boolean?>(null, false, true)) {
+            assertNull(
+                "omitted/$askPending",
+                requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(truths(askPending)))).view?.asks,
+            )
         }
-        assertNull(
-            requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(truths(false)))).view?.asks,
-        )
+        // An explicit unknown leading need kind (CoreTaskNeedsKind.Unknown) conservatively keeps the live run ask
+        // under both an omitted and an explicit false ask_pending; the retry ask still requires a leading retry.
+        for (askPending in listOf<Boolean?>(null, false)) {
+            for (kind in listOf("future_ask", "permission")) {
+                val kept = requireNotNull(
+                    mergeCoreTaskDetail(
+                        parent,
+                        detailRaw,
+                        OWNER,
+                        stepAuthorities(truths(askPending, needsKind = kind, needsSince = r1)),
+                    ),
+                )
+                assertEquals("$kind/$askPending", listOf(runAsk), kept.view?.asks)
+            }
+        }
+        // A known leading need withdraws asks it does not lead, and leaving Needs you withdraws every step ask.
         assertNull(
             requireNotNull(
-                mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(truths(true, needsKind = "decision"))),
+                mergeCoreTaskDetail(
+                    parent,
+                    detailRaw,
+                    OWNER,
+                    stepAuthorities(truths(true, needsKind = "decision", needsSince = r1)),
+                ),
             ).view?.asks,
         )
         assertNull(
@@ -3620,7 +3650,7 @@ class TaskDomainSupportStateMachineTest {
                 ),
             ).view?.asks,
         )
-        // An active failed start keeps its matching retry ask through the omitted-needs round and withdraws a
+        // An active failed start keeps its matching retry ask through the leading retry round and withdraws a
         // superseded or wrong-round one.
         val activeTruths = mapOf(
             "s2" to StepTruth(
@@ -3638,11 +3668,13 @@ class TaskDomainSupportStateMachineTest {
             "s1" to StepTruth(id = "s1", modernObserved = true, phase = CoreTaskPhase.Done, doneAt = r1),
         )
         assertEquals(
-            listOf(runAsk, retryAsk).filter { it == retryAsk },
+            listOf(retryAsk),
             requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(activeTruths))).view?.asks,
         )
         val supersededTruths = activeTruths + ("s2" to activeTruths.getValue("s2").copy(failedStartSuperseded = true))
         assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(supersededTruths))).view?.asks)
+        val wrongRoundTruths = activeTruths + ("s2" to activeTruths.getValue("s2").copy(needsSince = r2))
+        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(wrongRoundTruths))).view?.asks)
     }
 }
 

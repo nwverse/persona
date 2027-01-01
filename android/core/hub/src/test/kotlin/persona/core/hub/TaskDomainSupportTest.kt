@@ -4903,7 +4903,7 @@ class TaskDomainSupportTest {
         assertEquals(true, runAsk.keptByStepAuthority(mapOf("s1" to unknownAuthority), parentId))
     }
 
-    @Test fun stepRunAndRetryAsksKeepUnknownOmittedLeadingKindAndWithdrawExplicitly() {
+    @Test fun stepRunAndRetryAsksWithdrawOmittedNeedsAndKeepUnknownLeadingKindRunAsk() {
         val parentId = "todo_parent"
         val r1 = "2026-12-31T05:00:00Z"
         val r2 = "2026-12-31T05:10:00Z"
@@ -4942,13 +4942,21 @@ class TaskDomainSupportTest {
         fun kept(ask: OwnerAsk, value: CoreStepAskAuthority): Boolean? =
             ask.keptByStepAuthority(mapOf("s1" to value), parentId)
 
-        // A modern manager omits `needs` while the leading To-dos ask kind is unknown; cached run and retry asks
-        // stay open unless `ask_pending=false` is an explicit withdrawal.
+        // A modern Needs-you row that omits `needs` (including the wire omitting `ask_pending:false` together with
+        // `needs`) withdraws stale run and retry asks whether `ask_pending` is omitted, true or explicitly false.
         for (ask in listOf(runAsk, retryAsk)) {
-            for (askPending in listOf<Boolean?>(null, true)) {
-                assertEquals("${ask.id}/$askPending", true, kept(ask, authority(askPending = askPending)))
+            for (askPending in listOf<Boolean?>(null, false, true)) {
+                assertEquals("${ask.id}/$askPending", false, kept(ask, authority(askPending = askPending)))
             }
-            assertEquals("${ask.id}/false", false, kept(ask, authority(askPending = false)))
+        }
+        // An explicit non-empty unknown `needs.kind` decodes to CoreTaskNeedsKind.Unknown and keeps the live run ask
+        // conservatively under both an omitted and an explicit false `ask_pending`; a retry ask still requires the
+        // leading kind to be retry.
+        for (kind in listOf("future_ask", "permission")) {
+            for (askPending in listOf<Boolean?>(null, false)) {
+                assertEquals("$kind/$askPending", true, kept(runAsk, authority(needsKind = kind, needsSince = r1, askPending = askPending)))
+                assertEquals("$kind/$askPending/retry", false, kept(retryAsk, authority(needsKind = kind, needsSince = r1, askPending = askPending)))
+            }
         }
         // A legacy Needs-you row that never carried modern fields keeps the pre-needs omission compatibility.
         for (ask in listOf(runAsk, retryAsk)) {
@@ -4974,7 +4982,7 @@ class TaskDomainSupportTest {
                 assertEquals("$phase/${ask.id}", false, kept(ask, authority(phase = phase, askPending = true)))
             }
         }
-        // Active failed-start retries keep the matching round and withdraw wrong or superseded rounds.
+        // Active failed-start retries keep the matching round and withdraw wrong, superseded or omitted-kind rounds.
         val activeRetry = authority(
             needsKind = "retry",
             needsSince = r1,
@@ -4986,7 +4994,7 @@ class TaskDomainSupportTest {
         assertEquals(false, kept(retryAsk, activeRetry.copy(needsSince = r2)))
         assertEquals(false, kept(retryAsk, activeRetry.copy(failedStartSuperseded = true)))
         assertEquals(
-            true,
+            false,
             kept(retryAsk, authority(needsKind = null, askPending = null, doneAt = r1, failedStartSuperseded = false)),
         )
     }

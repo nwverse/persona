@@ -578,14 +578,9 @@ internal fun OwnerAsk.stepAskStepId(): String? = stepAskRef()?.stepId
  *   proves nothing by omitting them, so cached step asks stay.
  * - In Needs you on a modern step row, a retry ask lives while the step leads with `retry` at that round; a run ask
  *   lives while the step's leading need is that round or an older concurrent run ask (`needs.since` is the oldest
- *   asking run's time) and is withdrawn when a known non-run leading need leads or no leading need remains
- *   (ask_pending only describes the step's own acceptance ask, not a run ask); an acceptance ask lives while the
- *   step's leading need is that round and kind, or while `ask_pending` is true and (when visible) the round still
- *   matches.
- * - A modern manager omits `needs` while the leading To-dos ask kind is unknown to the Core contract
- *   (`docs/protocol/rolling-upgrade-compatibility.md`, #38669). On a modern Needs-you step whose `needs` is omitted
- *   while `ask_pending != false`, keep cached run and retry asks conservatively; `ask_pending == false` or a known
- *   non-run/non-retry leading need withdraws them.
+ *   asking run's time) and is withdrawn when no leading need remains (ask_pending only describes the step's own
+ *   acceptance ask, not a run ask); an acceptance ask lives while the step's leading need is that round and kind, or
+ *   while `ask_pending` is true and (when visible) the round still matches.
  */
 private fun stepAskOpen(ask: OwnerAsk, ref: StepAskRef, step: CoreStepAskAuthority): Boolean {
     if (step.phase == CoreTaskPhase.Done || step.phase == CoreTaskPhase.Cancelled ||
@@ -623,17 +618,11 @@ private fun stepAskOpen(ask: OwnerAsk, ref: StepAskRef, step: CoreStepAskAuthori
     val needsKind = step.needsKind?.takeIf { it.isNotBlank() }
     val needsSince = step.needsSince?.takeIf { it.isNotBlank() }
     val sameRound = round != null && parseTime(needsSince) == round
-    // A modern manager omits `needs` when the leading To-dos ask kind is unknown to this build's
-    // CoreTaskNeedsKind list; that omission is ambiguous rather than proof that a known non-run need leads.
-    // `ask_pending == false` is an explicit withdrawal; otherwise keep cached run and retry asks.
-    val omittedLeadingKindAmbiguous = needsKind == null && step.askPending != false
     if (retry) {
-        if (omittedLeadingKindAmbiguous) return true
         if (needsKind != "retry") return false
         return if (round == null || needsSince == null) true else sameRound
     }
     if (run) {
-        if (omittedLeadingKindAmbiguous) return true
         val kind = needsKind?.let(CoreTaskNeedsKind::of) ?: return false
         return when (kind) {
             CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool,

@@ -2165,10 +2165,34 @@ class HttpTasksApiStepAuthorityTest {
                 listOf("step:$step/todo:decision@$r1"),
                 api.todo(parent)?.view?.asks?.map { ask -> ask.id },
             )
+            // Removing m1 from the roster forgets its ask-field observation as well.
+            legacy = false
+            AssistantManagerChoice.noteRoster(
+                ManagerRoster(
+                    managers = listOf(HubManager(id = "m1", moduleFeatures = setOf("personal_todos"))),
+                    defaultId = "m1",
+                ),
+            )
+            phase = "modern"
+            listStamp = "2026-12-31T07:10:00Z"
+            api.todoList()
+            AssistantManagerChoice.noteRoster(
+                ManagerRoster(
+                    managers = listOf(HubManager(id = "m2", moduleFeatures = setOf("personal_todos"))),
+                    defaultId = "m2",
+                ),
+            )
+            phase = "old"
+            detailStamp = "2026-12-31T08:00:00Z"
+            assertEquals(step, api.todo(step)?.id)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
         }
     }
 
-    @Test fun unknownLeadingKindOmittedNeedsKeepsStepRunAndRetryAsksUntilExplicitWithdrawal() = runBlocking {
+    @Test fun omittedNeedsWithdrawsStepAsksAndUnknownLeadingKindKeepsRunAsk() = runBlocking {
         val runStep = step
         val retryStep = step2
         val runAsk = ownerAskJson("step:$runStep/run:m1/$runStep@$r1", "question", r1, home = "run")
@@ -2179,6 +2203,13 @@ class HttpTasksApiStepAuthorityTest {
         )
         val modernSeen = "2026-12-31T04:05:00Z"
         var phase = "seed"
+        var stamp = "2026-12-31T05:10:00Z"
+        fun nextStamp(index: Int): String = "2026-12-31T${(5 + index / 60)}:${(index % 60).toString().padStart(2, '0')}:00Z"
+        var stepTick = 10
+        fun bumpStep(): String {
+            stepTick++
+            return nextStamp(stepTick)
+        }
         val (server, _) = testServer { request ->
             when {
                 route(request) == "/api/v1/tasks/$parent" -> {
@@ -2191,30 +2222,20 @@ class HttpTasksApiStepAuthorityTest {
                 route(request) == "/api/v1/tasks/$runStep" || route(request) == "/api/v1/tasks/$retryStep" -> {
                     val id = if (route(request) == "/api/v1/tasks/$runStep") runStep else retryStep
                     val detail = when (phase) {
-                        "detailUnknown" -> if (id == runStep) {
-                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:40:00Z","part_of":"$parent","ask_pending":true}"""
-                        } else {
-                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:40:00Z","part_of":"$parent","ask_pending":true}"""
-                        }
-                        "detailWithdraw" -> if (id == runStep) {
-                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:50:00Z","part_of":"$parent","ask_pending":false}"""
-                        } else {
-                            """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:40:00Z","part_of":"$parent","ask_pending":true}"""
-                        }
-                        "omitted" -> """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:30:00Z","part_of":"$parent","ask_pending":true}"""
-                        "withdraw" -> """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T05:00:00Z","part_of":"$parent","ask_pending":false}"""
-                        "knownNonRun" -> """{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T05:20:00Z","part_of":"$parent","ask_pending":true,"needs":{"kind":"${if (id == runStep) "decision" else "verify"}","since":"$r1"}}"""
-                        "left" -> """{"id":"$id","manager":"m1","title":"Step","phase":"working","updated_at":"2026-12-31T05:40:00Z","part_of":"$parent"}"""
-                        else -> stepRow(
+                        "detailOmittedNull" -> """{"task":{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$stamp","part_of":"$parent"}}"""
+                        "detailOmittedFalse" -> """{"task":{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$stamp","part_of":"$parent","ask_pending":false}}"""
+                        "detailUnknownNull" -> """{"task":{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$stamp","part_of":"$parent","needs":{"kind":"future_ask","since":"$r1"}}}"""
+                        "detailUnknownFalse" -> """{"task":{"id":"$id","manager":"m1","title":"Step","phase":"needs_you","updated_at":"$stamp","part_of":"$parent","ask_pending":false,"needs":{"kind":"future_ask","since":"$r1"}}}"""
+                        else -> """{"task":${stepRow(
                             id = id,
                             partOf = parent,
                             needs = """{"kind":"${if (id == runStep) "question" else "retry"}","since":"$r1"}""",
                             askPending = null,
-                            updatedAt = "2026-12-31T04:20:00Z",
+                            updatedAt = stamp,
                             manager = "m1",
-                        )
+                        )}}"""
                     }
-                    json("""{"task":$detail}""")
+                    json(detail)
                 }
                 route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
                 route(request) == "/api/v1/tasks" -> {
@@ -2226,7 +2247,7 @@ class HttpTasksApiStepAuthorityTest {
                                 partOf = parent,
                                 needs = """{"kind":"question","since":"$r1"}""",
                                 askPending = null,
-                                updatedAt = "2026-12-31T04:10:00Z",
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
@@ -2235,19 +2256,20 @@ class HttpTasksApiStepAuthorityTest {
                                 partOf = parent,
                                 needs = """{"kind":"retry","since":"$r1"}""",
                                 askPending = null,
-                                updatedAt = "2026-12-31T04:10:00Z",
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
                         )
-                        "omitted" -> listOf(
+                        // The wire omits `ask_pending:false` along with `needs` on a modern Needs-you row.
+                        "omittedNull" -> listOf(
                             parentRow(seenAt = modernSeen, manager = "m1"),
                             stepRow(
                                 id = runStep,
                                 partOf = parent,
                                 needs = null,
-                                askPending = true,
-                                updatedAt = "2026-12-31T04:20:00Z",
+                                askPending = null,
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
@@ -2255,20 +2277,20 @@ class HttpTasksApiStepAuthorityTest {
                                 id = retryStep,
                                 partOf = parent,
                                 needs = null,
-                                askPending = true,
-                                updatedAt = "2026-12-31T04:20:00Z",
+                                askPending = null,
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
                         )
-                        "withdraw" -> listOf(
+                        "omittedFalse" -> listOf(
                             parentRow(seenAt = modernSeen, manager = "m1"),
                             stepRow(
                                 id = runStep,
                                 partOf = parent,
                                 needs = null,
                                 askPending = false,
-                                updatedAt = "2026-12-31T05:00:00Z",
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
@@ -2277,51 +2299,49 @@ class HttpTasksApiStepAuthorityTest {
                                 partOf = parent,
                                 needs = null,
                                 askPending = false,
-                                updatedAt = "2026-12-31T05:00:00Z",
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
                         )
-                        "knownNonRun" -> listOf(
+                        "unknownNull" -> listOf(
                             parentRow(seenAt = modernSeen, manager = "m1"),
                             stepRow(
                                 id = runStep,
                                 partOf = parent,
-                                needs = """{"kind":"decision","since":"$r1"}""",
-                                askPending = true,
-                                updatedAt = "2026-12-31T05:20:00Z",
+                                needs = """{"kind":"future_ask","since":"$r1"}""",
+                                askPending = null,
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
                             stepRow(
                                 id = retryStep,
                                 partOf = parent,
-                                needs = """{"kind":"verify","since":"$r1"}""",
-                                askPending = true,
-                                updatedAt = "2026-12-31T05:20:00Z",
+                                needs = """{"kind":"future_ask","since":"$r1"}""",
+                                askPending = null,
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
                         )
-                        "left" -> listOf(
+                        "unknownFalse" -> listOf(
                             parentRow(seenAt = modernSeen, manager = "m1"),
                             stepRow(
                                 id = runStep,
                                 partOf = parent,
-                                phase = "working",
-                                needs = null,
-                                askPending = null,
-                                updatedAt = "2026-12-31T05:40:00Z",
+                                needs = """{"kind":"future_ask","since":"$r1"}""",
+                                askPending = false,
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
                             stepRow(
                                 id = retryStep,
                                 partOf = parent,
-                                phase = "working",
-                                needs = null,
-                                askPending = null,
-                                updatedAt = "2026-12-31T05:40:00Z",
+                                needs = """{"kind":"future_ask","since":"$r1"}""",
+                                askPending = false,
+                                updatedAt = stamp,
                                 seenAt = modernSeen,
                                 manager = "m1",
                             ),
@@ -2336,32 +2356,71 @@ class HttpTasksApiStepAuthorityTest {
         }
         server.use {
             val api = apiFor(it)
-            assertEquals(2, api.todo(parent)?.view?.asks?.size)
-            phase = "modern"
-            assertEquals(askIds, api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
-            phase = "omitted"
-            assertEquals(askIds, api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
-            phase = "detailUnknown"
-            assertEquals(runStep, api.todo(runStep)?.id)
-            assertEquals(askIds, api.todo(parent)?.view?.asks?.map { ask -> ask.id })
-            phase = "detailWithdraw"
-            assertEquals(runStep, api.todo(runStep)?.id)
+            suspend fun restoreViewAndModern() {
+                phase = "seed"
+                assertEquals(2, api.todo(parent)?.view?.asks?.size)
+                phase = "modern"
+                stamp = bumpStep()
+                assertEquals(askIds, api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id })
+            }
+            restoreViewAndModern()
+            // (a) Modern Needs-you rows omitting `needs` and `ask_pending` (wire omits `ask_pending:false` as well)
+            // or carrying `ask_pending:false` withdraw stale run and retry asks immediately.
+            phase = "omittedNull"
+            stamp = bumpStep()
+            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
+            restoreViewAndModern()
+            phase = "omittedFalse"
+            stamp = bumpStep()
+            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
+            restoreViewAndModern()
+            // (b) An explicit unknown leading need kind keeps the live run ask under both omitted and false
+            // `ask_pending`, while the retry ask still requires a leading retry.
+            phase = "unknownNull"
+            stamp = bumpStep()
             assertEquals(
-                listOf("step:$retryStep/todo:retry@$r1"),
+                listOf("step:$runStep/run:m1/$runStep@$r1"),
+                api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            restoreViewAndModern()
+            phase = "unknownFalse"
+            stamp = bumpStep()
+            assertEquals(
+                listOf("step:$runStep/run:m1/$runStep@$r1"),
+                api.todoList().todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            restoreViewAndModern()
+            // Detail reads apply the same contract: omitted `needs` and `ask_pending` withdraw both asks;
+            // an explicit unknown kind keeps only the run ask under both omitted and false `ask_pending`.
+            phase = "detailUnknownNull"
+            stamp = bumpStep()
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(retryStep, api.todo(retryStep)?.id)
+            assertEquals(
+                listOf("step:$runStep/run:m1/$runStep@$r1"),
                 api.todo(parent)?.view?.asks?.map { ask -> ask.id },
             )
-            phase = "modern"
-            api.todoList()
-            phase = "withdraw"
-            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
-            phase = "modern"
-            api.todoList()
-            phase = "knownNonRun"
-            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
-            phase = "modern"
-            api.todoList()
-            phase = "left"
-            assertNull(api.todoList().todos.first { row -> row.id == parent }.view?.asks)
+            restoreViewAndModern()
+            phase = "detailUnknownFalse"
+            stamp = bumpStep()
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(retryStep, api.todo(retryStep)?.id)
+            assertEquals(
+                listOf("step:$runStep/run:m1/$runStep@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+            restoreViewAndModern()
+            phase = "detailOmittedNull"
+            stamp = bumpStep()
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(retryStep, api.todo(retryStep)?.id)
+            assertNull(api.todo(parent)?.view?.asks)
+            restoreViewAndModern()
+            phase = "detailOmittedFalse"
+            stamp = bumpStep()
+            assertEquals(runStep, api.todo(runStep)?.id)
+            assertEquals(retryStep, api.todo(retryStep)?.id)
+            assertNull(api.todo(parent)?.view?.asks)
         }
     }
 }
