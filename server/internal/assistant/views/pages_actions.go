@@ -252,12 +252,10 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 // setting says, and the owner's preemption of a background round (ownerInterjects) is never asked.
 func (c *Component) PageTapParams(ctx context.Context, machine, conversation string, a *db.AssistantPageActionRow) (map[string]any, error) {
 	params := map[string]any{"session_id": conversation, "client_msg_id": a.MessageID, "text": a.Text, "resume_only": true}
-	if err := c.host.SendModel(ctx, machine, conversation, params, c.host.Lang(ctx)); err != nil {
+	if err := c.host.PrepareOwnerSend(ctx, machine, conversation, params, c.host.Lang(ctx), false); err != nil {
 		return nil, err
 	}
 	params["interject_background"] = false // sendModel set it when the owner moves work aside for their messages
-	c.host.UserSpoke(ctx, assistantwire.SessionRef{MachineID: machine, SessionID: conversation})
-	c.host.DetachPendingApprovalsOnOwnerMessage(machine, conversation)
 	return params, nil
 }
 
@@ -449,7 +447,7 @@ func (c *Component) CleanPages(ctx context.Context, st PageStore, now time.Time)
 // LogPageTaps logs yesterday's taps (once a day): how many, the queue time (tap to delivered) and the turn wait
 // (delivered to the turn that took them up), and the deliveries that would have interrupted a turn (always 0).
 func (c *Component) LogPageTaps(ctx context.Context, st PageStore, now time.Time) {
-	zone := c.host.ZoneName(ctx) // a name the database knows too; "Local" is Go's alone
+	zone := c.host.ViewSettings(ctx).zone() // a name the database knows too; "Local" is Go's alone
 	loc, err := time.LoadLocation(zone)
 	if zone == "" || err != nil {
 		zone, loc = "UTC", time.UTC
