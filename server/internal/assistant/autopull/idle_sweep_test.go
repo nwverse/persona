@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,9 +15,9 @@ type idleLedger struct {
 	requests int
 }
 
-func (l *idleLedger) UsageSpans(_ context.Context, bounds []time.Time, _ db.UsageBy) ([]db.UsageSpan, error) {
+func (l *idleLedger) UsageSpans(_ context.Context, bounds []time.Time, _ usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	l.until = bounds[1]
-	return []db.UsageSpan{{Requests: l.requests}}, nil
+	return []usagestore.UsageSpan{{Requests: l.requests}}, nil
 }
 
 func TestIdleSweepDeliveryAndRadar(t *testing.T) {

@@ -112,7 +112,7 @@ func (s *Component) ModelPicksSet() (map[string]ModelPick, bool) {
 	}
 	out := maps.Clone(b.m)
 	b.mu.Unlock()
-	if s.host.StoreInstalled() {
+	if s.storeInstalled() {
 		rows, _, err := s.host.LogicalIndex()
 		if err != nil {
 			return out, false
@@ -187,7 +187,7 @@ func (c *Component) BotMainModel(ctx context.Context, machine, sid string, lang 
 		return "", "", "", err
 	}
 	if ok && proto.IsExternalLauncher(pick.Launcher) {
-		if !c.host.ExternalScope(ctx, machine, sid) && !c.host.ExternalStartScope(ctx, machine, sid, pick) {
+		if allowed, starting := c.host.ExternalScope(ctx, machine, sid, pick); !allowed && !starting {
 			return "", "", "", i18n.Err("external-adapter.scope_required")
 		}
 		if err := c.ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
@@ -1887,7 +1887,7 @@ func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(ma
 	_, hasLogical := c.host.Store().(interface {
 		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	})
-	if hasLogical && c.host.StoreInstalled() {
+	if hasLogical && c.storeInstalled() {
 		if rows, _, err := c.host.LogicalIndex(); err == nil {
 			for _, lc := range rows {
 				if lc.Deleted {

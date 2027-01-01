@@ -51,10 +51,11 @@ func (c *Component) openLauncherKey(ctx context.Context, sealed, launcher, machi
 	if !ok {
 		return v, nil
 	}
-	if c.host.SecretRefs() == nil {
+	refs := c.secretRefs()
+	if refs == nil {
 		return "", noSecretProvider(ref)
 	}
-	return c.host.SecretRefs().LauncherSecret(ctx, ref, launcher, machine)
+	return refs.LauncherSecret(ctx, ref, launcher, machine)
 }
 
 // OpenManagedKey is a sealed key of launcher l as it is used on machine ("" for the manager's own calls). A channel's
@@ -106,13 +107,14 @@ func (c *Component) sealKeyReference(ctx context.Context, ref, launcher, machine
 	if _, ok := extension.ReferenceScheme(ref); !ok {
 		return "", i18n.Err("hub-extension_secrets.not_reference")
 	}
-	if c.host.SecretRefs() == nil {
+	refs := c.secretRefs()
+	if refs == nil {
 		return "", noSecretProvider(ref)
 	}
-	if _, ok := c.host.SecretRefs().SecretProviderOf(ref); !ok {
+	if _, ok := refs.SecretProviderOf(ref); !ok {
 		return "", noSecretProvider(ref)
 	}
-	if _, err := c.host.SecretRefs().LauncherSecret(ctx, ref, launcher, machine); err != nil {
+	if _, err := refs.LauncherSecret(ctx, ref, launcher, machine); err != nil {
 		return "", err
 	}
 	return c.SealKey(extension.SealedReference(ref))
@@ -146,8 +148,8 @@ func (c *Component) sealKeyReferences(ctx context.Context, in *LauncherInput) er
 }
 
 func (c *Component) forgetLauncherSecrets(launcher string) {
-	if c.host.SecretRefs() != nil {
-		c.host.SecretRefs().ForgetLauncherSecrets(launcher)
+	if refs := c.secretRefs(); refs != nil {
+		refs.ForgetLauncherSecrets(launcher)
 	}
 }
 
@@ -155,10 +157,11 @@ func (c *Component) forgetLauncherSecrets(launcher string) {
 // as stored, channels' aliases too) and keys (the computers' own keys): a launcher gone, a key that is another
 // reference now or no reference. Called after the launchers were stored.
 func (c *Component) retainLauncherSecrets(ctx context.Context, list []StoredLauncher, keys []MachineKey) {
-	if c.host.SecretRefs() == nil {
+	refs := c.secretRefs()
+	if refs == nil {
 		return
 	}
-	c.host.SecretRefs().RetainLauncherSecrets(ctx, func(launcher, machine, ref string) bool {
+	refs.RetainLauncherSecrets(ctx, func(launcher, machine, ref string) bool {
 		if machine == "" && slices.ContainsFunc(list, func(l StoredLauncher) bool {
 			// a channel's own reference, kept for the channel (openChannelKey)
 			got, ok := c.KeyReference(l.KeySealed)
@@ -205,10 +208,11 @@ func (c *Component) launcherKeyUses(l StoredLauncher, keys []MachineKey) []launc
 // the reference and what it names, never a value.
 func (c *Component) withKeyReferences(ctx context.Context, views []LauncherView, keys []MachineKey) {
 	view := func(ref string) *SecretReferenceView {
-		if c.host.SecretRefs() == nil {
+		refs := c.secretRefs()
+		if refs == nil {
 			return &SecretReferenceView{Reference: ref, Title: ref}
 		}
-		return c.host.SecretRefs().SecretReference(ctx, ref)
+		return refs.SecretReference(ctx, ref)
 	}
 	for i := range views {
 		if views[i].Source != "persona" {
@@ -305,7 +309,7 @@ func (c *Component) refreshLauncherKey(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("hub-extension_secrets.not_reference"))
 		return
 	}
-	refs := c.host.SecretRefs()
+	refs := c.secretRefs()
 	if refs == nil {
 		writeKeyRefreshError(w, noSecretProvider(uses[0].reference), uses[0].Machine, false)
 		return
