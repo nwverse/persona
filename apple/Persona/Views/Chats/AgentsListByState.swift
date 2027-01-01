@@ -51,17 +51,37 @@ extension AgentsList {
     }
 
     /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
-    /// questions and approvals answered in place. Not while searching.
+    /// questions and approvals answered in place. Not while searching. Its header, the Needs you filter and the tab's
+    /// badge count the rows the badge counts (D6, D11); the rows left out stay listed in the uncounted Muted and
+    /// Assistant is looking groups.
     @ViewBuilder func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
         if !needsYou.isEmpty && query.isEmpty {
+            let groups = needsYouGroups(needsYou)
             listSection {
-                ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+                ForEach(groups.counted) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
             } header: {
-                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                SectionHeader(title: StateName.needsYou.text, count: groups.counted.count, tone: StatusPalette.needsYou)
                     .searchTraceMark("needs")
                     .modifier(NeedsAnchor(unified: unified))
             }
             .id(UnifiedSidebar.needsAnchor)
+            if !groups.muted.isEmpty {
+                uncountedNeedsYouSection(String(localized: "Muted [Chats View b66705]"), rows: groups.muted)
+            }
+            if !groups.looking.isEmpty {
+                uncountedNeedsYouSection(String(localized: "Assistant is looking"), rows: groups.looking)
+            }
+        }
+    }
+
+    /// A group of Needs You rows the count leaves out, open by default and named for why (`Muted`, or
+    /// `Assistant is looking` for quiet tasks' agents and held questions).
+    @ViewBuilder func uncountedNeedsYouSection(_ title: String, rows: [AgentsNeedsYou.Row]) -> some View {
+        listSection {
+            ForEach(rows) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+        } header: {
+            SectionHeader(title: title, count: nil, tone: StatusPalette.idle)
+                .modifier(NeedsAnchor(unified: unified))
         }
     }
 

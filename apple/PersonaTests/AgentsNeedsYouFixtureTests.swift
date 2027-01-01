@@ -6,8 +6,9 @@ import PersonaWire
 /// row per session that waits for the user (its cards under it), the section and the filter list those rows, and the
 /// badge counts the rows `expected.badge_rows` names, which leave out the muted agents, quiet tasks' agents,
 /// directory-hidden sessions and sessions whose only cards are held; the section's header and the filter count
-/// `expected.header`. A case marked as iOS's known difference (`known_differences.ios`) is asserted at today's value; a
-/// mark on any client must name a decision and change what that client is asserted at. With the counts report switch
+/// `expected.header`. A case marked as iOS's known difference (`known_differences.ios`) is asserted at today's value;
+/// a mark on any client must name a decision and change what that client is asserted at. iOS has no mark now: the
+/// header and filter count the badge's rows (D6) and held questions count nowhere (D11). With the counts report switch
 /// on (spec/fixtures/counts/README.md, "Lane reports"), each case's badge and header, with their rows, also go to the
 /// iOS lane's report.
 @MainActor
@@ -150,19 +151,22 @@ final class AgentsNeedsYouFixtureTests: XCTestCase {
             let rows = AgentsNeedsYou.rows(cards: AgentsNeedsYou.cards(pending, session: { byKey[$0] }), waiting: waiting)
             let sectionRows = rows.map { Row(id: $0.id, cards: $0.cards.map(\.id)) }
             XCTAssertEqual(sectionRows, want.rows, c.name)
-            // The section's header and the Needs You filter count these rows (`ChatsView.agentList`, `lookup.needsYou`).
-            let header = rows.count
-            XCTAssertEqual(header, want.header, "\(c.name): header")
-            // As countBadges counts it: every pending card but a directory-hidden session's (`directoryVisibleInteractions`;
-            // the Persona tab's cards are its own place), every waiting session.
             func place(_ key: SessionKey) -> TabBadges.Place {
                 TabBadges.place(key, session: byKey[key], quiet: i.quiet.contains(AppModel.pinKey(session: key)), mutes: i.mutes)
             }
+            // The section's header and the Needs You filter count the rows the badge counts (`ChatsView.agentList`,
+            // `lookup.needsYou`): muted agents, quiet tasks' agents and sessions whose only cards are held are left out
+            // (D6, D11); those rows stay listed above.
+            let header = AgentsNeedsYou.counted(rows, session: { byKey[$0] }, place: place).count
+            XCTAssertEqual(header, want.header, "\(c.name): header")
+            // As countBadges counts it: every pending card but a directory-hidden session's (`directoryVisibleInteractions`;
+            // the Persona tab's cards are its own place), every waiting session.
             let visible = pending.filter { byKey[$0.sessionKey]?.hiddenByDirectory != true }
             let counted = AgentsNeedsYou.rows(cards: visible, waiting: waiting)
             // The rows `AgentsNeedsYou.badge` counts.
-            let badgeRows = counted.filter { place($0.key) == .agents }.map { Row(id: $0.id, cards: $0.cards.map(\.id)) }
-            let badge = AgentsNeedsYou.badge(counted, place: place)
+            let badgeRows = AgentsNeedsYou.counted(counted, session: { byKey[$0] }, place: place)
+                .map { Row(id: $0.id, cards: $0.cards.map(\.id)) }
+            let badge = AgentsNeedsYou.badge(counted, session: { byKey[$0] }, place: place)
             XCTAssertEqual(badgeRows, want.badgeRows, "\(c.name): badge rows")
             XCTAssertEqual(badge, want.badge, "\(c.name): badge")
             lines.append(ReportLine(name: c.name, surface: "agents_tab", value: badge, keys: badgeRows))

@@ -220,6 +220,31 @@ struct AgentsList: View {
     }
     func session(_ key: SessionKey) -> Session? { lookup.sessions[key] }
 
+    /// What the Agents tab's badge counts among `rows`: the Needs you section's header, the Needs you filter and the
+    /// tab's badge show one number (D6, D11 of `docs/plans/plan-derived-counts.md`). A muted agent, a quiet task's
+    /// agent and a session whose only pending cards are held are left out of the count; their rows stay in the section.
+    func needsYouCount(_ rows: [AgentsNeedsYou.Row]) -> Int {
+        needsYouGroups(rows).counted.count
+    }
+
+    /// The Needs you section's rows split into the ones the badge counts and the uncounted groups named for why:
+    /// Muted, and Assistant is looking for quiet tasks' agents and held questions (D6, D11).
+    func needsYouGroups(_ rows: [AgentsNeedsYou.Row]) -> (counted: [AgentsNeedsYou.Row], muted: [AgentsNeedsYou.Row], looking: [AgentsNeedsYou.Row]) {
+        let cardSession = model.cardSessionResolver()
+        func latest(_ key: SessionKey) -> Session? { model.latest(key) ?? cardSession(key) ?? session(key) }
+        func place(_ key: SessionKey) -> TabBadges.Place {
+            TabBadges.place(key, session: latest(key), quiet: model.isQuiet(key), mutes: model.pinsStore(key.group)?.mutes)
+        }
+        var counted: [AgentsNeedsYou.Row] = [], muted: [AgentsNeedsYou.Row] = [], looking: [AgentsNeedsYou.Row] = []
+        for row in rows {
+            if AgentsNeedsYou.counts(row, session: latest, place: place) { counted.append(row) }
+            else if AgentsNeedsYou.heldCards(row) { looking.append(row) }
+            else if place(row.key) == .muted { muted.append(row) }
+            else { looking.append(row) }
+        }
+        return (counted, muted, looking)
+    }
+
     /// The scope the list applies. The Sidebar layout's field (chats and Agents) names no scope: Full Text there
     /// (`AgentsListMenu`).
     var appliedScope: AgentSearchScope {
@@ -359,14 +384,14 @@ struct AgentsList: View {
         let _ = shadowSubmit(active: active, quiet: quiet)
         let pinnedAgents = projection.pinnedAgents
         // One row per session that waits for the user, its cards under it (`AgentsNeedsYou`): the section, the Needs
-        // You filter and the tab's badge count these rows.
+        // You filter and the tab's badge count the rows the badge counts (D6, D11); the rows it leaves out stay listed.
         let cardSession = model.cardSessionResolver() // the same row for a card here as in the counts
         let waiting = AgentsNeedsYou.rows(
             cards: AgentsNeedsYou.cards(feed.following ? feed.interactions : model.scopedInteractions, session: { cardSession($0) ?? session($0) },
                                         machine: machineFilter, hub: model.isMultiHub ? hubFilter : nil,
                                         excluding: projection.omittedBotHomeKeys),
             waiting: AgentsNeedsYou.waiting(base)) // a folded child's card sits under its parent; a subtask the hub did not fold stays its own row
-        let _ = (lookup.needsYou = waiting.count)
+        let _ = (lookup.needsYou = needsYouCount(waiting))
         let needsYou = quick == .all || quick == .needsYou ? waiting : []
         let interactions = needsYou.flatMap(\.cards)
         let unreadShown = projection.unread
@@ -755,7 +780,7 @@ struct AgentsList: View {
         AgentsListMenu(actions: menuActions, pinnedControls: true)
     }
 
-    /// The states' counts, with Needs You counting the section's rows (`AgentsNeedsYou`): sessions, as the badge does.
+    /// The states' counts, with Needs You counting the rows the badge counts (`AgentsNeedsYou`).
     var filterCounts: [AgentFilter: Int] {
         var counts = lookup.projection?.filterCounts ?? [:]
         if let n = lookup.needsYou { counts[.needsYou] = n }
