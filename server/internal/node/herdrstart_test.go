@@ -199,7 +199,7 @@ func TestHerdrServerOfACustomDataDirIsItsOwn(t *testing.T) {
 	t.Setenv("HERDR_SESSION", "")
 	clientOf := func(persona string) *herdr.Client {
 		t.Setenv("PERSONA_HOME", persona)
-		return engineHostsFor(proto.EngineChoice{Hosts: []string{proto.EngineHerdr}}, nil)[0].(*herdrHost).Client()
+		return engineDrivers.hosts(proto.EngineChoice{Hosts: []string{proto.EngineHerdr}}, nil)[0].(*herdrHost).Client()
 	}
 	def, a, b := clientOf(""), clientOf(filepath.Join(home, "test-a")), clientOf(filepath.Join(home, "test-b"))
 	if def.Session != "" || def.Socket != filepath.Join(cfg, "herdr", "herdr.sock") {

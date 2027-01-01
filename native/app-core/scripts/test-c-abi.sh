@@ -8,9 +8,10 @@
 # background folds (20), link classification (50), permission titles (16), model names (164),
 # file kinds (208 extensions in two spellings + 10 plain files), kept views and token counts (14 + 26),
 # navigation (5 + both alias spellings), usage windows (4) and agent names (10 singles + batches),
-# tool names (81), reply language (22), straight RGBA from five PNGs (host zlib), answer and display_answer (15 + 9 cases),
+# tool names (81), reply language (22), straight RGBA from five PNGs (host zlib), injected messages (18 with split),
+# star prompts (13), answer and display_answer (15 + 9 cases), stream_chunks (21),
+# stream_repair (80 complete objects, #9241),
 # forwarding (12), time forms (12) and tool input clipping (21 per encoder),
-# stream_chunks (21), stream_repair (80 complete objects, #9241),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -43,7 +44,8 @@ python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
   "$WORK/tests/deep_links_manifest.json" "$WORK/tests/side_fold_manifest.json" "$WORK/tests/card_actions_manifest.json" \
   "$WORK/tests/background_fold_manifest.json" "$WORK/tests/link_routing_permission_title_manifest.json" \
   "$WORK/tests/counts_manifest.json" "$WORK/tests/tool_names_manifest.json" \
-  "$WORK/tests/reply_language_look_colors_manifest.json" "$WORK/tests/sidebar_usage_manifest.json" \
+  "$WORK/tests/reply_language_look_colors_manifest.json" \
+  "$WORK/tests/injected_star_prompt_manifest.json" "$WORK/tests/sidebar_usage_manifest.json" \
   "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys

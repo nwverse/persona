@@ -10,8 +10,9 @@ import (
 )
 
 // Processes remembers when a pane first appeared and the identity read from
-// its process. The caller's connection lock also serializes scan commits.
+// its process. All observations for a scan share the same lock.
 type Processes struct {
+	mu              sync.Mutex
 	paneSeen        map[string]time.Time
 	processSessions map[string]string
 }
@@ -23,9 +24,11 @@ type Processes struct {
 // Code) is guessed as before.
 const FreshPaneGrace = 20 * time.Second
 
-// ObserveLocked remembers when each claude pane without a host session id was first seen, and forgets the panes gone. The
-// panes of the first call are there since before node started: zero, never fresh. Callers hold mu.
-func (n *Processes) ObserveLocked(unknown []host.Agent, now time.Time) {
+// Observe remembers when each claude pane without a host session id was first seen, and forgets the panes gone. The
+// panes of the first call are there since before node started: zero, never fresh.
+func (n *Processes) Observe(unknown []host.Agent, now time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	first := n.paneSeen == nil
 	if first {
 		n.paneSeen = map[string]time.Time{}
@@ -47,43 +50,49 @@ func (n *Processes) ObserveLocked(unknown []host.Agent, now time.Time) {
 }
 
 // Fresh: the pane's claude appeared after node started, less than FreshPaneGrace ago.
-func (n *Processes) Fresh(mu *sync.Mutex, pane string) bool {
-	mu.Lock()
-	defer mu.Unlock()
+func (n *Processes) Fresh(pane string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	t, ok := n.paneSeen[pane]
 	return ok && !t.IsZero() && time.Since(t) < FreshPaneGrace
 }
 
 // Remember remembers the session the pane's own claude process named (sessions/<pid>.json).
 // A later look that cannot read the process keeps this instead of a stale start/hook binding or the newest
-// transcript. A new process file replaces it. Callers do not hold mu.
-func (n *Processes) Remember(mu *sync.Mutex, pane, id string) {
+// transcript. A new process file replaces it.
+func (n *Processes) Remember(pane, id string) {
 	if pane == "" || !nodeclient.ValidSessionID(id) {
 		return
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.processSessions == nil {
 		n.processSessions = map[string]string{}
 	}
 	n.processSessions[pane] = id
 }
 
-// processSession is the session Remember remembers for pane, "" when none.
-func (n *Processes) Session(mu *sync.Mutex, pane string) string {
-	mu.Lock()
-	defer mu.Unlock()
+// Session returns the last session named by the process in this pane.
+func (n *Processes) Session(pane string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	return n.processSessions[pane]
 }
 
-// ResetLocked forgets process identities on engine change.
-func (n *Processes) ResetLocked() { n.processSessions = nil }
+// Reset forgets process identities on engine change.
+func (n *Processes) Reset() {
+	n.mu.Lock()
+	n.processSessions = nil
+	n.mu.Unlock()
+}
 
-// PruneLocked retires the last process identities of panes missing from a committed scan.
-func (n *Processes) PruneLocked(book *panes.PaneBook) {
+// Prune retires the last process identities of panes missing from a committed scan.
+func (n *Processes) Prune(view panes.View) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.processSessions != nil {
 		liveClaudePane := map[string]bool{}
-		for _, a := range book.View().Agents() {
+		for _, a := range view.Agents() {
 			if a.Agent == "claude" && a.PaneID != "" {
 				liveClaudePane[a.PaneID] = true
 			}
