@@ -109,8 +109,9 @@ func (d *logicalAsideDevices) recordedCalls() []logicalAsideNodeCall {
 }
 
 type fleetRowsCapture struct {
-	mu    sync.Mutex
-	byMid map[string][]proto.Session
+	mu      sync.Mutex
+	byMid   map[string][]proto.Session
+	changed chan struct{}
 }
 
 func (c *fleetRowsCapture) take(event string, params json.RawMessage) {
@@ -127,6 +128,10 @@ func (c *fleetRowsCapture) take(event string, params json.RawMessage) {
 	}
 	c.byMid[string(list.MachineID)] = slices.Clone(list.Sessions)
 	c.mu.Unlock()
+	select {
+	case c.changed <- struct{}{}:
+	default:
+	}
 }
 
 func (c *fleetRowsCapture) rows(machine string) []proto.Session {
@@ -148,7 +153,7 @@ func startLogicalAsideHarness(t *testing.T, store assistant.Store, devs assistan
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	up := make(chan *rpc.Peer, 1)
-	capRows := &fleetRowsCapture{}
+	capRows := &fleetRowsCapture{changed: make(chan struct{}, 1)}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -193,19 +198,26 @@ func startLogicalAsideHarness(t *testing.T, store assistant.Store, devs assistan
 	return ctx, <-up, svc, capRows
 }
 
-func waitFleetCondition(t *testing.T, desc string, trigger func(), check func() bool) {
+func waitFleetCondition(t *testing.T, desc string, capRows *fleetRowsCapture, trigger func(), check func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if check() {
 			return
 		}
 		if trigger != nil {
 			trigger()
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-capRows.changed:
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", desc)
+		}
 	}
-	t.Fatalf("timed out waiting for %s", desc)
 }
 
 // Pre-existing unpromoted side chats persisted with side_of=<physical-segment-id> fold under their logical parent
@@ -274,7 +286,7 @@ func TestLogicalAsideHistoricalHealingAndPromotion(t *testing.T) {
 	}
 
 	// 1. Historical unpromoted side folds under logicalID; already-promoted side stays detached.
-	waitFleetCondition(t, "historical side folded under logical parent", resync, func() bool {
+	waitFleetCondition(t, "historical side folded under logical parent", capRows, resync, func() bool {
 		rows := capRows.rows("box")
 		parent, okP := rowByID(rows, logicalID)
 		side, okS := rowByID(rows, histSideID)
@@ -325,7 +337,7 @@ func TestLogicalAsideHistoricalHealingAndPromotion(t *testing.T) {
 		promotedRow,
 	}
 	devs.mu.Unlock()
-	waitFleetCondition(t, "side remains folded after parent switches engines again", resync, func() bool {
+	waitFleetCondition(t, "side remains folded after parent switches engines again", capRows, resync, func() bool {
 		rows := capRows.rows("box")
 		parent, okP := rowByID(rows, logicalID)
 		side, okS := rowByID(rows, histSideID)
@@ -344,7 +356,7 @@ func TestLogicalAsideHistoricalHealingAndPromotion(t *testing.T) {
 			t.Fatalf("promote attempt %d: %d %s", attempt+1, w.Code, w.Body.String())
 		}
 	}
-	waitFleetCondition(t, "promoted side stays detached and parent sides drops to 0", resync, func() bool {
+	waitFleetCondition(t, "promoted side stays detached and parent sides drops to 0", capRows, resync, func() bool {
 		rows := capRows.rows("box")
 		parent, okP := rowByID(rows, logicalID)
 		side, okS := rowByID(rows, histSideID)
@@ -493,7 +505,7 @@ func TestLogicalAsideOpenRecordAndForkPaths(t *testing.T) {
 	}
 
 	// Both new side chats fold cleanly under their respective logical parents.
-	waitFleetCondition(t, "both new logical side chats folded", resync, func() bool {
+	waitFleetCondition(t, "both new logical side chats folded", capRows, resync, func() bool {
 		rows := capRows.rows("box")
 		agyParent, okAP := rowByID(rows, agyLogicalID)
 		agySide, okAS := rowByID(rows, agyNewSide)
