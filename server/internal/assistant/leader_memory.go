@@ -175,7 +175,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 	now := time.Now().UTC()
 	// A card's tag names the direction by the id it keeps. Unread, no entry is matched by its direction.
 	led := ""
-	if ids, err := s.supervisors(ctx).Identities(ctx, nil); err != nil {
+	if ids, err := s.directionIdentities(ctx); err != nil {
 		s.logf("decisions of direction lead %s: %v", session, err)
 	} else {
 		led = ids.Led(session)

@@ -20,9 +20,6 @@ import (
 
 const maxRequestBytes = 256 * 1024
 
-// DirectionIdentities is the shared direction mapping seam.
-type DirectionIdentities = supervisionstore.DirectionKeys
-
 // host is what the assistant root lends the routes: its store, clock, the owner's language for model-facing output and
 // the display names of directions ("" is the main conversation).
 type host struct {
@@ -30,7 +27,7 @@ type host struct {
 	now            func() time.Time
 	lang           func(context.Context) string
 	labels         func(context.Context) map[string]string
-	readIdentities func(context.Context) (DirectionIdentities, error)
+	readIdentities func(context.Context) (supervisionstore.DirectionKeys, error)
 }
 
 func (h host) OutlineStore() Store {
@@ -47,7 +44,7 @@ func (h host) OutlineDirectionLabels(ctx context.Context) map[string]string {
 }
 
 // identities loads the mapping once for a request.
-func (h host) identities(ctx context.Context) (DirectionIdentities, error) {
+func (h host) identities(ctx context.Context) (supervisionstore.DirectionKeys, error) {
 	return h.readIdentities(ctx)
 }
 
@@ -60,7 +57,7 @@ func (h host) of(ctx context.Context, raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return ids.Of(raw), nil
+	return ids.Fixed(raw), nil
 }
 
 // scopeOf converts a prompt scope: "global" is not a direction and stays.
@@ -99,66 +96,16 @@ func (h host) leadID(ctx context.Context, stored string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	lead, ok := ids.Lead(stored)
-	if !ok {
-		return "", nil
-	}
+	lead, _ := ids.Filed(stored)
 	return lead, nil
 }
 
-// leadNodes rewrites every node direction id in an answer tree to the output conversation id.
-func (h host) leadNodes(ctx context.Context, ans *assistantwire.OutlineAnswer) error {
-	if ans == nil {
-		return nil
+// leadNodes names the directions of nodes, and of those under them, by who leads them.
+func leadNodes(nodes []assistantwire.OutlineNode, leadOf func(string) string) {
+	for i := range nodes {
+		nodes[i].DirectionID = wireids.ConversationID(leadOf(string(nodes[i].DirectionID)))
+		leadNodes(nodes[i].Children, leadOf)
 	}
-	keys := map[string]struct{}{}
-	var collect func([]assistantwire.OutlineNode)
-	collect = func(nodes []assistantwire.OutlineNode) {
-		for i := range nodes {
-			keys[string(nodes[i].DirectionID)] = struct{}{}
-			collect(nodes[i].Children)
-		}
-	}
-	for _, sec := range ans.Sections {
-		collect(sec.Nodes)
-	}
-	stored := make([]string, 0, len(keys))
-	for key := range keys {
-		stored = append(stored, key)
-	}
-	leads, err := h.leadMap(ctx, stored)
-	if err != nil {
-		return err
-	}
-	var rewrite func([]assistantwire.OutlineNode)
-	rewrite = func(nodes []assistantwire.OutlineNode) {
-		for i := range nodes {
-			nodes[i].DirectionID = wireids.ConversationID(leads[string(nodes[i].DirectionID)])
-			rewrite(nodes[i].Children)
-		}
-	}
-	for i := range ans.Sections {
-		rewrite(ans.Sections[i].Nodes)
-	}
-	return nil
-}
-
-// leadMap gives the output conversation id for each distinct stored direction id; unleadable ids map to "".
-func (h host) leadMap(ctx context.Context, stored []string) (map[string]string, error) {
-	ids, err := h.identities(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for _, id := range stored {
-		lead, ok := ids.Lead(id)
-		if !ok {
-			out[id] = ""
-			continue
-		}
-		out[id] = lead
-	}
-	return out, nil
 }
 
 // Register installs every outline route through the root's routing seam and returns the automatic extraction, a
@@ -169,7 +116,7 @@ func (h host) leadMap(ctx context.Context, stored []string) (map[string]string, 
 func Register(handle func(string, http.HandlerFunc), base platform.Base, now func() time.Time,
 	lang func(context.Context) string, labels func(context.Context) map[string]string,
 	isMain, isLeader func(ctx context.Context, id string) bool,
-	identities func(context.Context) (DirectionIdentities, error), model func(purpose string) *ai.Client) *Trigger {
+	identities func(context.Context) (supervisionstore.DirectionKeys, error), model func(purpose string) *ai.Client) *Trigger {
 	h := host{store: func() any { return base.Store() }, now: now, lang: lang, labels: labels, readIdentities: identities}
 	handle(assistantwire.RouteOverviewOutline, listHandler(h))
 	handle(assistantwire.RouteOverviewOutlineNodeAdd, func(w http.ResponseWriter, r *http.Request) {
@@ -359,13 +306,7 @@ func listHandler(h host) http.HandlerFunc {
 			return
 		}
 		leadOf := func(stored string) string {
-			if ids == nil {
-				return stored
-			}
-			lead, ok := ids.Lead(stored)
-			if !ok {
-				return ""
-			}
+			lead, _ := ids.Filed(stored)
 			return lead
 		}
 		labels := h.OutlineDirectionLabels(r.Context())
@@ -385,9 +326,8 @@ func listHandler(h host) http.HandlerFunc {
 				ans.Sections[i].Key = leadOf(ans.Sections[i].Key)
 			}
 		}
-		if err := h.leadNodes(r.Context(), &ans); err != nil {
-			reply(w, nil, err)
-			return
+		for _, section := range ans.Sections {
+			leadNodes(section.Nodes, leadOf)
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		apierr.WriteJSON(w, ans)

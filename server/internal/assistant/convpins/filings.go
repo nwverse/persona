@@ -66,14 +66,15 @@ func (f filing) restorable(now time.Time) *filing {
 
 // Filing is one session's place by the owner: under the conversation that leads its direction now, or on its own.
 type Filing struct {
-	lead  string
-	unled bool
-	entry filing
+	key, lead string
+	unled     bool
+	entry     filing
 }
 
 // Lead is the conversation that leads the direction now; empty for a session on its own, and for one whose direction no
 // conversation leads any more, which Unled tells apart.
 func (f Filing) Lead() string   { return f.lead }
+func (f Filing) Key() string    { return f.key } // the id its direction keeps, for what is stored by it
 func (f Filing) Unled() bool    { return f.unled }
 func (f Filing) Title() string  { return f.entry.Title }
 func (f Filing) Parent() string { return f.entry.Parent }
@@ -163,7 +164,7 @@ func filed(records map[string]filing, canonical func(string) string, ids supervi
 			continue
 		}
 		lead, ok := ids.Filed(e.Direction)
-		out[k] = Filing{lead: lead, unled: !ok, entry: e.filing}
+		out[k] = Filing{key: ids.Stored(e.Direction), lead: lead, unled: !ok, entry: e.filing}
 	}
 	return out
 }

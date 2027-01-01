@@ -30,7 +30,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -1668,14 +1667,10 @@ func sweepExpiredStopLoss(s *Service, ctx context.Context) {
 }
 
 func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
-	keys, idErr := s.directionKeys(ctx)
-	if idErr != nil {
-		// The cancel/drain still applies to machine/model/global scopes: continue with empty keys so one unreadable
-		// mapping never skips every running Agent.
-		s.logf("stop-loss direction mapping unavailable: %v", idErr)
-		keys = supervisionstore.NewDirectionKeys(supervisionstore.Identities{})
+	targetOf, err := s.stopLossTargets().Round(ctx)
+	if err != nil {
+		s.logf("stop-loss by direction left out: %v", err)
 	}
-	targets := s.stopLossTargets().WithKeys(keys)
 	return taskapp.ApplyStopLossEffects(ctx, stopLossCtrl(s), d, snap, s.devs,
 		func(qctx context.Context, ctrl *stoploss.Controller) int {
 			n := 0
@@ -1684,12 +1679,7 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 					if p.State != planStarted || pt.Queue == nil {
 						continue
 					}
-					target, err := targets.Target(qctx, pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")
-					if err != nil {
-						s.logf("stop-loss target for %s: %v", pt.TodoID, err)
-						continue
-					}
-					if dec, ok := ctrl.ShouldCancelActive(target); ok {
+					if dec, ok := ctrl.ShouldCancelActive(targetOf(pt.TodoID, "", pt.Machine, pt.Launcher, pt.Model, "")); ok {
 						cleared := false
 						if s.patchPlanTask(qctx, p.ID, i, func(t *PlanTask) {
 							if t.Queue != nil {
@@ -1716,12 +1706,12 @@ func applyStopLossChange(s *Service, ctx context.Context, d proto.StopLossDirect
 			}
 			return taskapp.AllActiveSessions(sctx, ids, s.sessions)
 		},
-		func(sctx context.Context, sess proto.Session) (stoploss.Target, error) {
+		func(sctx context.Context, sess proto.Session) stoploss.Target {
 			tid := ""
 			if t, ok := s.taskOf(sctx, sess.MachineID, sess.SessionID); ok {
 				tid = t.ID
 			}
-			return targets.SessionTarget(sctx, tid, sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
+			return targetOf(tid, "", sess.MachineID, firstNonEmpty(sess.Launcher, sess.Agent), sess.Model, sess.SessionID)
 		},
 		func(ictx context.Context, machine, sid string) error {
 			return s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sid}, nil)

@@ -5,75 +5,58 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
-// StopLossTargets resolves and evaluates the stop-loss target for a running or starting agent. Its fields are
-// unexported: the root Service constructs one from its own reads and calls the methods.
+// StopLossTargets tell what a running or starting Agent is to the stop-loss: its computer, model, task and direction.
+// A directive names a direction by the id it keeps (#52733), a task by the conversation that leads it.
 type StopLossTargets struct {
 	controller func() *stoploss.Controller
 	todoChain  func(id string) (partOf, direction string, found bool)
 	taskOf     func(ctx context.Context, machine, session string) (todoID string, found bool)
-	keys       func(context.Context) (DirectionIdentities, error)
+	directions func(context.Context) (supervisionstore.DirectionKeys, error)
 	canonical  func(string) string
 	interrupt  func(ctx context.Context, machine, sessionID string) error
-	// fixedKeys, when set for one effect round, is reused instead of reading the mapping again.
-	fixedKeys DirectionIdentities
 }
+
+// StopLossTargetOf is the target of one Agent, every direction read with one look at the seats. fallback is the
+// direction of an Agent whose task names none.
+type StopLossTargetOf func(todoID, fallback, machine, launcher, model, session string) stoploss.Target
 
 // NewStopLossTargets constructs the target resolver from the root's narrow reads.
 func NewStopLossTargets(controller func() *stoploss.Controller,
 	todoChain func(id string) (partOf, direction string, found bool),
 	taskOf func(ctx context.Context, machine, session string) (string, bool),
-	keys func(context.Context) (DirectionIdentities, error),
+	directions func(context.Context) (supervisionstore.DirectionKeys, error),
 	canonical func(string) string,
 	interrupt func(ctx context.Context, machine, sessionID string) error) *StopLossTargets {
-	return &StopLossTargets{controller: controller, todoChain: todoChain, taskOf: taskOf, keys: keys, canonical: canonical, interrupt: interrupt}
+	return &StopLossTargets{controller: controller, todoChain: todoChain, taskOf: taskOf, directions: directions, canonical: canonical, interrupt: interrupt}
 }
 
-// WithKeys returns a copy that reuses one mapping read for a whole effects round.
-func (t *StopLossTargets) WithKeys(keys DirectionIdentities) *StopLossTargets {
-	copy := *t
-	copy.fixedKeys = keys
-	return &copy
-}
-
-func (t *StopLossTargets) identities(ctx context.Context) (DirectionIdentities, error) {
-	if t.fixedKeys != nil {
-		return t.fixedKeys, nil
-	}
-	return t.keys(ctx)
-}
-
-func (t *StopLossTargets) buildTarget(ctx context.Context, todoID, fallback, machine, launcher, model, session string, keys DirectionIdentities) (stoploss.Target, error) {
-	rootID, dir, err := ResolveStopLossDirection(todoID, fallback, t.todoChain, func(raw string) (string, error) {
-		if keys != nil {
-			if fixed := keys.Of(raw); fixed != "" {
-				return fixed, nil
-			}
+// Round reads the seats for the targets of one change. Unread is the error, and only the error: the targets it then
+// gives name no direction, as the conversation in its place could name another. What matches by computer, model or for
+// all still matches them; whoever must not go on without the direction stops at the error.
+func (t *StopLossTargets) Round(ctx context.Context) (StopLossTargetOf, error) {
+	directions, err := t.directions(ctx)
+	return func(todoID, fallback, machine, launcher, model, session string) stoploss.Target {
+		rootID, direction := ResolveStopLossRootTodo(todoID, t.todoChain)
+		if direction == "" {
+			direction = fallback
 		}
-		// Unknown or unreadable mapping: keep the pre-stable-id value; callers that fail closed handle the error.
-		return raw, nil
-	})
-	if err != nil {
-		return stoploss.Target{}, err
-	}
-	if machine != "" && t.canonical != nil {
-		machine = t.canonical(machine)
-	}
-	return StopLossTarget(todoID, rootID, dir, machine, launcher, model, session), nil
+		if err != nil {
+			direction = ""
+		} else if direction != "" {
+			direction = directions.Fixed(direction)
+		}
+		if machine != "" && t.canonical != nil {
+			machine = t.canonical(machine)
+		}
+		return StopLossTarget(todoID, rootID, direction, machine, launcher, model, session)
+	}, err
 }
 
-// Target resolves one target, reading the direction mapping once.
-func (t *StopLossTargets) Target(ctx context.Context, todoID, fallback, machine, launcher, model, session string) (stoploss.Target, error) {
-	keys, err := t.identities(ctx)
-	if err != nil {
-		return stoploss.Target{}, err
-	}
-	return t.buildTarget(ctx, todoID, fallback, machine, launcher, model, session, keys)
-}
-
-// Evaluate resolves the todo behind a node target when needed and evaluates it. A mapping read failure fails closed
+// Evaluate resolves the todo behind a node target when needed and evaluates it. Seats that cannot be read fail closed
 // with a drain decision.
 func (t *StopLossTargets) Evaluate(ctx context.Context, target stoploss.Target) stoploss.Decision {
 	tid := strings.TrimPrefix(target.Workflow(), "todo:")
@@ -85,29 +68,29 @@ func (t *StopLossTargets) Evaluate(ctx context.Context, target stoploss.Target) 
 			tid = id
 		}
 	}
-	resolved, err := t.Target(ctx, tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session())
+	targetOf, err := t.Round(ctx)
 	if err != nil {
 		return stoploss.DrainDecision(err.Error())
 	}
-	return t.controller().Evaluate(resolved)
+	return t.controller().Evaluate(targetOf(tid, target.Direction(), target.Machine(), target.Launcher(), target.Model(), target.Session()))
 }
 
 // CheckStart fails the start when an active directive blocks the resolved target.
 func (t *StopLossTargets) CheckStart(ctx context.Context, todoID, machine, launcher, model string) error {
-	target, err := t.Target(ctx, todoID, "", machine, launcher, model, "")
+	targetOf, err := t.Round(ctx)
 	if err != nil {
 		return err
 	}
-	return t.controller().CheckNewStart(target)
+	return t.controller().CheckNewStart(targetOf(todoID, "", machine, launcher, model, ""))
 }
 
 // CheckPostStart cancels the session and returns the blocked decision when a cancel directive matches.
 func (t *StopLossTargets) CheckPostStart(ctx context.Context, todoID, machine, launcher, model, sid string) error {
-	target, err := t.Target(ctx, todoID, "", machine, launcher, model, sid)
+	targetOf, err := t.Round(ctx)
 	if err != nil {
 		return err
 	}
-	dec, ok := t.controller().ShouldCancelActive(target)
+	dec, ok := t.controller().ShouldCancelActive(targetOf(todoID, "", machine, launcher, model, sid))
 	if !ok {
 		return nil
 	}
@@ -119,21 +102,8 @@ func (t *StopLossTargets) CheckPostStart(ctx context.Context, todoID, machine, l
 	return stoploss.NewBlockedError(dec)
 }
 
-// Drains reports whether a queued plan task is blocked by a drain directive. A mapping read failure fails closed.
+// Drains reports whether a queued plan task is blocked by a drain directive. Seats that cannot be read fail closed.
 func (t *StopLossTargets) Drains(ctx context.Context, todoID, machine, launcher, model string) bool {
-	target, err := t.Target(ctx, todoID, "", machine, launcher, model, "")
-	if err != nil {
-		return true
-	}
-	return t.controller().Evaluate(target).DrainsNewOnly()
-}
-
-// SessionTarget returns the target for one active session during an effects round, reusing the round's keys.
-func (t *StopLossTargets) SessionTarget(ctx context.Context, todoID, machine, launcher, model, session string) (stoploss.Target, error) {
-	keys, err := t.identities(ctx)
-	if err != nil {
-		// The effects round already logged the failure and continues with an empty direction.
-		keys = nil
-	}
-	return t.buildTarget(ctx, todoID, "", machine, launcher, model, session, keys)
+	targetOf, err := t.Round(ctx)
+	return err != nil || t.controller().Evaluate(targetOf(todoID, "", machine, launcher, model, "")).DrainsNewOnly()
 }

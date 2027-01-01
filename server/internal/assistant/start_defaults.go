@@ -63,7 +63,7 @@ func (s *Service) startDefaults(ctx context.Context, facts models.StartFacts) (m
 func (s *Service) startDefaultSeats(ctx context.Context, policies ...interface{ NamesDirections() bool }) (supervisionstore.Identities, error) {
 	for _, policy := range policies {
 		if policy.NamesDirections() {
-			return s.supervisors(ctx).Identities(ctx, nil)
+			return s.directionIdentities(ctx)
 		}
 	}
 	return supervisionstore.Identities{}, nil

@@ -16,8 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/directionid"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -257,51 +255,21 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 	}
 }
 
-type fakeUsageIdentity struct {
-	of   map[string]string
-	lead map[string][2]string // id -> conversation, and whether Lead is true
-}
+// fakeUsageIdentity is who leads each stored key; absent, no conversation does.
+type fakeUsageIdentity map[string]string
 
-func (f fakeUsageIdentity) Of(id string) directionid.ID { return directionid.ParseID(f.of[id]) }
-func (f fakeUsageIdentity) Lead(id directionid.ID) (string, bool) {
-	v, ok := f.lead[directionidadapt.Store(id).ID]
-	if !ok {
-		return "", false
-	}
-	return v[0], v[1] == "1"
-}
+func (f fakeUsageIdentity) Filed(key string) (string, bool) { lead, ok := f[key]; return lead, ok }
 
-// The same direction is stored under its fixed id and, by an older writer, under the lead conversation id. Both
-// spellings merge before output, which names the current lead conversation.
-func TestUsageDirectionIdentityCanonicalization(t *testing.T) {
-	ids := fakeUsageIdentity{
-		of:   map[string]string{"x": "x", "y": "x", "dir-z": "dir-z"},
-		lead: map[string][2]string{"x": {"y", "1"}, "dir-z": {"x", "1"}, "ended-x": {"", "0"}},
-	}
-	// The fixed id is recognized first: Of is conversation-first and would move x to x's new direction.
-	if got := canonicalDirection("x", ids); got != "x" {
-		t.Errorf("fixed key x canonicalized to %q", got)
-	}
-	if got := canonicalDirection("y", ids); got != "x" {
-		t.Errorf("conversation spelling y canonicalized to %q", got)
-	}
-	// x handed dir-x to y and leads dir-z: the two histories stay separate.
-	if got := canonicalDirection("dir-z", ids); got != "dir-z" {
-		t.Errorf("new direction key canonicalized to %q", got)
-	}
-	if got := outputDirection("x", ids); got != "y" {
-		t.Errorf("output lead = %q, want y", got)
-	}
-	if got := outputDirection("dir-z", ids); got != "x" {
-		t.Errorf("output lead for dir-z = %q, want x", got)
-	}
-	// An unleadable id outputs an empty string, never the fixed id text.
-	if got := outputDirection("ended-x", ids); got != "" {
-		t.Errorf("ended direction output = %q, want empty", got)
-	}
-	for _, sentinel := range []wireids.ConversationID{"", devicewire.UsageMain, devicewire.UsageUnassigned} {
-		if got := canonicalDirection(sentinel, ids); got != sentinel || outputDirection(sentinel, ids) != sentinel {
-			t.Errorf("sentinel %q changed: %q/%q", sentinel, got, outputDirection(sentinel, ids))
+// The report names who leads a direction, never the id it keeps; the buckets of no direction stay as they are.
+func TestUsageDirectionIsShownByItsLead(t *testing.T) {
+	ids := fakeUsageIdentity{"x": "y", "y": "y", "dir-z": "x"}
+	for key, want := range map[wireids.ConversationID]wireids.ConversationID{"x": "y", "y": "y", "dir-z": "x", "ended-x": "",
+		"": "", devicewire.UsageMain: devicewire.UsageMain, devicewire.UsageUnassigned: devicewire.UsageUnassigned} {
+		if got := shownDirection(key, ids); got != want {
+			t.Errorf("%q is shown as %q, want %q", key, got, want)
+		}
+		if got := shownDirection(key, nil); got != key {
+			t.Errorf("without an assistant, %q is shown as %q", key, got)
 		}
 	}
 }
@@ -322,10 +290,7 @@ func TestUsageDirectionsStableIDMergesSpellingsPostgres(t *testing.T) {
 	if err := store.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
-	identity := fakeUsageIdentity{
-		of:   map[string]string{"x": "x", "y": "x"},
-		lead: map[string][2]string{"x": {"y", "1"}},
-	}
+	identity := fakeUsageIdentity{"x": "y", "y": "y"}
 	d := New(Options{Store: store, UsageOwners: func(context.Context, map[string][]string) (UsageOwnerLookup, error) {
 		return func(_, session string, _ int64) devicewire.UsageOwner {
 			if session == "fixed" {

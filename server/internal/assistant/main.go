@@ -361,11 +361,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			if svc == nil {
 				return nil, errors.New("usage direction identities not initialized")
 			}
-			ids, err := svc.directionIdentities(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return ids, nil
+			return svc.directionIdentities(ctx)
 		},
 		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
 			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
@@ -721,13 +717,11 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 		return nil, err
 	}
 	for key, e := range filed {
-		owners.File(key, e.Lead(), true)
+		owners.File(key, e.Key(), true)
 	}
 	links, _ := s.todos.agentLinks()
 	for _, l := range links {
-		if err := owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt); err != nil {
-			return nil, err
-		}
+		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(conversations map[string]string) map[string]string {
 		items := s.treeTodos()

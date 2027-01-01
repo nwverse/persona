@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
-	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -517,9 +516,7 @@ func (s *Service) models() *models.Component {
 		},
 		DirectionLeads:  func(ctx context.Context) []string { return directionLeads(s, ctx) },
 		IsDirectionLead: s.isLeader, DirectionPinPick: s.leadPinPick,
-		DirectionIdentities: func(ctx context.Context) (supervisionstore.Identities, error) {
-			return s.supervisors(ctx).Identities(ctx, nil)
-		},
+		DirectionIdentities:      s.directionIdentities,
 		FollowAcrossAgents:       s.followHandoffOn,
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },
 		OnWorkflowBudgetResumed:  func(ctx context.Context, wf assistantwire.WorkflowID) { wakeBudgetPausedTasks(s, ctx, wf) },

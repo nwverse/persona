@@ -151,7 +151,7 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 	}
 	ask := directionAsk{key: [2]string{machine, sid}, target: in.Target, parents: map[string]string{}, spaceOK: true}
 	unavailable := &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
-	ids, err := s.supervisors(ctx).Identities(ctx, nil) // before anything is written: the answer names leads too
+	ids, err := s.directionIdentities(ctx) // before anything is written: the answer names leads too
 	if err != nil {
 		return convpins.FilingReply{}, unavailable, nil
 	}

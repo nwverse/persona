@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/directionid"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 )
 
@@ -51,13 +52,35 @@ func (i Identities) Shown(key string) (conversation string, ok bool) {
 	return key, true
 }
 
-// Filed is the conversation that leads the direction one stored record belongs to. It is Shown, but a key that is no
-// direction's id is the conversation an older manager wrote: a record of its own takes nothing from another's.
-func (i Identities) Filed(key string) (conversation string, ok bool) {
+// StoredID is the direction a stored key names. The id a direction keeps comes first, whatever that text leads as a
+// conversation since; anything else is the conversation an older manager wrote. No direction when it is neither.
+func (i Identities) StoredID(key string) directionid.ID {
 	if i.known(key) {
-		return i.shown(key)
+		return direction(key)
 	}
-	return key, true
+	return i.held(key)
+}
+
+// Stored is StoredID as a key: itself when it names no direction.
+func (i Identities) Stored(key string) string {
+	if d := i.StoredID(key); d != direction("") {
+		return directionidadapt.Store(d).ID
+	}
+	return key
+}
+
+// Filed is the conversation that leads the direction one stored record belongs to. Unlike Shown it takes an older
+// manager's key for what it meant: a record of its own takes nothing from another's.
+func (i Identities) Filed(key string) (conversation string, ok bool) { return i.Shown(i.Stored(key)) }
+
+// Known: a caller names a direction by id.
+func (i Identities) Known(id string) bool { return i.Of(id) != direction("") }
+
+// DirectionKeys are Identities to a component that only takes in what callers name and gives out what it stored.
+type DirectionKeys interface {
+	Fixed(id string) string
+	Filed(key string) (conversation string, ok bool)
+	Known(id string) bool
 }
 
 // shown is Lead without the last lead of a direction none leads: that conversation now stands for another.

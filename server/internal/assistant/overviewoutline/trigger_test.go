@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentref/agentrefadapt"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -121,8 +122,9 @@ func (m *memStore) byKey(key string) (db.OutlineNodeRow, bool) {
 // triggerIdentities keeps the no-handover mapping in trigger tests.
 type triggerIdentities struct{}
 
-func (triggerIdentities) Of(id string) string { return id }
-func (triggerIdentities) Lead(id string) (string, bool) {
+func (triggerIdentities) Known(string) bool      { return true }
+func (triggerIdentities) Fixed(id string) string { return id }
+func (triggerIdentities) Filed(id string) (string, bool) {
 	return id, id != ""
 }
 
@@ -199,7 +201,7 @@ func newRig(t *testing.T) *rig {
 		func(context.Context) map[string]string { return map[string]string{"dir-a": "Example direction A"} },
 		func(_ context.Context, id string) bool { return id == "main-sid" },
 		func(_ context.Context, id string) bool { return id == "dir-a" },
-		func(context.Context) (DirectionIdentities, error) { return triggerIdentities{}, nil },
+		func(context.Context) (supervisionstore.DirectionKeys, error) { return triggerIdentities{}, nil },
 		func() JSONModel { return r.model }).WithIDs(agentrefadapt.Wire)
 	r.trig.readTurn = func(_ context.Context, _, sid string) (string, string, []proto.Item, error) {
 		r.mu.Lock()

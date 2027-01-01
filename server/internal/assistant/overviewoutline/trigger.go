@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -61,7 +62,7 @@ type Trigger struct {
 	labels      func(context.Context) map[string]string
 	isMain      func(ctx context.Context, id string) bool
 	isLeader    func(ctx context.Context, id string) bool
-	identities  func(ctx context.Context) (DirectionIdentities, error)
+	identities  func(ctx context.Context) (supervisionstore.DirectionKeys, error)
 	model       func() JSONModel
 	readTurn    func(ctx context.Context, machine, sid string) (ask, answer string, items []proto.Item, err error)
 	minInterval time.Duration
@@ -90,7 +91,7 @@ type triggerTurn struct {
 
 func newTrigger(base platform.Base, now func() time.Time, lang func(context.Context) string,
 	labels func(context.Context) map[string]string, isMain, isLeader func(context.Context, string) bool,
-	identities func(context.Context) (DirectionIdentities, error), model func() JSONModel) *Trigger {
+	identities func(context.Context) (supervisionstore.DirectionKeys, error), model func() JSONModel) *Trigger {
 	t := &Trigger{base: base, now: now, lang: lang, labels: labels, isMain: isMain, isLeader: isLeader,
 		identities: identities, model: model, minInterval: triggerMinInterval, dirs: map[string]*triggerDirection{}}
 	t.readTurn = func(ctx context.Context, machine, sid string) (string, string, []proto.Item, error) {
@@ -140,12 +141,7 @@ func (t *Trigger) directionOf(ctx context.Context, sid string) (string, bool) {
 			t.base.Logf("overview outline: identities for %s: %v", sid, err)
 			return "", false
 		}
-		direction := ids.Of(sid)
-		if direction == "" {
-			t.base.Logf("overview outline: no direction mapping for leader %s", sid)
-			return "", false
-		}
-		return direction, true
+		return ids.Fixed(sid), true
 	}
 	return "", false
 }
@@ -264,7 +260,7 @@ func (t *Trigger) extract(ctx context.Context, turn triggerTurn, d *triggerDirec
 		displayKey := turn.direction
 		if t.identities != nil {
 			if ids, err := t.identities(ctx); err == nil {
-				if lead, ok := ids.Lead(turn.direction); ok {
+				if lead, ok := ids.Filed(turn.direction); ok {
 					displayKey = lead
 				}
 			}

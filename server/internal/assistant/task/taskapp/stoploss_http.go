@@ -46,9 +46,6 @@ func decodeStopLossBody(w http.ResponseWriter, body io.ReadCloser, dst any) erro
 	return nil
 }
 
-// DirectionIdentities is the shared direction mapping seam.
-type DirectionIdentities = supervisionstore.DirectionKeys
-
 // RegisterStopLoss binds the three full-owner Manager stop-loss HTTP endpoints:
 //   - GET /api/v1/assistant/stoploss
 //   - POST /api/v1/assistant/stoploss
@@ -59,7 +56,7 @@ func RegisterStopLoss(
 	ctrlFn func() *stoploss.Controller,
 	observeErr func(error),
 	onChange func(context.Context, proto.StopLossDirective, proto.StopLossSnapshot) (interrupted, cancelled int),
-	directionIDs func(context.Context) (DirectionIdentities, error),
+	directionIDs func(context.Context) (supervisionstore.DirectionKeys, error),
 ) {
 	if handle == nil {
 		return
@@ -126,13 +123,7 @@ func RegisterStopLoss(
 				return
 			}
 			for i := range items {
-				if items[i].Scope == proto.StopLossScopeDirection {
-					if lead, ok := ids.Lead(items[i].Target); ok {
-						items[i].Target = lead
-					} else {
-						items[i].Target = ""
-					}
-				}
+				leadDirectiveTarget(&items[i], ids)
 			}
 		}
 		apierr.WriteJSON(w, wire.StopLossListResponse{Revision: rev, Items: items})
@@ -164,7 +155,7 @@ func RegisterStopLoss(
 			return
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
-		var ids DirectionIdentities
+		var ids supervisionstore.DirectionKeys
 		if req.Scope == proto.StopLossScopeDirection {
 			loaded, idErr := directionIDs(r.Context())
 			if idErr != nil {
@@ -172,12 +163,11 @@ func RegisterStopLoss(
 				return
 			}
 			ids = loaded
-			if fixed := ids.Of(req.Target); fixed != "" {
-				req.Target = fixed
-			} else {
+			if !ids.Known(req.Target) {
 				apierr.Write(w, http.StatusBadRequest, errors.New("stoploss: unknown direction target"))
 				return
 			}
+			req.Target = ids.Fixed(req.Target)
 		}
 		created, snap, err := ctrl.Activate(r.Context(), proto.StopLossDirective{
 			ID:        req.ID,
@@ -229,7 +219,7 @@ func RegisterStopLoss(
 		}
 		prev := ctrl.Snapshot()
 		prevRev := prev.Revision
-		var ids DirectionIdentities
+		var ids supervisionstore.DirectionKeys
 		for _, directive := range prev.Directives {
 			if directive.ID == id && directive.Scope == proto.StopLossScopeDirection {
 				loaded, idErr := directionIDs(r.Context())
@@ -274,15 +264,11 @@ func RegisterStopLoss(
 }
 
 // leadDirectiveTarget rewrites a stored direction scope target to the conversation clients know.
-func leadDirectiveTarget(d *proto.StopLossDirective, ids DirectionIdentities) {
+func leadDirectiveTarget(d *proto.StopLossDirective, ids supervisionstore.DirectionKeys) {
 	if d == nil || d.Scope != proto.StopLossScopeDirection {
 		return
 	}
-	if lead, ok := ids.Lead(d.Target); ok {
-		d.Target = lead
-	} else {
-		d.Target = ""
-	}
+	d.Target, _ = ids.Filed(d.Target)
 }
 
 // EnsureStopLossController lazily initializes and hydrates the per-Service stop-loss controller
@@ -339,25 +325,6 @@ func ResolveStopLossRootTodo(todoID string, lookup func(string) (partOf, directi
 		cur = partOf
 	}
 	return cur, directionID
-}
-
-// ResolveStopLossDirection walks the PartOf chain, applies the caller fallback direction, and maps the resulting
-// conversation/text direction to the stable id. mapDirection keeps an unknown value unchanged when it returns "".
-func ResolveStopLossDirection(todoID, fallback string,
-	lookup func(string) (partOf, directionID string, ok bool),
-	mapDirection func(string) (string, error)) (rootTodoID, direction string, err error) {
-	rootID, dir := ResolveStopLossRootTodo(todoID, lookup)
-	if dir == "" {
-		dir = fallback
-	}
-	if dir != "" && mapDirection != nil {
-		mapped, mapErr := mapDirection(dir)
-		if mapErr != nil {
-			return rootID, "", mapErr
-		}
-		dir = mapped
-	}
-	return rootID, dir, nil
 }
 
 // StopLossTarget builds a normalized stoploss.Target from task/session attributes.
@@ -429,7 +396,7 @@ func ApplyStopLossEffects(
 	pendingInteractions func() []proto.Interaction,
 	canonicalMachine func(string) string,
 	activeSessions func(context.Context) []proto.Session,
-	sessionTarget func(context.Context, proto.Session) (stoploss.Target, error),
+	sessionTarget func(context.Context, proto.Session) stoploss.Target,
 	interruptSession func(context.Context, string, string) error,
 ) (interrupted, cancelled int) {
 	canon := func(m string) string {
@@ -493,10 +460,7 @@ func ApplyStopLossEffects(
 			if ownerCards[key] {
 				continue
 			}
-			target, err := sessionTarget(ctx, sess)
-			if err != nil {
-				continue
-			}
+			target := sessionTarget(ctx, sess)
 			if _, ok := ctrl.ShouldCancelActive(target); !ok {
 				continue
 			}

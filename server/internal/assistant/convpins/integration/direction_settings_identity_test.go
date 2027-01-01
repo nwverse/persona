@@ -495,3 +495,77 @@ func TestDecisionIsTaggedWithItsDirection(t *testing.T) {
 		t.Errorf("recorded without its direction: %v, %v", err, tags())
 	}
 }
+
+// Bindings, outline scopes and stop-loss directives name a direction by who leads it, whichever route they come and go
+// by, and are kept under its id: x means the direction x leads now, never the one that is kept as x.
+func TestRecordsOfADirectionAreNamedByItsLead(t *testing.T) {
+	h := handOverDirections(t)
+	const bindings = "/api/v1/assistant/external-source-bindings"
+	column := func(query string) []string {
+		t.Helper()
+		rows, err := h.observer.Query(t.Context(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	ref := func(topic string) string {
+		return `{"provider":"lark","container":{"kind":"chat","id":"group"},"item":{"kind":"thread","id":"` + topic + `"}}`
+	}
+	for _, lead := range []string{"x", "y"} {
+		saved := h.http("POST", bindings, `{"external_ref":`+ref("of-"+lead)+`,"target_kind":"direction","target_id":"`+lead+`"}`, 201)
+		h.want("the binding saved", saved["target_id"], lead)
+	}
+	h.want("bindings stored", column(`SELECT target_id FROM assistant_external_bindings ORDER BY external_ref->'item'->>'id'`), []string{h.own, "x"})
+	targets := func(answer map[string]any, rows string) []string {
+		t.Helper()
+		out := []string{}
+		for _, row := range answer[rows].([]any) {
+			out = append(out, row.(map[string]any)["target_id"].(string))
+		}
+		slices.Sort(out)
+		return out
+	}
+	h.want("the list", targets(h.http("GET", bindings, "", 200), "bindings"), []string{"x", "y"})
+	h.want("x's bindings", targets(h.http("GET", bindings+"?target_kind=direction&target_id=x", "", 200), "bindings"), []string{"x"})
+	h.want("the summary", targets(h.http("GET", "/api/v1/assistant/external-source-bindings/summary", "", 200), "bindings"), []string{"x", "y"})
+	tool := func(args string) string {
+		t.Helper()
+		out := h.svc.Tool(h.Context(), assistant.ToolCall{Name: "external_sources_read", MachineID: "mac", SessionID: "main-0001", Arguments: json.RawMessage(args)})
+		if out.IsError {
+			t.Fatal(out.Content[0].Text)
+		}
+		return out.Content[0].Text
+	}
+	h.want("the tool's list", targets(h.jsonOf(tool(`{"action":"list","target_kind":"direction","target_id":"y"}`)), "bindings"), []string{"y"})
+	h.want("the tool's matches", targets(h.jsonOf(tool(`{"action":"inspect","external_ref":`+ref("of-x")+`}`)), "matches"), []string{"x"})
+
+	const outline, stoploss = "/api/v1/assistant/overview-outline/prompt-config", "/api/v1/assistant/stoploss"
+	for _, lead := range []string{"x", "y", "never-seen"} {
+		out := h.http("PUT", outline, `{"scope":"`+lead+`","custom_instructions":"for `+lead+`","require_explicit_subject":true}`, 200)
+		h.want("the scope saved", out["scope"], lead)
+	}
+	// One that no seat knows is its own, and never the main conversation's.
+	h.want("scopes stored", column(`SELECT scope FROM overview_outline_prompt_config ORDER BY custom_instructions`), []string{"never-seen", h.own, "x"})
+	h.want("y's scope", h.http("GET", outline+"?scope=y", "", 200)["custom_instructions"], "for y")
+
+	for _, lead := range []string{"x", "y"} {
+		h.http("POST", stoploss, `{"scope":"direction","target":"`+lead+`","action":"drain","ttl_seconds":60}`, 200)
+	}
+	h.want("directives stored", column(`SELECT scope_target FROM stoploss_directives ORDER BY revision`), []string{h.own, "x"})
+	shown := []string{}
+	for _, item := range h.http("GET", stoploss, "", 200)["items"].([]any) {
+		shown = append(shown, item.(map[string]any)["target"].(string))
+	}
+	slices.Sort(shown)
+	h.want("directives", shown, []string{"x", "y"})
+
+	h.unreadable()
+	h.http("GET", bindings, "", 503)
+	h.http("POST", bindings, `{"external_ref":`+ref("more")+`,"target_kind":"direction","target_id":"y"}`, 503)
+	h.want("bindings stored after all", len(column(`SELECT target_id FROM assistant_external_bindings`)), 2)
+}

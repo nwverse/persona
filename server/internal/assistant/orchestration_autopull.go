@@ -144,7 +144,7 @@ func (s *Service) recordAutopullReplenishTodoCreated(ctx context.Context, dirID,
 }
 
 func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t Todo, now time.Time) {
-	ids, err := s.supervisors(ctx).Identities(ctx, nil)
+	ids, err := s.directionIdentities(ctx)
 	if err != nil {
 		s.logf("autopull replenish deleted: direction identities unavailable: %v", err)
 		return
@@ -374,7 +374,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 		return 0
 	}
 	// Unread, the whole tick is skipped: pruning or waking by conversation could take another direction's cooldown.
-	identities, err := s.supervisors(ctx).Identities(ctx, nil)
+	identities, err := s.directionIdentities(ctx)
 	if err != nil {
 		s.logf("autopull tick skipped: direction identities unavailable: %v", err)
 		return 0

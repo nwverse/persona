@@ -1,9 +1,11 @@
 package overviewoutline
 
 import (
+	"cmp"
 	"context"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -12,8 +14,9 @@ type mapIdentities struct {
 	lead map[string]string
 }
 
-func (m mapIdentities) Of(id string) string { return m.of[id] }
-func (m mapIdentities) Lead(id string) (string, bool) {
+func (m mapIdentities) Known(id string) bool   { return m.of[id] != "" }
+func (m mapIdentities) Fixed(id string) string { return cmp.Or(m.of[id], id) }
+func (m mapIdentities) Filed(id string) (string, bool) {
 	lead, ok := m.lead[id]
 	return lead, ok
 }
@@ -23,7 +26,7 @@ func TestOutlineScopeFollowsStableDirection(t *testing.T) {
 		of:   map[string]string{"lead-y": "dir-x"},
 		lead: map[string]string{"dir-x": "lead-y", "dir-z": "lead-x"},
 	}
-	h := host{readIdentities: func(context.Context) (DirectionIdentities, error) { return ids, nil }}
+	h := host{readIdentities: func(context.Context) (supervisionstore.DirectionKeys, error) { return ids, nil }}
 	ctx := t.Context()
 
 	fixed, err := h.scopeOf(ctx, "lead-y")

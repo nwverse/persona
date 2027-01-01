@@ -159,7 +159,7 @@ func (s *Service) readAdmissionSettings(ctx context.Context) (AdmissionSettings,
 // screen know a direction by its lead. It is asked at every read, so a line follows a handoff at once.
 func (s *Service) admissionForLeads(ctx context.Context, v AdmissionSettings, caps map[string]int) (AdmissionSettings, error) {
 	if len(caps) > 0 {
-		ids, err := s.supervisors(ctx).Identities(ctx, nil)
+		ids, err := s.directionIdentities(ctx)
 		if err != nil {
 			return AdmissionSettings{}, err
 		}
@@ -996,7 +996,7 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 func (s *Service) admissionByDirection(ctx context.Context, in AdmissionSettings) (shown, stored AdmissionSettings, err error) {
 	shown, stored = in, in
 	if len(in.DirectionCapByDirection) > 0 {
-		ids, err := s.supervisors(ctx).Identities(ctx, nil)
+		ids, err := s.directionIdentities(ctx)
 		if err != nil {
 			return shown, stored, err
 		}

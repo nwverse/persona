@@ -9,12 +9,13 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
-func registerTimingStopLoss(t *testing.T, ctrl *stoploss.Controller, reader func(context.Context) (DirectionIdentities, error)) *http.ServeMux {
+func registerTimingStopLoss(t *testing.T, ctrl *stoploss.Controller, reader func(context.Context) (supervisionstore.DirectionKeys, error)) *http.ServeMux {
 	t.Helper()
 	mux := http.NewServeMux()
 	RegisterStopLoss(func(p string, h http.HandlerFunc) { mux.HandleFunc(p, h) },
@@ -41,7 +42,7 @@ func TestStopLossDirectionMappingReadTiming(t *testing.T) {
 	ids := stopLossIDs{of: map[string]string{"lead-y": "dir-x"}, lead: map[string]string{"dir-x": "lead-y"}}
 	readCount := 0
 	failing := false
-	reader := func(context.Context) (DirectionIdentities, error) {
+	reader := func(context.Context) (supervisionstore.DirectionKeys, error) {
 		readCount++
 		if failing {
 			return nil, errors.New("mapping down")

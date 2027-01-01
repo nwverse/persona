@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -26,8 +27,9 @@ type host struct {
 // outlineIdentities is the unchanged (no handover) mapping: a direction id is its lead conversation.
 type outlineIdentities struct{}
 
-func (outlineIdentities) Of(id string) string { return id }
-func (outlineIdentities) Lead(id string) (string, bool) {
+func (outlineIdentities) Known(string) bool      { return true }
+func (outlineIdentities) Fixed(id string) string { return id }
+func (outlineIdentities) Filed(id string) (string, bool) {
 	return id, id != ""
 }
 
@@ -70,7 +72,7 @@ func newHarness(t *testing.T) *harness {
 	mux := http.NewServeMux()
 	overviewoutline.Register(func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }, storeBase{st: d},
 		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil,
-		func(context.Context) (overviewoutline.DirectionIdentities, error) { return outlineIdentities{}, nil }, nil)
+		func(context.Context) (supervisionstore.DirectionKeys, error) { return outlineIdentities{}, nil }, nil)
 	return &harness{t: t, h: h, mux: mux}
 }
 

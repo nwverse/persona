@@ -1,6 +1,7 @@
 package managerhost
 
 import (
+	"cmp"
 	"context"
 	"testing"
 	"time"
@@ -271,24 +272,37 @@ func TestUsageMembershipSameNameTwoDirectionsDoNotCross(t *testing.T) {
 	}
 }
 
-type testKeys struct{ of, lead map[string]string }
+// testKeys is which direction each conversation leads.
+type testKeys map[string]string
 
-func (k testKeys) Of(id string) string { return k.of[id] }
-func (k testKeys) Lead(id string) (string, bool) {
-	lead, ok := k.lead[id]
-	return lead, ok
-}
+func (k testKeys) Known(id string) bool            { return k[id] != "" }
+func (k testKeys) Fixed(id string) string          { return cmp.Or(k[id], id) }
+func (k testKeys) Filed(key string) (string, bool) { return key, true }
 
 func newTestMembership(main string, special map[[2]string]bool, dirs map[string]string) *UsageMembership {
 	known := map[string]bool{}
-	lead := map[string]string{}
-	for conversation, direction := range dirs {
+	for conversation := range dirs {
 		known[conversation] = true
-		lead[direction] = conversation
 	}
-	m, err := NewUsageMembership(main, special, known, testKeys{of: dirs, lead: lead})
-	if err != nil {
-		panic(err)
+	return NewUsageMembership(main, special, known, testKeys(dirs))
+}
+
+// One direction that no seat knows leaves everyone else's usage alone: a task linked to it is no one's, and a
+// direction that ended before there were seats keeps its own.
+func TestUsageOfAnUnknownDirectionIsNoOnes(t *testing.T) {
+	const now = 1_700_000_000
+	at := time.Unix(now, 0).Add(-time.Hour)
+	special := map[[2]string]bool{{"server", "lead"}: true, {"server", "old-lead"}: true}
+	m := NewUsageMembership("main", special, map[string]bool{"lead": true, "old-lead": true}, testKeys{"lead": "dir"})
+	m.Link("box", "lost", "todo-1", "never-seen", true, at)
+	m.Link("box", "worker", "todo-2", "lead", true, at)
+	m.Link("box", "old-worker", "todo-3", "old-lead", true, at)
+	lookup := lookupFor(m)
+	for session, want := range map[string]devicewire.UsageOwner{
+		"lost": {}, "worker": {DirectionID: "dir", Role: devicewire.UsageWorker}, "old-worker": {DirectionID: "old-lead", Role: devicewire.UsageWorker},
+	} {
+		if got := lookup("box", session, now); got != want {
+			t.Errorf("%s: got %+v, want %+v", session, got, want)
+		}
 	}
-	return m
 }

@@ -2,12 +2,14 @@ package taskapp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/stoploss"
@@ -18,9 +20,11 @@ type stopLossIDs struct {
 	lead map[string]string
 }
 
-func (s stopLossIDs) Of(id string) string { return s.of[id] }
+func (s stopLossIDs) Known(id string) bool { return s.of[id] != "" }
 
-func (s stopLossIDs) Lead(id string) (string, bool) {
+func (s stopLossIDs) Fixed(id string) string { return cmp.Or(s.of[id], id) }
+
+func (s stopLossIDs) Filed(id string) (string, bool) {
 	if v, ok := s.lead[id]; ok {
 		return v, true
 	}
@@ -35,7 +39,7 @@ func TestStopLossDirectionTargetUsesStableID(t *testing.T) {
 		func(*http.Request) bool { return true },
 		func() *stoploss.Controller { return ctrl },
 		nil, nil,
-		func(context.Context) (DirectionIdentities, error) { return ids, nil })
+		func(context.Context) (supervisionstore.DirectionKeys, error) { return ids, nil })
 
 	post := func(target string) int {
 		body, _ := json.Marshal(wire.StopLossCreateRequest{

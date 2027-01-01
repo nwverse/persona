@@ -106,7 +106,9 @@ func direction(id string) directionid.ID {
 func (d Directory) Identities(ctx context.Context, known []string) (Identities, error) {
 	if d.repo == nil {
 		ids := newIdentities()
-		for i, id := range known {
+		known = append(slices.Clone(known), d.ActiveIDs(ctx)...)
+		slices.Sort(known)
+		for i, id := range slices.Compact(known) {
 			if err := ids.add(seat{id: int64(i) + 1, conversation: id}); err != nil {
 				return Identities{}, err
 			}

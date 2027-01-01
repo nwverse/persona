@@ -49,8 +49,8 @@ func TestApplyStopLossEffectsDeduplicatesNodeInterruptsAndPreservesAllOwnerCards
 				{MachineID: "box", SessionID: "s-form", Launcher: "claude", Status: proto.StatusWorking, State: proto.StateWorking},
 			}
 		},
-		func(_ context.Context, sess proto.Session) (stoploss.Target, error) {
-			return StopLossTarget("", "", "", sess.MachineID, sess.Launcher, sess.Model, sess.SessionID), nil
+		func(_ context.Context, sess proto.Session) stoploss.Target {
+			return StopLossTarget("", "", "", sess.MachineID, sess.Launcher, sess.Model, sess.SessionID)
 		},
 		func(_ context.Context, _ string, sid string) error {
 			mgrInterrupted = append(mgrInterrupted, sid)

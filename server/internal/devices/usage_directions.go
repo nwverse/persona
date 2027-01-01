@@ -10,8 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/directionid"
-	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -19,52 +17,20 @@ type usageDirectionStore interface {
 	UsageDirectionSpans(context.Context, time.Time, time.Time) ([]usagestore.UsageDirectionSpan, error)
 }
 
-// UsageDirectionIdentity maps the direction keys stored with usage to the ids clients know. Of canonicalizes a
-// stored key that may still be a leader conversation id (older writers); Lead gives the current lead conversation
-// for a stable id. The root owns the registry and its read errors.
+// UsageDirectionIdentity names the directions usage is stored by: Filed is the conversation that leads the direction of a
+// stored key now, and false when none does.
 type UsageDirectionIdentity interface {
-	Of(id string) directionid.ID
-	Lead(id directionid.ID) (string, bool)
+	Filed(key string) (conversation string, ok bool)
 }
 
-// parseStoredDirection restores a stored text key through the direction adapter.
-func parseStoredDirection(id string) directionid.ID {
-	return directionidadapt.Restore(directionidadapt.Record{ID: id})
-}
-
-// usageDirectionSentinel keeps the main and unassigned buckets exactly as stored.
-func usageDirectionSentinel(id wireids.ConversationID) bool {
-	return id == "" || id == devicewire.UsageMain || id == devicewire.UsageUnassigned
-}
-
-// canonicalDirection maps a stored part key to its stable direction id. A key the registry still leads is already
-// stable: Of is conversation-first and would move a handed-over direction's id to the conversation's new direction.
-// Keys unknown to the registry are left untouched.
-func canonicalDirection(id wireids.ConversationID, identity UsageDirectionIdentity) wireids.ConversationID {
-	if identity == nil || usageDirectionSentinel(id) {
+// shownDirection is a stored owner as the report names it. Main and unassigned are no directions, and a direction no
+// conversation leads any more has no name to show.
+func shownDirection(id wireids.ConversationID, directions UsageDirectionIdentity) wireids.ConversationID {
+	if directions == nil || id == "" || id == devicewire.UsageMain || id == devicewire.UsageUnassigned {
 		return id
 	}
-	key := parseStoredDirection(string(id))
-	if _, ok := identity.Lead(key); ok {
-		return id
-	}
-	fixed := identity.Of(string(id))
-	if stored := directionidadapt.Store(fixed).ID; stored != "" {
-		return wireids.ConversationID(stored)
-	}
-	return id
-}
-
-// outputDirection maps a stable id to the conversation id the report emits. Lead false leaves the field empty: a
-// fixed id must never be printed as though it were a conversation.
-func outputDirection(id wireids.ConversationID, identity UsageDirectionIdentity) wireids.ConversationID {
-	if identity == nil || usageDirectionSentinel(id) {
-		return id
-	}
-	if lead, ok := identity.Lead(parseStoredDirection(string(id))); ok {
-		return wireids.ConversationID(lead)
-	}
-	return ""
+	lead, _ := directions.Filed(string(id))
+	return wireids.ConversationID(lead)
 }
 
 // directionWindow includes the current bucket. Only ten-minute resolution
@@ -144,7 +110,7 @@ func (d *Devices) usageDirections(ctx context.Context, name string, from, to tim
 			s.Parts = append(s.Parts, devicewire.UsageAllocation{UsageOwner: unassignedUsage, UsageTokens: left})
 		}
 		for _, p := range s.Parts {
-			directionID := canonicalDirection(p.DirectionID, identity)
+			directionID := shownDirection(p.DirectionID, identity)
 			sum := sums[directionID]
 			if sum == nil {
 				sum = &directionSum{models: partSums{}, launchers: partSums{}, agents: partSums{}, roles: partSums{}}
@@ -158,7 +124,7 @@ func (d *Devices) usageDirections(ctx context.Context, name string, from, to tim
 		}
 	}
 	for id, sum := range sums {
-		out.Directions = append(out.Directions, sum.direction(outputDirection(id, identity)))
+		out.Directions = append(out.Directions, sum.direction(id))
 	}
 	slices.SortFunc(out.Directions, func(a, b devicewire.UsageDirection) int {
 		return cmp.Or(cmp.Compare(tokensTotal(b.Total), tokensTotal(a.Total)), cmp.Compare(a.DirectionID, b.DirectionID))
