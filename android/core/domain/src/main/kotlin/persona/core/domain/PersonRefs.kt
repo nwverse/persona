@@ -92,8 +92,10 @@ object PersonRefs {
      *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
     const val MAX_QUERY_CODE_POINTS = 128
 
+    // Up to 111 * 12 = 1332 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+    // before enforcing the exact decoded 128-code-point full-query bound.
     private val PERSONA_PERSON_RE = Regex(
-        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,384})$""",
+        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,1332})$""",
         RegexOption.IGNORE_CASE,
     )
 

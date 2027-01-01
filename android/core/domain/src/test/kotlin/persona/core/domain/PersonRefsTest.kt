@@ -59,11 +59,19 @@ class PersonRefsTest {
         assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"\uD83D\uDE00".repeat(112)}"))
 
         // Percent-encoded UTF-8 whose decoded full query fits within 128 code points is accepted.
-        val encodedFits = "%E2%82%AC".repeat(20) // 180 ASCII chars encoded, 17 + 20 = 37 code points decoded
+        // 50-rune '€' encodes to 450 ASCII chars (> 384) while decoded full URI is 17 + 50 = 67 code points (<= 128).
+        val encodedFits = "%E2%82%AC".repeat(50)
         assertEquals(
-            PersonCandidate(query = "persona://person/${"\u20AC".repeat(20)}", source = null),
+            PersonCandidate(query = "persona://person/${"\u20AC".repeat(50)}", source = null),
             PersonRefs.parsePersonaPersonHref("persona://person/$encodedFits"),
         )
+        // Worst-case 111 percent-encoded 4-byte UTF-8 code points (1332 ASCII chars -> 17 + 111 = 128 code points).
+        val encodedMaxAstral = "%F0%9F%98%80".repeat(111)
+        assertEquals(
+            PersonCandidate(query = "persona://person/$maxAstralId", source = null),
+            PersonRefs.parsePersonaPersonHref("persona://person/$encodedMaxAstral"),
+        )
+        assertNull(PersonRefs.parsePersonaPersonHref("persona://person/${"%F0%9F%98%80".repeat(112)}"))
 
         // Markdown batch extraction skips only the overlong links while keeping valid siblings.
         val md = "[TooLong](persona://person/$longId120) [TooLongScoped](persona://person/lark/$longId120) " +

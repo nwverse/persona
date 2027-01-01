@@ -67,8 +67,10 @@ export function isValidPeopleLookupQuery(q: string): boolean {
   return Boolean(q) && ![...q].slice(128).length && !/[\r\n\0]/.test(q);
 }
 
-/** Explicit persona://person/<source>/<id> or persona://person/<id> URL. */
-const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,384})$/i;
+/** Explicit persona://person/<source>/<id> or persona://person/<id> URL.
+ *  Allows up to 111 * 12 = 1332 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+ *  before enforcing the exact decoded 128-code-point full-query bound. */
+const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,1332})$/i;
 
 /** Generic `<prefix>:<id>` shorthand syntax in inline code. The prefix itself is validated
  *  strictly against the active provider-declared prefixes from `GET /api/v1/people-lookup/state`

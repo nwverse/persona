@@ -107,11 +107,19 @@ describe("person-refs candidate extraction", () => {
     expect(parsePersonaPersonHref(`persona://person/${"😀".repeat(112)}`)).toBeNull();
 
     // Percent-encoded UTF-8 whose decoded full URI fits within 128 runes is accepted; over 128 decoded runes is rejected.
-    const encodedFits = encodeURIComponent("€".repeat(20)); // 180 ASCII chars encoded, 17 + 20 = 37 runes decoded
+    // 50-rune '€' encodes to 450 ASCII chars (> 384) while decoded full URI is 17 + 50 = 67 runes (<= 128).
+    const encodedFits = encodeURIComponent("€".repeat(50));
     expect(parsePersonaPersonHref(`persona://person/${encodedFits}`)).toEqual({
-      query: `persona://person/${"€".repeat(20)}`,
+      query: `persona://person/${"€".repeat(50)}`,
       source: undefined,
     });
+    // Worst-case 111 percent-encoded 4-byte UTF-8 code points (1332 ASCII chars -> 17 + 111 = 128 runes).
+    const encodedMaxAstral = encodeURIComponent("😀".repeat(111));
+    expect(parsePersonaPersonHref(`persona://person/${encodedMaxAstral}`)).toEqual({
+      query: `persona://person/${"😀".repeat(111)}`,
+      source: undefined,
+    });
+    expect(parsePersonaPersonHref(`persona://person/${encodeURIComponent("😀".repeat(112))}`)).toBeNull();
 
     // Markdown batch extraction drops only the overlong link and keeps valid sibling candidates intact.
     const md = [
