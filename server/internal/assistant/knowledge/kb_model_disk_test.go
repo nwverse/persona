@@ -314,18 +314,6 @@ func TestCompressionIndexCallbacksReleaseDiskAndPropagateCancellation(t *testing
 			if got, ok := indexCtx.Deadline(); ok {
 				t.Fatalf("index callback inherited a disk-phase deadline: %v", got)
 			}
-			// A slow mirror must not hold the chat mutation locks used by ingestion.
-			ingested := make(chan error, 1)
-			go func() {
-				_, err := e.Ingest(ctx, ConnectorSource{id: "example", connector: "example"},
-					kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{
-						ID: "second", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "New synthetic update", At: time.Now(),
-					}})
-				ingested <- err
-			}()
-			if err := waitDiskSignal(t, ingested); err != nil {
-				t.Fatal(err)
-			}
 			tool.lock() // Independent nonblocking flock while the callback is still blocked.
 			cancel()
 			waitDiskSignal(t, ended)
@@ -492,4 +480,48 @@ func TestStartupIndexCallbackReleasesDiskAndRechecksNextStep(t *testing.T) {
 	if !c.kb.passed {
 		t.Fatal("startup did not resume after host release")
 	}
+}
+
+func TestCompressionIndexWaitDoesNotBlockIngestion(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	archiveDiskGroup(t, ctx, e)
+	if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(context.Context, prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+		return kbwire.ChatDigest{Summary: "Synthetic summary"}, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan context.Context, 1)
+	// Live ingestion has its own legacy mirror; this test blocks compression's
+	// context-aware mirror while preserving the strict callback test above.
+	e.Index = func(_, _, _ string, _ kb.Tagging, _ string, _ time.Time) {}
+	e.IndexContext = func(indexCtx context.Context, kind, _, _ string, _ kb.Tagging, _ string, _ time.Time) {
+		if kind == kb.KindChat {
+			started <- indexCtx
+			<-indexCtx.Done()
+		}
+	}
+	ended := make(chan struct{})
+	go func() { defer close(ended); c.kbCompressionLane(ctx, e, &kbCompressionScans{}) }()
+	waitDiskSignal(t, started)
+	tool.lock()
+	tool.unlock()
+	ingested := make(chan error, 1)
+	go func() {
+		_, err := e.Ingest(ctx, ConnectorSource{id: "example", connector: "example"},
+			kb.SourceChat{ID: "garden", Name: "Garden", Kind: "group"}, []kb.SourceMessage{{
+				ID: "second", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "New synthetic update", At: time.Now(),
+			}})
+		ingested <- err
+	}()
+	if err := waitDiskSignal(t, ingested); err != nil {
+		t.Fatal(err)
+	}
+	chat, _ := e.Store.Chat(kb.ChatID("example", "garden"))
+	if chat.Pending != 1 {
+		t.Fatalf("live message lost while mirror blocked: %+v", chat)
+	}
+	cancel()
+	waitDiskSignal(t, ended)
 }
