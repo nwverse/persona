@@ -2,6 +2,34 @@ import Foundation
 import Observation
 import PersonaWire
 
+/// Each requested count ID's readiness (U8-UNKNOWN-NOT-ZERO): a ready ID keeps its authoritative count while an
+/// absent optional ID such as `inbox_unread` is reported unavailable (unknown), never folded to 0.
+nonisolated struct CountsAvailability: Equatable, Sendable {
+    /// Ready counts by ID; an ID absent here is unknown, never 0.
+    var available: [CountsID: Int]
+    /// Requested IDs whose count is unknown, in `CountsID.allCases` order.
+    var unavailable: [CountsID]
+}
+
+/// Per-ID counts-view resolution for the Apple surfaces (U8-UNKNOWN-NOT-ZERO): resolves every requested ID on its own
+/// through the shared counts view store so one absent optional ID never withholds the other IDs' ready counts, and an
+/// unknown count is never folded to zero.
+nonisolated enum CountsReadiness {
+    static func resolve(_ ids: [CountsID], store: CountsViewStore,
+                        in scopes: [String: CountsViewStore.Scope]) -> CountsAvailability {
+        let requested = Set(ids)
+        var available: [CountsID: Int] = [:]
+        var unavailable: [CountsID] = []
+        for id in CountsID.allCases where requested.contains(id) {
+            switch store.resolve([id], in: scopes) {
+            case .authoritative(let n): available[id] = n
+            case .unavailable, .legacyHub: unavailable.append(id)
+            }
+        }
+        return CountsAvailability(available: available, unavailable: unavailable)
+    }
+}
+
 /// Owns the counts projection on the same actor as the app's socket and roster callbacks.
 @Observable final class NavigationCounts {
     nonisolated static let cacheName = "navigation-counts"
@@ -28,6 +56,18 @@ import PersonaWire
         fileprivate(set) var value: CountsResolution
         init(_ value: CountsResolution) { self.value = value }
     }
+    /// One per-ID readiness question (U8-UNKNOWN-NOT-ZERO): an absent optional ID such as `inbox_unread` stays
+    /// unknown while the present required counts keep their ready values.
+    private struct AvailabilityQuestion: Hashable {
+        let ids: [CountsID]
+        let scopes: [String: String?]
+        let demo: Bool
+    }
+    @Observable final class AvailabilityAnswer {
+        fileprivate(set) var value: CountsAvailability
+        init(_ value: CountsAvailability) { self.value = value }
+    }
+    @ObservationIgnored private var availabilityAnswers: [AvailabilityQuestion: AvailabilityAnswer] = [:]
     @ObservationIgnored private var pairings: [String: [String]] = [:]
     @ObservationIgnored private var restored = false
     @ObservationIgnored private var reading: Task<CountsViewStore.Snapshot, Never>?
@@ -50,6 +90,7 @@ import PersonaWire
         }) { _, current in current }
         pairings = next
         answers = [:]
+        availabilityAnswers = [:]
         pairingsRevision += 1
         if selected != active { active = selected }
         if previous != store.snapshot { save() }
@@ -129,9 +170,29 @@ import PersonaWire
         return answer.value
     }
 
+    /// Per-ID readiness (U8-UNKNOWN-NOT-ZERO): present required counts stay available while an absent optional ID
+    /// such as `inbox_unread` is reported unavailable, never folded to 0.
+    func resolveAvailability(_ ids: [CountsID], in scopes: [String: CountsViewStore.Scope], demo: Bool) -> CountsAvailability {
+        let unique = CountsID.allCases.filter { ids.contains($0) }
+        let managers = scopes.mapValues { scope -> String? in
+            if case .manager(let id) = scope { return id }
+            return nil
+        }
+        let question = AvailabilityQuestion(ids: unique, scopes: managers, demo: demo)
+        _ = pairingsRevision
+        if let answer = availabilityAnswers[question] { return answer.value }
+        let answer = AvailabilityAnswer(workAvailability(question))
+        availabilityAnswers[question] = answer
+        return answer.value
+    }
+
     private func settle() {
         for (question, answer) in answers {
             let next = work(question)
+            if answer.value != next { answer.value = next }
+        }
+        for (question, answer) in availabilityAnswers {
+            let next = workAvailability(question)
             if answer.value != next { answer.value = next }
         }
     }
@@ -140,12 +201,29 @@ import PersonaWire
         let ids = question.ids
         let scopes = question.scopes.mapValues { $0.map(CountsViewStore.Scope.manager) ?? .allManagers }
         if question.demo, let scope = scopes[""] { return demoStore.resolve(ids, in: [Self.demo: scope]) }
+        guard let paired = pairedScopes(question.scopes) else { return .unavailable }
+        return store.resolve(ids, in: paired)
+    }
+
+    private func workAvailability(_ question: AvailabilityQuestion) -> CountsAvailability {
+        let ids = question.ids
+        let scopes = question.scopes.mapValues { $0.map(CountsViewStore.Scope.manager) ?? .allManagers }
+        if question.demo, let scope = scopes[""] {
+            return CountsReadiness.resolve(ids, store: demoStore, in: [Self.demo: scope])
+        }
+        guard let paired = pairedScopes(question.scopes) else {
+            return CountsAvailability(available: [:], unavailable: ids)
+        }
+        return CountsReadiness.resolve(ids, store: store, in: paired)
+    }
+
+    private func pairedScopes(_ scopes: [String: String?]) -> [String: CountsViewStore.Scope]? {
         var paired: [String: CountsViewStore.Scope] = [:]
         for (group, scope) in scopes {
-            guard let key = active[group] else { return .unavailable }
-            paired[key] = scope
+            guard let key = active[group] else { return nil }
+            paired[key] = scope.map(CountsViewStore.Scope.manager) ?? .allManagers
         }
-        return store.resolve(ids, in: paired)
+        return paired
     }
 
     private func save() {
@@ -219,6 +297,16 @@ extension AppModel {
         navigationCounts.resolve(ids, in: scopes, demo: isDemo)
         #else
         .legacyHub
+        #endif
+    }
+
+    /// Each requested ID's readiness on its own (U8-UNKNOWN-NOT-ZERO): an absent optional ID such as `inbox_unread`
+    /// is reported unavailable while the present required counts stay available, never folded to 0.
+    func resolveNavigationCountsEach(_ ids: [CountsID], in scopes: [String: CountsViewStore.Scope]) -> CountsAvailability {
+        #if os(iOS)
+        navigationCounts.resolveAvailability(ids, in: scopes, demo: isDemo)
+        #else
+        CountsAvailability(available: [:], unavailable: CountsID.allCases.filter { ids.contains($0) })
         #endif
     }
 

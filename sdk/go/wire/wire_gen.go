@@ -10316,10 +10316,12 @@ type KBUpdateParams struct {
 	// Confirmed facts automatic writes cannot replace; an empty string clears them.
 	Pinned *string `json:"pinned,omitempty"`
 	// Whether an importance / relevance given here is kept from automatic tagging (default true).
-	Lock           *bool    `json:"lock,omitempty"`
-	RemovePeople   []string `json:"remove_people,omitempty"`
-	RemoveChats    []string `json:"remove_chats,omitempty"`
-	RemoveAliases  []string `json:"remove_aliases,omitempty"`
+	Lock          *bool    `json:"lock,omitempty"`
+	RemovePeople  []string `json:"remove_people,omitempty"`
+	RemoveChats   []string `json:"remove_chats,omitempty"`
+	RemoveAliases []string `json:"remove_aliases,omitempty"`
+	// A project's code directories to take off, as in dirs.
+	RemoveDirs     []string `json:"remove_dirs,omitempty"`
 	RemoveProjects []string `json:"remove_projects,omitempty"`
 	Name           string   `json:"name,omitempty"`
 	// A project's: short or long.
@@ -14235,6 +14237,12 @@ type MemoryEntriesResult struct {
 	// section is limited to 4096 bytes, including when this field is omitted or zero. Entries past it are left out, the
 	// most important kept.
 	StandingBytes int `json:"standing_bytes,omitempty"`
+	// Optional ordering promise for this page: true means every standing entry on this page precedes every non-standing
+	// entry and all earlier pages contained only standing entries. The manager may then stop following cursors at the
+	// first non-standing row, or at the end of the entries, because later pages cannot add a standing row. Omitted or
+	// false gives no such promise and the manager keeps the normal full pagination. Older hubs ignore this unknown
+	// field.
+	StandingFirst bool `json:"standing_first,omitempty"`
 }
 
 // MemoryEntry: one entry as the program keeps it. Only an active entry is carried; the others may be answered (so a

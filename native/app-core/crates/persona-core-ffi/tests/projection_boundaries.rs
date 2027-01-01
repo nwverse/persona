@@ -318,6 +318,33 @@ fn c_abi_empty_labels_false_comparisons_and_plain_files_are_successful_json() {
     assert!(call(files, br#"{"name":"one","name":"two"}"#).is_none());
 }
 
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[test]
+fn c_abi_tool_names_returns_owned_json_even_for_an_absent_label_or_empty_subject() {
+    use persona_core::persona_core_project_tool_names as names;
+    use serde_json::json;
+
+    for (request, expected) in [
+        (json!({"check":"mcp_label","input":"Read"}), Value::Null),
+        (json!({"check":"subject","input":null}), json!("")),
+        (json!({"check":"arguments","input":{}}), json!([])),
+    ] {
+        assert_eq!(project(names, &request), expected);
+    }
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"{}",
+        br#"{"check":"tool_subject","input":{}}"#,
+    ] {
+        assert!(call(names, bad).is_none());
+    }
+    let empty = unsafe { names(std::ptr::null(), 0) };
+    assert!(empty.data.is_null());
+    assert_eq!((empty.length, empty.capacity), (0, 0));
+    unsafe { persona_core_bytes_free(empty) };
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

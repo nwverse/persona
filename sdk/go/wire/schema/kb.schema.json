@@ -751,6 +751,7 @@
         "remove_people": {"type": "array", "items": {"type": "string"}},
         "remove_chats": {"type": "array", "items": {"type": "string"}},
         "remove_aliases": {"type": "array", "items": {"type": "string"}},
+        "remove_dirs": {"type": "array", "items": {"type": "string"}, "description": "A project's code directories to take off, as in dirs."},
         "remove_projects": {"type": "array", "items": {"type": "string"}},
         "name": {"type": "string"},
         "project_kind": {"type": "string", "description": "A project's: short or long."},

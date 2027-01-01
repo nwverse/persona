@@ -11,7 +11,7 @@ import (
 func (p *Process) writesHeldLocked() bool { return slices.ContainsFunc(p.written, p.holdsLocked) }
 
 // readThread asks the app-server for the thread without its turns or history.
-func (c *CodexConn) readThread(ctx context.Context, threadID string) (W122InterruptThreadRead, error) {
+func (c *CodexConn) readThread(ctx context.Context, threadID string) (InterruptThreadRead, error) {
 	var native struct {
 		Thread struct {
 			ID     string
@@ -25,7 +25,7 @@ func (c *CodexConn) readThread(ctx context.Context, threadID string) (W122Interr
 		IncludeTurns bool   `json:"includeTurns"`
 		ThreadID     string `json:"threadId"`
 	}{IncludeTurns: false, ThreadID: threadID}, &native)
-	return NewW122InterruptThreadRead(native.Thread.ID, native.Thread.Status.Type,
+	return NewInterruptThreadRead(native.Thread.ID, native.Thread.Status.Type,
 		codexdaemon.SessionStatus(native.Thread.Status.Type, native.Thread.Status.ActiveFlags)), err
 }
 
