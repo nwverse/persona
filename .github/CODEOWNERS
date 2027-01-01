@@ -68,6 +68,7 @@
 /server/internal/lark/
 /server/internal/protectedapps/
 /server/internal/recordinghost/
+/server/internal/assistant/conversation/frontlane/
 /server/internal/knowledgeuihost/historyadapt/
 /server/internal/modules/captures/
 /server/internal/modules/computer-use/
