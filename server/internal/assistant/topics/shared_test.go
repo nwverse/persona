@@ -45,4 +45,18 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			t.Fatal("isGuest returned true with nil guest collaborator")
 		}
 	}
+
+	// A logicalhistory.Component built without WithDeviceServices (as TP1/TP2 fixtures do) must not panic on physical
+	// alias, machine-equivalence, or conversation-link lookups.
+	f := newTP1Host(t).withMachine()
+	c := newComponentTP1(f)
+	if got := c.physicalAliases("server"); len(got) != 1 || got[0] != "server" {
+		t.Fatalf("physicalAliases(server) = %v, want [server]", got)
+	}
+	if !c.physicalSameMachine("server", "server") || c.physicalSameMachine("server", "other") {
+		t.Fatal("physicalSameMachine mismatch without device services")
+	}
+	if got := c.conversationLink("side-chat", "server"); got == "" {
+		t.Fatal("conversationLink returned empty string without device services")
+	}
 }
