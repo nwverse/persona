@@ -425,13 +425,15 @@ func (s *Service) handleMergedDeliveryPR(ctx context.Context, todoID, prURL stri
 			}
 			return confirmed, fallback, err
 		},
-		func(i int) error {
+		func(i int, turnKey string) (bool, error) {
 			c := agents[i]
-			err := inboxcontext.NotifyMergedPRRework(ctx, c, DeviceSessionSend, t.Title, t.ID, prURL, namedClientID("pr_merged_stop\n"+t.ID+"\n"+taskapp.NormalizePRURL(prURL)+"\n"+c.SessionID), s.call)
-			if err == nil {
+			sent, err := inboxcontext.NotifyMergedPRRework(ctx, c, DeviceSessionSend, t.Title, t.ID, prURL, namedClientID("pr_merged_stop\n"+t.ID+"\n"+taskapp.NormalizePRURL(prURL)+"\n"+c.SessionID), s.call, func() bool {
+				return stillSameTurn(i, turnKey)
+			})
+			if sent && err == nil {
 				noteFeed(map[string]any{"text": notice, "from": routedFromAssistant, "machine_id": c.MachineID, "session_id": c.SessionID})
 			}
-			return err
+			return sent, err
 		},
 		func(stoppedKeys map[int]string) {
 			for i, wantKey := range stoppedKeys {

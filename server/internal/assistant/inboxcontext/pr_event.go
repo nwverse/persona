@@ -343,7 +343,7 @@ func InterruptReworkWorker(ctx context.Context, c proto.Session, method, notice 
 // Only sessions that can interrupt/steer try steer=true (falling back to ordinary send on steer_interrupt_failed
 // or steer_timeout); non-interruptible runtimes without advertised steer use ordinary send directly so delivery
 // is never rejected with steer_interrupt_failed.
-func NotifyMergedPRRework(ctx context.Context, c proto.Session, method, title, todoID, prURL, clientID string, call func(context.Context, string, string, any, any) error) error {
+func NotifyMergedPRRework(ctx context.Context, c proto.Session, method, title, todoID, prURL, clientID string, call func(context.Context, string, string, any, any) error, sameTurn func() bool) (bool, error) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	params := map[string]any{"session_id": c.SessionID, "text": PRMergedStopReworkPrompt(title, todoID, prURL), "client_msg_id": clientID}
@@ -354,10 +354,14 @@ func NotifyMergedPRRework(ctx context.Context, c proto.Session, method, title, t
 	err := call(sctx, c.MachineID, method, params, nil)
 	var re *rpc.Error
 	if trySteer && errors.As(err, &re) && (re.Code == "steer_interrupt_failed" || re.Code == "steer_timeout") {
+		if sameTurn == nil || !sameTurn() {
+			return false, nil
+		}
 		delete(params, "steer")
-		return call(sctx, c.MachineID, method, params, nil)
+		err = call(sctx, c.MachineID, method, params, nil)
+		return err == nil, err
 	}
-	return err
+	return err == nil, err
 }
 
 // StopMergedPRRework stops or notifies active workers running an automated pre-merge PR-event rework turn
@@ -372,7 +376,7 @@ func StopMergedPRRework(
 	stillSameRound func(i int, wantKey string) bool,
 	cancelPending func(i int),
 	interrupt func(i int) (confirmedStopped, tryFallback bool, err error),
-	notify func(i int) error,
+	notify func(i int, turnKey string) (bool, error),
 	clearResumed func(stoppedKeys map[int]string),
 ) error {
 	stoppedRework, stopFailed, otherWorking := false, false, false
@@ -427,7 +431,7 @@ func StopMergedPRRework(
 			otherWorking = true
 			continue
 		}
-		if nerr := notify(i); nerr != nil {
+		if _, nerr := notify(i, turnKey); nerr != nil {
 			actionErr = errors.Join(actionErr, nerr)
 		}
 	}
