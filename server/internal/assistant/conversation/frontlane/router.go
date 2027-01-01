@@ -78,7 +78,7 @@ func Route(ctx context.Context, m modapi.OwnerMessage) modapi.OwnerMessageRoute 
 // named is the lead the owner addressed by name, as in "Website: move the button": the one lead whose whole name comes
 // before the first colon. "" when none or several are called that.
 func named(text string, leads []modapi.OwnerMessageLead) (id wireids.ConversationID) {
-	at := strings.IndexAny(text, ":：\n")
+	at := strings.IndexAny(text, ":：\n") // i18n-ignore: both colons an owner types
 	if at <= 0 || text[at] == '\n' {
 		return ""
 	}
