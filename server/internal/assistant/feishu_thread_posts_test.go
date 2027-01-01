@@ -126,7 +126,7 @@ func TestThreadPostsNotWhatTheTopicSaid(t *testing.T) {
 	for i, src := range []string{db.DecisionManual, db.DecisionCard, db.DecisionAgent, db.DecisionOutcome} {
 		id := e.bound("源"+src, fmt.Sprintf("omt_src%d", i))
 		row := db.TodoDecisionRow{ID: "dec_" + src, TodoID: id, Question: "问", Choice: "答" + src, Source: src, CreatedAt: decisionNow()}
-		if ok, err := e.s.insertDecision(context.Background(), store, row); err != nil || !ok {
+		if _, ok, err := e.s.insertDecision(context.Background(), store, row); err != nil || !ok {
 			t.Fatalf("%s: %v %v", src, ok, err)
 		}
 		e.clk.advance(threadPostEvery)
@@ -433,7 +433,7 @@ func TestThreadPostsNotWhatWasSaidInThePrivateChat(t *testing.T) {
 		{ID: "dec_hand", TodoID: id, Question: "颜色", Choice: "用蓝色", Source: db.DecisionManual, CreatedAt: decisionNow()},
 	}
 	for _, r := range rows {
-		if ok, err := e.s.insertDecision(context.Background(), store, r); err != nil || !ok {
+		if _, ok, err := e.s.insertDecision(context.Background(), store, r); err != nil || !ok {
 			t.Fatalf("%s: %v %v", r.ID, ok, err)
 		}
 	}

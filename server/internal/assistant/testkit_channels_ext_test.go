@@ -1147,7 +1147,7 @@ func (e *askEnv) outcome(todoID, text string) {
 	}
 	row := db.TodoDecisionRow{ID: "dec_o_" + todoID, TodoID: todoID, Question: "结果", Choice: text, Source: db.DecisionOutcome,
 		SourceMessage: "outcome:" + todoID + ":x#o", CreatedAt: decisionNow()}
-	if _, err := e.s.insertDecision(context.Background(), e.database, row); err != nil {
+	if _, _, err := e.s.insertDecision(context.Background(), e.database, row); err != nil {
 		e.t.Fatal(err)
 	}
 }

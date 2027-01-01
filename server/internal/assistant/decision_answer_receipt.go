@@ -155,7 +155,7 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 			}
 			if first {
 				s.ownerDecided(id, r.ID, a.WhyOwner)
-				s.decisionsChanged(ctx, id, at)
+				s.decisionsChanged(ctx, id, r.CreatedAt)
 			}
 			return nil
 		},

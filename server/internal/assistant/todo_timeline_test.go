@@ -549,7 +549,7 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 				e.sessions("server", listed...)
 				id := c.setup(t, e, database)
 				if database != nil { // the owner's answer to a health run's card: a decision of its to-do
-					if _, err := e.s.insertDecision(context.Background(), e.s.todoDB(), db.TodoDecisionRow{ID: "dec_" + randomHex(8),
+					if _, _, err := e.s.insertDecision(context.Background(), e.s.todoDB(), db.TodoDecisionRow{ID: "dec_" + randomHex(8),
 						TodoID: id, Question: "Take the new dose at night?", Choice: "At night", Source: db.DecisionCard,
 						SourceMachine: "server", SourceSession: "h1", SourceMessage: "ix_dose", CreatedAt: decisionNow()}); err != nil {
 						t.Fatal(err)

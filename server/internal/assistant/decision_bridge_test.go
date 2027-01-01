@@ -502,11 +502,11 @@ func TestDecisionBridgeInsertedDecisions(t *testing.T) {
 				for _, source := range []string{db.DecisionManual, db.DecisionAgent, db.DecisionCard, db.DecisionOutcome} {
 					row := db.TodoDecisionRow{ID: "dec_insert_" + source, TodoID: "td_direct", Question: "Proceed?",
 						Choice: "Proceed", Source: source, CreatedAt: now}
-					if inserted, err := e.s.insertDecision(ctx, st, row); err != nil || !inserted {
+					if _, inserted, err := e.s.insertDecision(ctx, st, row); err != nil || !inserted {
 						t.Fatalf("insert %s: inserted=%v err=%v", source, inserted, err)
 					}
 					wantRows[row.ID] = row
-					if inserted, err := e.s.insertDecision(ctx, st, row); err != nil || inserted {
+					if _, inserted, err := e.s.insertDecision(ctx, st, row); err != nil || inserted {
 						t.Fatalf("repeat %s: inserted=%v err=%v", source, inserted, err)
 					}
 					row.ID = "dec_receipt_" + source
@@ -516,7 +516,7 @@ func TestDecisionBridgeInsertedDecisions(t *testing.T) {
 					e.s.decisionInserted(ctx, row)
 					wantRows[row.ID] = row
 				}
-				if inserted, err := e.s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_failed", TodoID: "missing"}); inserted || !errors.Is(err, db.ErrTodoNotFound) {
+				if _, inserted, err := e.s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_failed", TodoID: "missing"}); inserted || !errors.Is(err, db.ErrTodoNotFound) {
 					t.Fatalf("failed insert: inserted=%v err=%v", inserted, err)
 				}
 				synctest.Wait()

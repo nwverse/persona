@@ -380,7 +380,7 @@ func TestInvestigationFindingsFreshReportAndOwnerDrop(t *testing.T) {
 	}
 	writeDrop := func(id, source string) {
 		t.Helper()
-		if _, err := s.insertDecision(ctx, d, db.TodoDecisionRow{
+		if _, _, err := s.insertDecision(ctx, d, db.TodoDecisionRow{
 			ID: id, TodoID: todo.ID, Question: "Drop investigation finding logs?", Choice: "Drop",
 			Reason: "This sample is no longer used.", Source: source, SourceMachine: "box", SourceSession: "conv1", CreatedAt: decisionNow(),
 		}); err != nil {

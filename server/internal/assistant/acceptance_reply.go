@@ -330,10 +330,10 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	} else {
 		if st := s.todoDB(); st != nil {
 			row.ID, row.CreatedAt = "dec_"+randomHex(8), decisionNow()
-			if ok, err := s.insertDecision(ctx, st, row); err != nil {
+			if saved, ok, err := s.insertDecision(ctx, st, row); err != nil {
 				s.logf("task %s: acceptance decision: %v", id, err)
 			} else if ok {
-				s.decisionsChanged(ctx, id, row.CreatedAt)
+				s.decisionsChanged(ctx, id, saved.CreatedAt)
 			}
 		}
 		var err error

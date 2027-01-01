@@ -249,24 +249,24 @@ func (s *draftFeedMemStore) UnsentFeedByRefs(_ context.Context, kind string, ref
 	return out, nil
 }
 
-func (s *draftFeedMemStore) ApplyFeedDecision(_ context.Context, before db.FeedRow, body json.RawMessage, decision db.TodoDecisionRow, _ time.Time) (bool, error) {
+func (s *draftFeedMemStore) ApplyFeedDecision(_ context.Context, before db.FeedRow, body json.RawMessage, decision db.TodoDecisionRow, _ time.Time) (db.TodoDecisionRow, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if decision.SupersedesID != "" {
 		for _, r := range s.feed {
 			if r.Conversation == before.Conversation && r.Kind == "message" && r.Ref == before.Ref &&
 				(r.At.After(before.At) || r.At.Equal(before.At) && r.ID > before.ID) {
-				return false, nil
+				return decision, false, nil
 			}
 		}
 	}
 	for i := range s.feed {
 		if s.feed[i].ID == before.ID && bytes.Equal(s.feed[i].Body, before.Body) {
 			s.feed[i].Body = slices.Clone(body)
-			return true, nil
+			return decision, true, nil
 		}
 	}
-	return false, nil
+	return decision, false, nil
 }
 
 func (s *draftFeedMemStore) PutInboxItem(_ context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error {

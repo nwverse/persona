@@ -175,13 +175,16 @@ func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 			}, base)
 
 			keep := TodoDecisionRow{ID: "dec_keep", TodoID: childID, Question: "Keep?", Choice: "Keep", Source: source, CreatedAt: base.Add(time.Second)}
+			var recorded TodoDecisionRow
 			keepDone := make(chan error, 1)
 			intent, inserted, err := d.IssueOwnerCancelIntent(ctx, childID, nil, func(cur TodoRow, decisions []TodoDecisionRow, _ []TodoSupervisionRow) (TodoDecisionRow, bool, error) {
 				if len(decisions) != 0 {
 					return TodoDecisionRow{}, false, ErrTodoStateConflict
 				}
 				go func() {
-					ok, err := d.InsertTodoDecision(ctx, keep)
+					var ok bool
+					var err error
+					recorded, ok, err = SaveTodoDecision(ctx, d, keep)
 					if err == nil && !ok {
 						err = errors.New("keep was not inserted")
 					}
@@ -205,6 +208,9 @@ func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 			}
 			if len(rows) != 2 || rows[0].ID != intent.ID || rows[1].ID != keep.ID || !rows[1].CreatedAt.After(rows[0].CreatedAt) {
 				t.Fatalf("the later commit does not sort last: %+v", rows)
+			}
+			if !recorded.CreatedAt.Equal(rows[1].CreatedAt) {
+				t.Fatalf("returned created_at=%v, stored %v", recorded.CreatedAt, rows[1].CreatedAt)
 			}
 			after, err := d.GetTodo(ctx, childID)
 			if err != nil {
@@ -236,6 +242,57 @@ func TestOwnerDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
 			t.Fatalf("agent note moved: rows=%+v err=%v", rows, err)
 		}
 	})
+}
+
+func TestAfterCancelIntentBoundaries(t *testing.T) {
+	intent := time.Date(2026, 12, 30, 1, 2, 3, 456000, time.UTC)
+	past := intent.Add(time.Microsecond)
+	for _, tc := range []struct {
+		name     string
+		at       time.Time
+		intentAt *time.Time
+		want     time.Time
+	}{
+		{"no intent", intent.Add(-time.Hour), nil, intent.Add(-time.Hour)},
+		{"before", intent.Add(-time.Second), &intent, past},
+		{"same time", intent, &intent, past},
+		{"later only below a microsecond", intent.Add(999), &intent, past},
+		{"one microsecond later", past, &intent, past},
+		{"later in another zone", past.In(time.FixedZone("", 3600)), &intent, past},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := afterCancelIntent(tc.at, tc.intentAt); !got.Equal(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A decision that waited behind both an intent and a later edit sorts after the intent without taking the to-do's
+// updated_at back before the edit.
+func TestOwnerDecisionNeverMovesUpdatedAtBack(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "todo_updated_monotonic"
+	if err := d.CreateTodo(ctx, TodoRow{ID: id, Title: "Decision order", CreatedAt: base, UpdatedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+	intentAt, editAt := base.Add(2*time.Second), base.Add(3*time.Second)
+	if ok, err := d.InsertTodoDecision(ctx, TodoDecisionRow{ID: "dec_intent", TodoID: id, Question: "owner_cancel_intent", Choice: "cancel_follow_up",
+		Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64), CreatedAt: intentAt}); err != nil || !ok {
+		t.Fatalf("intent: %v %v", ok, err)
+	}
+	title := "Edited"
+	if _, err := d.EditTodo(ctx, id, TodoEdit{Title: &title}, editAt); err != nil {
+		t.Fatal(err)
+	}
+	saved, ok, err := SaveTodoDecision(ctx, d, TodoDecisionRow{ID: "dec_keep", TodoID: id, Question: "Keep?", Choice: "Keep", Source: DecisionManual, CreatedAt: base.Add(time.Second)})
+	if err != nil || !ok || !saved.CreatedAt.Equal(intentAt.Add(time.Microsecond)) {
+		t.Fatalf("keep: %+v %v %v", saved, ok, err)
+	}
+	if got, err := d.GetTodo(ctx, id); err != nil || !got.UpdatedAt.Equal(editAt) {
+		t.Fatalf("updated_at=%v err=%v, want the edit's %v", got.UpdatedAt, err, editAt)
+	}
 }
 
 func TestRecoverTodoCancellationClockRollbackCompletedStatesAndLockOrder(t *testing.T) {

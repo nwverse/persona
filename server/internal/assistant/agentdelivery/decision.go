@@ -290,36 +290,57 @@ func CommitAnswer(ctx context.Context, store interface {
 		return atomic.CommitTodoDecisionAnswer(ctx, row, answer)
 	}
 	if store != nil {
-		if first, err := store.InsertTodoDecision(ctx, row); err != nil || !first {
+		saved, first, err := SaveDecision(ctx, store, row)
+		if err != nil || !first {
 			return row, false, cmp.Or(err, unavailable)
 		}
+		row = saved
 	}
 	return row, true, fallback()
 }
 
+// DecisionSaver is a store that can record a decision later than its CreatedAt, as Postgres does for an owner decision
+// that waited for a cancel intent, and returns the row as recorded.
+type DecisionSaver interface {
+	SaveTodoDecision(context.Context, db.TodoDecisionRow) (db.TodoDecisionRow, bool, error)
+}
+
+// SaveDecision inserts row and returns it as the store recorded it, for every caller that tells others about it.
+// A store that is no DecisionSaver keeps row as it is.
+func SaveDecision(ctx context.Context, store interface {
+	InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
+}, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+	if s, ok := store.(DecisionSaver); ok {
+		return s.SaveTodoDecision(ctx, row)
+	}
+	first, err := store.InsertTodoDecision(ctx, row)
+	return row, first, err
+}
+
 // RecordObservation retries only the original ledger insert. A conflict can be
 // the result of the first insert succeeding before the receipt write failed.
+// It returns the row as recorded when this call wrote it.
 func RecordObservation(ctx context.Context, store interface {
 	InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
 	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
-}, row db.TodoDecisionRow) (bool, error) {
+}, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
 	if store == nil {
-		return false, nil
+		return row, false, nil
 	}
-	first, err := store.InsertTodoDecision(ctx, row)
+	saved, first, err := SaveDecision(ctx, store, row)
 	if first || err != nil {
-		return first, err
+		return saved, first, err
 	}
 	rows, err := store.ListTodoDecisions(ctx, row.TodoID, true)
 	if err != nil {
-		return false, err
+		return row, false, err
 	}
 	for _, prior := range rows {
 		if prior.ID == row.ID && prior.AskID == row.AskID && prior.Choice == row.Choice && prior.SupersededBy == "" {
-			return false, nil
+			return row, false, nil
 		}
 	}
-	return false, db.ErrDecisionRecorded
+	return row, false, db.ErrDecisionRecorded
 }
 
 func (r *decisionAnswerReceipt) Unsettled() bool {

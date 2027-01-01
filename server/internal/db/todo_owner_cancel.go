@@ -233,14 +233,14 @@ func (d *DB) IssueOwnerCancelIntent(
 			return ErrTodoStateConflict
 		}
 		decision.CreatedAt = MonotonicTodoRecoveryTimestamp(decision.CreatedAt, *cur, decisions, TodoDecisionRow{})
-		written, err := InsertTodoDecisionTx(ctx, tx, decision)
+		recorded, written, err := InsertTodoDecisionTx(ctx, tx, decision)
 		if err != nil {
 			return err
 		}
 		if !written {
 			return ErrTodoStateConflict
 		}
-		saved = decision
+		saved = recorded
 		inserted = true
 		return nil
 	})

@@ -117,7 +117,8 @@ func (h recordsHost) SaveTaskDecision(ctx context.Context, row db.TodoDecisionRo
 	if st == nil {
 		return false, errNoDecisionStore
 	}
-	return h.s.saveTodoDecision(ctx, st, row)
+	_, inserted, err := h.s.saveTodoDecision(ctx, st, row)
+	return inserted, err
 }
 
 func (h recordsHost) PutTaskExternalRun(ctx context.Context, id string, run assistantwire.TodoExternalRun, mode string) (assistantwire.TaskWritten, bool, error) {

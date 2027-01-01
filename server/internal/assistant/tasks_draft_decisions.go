@@ -145,7 +145,7 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 		}
 		body["dismissal_updated_at"], _ = json.Marshal(at)
 		raw, _ := json.Marshal(body)
-		changed, err := s.applyDraftDecision(ctx, *card, raw, decision, at)
+		recorded, changed, err := s.applyDraftDecision(ctx, *card, raw, decision, at)
 		if err != nil {
 			return assistantwire.FeedItem{}, err
 		}
@@ -154,7 +154,7 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 		}
 		card.Body = raw
 		s.broadcastFeedItem(ctx, card.Conversation, *card)
-		s.decisionsChanged(ctx, b.TodoID, at)
+		s.decisionsChanged(ctx, b.TodoID, recorded.CreatedAt)
 		return *card, nil
 	}
 	if latest, err := s.feedItem(ctx, id); err == nil && latest != nil && latest.Kind == feedMessage {
@@ -166,19 +166,19 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 // feedDecisionStore is optional for older test stores; a configured store lacking
 // atomic audit support fails closed rather than acknowledging an unrecorded choice.
 type feedDecisionStore interface {
-	ApplyFeedDecision(context.Context, db.FeedRow, json.RawMessage, db.TodoDecisionRow, time.Time) (bool, error)
+	ApplyFeedDecision(context.Context, db.FeedRow, json.RawMessage, db.TodoDecisionRow, time.Time) (db.TodoDecisionRow, bool, error)
 }
 
-func (s *Service) applyDraftDecision(ctx context.Context, before assistantwire.FeedItem, body json.RawMessage, decision db.TodoDecisionRow, at time.Time) (bool, error) {
+func (s *Service) applyDraftDecision(ctx context.Context, before assistantwire.FeedItem, body json.RawMessage, decision db.TodoDecisionRow, at time.Time) (db.TodoDecisionRow, bool, error) {
 	if st := s.store(); st != nil {
 		ds, ok := st.(feedDecisionStore)
 		if !ok {
-			return false, errNoDecisionStore
+			return decision, false, errNoDecisionStore
 		}
 		return ds.ApplyFeedDecision(ctx, db.FeedRow{ID: before.ID, Conversation: before.Conversation, At: before.At,
 			Kind: before.Kind, Ref: before.Ref, Body: before.Body}, body, decision, at)
 	}
 	// Store-less unit tests use the same compare-and-replace rule. Only Undo
 	// requires the latest card; dismissing an older card cannot change a new one.
-	return s.tasks.memory.DecideDraft(before, body, decision.SupersedesID != ""), nil
+	return decision, s.tasks.memory.DecideDraft(before, body, decision.SupersedesID != ""), nil
 }

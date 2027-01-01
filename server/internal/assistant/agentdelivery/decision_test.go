@@ -1,6 +1,7 @@
 package agentdelivery
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -50,6 +51,59 @@ func TestInitialBindMatches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.cur.InitialBindMatches(tc.next); got != tc.want {
 				t.Fatalf("InitialBindMatches() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// plainDecisionStore keeps a decision as it is. lateDecisionStore records it an hour later, as Postgres can.
+type plainDecisionStore struct{ rows []db.TodoDecisionRow }
+
+func (s *plainDecisionStore) InsertTodoDecision(_ context.Context, r db.TodoDecisionRow) (bool, error) {
+	s.rows = append(s.rows, r)
+	return true, nil
+}
+
+func (s *plainDecisionStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
+	return s.rows, nil
+}
+
+type lateDecisionStore struct{ plainDecisionStore }
+
+func (s *lateDecisionStore) SaveTodoDecision(ctx context.Context, r db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+	r.CreatedAt = r.CreatedAt.Add(time.Hour)
+	ok, err := s.InsertTodoDecision(ctx, r)
+	return r, ok, err
+}
+
+func TestAnswersPassOnTheRecordedDecision(t *testing.T) {
+	type decisionStore interface {
+		InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
+		ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
+	}
+	at := time.Date(2026, 12, 30, 1, 2, 3, 0, time.UTC)
+	row := db.TodoDecisionRow{ID: "dec_1", AskID: "todo:decision@1", TodoID: "todo", Choice: "A", CreatedAt: at}
+	for _, tc := range []struct {
+		name string
+		st   func() decisionStore
+		want time.Time
+	}{
+		{"recorded as it is", func() decisionStore { return &plainDecisionStore{} }, at},
+		{"recorded later", func() decisionStore { return &lateDecisionStore{} }, at.Add(time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, first, err := CommitAnswer(t.Context(), tc.st(), row, nil, func() error { return nil }, nil)
+			if err != nil || !first || !got.CreatedAt.Equal(tc.want) {
+				t.Fatalf("committed answer: %+v %v %v, want created_at %v", got, first, err, tc.want)
+			}
+			var told db.TodoDecisionRow
+			if _, err := FinishObserved(t.Context(), tc.st(), DecisionAnswerReceipt{Observed: &row, Choice: "A"}, "", "", "", nil,
+				func(r db.TodoDecisionRow) { told = r },
+				func(string, error) (bool, string, error) { return false, "", nil },
+				func() error { return nil },
+				func(string, string, *DecisionAnswerReceipt) error { return nil },
+				func() bool { return true }); err != nil || !told.CreatedAt.Equal(tc.want) {
+				t.Fatalf("observed answer: %+v %v, want created_at %v", told, err, tc.want)
 			}
 		})
 	}

@@ -165,17 +165,28 @@ func (d *DB) TodoDecisionsSince(ctx context.Context, since time.Time) ([]TodoDec
 // is not an earlier decision of the same todo. A card's answer already written (same todo, interaction and question)
 // is not written again: inserted is false then.
 func (d *DB) InsertTodoDecision(ctx context.Context, r TodoDecisionRow) (bool, error) {
+	_, inserted, err := SaveTodoDecision(ctx, d, r)
+	return inserted, err
+}
+
+// SaveTodoDecision is InsertTodoDecision for callers that tell others about the decision: it also returns the row as
+// recorded, whose CreatedAt can be later than r's (InsertTodoDecisionTx).
+func SaveTodoDecision(ctx context.Context, d *DB, r TodoDecisionRow) (TodoDecisionRow, bool, error) {
+	saved := r
 	var inserted bool
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		var err error
-		inserted, err = InsertTodoDecisionTx(ctx, tx, r)
+		saved, inserted, err = InsertTodoDecisionTx(ctx, tx, r)
 		return err
 	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
-		return false, ErrTodoNotFound
+		err = ErrTodoNotFound
 	}
-	return inserted && err == nil, err
+	if err != nil {
+		return r, false, err
+	}
+	return saved, inserted, nil
 }
 
 type commitDecisionAnswerPayload struct {
@@ -240,7 +251,7 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 	var inserted bool
 	err = d.TransactionContext(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
-		inserted, err = InsertTodoDecisionTx(ctx, tx, row)
+		saved, inserted, err = InsertTodoDecisionTx(ctx, tx, row)
 		if err != nil {
 			return err
 		}
@@ -296,33 +307,44 @@ func (d *DB) CommitTodoDecisionAnswer(ctx context.Context, row TodoDecisionRow, 
 	return saved, inserted && err == nil, err
 }
 
-// InsertTodoDecisionTx writes a decision as part of the caller's transaction.
-func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bool, error) {
+// InsertTodoDecisionTx writes a decision as part of the caller's transaction. It returns the row as recorded: its
+// CreatedAt is later than r's when r is an owner decision that waited for a cancel intent (afterCancelIntentTx).
+func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (TodoDecisionRow, bool, error) {
 	if r.Source == DecisionReported {
-		return false, errors.New("a report is written by ReportConcern")
+		return r, false, errors.New("a report is written by ReportConcern")
 	}
 	var one int
 	err := tx.QueryRow(ctx, `SELECT 1 FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, r.TodoID).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, ErrTodoNotFound
+		return r, false, ErrTodoNotFound
 	}
 	if err != nil {
-		return false, err
+		return r, false, err
 	}
-	if r.CreatedAt, err = afterCancelIntentTx(ctx, tx, r); err != nil {
-		return false, err
+	recorded := r
+	if recorded.CreatedAt, err = afterCancelIntentTx(ctx, tx, r); err != nil {
+		return r, false, err
 	}
 	if r.SupersedesID != "" {
-		if err := checkSupersede(ctx, tx, r.TodoID, r.SupersedesID, r.ID, r.CreatedAt); err != nil {
-			return false, err
+		if err := checkSupersede(ctx, tx, r.TodoID, r.SupersedesID, r.ID, recorded.CreatedAt); err != nil {
+			return r, false, err
 		}
 	}
-	inserted, err := insertDecisionRow(ctx, tx, r, true)
+	inserted, err := insertDecisionRow(ctx, tx, recorded, true)
 	if err != nil || !inserted {
-		return false, err
+		return r, false, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, r.TodoID, r.CreatedAt)
-	return err == nil, err
+	if err := advanceTodoUpdatedAt(ctx, tx, r.TodoID, recorded.CreatedAt); err != nil {
+		return r, false, err
+	}
+	return recorded, true, nil
+}
+
+// advanceTodoUpdatedAt moves a to-do's updated_at to at, never back: a decision that waited for the to-do lock can be
+// older than the edit it waited for.
+func advanceTodoUpdatedAt(ctx context.Context, tx pgx.Tx, todoID string, at time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = GREATEST(updated_at, $2) WHERE id = $1`, todoID, at)
+	return err
 }
 
 // afterCancelIntentTx returns when r is recorded. Writers read their clock before they wait for the to-do lock, so an
@@ -338,10 +360,15 @@ func afterCancelIntentTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (tim
 		r.TodoID, DecisionManual, OwnerCancelIntentPrefix).Scan(&intentAt); err != nil {
 		return time.Time{}, err
 	}
-	if intentAt == nil || r.CreatedAt.Truncate(time.Microsecond).After(*intentAt) {
-		return r.CreatedAt, nil
+	return afterCancelIntent(r.CreatedAt, intentAt), nil
+}
+
+// afterCancelIntent is at when it sorts after the intent (nil: none) at Postgres' microseconds, else just past it.
+func afterCancelIntent(at time.Time, intentAt *time.Time) time.Time {
+	if intentAt == nil || at.Truncate(time.Microsecond).After(*intentAt) {
+		return at
 	}
-	return intentAt.UTC().Add(time.Microsecond), nil
+	return intentAt.UTC().Add(time.Microsecond)
 }
 
 // All writers lock the to-do first. Take the card lock in a separate statement so

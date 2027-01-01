@@ -494,7 +494,7 @@ func (h larkHost) TopicDecision(ctx context.Context, todoID, question, text, mes
 		return assistantwire.DecisionNotNoted
 	}
 	at := decisionNow()
-	inserted, err := h.s.insertDecision(ctx, store, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
+	saved, inserted, err := h.s.insertDecision(ctx, store, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
 		Question: question, Choice: decisionText(text), Source: db.DecisionThread, SourceMessage: "feishu-" + messageID, CreatedAt: at})
 	switch {
 	case errors.Is(err, db.ErrTodoNotFound): // deleted since it was looked up
@@ -505,7 +505,7 @@ func (h larkHost) TopicDecision(ctx context.Context, todoID, question, text, mes
 	case !inserted:
 		return assistantwire.DecisionSeen
 	}
-	h.s.decisionsChanged(ctx, todoID, at)
+	h.s.decisionsChanged(ctx, todoID, saved.CreatedAt)
 	return assistantwire.DecisionNoted
 }
 

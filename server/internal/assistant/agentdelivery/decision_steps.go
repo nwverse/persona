@@ -343,10 +343,10 @@ func FinishObserved[T any](
 ) (T, error) {
 	var zero T
 	row := *r.Observed
-	if first, err := RecordObservation(ctx, store, row); err != nil {
+	if saved, first, err := RecordObservation(ctx, store, row); err != nil {
 		return zero, err
 	} else if first {
-		onInserted(row)
+		onInserted(saved)
 	}
 	result := succeeded()
 	r.Delivery = "sent"

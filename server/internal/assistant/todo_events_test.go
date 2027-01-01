@@ -206,7 +206,7 @@ func TestTodoDecisionEventsFollowEveryDecisionWritten(t *testing.T) {
 
 	// The thread's own reply is a decision like the rest: told, with its source (an extension decides about echoing).
 	st := e.s.todoDB()
-	ok, err := e.s.insertDecision(context.Background(), st, db.TodoDecisionRow{ID: "dec_thread_1", TodoID: a, Question: "回复", Choice: "好",
+	_, ok, err := e.s.insertDecision(context.Background(), st, db.TodoDecisionRow{ID: "dec_thread_1", TodoID: a, Question: "回复", Choice: "好",
 		Source: db.DecisionThread, CreatedAt: decisionNow()})
 	if err != nil || !ok {
 		t.Fatalf("insert: %v %v", ok, err)
@@ -217,7 +217,7 @@ func TestTodoDecisionEventsFollowEveryDecisionWritten(t *testing.T) {
 	}
 
 	// A decision that was not written (the same id again) is not told; marking one superseded is not a new decision.
-	if ok, _ := e.s.insertDecision(context.Background(), st, db.TodoDecisionRow{ID: "dec_thread_1", TodoID: a, Question: "回复", Choice: "好",
+	if _, ok, _ := e.s.insertDecision(context.Background(), st, db.TodoDecisionRow{ID: "dec_thread_1", TodoID: a, Question: "回复", Choice: "好",
 		Source: db.DecisionThread, CreatedAt: decisionNow()}); ok {
 		t.Fatal("the same decision was written twice")
 	}

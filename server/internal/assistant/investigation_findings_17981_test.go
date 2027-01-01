@@ -133,7 +133,7 @@ func TestIssue17981TodoGetPrintsDecisionIDs(t *testing.T) {
 	if st == nil {
 		t.Fatal("decision store is unavailable")
 	}
-	if ok, err := s.insertDecision(t.Context(), st, db.TodoDecisionRow{
+	if _, ok, err := s.insertDecision(t.Context(), st, db.TodoDecisionRow{
 		ID: "dec_todo_get_visible", TodoID: todo.ID, Question: "Which path?", Choice: "Keep the safe path",
 		Reason: "The safer path is already supported.", Source: db.DecisionManual, CreatedAt: decisionNow(),
 	}); err != nil || !ok {

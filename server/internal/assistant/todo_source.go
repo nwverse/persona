@@ -629,14 +629,14 @@ func (s *Service) stopReportOf(ctx context.Context, messageID string, t Todo, to
 	}
 	if store := s.todoDB(); store != nil {
 		at := decisionNow()
-		inserted, err := s.insertDecision(ctx, store, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: t.ID,
+		saved, inserted, err := s.insertDecision(ctx, store, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: t.ID,
 			Question: i18n.T(l, "assistant-feishu."+questionKey), Choice: i18n.T(l, "assistant-feishu.source_noreply_choice"),
 			Source: source, SourceMessage: "feishu-" + messageID, CreatedAt: at})
 		switch {
 		case err != nil:
 			s.logf("todo %s: record don't report back: %v", t.ID, err)
 		case inserted:
-			s.decisionsChanged(ctx, t.ID, at)
+			s.decisionsChanged(ctx, t.ID, saved.CreatedAt)
 		}
 	}
 	say("source_noreply_done")

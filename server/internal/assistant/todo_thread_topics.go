@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/threadguard"
@@ -28,13 +29,13 @@ func (s *Service) threadOf(id string) *TodoThread {
 	return nil
 }
 
-// insertDecision is InsertTodoDecision, and tells the todo's topic of a decision that was written (postable says which).
-func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoDecisionRow) (bool, error) {
-	ok, err := st.InsertTodoDecision(ctx, row)
+// insertDecision returns row as recorded (agentdelivery.SaveDecision) and tells the todo's topic of a decision it wrote (postable says which).
+func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+	row, ok, err := agentdelivery.SaveDecision(ctx, st, row)
 	if err == nil && ok {
 		s.decisionInserted(ctx, row)
 	}
-	return ok, err
+	return row, ok, err
 }
 
 func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) {

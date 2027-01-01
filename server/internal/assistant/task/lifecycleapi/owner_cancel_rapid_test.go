@@ -123,7 +123,9 @@ func TestOwnPersonFullDeviceAndDecisionCreateModelRapid(t *testing.T) {
 				return clock
 			},
 			func(s string) string { return strings.TrimSpace(s) },
-			func(context.Context, any, db.TodoDecisionRow) (bool, error) { return true, nil },
+			func(_ context.Context, _ any, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+				return row, true, nil
+			},
 			nil,
 			func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusInternalServerError) },
 		)

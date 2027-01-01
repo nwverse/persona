@@ -488,7 +488,7 @@ func (s *Service) todoReconcileRoutes() {
 		if todoStore == nil {
 			return errNoDecisionStore
 		}
-		_, err := s.saveTodoDecision(ctx, todoStore, decision)
+		_, _, err := s.saveTodoDecision(ctx, todoStore, decision)
 		return err
 	}
 	reconcile.RegisterRoutes(taskRoutesOf(s).HandleTask, s.reconciler(), fullRole, record, s.ownerDoneTodo)

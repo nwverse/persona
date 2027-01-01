@@ -22,8 +22,9 @@ func lockFeedRef(ctx context.Context, tx pgx.Tx, kind, ref string) error {
 // ApplyFeedDecision compares and replaces one message body's exact stored version.
 // A superseding decision (Undo) additionally requires the latest card for its ref
 // in this conversation. Its audit commits with the body; false changes neither.
-func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.RawMessage, decision TodoDecisionRow, at time.Time) (bool, error) {
-	changed := false
+// It returns the decision as recorded: like any owner decision, it sorts after a cancel intent it waited for.
+func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.RawMessage, decision TodoDecisionRow, at time.Time) (TodoDecisionRow, bool, error) {
+	changed, recorded := false, decision
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		if err := lockFeedRef(ctx, tx, before.Kind, before.Ref); err != nil {
 			return err
@@ -45,17 +46,25 @@ func (d *DB) ApplyFeedDecision(ctx context.Context, before FeedRow, body json.Ra
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
+		if recorded.CreatedAt, err = afterCancelIntentTx(ctx, tx, decision); err != nil {
+			return err
+		}
 		if decision.SupersedesID != "" {
-			if err := checkSupersede(ctx, tx, decision.TodoID, decision.SupersedesID, decision.ID, decision.CreatedAt); err != nil {
+			if err := checkSupersede(ctx, tx, decision.TodoID, decision.SupersedesID, decision.ID, recorded.CreatedAt); err != nil {
 				return err
 			}
 		}
-		if err := insertDecisionAudit(ctx, tx, decision); err != nil {
+		if err := insertDecisionAudit(ctx, tx, recorded); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, decision.TodoID, at)
-		changed = err == nil
-		return err
+		if err := advanceTodoUpdatedAt(ctx, tx, decision.TodoID, recorded.CreatedAt); err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
-	return changed && err == nil, err
+	if err != nil || !changed {
+		return decision, false, err
+	}
+	return recorded, true, nil
 }

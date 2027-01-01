@@ -384,7 +384,7 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.A
 		row.SourceMessage = findingOwnerDecisionPrefix + row.ID
 		row.Reason = cmp.Or(row.Reason, "The owner chose Drop for this investigation finding.")
 	}
-	ok, err := s.insertDecision(ctx, st, row)
+	row, ok, err := s.insertDecision(ctx, st, row)
 	if err != nil {
 		return acceptResult{}, err
 	}
@@ -392,7 +392,7 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.A
 		return acceptResult{}, errors.New("the finding-drop decision was already recorded")
 	}
 	s.ownerDecided(id, row.ID, a.WhyOwner)
-	s.decisionsChanged(ctx, id, at)
+	s.decisionsChanged(ctx, id, row.CreatedAt)
 	if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
 		return acceptResult{}, err
 	}
@@ -553,12 +553,12 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	decisionID := projection.DecisionAskID(a.AskedAt)
 	if st := s.todoDB(); st != nil {
 		row.CreatedAt = decisionNow()
-		if ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)); err != nil {
+		if saved, ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
 			decisionID = row.ID
 			s.ownerDecided(id, row.ID, a.WhyOwner)
-			s.decisionsChanged(ctx, id, row.CreatedAt)
+			s.decisionsChanged(ctx, id, saved.CreatedAt)
 		}
 	}
 	if err := s.checkDecided(ctx, t, a, label, false); err != nil {
@@ -723,14 +723,14 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		}
 		return item, result, nil
 	}
-	if _, err := s.insertDecision(ctx, st, row); err != nil {
+	if row, _, err = s.insertDecision(ctx, st, row); err != nil {
 		return assistantwire.FeedItem{}, acceptResult{}, err
 	}
 	if err := s.tasks.replyImages.Save(ctx, s.store(), id, taskapp.DecisionReplyAskKey(a.AskedAt), storedImgs); err != nil {
 		return assistantwire.FeedItem{}, acceptResult{}, acceptance.ErrStore
 	}
 	completeDismissal()
-	s.decisionsChanged(ctx, id, at)
+	s.decisionsChanged(ctx, id, row.CreatedAt)
 	if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
 		return assistantwire.FeedItem{}, acceptResult{}, err
 	}

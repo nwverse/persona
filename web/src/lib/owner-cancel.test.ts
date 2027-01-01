@@ -30,6 +30,10 @@ const keepDecision = {
 const newerCard = { ...card, id: "answer_2", ask_id: "round_2", source_message: "round_2" };
 const scopeHash = "a".repeat(64);
 const keyHash = "b".repeat(64);
+const activeIntent = {
+  ...keepDecision, id: "dec_active_intent", question: "owner_cancel_intent", choice: "cancel_follow_up",
+  source_message: `owner-cancel-intent:dec_active_intent:scope:${scopeHash}`,
+};
 
 beforeEach(async () => {
   await initI18n("en");
@@ -282,18 +286,24 @@ it("fails closed without minting when re-fetch fails after the 409 re-confirmati
 });
 
 // Acts as the server's decision record. `racing` commits after the last read and before POST /decisions takes the
-// to-do lock, where no client read can see it. Like the server, it compares expected_owner_decision_id only when sent.
-function raceServer(initial: { id: string }[], racing: { id: string }, rejectCard: boolean) {
+// to-do lock, where no client read can see it. Like the server, it compares expected_owner_decision_id only when sent
+// and replaces another client's active intent only when supersedes_id names it. `raceAt` is the POST that racing precedes.
+function raceServer(initial: { id: string }[], racing: { id: string }, rejectCard: boolean, raceAt = 1) {
   const decisions = [...initial];
   const cancelled: unknown[] = [];
+  const mints: Record<string, unknown>[] = [];
   vi.mocked(api).mockImplementation(async (path: string, init?: { method?: string; json?: unknown }) => {
     const body = (init?.json ?? {}) as Record<string, unknown>;
     if (path.endsWith("/decisions?all=1")) return { decisions: [...decisions] };
     if (path.endsWith("/decisions")) {
-      if (!decisions.includes(racing)) decisions.push(racing);
+      mints.push(body);
+      if (mints.length === raceAt) decisions.push(racing);
       const expected = body.expected_owner_decision_id;
       if (expected !== undefined && expected !== (decisions.at(-1)?.id ?? "")) {
         throw new ApiError(409, "the latest owner decision changed", { code: "state_conflict" });
+      }
+      if (decisions.includes(activeIntent) && body.supersedes_id !== activeIntent.id) {
+        throw new ApiError(409, "active intent exists", { code: "state_conflict" });
       }
       decisions.push({ id: "dec_intent" });
       return { decision: { id: "dec_intent" }, inserted: true, expected_owner_decision_id: expected };
@@ -302,7 +312,7 @@ function raceServer(initial: { id: string }[], racing: { id: string }, rejectCar
     cancelled.push(body.owner_cancel_decision_id);
     return { ok: true };
   });
-  return { decisions, cancelled };
+  return { decisions, cancelled, mints };
 }
 
 it.each(
@@ -323,14 +333,40 @@ it.each([["Keep", keepDecision], ["new card", newerCard]] as const)(
     expect(server.decisions).toEqual([card, racing]);
   });
 
-it("never cancels on an intent from a hub that ignored expected_owner_decision_id", async () => {
-  vi.mocked(api)
-    .mockResolvedValueOnce({ decisions: [] })
-    .mockResolvedValueOnce({ decisions: [] })
-    .mockResolvedValueOnce({ decision: { id: "dec_unchecked" }, inserted: true });
-  await expect(cancelFollowUp(task, "DELETE")).rejects.toThrow(t("assistant-taskpanel.close_guard_investigation_handoff"));
-  expect(api).toHaveBeenCalledTimes(3);
-});
+it.each([["before the first request", 1], ["before the supersedes_id retry", 2]] as const)(
+  "never supersedes another client's intent over a Keep that lands %s", async (_name, raceAt) => {
+    const server = raceServer([activeIntent], keepDecision, false, raceAt);
+    await expect(cancelFollowUp(task, "POST")).rejects.toMatchObject({ status: 409, code: "state_conflict" });
+    const fenced = { owner_cancel_intent: true, expected_version: 4, expected_owner_decision_id: activeIntent.id };
+    expect(server.mints).toEqual([fenced, { ...fenced, supersedes_id: activeIntent.id }]);
+    expect(server.cancelled).toEqual([]);
+    expect(server.decisions).toEqual([activeIntent, keepDecision]);
+  });
+
+it.each([["ignored", {}], ["answered another value for", { expected_owner_decision_id: "dec_other" }]] as const)(
+  "never cancels on an intent from a hub that %s expected_owner_decision_id", async (_name, echo) => {
+    vi.mocked(api)
+      .mockResolvedValueOnce({ decisions: [] })
+      .mockResolvedValueOnce({ decisions: [] })
+      .mockResolvedValueOnce({ decision: { id: "dec_unchecked" }, inserted: true, ...echo });
+    await expect(cancelFollowUp(task, "DELETE")).rejects.toThrow(t("assistant-taskpanel.close_guard_investigation_handoff"));
+    expect(api).toHaveBeenCalledTimes(3);
+  });
+
+it.each([["ignored", {}], ["answered another value for", { expected_owner_decision_id: "" }]] as const)(
+  "never cancels after a stale-card re-confirmation on a hub that %s expected_owner_decision_id", async (_name, echo) => {
+    vi.mocked(api)
+      .mockResolvedValueOnce({ decisions: [card] })
+      .mockRejectedValueOnce(new ApiError(409, "stale card", { code: "state_conflict" }))
+      .mockResolvedValueOnce({ decisions: [card] })
+      .mockResolvedValueOnce({ decisions: [card] })
+      .mockResolvedValueOnce({ decision: { id: "dec_unchecked" }, inserted: true, ...echo });
+    await expect(cancelFollowUp(task, "POST")).rejects.toThrow(t("assistant-taskpanel.close_guard_investigation_handoff"));
+    expect(askConfirm).toHaveBeenCalledTimes(2);
+    // Three reads, the rejected card and the intent: the unchecked intent never reaches /cancel.
+    expect(api).toHaveBeenCalledTimes(5);
+    expect(vi.mocked(api).mock.calls.filter(([path]) => path === "/tasks/follow-up/cancel")).toHaveLength(1);
+  });
 
 it("stops without minting if the owner dismisses the stale-card re-confirmation prompt", async () => {
   vi.mocked(askConfirm)

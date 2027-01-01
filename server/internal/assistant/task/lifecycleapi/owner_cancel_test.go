@@ -618,7 +618,9 @@ func TestServeTodoDecisionCreateOwnerCancelIntent(t *testing.T) {
 			func() string { return fmt.Sprintf("dec_%d", seq.Add(1)) },
 			func() time.Time { return base.Add(10 * time.Second) },
 			func(s string) string { return strings.TrimSpace(s) },
-			func(_ context.Context, _ any, _ db.TodoDecisionRow) (bool, error) { return true, nil },
+			func(_ context.Context, _ any, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+				return row, true, nil
+			},
 			func(_ context.Context, _ db.TodoDecisionRow) { notifies.Add(1) },
 			func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusInternalServerError) },
 		)
@@ -741,7 +743,9 @@ func TestServeTodoDecisionCreateOwnerCancelIntent(t *testing.T) {
 				return clock
 			},
 			func(s string) string { return strings.TrimSpace(s) },
-			func(context.Context, any, db.TodoDecisionRow) (bool, error) { return true, nil },
+			func(_ context.Context, _ any, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+				return row, true, nil
+			},
 			nil,
 			func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusInternalServerError) },
 		)

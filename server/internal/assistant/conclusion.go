@@ -712,14 +712,14 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 		if index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend }); index >= 0 {
 			selected = a.Options[index]
 		}
-		if ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, a, selected, row)); err != nil {
+		if saved, ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, a, selected, row)); err != nil {
 			s.logf("task %s: conclusion decision: %v", id, err)
 		} else if ok {
 			decisionID = row.ID
 			if !a.ByDefault {
 				s.ownerDecided(id, row.ID, a.WhyOwner)
 			}
-			s.decisionsChanged(ctx, id, at)
+			s.decisionsChanged(ctx, id, saved.CreatedAt)
 		}
 	}
 	result := acceptSucceeded()

@@ -94,7 +94,7 @@ func (s *Service) todoDecisionRoutes() {
 		func() string { return "dec_" + randomHex(8) },
 		decisionNow,
 		decisionText,
-		func(ctx context.Context, store any, row db.TodoDecisionRow) (bool, error) {
+		func(ctx context.Context, store any, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
 			return s.saveTodoDecision(ctx, store.(todoStore), row)
 		},
 		func(ctx context.Context, row db.TodoDecisionRow) {
@@ -141,12 +141,12 @@ func (s *Service) todoDecisionRoutes() {
 	})
 }
 
-func (s *Service) saveTodoDecision(ctx context.Context, st todoStore, row db.TodoDecisionRow) (bool, error) {
-	inserted, err := s.insertDecision(ctx, st, row)
+func (s *Service) saveTodoDecision(ctx context.Context, st todoStore, row db.TodoDecisionRow) (db.TodoDecisionRow, bool, error) {
+	row, inserted, err := s.insertDecision(ctx, st, row)
 	if err == nil && inserted {
 		s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
 	}
-	return inserted, err
+	return row, inserted, err
 }
 
 // reportConcernRoute is POST …/decisions {source: "reported", choice}: a device writes the report of concern id's
@@ -270,23 +270,22 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 		if q == "" || c == "" {
 			continue
 		}
-		at := at.Add(time.Duration(i) * time.Microsecond) // microsecond apart, card order
 		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todoID,
 			Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID,
-			SourceMessage: ix.ID, CreatedAt: at}
+			SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)} // microsecond apart, card order
 		// A selected grants_execute option gets the strict-gate round provenance; plain options keep ix.ID. The
 		// component derives the deterministic stamp the two answer paths share; continuationDecision still gates.
 		if _, ok := ownerwait.GrantOption(ix, a.Question, a.Answer); ok {
 			row.GrantsExecute = true
-			row.SourceMessage = ownerwait.DecisionSourceMessage(ix.CreatedAt, at)
+			row.SourceMessage = ownerwait.DecisionSourceMessage(ix.CreatedAt, row.CreatedAt)
 		}
-		ok, err := s.insertDecision(insertCtx, st, row)
+		row, ok, err := s.insertDecision(insertCtx, st, row)
 		if err != nil {
 			s.logf("decisions: todo %s, card %s: %v", todoID, ix.ID, err)
 			return
 		}
 		if ok {
-			last = at
+			last = row.CreatedAt
 		}
 	}
 	if !last.IsZero() {
@@ -376,8 +375,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "", fmt.Errorf("too many decisions: at most %d in %d minutes; note only the calls that change the work",
 			reportLimit, int(reportWindow.Minutes()))
 	}
-	_, err := s.insertDecision(ctx, st, row)
-	if err != nil {
+	if _, _, err := s.insertDecision(ctx, st, row); err != nil {
 		if errors.Is(err, db.ErrDecisionSupersede) {
 			return "", errors.New("supersedes_id must be an earlier decision of this todo (see todo_decisions)")
 		}

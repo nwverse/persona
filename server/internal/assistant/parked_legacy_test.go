@@ -412,7 +412,7 @@ func TestLegacyOwnerPrioritySourceAuthority(t *testing.T) {
 			requireLegacyNeedsYou(t, s, task.ID)
 			row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: task.ID,
 				Question: "Should the update be published?", Choice: "Keep it private", Source: source, CreatedAt: time.Now().UTC()}
-			if ok, err := s.insertDecision(ctx, database, row); err != nil || !ok {
+			if _, ok, err := s.insertDecision(ctx, database, row); err != nil || !ok {
 				t.Fatalf("store source %s: %v, %v", source, ok, err)
 			}
 			s.superviseWatch(ctx, time.Now())

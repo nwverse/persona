@@ -871,7 +871,7 @@ func (s *Service) askAnswered(ctx context.Context, todo, self string, ix proto.I
 		if c == "" {
 			continue
 		}
-		ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
+		_, ok, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: decisionText(q.Question), Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at.Add(time.Duration(i) * time.Microsecond)})
 		if err != nil {
 			s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 			return
@@ -959,7 +959,7 @@ func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix pr
 	}
 	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
+	_, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 		return sent, nil
@@ -992,7 +992,7 @@ func (s *Service) answeredScreen(ctx context.Context, todo, self string, ix prot
 	}
 	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
+	_, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Reason: decisionText(reason), Source: db.DecisionAgent, SourceSession: self, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 		return nil
@@ -1028,12 +1028,12 @@ func (s *Service) escalatedResolved(ctx context.Context, ix proto.Interaction, r
 	}
 	at := decisionNow()
 	insertCtx := s.cardThreadCtx(ctx, todo, ix)
-	wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: at})
+	saved, wrote, err := s.insertDecision(insertCtx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: todo, Question: q, Choice: c, Source: db.DecisionCard, SourceMachine: ix.MachineID, SourceSession: ix.SessionID, SourceMessage: ix.ID, CreatedAt: at})
 	if err != nil {
 		s.logf("decisions: todo %s, card %s: %v", todo, ix.ID, err)
 		return
 	}
 	if wrote {
-		s.decisionsChanged(ctx, todo, at)
+		s.decisionsChanged(ctx, todo, saved.CreatedAt)
 	}
 }

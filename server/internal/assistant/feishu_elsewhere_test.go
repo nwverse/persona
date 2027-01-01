@@ -584,7 +584,7 @@ func TestSourceReportText(t *testing.T) {
 	add := func(e *askEnv, id string, rows ...db.TodoDecisionRow) {
 		for i, r := range rows {
 			r.ID, r.TodoID, r.CreatedAt = fmt.Sprintf("dec_t%d", i), id, decisionNow().Add(time.Duration(i)*time.Second)
-			if _, err := e.s.insertDecision(context.Background(), database, r); err != nil {
+			if _, _, err := e.s.insertDecision(context.Background(), database, r); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1267,7 +1267,7 @@ func TestSourceReportIsPlannedAgainAfterAReopen(t *testing.T) {
 	}
 	// The conclusion changes; the todo is closed again.
 	row := db.TodoDecisionRow{ID: "dec_o2", TodoID: id, Question: "结果", Choice: "第二版结论", Source: db.DecisionOutcome, SourceMessage: "outcome:" + id + ":y#o", CreatedAt: decisionNow().Add(time.Second)}
-	if _, err := e.s.insertDecision(context.Background(), database, row); err != nil {
+	if _, _, err := e.s.insertDecision(context.Background(), database, row); err != nil {
 		t.Fatal(err)
 	}
 	e.closeDone(id)

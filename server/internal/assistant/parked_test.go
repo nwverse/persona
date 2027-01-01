@@ -736,7 +736,7 @@ func TestOtherDecisionsLeaveAParkingAlone(t *testing.T) {
 		holdDigest(s)
 		for i, source := range []string{db.DecisionAgent, db.DecisionOutcome} {
 			at := decisionNow().Add(time.Duration(i) * time.Microsecond)
-			if ok, err := s.insertDecision(context.Background(), database, db.TodoDecisionRow{ID: "dec_" + source, TodoID: todo.ID,
+			if _, ok, err := s.insertDecision(context.Background(), database, db.TodoDecisionRow{ID: "dec_" + source, TodoID: todo.ID,
 				Question: "Order", Choice: "After the billing work", Source: source, CreatedAt: at}); err != nil || !ok {
 				t.Fatalf("%s: %v, %v", source, ok, err)
 			}

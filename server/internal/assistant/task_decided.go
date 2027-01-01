@@ -186,13 +186,13 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 		at, dec := decisionNow(), "dec_"+randomHex(8)
 		l := s.botLang(ctx)
 		question := cmp.Or(verdictText(l, &asked, currentDelivery(t)), i18n.T(l, "assistant-reports.verdict_verify"))
-		if inserted, err := s.insertDecision(ctx, st, db.TodoDecisionRow{
+		if saved, inserted, err := s.insertDecision(ctx, st, db.TodoDecisionRow{
 			ID: dec, TodoID: id, Question: question, Choice: decisionText(option), Reason: decisionText(said),
 			Source: db.DecisionManual, SourceMachine: machine, SourceSession: self, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at,
 		}); err != nil {
 			s.logf("task %s: record oral user_check pass decision: %v", id, err)
 		} else if inserted {
-			s.decisionsChanged(ctx, id, at)
+			s.decisionsChanged(ctx, id, saved.CreatedAt)
 		}
 	}
 	return fmt.Sprintf("Recorded: the owner passed task %s's personal verification (%q). The task is now accepted, verified, and closed (out of their Needs you).", id, option), nil
@@ -279,11 +279,11 @@ func (s *Service) toldDecisionRow(ctx context.Context, id string, a *acceptance.
 func (s *Service) recordToldDecision(ctx context.Context, id string, a *acceptance.Ask, label, machine, session, said string) error {
 	if st := s.todoDB(); st != nil {
 		row := s.toldDecisionRow(ctx, id, a, label, machine, session, said)
-		if ok, err := s.insertDecision(ctx, st, row); err != nil {
+		if saved, ok, err := s.insertDecision(ctx, st, row); err != nil {
 			return err
 		} else if ok {
 			s.ownerDecided(id, row.ID, a.WhyOwner)
-			s.decisionsChanged(ctx, id, row.CreatedAt)
+			s.decisionsChanged(ctx, id, saved.CreatedAt)
 		}
 	}
 	return nil

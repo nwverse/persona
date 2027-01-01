@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,7 +51,7 @@ func TestFeedDraftDecisionDurableUndo(t *testing.T) {
 	ctx := context.Background()
 	card, decision := draftRows(t, d)
 	body := dismissedBody(t, card, decision.ID, decision.CreatedAt)
-	if ok, err := d.ApplyFeedDecision(ctx, card, body, decision, decision.CreatedAt); err != nil || !ok {
+	if _, ok, err := d.ApplyFeedDecision(ctx, card, body, decision, decision.CreatedAt); err != nil || !ok {
 		t.Fatalf("dismiss: %v %v", ok, err)
 	}
 	// A fresh pool observes both the card and its task audit; this is a manager
@@ -81,7 +82,7 @@ func TestFeedDraftDecisionDurableUndo(t *testing.T) {
 	delete(restored, "dismissed_at")
 	restored["dismissal_updated_at"] = undoAt
 	raw, _ := json.Marshal(restored)
-	if ok, err := d2.ApplyFeedDecision(ctx, *current, raw, undo, undoAt); err != nil || !ok {
+	if _, ok, err := d2.ApplyFeedDecision(ctx, *current, raw, undo, undoAt); err != nil || !ok {
 		t.Fatalf("Undo: %v %v", ok, err)
 	}
 	rows, err = d.Feed(ctx, card.Conversation, decision.CreatedAt, 100)
@@ -117,7 +118,7 @@ func TestFeedDraftDecisionConcurrentCAS(t *testing.T) {
 			if i == 1 {
 				row.ID, row.SourceMessage = "other-decision", "draft:draft-card:other"
 			}
-			results[i], errs[i] = st.ApplyFeedDecision(context.Background(), card, dismissedBody(t, card, row.ID, row.CreatedAt), row, row.CreatedAt)
+			_, results[i], errs[i] = st.ApplyFeedDecision(context.Background(), card, dismissedBody(t, card, row.ID, row.CreatedAt), row, row.CreatedAt)
 		})
 	}
 	close(start)
@@ -141,7 +142,7 @@ func TestFeedDraftOlderDismissDoesNotChangeNewerCard(t *testing.T) {
 	if ok, err := d.AppendDraftFeed(ctx, newer); err != nil || !ok {
 		t.Fatalf("new draft: %v %v", ok, err)
 	}
-	if ok, err := d.ApplyFeedDecision(ctx, card, dismissedBody(t, card, decision.ID, decision.CreatedAt), decision, decision.CreatedAt); err != nil || !ok {
+	if _, ok, err := d.ApplyFeedDecision(ctx, card, dismissedBody(t, card, decision.ID, decision.CreatedAt), decision, decision.CreatedAt); err != nil || !ok {
 		t.Fatalf("older exact dismissal: %v %v", ok, err)
 	}
 	current, err := d.FeedItem(ctx, newer.ID)
@@ -156,7 +157,7 @@ func TestFeedDraftOlderDismissDoesNotChangeNewerCard(t *testing.T) {
 	older, _ := d.FeedItem(ctx, card.ID)
 	undo := decision
 	undo.ID, undo.SourceMessage, undo.SupersedesID, undo.CreatedAt = "stale-undo", "draft:draft-card:undo", decision.ID, decision.CreatedAt.Add(time.Minute)
-	if ok, err := d.ApplyFeedDecision(ctx, *older, card.Body, undo, undo.CreatedAt); err != nil || ok {
+	if _, ok, err := d.ApplyFeedDecision(ctx, *older, card.Body, undo, undo.CreatedAt); err != nil || ok {
 		t.Fatalf("older Undo: %v %v", ok, err)
 	}
 }
@@ -168,7 +169,7 @@ func TestFeedDraftDecisionRollbackAndNewProgress(t *testing.T) {
 	body := dismissedBody(t, card, decision.ID, decision.CreatedAt)
 	bad := decision
 	bad.SupersedesID = "missing-decision"
-	if ok, err := d.ApplyFeedDecision(ctx, card, body, bad, bad.CreatedAt); ok || !errors.Is(err, ErrDecisionSupersede) {
+	if _, ok, err := d.ApplyFeedDecision(ctx, card, body, bad, bad.CreatedAt); ok || !errors.Is(err, ErrDecisionSupersede) {
 		t.Fatalf("audit failure: %v %v", ok, err)
 	}
 	current, _ := d.FeedItem(ctx, card.ID)
@@ -179,10 +180,10 @@ func TestFeedDraftDecisionRollbackAndNewProgress(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if ok, err := d.ApplyFeedDecision(cancelled, card, body, decision, decision.CreatedAt); ok || !errors.Is(err, context.Canceled) {
+	if _, ok, err := d.ApplyFeedDecision(cancelled, card, body, decision, decision.CreatedAt); ok || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled write: %v %v", ok, err)
 	}
-	if ok, err := d.ApplyFeedDecision(ctx, card, body, decision, decision.CreatedAt); !ok || err != nil {
+	if _, ok, err := d.ApplyFeedDecision(ctx, card, body, decision, decision.CreatedAt); !ok || err != nil {
 		t.Fatalf("retry: %v %v", ok, err)
 	}
 	// Producer suppression survives a reload and ignores wording changes until
@@ -200,11 +201,58 @@ func TestFeedDraftDecisionRollbackAndNewProgress(t *testing.T) {
 	current, _ = d.FeedItem(ctx, card.ID)
 	undo := decision
 	undo.ID, undo.SourceMessage, undo.SupersedesID, undo.CreatedAt = "stale-undo", "draft:draft-card:undo", decision.ID, repeated.At.Add(time.Minute)
-	if ok, err := d.ApplyFeedDecision(ctx, *current, card.Body, undo, undo.CreatedAt); err != nil || ok {
+	if _, ok, err := d.ApplyFeedDecision(ctx, *current, card.Body, undo, undo.CreatedAt); err != nil || ok {
 		t.Fatalf("Undo covered new progress: %v %v", ok, err)
 	}
 	list, err := d.ListTodoDecisions(ctx, decision.TodoID, true)
 	if err != nil || len(list) != 1 {
 		t.Fatalf("stale Undo audit: %+v %v", list, err)
+	}
+}
+
+// A draft dismissal samples its clock before it waits for the to-do lock a cancel intent holds. It commits after the
+// intent, so it must sort after it, and the to-do's updated_at must not go back.
+func TestFeedDraftDecisionWaitingOnCancelIntentSortsAfterIt(t *testing.T) {
+	d := open(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	card, decision := draftRows(t, d)
+	intentAt := decision.CreatedAt.Add(time.Minute)
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, ok, err := InsertTodoDecisionTx(ctx, tx, TodoDecisionRow{ID: "dec_intent", TodoID: decision.TodoID, Question: "owner_cancel_intent",
+		Choice: "cancel_follow_up", Source: DecisionManual, SourceMessage: OwnerCancelIntentPrefix + "dec_intent:scope:" + strings.Repeat("a", 64),
+		CreatedAt: intentAt}); err != nil || !ok {
+		t.Fatalf("intent: %v %v", ok, err)
+	}
+	type result struct {
+		row TodoDecisionRow
+		ok  bool
+		err error
+	}
+	done := make(chan result, 1)
+	body := dismissedBody(t, card, decision.ID, decision.CreatedAt)
+	go func() {
+		row, ok, err := d.ApplyFeedDecision(ctx, card, body, decision, decision.CreatedAt)
+		done <- result{row, ok, err}
+	}()
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	want := intentAt.Add(time.Microsecond)
+	if got.err != nil || !got.ok || !got.row.CreatedAt.Equal(want) {
+		t.Fatalf("dismiss: %+v, want created_at %v", got, want)
+	}
+	rows, err := d.ListTodoDecisions(ctx, decision.TodoID, true)
+	if err != nil || len(rows) != 2 || rows[1].ID != decision.ID || !rows[1].CreatedAt.Equal(want) {
+		t.Fatalf("order: %+v %v", rows, err)
+	}
+	// draftRows leaves updated_at at the database's clock, later than both decisions.
+	if todo, err := d.GetTodo(ctx, decision.TodoID); err != nil || todo.UpdatedAt.Before(want) {
+		t.Fatalf("updated_at=%v err=%v went back before %v", todo.UpdatedAt, err, want)
 	}
 }

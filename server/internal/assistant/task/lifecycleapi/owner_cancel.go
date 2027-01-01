@@ -123,7 +123,7 @@ func ServeTodoDecisionCreate(
 	newID func() string,
 	now func() time.Time,
 	clipText func(string) string,
-	saveRegular func(context.Context, any, db.TodoDecisionRow) (bool, error),
+	saveRegular func(context.Context, any, db.TodoDecisionRow) (db.TodoDecisionRow, bool, error), // the row as recorded
 	onIntentInserted func(context.Context, db.TodoDecisionRow),
 	writeErr func(http.ResponseWriter, error),
 ) http.HandlerFunc {
@@ -255,12 +255,12 @@ func ServeTodoDecisionCreate(
 			apierr.Write(w, http.StatusBadRequest, errors.New("question and choice cannot be empty"))
 			return
 		}
-		inserted, err := saveRegular(r.Context(), store, row)
+		saved, inserted, err := saveRegular(r.Context(), store, row)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"decision": row, "inserted": inserted})
+		apierr.WriteJSON(w, map[string]any{"decision": saved, "inserted": inserted})
 	}
 }
 
