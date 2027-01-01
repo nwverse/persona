@@ -170,6 +170,38 @@ fn aliases_are_symmetric_not_transitive_and_never_promote_a_single_suffix() {
 }
 
 #[test]
+fn only_display_can_fall_back_to_a_route_and_a_window_requires_a_prefix() {
+    for (id, name, context, short, matches_name) in [
+        ("route/opus[1m]/", "Opus", "", "Opus", false),
+        ("vendor/", "Vendor", "", "Vendor", false),
+        ("/", "", "", "", false),
+        ("[1m]", "[1m]", "", "[1m]", true),
+        ("(1M context)", "(1M context)", "", "(1M context)", true),
+        ("route/opus/[1m]", "", "1M", "Opus 1M", false),
+        ("/route/seed-lite[1m]/", "Seed Lite", "", "Seed Lite", false),
+        ("model[.5m]", "Model[.5m]", "", "Model", true),
+        ("model-20261231-15", "Model", "", "Model", true),
+        (
+            "model-20261231-123",
+            "Model 20261231 123",
+            "",
+            "Model 20261231 123",
+            true,
+        ),
+    ] {
+        model(
+            json!({"operation":"display", "id":id}),
+            json!({"name":name, "context":context}),
+        );
+        model(json!({"operation":"compact", "input":id}), json!(short));
+        model(
+            json!({"operation":"same", "picked":id, "answered":name}),
+            json!(matches_name),
+        );
+    }
+}
+
+#[test]
 fn compact_qualifiers_do_not_change_the_tier_or_override_a_window() {
     for (name, short) in [
         ("Gemini 4 Nano", "4 Nano"),

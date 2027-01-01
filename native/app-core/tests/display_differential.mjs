@@ -29,7 +29,7 @@ function requests() {
     return inputs.map(raw => JSON.parse(raw));
   }
   const models = collect('model_names', 'fixture', 56 + 31 + 77)
-    .concat(collect('model_names', 'matrix', 10 * 4 * 4 * 4 * 3 + 6 * 6 * 4 * 2 + 18 ** 2 + 6 * 8));
+    .concat(collect('model_names', 'matrix', 10 * 4 * 4 * 4 * 3 + 6 * 6 * 4 * 2 + 18 ** 2 + 10 * 3 + 6 * 8));
   const files = collect('file_kinds', 'fixture', 2 * 208 + 10).concat(collect('file_kinds', 'matrix', 10 * 208));
   assert.equal(rows.length, models.length + files.length);
   return { models, files };

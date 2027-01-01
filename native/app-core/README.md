@@ -619,7 +619,7 @@ absence, exception, empty response or decode failure. JSON `false` and `""` are 
 
 Rust, C11, `DisplayBindingFixtureTest` and `harmony/tests/core-host/display.test.mjs` read the original tables.
 The [optional differential](tests/display_differential.mjs) sends only requests to the Rust host, the Go formatter
-via a test overlay and Web via Vite. It covers 164 model operations plus 2,580 bounded probes, and 426 filename
+via a test overlay and Web via Vite. It covers 164 model operations plus 2,610 bounded probes, and 426 filename
 requests plus 2,080 path and suffix probes. Run from `native/app-core` with Python 3, Go, Node.js 24 and the locked
 Web dependencies:
 
@@ -1083,7 +1083,8 @@ non-drawn preservation.
 The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
 `coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectFoldChanges`, `coreProjectFoldSources`,
 `coreProjectSessionSearch`, `coreProjectChatSearch`,
-`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectModelNames`,
+`coreProjectFileKinds`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
 generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
