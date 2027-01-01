@@ -145,10 +145,10 @@ var ErrWorkspaceLeadUnauthorized = errors.New("the calling session is not the cu
 // WorkspaceLeadAuthority verifies live lead-seat calls without changing the frozen WorkspaceConfigPort
 // method set. The manager implements it on its workspace port; modules discover it by interface.
 type WorkspaceLeadAuthority interface {
-	// AuthorizeDirectionLead returns the current tenure of direction after confirming call is the
-	// live lead seat. A direction unknown to this manager, an ended seat, a missing seat, a different
+	// AuthorizeDirectionLead returns direction as it was read to confirm that call is the live lead
+	// seat: a write stores by its Key, so it cannot reach another direction when the lead changes meanwhile. A direction unknown to this manager, an ended seat, a missing seat, a different
 	// session or an empty session fails with ErrWorkspaceLeadUnauthorized (or the lookup error).
-	AuthorizeDirectionLead(ctx context.Context, call ToolCall, direction WorkspaceDirectionID) (WorkspaceTenureID, error)
+	AuthorizeDirectionLead(ctx context.Context, call ToolCall, direction WorkspaceDirectionID) (WorkspaceDirection, error)
 }
 
 // WorkspaceWriteConfirmer is the owner-approval seam for a mutating assistant tool call. It has the

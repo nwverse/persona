@@ -34,13 +34,13 @@ type fakeLeadAuthority struct {
 	dir    modapi.WorkspaceDirectionID
 }
 
-func (l *fakeLeadAuthority) AuthorizeDirectionLead(_ context.Context, _ modapi.ToolCall, direction modapi.WorkspaceDirectionID) (modapi.WorkspaceTenureID, error) {
+func (l *fakeLeadAuthority) AuthorizeDirectionLead(_ context.Context, _ modapi.ToolCall, direction modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
 	l.calls++
 	l.dir = direction
 	if l.err != nil {
-		return "", l.err
+		return modapi.WorkspaceDirection{}, l.err
 	}
-	return modapi.WorkspaceTenureID(l.tenure), nil
+	return modapi.WorkspaceDirection{ID: direction, Key: modapi.WorkspaceDirectionKey(direction), TenureID: modapi.WorkspaceTenureID(l.tenure)}, nil
 }
 
 type fakeDirectionReader struct {
