@@ -1,6 +1,4 @@
-//go:build !node_shard || node_assistant
-
-package node
+package assistant
 
 import (
 	"fmt"
@@ -40,8 +38,8 @@ func TestTurnContextFullOpenTodoIndexAfterCompactionAndRestart(t *testing.T) {
 	first := snapshotOf(openTodoIndex(3, false), own)
 	next := strings.Replace(openTodoIndex(3, false, "todo_4"), "；todo_2；", "；", 1)
 	next = snapshotOf(strings.Replace(next, fmt.Sprintf(indexCount, 4), fmt.Sprintf(indexCount, 3), 1), own)
-	send := func(n *Node, snapshot string) string {
-		block, commit := n.turnContext(id, contextAnswer{Text: snapshot})
+	send := func(n *contextChat, snapshot string) string {
+		block, commit := n.turnContext(id, snapshot, "", "")
 		commit()
 		return block
 	}
@@ -52,28 +50,28 @@ func TestTurnContextFullOpenTodoIndexAfterCompactionAndRestart(t *testing.T) {
 		}
 	}
 
-	n := assistantNode(t)
+	n := newContextChat()
 	block := send(n, first)
 	assertOwnTasks(block)
 	if strings.Contains(block, "开放待办索引") || !strings.Contains(block, fmt.Sprintf(indexCount, 3)) {
 		t.Fatalf("the first full block lists every id:\n%s", block)
 	}
 
-	n.contextCompacted(id)
+	n.ContextCompacted(NewModelRecords(n.state, func() {}), func() string { return "checkpoint-1" }, id)
 	block = send(n, next)
 	assertOwnTasks(block)
 	if !strings.Contains(block, "  - todo_4\n"+rowsRemoved+"todo_2）") || strings.Contains(block, "todo_3") {
 		t.Fatalf("the full block after compaction did not list only changes:\n%s", block)
 	}
 
-	n.contextCompacted(id)
+	n.ContextCompacted(NewModelRecords(n.state, func() {}), func() string { return "checkpoint-1" }, id)
 	block = send(n, next)
 	assertOwnTasks(block)
 	if strings.Contains(block, "开放待办索引") {
 		t.Fatalf("an unchanged index returned after compaction:\n%s", block)
 	}
 
-	block = send(assistantNode(t), next)
+	block = send(newContextChat(), next)
 	assertOwnTasks(block)
 	if strings.Contains(block, "开放待办索引") || !strings.Contains(block, fmt.Sprintf(indexCount, 3)) {
 		t.Fatalf("a restart without a baseline lists every id:\n%s", block)

@@ -374,7 +374,7 @@ given `from`):
 
 | Level | When | What happens |
 |---|---|---|
-| `live` (L0) | same computer, runtime and channel, and every dimension that changes is in the runtime's `live_switch` (an effort carried as a model id suffix counts as the model) | the running process takes it for the next turn: no restart, no compaction, no summary, no new segment. Claude Code gets `set_model` (a refused probe falls back to a restart) and `apply_flag_settings {effortLevel}`; Codex takes both with each `turn/start` (`node/assistant_live_switch.go`) |
+| `live` (L0) | same computer, runtime and channel, and every dimension that changes is in the runtime's `live_switch` (an effort carried as a model id suffix counts as the model) | the running process takes it for the next turn: no restart, no compaction, no summary, no new segment. Claude Code gets `set_model` (a refused probe falls back to a restart) and `apply_flag_settings {effortLevel}`; Codex takes both with each `turn/start` (`node/assistant/live_switch.go`) |
 | `resume` (L1) | same computer and runtime, and another channel of a protocol it speaks with `resume_across_channel`, or a change it does not switch live | the process restarts with `--resume` on the **same** session id: no `ConversationSwitch` segment, no `preparing` stage, no summary, the epoch kept |
 | `handoff` (L2) | another computer or runtime, a runtime that can't resume on the new channel, an external adapter, another permission mode, or an execution the declarations can't say | the only path that makes a summary and a new segment (`beginLogicalSwitch`) |
 

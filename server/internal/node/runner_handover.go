@@ -14,16 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
@@ -73,62 +70,6 @@ func runnerRecordPath(dataDir, conv string) string {
 	return filepath.Join(runnerHandoverDir(dataDir), conv+".json")
 }
 
-// runnerRecord is what one node process leaves the next about one runner-hosted conversation. It holds no message
-// text except the answer being generated (partial, sent to the hub again on adoption) and no credentials: gate leases
-// are keys of local proxy addresses the CLI already holds in its environment.
-type runnerRecord struct {
-	// Optional in periodic records only. The sealed v2 entry still carries
-	// exactly the existing app-server adapter format.
-	AppServer   json.RawMessage `json:"app_server,omitempty"`
-	Conv        string          `json:"conv"`
-	RunnerPID   int             `json:"runner_pid"`
-	RunnerStart string          `json:"runner_start"`
-	// LastSeq is the last runner sequence the recording process applied; the next one replays from after it.
-	LastSeq         uint64                        `json:"last_seq"`
-	Launcher        string                        `json:"launcher"`
-	Cwd             string                        `json:"cwd"`
-	Born            time.Time                     `json:"born"`
-	LastActive      time.Time                     `json:"last_active"`
-	ParentTextAt    time.Time                     `json:"parent_text_at,omitzero"`
-	Mode            string                        `json:"mode,omitempty"`
-	Effort          string                        `json:"effort,omitempty"`
-	Model           modelExecution                `json:"model"`
-	Fingerprint     string                        `json:"fingerprint,omitempty"`
-	ProcKey         string                        `json:"proc_key,omitempty"`
-	SupervisionRole assistantwire.SupervisionRole `json:"supervision_role,omitempty"`
-	Instructions    string                        `json:"instructions,omitempty"`
-	CatalogDigest   string                        `json:"catalog_digest,omitempty"`
-	CanBypass       bool                          `json:"can_bypass,omitempty"`
-	Busy            bool                          `json:"busy,omitempty"`
-	FinalMessage    bool                          `json:"final_message,omitempty"`
-	Context         int                           `json:"context,omitempty"`
-	CompactIdleAt   int                           `json:"compact_idle_at,omitempty"`
-	DeclaredWindow  int                           `json:"declared_window,omitempty"`
-	Tasks           []string                      `json:"tasks,omitempty"`
-	TasksObserved   bool                          `json:"tasks_observed,omitempty"`
-	CodexRoutine    string                        `json:"codex_routine,omitempty"`
-	WritePolicy     proto.AssistantWriteBoundary  `json:"write_policy,omitzero"`
-	Categories      string                        `json:"categories,omitempty"`
-	CategoriesSet   bool                          `json:"categories_known,omitempty"`
-	CategoriesFile  string                        `json:"categories_file,omitempty"`
-	CategoriesLive  bool                          `json:"categories_live,omitempty"`
-	Guest           bool                          `json:"guest,omitempty"`
-	Visitor         bool                          `json:"visitor,omitempty"`
-	Origin          string                        `json:"origin,omitempty"`
-	Endpoint        string                        `json:"endpoint,omitempty"`
-	ClaudeVersion   string                        `json:"claude_version,omitempty"`
-	ReplyModel      string                        `json:"reply_model,omitempty"`
-	Partial         string                        `json:"partial,omitempty"`
-	InitSeen        bool                          `json:"init_seen,omitempty"`
-	Lifecycle       bool                          `json:"lifecycle,omitempty"`
-	TUI             bool                          `json:"tui,omitempty"`
-	InputJournal    string                        `json:"input_journal,omitempty"`
-	InputLaunch     string                        `json:"input_launch,omitempty"`
-	CacheBase       string                        `json:"cache_base,omitempty"`
-	Gate            bool                          `json:"gate,omitempty"`
-	Leases          []larkgate.Lease              `json:"leases,omitempty"`
-}
-
 // runnerRecords serializes record writes and removals in this process, and remembers what was last written.
 // It is the process-long RecordStore for runner handover records. The startup handover entrypoints run before
 // a Node/Resident kernel is attached and are reached from the node process entry, so this remains a package
@@ -137,7 +78,7 @@ type runnerRecord struct {
 var runnerRecords = resident.NewRecordStore()
 
 // writeRunnerRecord writes rec unless it is what was written last, or still (when given) says it no longer holds.
-func writeRunnerRecord(dataDir string, rec runnerRecord, still func() bool) error {
+func writeRunnerRecord(dataDir string, rec nodeassistant.RunnerRecord, still func() bool) error {
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -537,7 +478,7 @@ func (s *runnerHostStream) Close() error { return s.client.Close() }
 
 // legacyRunnerRecord is one v1 handover record a starting image found, as read and as decoded.
 type legacyRunnerRecord struct {
-	rec runnerRecord
+	rec nodeassistant.RunnerRecord
 	raw []byte
 }
 
@@ -554,7 +495,7 @@ func readRunnerRecords(dataDir string, logf func(string, ...any)) map[string]leg
 			continue
 		}
 		path := runnerRecordPath(dataDir, conv)
-		var rec runnerRecord
+		var rec nodeassistant.RunnerRecord
 		b, err := os.ReadFile(path)
 		if err == nil {
 			err = json.Unmarshal(b, &rec)

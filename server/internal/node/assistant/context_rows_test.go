@@ -1,4 +1,4 @@
-package node
+package assistant
 
 import (
 	"slices"
@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -212,12 +214,12 @@ func TestSnapshotLeaderDecisionsRowDelta(t *testing.T) {
 	kept := []string{"Use staged rollout for all hub upgrades", "Keep beta channel builds separate from stable", "Require targeted race tests before merge"}
 	first := "- 现在：10:00\n" + render(append(kept, "Hold migration PR until backup completes")...)
 	second := "- 现在：10:05\n" + render(append([]string{"Ship hotfix directly to canary"}, kept...)...)
-	n := assistantNode(t)
-	block1, commit1 := n.turnContext("conv-lead", contextAnswer{Text: first})
+	n := newContextChat()
+	block1, commit1 := n.turnContext("conv-lead", first, "", "")
 	commit1()
 	view := readBlock(t, nil, block1)
 
-	block2, commit2 := n.turnContext("conv-lead", contextAnswer{Text: second})
+	block2, commit2 := n.turnContext("conv-lead", second, "", "")
 	commit2()
 	for _, kept := range kept {
 		if strings.Contains(block2, kept) {
@@ -246,8 +248,8 @@ func TestTurnContextIsWholeAfterCompactionAndRestart(t *testing.T) {
 	first := snapshotOf(now, tasksOf(rowLogin, rowDocs, rowDeploy))
 	changed := strings.Replace(rowLogin, "在跑测试", "测试过了", 1)
 	second := snapshotOf(now, tasksOf(changed, rowDocs, rowDeploy))
-	send := func(n *Node, snapshot string) string {
-		block, commit := n.turnContext(id, contextAnswer{Text: snapshot})
+	send := func(n *contextChat, snapshot string) string {
+		block, commit := n.turnContext(id, snapshot, "", "")
 		commit()
 		return block
 	}
@@ -255,25 +257,38 @@ func TestTurnContextIsWholeAfterCompactionAndRestart(t *testing.T) {
 		return "<persona-context>\n" + fullIntro + "\n" + snapshot + "\n</persona-context>"
 	}
 
-	n := assistantNode(t)
+	n := newContextChat()
 	if block := send(n, first); block != wholeBlock(first) {
 		t.Fatalf("a new conversation:\n%s", block)
 	}
 	if block, want := send(n, second), deltaBlock(now, tasksKey+rowsMark+"：", changed); block != want {
 		t.Fatalf("a changed row:\n%s\nwant\n%s", block, want)
 	}
-	n.contextCompacted(id)
+	n.ContextCompacted(NewModelRecords(n.state, func() {}), func() string { return "checkpoint-1" }, id)
 	if block := send(n, first); block != wholeBlock(first) {
 		t.Fatalf("after a compaction:\n%s", block)
 	}
-	if block := send(assistantNode(t), second); block != wholeBlock(second) {
+	if block := send(newContextChat(), second); block != wholeBlock(second) {
 		t.Fatalf("after a node restart:\n%s", block)
 	}
 	// A message that did not go out (no commit) leaves the conversation where it was: the row is told again.
-	if block, _ := n.turnContext(id, contextAnswer{Text: second}); !strings.Contains(block, changed) {
+	if block, _ := n.turnContext(id, second, "", ""); !strings.Contains(block, changed) {
 		t.Fatalf("an unsent block:\n%s", block)
 	}
 	if block, want := send(n, second), deltaBlock(now, tasksKey+rowsMark+"：", changed); block != want {
 		t.Fatalf("the row after an unsent block:\n%s\nwant\n%s", block, want)
 	}
+}
+
+type contextChat struct {
+	Owner
+	state *record.Store
+}
+
+func newContextChat() *contextChat { return &contextChat{state: recordtest.New(nil)} }
+
+func (n *contextChat) turnContext(id, snapshot, recoveryID, recovery string) (string, func()) {
+	st, _ := n.state.Get(id)
+	text, deliver := n.TurnContext(id, st, snapshot, recoveryID, recovery, "", 0)
+	return text, func() { deliver(n.state) }
 }

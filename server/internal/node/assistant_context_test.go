@@ -222,7 +222,7 @@ func TestSupervisionDecisionDelivery(t *testing.T) {
 	if got := send("card-3", first, second); strings.Contains(got, first.Choice) || strings.Contains(got, second.Choice) {
 		t.Fatalf("replayed unchanged decisions: %s", got)
 	}
-	n.contextCompacted(testThread)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, testThread)
 	if got := send("card-4", first, second); !strings.Contains(got, first.Choice) || !strings.Contains(got, second.Choice) {
 		t.Fatalf("missing decisions after compaction: %s", got)
 	}
@@ -251,7 +251,7 @@ func TestSupervisionDecisionNeedsSuccessfulTurn(t *testing.T) {
 				p.CommandLifecycle(id, "cancelled")
 				success()
 			case "compaction during write":
-				n.contextCompacted(testThread)
+				n.processes.ContextCompacted(n.recoveryRecords(), newUUID, testThread)
 				commit()
 				success()
 			case "replacement process":

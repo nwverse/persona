@@ -387,7 +387,7 @@ func TestExternalCancelAsTheAdapterStartsFreesItsSlot(t *testing.T) {
 		cliWait(t, "the adapter's first line", func() bool { return f.file("printed") != "" })
 		f.n.processes.CancelExternalStarts(id)
 	}}
-	p, err := f.n.startPrepared(ctx, id, f.dir, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd}, execution.Execution, nil, runner, effects))
+	p, err := f.n.seat().StartPrepared(ctx, id, f.dir, launcher, false, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd}, execution.Execution, nil, runner, effects))
 	if err == nil || p == nil {
 		t.Fatalf("a start cancelled once its program ran: process %v, %v", p, err)
 	}
