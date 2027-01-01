@@ -361,7 +361,7 @@ func TestUsageByAgent(t *testing.T) {
 }
 
 // Existing databases that already finished codex/traex backfill before .jsonl.zst support automatically repair missing
-// hours via PutUsageBackfillZst while preserving legacy agent='' rows and existing same-hour rows, remaining idempotent
+// hours via PutUsageBackfillZst while preserving legacy agent=” rows and existing same-hour rows, remaining idempotent
 // on replay, and keeping legacy records synced on fresh installs for safe rollback (#32513).
 func TestUsageBackfillZstRepairAndIdempotency(t *testing.T) {
 	d, _ := openUsageStore(t)

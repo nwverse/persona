@@ -557,7 +557,7 @@ func (s *Store) PutUsageBackfill(ctx context.Context, machine string, agents []s
 // PutUsageBackfillZst is PutUsageBackfill for a node that decompresses .jsonl.zst transcripts: zst-capable agents
 // advance their "<agent>:zst" progress records (and also advance their legacy "<agent>" records' through/done_at so a
 // temporary rollback to an older node does not re-scan), while storing rows under the canonical agent name and
-// preserving legacy agent='' and existing same-hour rows without doubling.
+// preserving legacy agent=” and existing same-hour rows without doubling.
 func (s *Store) PutUsageBackfillZst(ctx context.Context, machine string, agents []string, buckets []proto.UsageBucket, through time.Time, done bool) (stored int, err error) {
 	return s.putUsageBackfill(ctx, machine, agents, buckets, through, done, true)
 }
