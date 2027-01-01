@@ -213,11 +213,12 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 	if _, err := c.waitPreparedCard(ctx, proto.Interaction{}, approval.Operation{}); !errors.Is(err, approval.ErrNotApplied) {
 		t.Fatalf("nil prepared-card collaborator err = %v, want approval.ErrNotApplied", err)
 	}
-	// Watch change broadcast uses platform.Base.Event with EventExternalWatchesChanged.
+	// Nil watches-changed notifier is a safe no-op; wired notifier is invoked.
 	c.watchesChanged(ctx)
-	events := base.Events()
-	if len(events) != 1 || events[0]["type"] != string(assistantwire.EventExternalWatchesChanged) {
-		t.Fatalf("watchesChanged events = %+v, want type=%s", events, assistantwire.EventExternalWatchesChanged)
+	notified := 0
+	New(h, WithWatchesChanged(func(context.Context) { notified++ })).watchesChanged(ctx)
+	if notified != 1 {
+		t.Fatalf("watchesChanged invoked %d times, want 1", notified)
 	}
 }
 

@@ -47,6 +47,7 @@ type Component struct {
 	guestsOf                   func() *meetingbook.Port
 	pageRoutineOf              func() PageRoutineChecker
 	preparedCardOf             func() PreparedCardWaiter
+	onWatchesChanged           func(context.Context)
 	onSendFact                 func(connectorwire.SentAsUser, int64)
 	isLeaderCaller             func(context.Context, string, string) bool
 	sourceRequiresChosenSender func(source string) bool
@@ -87,6 +88,11 @@ func WithPageRoutine(fn func() PageRoutineChecker) Option {
 // WithPreparedCard wires the prepared approval card waiter; nil fails closed with approval.ErrNotApplied.
 func WithPreparedCard(fn func() PreparedCardWaiter) Option {
 	return func(c *Component) { c.preparedCardOf = fn }
+}
+
+// WithWatchesChanged registers the typed-event broadcaster invoked when watch rules change.
+func WithWatchesChanged(fn func(context.Context)) Option {
+	return func(c *Component) { c.onWatchesChanged = fn }
 }
 
 // WithSendFactNotifier registers an async post-settlement send fact observer.

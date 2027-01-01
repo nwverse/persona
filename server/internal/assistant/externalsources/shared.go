@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -145,7 +144,10 @@ func (c *Component) waitPreparedCard(ctx context.Context, ix proto.Interaction, 
 }
 
 func (c *Component) watchesChanged(ctx context.Context) {
-	c.host.Event(ctx, map[string]any{"type": string(assistantwire.EventExternalWatchesChanged)})
+	if c == nil || c.onWatchesChanged == nil {
+		return
+	}
+	c.onWatchesChanged(ctx)
 }
 
 func (c *Component) toolsNamed(ctx context.Context, names ...string) []proto.Tool {

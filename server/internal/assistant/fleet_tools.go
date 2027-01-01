@@ -753,6 +753,7 @@ func (s *Service) externalSources() *externalsources.Component {
 		externalsources.WithGuests(func() *meetingbook.Port { p := s.guestBook(); return &p }),
 		externalsources.WithPageRoutine(func() externalsources.PageRoutineChecker { return s.pageRoutine() }),
 		externalsources.WithPreparedCard(func() externalsources.PreparedCardWaiter { return preparedFor(s) }),
+		externalsources.WithWatchesChanged(s.broadcastWatchesChanged),
 	).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
 }
