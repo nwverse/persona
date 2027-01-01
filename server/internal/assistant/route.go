@@ -497,6 +497,9 @@ func (h directionHandoffHost) Location(ctx context.Context) *time.Location { ret
 func (h directionHandoffHost) ConversationAvailable(ctx context.Context, machine, id string) error {
 	return h.s.conversationAvailable(ctx, machine, id)
 }
+func (h directionHandoffHost) ConversationSpace(ctx context.Context, id string) (string, bool) {
+	return h.s.conversationSpace(ctx, id)
+}
 
 func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) (string, string, string, bool, error) {
 	s := h.s

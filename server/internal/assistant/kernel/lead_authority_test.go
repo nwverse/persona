@@ -15,7 +15,7 @@ func TestAuthorizeDirectionView(t *testing.T) {
 	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	sameMachine := func(a, b string) bool { return a != "" && b != "" && a == b }
 
-	native := modapi.WorkspaceDirection{ID: "conv-lead", TenureID: "tenure-native"}
+	native := modapi.WorkspaceDirection{ID: "dir-native", Lead: "conv-lead", TenureID: "tenure-native"}
 	external := modapi.WorkspaceDirection{
 		ID: "dir-external", TenureID: "tenure-external",
 		MachineID: "mac-1", SessionID: "agent-seat-1",
@@ -38,7 +38,7 @@ func TestAuthorizeDirectionView(t *testing.T) {
 		},
 		{
 			name:        "native lead with matching machine",
-			view:        modapi.WorkspaceDirection{ID: "conv-lead", TenureID: "tenure-native", MachineID: "mac-1"},
+			view:        modapi.WorkspaceDirection{ID: "dir-native", Lead: "conv-lead", TenureID: "tenure-native", MachineID: "mac-1"},
 			call:        modapi.ToolCall{Machine: wireids.MachineID("mac-1"), Session: "conv-lead"},
 			sameMachine: sameMachine, wantTenure: "tenure-native",
 		},
@@ -46,6 +46,18 @@ func TestAuthorizeDirectionView(t *testing.T) {
 			name:        "former lead session after handover",
 			view:        native,
 			call:        modapi.ToolCall{Session: "conv-old-lead"},
+			sameMachine: sameMachine, wantErr: true,
+		},
+		{
+			name:        "a session spelled like the direction",
+			view:        native,
+			call:        modapi.ToolCall{Session: "dir-native"},
+			sameMachine: sameMachine, wantErr: true,
+		},
+		{
+			name:        "a direction with nobody in the seat",
+			view:        modapi.WorkspaceDirection{ID: "dir-native", TenureID: "tenure-native"},
+			call:        modapi.ToolCall{Session: "dir-native"},
 			sameMachine: sameMachine, wantErr: true,
 		},
 		{
@@ -72,7 +84,7 @@ func TestAuthorizeDirectionView(t *testing.T) {
 		},
 		{
 			name:        "direction without an authoritative seat tenure",
-			view:        modapi.WorkspaceDirection{ID: "conv-legacy"},
+			view:        modapi.WorkspaceDirection{ID: "conv-legacy", Lead: "conv-legacy"},
 			call:        modapi.ToolCall{Session: "conv-legacy"},
 			sameMachine: sameMachine, wantErr: true,
 		},
@@ -133,7 +145,7 @@ func TestAuthorizeDirectionView(t *testing.T) {
 // The fixed table above remains the retained regression example for each rejection class.
 func TestRapidAuthorizeDirectionView(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
-		const directionID = "dir-property"
+		const directionID, lead = "dir-property", "conv-property"
 		hasTenure := rapid.Bool().Draw(rt, "has_tenure")
 		tenure := ""
 		if hasTenure {
@@ -150,7 +162,7 @@ func TestRapidAuthorizeDirectionView(t *testing.T) {
 			machine = rapid.StringMatching(`mac-[0-9]{1,3}`).Draw(rt, "machine")
 		}
 		ended := rapid.Bool().Draw(rt, "ended")
-		session := rapid.SampledFrom([]string{"", directionID, seatID, "session-other", "agent-9"}).Draw(rt, "call_session")
+		session := rapid.SampledFrom([]string{"", directionID, lead, seatID, "session-other", "agent-9"}).Draw(rt, "call_session")
 		callMachine := ""
 		if hasMachine {
 			callMachine = rapid.SampledFrom([]string{"", machine, "mac-9"}).Draw(rt, "call_machine")
@@ -165,6 +177,8 @@ func TestRapidAuthorizeDirectionView(t *testing.T) {
 		}
 		if externalSeat {
 			view.SessionID = modapi.WorkspaceSessionID(seatID)
+		} else {
+			view.Lead = lead
 		}
 		if ended {
 			view.EndedAt = time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
@@ -181,7 +195,7 @@ func TestRapidAuthorizeDirectionView(t *testing.T) {
 			if externalSeat {
 				wantUnauthorized = session != seatID
 			} else {
-				wantUnauthorized = session != directionID
+				wantUnauthorized = session != lead
 			}
 		}
 		if !wantUnauthorized && hasMachine {
