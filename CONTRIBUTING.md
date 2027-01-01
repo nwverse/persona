@@ -78,7 +78,7 @@ the files.
 
 **Exception: tests on `guard` paths.** A `guard` line in [`schema/core-paths.txt`](schema/core-paths.txt) names a check that
 protects Core, or a file or directory such a check relies on. Tests and `testdata` there count as Core changes too. For
-example, changing only a `*_test.go` file under `server/internal/archguard` still needs the steps below.
+example, follow the steps below even when you change only a `*_test.go` file under `server/internal/archguard`.
 
 **What to do when your PR touches it:**
 
@@ -90,10 +90,15 @@ example, changing only a `*_test.go` file under `server/internal/archguard` stil
    no module references, no UI dependency, typed core values, careful data-model changes).
 
 **Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths, `guard` tests included.
-It reports what is missing in a notice and does not fail for it, so a passing run does not mean the Core rules are met.
-Editing the description or adding a label reruns the check. The local `scripts/hooks/core-change-check.py <PR number>` stays
-advisory for visibility (#17195), while `ma-review` and `ma-merge` expect the label, the explanation and the owners' review,
-and enforce the Extension-First ladder and Q1–Q3 admission rules semantically before merging. `scripts/test/test_core_paths.py`,
+It reports what is missing in a notice and does not fail for it. Editing the description or adding a label reruns the check.
+The local `scripts/hooks/core-change-check.py <PR number>` stays advisory for visibility (#17195), while `ma-review` and
+`ma-merge` enforce the Extension-First ladder and Q1–Q3 admission rules semantically before merging non-test Core changes.
+
+The `ma-review` and `ma-merge` instructions currently exempt pure-test changes without singling out `guard` paths. Do not rely
+on them to ask for anything on a PR that changes only `guard` tests: add the label and falsifiable Q1–Q3 answers
+yourself, and ask the Core owners to review it. Whether GitHub requires that review before a merge is the separate branch setting in step 4.
+
+`scripts/test/test_core_paths.py`,
 `scripts/test/test_codeowners.py` (regenerate the block with `python3 scripts/hooks/codeowners.py --write` after editing the
 list) and `scripts/test/test_core_references_no_module.py` (core and panel never import a module) run in `scripts/ci/scripts.sh`.
 Run any of them locally with `python3 scripts/test/<name>.py`.

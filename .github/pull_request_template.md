@@ -6,7 +6,7 @@
 
 ## Why this must change the core
 
-<!-- Only when the PR changes a tier-core path in schema/core-paths.txt. Tests-only changes are exempt, unless a `guard` line in that file covers the test. PR Fast Guards only reports a missing label or explanation in a notice; managed review expects the label, the answers and the owners' review. Add the label `core-change` and answer all three questions below with falsifiable evidence, not "n/a". Triage in this order, first fit wins:
+<!-- Only when the PR changes a tier-core path in schema/core-paths.txt. Ordinary tests are exempt; tests covered by a `guard` line in that file are not. Add the label `core-change`, ask the Core owners to review, and answer all three questions below with falsifiable evidence, not "n/a". PR Fast Guards only reports a missing label or explanation in a notice, so do this even if no check asks. Triage in this order, first fit wins:
   1. Standalone extension under top-level extensions/<id>/ — first check existing extensions/ to extend a matching extension, otherwise create a new extensions/<id>/ (the default for every new vertical feature);
   2. Thinnest generic or explicitly experimental Core seam, with the business still shipped in extensions/<id>/;
   3. Bundled server/extensions/<id> — only for a hard offline-first / startup-before-install / existing-install migration constraint, with Core approval and a builtin_standard entry;
