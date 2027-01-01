@@ -25,6 +25,7 @@
 package cronrule
 
 import (
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,31 @@ import (
 
 // cronStar is robfig's mark of a field written as * (its starBit): a day field with it leaves the other one in charge.
 const cronStar = 1 << 63
+
+const (
+	allMinutesMask uint64 = (1 << 60) - 1        // bits 0..59
+	allHoursMask   uint64 = (1 << 24) - 1        // bits 0..23
+	allDomMask     uint64 = ((1 << 31) - 1) << 1 // bits 1..31
+	allMonthsMask  uint64 = ((1 << 12) - 1) << 1 // bits 1..12
+	allDowMask     uint64 = (1 << 7) - 1         // bits 0..6
+
+	monthsWith30Mask uint64 = allMonthsMask &^ (1 << uint(time.February))
+	monthsWith31Mask uint64 = (1 << uint(time.January)) |
+		(1 << uint(time.March)) |
+		(1 << uint(time.May)) |
+		(1 << uint(time.July)) |
+		(1 << uint(time.August)) |
+		(1 << uint(time.October)) |
+		(1 << uint(time.December))
+)
+
+const (
+	cadenceCustom = iota
+	cadenceHourly
+	cadenceDaily
+	cadenceWeekly
+	cadenceMonthly
+)
 
 var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
@@ -74,6 +100,83 @@ func (c Rule) Expr() string { return c.expr }
 
 // IsZero reports whether c is the zero Rule (no parsed expression).
 func (c Rule) IsZero() bool { return c.spec == nil }
+
+// MatchesClock reports whether c's parsed hour and minute fields include hour:minute.
+func (c Rule) MatchesClock(hour, minute int) bool {
+	if c.spec == nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return false
+	}
+	return c.spec.Hour&(uint64(1)<<uint(hour)) != 0 && c.spec.Minute&(uint64(1)<<uint(minute)) != 0
+}
+
+// IsHourly reports whether c runs at the same single minute of every hour on every calendar day of the year.
+func (c Rule) IsHourly() bool { return c.cadence() == cadenceHourly }
+
+// IsDaily reports whether c runs at the same single wall-clock time on every calendar day of the year.
+func (c Rule) IsDaily() bool { return c.cadence() == cadenceDaily }
+
+// IsWeekly reports whether c runs at the same single wall-clock time on the same single weekday of every week of the year.
+func (c Rule) IsWeekly() bool { return c.cadence() == cadenceWeekly }
+
+// IsMonthly reports whether c runs at the same single wall-clock time on the same single day of every month
+// that contains that date (days 29–31 skip shorter months).
+func (c Rule) IsMonthly() bool { return c.cadence() == cadenceMonthly }
+
+// cadence classifies whether c runs on an unbroken hourly, daily, weekly, or fixed-day monthly
+// wall-clock cadence across all months and days (including monthly rules on days 29–31 that skip
+// months without that date). Restricted hour ranges, weekday subsets, partial-year month sets, and
+// other irregular schedules return cadenceCustom.
+func (c Rule) cadence() int {
+	if c.spec == nil {
+		return cadenceCustom
+	}
+	mins := c.spec.Minute & allMinutesMask
+	if bits.OnesCount64(mins) != 1 {
+		return cadenceCustom
+	}
+	hours := c.spec.Hour & allHoursMask
+	months := c.spec.Month & allMonthsMask
+	dom := c.spec.Dom & allDomMask
+	dow := c.spec.Dow & allDowMask
+	andDays := c.spec.Dom&cronStar != 0 || c.spec.Dow&cronStar != 0
+
+	allDom := dom == allDomMask
+	allDow := dow == allDowMask
+	everyDay := months == allMonthsMask && ((andDays && allDom && allDow) || (!andDays && (allDom || allDow)))
+
+	if hours == allHoursMask {
+		if everyDay {
+			return cadenceHourly
+		}
+		return cadenceCustom
+	}
+	if bits.OnesCount64(hours) != 1 {
+		return cadenceCustom
+	}
+	if everyDay {
+		return cadenceDaily
+	}
+	if !andDays {
+		return cadenceCustom
+	}
+	if months == allMonthsMask && allDom && bits.OnesCount64(dow) == 1 {
+		return cadenceWeekly
+	}
+	if bits.OnesCount64(dom) == 1 && allDow {
+		day := bits.TrailingZeros64(dom)
+		reqMonths := allMonthsMask
+		switch day {
+		case 30:
+			reqMonths = monthsWith30Mask
+		case 31:
+			reqMonths = monthsWith31Mask
+		}
+		if months&reqMonths == reqMonths {
+			return cadenceMonthly
+		}
+	}
+	return cadenceCustom
+}
 
 // Parse reads a cron expression; minGap is the fewest minutes two runs may be apart (the assistant passes its
 // interval minimum). The errors say what is wrong in the user's words (English for the tools).
