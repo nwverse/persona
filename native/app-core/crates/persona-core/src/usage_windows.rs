@@ -76,18 +76,23 @@ pub struct Projection<'a> {
 
 pub fn project(input: &Input) -> Projection<'_> {
     let now = input.0.now.0;
-    let mut visible = Vec::new();
+    let mut visible = Vec::with_capacity(input.0.accounts.len());
     let mut rows = Vec::with_capacity(input.0.accounts.len());
     for account in &input.0.accounts {
         let stale = account.reading.is_stale(now);
-        let too_old = account
-            .sampled_at
-            .as_deref()
-            .and_then(utc_timestamp)
-            .is_some_and(|at| now - at > MAX_AGE_NS);
         let mut windows = Vec::new();
-        if !too_old && !(stale && account.hide_stale_windows == Some(true)) {
-            for (i, window) in account.windows.iter().flatten().enumerate() {
+        // Always report staleness, but only parse the sample time if a window
+        // could survive the policy mask. A missing or malformed sample is not old.
+        if let Some(candidates) = account.windows.as_deref()
+            && !candidates.is_empty()
+            && !(stale && account.hide_stale_windows == Some(true))
+            && !account
+                .sampled_at
+                .as_deref()
+                .and_then(utc_timestamp)
+                .is_some_and(|at| now - at > MAX_AGE_NS)
+        {
+            for (i, window) in candidates.iter().enumerate() {
                 // Web liveAccounts: a missing reset is open-ended; a nonempty reset must be in the future.
                 let reset = window.resets_at.as_deref().unwrap_or_default();
                 if reset.is_empty() || utc_timestamp(reset).is_some_and(|at| at > now) {

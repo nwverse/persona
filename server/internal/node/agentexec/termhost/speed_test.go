@@ -66,15 +66,14 @@ func TestFastModelAndVersionAtLeast(t *testing.T) {
 }
 
 type fakeClaudeSpeedDeps struct {
-	path         string
-	allowed      bool
-	before       string
-	after        string
-	onPrompt     func(cmd string) error
-	refreshed    bool
-	notified     bool
-	typedCmd     string
-	pollInterval time.Duration
+	path      string
+	allowed   bool
+	before    string
+	after     string
+	onPrompt  func(cmd string) error
+	refreshed bool
+	notified  bool
+	typedCmd  string
 }
 
 func (d *fakeClaudeSpeedDeps) TranscriptPath(string) string                         { return d.path }
@@ -98,15 +97,10 @@ func (d *fakeClaudeSpeedDeps) Uncertain(err error) error       { return err }
 func (d *fakeClaudeSpeedDeps) Typed(_, cmd string)             { d.typedCmd = cmd }
 func (d *fakeClaudeSpeedDeps) RefreshMeta(string, os.FileInfo) { d.refreshed = true }
 func (d *fakeClaudeSpeedDeps) NotifySessionsSoon()             { d.notified = true }
-func (d *fakeClaudeSpeedDeps) WaitTimeout() time.Duration      { return 120 * time.Millisecond }
-func (d *fakeClaudeSpeedDeps) PollInterval() time.Duration {
-	if d.pollInterval != 0 {
-		return d.pollInterval
-	}
-	return 10 * time.Millisecond
-}
 
 func TestSetClaudeSpeedStateMachine(t *testing.T) {
+	timing := NewSpeedTiming(120*time.Millisecond, 10*time.Millisecond)
+
 	t.Run("confirms applied speed from transcript", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "claude.jsonl")
 		if err := os.WriteFile(path, []byte(`{"type":"assistant"}`+"\n"), 0o600); err != nil {
@@ -127,7 +121,7 @@ func TestSetClaudeSpeedStateMachine(t *testing.T) {
 				return f.Close()
 			},
 		}
-		if err := SetClaudeSpeed(d, context.Background(), "s1", "w1:p1", "priority"); err != nil {
+		if err := SetClaudeSpeed(context.Background(), d, d, timing, "s1", "w1:p1", "priority"); err != nil {
 			t.Fatalf("SetClaudeSpeed: %v", err)
 		}
 		if !d.refreshed || !d.notified {
@@ -139,7 +133,7 @@ func TestSetClaudeSpeedStateMachine(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "claude.jsonl")
 		_ = os.WriteFile(path, []byte("{}\n"), 0o600)
 		d := &fakeClaudeSpeedDeps{path: path, allowed: true, after: "⎿ Fast mode requires usage credits"}
-		err := SetClaudeSpeed(d, context.Background(), "s1", "w1:p1", "priority")
+		err := SetClaudeSpeed(context.Background(), d, d, timing, "s1", "w1:p1", "priority")
 		var refused *SpeedRefused
 		if !errors.As(err, &refused) || refused.Reason() != "Fast mode requires usage credits" {
 			t.Fatalf("err = %v, want *SpeedRefused", err)
@@ -150,7 +144,7 @@ func TestSetClaudeSpeedStateMachine(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "claude.jsonl")
 		_ = os.WriteFile(path, []byte("{}\n"), 0o600)
 		d := &fakeClaudeSpeedDeps{path: path, allowed: false}
-		if err := SetClaudeSpeed(d, context.Background(), "s1", "w1:p1", "priority"); !errors.Is(err, ErrSpeedUnsupported) {
+		if err := SetClaudeSpeed(context.Background(), d, d, timing, "s1", "w1:p1", "priority"); !errors.Is(err, ErrSpeedUnsupported) {
 			t.Fatalf("err = %v, want ErrSpeedUnsupported", err)
 		}
 	})
@@ -159,7 +153,7 @@ func TestSetClaudeSpeedStateMachine(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "claude.jsonl")
 		_ = os.WriteFile(path, []byte("{}\n"), 0o600)
 		d := &fakeClaudeSpeedDeps{path: path, allowed: true}
-		if err := SetClaudeSpeed(d, context.Background(), "s1", "w1:p1", "default"); !errors.Is(err, ErrSpeedUnconfirmed) {
+		if err := SetClaudeSpeed(context.Background(), d, d, timing, "s1", "w1:p1", "default"); !errors.Is(err, ErrSpeedUnconfirmed) {
 			t.Fatalf("err = %v, want ErrSpeedUnconfirmed", err)
 		}
 	})
@@ -167,8 +161,9 @@ func TestSetClaudeSpeedStateMachine(t *testing.T) {
 	t.Run("non-positive PollInterval does not panic", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "claude.jsonl")
 		_ = os.WriteFile(path, []byte("{}\n"), 0o600)
-		d := &fakeClaudeSpeedDeps{path: path, allowed: true, pollInterval: -time.Millisecond}
-		if err := SetClaudeSpeed(d, context.Background(), "s1", "w1:p1", "default"); !errors.Is(err, ErrSpeedUnconfirmed) {
+		d := &fakeClaudeSpeedDeps{path: path, allowed: true}
+		negTiming := NewSpeedTiming(120*time.Millisecond, -time.Millisecond)
+		if err := SetClaudeSpeed(context.Background(), d, d, negTiming, "s1", "w1:p1", "default"); !errors.Is(err, ErrSpeedUnconfirmed) {
 			t.Fatalf("err = %v, want ErrSpeedUnconfirmed", err)
 		}
 	})

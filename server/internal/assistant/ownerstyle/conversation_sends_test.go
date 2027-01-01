@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,9 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,38 +47,22 @@ type convSendsHub struct {
 	repoConf string
 }
 
-func (h *convSendsHub) Store() platform.Store                                     { return h.st }
-func (h *convSendsHub) HandleFallback(string, http.HandlerFunc)                   {}
-func (h *convSendsHub) Connected() bool                                           { return true }
-func (h *convSendsHub) EventPublisher() knowledge.EventPublisher                  { return nil }
-func (h *convSendsHub) Owner(context.Context) string                              { return "Alex" }
-func (h *convSendsHub) OwnerLanguage() i18n.Lang                                  { return i18n.Default }
-func (h *convSendsHub) SavedZone(context.Context) (*time.Location, bool)          { return time.UTC, true }
-func (h *convSendsHub) SavedOwnerAliases(context.Context) ([]string, bool)        { return nil, true }
-func (h *convSendsHub) TopicsNow() bool                                           { return false }
-func (h *convSendsHub) ModuleSwitch() moduleswitch.Set                            { return moduleswitch.Set{} }
+func (h *convSendsHub) Store() platform.Store { return h.st }
+func (h *convSendsHub) SavedProfile(context.Context) (knowledge.SavedProfileView, bool) {
+	return knowledge.NewSavedProfileView(time.UTC, nil), true
+}
+func (h *convSendsHub) RecordingRetention() knowledge.RecordingRetentionView {
+	return knowledge.NewRecordingRetentionView(0, 0, 0)
+}
 func (h *convSendsHub) PurposeModel(string) *ai.Client                            { return ai.New(ai.Config{}) }
 func (h *convSendsHub) ExtensionGrant(context.Context, string) knowledge.DocGrant { return nil }
 func (h *convSendsHub) OpenTodoProjects(context.Context) ([]string, error)        { return nil, nil }
 func (h *convSendsHub) InboxOfKBChat(context.Context, *kb.Chat) []knowledge.ChatInboxItem {
 	return nil
 }
-func (h *convSendsHub) AttendResume(*kb.Engine) {}
-func (h *convSendsHub) DaySent(context.Context, *kb.Engine, assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return assistantwire.KBDayResult{}, nil
-}
-func (h *convSendsHub) EveningClock() (int, int)                      { return 21, 0 }
-func (h *convSendsHub) FinalPasses(context.Context)                   {}
-func (h *convSendsHub) HubSweep(*kb.Engine)                           {}
-func (h *convSendsHub) MeetingRoomsSweep(context.Context, *kb.Engine) {}
-func (h *convSendsHub) MinutesDaysNow() int                           { return 0 }
-func (h *convSendsHub) RecordingAudioDaysNow() int                    { return 0 }
-func (h *convSendsHub) RecordingHook(*kb.Engine)                      {}
-func (h *convSendsHub) RecordingOn() bool                             { return false }
-func (h *convSendsHub) RecordingModuleOn() bool                       { return false }
-func (h *convSendsHub) RecordingTextDaysNow() int                     { return 0 }
-func (h *convSendsHub) RecordingWait(time.Duration)                   {}
-func (h *convSendsHub) TranscriptionReadyCached() bool                { return false }
+func (h *convSendsHub) EveningClock() (int, int)       { return 21, 0 }
+func (h *convSendsHub) FinalPasses(context.Context)    {}
+func (h *convSendsHub) TranscriptionReadyCached() bool { return false }
 func (h *convSendsHub) TaskLessonSources(context.Context, []string) (bool, map[string]string) {
 	return false, nil
 }

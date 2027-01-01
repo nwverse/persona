@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::de::{Error, MapAccess, Visitor};
@@ -20,30 +21,36 @@ pub struct PageKey(String);
 /// Accept both historical space names and the old mobile extension prefix. Never fold the
 /// case or rewrite either component of an extension's opaque key.
 pub fn canonical_page_key(raw: &str) -> Option<PageKey> {
-    let key = PageKey::from(raw.to_owned());
-    (!key.0.is_empty()).then_some(key)
+    let key = canonical(raw);
+    (!key.is_empty()).then(|| PageKey(key.into_owned()))
+}
+
+fn canonical(raw: &str) -> Cow<'_, str> {
+    let key = raw.trim_matches(web_whitespace);
+    Cow::Borrowed(match key {
+        "knowledge" => "kb",
+        "schedules" => "routines",
+        "token_usage" | "resources" | "devices" => "machines",
+        "review_center" => "review-center",
+        "overview" => "home",
+        "todo" => "todos",
+        _ if let Some(path) = key.strip_prefix("extension:") => {
+            if path.contains('/') {
+                let mut out = String::with_capacity(2 + path.len());
+                out.push_str("p:");
+                out.push_str(path);
+                return Cow::Owned(out);
+            }
+            ""
+        }
+        _ => key,
+    })
 }
 
 impl From<String> for PageKey {
     fn from(raw: String) -> Self {
-        let key = raw.trim_matches(web_whitespace);
-        Self(match key {
-            "knowledge" => "kb".into(),
-            "schedules" => "routines".into(),
-            "token_usage" | "resources" | "devices" => "machines".into(),
-            "review_center" => "review-center".into(),
-            "overview" => "home".into(),
-            "todo" => "todos".into(),
-            _ if let Some(path) = key.strip_prefix("extension:") => {
-                if path.contains('/') {
-                    format!("p:{path}")
-                } else {
-                    String::new()
-                }
-            }
-            _ if key.len() == raw.len() => raw,
-            _ => key.to_owned(),
-        })
+        let key = canonical(&raw);
+        if key == raw { Self(raw) } else { Self(key.into_owned()) }
     }
 }
 
@@ -57,9 +64,12 @@ struct Keys(#[serde(deserialize_with = "keys")] Vec<PageKey>);
 
 // The hub may encode a nil list as null. Preserve first occurrence after normalization.
 fn keys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PageKey>, D::Error> {
-    let mut seen = HashSet::new();
     let mut keys = Option::<Vec<PageKey>>::deserialize(d)?.unwrap_or_default();
-    keys.retain(|k| !k.0.is_empty() && seen.insert(k.0.clone()));
+    // Borrow the normalized keys while marking first occurrences, then compact in place.
+    let mut seen = HashSet::with_capacity(keys.len());
+    let keep: Vec<_> = keys.iter().map(|k| !k.0.is_empty() && seen.insert(k)).collect();
+    let mut keep = keep.into_iter();
+    keys.retain(|_| keep.next().unwrap());
     Ok(keys)
 }
 
@@ -188,28 +198,32 @@ pub struct Projection<'a> {
 
 // `ordered` in sidebar-pages.ts inserts each new key before its next known neighbor.
 // Move the whole run ending at that neighbor instead of repeatedly searching and splicing.
-fn ordered<'a>(catalog: &[&'a Page], order: &[PageKey]) -> Vec<&'a Page> {
-    let anchors: HashSet<_> = order.iter().collect();
-    let mut runs = HashMap::new();
+fn ordered<'a>(catalog: Vec<&'a Page>, order: &[PageKey]) -> Vec<&'a Page> {
+    if order.is_empty() {
+        return catalog;
+    }
+    // Both sequences are already unique. A missing anchor leaves its slot empty.
+    let anchors: HashMap<_, _> = order.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    let mut runs = vec![&catalog[..0]; order.len()];
     let mut start = 0;
     for (i, page) in catalog.iter().enumerate() {
-        if anchors.contains(&page.k) {
-            runs.insert(&page.k, &catalog[start..=i]);
+        if let Some(&slot) = anchors.get(&page.k) {
+            runs[slot] = &catalog[start..=i];
             start = i + 1;
         }
     }
     let mut out = Vec::with_capacity(catalog.len());
-    for key in order {
-        if let Some(run) = runs.get(key) {
-            out.extend_from_slice(run);
-        }
+    for run in runs {
+        out.extend_from_slice(run);
     }
     out.extend_from_slice(&catalog[start..]);
     out
 }
 
+static DEFAULT_GROUP: GroupId = GroupId(String::new());
+
 // Keep even empty user groups. Catalog groups use their first declared title unless renamed.
-fn sections<'a>(catalog: &[&Page], prefs: &Pages) -> (Vec<Section<'a>>, HashMap<GroupId, usize>) {
+fn sections<'a, 'p>(catalog: &[&'p Page], prefs: &'p Pages) -> (Vec<Section<'a>>, HashMap<&'p GroupId, usize>) {
     let removed: HashSet<_> = prefs.removed.iter().collect();
     let mut declared = HashMap::new();
     let mut groups = Vec::new();
@@ -219,10 +233,10 @@ fn sections<'a>(catalog: &[&Page], prefs: &Pages) -> (Vec<Section<'a>>, HashMap<
             groups.push(group);
         }
     }
-    let mut out = Vec::new();
-    let mut indices = HashMap::new();
-    let mut add = |id: &GroupId, title: Option<&str>| {
-        indices.entry(id.clone()).or_insert_with(|| {
+    let mut out = Vec::with_capacity(groups.len() + 1);
+    let mut indices = HashMap::with_capacity(groups.len() + 1);
+    let mut add = |id: &'p GroupId, title: Option<&str>| {
+        indices.entry(id).or_insert_with(|| {
             out.push(Section {
                 id: id.clone(),
                 title: title.filter(|s| !s.is_empty()).map(str::to_owned),
@@ -232,7 +246,7 @@ fn sections<'a>(catalog: &[&Page], prefs: &Pages) -> (Vec<Section<'a>>, HashMap<
         });
     };
     if !prefs.groups.iter().any(|g| g.id.0.is_empty()) {
-        add(&GroupId::default(), None);
+        add(&DEFAULT_GROUP, None);
     }
     for g in &prefs.groups {
         if g.id.0.is_empty() || g.id.0.starts_with("u:") || declared.contains_key(&g.id) {
@@ -254,51 +268,69 @@ pub fn arrange_sidebar(input: &Input) -> Projection<'_> {
     let record = &input.0.record;
     let empty = Pages::default();
     let prefs = record.pages.as_deref().unwrap_or(&empty);
-    let mut seen = HashSet::new();
-    let catalog: Vec<&Page> = input
-        .0
-        .catalog
-        .iter()
-        .map(|p| &**p)
-        .filter(|p| !p.k.0.is_empty() && seen.insert(&p.k))
-        .collect();
+    let mut seen = HashSet::with_capacity(input.0.catalog.len());
+    let mut catalog = Vec::with_capacity(input.0.catalog.len());
+    for page in &input.0.catalog {
+        if !page.k.0.is_empty() && seen.insert(&page.k) {
+            catalog.push(&**page);
+        }
+    }
     let (mut sections, groups) = sections(&catalog, prefs);
-    let pages = ordered(&catalog, &prefs.order.0);
+    if record.sidebar_enabled.0.is_empty() {
+        // Empty sections and their titles are still part of a hidden sidebar.
+        return Projection {
+            shown: Vec::new(),
+            more: Vec::new(),
+            visible_keys: Vec::new(),
+            sections,
+        };
+    }
+    let pages = ordered(catalog, &prefs.order.0);
     let enabled: HashSet<_> = record.sidebar_enabled.0.iter().collect();
     let omitted: HashSet<_> = record.sidebar_omitted.0.iter().collect();
     let hidden: HashSet<_> = prefs.hidden.0.iter().collect();
     let shown: HashSet<_> = prefs.shown.0.iter().collect();
     let moved = |k: &PageKey| prefs.assign.0.get(k).and_then(|id| groups.get(id)).copied();
-    let chosen = |k: &PageKey| shown.contains(k) || moved(k).is_some();
-    // Reserve explicit extension placements first. Both passes precede the visibility mask:
-    // hiding one page must not silently promote another page out of More.
+    // Reserve explicit placements before masking. Once the cap is reached, the
+    // exact count cannot affect automatic placement, even for omitted pages.
     let mut extensions = pages
         .iter()
-        .filter(|p| p.k.0.starts_with("p:") && !hidden.contains(&p.k) && chosen(&p.k))
+        .filter(|p| {
+            p.k.0.starts_with("p:") && !hidden.contains(&p.k) && (shown.contains(&p.k) || moved(&p.k).is_some())
+        })
+        .take(EXTENSION_CAP)
         .count();
-    let mut visible_keys = Vec::new();
+    let mut visible_keys = Vec::with_capacity(pages.len().min(enabled.len()));
     let mut more = Vec::new();
     for page in pages {
         let key = &page.k;
+        let visible = enabled.contains(key) && !omitted.contains(key);
+        if !visible && extensions == EXTENSION_CAP {
+            continue;
+        }
+        let moved = moved(key);
         let declared = page.declared_group().and_then(|g| groups.get(&g.id)).copied();
         let listed = !hidden.contains(key)
-            && (chosen(key) || page.top || {
+            && (moved.is_some() || shown.contains(key) || page.top || {
                 let automatic = key.0.starts_with("p:") && declared.is_some() && extensions < EXTENSION_CAP;
                 extensions += usize::from(automatic);
                 automatic
             });
-        if !enabled.contains(key) || omitted.contains(key) {
+        if !visible {
             continue;
         }
         visible_keys.push(key);
         if listed {
-            let section = moved(key).or(declared).unwrap_or_else(|| groups[&GroupId::default()]);
+            let section = moved.or(declared).unwrap_or_else(|| groups[&DEFAULT_GROUP]);
             sections[section].pages.push(key);
         } else {
             more.push(key);
         }
     }
-    let shown = sections.iter().flat_map(|s| s.pages.iter().copied()).collect();
+    let mut shown = Vec::with_capacity(visible_keys.len() - more.len());
+    for section in &sections {
+        shown.extend_from_slice(&section.pages);
+    }
     Projection {
         shown,
         more,

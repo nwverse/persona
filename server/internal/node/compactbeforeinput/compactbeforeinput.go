@@ -25,9 +25,18 @@ const (
 	// PollInterval paces completion waits. It is short enough that a settled compaction releases the message promptly
 	// and long enough not to spin on the process and state locks.
 	PollInterval = 25 * time.Millisecond
+	// DefaultCompactionTimeout bounds an explicit wait when no custom timeout is configured.
+	DefaultCompactionTimeout = 10 * time.Minute
 	// DeliveryWait bounds the unattended idle-compaction wait; it must fit the manager's relay budget.
 	DeliveryWait = 30 * time.Second
 )
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
 
 type explicitKey struct{}
 
@@ -96,9 +105,10 @@ func (v View) turnBusy() bool {
 
 // Request is one explicit compact_if_full send.
 type Request struct {
-	id     string
-	text   string
-	images []proto.Image
+	id      string
+	text    string
+	images  []proto.Image
+	timeout time.Duration
 }
 
 // NewRequest builds an explicit send request.
@@ -106,15 +116,28 @@ func NewRequest(id, text string, images []proto.Image) Request {
 	return Request{id: id, text: text, images: images}
 }
 
+// WithTimeout overrides the outer bound for waiting on explicit compaction (zero uses DefaultCompactionTimeout).
+func (r Request) WithTimeout(d time.Duration) Request {
+	r.timeout = d
+	return r
+}
+
 // IdleInput is the parsed unattended-delivery policy carried on the context.
 type IdleInput struct {
 	policy *assistantwire.IdleCompaction
 	source *proto.MessageSource
+	wait   time.Duration
 }
 
 // NewIdleInput builds the idle policy input for one delivery.
 func NewIdleInput(policy *assistantwire.IdleCompaction, source *proto.MessageSource) IdleInput {
 	return IdleInput{policy: policy, source: source}
+}
+
+// WithWait overrides the idle delivery wait (zero uses DeliveryWait).
+func (in IdleInput) WithWait(d time.Duration) IdleInput {
+	in.wait = d
+	return in
 }
 
 // Gate is the node capability port the gate runs against. The root node implements it with *Node and
@@ -127,7 +150,6 @@ type Gate interface {
 	// Exited closes when the assistant process exits.
 	Exited() <-chan struct{}
 	Logf(format string, args ...any)
-	ShortID(id string) string
 	// ContextUse resolves transcript-authoritative tokens and window (zero when unknown).
 	ContextUse(id string) (tokens, window int)
 	// StartCompaction runs the runtime compaction primitive; origin is "auto" for the idle path and "" otherwise.
@@ -136,10 +158,6 @@ type Gate interface {
 	CompactionOf(id string) *proto.Compaction
 	// Refusal builds a delivered:"none" coded refusal the scheduler may retry.
 	Refusal(code, message string, data map[string]any) error
-	// CompactionTimeout is the outer bound for an explicit wait.
-	CompactionTimeout() time.Duration
-	// IdleWait is the test-shortened idle delivery wait (zero uses DeliveryWait).
-	IdleWait() time.Duration
 }
 
 // IdleRecords is the persisted idle clock and attempt latch the idle path writes through.
@@ -191,22 +209,26 @@ func RunExplicit(ctx context.Context, g Gate, req Request) (compacted bool, err 
 	if v.turnBusy() {
 		// Inline /compact would interleave with the active turn; deliver via the ordinary send/queue path (pre-#32652
 		// behaviour). Rejecting here drops non-retryable agent_send/PR-event/wake messages (#32652 review).
-		g.Logf("assistant %s: compact_if_full skipped while a turn is active; delivering through the ordinary path", g.ShortID(req.id))
+		g.Logf("assistant %s: compact_if_full skipped while a turn is active; delivering through the ordinary path", shortID(req.id))
 		return false, nil
 	}
 
 	startedAt := time.Now().UTC()
-	g.Logf("assistant %s: context %d of %d tokens: compacting before the compact_if_full message goes in", g.ShortID(req.id), tokens, window)
+	g.Logf("assistant %s: context %d of %d tokens: compacting before the compact_if_full message goes in", shortID(req.id), tokens, window)
 	if err := g.StartCompaction(ctx, startedAt, ""); err != nil {
-		g.Logf("assistant %s: compact_if_full compaction failed to start: %v", g.ShortID(req.id), err)
+		g.Logf("assistant %s: compact_if_full compaction failed to start: %v", shortID(req.id), err)
 		return false, g.Refusal(proto.CodeCompactFailed, i18n.T(lang, "assistant-start.compact_if_full_failed", i18n.Args{
 			"detail": err.Error(),
 		}), map[string]any{"detail": err.Error()})
 	}
-	if err := waitExplicit(ctx, g, req.id, startedAt); err != nil {
+	waitTimeout := req.timeout
+	if waitTimeout <= 0 {
+		waitTimeout = DefaultCompactionTimeout
+	}
+	if err := waitExplicit(ctx, g, req.id, startedAt, waitTimeout); err != nil {
 		return false, err
 	}
-	g.Logf("assistant %s: compact_if_full compaction settled; the message goes in now", g.ShortID(req.id))
+	g.Logf("assistant %s: compact_if_full compaction settled; the message goes in now", shortID(req.id))
 	return true, nil
 }
 
@@ -215,11 +237,11 @@ func RunExplicit(ctx context.Context, g Gate, req Request) (compacted bool, err 
 // where compact_boundary finalizes the record before the result clears the flag, or the result clears the flag
 // before compactionEnded finalizes the record (#21590). A cancelled request or a bounded wait returns a structured
 // compacting refusal (the message stays undelivered) rather than a raw context error.
-func waitExplicit(ctx context.Context, g Gate, id string, startedAt time.Time) error {
+func waitExplicit(ctx context.Context, g Gate, id string, startedAt time.Time, limit time.Duration) error {
 	lang := i18n.From(ctx)
 	ticker := time.NewTicker(PollInterval)
 	defer ticker.Stop()
-	timeout := time.NewTimer(g.CompactionTimeout())
+	timeout := time.NewTimer(limit)
 	defer timeout.Stop()
 
 	failed := func(detail string) error {
@@ -288,11 +310,11 @@ func RunIdle(ctx context.Context, g Gate, rows IdleRecords, id string, in IdleIn
 	if err := g.StartCompaction(ctx, now, "auto"); err != nil {
 		return err
 	}
-	g.Logf("assistant %s: compacting before unattended delivery", g.ShortID(id))
+	g.Logf("assistant %s: compacting before unattended delivery", shortID(id))
 
 	tick := time.NewTicker(PollInterval)
 	defer tick.Stop()
-	wait := g.IdleWait()
+	wait := in.wait
 	if wait <= 0 {
 		wait = DeliveryWait
 	}

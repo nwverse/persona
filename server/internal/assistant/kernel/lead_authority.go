@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -43,13 +44,9 @@ func AuthorizeDirectionView(view modapi.WorkspaceDirection, call modapi.ToolCall
 	if !view.EndedAt.IsZero() || view.TenureID == "" {
 		return "", modapi.ErrWorkspaceLeadUnauthorized
 	}
-	if view.SessionID != "" {
-		// An external coding Agent occupies the seat through its own machine/session binding.
-		if call.Session != view.SessionID {
-			return "", modapi.ErrWorkspaceLeadUnauthorized
-		}
-	} else if string(call.Session) != string(view.ID) {
-		// A conversation-backed direction is its own lead conversation.
+	// An external coding Agent occupies the seat through its own machine/session binding, a conversation as the lead.
+	// The direction's id proves nothing: it can be spelled like a conversation that handed the direction over.
+	if seat := cmp.Or(string(view.SessionID), string(view.Lead)); string(call.Session) != seat {
 		return "", modapi.ErrWorkspaceLeadUnauthorized
 	}
 	if host := string(view.MachineID); host != "" {

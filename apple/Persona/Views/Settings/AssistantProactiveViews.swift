@@ -714,7 +714,6 @@ struct AssistantTaskEditor: View {
     @State private var deleted = false
     @State private var runs: [APIClient.ScheduleRun] = []
     /// The kind whose Remove under Starts Without Asking is on its way (#8045).
-    @State private var ungranting: String?
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @State private var cronEditor = CronScheduleEditorModel()
     #endif
@@ -798,7 +797,6 @@ struct AssistantTaskEditor: View {
                 tagsSection
             }
             #endif
-            if let grant = saved?.startGrant, !grant.kinds.isEmpty { startGrantSection(grant) }
             if showsPush { pushSection }
             if showsInbox { inboxSection }
             conversationSection
@@ -873,10 +871,6 @@ struct AssistantTaskEditor: View {
         #if DEBUG
         .onAppear {
             if UserDefaults.standard.string(forKey: "openAssistantPage") == "bypassTask" { confirmBypass = true }
-            if StartGrantSample.on, saved != nil, saved?.startGrant == nil {
-                editor.saved?.startGrant = APIClient.StartGrant(keys: StartGrantSample.kinds)
-                Task { try? await Task.sleep(for: .milliseconds(600)); proxy.scrollTo(Self.startGrantID, anchor: .center) }
-            }
         }
         #endif
     }
@@ -987,54 +981,6 @@ struct AssistantTaskEditor: View {
             } else {
                 Text("Running now doesn't change its schedule. See the result in the chat when it's done.")
             }
-        }
-    }
-
-    /// Starts without asking (#8045): the kinds of task this task's own runs start without the plan card, each with Remove.
-    /// Not drawn while there are none: only ticking it on one of its runs' cards adds one.
-    private static let startGrantID = "task.startGrant"
-
-    private func startGrantSection(_ grant: APIClient.StartGrant) -> some View {
-        Section {
-            ForEach(grant.kinds, id: \.key) { kind in
-                let place = [kind.machine.isEmpty ? nil : TaskPlace.machineName(kind.machine), kind.folder].compactMap { $0 }.joined(separator: " · ")
-                HStack(spacing: Theme.Space.m) {
-                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                        Text(place).font(Theme.Font.body).lineLimit(2).truncationMode(.middle)
-                        Text(kind.readonly ? String(localized: "Read-only [Start Grant]") : String(localized: "Can edit files"))
-                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: Theme.Space.s)
-                    if ungranting == kind.key {
-                        ProgressView()
-                    } else {
-                        Button(role: .destructive) { Task { await removeGrant(kind.key) } } label: {
-                            Text("Remove [Start Grant]").lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(ungranting != nil)
-                        .accessibilityLabel(String(localized: "Remove \(place)"))
-                    }
-                }
-            }
-        } header: {
-            Text("Starts without asking").id(Self.startGrantID)
-        } footer: {
-            Text("Tasks of these kinds that this scheduled task hands out start without your OK, unless that run read mail, Inbox or web pages. Changing its instructions or where it runs clears this list.")
-        }
-    }
-
-    private func removeGrant(_ kind: String) async {
-        guard let id = saved?.id, let api = model.api, ungranting == nil else { return }
-        ungranting = kind
-        defer { ungranting = nil }
-        do {
-            let t = try await api.revokeStartGrant(task: id, kind: kind)
-            // only the grant: what is being edited stays as it is
-            withAnimation(Theme.Motion.standard) { editor.saved?.startGrant = t.startGrant }
-            Haptics.success()
-        } catch {
-            model.show(error)
         }
     }
 

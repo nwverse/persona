@@ -178,6 +178,7 @@ type transientTestHost struct {
 	readTurn    func(context.Context) bool
 	pushes      []assistantwire.Notification
 	sendUnknown func(error) bool
+	guestN      int
 }
 
 func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, sessions ...proto.Session) (*Component, *transientTestHost, *platformtest.FakeBase) {
@@ -207,6 +208,13 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 	t.Cleanup(stopWatchers)
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	return c, h, base
+}
+
+func (h *transientTestHost) NewGuestSessionID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.guestN++
+	return fmt.Sprintf("guest-%d", h.guestN)
 }
 
 func (h *transientTestHost) RunCtx() context.Context {

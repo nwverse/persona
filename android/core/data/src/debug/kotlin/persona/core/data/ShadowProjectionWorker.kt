@@ -16,6 +16,7 @@ internal enum class ProjectionKind {
     NeedsYou, SessionSearch, InboxList, InboxBar, Entries, Triage, TriageGroups, Related, DeepLinks,
     SideFold, SidePanel, CardRoutes, CardActions, DecisionCards, ModelDisplay, ModelCompact, ModelSame,
     CountsViews, CountsRoster, ToolHumanize, ToolLabel, ToolSubject, ToolCommand, ToolArguments, LinkRouting, PermissionTitle,
+    SidebarAliases, SidebarVisibility, UsageWindows, ReplyLanguage,
 }
 internal enum class ProjectionRule {
     Match, Unsupported, Rejected, Failure, Rows, BadgeRows, Badge, SearchMembership, SearchOrder, Groups, Counts, Bar,
@@ -25,6 +26,7 @@ internal enum class ProjectionRule {
     KeptViews, CountTotals, ToolWords, ToolLabel, ToolRow, ToolRowWhitespace, ToolRowPrefix, ToolRowPath, ToolRowWorkflow,
     CommandLine, ArgumentKeys, ArgumentLabel, ArgumentPreview, ArgumentClip, ArgumentNested, ArgumentStyle,
     LinkClass, LinkMetadata, PermissionKey, PermissionFallback,
+    SidebarAlias, SidebarMask, UsageAccounts, UsageStale, UsageResets, ReplyHintAbsent, ReplyFamily, TranslationOffer,
 }
 
 internal const val MAX_PROJECTION_RECORDS = 4096

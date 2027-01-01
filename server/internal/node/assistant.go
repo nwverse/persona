@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"io"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -28,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/turnend"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
-	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -1561,7 +1561,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		if resume {
 			n.logf("assistant %s: starts its process (%s)", short(id), why)
 		}
-		id = codexspare.BeforeColdStart(codexSparePort{n}, resume, agent, id)
+		id = n.coldAssistantID(resume, agent, id)
 		wantResume = resume && !forceFreshRewind && (agent == "codex" || agent == traexAgent || hasResumeTranscript(agent))
 		if p, err = n.spawnAssistantWith(id, cwd, launcher, wantResume, false, round, execution); err != nil {
 			if perr := preDeliveryErr(); perr != nil {
@@ -1580,11 +1580,10 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			return "", assistantStartupRefusal(err)
 		}
 		spawnedHere = true
-		if id == "" {
-			id = p.ID()
-		}
-		if target, ok := codexspare.FinalLockTarget(lockedID, id); ok {
-			defer n.assistantExec().Life().Take(target)()
+		var changed bool
+		id, changed = spawnedAssistantID(p, id, lockedID)
+		if changed {
+			defer n.assistantExec().Life().Take(id)()
 		}
 	}
 	if !resume && !hasInput && execution.Strict && origin == "task" && p.NativeCodex() != nil {

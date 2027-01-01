@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -32,7 +34,7 @@ func TestTaskInstructionsCodexStartAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(ran, codexTaskConfig(rules)) {
+	if !slices.Contains(ran, codexterminal.TaskConfig(rules)) {
 		t.Fatalf("argv=%q", ran)
 	}
 	s := decodeSessions(t, []any{res["session"]})[0]
@@ -44,7 +46,7 @@ func TestTaskInstructionsCodexStartAndRestore(t *testing.T) {
 	if !ok || !strings.Contains(strings.Join(argv, " "), "developer_instructions=") {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}
-	raw, err := os.ReadFile(n.codexPath(s.SessionID))
+	raw, err := os.ReadFile(n.identityReader().Path(s.SessionID))
 	if err != nil {
 		t.Fatal(err)
 	}
