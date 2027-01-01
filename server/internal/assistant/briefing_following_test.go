@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -24,8 +25,8 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	since, checkAt := now.Add(-25*time.Hour), now.Add(time.Hour)
 	item := &record.InboxItem{
-		ID: "inbox-follow", Title: "Inbox reply", Handling: &InboxHandling{State: record.HandlingWaiting, Since: &since},
-		Follow: &InboxFollow{Who: "Reviewer", Next: "Ask for a reply", CheckAt: &checkAt, Checks: 2},
+		ID: "inbox-follow", Title: "Inbox reply", Handling: &assistantwire.InboxHandling{State: record.HandlingWaiting, Since: &since},
+		Follow: &assistantwire.InboxFollow{Who: "Reviewer", Next: "Ask for a reply", CheckAt: &checkAt, Checks: 2},
 	}
 	before := briefFollowingTestCopy([]record.InboxItem{*item})[0]
 	e.s.inbox.Hold()

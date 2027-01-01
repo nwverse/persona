@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,15 +72,15 @@ func rowsIn(t *testing.T, n *Node, pane string) []proto.Session {
 }
 
 // startFileOf is the start file a typed codex-start line names, read before the start removes it.
-func startFileOf(t *testing.T, line string) (codexStartFile, bool) {
+func startFileOf(t *testing.T, line string) (codexstart.StartFile, bool) {
 	path := codexStartFilePath(line)
 	if path == "" {
-		return codexStartFile{}, false
+		return codexstart.StartFile{}, false
 	}
-	var file codexStartFile
+	var file codexstart.StartFile
 	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &file) != nil {
-		return codexStartFile{}, false
+		return codexstart.StartFile{}, false
 	}
 	return file, true
 }
@@ -85,7 +89,7 @@ func TestRunCodexInAShellPane(t *testing.T) {
 	n, f, cwd := codexHereNode(t)
 	home := filepath.Dir(cwd)
 	var mu sync.Mutex
-	var started *codexStartFile
+	var started *codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if str(c.Params["pane_id"]) != "w1:p2" {
 			return
@@ -113,7 +117,7 @@ func TestRunCodexInAShellPane(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := res["session_id"].(string) // what the app opens: the waiting row
-	if !isCodexWaitID(id) {
+	if !codexask.IsWaitID(id) {
 		t.Fatalf("answered %v", res)
 	}
 	mu.Lock()
@@ -152,14 +156,14 @@ func TestRunCodexInAShellPane(t *testing.T) {
 // next start in that directory, and no key pressed in it after the start line.
 func TestRunCodexInAShellPaneKeepsItWhenTheStartFails(t *testing.T) {
 	for _, tc := range []struct{ name, screen, want string }{
-		{"the launcher fails", codexHereHistory + "codex\n" + codexStartError + " codex: command not found\n$ ", "command not found"},
+		{"the launcher fails", codexHereHistory + "codex\n" + codexstart.StartErrorPrefix + " codex: command not found\n$ ", "command not found"},
 		{"no input box", codexHereHistory + "codex\n", "codex_no_box_here"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, _ := codexHereNode(t)
-			old := codexStartWait
-			codexStartWait = 300 * time.Millisecond
-			t.Cleanup(func() { codexStartWait = old })
+			old := codexterminal.StartWait
+			codexterminal.StartWait = 300 * time.Millisecond
+			t.Cleanup(func() { codexterminal.StartWait = old })
 			f.after(func(c herdrCall) {
 				if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w1:p2" && strings.Contains(str(c.Params["text"]), "codex-start") {
 					f.setScreen("w1:p2", tc.screen)
@@ -177,10 +181,10 @@ func TestRunCodexInAShellPaneKeepsItWhenTheStartFails(t *testing.T) {
 				t.Errorf("keys pressed in the user's shell: %v", keys)
 			}
 			n.mu.Lock()
-			pending := len(n.codexAbandoned)
+			pending := n.failedStarts.Pending("")
 			n.mu.Unlock()
 			if pending != 0 {
-				t.Errorf("the user's pane is queued to be closed: %v", n.codexAbandoned)
+				t.Errorf("the user's pane is queued to be closed: %v", n.failedStarts.Pending(""))
 			}
 			if inputs := f.trace("pane.send_input"); len(inputs) != 1 {
 				t.Errorf("typed %d lines, not the start line alone: %v", len(inputs), inputs)

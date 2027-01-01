@@ -275,7 +275,7 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
     anchor: "wait-until",
   },
   { tab: "persona", group: t("settings-assistantsettings.inbox_todo_forward"), anchor: "inbox-todo-forward" },
-  { tab: "persona", group: t("settings-assistantsettings.advanced_automation"), anchor: "advanced-automation" },
+  { tab: "persona", group: t("settings-v2.section_supervision"), anchor: "supervision-orchestration" },
   ...([
     ["main_supervises", "main-supervises"],
     ["auto_supervision_mode", "auto-supervision-mode"],
@@ -293,11 +293,11 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
     ["usage_task_outcomes", "usage-task-outcomes"],
     ["claude_interactive", "claude-interactive"],
   ] as const).map(([key, anchor]): SearchGroup => ({
-    tab: "persona", group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)), anchor,
+    tab: "persona", group: path(t("settings-v2.section_supervision"), t(`settings-assistantsettings.${key}`)), anchor,
   })),
   {
     tab: "persona",
-    group: path(t("settings-assistantsettings.advanced_automation"), t("settings-assistantsettings.orchestration_policy")),
+    group: path(t("settings-v2.section_supervision"), t("settings-assistantsettings.orchestration_policy")),
     hint: words(
       t("settings-assistantsettings.orchestration_policy_guided"),
       t("settings-assistantsettings.orchestration_policy_autonomous"),
@@ -312,16 +312,16 @@ function buildSharedIndex(desktop: boolean): SearchGroup[] {
     ["schedule_launcher_fallback", "schedule-launcher-fallback", true],
   ] as const).map(([key, anchor, tiedToAutonomous]): SearchGroup => ({
     tab: "persona",
-    group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)),
+    group: path(t("settings-v2.section_supervision"), t(`settings-assistantsettings.${key}`)),
     hint: tiedToAutonomous
       ? words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous"))
       : t(`settings-assistantsettings.${key}_hint`),
     anchor,
   })),
-  { tab: "persona", group: t("settings-agent-permissions.manual_title"), hint: words(agentApprovalModeTitle("default"), agentApprovalModeTitle("auto"), agentApprovalModeTitle("bypassPermissions")), anchor: CODING_AGENT_PERMISSION_ANCHOR },
+  { tab: "persona", group: t("settings-agent-permissions.workspace_title"), hint: words(t("settings-agent-permissions.manual_title"), agentApprovalModeTitle("default"), agentApprovalModeTitle("auto"), agentApprovalModeTitle("bypassPermissions")), anchor: CODING_AGENT_PERMISSION_ANCHOR },
   { tab: "persona", group: t("settings-agent-permissions.role_title"), anchor: ROLE_PERMISSIONS_ANCHOR },
   { tab: "persona", group: t("settings-agent-approval-routing.title"), hint: t("settings-assistantsettings.agent_card_supervision"), anchor: "agent-approval-routing" },
-  { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
+  { tab: "persona", group: t("settings-agent-permissions.home_title"), hint: words(t("settings-assistantsettings.default_permissions"), t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-v2.cli_write_boundary_title"), hint: t("settings-v2.cli_write_boundary_owner"), anchor: "assistant-write-boundary" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
   { tab: "persona", group: t("settings-assistantsettings.approval_inline_preview"), hint: t("settings-assistantsettings.approval_inline_preview_hint"), anchor: "approval-inline-preview" },

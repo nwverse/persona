@@ -4,7 +4,7 @@
 // holding the pages moved to it, in the wide sidebar and in a phone's drawer below its grid.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import "../modules";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -17,6 +17,7 @@ import { addPageGroup } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
 import { optInModules } from "../test/opt-in-modules";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -33,6 +34,8 @@ const topPages = () => [...(list()?.querySelectorAll("a") ?? [])].filter((a) => 
 const groupIds = () => [...(list()?.querySelectorAll("[data-page-group]") ?? [])].map((g) => g.getAttribute("data-page-group"));
 const groupHeading = (title: string) => [...host.querySelectorAll<HTMLElement>("[data-page-group] > button[aria-expanded]")].find((h) => h.textContent?.trim() === title);
 const linksUnder = (title: string) => [...(groupHeading(title)?.parentElement?.querySelectorAll("a") ?? [])].map((a) => a.textContent?.trim() ?? "");
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   optInModules("health");

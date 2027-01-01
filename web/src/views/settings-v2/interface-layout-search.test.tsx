@@ -2,7 +2,7 @@
 // Deep-link focus and availability regression tests for Settings › Interface Layout search targets (#51196, #51265).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerModule, resetModulesForTest } from "../../core/module-host";
 import { forgetModuleSwitches } from "../../core/module-switch";
 import { setModuleSwitchedOff } from "../../core/module-switch-write";
@@ -86,6 +86,9 @@ function makeUnifiedComposerSnapshot(): client.PublicPlacements {
     ],
   };
 }
+
+// The preview draws the chat scene from a chunk of its own, and a control is focused once it is drawn.
+beforeAll(() => import("./layout-workbench/preview/scenes/ChatScene"), 60_000);
 
 beforeEach(async () => {
   localStorage.clear();

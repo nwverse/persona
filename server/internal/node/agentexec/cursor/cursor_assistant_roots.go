@@ -72,11 +72,9 @@ type readonlyReportHost interface {
 	VerifyRuntimeSessionPID(sessionID string, workerPID int) bool
 }
 
-// AssistantBridgeHost combines the callbacks needed by WireAssistantBridge so the node's
-// cursoracp_bridge_wire.go keeps a single thin seam instead of per-callback glue.
-type AssistantBridgeHost interface {
-	AssistantRestoreHost
-	readonlyReportHost
+// AssistantBridgeRuntime supplies the bridge-runtime paths, stores, and context window
+// lookup needed by WireAssistantBridge without widening AssistantRestoreHost or readonlyReportHost.
+type AssistantBridgeRuntime interface {
 	NodeInfo() (bin, dir string)
 	PreCompactPath() string
 	PreCompactStore() *PreCompactStore
@@ -84,21 +82,49 @@ type AssistantBridgeHost interface {
 	ContextWindowLookup(model string, recorded, used int) int
 }
 
-// WireAssistantBridge binds a live ACPBridge to its Node-provided AssistantBridgeHost and
-// triggers authority-gated root restoration if a host is already attached.
-// ReadonlyPolicyHost is the optional narrower capability a bridge host provides for Cursor's read-only proof.
-// It is separate from AssistantBridgeHost so adding it does not widen that existing interface.
-type ReadonlyPolicyHost interface {
-	ReadonlyPolicy() ReadonlyPolicy
+// AssistantBridgeBindings groups the narrow host ports and optional read-only policy
+// bound to a live ACPBridge by WireAssistantBridge.
+type AssistantBridgeBindings struct {
+	restore  AssistantRestoreHost
+	readonly readonlyReportHost
+	runtime  AssistantBridgeRuntime
+	policy   ReadonlyPolicy
 }
 
-type currentReadonlyPolicy struct{ current func() AssistantBridgeHost }
+// NewAssistantBridgeBindings constructs AssistantBridgeBindings from the narrow bridge ports
+// and explicit read-only proof policy.
+func NewAssistantBridgeBindings(
+	restore AssistantRestoreHost,
+	readonly readonlyReportHost,
+	runtime AssistantBridgeRuntime,
+	policy ReadonlyPolicy,
+) *AssistantBridgeBindings {
+	if restore == nil && readonly == nil && runtime == nil && policy == nil {
+		return nil
+	}
+	return &AssistantBridgeBindings{
+		restore:  restore,
+		readonly: readonly,
+		runtime:  runtime,
+		policy:   policy,
+	}
+}
+
+// ReadonlyPolicy returns the bound read-only policy, or nil when unbound.
+func (b *AssistantBridgeBindings) ReadonlyPolicy() ReadonlyPolicy {
+	if b == nil {
+		return nil
+	}
+	return b.policy
+}
+
+type currentReadonlyPolicy struct {
+	current func() *AssistantBridgeBindings
+}
 
 func (p currentReadonlyPolicy) get() ReadonlyPolicy {
 	if h := p.current(); h != nil {
-		if host, ok := h.(ReadonlyPolicyHost); ok {
-			return host.ReadonlyPolicy()
-		}
+		return h.policy
 	}
 	return nil
 }
@@ -113,96 +139,98 @@ func (p currentReadonlyPolicy) LocalCommandAllowed(home, name string, args []str
 	return localCommandAllowed(p.get(), home, name, args, cwd, piped)
 }
 
-func WireAssistantBridge(b *ACPBridge, current func() AssistantBridgeHost) {
+// WireAssistantBridge binds a live ACPBridge to its Node-provided AssistantBridgeBindings and
+// triggers authority-gated root restoration if bindings are already attached.
+func WireAssistantBridge(b *ACPBridge, current func() *AssistantBridgeBindings) {
 	b.readonlyPolicy = currentReadonlyPolicy{current: current}
 	b.nodeInfo = func() (bin, dir string) {
-		if h := current(); h != nil {
-			return h.NodeInfo()
+		if h := current(); h != nil && h.runtime != nil {
+			return h.runtime.NodeInfo()
 		}
 		return "", ""
 	}
 	b.asstEnabled = func() bool {
-		if h := current(); h != nil {
-			return h.CursorACPEnabled()
+		if h := current(); h != nil && h.restore != nil {
+			return h.restore.CursorACPEnabled()
 		}
 		return false
 	}
 	b.bindAssistantRoot = func(pid int, assistantSessionID, cwd string, alive func() bool) error {
 		h := current()
-		if h == nil {
+		if h == nil || h.runtime == nil || h.restore == nil {
 			return errAssistantDisabled
 		}
-		return h.AssistantRootStore().register(h, pid, assistantSessionID, cwd, alive)
+		return h.runtime.AssistantRootStore().register(h.restore, pid, assistantSessionID, cwd, alive)
 	}
 	b.promoteAssistantRoot = func(pid int, fromSessionID, toSessionID string) error {
 		h := current()
-		if h == nil {
+		if h == nil || h.runtime == nil || h.restore == nil {
 			return errAssistantDisabled
 		}
-		return h.AssistantRootStore().promote(h, pid, fromSessionID, toSessionID)
+		return h.runtime.AssistantRootStore().promote(h.restore, pid, fromSessionID, toSessionID)
 	}
 	b.unbindAssistantRoot = func(pid int) {
-		if h := current(); h != nil {
-			h.AssistantRootStore().unregister(h, pid)
+		if h := current(); h != nil && h.runtime != nil {
+			h.runtime.AssistantRootStore().unregister(h.restore, pid)
 		}
 	}
 	b.verifyReadonlyReportCaller = func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool {
 		h := current()
-		if h == nil {
+		if h == nil || h.readonly == nil {
 			return false
 		}
-		return verifyReadonlyReportBound(h, sessionID, assistantSessionID, workerPID, dispatchReadonly)
+		return verifyReadonlyReportBound(h.readonly, sessionID, assistantSessionID, workerPID, dispatchReadonly)
 	}
 	b.isRuntimeAssistant = func(sessionID string) bool {
-		if h := current(); h != nil {
-			return h.IsAuthoritativeCursorAssistantSession(sessionID)
+		if h := current(); h != nil && h.restore != nil {
+			return h.restore.IsAuthoritativeCursorAssistantSession(sessionID)
 		}
 		return false
 	}
 	b.reclaimAdoptedAssistantWorker = func(sessionID string, extPID int) (bool, string) {
 		h := current()
-		if h == nil {
+		if h == nil || h.runtime == nil || h.restore == nil {
 			return false, "assistant_disabled"
 		}
-		return h.AssistantRootStore().reclaimAdopted(h, sessionID, extPID)
+		return h.runtime.AssistantRootStore().reclaimAdopted(h.restore, sessionID, extPID)
 	}
 	b.closeAdoptedAssistantWorker = func(sessionID string) {
-		if h := current(); h != nil {
-			h.AssistantRootStore().closeAdopted(h, sessionID)
+		if h := current(); h != nil && h.runtime != nil {
+			h.runtime.AssistantRootStore().closeAdopted(h.restore, sessionID)
 		}
 	}
 	b.assistantRecoveryState = func(sessionID string) (cursorAssistantRecoveryState, bool) {
-		if h := current(); h != nil {
-			return h.AssistantRootStore().recoveryOf(sessionID)
+		if h := current(); h != nil && h.runtime != nil {
+			return h.runtime.AssistantRootStore().recoveryOf(sessionID)
 		}
 		return cursorAssistantRecoveryState{}, false
 	}
 	b.markAssistantRecovery = func(sessionID string, st cursorAssistantRecoveryState) {
-		if h := current(); h != nil {
-			h.AssistantRootStore().setRecovery(sessionID, st)
+		if h := current(); h != nil && h.runtime != nil {
+			h.runtime.AssistantRootStore().setRecovery(sessionID, st)
 		}
 	}
 	b.clearAssistantRecovery = func(sessionID string) {
-		if h := current(); h != nil {
-			h.AssistantRootStore().clearRecovery(sessionID)
+		if h := current(); h != nil && h.runtime != nil {
+			h.runtime.AssistantRootStore().clearRecovery(sessionID)
 		}
 	}
 	b.preCompactSnapshot = func(conv string) (PreCompactSnapshot, bool) {
-		if h := current(); h != nil {
-			if st := h.PreCompactStore(); st != nil {
-				return st.Get(h.PreCompactPath(), conv)
+		if h := current(); h != nil && h.runtime != nil {
+			if st := h.runtime.PreCompactStore(); st != nil {
+				return st.Get(h.runtime.PreCompactPath(), conv)
 			}
 		}
 		return PreCompactSnapshot{}, false
 	}
 	b.contextWindowLookup = func(model string, recorded, used int) int {
-		if h := current(); h != nil {
-			return h.ContextWindowLookup(model, recorded, used)
+		if h := current(); h != nil && h.runtime != nil {
+			return h.runtime.ContextWindowLookup(model, recorded, used)
 		}
 		return 0
 	}
-	if h := current(); h != nil {
-		h.AssistantRootStore().Restore(h)
+	if h := current(); h != nil && h.runtime != nil && h.restore != nil {
+		h.runtime.AssistantRootStore().Restore(h.restore)
 	}
 }
 

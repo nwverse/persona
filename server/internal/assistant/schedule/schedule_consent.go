@@ -51,7 +51,7 @@ func (c *Component) recurringCallUnattended(ctx context.Context, machine, sessio
 	if machine == "" || session == "" {
 		return true
 	}
-	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
+	if c.roundUnderWay(machine, session) {
 		return true
 	}
 	if _, waking := c.host.ActiveExternalWatchWake(machine, session, time.Now()); waking {

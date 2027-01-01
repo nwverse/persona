@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -35,8 +37,8 @@ func (n *Node) TypeGoal(ctx context.Context, id, path, cmd, want string) (bool, 
 		n.terminalInput().Prompt,
 		func(pane, cmd string) { n.execution().Input().Typed(pane, cmd) },
 		sessionexec.Uncertain,
-		codexConfirm,
-		codexStep,
+		codexdialog.Confirm,
+		codexdialog.Step,
 	)); err != nil {
 		return false, err
 	}
@@ -45,6 +47,6 @@ func (n *Node) TypeGoal(ctx context.Context, id, path, cmd, want string) (bool, 
 
 func init() {
 	nodeRPC(methodName(assistantwire.NodeGoalSync), func(n *Node, ctx context.Context, p assistantwire.GoalSyncParams) (assistantwire.GoalSyncReply, error) {
-		return n.codexPool.SyncGoal(ctx, p, n, n.codexPath)
+		return n.codexPool.SyncGoal(ctx, p, n, n.identityReader().Path)
 	})
 }

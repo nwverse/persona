@@ -20,6 +20,10 @@ import (
 // through the extension leaf directly.
 type w10d2ExtGate struct{ larkgate.Classifier }
 
+func (g w10d2ExtGate) Actor(args []string) (bot bool, label string) {
+	return g.CLIBotActor(args), g.ActorLabel(args)
+}
+
 func (g w10d2ExtGate) CLIBotOutbound(path string, args []string) bool {
 	return (path == "/im/+messages-send" || path == "/im/+messages-reply") && g.CLIBotActor(args)
 }

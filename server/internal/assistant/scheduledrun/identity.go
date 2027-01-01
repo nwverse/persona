@@ -1,25 +1,10 @@
 package scheduledrun
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"time"
 )
-
-type scheduleGrantKey struct{}
-
-// ScheduleGranting marks the owner's Start (ownerStart) as also letting the plan's scheduled task start these kinds by
-// itself: the card's option (POST …/start schedule_grant). ScheduleGrants reads the mark in startPlan.
-func ScheduleGranting(ctx context.Context) context.Context {
-	return context.WithValue(ctx, scheduleGrantKey{}, true)
-}
-
-// ScheduleGrants reports whether ctx carries a ScheduleGranting mark.
-func ScheduleGrants(ctx context.Context) bool {
-	on, _ := ctx.Value(scheduleGrantKey{}).(bool)
-	return on
-}
 
 // DispatchWaitID identifies one admitted scheduled occurrence.
 func DispatchWaitID(taskID string, due, startedAt time.Time) string {

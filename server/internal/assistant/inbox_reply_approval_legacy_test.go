@@ -6,10 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 func legacyApprovalDraft(it *record.InboxItem) {
@@ -57,7 +58,7 @@ func TestInboxReplyApprovalLegacyWarningSurvivesRestart(t *testing.T) {
 				!strings.Contains(it.Agent.Note, "20") {
 				t.Errorf("legacy draft lost its visible waiting-time warning: agent=%+v, current=%+v", it.Agent, g)
 			}
-			if !it.Urgent || it.NowKey() != NowConfirmReply ||
+			if !it.Urgent || it.NowKey() != record.NowConfirmReply ||
 				it.Chain[len(it.Chain)-1].Detail != it.Connector.URL {
 				t.Errorf("legacy reminder lost its existing Needs you home or source: %+v", it.Listed())
 			}
@@ -155,7 +156,7 @@ func TestInboxReplyApprovalLegacyRepairsExistingReceipt(t *testing.T) {
 				Suggestion: &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Original draft",
 					Note: "Original note", At: now.Add(-5 * time.Hour)},
 				ReplyApproval: &record.InboxReplyApproval{Version: 1, Notified: notified, Explanation: explanation},
-				Chain:         []record.InboxChainEntry{{ID: "original-check", Kind: ChainCheck, Text: explanation}},
+				Chain:         []record.InboxChainEntry{{ID: "original-check", Kind: record.ChainCheck, Text: explanation}},
 				Connector:     &InboxConnector{Thread: "legacy-thread", URL: "https://example.com/messages/legacy"}}
 			legacyApprovalDraft(it)
 			s.inbox.Hold()
@@ -214,7 +215,7 @@ func TestInboxReplyApprovalLegacyRepairFailureRetriesWithoutChainLoss(t *testing
 			const explanation = "The other person has waited 20 hours."
 			it.ReplyApproval = &record.InboxReplyApproval{Version: 1, Notified: notified, Explanation: explanation}
 			it.Urgent, it.Reason = true, explanation
-			it.Chain = []record.InboxChainEntry{{Kind: ChainCheck, Text: "A preexisting legacy check"}}
+			it.Chain = []record.InboxChainEntry{{Kind: record.ChainCheck, Text: "A preexisting legacy check"}}
 			it.Arrived(now)
 			before, _ := json.Marshal(it)
 			st.mem.imu.Lock()
@@ -265,7 +266,7 @@ func TestInboxReplyApprovalLegacyRepairFailedSavePreservesReplacement(t *testing
 			const explanation = "The other person has waited 20 hours."
 			it.ReplyApproval = &record.InboxReplyApproval{Version: 1, Notified: true, Explanation: explanation}
 			it.Urgent, it.Reason = true, explanation
-			it.Chain = []record.InboxChainEntry{{Kind: ChainCheck, Text: "A preexisting legacy check"}}
+			it.Chain = []record.InboxChainEntry{{Kind: record.ChainCheck, Text: "A preexisting legacy check"}}
 			done := make(chan struct{})
 			go func() {
 				s.checkInboxReplyApprovals(context.Background(), now)

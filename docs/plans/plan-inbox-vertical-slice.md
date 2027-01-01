@@ -493,7 +493,7 @@ Every part waits for D3's gates, in this order.
   Decide that returns the next item with its events. Go cannot define methods on an alias of a non-local type, so
   package assistant could not keep calling the stored types' methods after a move, and they leave first: InboxItem's 11
   (open, tiered, listed, Listed, arrived, arrivedAfter and done in assistant/inbox.go; status and handled in
-  `assistant/inbox_events.go`; unfiled in `assistant/inbox/record/state.go`; nowKey in `assistant/inbox_follow.go`), and
+  `assistant/inbox/record/item.go`; unfiled in `assistant/inbox/record/state.go`; nowKey in `assistant/inbox_follow.go`), and
   those of `InboxAgent` and `InboxMail`, become core behaviour or application functions, one file per PR when its file
   is quiet (X6).
 - **S8a, once the stored types have no methods:** the stored item moves unchanged, json tags kept, to

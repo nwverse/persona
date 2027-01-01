@@ -122,7 +122,7 @@ func (c *Component) timelineImportanceModel() timelineImportanceChatModel {
 	if c.timelineImportanceChat != nil {
 		return c.timelineImportanceChat
 	}
-	return c.host.TimelineModels().PurposeModel(models.PurposeTimelineImportance)
+	return c.timelineModels().PurposeModel(models.PurposeTimelineImportance)
 }
 
 func timelineImportanceWorkerKey(machine wireids.MachineID, session wireids.SessionID) string {

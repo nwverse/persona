@@ -24,10 +24,6 @@ const (
 // NewLocalReader builds the production Mac reader for the current user. The start way and program hint come from
 // the node so the permission guide names the same program whose Full Disk Access attribution covers this child.
 func NewLocalReader() (*Reader, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
 	via := os.Getenv("PERSONA_NODE_VIA")
 	if via == "" {
 		via = "launchd"
@@ -36,10 +32,21 @@ func NewLocalReader() (*Reader, error) {
 		}
 	}
 	exe := os.Getenv("PERSONA_NODE_PRIVACY_PROGRAM")
-	if exe == "" {
-		exe, _ = os.Executable()
+	return NewLocalReaderWithPrivacy(via, exe)
+}
+
+// NewLocalReaderWithPrivacy builds the production Mac reader using explicit macOS privacy attribution computed
+// by the hosting node process. An empty via value is preserved (terminal-launched node) rather than rewritten to
+// launchd; an empty executable falls back to os.Executable.
+func NewLocalReaderWithPrivacy(via, executable string) (*Reader, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
 	}
-	return &Reader{Home: home, Via: via, Executable: exe}, nil
+	if executable == "" {
+		executable, _ = os.Executable()
+	}
+	return &Reader{Home: home, Via: via, Executable: executable}, nil
 }
 
 // Serve answers the connector.* RPCs on this computer with r: the same method set, parameter rules and JSON shapes

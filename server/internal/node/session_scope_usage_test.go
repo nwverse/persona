@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -72,9 +74,9 @@ func TestNodeSessionScopeUsageRejectsOtherCwdsAndSymlinkEscapes(t *testing.T) {
 	if err := os.Rename(filepath.Join(fixture, ".codex", "sessions"), filepath.Join(n.sessionScope.codex, "sessions")); err != nil {
 		t.Fatal(err)
 	}
-	ownCodex := rolloutPath(n.sessionScope.codex, ownID)
+	ownCodex := codexhistory.RolloutPath(n.sessionScope.codex, ownID)
 	writeRollout(t, n.home, externalID, n.sessionScope.dir, now, now)
-	externalCodex := rolloutPath(filepath.Join(n.home, ".codex"), externalID)
+	externalCodex := codexhistory.RolloutPath(filepath.Join(n.home, ".codex"), externalID)
 	if err := os.Symlink(externalCodex, filepath.Join(filepath.Dir(ownCodex), filepath.Base(externalCodex))); err != nil {
 		t.Fatal(err)
 	}

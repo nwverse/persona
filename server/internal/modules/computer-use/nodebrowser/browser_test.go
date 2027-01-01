@@ -311,6 +311,47 @@ func TestBrowserScriptRefusesUndeclaredAndAllowsDeclaredSites(t *testing.T) {
 	}
 }
 
+// A new task space's first tab opens on the browser's own new tab page, which no extension can declare. Only that page,
+// and only while the tab has been nowhere else, is left for about:blank; the site policy holds for everything after it.
+func TestBrowserScriptStartsFromAnUnusedNewTabPage(t *testing.T) {
+	const script = `const at = await page.url(); await page.goto("https://allowed.example/"); return at;`
+	allowed := []string{"https://allowed.example"}
+	for _, start := range []string{"chrome://newtab/", "chrome://new-tab-page/"} {
+		t.Setenv("PERSONA_BROWSER_SITE_START", start)
+		t.Setenv("PERSONA_BROWSER_SITE_VISITED", "1")
+		if _, result := runBrowserSiteGuardScript(t, "allow", script, "allowlist", allowed); result["value"] != "about:blank" || result["code"] != nil {
+			t.Errorf("%s: %v, want the script run from about:blank", start, result)
+		}
+		_, result := runBrowserSiteGuardScript(t, "allow", `await page.goto("https://evil.example/"); return "should not run";`, "allowlist", allowed)
+		if result["code"] != browsersite.CodeDenied || result["origin"] != "https://evil.example" {
+			t.Errorf("%s, then an undeclared site: %v, want it refused", start, result)
+		}
+		_, result = runBrowserSiteGuardScript(t, "redirect", `await page.goto("https://allowed.example/"); await page.waitForTimeout(150); return 1;`, "allowlist", allowed)
+		if result["code"] != browsersite.CodeDenied || result["origin"] != "https://evil.example" {
+			t.Errorf("%s, then a redirect to an undeclared site: %v, want it refused", start, result)
+		}
+	}
+	for _, tt := range []struct{ name, start, visited string }{
+		{"a used tab back on the new tab page", "chrome://new-tab-page/", "2"},
+		{"a new tab page whose history cannot be read", "chrome://new-tab-page/", "0"},
+		{"another internal page", "chrome://settings/", "1"},
+		{"a page under the new tab page's host", "chrome://new-tab-page/x", "1"},
+		{"a new tab page with a query", "chrome://newtab/?q=1", "1"},
+		{"an extension's page", "chrome-extension://abcdefghijklmnop/newtab.html", "1"},
+		{"a site named like it", "https://newtab/", "1"},
+		{"an undeclared site already open", "https://evil.example/", "1"},
+		{"a local file", "file:///tmp/newtab", "1"},
+		{"a data page", "data:text/html,newtab", "1"},
+	} {
+		t.Setenv("PERSONA_BROWSER_SITE_START", tt.start)
+		t.Setenv("PERSONA_BROWSER_SITE_VISITED", tt.visited)
+		_, result := runBrowserSiteGuardScript(t, "allow", `return "should not run";`, "allowlist", allowed)
+		if result["code"] != browsersite.CodeDenied || result["value"] != nil {
+			t.Errorf("%s (%s): %v, want it refused", tt.name, tt.start, result)
+		}
+	}
+}
+
 func TestBrowserScriptDoesNotExposeTheUnwrappedTaskSpace(t *testing.T) {
 	text, result := runBrowserSiteGuardScript(t, "allow", `
 const leaked = typeof __personaRawTaskSpace !== "undefined" || typeof __personaSite !== "undefined";

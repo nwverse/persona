@@ -300,8 +300,19 @@ func TestDialJoinsTheSession(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := res.(map[string]any)["link"] == 1; got != tc.want {
-			t.Fatalf("pair %s link %v: answer %v", tc.pair, tc.link, res)
+		if got := res.Link() == 1; got != tc.want {
+			t.Fatalf("pair %s link %v: answer %+v", tc.pair, tc.link, res)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON := `{}`
+		if tc.want {
+			wantJSON = `{"link":1}`
+		}
+		if string(raw) != wantJSON {
+			t.Fatalf("pair %s link %v: json = %s, want %s", tc.pair, tc.link, raw, wantJSON)
 		}
 	}
 	if len(gotLink) != 3 || !gotLink[0] || gotLink[1] || gotLink[2] {
@@ -325,8 +336,8 @@ func TestReattachVideo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.(map[string]any)["link"] != 1 {
-		t.Fatalf("answer %v", res)
+	if res.Link() != 1 {
+		t.Fatalf("answer %+v", res)
 	}
 	if len(host.opens) != 1 || host.opens[0] != "v9" || len(host.starts) != 1 || host.starts[0] != "v9" {
 		t.Fatalf("mux calls opens=%v starts=%v", host.opens, host.starts)

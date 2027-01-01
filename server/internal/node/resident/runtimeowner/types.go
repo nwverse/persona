@@ -34,6 +34,7 @@ type Facts struct {
 	builtinAgy bool
 	localAgy   bool
 	profileGen uint64
+	helloGen   uint64
 	capGen     uint64
 }
 
@@ -48,17 +49,6 @@ func (f Facts) BuiltinAgy() bool            { return f.builtinAgy }
 func (f Facts) LocalAgy() bool              { return f.localAgy }
 func (f Facts) ProfileGen() uint64          { return f.profileGen }
 func (f Facts) CapGen() uint64              { return f.capGen }
-
-// Peer is a ready connection snapshot paired with the hello it advertised.
-type Peer struct {
-	conn   *Conn
-	hello  runtimewire.Hello
-	daemon bool
-}
-
-func (p Peer) Conn() *Conn              { return p.conn }
-func (p Peer) Hello() runtimewire.Hello { return p.hello.Clone() }
-func (p Peer) Daemon() bool             { return p.daemon }
 
 // PeerGen pairs a connection with the profile generation observed for it.
 type PeerGen struct {

@@ -31,7 +31,7 @@ func TestUsageLimitScheduledRunIsRetriedAfterTheReset(t *testing.T) {
 	}
 	limitRun(t, n, h, nil)
 	waitFor(t, "the retry", func() bool { return n.sent() >= 2 && retried(h) })
-	endRetryTurn(t, n)
+	endRetryTurn(t, n, "s1")
 	want, _ := transcript.UsageLimitReset(limitText, time.Now())
 	mu.Lock()
 	defer mu.Unlock()

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -716,5 +717,187 @@ func TestCapabilityEffectiveHTTP(t *testing.T) {
 	}
 	if after, current := store.PutsAndRaw("modules"); after != writes || !bytes.Equal(current, raw) {
 		t.Fatal("capability reads wrote settings or changed saved module choices")
+	}
+}
+
+func retiredExtensionModules() []modapi.Module {
+	extensionTarget := func(id string, hot bool) catalogModule {
+		return catalogModule{ID: id, API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module." + id,
+			HotReload: hot, HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: modapi.HostResourceID(id)}}
+	}
+	return []modapi.Module{extensionTarget("github", true), extensionTarget("imessage", false), extensionTarget("volc", false)}
+}
+
+func newRetiredCatalogService(t *testing.T, reads providerReads) *assistant.Service {
+	t.Helper()
+	store := &platformtest.MemStore{}
+	if err := store.PutSetting(t.Context(), "modules", assistant.ModuleSwitch{}); err != nil {
+		t.Fatal(err)
+	}
+	service := assistant.New(assistant.Options{ID: "retired", Store: func() assistant.Store { return store }, Modules: retiredExtensionModules()})
+	service.SetExtensions(&integrationFixture{input: reads})
+	return service
+}
+
+func catalogGET(t *testing.T, service *assistant.Service, path string) []byte {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, assistantwire.CapabilitiesCatalogPath+path+"?manager=retired&lang=en", nil)
+	response := httptest.NewRecorder()
+	service.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET %s: %d %s", path, response.Code, response.Body.String())
+	}
+	return response.Body.Bytes()
+}
+
+func TestCapabilityCatalogRetiredExtensionPlaceholdersOverHTTP(t *testing.T) {
+	saved := make(map[string]extension.RetiredBuiltin)
+	for _, id := range extension.RetiredBuiltinIDs() {
+		manifest, _ := extension.RetiredBuiltinManifest(id)
+		evidence, _ := extension.RetiredBuiltinEvidence(id)
+		entry := extension.NewRetiredBuiltin(manifest, evidence...)
+		if contribs, ok := extension.RetiredModuleContributions(id); ok {
+			entry = entry.WithModuleContributions(contribs...)
+		}
+		saved[id] = entry
+	}
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, nil) })
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{
+		"github": extension.NewRetiredBuiltin([]byte(`{"id":"github"}`)).WithModuleContributions("connectors/github"),
+	}, nil)
+
+	service := newRetiredCatalogService(t, providerReads{})
+	var catalog assistantwire.CapabilityCatalog
+	if err := json.Unmarshal(catalogGET(t, service, ""), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if catalog.Total != 0 || len(catalog.Items) != 0 {
+		t.Fatalf("catalog items = %+v, want uninstalled placeholders omitted from the list", catalog.Items)
+	}
+
+	// Direct extension, builtin_module, and retired connector routes still resolve for bookmarks and rolling upgrades.
+	for _, tc := range []struct {
+		kind assistantwire.CapabilityKind
+		id   string
+		path string
+	}{
+		{assistantwire.CapabilityKindExtension, "github", "/extension/github"},
+		{assistantwire.CapabilityKindBuiltinModule, "github", "/builtin_module/github"},
+		{assistantwire.CapabilityKindConnector, "github", "/connector/github"},
+		{assistantwire.CapabilityKindExtension, "imessage", "/extension/imessage"},
+		{assistantwire.CapabilityKindBuiltinModule, "imessage", "/builtin_module/imessage"},
+		{assistantwire.CapabilityKindExtension, "volc", "/extension/volc"},
+		{assistantwire.CapabilityKindBuiltinModule, "volc", "/builtin_module/volc"},
+	} {
+		detail := assistantwire.CapabilityDetail{}
+		if err := json.Unmarshal(catalogGET(t, service, tc.path), &detail); err != nil {
+			t.Fatal(err)
+		}
+		item := detail.Item
+		if item.Ref.ID != assistantwire.CapabilityResourceID(tc.id) || item.ModuleLifecycle == nil {
+			t.Fatalf("%s detail = %+v", tc.path, item)
+		}
+		matchesRequested := item.Ref.Kind == tc.kind && item.Ref.ID == assistantwire.CapabilityResourceID(tc.id)
+		if !matchesRequested && !slices.ContainsFunc(detail.Sections, func(s assistantwire.CapabilitySection) bool {
+			return s.Ref.Kind == tc.kind && s.Ref.ID == assistantwire.CapabilityResourceID(tc.id) &&
+				s.Edit == assistantwire.CapabilitySectionEditReadOnly
+		}) {
+			t.Fatalf("%s alias detail missing matching read-only section for older/native clients: %+v", tc.path, detail.Sections)
+		}
+		if item.Availability.State != assistantwire.CapabilityStateNeedsSetup || item.Availability.Reason != "" {
+			t.Fatalf("%s availability = %+v, want neutral needs_setup", tc.path, item.Availability)
+		}
+		if item.Effective == nil || item.Effective.ProviderMissing != assistantwire.CapabilityProviderMissingTrue ||
+			item.Effective.ReasonCode != assistantwire.CapabilityReasonCodeMissingDependency ||
+			item.Effective.NextAction != assistantwire.CapabilityNextActionInstall ||
+			item.Effective.State != assistantwire.CapabilityEffectiveStatusUnavailable {
+			t.Fatalf("%s effective = %+v, want missing_dependency/install/provider_missing", tc.path, item.Effective)
+		}
+	}
+}
+
+func TestCapabilityCatalogInstalledGitHubFusesOverHTTP(t *testing.T) {
+	service := newRetiredCatalogService(t, providerReads{
+		extensions: []assistantwire.IntegrationExtensionRead{{
+			ID: "github", Name: "GitHub", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability:  integrationAvailable(),
+			Contributions: map[string][]string{"connectors": {"github"}},
+			Provider:      assistantwire.IntegrationModuleProvider{Module: "github", Official: true, Loaded: true},
+		}},
+		connectors: []assistantwire.IntegrationConnectorRead{{
+			ID: "github", OwnerExtension: "github", Builtin: true, StoresData: true, Availability: integrationAvailable(),
+		}},
+	})
+	var catalog assistantwire.CapabilityCatalog
+	if err := json.Unmarshal(catalogGET(t, service, ""), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if catalog.Total != 1 || len(catalog.Items) != 1 {
+		t.Fatalf("catalog = %+v, want only the fused github card (uninstalled placeholders omitted)", catalog.Items)
+	}
+	item := catalog.Items[0]
+	if item.Ref.Kind != assistantwire.CapabilityKindExtension || item.Ref.ID != "github" ||
+		item.Availability.State != assistantwire.CapabilityStateAvailable ||
+		item.Effective == nil || item.Effective.State != assistantwire.CapabilityEffectiveStatusReady ||
+		item.Effective.ProviderMissing != assistantwire.CapabilityProviderMissingFalse {
+		t.Fatalf("fused github item = %+v", item)
+	}
+	if item.ModuleLifecycle == nil || !item.ModuleLifecycle.Compiled || !item.ModuleLifecycle.Loaded {
+		t.Fatalf("fused github lifecycle = %+v", item.ModuleLifecycle)
+	}
+
+	var detail assistantwire.CapabilityDetail
+	if err := json.Unmarshal(catalogGET(t, service, "/connector/github"), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Item.Ref.Kind != assistantwire.CapabilityKindExtension || detail.Item.Ref.ID != "github" ||
+		detail.Item.Availability.State != assistantwire.CapabilityStateAvailable {
+		t.Fatalf("connector/github resolved to %+v", detail.Item)
+	}
+}
+
+func TestCapabilityCatalogInstalledGitHubRuntimeFailureStaysOverHTTP(t *testing.T) {
+	service := newRetiredCatalogService(t, providerReads{
+		extensions: []assistantwire.IntegrationExtensionRead{{
+			ID: "github", Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: integrationUnavailable(assistantwire.IntegrationReasonRuntimeError),
+			Provider:     assistantwire.IntegrationModuleProvider{Module: "github", Official: true, Loaded: true},
+		}},
+	})
+	detail := assistantwire.CapabilityDetail{}
+	if err := json.Unmarshal(catalogGET(t, service, "/extension/github"), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Item.Availability.State != assistantwire.CapabilityStateUnavailable ||
+		detail.Item.Availability.Reason != assistantwire.CapabilityAvailabilityReasonRuntimeError {
+		t.Fatalf("availability = %+v, want runtime_error", detail.Item.Availability)
+	}
+	if detail.Item.Effective == nil ||
+		detail.Item.Effective.ReasonCode != assistantwire.CapabilityReasonCodeRuntimeError ||
+		detail.Item.Effective.NextAction != assistantwire.CapabilityNextActionInspectError ||
+		detail.Item.Effective.ProviderMissing != assistantwire.CapabilityProviderMissingFalse {
+		t.Fatalf("effective = %+v, want runtime_error/inspect_error", detail.Item.Effective)
+	}
+}
+
+func TestCapabilityCatalogConnectorReadFailureNotMaskedByRetiredAliasOverHTTP(t *testing.T) {
+	readErr := errors.New("private connector backend error")
+	service := newRetiredCatalogService(t, providerReads{connectorsErr: readErr})
+
+	// Connector detail must return 503 unavailable (and never leak diagnostics) instead of 200 "not installed".
+	r := httptest.NewRequest(http.MethodGet, assistantwire.CapabilitiesCatalogPath+"/connector/github", nil)
+	w := httptest.NewRecorder()
+	service.ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"unavailable"`) || strings.Contains(w.Body.String(), readErr.Error()) {
+		t.Fatalf("GET /connector/github with failed connector read = HTTP %d %s, want 503 unavailable", w.Code, w.Body.String())
+	}
+
+	// Extension reads still succeeded, so /extension/github remains readable.
+	detail := assistantwire.CapabilityDetail{}
+	if err := json.Unmarshal(catalogGET(t, service, "/extension/github"), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Item.Ref.Kind != assistantwire.CapabilityKindExtension || detail.Item.Ref.ID != "github" {
+		t.Fatalf("extension/github detail = %+v", detail.Item)
 	}
 }

@@ -709,6 +709,56 @@ pub unsafe extern "C" fn persona_core_project_reply_language(input: *const u8, l
     unsafe { replay_json(input, length, persona_core_domain::reply_language::project_json) }
 }
 
+/// Project one filed list or join several managers' lists, without a runtime handle.
+///
+/// # Safety
+/// A non-null `input` must be readable for `length` bytes during this call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_todo_counts(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::todo_counts::project_json) }
+}
+
+/// Resolve preferences or report drift without writing back.
+///
+/// # Safety
+/// A non-null `input` must be readable for `length` bytes during this call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_pref_scope(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::pref_scope::project_json) }
+}
+
+/// Test an extension, without reading a file.
+///
+/// # Safety
+/// A non-null `input` must be readable for `length` bytes during this call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_file_types_ext(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::file_types::project_ext_json) }
+}
+
+/// An empty file is text. A null pointer is never an empty file.
+///
+/// # Safety
+/// Within the replay limit, a non-null `head` must be readable for `length` bytes during this call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_file_types(head: *const u8, length: usize) -> PersonaCoreBytes {
+    use persona_core_domain::file_types;
+    catch_unwind(AssertUnwindSafe(|| {
+        if head.is_null() || length > file_types::MAX_REPLAY_BYTES {
+            return None;
+        }
+        let mime = file_types::project_json(unsafe { slice(head, length) }).ok()?;
+        Some(PersonaCoreBytes::from_vec(mime.into_bytes()))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_else(PersonaCoreBytes::empty)
+}
+
 /// Borrow raw, straight RGBA8 rather than a JSON pixel array. Check the byte budget before making a slice.
 ///
 /// # Safety
@@ -787,6 +837,46 @@ pub unsafe extern "C" fn persona_core_project_time_rule(input: *const u8, length
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, length: usize) -> PersonaCoreBytes {
     unsafe { replay_json(input, length, persona_core_domain::input_clip::project_json) }
+}
+
+/// Project edit eligibility, a rewind point or a branch view without changing the conversation.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_rewind_edit(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::rewind_edit::project_json) }
+}
+
+/// Compute slot geometry and reading order from a normalized graph.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_graph_layout(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::graph_layout::project_json) }
+}
+
+/// Replay either the published progress or the wait line, without starting work.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_minutes_wait(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::minutes_wait::project_json) }
+}
+
+/// Estimate expiry and incremental cost using the caller's instant and prices.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_prompt_cache(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::prompt_cache::project_json) }
 }
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or

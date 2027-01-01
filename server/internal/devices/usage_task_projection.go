@@ -31,11 +31,11 @@ type taskProjection struct {
 // record, aggregates every task and computes the parent/child family totals.
 // It deliberately does not apply q.TaskID: family walks need all descendants.
 func (d *Devices) buildTaskProjection(ctx context.Context, q usageTaskQuery, from, to time.Time) (*taskProjection, error) {
-	st, ok := d.opts.Store.(usageTaskStore)
+	st, ok := d.usageTaskStore()
 	if !ok {
 		return nil, nil
 	}
-	records, bindings, results, recon, dedup, err := d.loadAttribution(ctx, q, from, to)
+	records, bindings, results, recon, dedup, err := d.loadAttribution(ctx, st, q, from, to)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -28,14 +32,14 @@ func writeArchiveRollout(t *testing.T, home, thread string) string {
 
 func moveCodexRollout(t *testing.T, home, thread string, archive bool) {
 	t.Helper()
-	if from := rolloutPath(home, thread); from != "" && codexArchived(home, from) != archive {
+	if from := codexhistory.RolloutPath(home, thread); from != "" && codexArchived(home, from) != archive {
 		codexapptest.MoveRollout(t, home, from, archive)
 	}
 }
 
 func archiveIn(t *testing.T, home, thread string) bool {
 	t.Helper()
-	p := rolloutPath(home, thread)
+	p := codexhistory.RolloutPath(home, thread)
 	if p == "" {
 		t.Fatal("rollout gone")
 	}
@@ -271,7 +275,7 @@ func TestCodexSubcommandShellBash(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, bash, "-ic", codexSubcommandShell(tt.launcher, "archive"), "persona", remoteRaw)
+			cmd := exec.CommandContext(ctx, bash, "-ic", codexwrapper.CodexSubcommandShell(tt.launcher, "archive"), "persona", remoteRaw)
 			cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
 			if err := cmd.Run(); err != nil {
 				t.Fatal(err)

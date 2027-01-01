@@ -4,6 +4,7 @@ import java.time.Instant
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
+import persona.core.contracts.Injected
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -11,6 +12,10 @@ import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.api.ManagerRoster
+import persona.core.contracts.api.UsageAccount
+import persona.core.domain.StarPromptEvent
+import persona.core.domain.StarPromptState
+import persona.core.domain.StarPromptStep
 import persona.core.domain.counts.CountsViewEvent
 import persona.core.domain.counts.KeptCountsViews
 import persona.core.domain.inbox.InboxBar
@@ -41,6 +46,26 @@ object ProjectionAdapters {
     private val counts = ShadowCountsViewAdapter(worker)
     private val tools = ShadowToolNamesAdapter(worker)
     private val presentation = ShadowLinkPermissionAdapter(worker)
+    private val navigation = ShadowNavigationAdapter(worker)
+    private val usage = ShadowUsageWindowsAdapter(worker)
+    private val language = ShadowReplyLanguageAdapter(worker)
+    private val notices = ShadowInjectedAdapter(worker)
+    private val prompts = ShadowStarPromptAdapter(worker)
+    private val agents = ShadowAgentNamesAdapter(worker)
+
+    fun injected(text: String, local: Injected?) = notices.observe(text, local)
+    fun starPrompt(before: StarPromptState, event: StarPromptEvent, now: Long, step: StarPromptStep) =
+        prompts.observe(before, event, now, step)
+    fun executionName(kind: String, label: String?, local: String) = agents.observe(ProjectionKind.ExecutionName, kind, label, local)
+    fun sessionName(kind: String, label: String?, local: String) = agents.observe(ProjectionKind.SessionName, kind, label, local)
+
+    internal fun sidebarAlias(raw: String, local: String) = navigation.alias(raw, local)
+    internal fun restoredSidebarKeys(keys: List<String>) = navigation.restored(keys)
+    fun sidebarVisibility(count: Int, enabled: Set<String>, omitted: Set<String>, read: () -> ObservedSidebar) =
+        navigation.visibility(count, enabled, omitted, read)
+    fun usageWindows(accounts: List<UsageAccount>, now: Instant, live: List<UsageAccount>) = usage.observe(accounts, now, live)
+    fun replyLanguage(text: String, fullSize: Int, hint: String?, locale: String, offered: Boolean) =
+        language.observe(text, fullSize, hint, locale, offered)
 
     internal fun countsViews(before: KeptCountsViews, event: CountsViewEvent, after: KeptCountsViews) =
         counts.observe(before, event, after)

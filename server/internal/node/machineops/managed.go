@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -26,8 +28,68 @@ type ManagedLaunchers struct {
 	byID  map[string]proto.ManagedLauncher // the catalog: a withheld entry has no secrets
 	full  map[string]proto.ManagedLauncher // what was pulled of the withheld ones, at their Rev
 	infer []proto.Launcher                 // sorted Claude launcher projection, rebuilt on catalog change
+	relay *netdiag.ModelRelayProxy         // optional loopback proxy for RelayViaHub entries
 	// pull lets one pull of a name go out at a time (the others wait and use it).
 	pull sync.Map // name → *sync.Mutex
+}
+
+// SetModelRelay attaches the node's loopback model-relay proxy so entries marked RelayViaHub rewrite
+// their BaseURL / env gateway variables and NO_PROXY cleanly for local loopback forwarding.
+func (m *ManagedLaunchers) SetModelRelay(proxy *netdiag.ModelRelayProxy) {
+	m.mu.Lock()
+	m.relay = proxy
+	m.mu.Unlock()
+}
+
+// applyModelRelay rewrites a RelayViaHub provider to point at this node's local loopback proxy URL
+// (`http://127.0.0.1:<port>/mr/<token>`), updates any gateway BaseURL lines in Env, clears hub-side
+// Proxy, and ensures NO_PROXY includes 127.0.0.1 and localhost so node-local HTTP_PROXY/HTTPS_PROXY
+// cannot hijack loopback relay traffic. Returns ok=false (fail-closed) when RelayViaHub is true but the
+// local loopback proxy cannot be bound or allocate a token, so the node never falls back to dialing the
+// unrewritten direct/hub-loopback URL.
+func (m *ManagedLaunchers) applyModelRelay(l proto.ManagedLauncher) (proto.ManagedLauncher, bool) {
+	if !l.RelayViaHub {
+		return l, true
+	}
+	m.mu.Lock()
+	proxy := m.relay
+	m.mu.Unlock()
+	if proxy == nil {
+		return proto.ManagedLauncher{}, false
+	}
+	relayURL := proxy.RouteURL(l.Name)
+	if relayURL == "" {
+		return proto.ManagedLauncher{}, false
+	}
+	l.BaseURL = relayURL
+	l.Proxy = ""
+	l.NoProxy = mergeRelayLoopbackNoProxy(l.NoProxy)
+	if l.Env != "" {
+		l.Env = rewriteRelayEnv(l.Env, relayURL)
+	}
+	return l, true
+}
+
+func mergeRelayLoopbackNoProxy(existing string) string {
+	return modelswitch.MergeNoProxy("127.0.0.1,localhost,::1", existing)
+}
+
+var relayBaseEnvKeys = []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}
+
+func rewriteRelayEnv(raw, relayURL string) string {
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		k, v, ok := modelswitch.EnvLine(line)
+		if !ok || k == "" {
+			continue
+		}
+		if slices.Contains(relayBaseEnvKeys, k) {
+			lines[i] = k + "=" + relayURL
+		} else if k == "NO_PROXY" || k == "no_proxy" {
+			lines[i] = k + "=" + mergeRelayLoopbackNoProxy(v)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // NewManagedLaunchers builds an empty owner.
@@ -44,7 +106,11 @@ func (m *ManagedLaunchers) SetManaged(list []proto.ManagedLauncher) {
 			continue
 		}
 		l.Withheld = false
-		managed[l.Name] = l
+		rewritten, ok := m.applyModelRelay(l)
+		if !ok {
+			continue // fail closed: never deliver unrewritten direct/hub-loopback URL when RelayViaHub loopback setup fails
+		}
+		managed[l.Name] = rewritten
 	}
 	infer := buildManagedInferLaunchers(managed)
 	m.mu.Lock()
@@ -62,7 +128,11 @@ func (m *ManagedLaunchers) SetCatalog(list []proto.ManagedLauncher) []string {
 		if l.Kind == "api" && l.API != "" && l.API != "messages" {
 			continue
 		}
-		managed[l.Name] = l
+		rewritten, ok := m.applyModelRelay(l)
+		if !ok {
+			continue // fail closed: withhold relayed provider rather than exposing its direct upstream URL
+		}
+		managed[l.Name] = rewritten
 		// A pushed provider is kept ahead of a start. Managed agy providers follow the same on-demand policy as other
 		// runtimes: catalog updates only refresh the in-memory index and rev, and credentials are pulled when a session
 		// or probe uses that channel.
@@ -207,6 +277,11 @@ func (m *ManagedLaunchers) Ensure(ctx context.Context, name string, conn PullCon
 		return fmt.Errorf("fetch the settings of %s: the hub answered for %q", name, f.Name)
 	}
 	f.Withheld, f.Rev = false, l.Rev
+	rewritten, ok := m.applyModelRelay(f)
+	if !ok {
+		return fmt.Errorf("hub relay loopback proxy unavailable for %s", name)
+	}
+	f = rewritten
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c, still := m.byID[name]; still && c.Withheld && c.Rev == l.Rev {

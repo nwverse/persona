@@ -241,6 +241,19 @@ func (c *ownChange) card(l i18n.Lang) string {
 	return c.summary
 }
 
+func (s *Service) setHideDispatchedAgents(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	ch, err := settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)(ctx, raw)
+	if err != nil || ch == nil || ch.apply == nil {
+		return ch, err
+	}
+	before, after, restoreArgs, ok := settings.HideDispatchedAgentsReversal(ctx, s.agentPrefs, raw)
+	if !ok {
+		return ch, nil
+	}
+	ch.reversible = &reversibleSetting{before: reversibleSettingJSON(before), after: reversibleSettingJSON(after), customSave: ch.apply, restoreTool: settings.ToolName, restoreArgs: restoreArgs}
+	return ch, nil
+}
+
 func (s *Service) ownSettings(ctx context.Context) []ownSetting {
 	values := moduleValues(s, ctx)
 	return slices.DeleteFunc(s.allOwnSettings(ctx), func(o ownSetting) bool {
@@ -332,7 +345,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setOutboundDocBriefMode},
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
-		{Setting: settings.ManagerEntry(settings.HideDispatchedAgentsKey, getSet), get: settings.HideDispatchedAgentsGet(s.agentPrefs), set: settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)},
+		{Setting: settings.ManagerEntry(settings.HideDispatchedAgentsKey, getSet), get: settings.HideDispatchedAgentsGet(s.agentPrefs), set: s.setHideDispatchedAgents},
 		{Setting: settings.ManagerEntry(modulesKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.moduleChanges.JSON(ctx, s.store()) }, set: s.setModuleSwitch},
 		{Setting: settings.ManagerEntry(standing.Key, getSet),
@@ -1752,13 +1765,9 @@ func boolSetting(s *Service, key, changeKey string, actions []string, current fu
 	}
 }
 
-// conversationTopicsContextOn reports whether open conversation topics are added to the model's context (#24589).
-func (s *Service) conversationTopicsContextOn(ctx context.Context) bool {
-	return s.settings(ctx).Topics.Context()
-}
-
-func (s *Service) conversationTopicsAutoOn(ctx context.Context) bool {
-	return s.settings(ctx).Topics.Auto()
+// conversationTopicsSettings reads the conversation topics switches in one settings read (#24589).
+func (s *Service) conversationTopicsSettings(ctx context.Context) topics.TopicSettings {
+	return s.settings(ctx).Topics
 }
 
 const approvalPlainExplainKey = "assistant.approval_plain_explain"

@@ -749,7 +749,7 @@ func (a *localWorkspaceAdmission) Prepare(ctx context.Context) error {
 	t.Cwd = t.WorkspaceResolved.Path
 	keep := t.Workspace.Mode != workspaceNone || t.WorkspaceResolved.Shared
 	a.originalRepo = t.Repo
-	if t.repoOf != t.Machine+"\x00"+proto.NodeClean(t.Cwd) && (keep || t.rememberKind || t.grantSchedule != "") {
+	if t.repoOf != t.Machine+"\x00"+proto.NodeClean(t.Cwd) && (keep || t.rememberKind) {
 		s.resolveTaskRepo(ctx, t)
 	}
 	return nil
