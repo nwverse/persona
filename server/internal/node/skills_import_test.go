@@ -69,7 +69,7 @@ func TestSkillImportNodeRoutingAndDiscovery(t *testing.T) {
 		t.Fatalf("node list: %v %v", out, err)
 	}
 	cwd := assistantguest.AssistantDirOf(n.dir, n.home, dir)
-	_, release := n.assistantLarkEnv(cwd, "synthetic-session")
+	_, release := n.commandLaunch().Process(cwd, "synthetic-session")
 	defer release()
 	n.assistantRuntimeSkills(cwd)
 	for _, runtime := range []string{".claude", ".agents"} {

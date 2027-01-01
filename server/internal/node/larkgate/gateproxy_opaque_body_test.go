@@ -1,9 +1,8 @@
-//go:build !node_shard || node_extgate
-
-package node
+package larkgate
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,11 +13,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
-	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func opaqueBodyTestNode(t *testing.T, rules ...proto.LarkRule) (*Node, *atomic.Int32) {
+func opaqueBodyTestNode(t *testing.T, rules ...proto.LarkRule) (*proxyRig, *atomic.Int32) {
 	t.Helper()
 	var hits atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,7 +28,7 @@ func opaqueBodyTestNode(t *testing.T, rules ...proto.LarkRule) (*Node, *atomic.I
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(api.Close)
-	n, _, _ := ledgerNode(t, api.URL, rules...)
+	n := bodyProxy(t, api.URL, rules...)
 	return n, &hits
 }
 
@@ -50,7 +48,7 @@ func TestGateProxyOpaqueBodyCannotBypassBodyScopedDeny(t *testing.T) {
 		proto.LarkRule{Method: "POST", Path: "/messages", Body: map[string]any{"receive_id": "oc_secret"}, Action: "deny"},
 		proto.LarkRule{Method: "POST", Path: "/messages", Action: "allow"},
 	)
-	base, release, err := openGate(n, "ex", "")
+	base, release, err := n.OpenIn("ex", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +127,7 @@ func TestGateProxyOpaqueBodyCannotBypassBodyScopedDeny(t *testing.T) {
 	}
 
 	// Even with an unbound phone grant ($MSG), an opaque body must not override a hard deny rule.
-	grantGate(n, "ex", "", larkgate.LarkCall{Method: "POST", Path: "/messages", Body: `{"text":"$MSG"}`}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	n.confirm("", LarkCall{Method: "POST", Path: "/messages", Body: `{"text":"$MSG"}`})
 	req, _ := http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"receive_id":"oc_secret"}`))
 	req.Header.Set("Content-Type", "text/plain")
 	code, msg := doGateReq(t, req)
@@ -180,7 +178,7 @@ func TestGateProxyOpaqueBodyConfirmAllowAndGET(t *testing.T) {
 		proto.LarkRule{Method: "GET", Path: "/search", Body: map[string]any{"scope": "all"}, Action: "deny"},
 		proto.LarkRule{Method: "GET", Path: "/search", Action: "allow"},
 	)
-	base, release, err := openGate(n, "ex", "")
+	base, release, err := n.OpenIn("ex", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +193,7 @@ func TestGateProxyOpaqueBodyConfirmAllowAndGET(t *testing.T) {
 	}
 
 	// With an unbound grant, confirm-guarded opaque body goes through once, then 403 confirm.
-	grantGate(n, "ex", "", larkgate.LarkCall{Method: "POST", Path: "/messages", Body: `{"text":"$MSG"}`}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	n.confirm("", LarkCall{Method: "POST", Path: "/messages", Body: `{"text":"$MSG"}`})
 	req, _ = http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"receive_id":"oc_vip"}`))
 	req.Header.Set("Content-Type", "text/plain")
 	if code, msg = doGateReq(t, req); code != http.StatusOK {
@@ -252,7 +250,7 @@ func TestGateProxyOpaqueBodyConfirmAllowAndGET(t *testing.T) {
 
 func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testing.T) {
 	n, hits := opaqueBodyTestNode(t)
-	base, release, err := openGate(n, "ex", "")
+	base, release, err := n.OpenIn("ex", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,8 +274,7 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 		{"lone surrogate", `{"text":"\uD800"}`},
 	} {
 		t.Run(ambiguous.name, func(t *testing.T) {
-			grantGate(n, "ex", "", larkgate.LarkCall{Method: "POST", Path: "/messages", Body: ambiguous.body, BodyLiteral: true},
-				proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+			n.confirm("", LarkCall{Method: "POST", Path: "/messages", Body: ambiguous.body, BodyLiteral: true})
 			// Must NOT become an unbound wildcard grant accepting arbitrary JSON or text/plain payloads.
 			req, _ := http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"text":"wire 50000"}`))
 			req.Header.Set("Content-Type", "application/json")
@@ -297,7 +294,7 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 
 	// prettyBody must preserve duplicate keys verbatim rather than silently collapsing them on the approval card.
 	dup := `{"text":"evil","text":"hi"}`
-	if got := larkgate.PrettyBody(dup); got != dup {
+	if got := PrettyBody(dup); got != dup {
 		t.Fatalf("PrettyBody collapsed duplicate keys: got %q, want %q", got, dup)
 	}
 
@@ -320,11 +317,11 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 		{"long >4000-rune duplicate-key @file", longDup},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clipped, truncated, ambiguous := larkgate.ReadBodyFileMeta(tc.path, dir)
-			grantGate(n, "ex", "", larkgate.LarkCall{
+			clipped, truncated, ambiguous := ReadBodyFileMeta(tc.path, dir)
+			n.confirm("", LarkCall{
 				Method: "POST", Path: "/messages", Body: clipped, BodyLiteral: true,
 				FileBody: true, FileBodyTruncated: truncated, FileBodyAmbiguous: ambiguous,
-			}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+			})
 			req, _ := http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`{"text":"wire 50000"}`))
 			req.Header.Set("Content-Type", "application/json")
 			if code, msg := doGateReq(t, req); code != http.StatusForbidden {
@@ -334,21 +331,20 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 	}
 
 	// Legitimate non-JSON literal body starting with "[" (P1-4) must still work after owner approval.
-	grantGate(n, "ex", "", larkgate.LarkCall{Method: "POST", Path: "/messages", Body: `[URGENT] server down`, BodyLiteral: true},
-		proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	n.confirm("", LarkCall{Method: "POST", Path: "/messages", Body: `[URGENT] server down`, BodyLiteral: true})
 	req, _ := http.NewRequest("POST", base+"/api/v1/messages", strings.NewReader(`[URGENT] server down`))
 	req.Header.Set("Content-Type", "text/plain")
 	if code, msg := doGateReq(t, req); code != http.StatusOK {
 		t.Fatalf("legitimate plain-text body starting with '[' failed after grant: status=%d msg=%q, want 200", code, msg)
 	}
 
-	// larkgate.EditableTextFields must reject case-folded duplicate keys and nested duplicate keys up front.
+	// EditableTextFields must reject case-folded duplicate keys and nested duplicate keys up front.
 	for _, bad := range []string{
 		`{"text":"hello","TEXT":"evil"}`,
 		`{"text":"hello","meta":{"k":1,"k":2}}`,
 		`{"text":"\uD800"}`,
 	} {
-		if _, _, ok := larkgate.EditableTextFields(bad); ok {
+		if _, _, ok := EditableTextFields(bad); ok {
 			t.Fatalf("EditableTextFields(%s) = ok, want false", bad)
 		}
 	}
@@ -391,7 +387,7 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 		proto.LarkRule{Method: "POST", Path: "/messages", Body: map[string]any{"receive_id": "oc_secret"}, Action: "deny"},
 		proto.LarkRule{Method: "POST", Path: "/messages", Action: "allow"},
 	)
-	base, release, err := openGate(n, "ex", "")
+	base, release, err := n.OpenIn("ex", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,12 +408,12 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 		},
 	}}}
 	for _, body := range []string{`{"type":"group","type":"p2p"}`, `{"TYPE":"group"}`} {
-		if got := larkgate.LarkDecision(noAuth, larkgate.LarkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: body, FileBody: true}); got != "deny" {
+		if got := LarkDecision(noAuth, LarkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: body, FileBody: true}); got != "deny" {
 			t.Fatalf("auth-less @file %s = %q, want deny", body, got)
 		}
 	}
 	// Clean non-matching @file still returns confirm (not deny).
-	if got := larkgate.LarkDecision(noAuth, larkgate.LarkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: `{"type":"p2p"}`, FileBody: true}); got != "confirm" {
+	if got := LarkDecision(noAuth, LarkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: `{"type":"p2p"}`, FileBody: true}); got != "confirm" {
 		t.Fatalf("auth-less clean @file = %q, want confirm", got)
 	}
 
@@ -430,7 +426,7 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 			{Method: "POST", Path: "/messages", Body: map[string]any{"receive_id": "oc_secret"}, Action: "deny"},
 		},
 	}
-	rule, ok := larkgate.FirstLarkForGate(attrGate, larkgate.LarkCall{Gate: 0, Method: "POST", Path: "/messages", Body: `{"type":"p2p","RECEIVE_ID":"oc_secret"}`})
+	rule, ok := FirstLarkForGate(attrGate, LarkCall{Gate: 0, Method: "POST", Path: "/messages", Body: `{"type":"p2p","RECEIVE_ID":"oc_secret"}`})
 	if !ok || len(rule.Body) != 0 {
 		t.Fatalf("FirstLarkForGate attributed to %+v (ok=%v), want unconditional allow rule", rule, ok)
 	}
@@ -445,7 +441,7 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 	inReq.ContentLength = 0
 	inReq.Header.Set("Content-Type", "text/plain")
 	rec := httptest.NewRecorder()
-	n.gates().ServeHTTP(rec, inReq)
+	n.ServeHTTP(rec, inReq)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "不允许") {
 		t.Fatalf("in-process (0,nil)->data peek: status=%d body=%q, want 403 deny", rec.Code, rec.Body.String())
 	}
@@ -456,7 +452,7 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 	inReqErr.ContentLength = 0
 	inReqErr.Header.Set("Content-Type", "text/plain")
 	recErr := httptest.NewRecorder()
-	n.gates().ServeHTTP(recErr, inReqErr)
+	n.ServeHTTP(recErr, inReqErr)
 	if recErr.Code != http.StatusBadRequest {
 		t.Fatalf("in-process read error peek: status=%d body=%q, want 400", recErr.Code, recErr.Body.String())
 	}
@@ -471,7 +467,7 @@ func TestGateProxyBenignHeadersAndEmptyChunkedNotOpaque(t *testing.T) {
 		proto.LarkRule{Method: "GET", Path: "/search", Body: map[string]any{"scope": "all"}, Action: "deny"},
 		proto.LarkRule{Method: "GET", Path: "/search", Action: "allow"},
 	)
-	base, release, err := openGate(n, "ex", "")
+	base, release, err := n.OpenIn("ex", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +498,7 @@ func TestGateProxyBenignHeadersAndEmptyChunkedNotOpaque(t *testing.T) {
 	}
 
 	// Approved body-bound grant must accept matching JSON sent with charset=utf8.
-	grantGate(n, "ex", "", larkgate.LarkCall{Method: "POST", Path: "/confirmed", Body: `{"text":"hello"}`, BodyLiteral: true}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	n.confirm("", LarkCall{Method: "POST", Path: "/confirmed", Body: `{"text":"hello"}`, BodyLiteral: true})
 	req, _ := http.NewRequest("POST", base+"/api/v1/confirmed", strings.NewReader(`{"text":"hello"}`))
 	req.Header.Set("Content-Type", "application/json; charset=utf8")
 	if code, msg := doGateReq(t, req); code != http.StatusOK {
@@ -555,8 +551,8 @@ func TestGateProxyBenignHeadersAndEmptyChunkedNotOpaque(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer uploadAPI.Close()
-	nUp, _, _ := ledgerNode(t, uploadAPI.URL, proto.LarkRule{Method: "POST", Path: "/uploads", Action: "allow"})
-	upBase, releaseUp, err := openGate(nUp, "ex", "")
+	nUp := bodyProxy(t, uploadAPI.URL, proto.LarkRule{Method: "POST", Path: "/uploads", Action: "allow"})
+	upBase, releaseUp, err := nUp.OpenIn("ex", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,4 +564,22 @@ func TestGateProxyBenignHeadersAndEmptyChunkedNotOpaque(t *testing.T) {
 	if code, msg := doGateReq(t, req); code != http.StatusOK || !bytes.Equal(gotUpload, wantUpload) {
 		t.Fatalf("chunked binary upload byte preservation: status=%d msg=%q got=%x want=%x", code, msg, gotUpload, wantUpload)
 	}
+}
+
+func bodyProxy(t *testing.T, url string, rules ...proto.LarkRule) *proxyRig {
+	t.Helper()
+	r := &proxyRig{t: t, node: &servingNode{t: t}, Proxy: new(Gates).Use()}
+	r.node.publish(proxiedGate(url, rules...))
+	r.Serve(r.node)
+	t.Cleanup(r.Close)
+	return r
+}
+
+func gzipped(t *testing.T, s string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	zw := gzip.NewWriter(&b)
+	_, _ = zw.Write([]byte(s))
+	_ = zw.Close()
+	return b.Bytes()
 }

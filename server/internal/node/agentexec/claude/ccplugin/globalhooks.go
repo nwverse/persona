@@ -1,12 +1,14 @@
-package node
+package ccplugin
 
 import (
 	"encoding/json"
 	"os"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Opt-in report-only hooks for the claude sessions Persona did not start (hub.json machines[].claude_global_hooks,
@@ -57,25 +59,19 @@ var globalHookEvents = []struct{ Event, Matcher string }{
 	{"PostToolUse", "ExitPlanMode"},
 }
 
-// applyGlobalHooks makes the machine's user Claude config directories match the hub's word: on installs the entries,
-// off removes the ones Persona put there (and does nothing, not even a write, when there are none).
-func (n *Node) applyGlobalHooks(on bool) {
-	if n.sessionScope != nil {
-		return
-	}
-	dirs := claudePluginDirs(n.home, n.dir, os.Getenv("CLAUDE_CONFIG_DIR"))
-	if !on {
-		if def := n.claudeDirsOwner().DefaultDir(); def != "" {
-			seen := false
-			for _, d := range dirs {
-				if sameDir(d, def) {
-					seen = true
-					break
-				}
+// ApplyGlobalHooks installs the report-only hooks or removes just our entries.
+// Uninstallation also checks the default directory, even if it is now excluded.
+func ApplyGlobalHooks(on bool, dirs []string, def, bin string, logf func(string, ...any)) {
+	if !on && def != "" {
+		seen := false
+		for _, dir := range dirs {
+			if localpath.SameDir(dir, def) {
+				seen = true
+				break
 			}
-			if !seen {
-				dirs = append(dirs, def)
-			}
+		}
+		if !seen {
+			dirs = append(dirs, def)
 		}
 	}
 	for _, dir := range dirs {
@@ -86,15 +82,15 @@ func (n *Node) applyGlobalHooks(on bool) {
 		var changed bool
 		var err error
 		if on {
-			changed, err = installGlobalHooks(path, shellQuote(n.bin)+" hook "+nodeclient.GlobalHookFlag)
+			changed, err = installGlobalHooks(path, osproc.ShellQuote(bin)+" hook "+nodeclient.GlobalHookFlag)
 		} else {
 			changed, err = uninstallGlobalHooks(path)
 		}
 		switch {
 		case err != nil:
-			n.logf("claude global hooks (%s): %v", path, err)
+			logf("claude global hooks (%s): %v", path, err)
 		case changed:
-			n.logf("claude global hooks %s in %s", map[bool]string{true: "installed", false: "removed"}[on], path)
+			logf("claude global hooks %s in %s", map[bool]string{true: "installed", false: "removed"}[on], path)
 		}
 	}
 }

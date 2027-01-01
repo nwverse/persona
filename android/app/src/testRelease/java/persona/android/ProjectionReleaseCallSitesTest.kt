@@ -8,7 +8,7 @@ import org.junit.Test
 class ProjectionReleaseCallSitesTest {
     @Test fun unshrunkReleaseContainsNoCallsToObservers() {
         for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
-            "persona/feature/inbox/InboxScreenKt")) {
+            "persona/feature/inbox/InboxScreenKt", "persona/feature/chat/AssistantTraysKt", "persona/android/ui/ShellLinksKt")) {
             val root = checkNotNull(javaClass.getResource("/$name.class")) { name }
             // Suspend blocks, remembered calculations and Compose lambdas can move into generated siblings.
             val siblings = when (root.protocol) {
@@ -20,7 +20,11 @@ class ProjectionReleaseCallSitesTest {
             check("$name.class" in classes)
             for (file in classes) {
                 val code = checkNotNull(javaClass.getResourceAsStream("/$file")).use { it.readBytes().toString(Charsets.ISO_8859_1) }
-                for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections")) {
+                for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
+                    "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
+                    "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
+                    "persona/core/navigation/ShadowLinkDecisionKt", "shadowLinkDecision",
+                    "persona/android/ui/ShellLinkProjectionKt", "observeShellLink")) {
                     assertFalse("$file -> $ref", code.contains(ref))
                 }
             }

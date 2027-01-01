@@ -1,4 +1,4 @@
-package node
+package hooks
 
 import (
 	"context"
@@ -6,16 +6,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // `personad ask` and `personad notify` (internal/scriptcli) reach the phone through the node's socket like the hook
@@ -35,21 +36,29 @@ const (
 	notifyTimeout = 15 * time.Second
 	// The hub's limits of a notification's texts (hub/notify_api.go); longer ones are cut here, not refused.
 	notifyTitleMost = 120
-	notifyBodyMost  = 1000
+	NotifyBodyMost  = 1000
 )
 
-// scriptSession is the session that runs in the caller's pane and its title; "" when no hook has told the node.
-func (n *Node) scriptSession(pane, cwd string) (id, title string) {
-	if pane != "" {
-		id = n.panes.View().Session(pane)
-	}
-	if id != "" {
-		if p := n.TranscriptPath(id); p != "" {
-			if st, err := os.Stat(p); err == nil {
-				title = n.meta(p, st).title
-			}
-		}
-	}
+// ScriptSessions resolves the live pane and folder restrictions for local scripts.
+type ScriptSessions interface {
+	ScriptPane(pane string) (session, title string)
+	Blocked(session, cwd string) bool
+	NoticeTarget(pane string) (session string, blocked bool)
+}
+
+// Scripts binds local requests and replay to the same observer and connection.
+type Scripts struct {
+	peer     *rpc.Peer
+	out      *Observer
+	sessions ScriptSessions
+}
+
+func NewScripts(peer *rpc.Peer, out *Observer, sessions ScriptSessions) Scripts {
+	return Scripts{peer, out, sessions}
+}
+
+func (s Scripts) source(pane, cwd string) (id, title string) {
+	id, title = s.sessions.ScriptPane(pane)
 	if title == "" && cwd != "" {
 		title = filepath.Base(cwd)
 	}
@@ -59,17 +68,20 @@ func (n *Node) scriptSession(pane, cwd string) (id, title string) {
 	return id, title
 }
 
-// scriptInteractionID is the same for every attempt of one ask, so one that reconnects after a restart finds its card.
-func scriptInteractionID(attempt string) string {
+// ScriptInteractionID is the same for every attempt of one ask, so one that reconnects after a restart finds its card.
+func ScriptInteractionID(attempt string) string {
 	if attempt == "" {
-		return "ix_" + newUUID()[:12]
+		return "ix_" + uuid.NewString()[:12]
 	}
 	sum := sha256.Sum256([]byte("script-ask\x00" + attempt))
 	return "ix_" + hex.EncodeToString(sum[:])[:16]
 }
 
-// handleAsk puts the question in front of the phone and waits.
-func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskReply {
+// Ask puts the question in front of the phone and waits.
+func (s Scripts) Ask(ctx context.Context, req nodeclient.Request, owner bool, ask func(context.Context, proto.Interaction) (proto.Resolution, bool, error)) nodeclient.AskReply {
+	if !owner {
+		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: ScriptRefusal}
+	}
 	var a nodeclient.AskRequest
 	if err := json.Unmarshal(req.Input, &a); err != nil {
 		return nodeclient.AskReply{Status: nodeclient.AskInvalid, Error: "bad request"}
@@ -77,16 +89,16 @@ func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskRep
 	if err := a.Normalize(); err != nil {
 		return nodeclient.AskReply{Status: nodeclient.AskInvalid, Error: err.Error()}
 	}
-	if n.peer == nil {
+	if s.peer == nil {
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: "this node is not connected to a hub"}
 	}
-	sid, title := n.scriptSession(req.Pane, a.Cwd)
-	if n.Blocked(sid, a.Cwd) {
+	sid, title := s.source(req.Pane, a.Cwd)
+	if s.sessions.Blocked(sid, a.Cwd) {
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: "this folder is blocked in Persona"}
 	}
 	now := time.Now()
 	ix := proto.Interaction{
-		ID: scriptInteractionID(req.Attempt), SessionID: sid, SessionTitle: title, Cwd: a.Cwd,
+		ID: ScriptInteractionID(req.Attempt), SessionID: sid, SessionTitle: title, Cwd: a.Cwd,
 		CreatedAt: now.UTC(), ExpiresAt: now.Add(a.Timeout()).UTC(), ToolName: scriptAskTool,
 		Resumable: req.Attempt != "", Agent: scriptAgent, AgentLabel: scriptAgentLabel, Format: a.Format,
 	}
@@ -100,14 +112,14 @@ func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskRep
 	} else {
 		ix.Kind, ix.Summary = proto.IxPermission, a.Question
 	}
-	res, ok, err := n.ask(ctx, ix)
+	res, ok, err := ask(ctx, ix)
 	switch {
-	case errors.Is(err, errNodeGone):
+	case errors.Is(err, ErrDisconnected):
 		return nodeclient.AskReply{Retry: true}
 	case err != nil:
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: err.Error()}
 	case !ok && !time.Now().Before(ix.ExpiresAt.Add(-500*time.Millisecond)):
-		// The hub's timer and ours end at the same moment: n.ask cannot tell which one it was.
+		// The hub's timer and ours end at the same moment: the ask cannot tell which one it was.
 		return nodeclient.AskReply{Status: nodeclient.AskTimeout}
 	case !ok && res.Dismiss:
 		return nodeclient.AskReply{Status: nodeclient.AskDismissed}
@@ -135,12 +147,15 @@ func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskRep
 	return nodeclient.AskReply{Status: nodeclient.AskAnswered, Answer: answer}
 }
 
-// handleDecision carries a local script's non-blocking rich decision to the
+// Decision carries a local script's non-blocking rich decision to the
 // manager. The connected machine is the caller identity; the pane's session
 // title is only its display source. These requests are deliberately not spooled:
 // a local queued id would not be a manager-durable id the script can poll.
-func (n *Node) handleDecision(ctx context.Context, req sockRequest) assistantwire.OutsideDecisionReply {
-	if n.peer == nil {
+func (s Scripts) Decision(ctx context.Context, req nodeclient.Request, owner bool) assistantwire.OutsideDecisionReply {
+	if !owner {
+		return assistantwire.OutsideDecisionReply{Code: "unavailable", Error: ScriptRefusal}
+	}
+	if s.peer == nil {
 		return assistantwire.OutsideDecisionReply{Code: "unavailable", Error: "this node is not connected to a hub"}
 	}
 	var reply assistantwire.OutsideDecisionReply
@@ -151,11 +166,11 @@ func (n *Node) handleDecision(ctx context.Context, req sockRequest) assistantwir
 		if err := json.Unmarshal(req.Input, &in); err != nil {
 			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "bad request"}
 		}
-		sid, title := n.scriptSession(req.Pane, in.Cwd)
-		if n.Blocked(sid, in.Cwd) {
+		sid, title := s.source(req.Pane, in.Cwd)
+		if s.sessions.Blocked(sid, in.Cwd) {
 			return assistantwire.OutsideDecisionReply{Code: "forbidden", Error: "this folder is blocked in Persona"}
 		}
-		reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionRaiseMethod, assistantwire.OutsideDecisionRaiseParams{
+		reply, err = buswire.Call(ctx, s.peer, assistantwire.DecisionRaiseMethod, assistantwire.OutsideDecisionRaiseParams{
 			Decision: in.Decision, Cwd: in.Cwd, Source: title,
 		})
 	case assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
@@ -164,9 +179,9 @@ func (n *Node) handleDecision(ctx context.Context, req sockRequest) assistantwir
 			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "a decision id is required"}
 		}
 		if req.Kind == assistantwire.MethodDecisionGet {
-			reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionGetMethod, in)
+			reply, err = buswire.Call(ctx, s.peer, assistantwire.DecisionGetMethod, in)
 		} else {
-			reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionWithdrawMethod, in)
+			reply, err = buswire.Call(ctx, s.peer, assistantwire.DecisionWithdrawMethod, in)
 		}
 	default:
 		return assistantwire.OutsideDecisionReply{Code: "unavailable", Error: "this node does not support decisions"}
@@ -185,21 +200,24 @@ func cutRunes(s string, n int) string {
 	return string([]rune(s)[:n-1]) + "…"
 }
 
-// handleNotify has the hub alert the user's devices (hub "notify" request, the path POST /api/v1/notify takes).
+// Notify has the hub alert the user's devices (hub "notify" request, the path POST /api/v1/notify takes).
 // A resident node's outlives the command and the connection (hooks/notices.go).
-func (n *Node) handleNotify(ctx context.Context, req sockRequest) nodeclient.NotifyReply {
-	if n.spool != nil {
-		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.replay())
+func (s Scripts) Notify(ctx context.Context, req nodeclient.Request, owner bool, spool *Spool, replay func() *Replay) nodeclient.NotifyReply {
+	if !owner {
+		return nodeclient.NotifyReply{Error: ScriptRefusal}
+	}
+	if spool != nil {
+		return s.out.Notify(ctx, s.peer, spool, req, replay())
 	}
 	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
 	defer cancel()
-	rep, _ := n.notifyCall(ctx, req, "")
+	rep, _ := s.NotifyCall(ctx, req, "")
 	return rep
 }
 
-// notifyCall sends one, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// NotifyCall sends one, with the error of the manager's call (nil when it answered, or when nothing was asked).
 // spoolID marks one a resident node may send again, for the manager to drop a repeat.
-func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) (nodeclient.NotifyReply, error) {
+func (s Scripts) NotifyCall(ctx context.Context, req nodeclient.Request, spoolID string) (nodeclient.NotifyReply, error) {
 	var nr nodeclient.NotifyRequest
 	if err := json.Unmarshal(req.Input, &nr); err != nil {
 		return nodeclient.NotifyReply{Error: "bad request"}, nil
@@ -214,20 +232,20 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	if nr.Title == "" && nr.Body == "" {
 		return nodeclient.NotifyReply{Error: "the notification is empty"}, nil
 	}
-	if n.peer == nil {
+	if s.peer == nil {
 		return nodeclient.NotifyReply{Error: "this node is not connected to a hub"}, nil
 	}
-	params, err := nodeclient.BuildNotifyRPCParams(nr, cutRunes, notifyTitleMost, notifyBodyMost)
+	params, err := nodeclient.BuildNotifyRPCParams(nr, cutRunes, notifyTitleMost, NotifyBodyMost)
 	if err != nil {
 		return nodeclient.NotifyReply{Error: err.Error()}, nil
 	}
-	if sid, _ := n.scriptSession(req.Pane, ""); sid != "" {
-		if n.Blocked(sid, n.sessionCwd(sid)) {
+	if sid, blocked := s.sessions.NoticeTarget(req.Pane); sid != "" {
+		if blocked {
 			return nodeclient.NotifyReply{Reason: "this folder is blocked in Persona"}, nil
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing
 	}
-	if id, live := n.hookOut.Try(ctx, spoolID); id != "" {
+	if id, live := s.out.Try(ctx, spoolID); id != "" {
 		params["spool_id"], params["spool_live"] = id, live
 	}
 	var wake struct {
@@ -235,7 +253,7 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	}
 	var wakeErr error
 	if nr.DeploymentFailure != nil {
-		wakeErr = n.peer.Call(ctx, assistantwire.MethodDeploymentFailure, nr.DeploymentFailure, &wake)
+		wakeErr = s.peer.Call(ctx, assistantwire.MethodDeploymentFailure, nr.DeploymentFailure, &wake)
 	}
 	if nr.DeploymentOnly {
 		reply := nodeclient.NotifyReply{DeploymentWake: wake.Status}
@@ -248,7 +266,7 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		Sent   bool   `json:"sent"`
 		Reason string `json:"reason"`
 	}
-	if err := n.peer.Call(ctx, "notify", params, &res); err != nil {
+	if err := s.peer.Call(ctx, "notify", params, &res); err != nil {
 		return nodeclient.NotifyReply{Error: err.Error()}, err
 	}
 	reply := nodeclient.NotifyReply{Sent: res.Sent, Reason: res.Reason, DeploymentWake: wake.Status}
@@ -258,24 +276,39 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	return reply, wakeErr
 }
 
-// handleDirectionFile forwards `personad file-session` (direction.file, or direction.filing for its --get read) to the
+// Direction handles owner-only script operations. Only filing uses a machine default.
+func Direction(ctx context.Context, peer *rpc.Peer, req nodeclient.Request, owner bool, local interface{ MachineID() string }) any {
+	if !owner {
+		return map[string]string{"status": "unavailable", "error": ScriptRefusal}
+	}
+	if req.Kind == nodeclient.DirectionFileKind || req.Kind == nodeclient.DirectionFilingKind {
+		return fileDirection(ctx, peer, req, local.MachineID())
+	}
+	var out map[string]json.RawMessage
+	if err := peer.Call(ctx, req.Kind, req.Input, &out); err != nil {
+		return map[string]string{"status": "unavailable", "error": err.Error()}
+	} else if out == nil {
+		return map[string]string{"status": "unavailable", "error": "unknown kind"}
+	} else {
+		return out
+	}
+}
+
+// fileDirection forwards `personad file-session` (direction.file, or direction.filing for its --get read) to the
 // manager once. When machine_id is omitted or blank, the node fills in its own canonical machine_id before forwarding.
-func (n *Node) handleDirectionFile(ctx context.Context, req sockRequest) map[string]any {
+func fileDirection(ctx context.Context, peer *rpc.Peer, req nodeclient.Request, localMachine string) any {
 	input := req.Input
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(req.Input, &fields); err != nil || fields == nil {
-		return map[string]any{"status": nodeclient.DirectionInvalid, "error": "invalid " + req.Kind + " payload"}
+		return map[string]string{"status": nodeclient.DirectionInvalid, "error": "invalid " + req.Kind + " payload"}
 	}
 	var machineID string
 	if raw, ok := fields["machine_id"]; ok {
 		if err := json.Unmarshal(raw, &machineID); err != nil {
-			return map[string]any{"status": nodeclient.DirectionInvalid, "error": "invalid machine_id"}
+			return map[string]string{"status": nodeclient.DirectionInvalid, "error": "invalid machine_id"}
 		}
 	}
 	if strings.TrimSpace(machineID) == "" {
-		n.mu.Lock()
-		localMachine := n.machineID
-		n.mu.Unlock()
 		if localMachine != "" {
 			encoded, _ := json.Marshal(localMachine)
 			fields["machine_id"] = encoded
@@ -284,15 +317,18 @@ func (n *Node) handleDirectionFile(ctx context.Context, req sockRequest) map[str
 			}
 		}
 	}
-	if n.peer == nil {
-		return map[string]any{"status": nodeclient.DirectionUnavailable, "error": "this node is not connected to a hub"}
+	if peer == nil {
+		return map[string]string{"status": nodeclient.DirectionUnavailable, "error": "this node is not connected to a hub"}
 	}
-	var out map[string]any
-	if err := n.peer.Call(ctx, req.Kind, input, &out); err != nil {
-		return map[string]any{"status": nodeclient.DirectionUnavailable, "error": err.Error()}
+	var out map[string]json.RawMessage
+	if err := peer.Call(ctx, req.Kind, input, &out); err != nil {
+		return map[string]string{"status": nodeclient.DirectionUnavailable, "error": err.Error()}
 	}
 	if out == nil {
-		return map[string]any{"status": nodeclient.DirectionUnavailable, "error": "unknown kind"}
+		return map[string]string{"status": nodeclient.DirectionUnavailable, "error": "unknown kind"}
 	}
 	return out
 }
+
+// Shared refusal for guest and closed-worker socket commands.
+const ScriptRefusal = "this conversation cannot use this command"

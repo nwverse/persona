@@ -1,14 +1,21 @@
 package persona.core.data
 
 import java.time.Instant
+import kotlinx.serialization.json.JsonObject
+import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
+import persona.core.contracts.TaskPlan
+import persona.core.contracts.Todo
 import persona.core.contracts.api.HubPreferenceSet
 import persona.core.domain.inbox.InboxBar
 import persona.core.domain.inbox.InboxGroup
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.InboxListResult
 import persona.core.domain.inbox.InboxListSettings
+import persona.core.domain.tasks.AssistantEntries
+import persona.core.domain.tasks.Triage
 import persona.core.inbox.InboxSnapshot
 
 /** Capture only published snapshots and the original Kotlin decisions. No native result returns to the caller. */
@@ -19,6 +26,24 @@ object ProjectionAdapters {
     private val attention = ShadowNeedsYouAdapter(worker)
     private val search = ShadowSessionSearchAdapter(worker)
     private val inbox = ShadowInboxAdapter(worker)
+    private val entries = ShadowEntriesAdapter(worker)
+    private val triage = ShadowTriageAdapter(worker)
+    private val links = ShadowDeepLinksAdapter(worker)
+
+    fun entries(conversation: String, main: String?, todos: List<Todo>, sessions: List<Session>, cards: List<Interaction>,
+        plans: Map<String, TaskPlan>, feed: List<FeedItem>, now: Long, restored: Map<String, Long>, hierarchy: Boolean,
+        local: AssistantEntries) = entries.observe(conversation, main, todos, sessions, cards, plans, feed, now, restored, hierarchy, local)
+
+    fun triageGroups(todos: List<Todo>, sessions: List<Session>, cards: List<Interaction>, now: Long, restored: Map<String, Long>) =
+        triage.groups(todos, sessions, cards, now, restored)
+
+    fun triage(todo: Todo, sessions: Map<SessionKey, Session>, now: Long, local: Triage) {
+        triage.observe(todo, sessions.values, now, local)
+        triage.related(todo)
+    }
+
+    fun deepLinks(url: String, count: Int, profiles: () -> List<Pair<String, List<String>>>, decision: () -> JsonObject?) =
+        links.observe(url, count, profiles, decision)
 
     internal fun needsYou(raw: List<Session>, cards: List<Interaction>, mutes: HubPreferenceSet, viewed: List<Session>) =
         attention.observe(raw, cards, mutes, viewed)

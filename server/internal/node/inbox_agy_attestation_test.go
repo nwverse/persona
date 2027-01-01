@@ -20,6 +20,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -780,14 +781,14 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 	mustDeny("symlink+dotdot rel", "Read", mustJSON(map[string]any{"file_path": "asst-link/../secret.key"}), wsDir)
 	// 3. Omitted path checks baseCwd (denied when baseCwd=~, ~/.persona, or empty).
 	mustDeny("omitted path on home", "find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), n.home)
-	if !n.inboxRuntimePermissionSecretDenied("find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), n.dir) {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), n.dir) {
 		t.Fatal("find_by_name with omitted path on ~/.persona must be denied")
 	}
-	if !n.inboxRuntimePermissionSecretDenied("list_dir", mustJSON(map[string]any{}), "") {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "list_dir", mustJSON(map[string]any{}), "") {
 		t.Fatal("list_dir with omitted path and empty baseCwd must fail closed")
 	}
 	// Safe recursive search inside ~/.persona/assistant must still be allowed.
-	if n.inboxRuntimePermissionSecretDenied("grep_search", mustJSON(map[string]any{"path": cwd, "pattern": "TODO"}), cwd) {
+	if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "grep_search", mustJSON(map[string]any{"path": cwd, "pattern": "TODO"}), cwd) {
 		t.Fatal("grep_search inside ~/.persona/assistant was falsely denied")
 	}
 	// 4. file:// URIs (valid, localhost, non-local, malformed).
@@ -812,12 +813,12 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 	mustDeny("ix.Cwd file uri secret dir", "find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), "file://"+n.dir)
 	mustDeny("ix.Cwd non-local file uri", "Read", mustJSON(map[string]any{"file_path": "ok.txt"}), "file://evil.example/tmp")
 	mustDeny("truncated path", "Read", mustJSON(map[string]any{"file_path": filepath.Join(cwd, "notes.md") + "\n…（已截断，共 99 字节）"}), cwd)
-	if !n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"file_path":`), cwd) {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Read", json.RawMessage(`{"file_path":`), cwd) {
 		t.Fatal("malformed JSON toolInput must fail closed")
 	}
 	// Safe downward globs must remain allowed!
 	for _, safePat := range []string{"**/*.ts", "src/**/*.js", "**/*.{ts,tsx}", "*.md"} {
-		if n.inboxRuntimePermissionSecretDenied("Glob", mustJSON(map[string]any{"path": cwd, "pattern": safePat}), cwd) {
+		if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Glob", mustJSON(map[string]any{"path": cwd, "pattern": safePat}), cwd) {
 			t.Fatalf("safe downward glob %q inside ~/.persona/assistant was falsely denied", safePat)
 		}
 	}
@@ -881,7 +882,7 @@ func TestInboxContentSearchPatternNotTreatedAsPathGlob(t *testing.T) {
 			`~/.ssh/config`,
 			`api/{v1/users,v2/users}`,
 		} {
-			if n.inboxRuntimePermissionSecretDenied(tool, mustJSON(map[string]any{"path": cwd, "pattern": regex}), cwd) {
+			if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tool, mustJSON(map[string]any{"path": cwd, "pattern": regex}), cwd) {
 				t.Fatalf("%s with content regex %q inside safe repo %s was falsely denied", tool, regex, cwd)
 			}
 		}
@@ -902,7 +903,7 @@ func TestInboxContentSearchPatternNotTreatedAsPathGlob(t *testing.T) {
 		{"find_by_name hostile pattern", "find_by_name", map[string]any{"SearchDirectory": cwd, "Pattern": "../secret.key"}, cwd},
 		{"unknown tool hostile pattern", "custom_matcher", map[string]any{"path": cwd, "pattern": "../secret.key"}, cwd},
 	} {
-		if !n.inboxRuntimePermissionSecretDenied(tc.tool, mustJSON(tc.input), tc.base) {
+		if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tc.tool, mustJSON(tc.input), tc.base) {
 			t.Fatalf("%s (%s) was unexpectedly allowed", tc.name, tc.tool)
 		}
 	}
@@ -946,10 +947,10 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 	for _, tool := range []string{"edit_file", "Edit", "MultiEdit", "replace_file_content", "multi_replace_file_content"} {
 		for _, snippet := range snippets {
 			single := mustJSON(map[string]any{"Path": safeFile, "Target": snippet, "Replacement": "updated"})
-			if n.inboxRuntimePermissionSecretDenied(tool, single, cwd) {
+			if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tool, single, cwd) {
 				t.Fatalf("%s with Target snippet %q on safe file was falsely secret-denied", tool, snippet)
 			}
-			if n.inboxRuntimePermissionMemoryDenied(tool, single, cwd, assistantDir) {
+			if n.inboxPolicyEngine().RuntimePermissionMemoryDenied(tool, single, cwd, assistantDir) {
 				t.Fatalf("%s with Target snippet %q on safe file was falsely memory-denied", tool, snippet)
 			}
 			multi := mustJSON(map[string]any{
@@ -958,10 +959,10 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 					{"Target": snippet, "Replacement": "updated"},
 				},
 			})
-			if n.inboxRuntimePermissionSecretDenied(tool, multi, cwd) {
+			if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tool, multi, cwd) {
 				t.Fatalf("%s with Edits[].Target snippet %q on safe file was falsely secret-denied", tool, snippet)
 			}
-			if n.inboxRuntimePermissionMemoryDenied(tool, multi, cwd, assistantDir) {
+			if n.inboxPolicyEngine().RuntimePermissionMemoryDenied(tool, multi, cwd, assistantDir) {
 				t.Fatalf("%s with Edits[].Target snippet %q on safe file was falsely memory-denied", tool, snippet)
 			}
 		}
@@ -981,7 +982,7 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 		{"copy_file secret target", "copy_file", map[string]any{"source": safeFile, "target": "~/.ssh/authorized_keys"}},
 		{"unknown tool secret target", "custom_mover", map[string]any{"source": safeFile, "target": secretFile}},
 	} {
-		if !n.inboxRuntimePermissionSecretDenied(tc.tool, mustJSON(tc.input), cwd) {
+		if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tc.tool, mustJSON(tc.input), cwd) {
 			t.Fatalf("%s (%s) was unexpectedly allowed by secret guard", tc.name, tc.tool)
 		}
 	}
@@ -994,7 +995,7 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 		{"edit_file shared memory TargetFile", "edit_file", map[string]any{"TargetFile": memFile, "Target": "a", "Replacement": "b"}},
 		{"move_file shared memory target", "move_file", map[string]any{"source": safeFile, "target": memFile}},
 	} {
-		if !n.inboxRuntimePermissionMemoryDenied(tc.tool, mustJSON(tc.input), cwd, assistantDir) {
+		if !n.inboxPolicyEngine().RuntimePermissionMemoryDenied(tc.tool, mustJSON(tc.input), cwd, assistantDir) {
 			t.Fatalf("%s (%s) was unexpectedly allowed by memory guard", tc.name, tc.tool)
 		}
 	}

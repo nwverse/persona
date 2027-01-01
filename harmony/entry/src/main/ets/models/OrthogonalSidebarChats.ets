@@ -1,11 +1,10 @@
-import { sortByConversationOrder } from '../core/ConversationOrder';
 import { effectiveConversationPins } from '../core/ConversationPins';
 import type { ConversationPin } from '../core/ConversationPins';
 import {
   AllChatGroup,
   allAssistantChatGroups,
   assistantChatSource,
-  visibleSidebarRecents,
+  orderedSidebarRecents,
   ScheduledChatOrigins,
   SidebarChats
 } from './AssistantRecentChats';
@@ -13,24 +12,6 @@ import { ResourceRow, Wire } from './Wire';
 
 function isAside(data: Record<string, Object>): boolean {
   return Wire.text(data, 'origin').trim() === 'aside';
-}
-
-function updatedStamp(row: ResourceRow): number {
-  const value = Wire.text(row.readData(), 'updated_at');
-  const stamp = Date.parse(value);
-  const fraction = value.match(/:\d{2}\.\d{3}(\d+)/);
-  return Number.isFinite(stamp) ? stamp + (fraction ? Number('0.' + fraction[1]) : 0) : Number.NEGATIVE_INFINITY;
-}
-
-function newestFirst(rows: ResourceRow[]): ResourceRow[] {
-  const activity = new Map<ResourceRow, number>();
-  for (const row of rows) activity.set(row, updatedStamp(row));
-  return rows.sort((a: ResourceRow, b: ResourceRow) => {
-    const first = activity.get(a)!, second = activity.get(b)!;
-    if (first !== second) return second - first;
-    const left = a.session || a.id, right = b.session || b.id;
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
 }
 
 /**
@@ -83,8 +64,7 @@ export function orthogonalSidebarChats(
       pinnedRows.delete(pin.conversation_id);
     }
   }
-  const ordered = sortByConversationOrder(newestFirst(result.recent), order, (row: ResourceRow): string => row.session || row.id);
-  result.recent = visibleSidebarRecents(ordered, runningIds, limit);
+  result.recent = orderedSidebarRecents(result.recent, order, runningIds, limit);
   return result;
 }
 

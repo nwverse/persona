@@ -11,10 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -32,7 +35,7 @@ import (
 )
 
 // hookPeerPID lets tests model SO_PEERCRED returning zero across sibling PID namespaces.
-var hookPeerPID = ccPluginPeerPID
+var hookPeerPID = peer.SocketPeerPID
 
 func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBinding) {
 	if n.restrictReadonlySocket(ctx, c) {
@@ -40,7 +43,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		return
 	}
 	defer c.Close()
-	r, line, req, ok := localrpc.Read(ctx, c, isHTTPRequestLine, n.serveCCPluginHTTP)
+	r, line, req, ok := localrpc.Read(ctx, c, peer.IsHTTPRequestLine, ccplugin.Handler(n.servePlugin).ServeHTTP)
 	if !ok {
 		return
 	}
@@ -111,7 +114,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if hookPID <= 0 {
 				return false
 			}
-			parent := hookParentPID()
+			parent := hooks.ParentLookup(procStartMarkOf, localrpc.ErrNoPeer)
 			if parent == nil {
 				return false
 			}
@@ -129,7 +132,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			return out
 		})
 	}
-	if result, handled := localrpc.RouteHook(ctx, req, live, n.toolGate.Authorizer()); handled {
+	if result, handled := hooks.RouteHook(ctx, req, live, n.toolGate.Authorizer()); handled {
 		if result.Output != nil {
 			recoveryDelivered, _ = (*result.Output).(*compactRecoveryHookOutput)
 		}
@@ -185,46 +188,17 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			} else {
 				resp = nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), "node-larkgate.runtime_denied")}
 			}
-		case "ask": // personad ask (scriptcli.go)
-			if !n.localOwner(ctx, c) { // a guest or closed worker asks nobody (assistant_aside.go, assistant/guest)
-				resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: asideScriptRefusal}
-				break
-			}
-			resp = n.handleAsk(ctx, req)
-		case "notify": // personad notify (scriptcli.go)
-			if !n.localOwner(ctx, c) {
-				resp = nodeclient.NotifyReply{Error: asideScriptRefusal}
-				break
-			}
-			resp = n.handleNotify(ctx, req)
-		case "direction.create", "direction.progress", "conversation.quiet_send", "conversation.daemon_alert": // personad create-direction / write-progress / quiet-send / daemon-alert
-			if !n.localOwner(ctx, c) {
-				resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
-				break
-			}
-			var out map[string]any
-			if err := n.peer.Call(ctx, req.Kind, req.Input, &out); err != nil {
-				resp = map[string]any{"status": "unavailable", "error": err.Error()}
-			} else if out == nil {
-				resp = map[string]any{"status": "unavailable", "error": "unknown kind"}
-			} else {
-				resp = out
-			}
-		case nodeclient.DirectionFileKind, nodeclient.DirectionFilingKind: // personad file-session (and its --get read)
-			if !n.localOwner(ctx, c) {
-				resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
-				break
-			}
-			resp = n.handleDirectionFile(ctx, req)
+		case "ask":
+			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Ask(ctx, req, n.localOwner(ctx, c), n.ask)
+		case "notify":
+			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Notify(ctx, req, n.localOwner(ctx, c), n.spool, n.replay)
+		case "direction.create", "direction.progress", "conversation.quiet_send", "conversation.daemon_alert", nodeclient.DirectionFileKind, nodeclient.DirectionFilingKind:
+			resp = hooks.Direction(ctx, n.peer, req, n.localOwner(ctx, c), n)
 		case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
-			if !n.localOwner(ctx, c) {
-				resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}
-				break
-			}
-			resp = n.handleDecision(ctx, req) // personad decision: non-blocking, never spooled
+			resp = hooks.NewScripts(n.peer, &n.hookOut, n).Decision(ctx, req, n.localOwner(ctx, c))
 		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
 			if !n.localOwner(ctx, c) {
-				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
+				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: hooks.ScriptRefusal}
 				break
 			}
 			resp = n.handleKBCLI(ctx, req)
@@ -232,7 +206,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				p, ok := n.localGuestLauncherBootstrap(ctx, c, req.Name)
 				if !ok {
-					resp = map[string]any{"error": asideScriptRefusal}
+					resp = map[string]any{"error": hooks.ScriptRefusal}
 					break
 				}
 				if refused := n.launchKeyRefusal(req); refused != nil {
@@ -240,7 +214,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					break
 				}
 				if !p.TakeGuestLaunch() {
-					resp = map[string]any{"error": asideScriptRefusal}
+					resp = map[string]any{"error": hooks.ScriptRefusal}
 					break
 				}
 				resp = n.launcherEnv(req.Name)
@@ -251,13 +225,13 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			resp = n.reissueReadonlyReportsFor(ctx, c, req)
 		case "launcher.pi": // pi's Persona extension: the providers pi can use here (pi_providers.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
-				resp = map[string]any{"error": asideScriptRefusal}
+				resp = map[string]any{"error": hooks.ScriptRefusal}
 				break
 			}
 			resp = n.piProvidersFor(ctx, req)
 		case "secret.env": // personad launch --ticket (secretenv.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
-				resp = map[string]any{"error": asideScriptRefusal}
+				resp = map[string]any{"error": hooks.ScriptRefusal}
 				break
 			}
 			resp = n.secretEnvFor(req)
@@ -394,7 +368,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				}
 				res.ToolVisibility = nil // decision metadata stays between the manager and node
 				reply := assistantwire.MCPLocalToolsReply{
-					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && !visitor && assistantSpace(callerCwd) != spaceMain,
+					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && !visitor && approval.Space(callerCwd) != approval.MainSpace,
 				}
 				if assistant && !guest && !visitor && req.ToolSet == "" {
 					reply.OpeningList, _ = n.openingTools(session, rt, "")
@@ -604,7 +578,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			resp = res
 		default:
 			if strings.HasPrefix(req.Kind, "bundle_update.") && (n.guestOrUnloadedAssistantSockCaller(ctx, c)) {
-				resp = map[string]any{"ok": false, "error": asideScriptRefusal}
+				resp = map[string]any{"ok": false, "error": hooks.ScriptRefusal}
 				break
 			}
 			if bundleResp, bundlePostWrite, handled := n.reload.bundleUpdate().HandleSock(ctx, req.Kind, req.Input); handled {
@@ -636,4 +610,28 @@ func (n *Node) localOwner(ctx context.Context, c net.Conn) bool {
 	}
 	visitor, unsure := n.requestOf(c, 0)
 	return visitor == "" && len(unsure) == 0
+}
+
+// ScriptPane resolves the bound session and its transcript title at the time of the request.
+func (n *Node) ScriptPane(pane string) (id, title string) {
+	if pane != "" {
+		id = n.panes.View().Session(pane)
+	}
+	if id != "" {
+		if path := n.TranscriptPath(id); path != "" {
+			if st, err := os.Stat(path); err == nil {
+				title = n.meta(path, st).title
+			}
+		}
+	}
+	return id, title
+}
+
+// NoticeTarget uses the session's own directory for the notification check.
+func (n *Node) NoticeTarget(pane string) (string, bool) {
+	if pane == "" {
+		return "", false
+	}
+	id := n.panes.View().Session(pane)
+	return id, id != "" && n.Blocked(id, n.sessionCwd(id))
 }
