@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -81,7 +83,7 @@ func TestHerdrRestoreFailureLeavesSessionOffline(t *testing.T) {
 		t.Fatal("failed pane can be reused as a shell")
 	}
 	_, err = request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "continue"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("send = %v, want stopped refusal", err)
 	}
 	if got := f.trace("agent.prompt", "pane.send_text", "pane.send_keys"); len(got) != 0 {
@@ -129,7 +131,7 @@ func TestHerdrSendRefreshesWhenPaneDisappears(t *testing.T) {
 
 			_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "continue"})
 			code, data := refusalOf(t, err)
-			if code != notDelivered || data["reason"] != "terminal_finished" || data["delivered"] != "none" {
+			if code != termflow.NotDelivered || data["reason"] != "terminal_finished" || data["delivered"] != "none" {
 				t.Fatalf("send = %v, data = %v", err, data)
 			}
 			if got := f.trace("pane.send_keys"); len(got) != 0 {
@@ -219,7 +221,7 @@ func TestHerdrSendEvictsMissingPaneFromBusyNamedSession(t *testing.T) {
 	fs.review.reset()
 
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "continue"})
-	if code, _ := refusalOf(t, err); code != notDelivered {
+	if code, _ := refusalOf(t, err); code != termflow.NotDelivered {
 		t.Fatalf("send = %v, want not delivered", err)
 	}
 	if got := fs.review.trace("session.snapshot"); len(got) != 0 {
@@ -255,15 +257,15 @@ func TestHerdrPaneEvictionPreservesMigratedBinding(t *testing.T) {
 	moved.PaneID = "@build:w1:p2"
 	previous := &host.Layout{Agents: []host.Agent{old, moved}, Panes: []host.Agent{old, moved},
 		PaneIndex: map[string]int{old.PaneID: 0, moved.PaneID: 1}}
-	build := &herdrSession{Layout: previous}
-	named := &herdrSessions{Sessions: map[string]*herdrSession{"build": build}}
+	build := &classic.Session{Layout: previous}
+	named := &classic.Sessions{Sessions: map[string]*classic.Session{"build": build}}
 	n.hosts = host.NewRegistry(newTestHerdrHostNamed(nil, named))
 	n.panes = boundPanes(map[string]string{old.PaneID: sidA, moved.PaneID: sidA})
 	seedLiveAgent(n, sidA, moved)
 	seedHostAnswer(n, host.Herdr, 1, previous.Agents, nil)
 	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, previous.Panes, previous.PaneIndex, time.Time{}))
 
-	n.refreshFinishedHerdrPane(old.PaneID)
+	n.RefreshPaneAfterExit(old.PaneID, true)
 	if a, ok := n.agent(sidA); !ok || a.PaneID != moved.PaneID || n.panes.View().Session(moved.PaneID) != sidA {
 		t.Fatalf("eviction lost the migrated binding: %+v", a)
 	}
@@ -325,8 +327,8 @@ func TestHerdrPromptDoesNotClaimNothingTypedAfterPaste(t *testing.T) {
 	f.reply("agent.prompt", herdrFail{Code: "agent_not_found"})
 	f.reply("pane.process_info", foreground([2]string{"claude", "claude"}))
 	f.reply("pane.send_keys", herdrFail{Code: "pane_not_found"})
-	err := n.prompt(context.Background(), "w1:p1", "continue")
-	if !errors.Is(err, errTerminalFinished) || errors.Is(err, host.ErrNotDelivered) || len(f.trace("pane.send_text")) != 1 {
+	err := n.terminalInput().Prompt(context.Background(), "w1:p1", "continue")
+	if !errors.Is(err, host.ErrTerminalFinished) || errors.Is(err, host.ErrNotDelivered) || len(f.trace("pane.send_text")) != 1 {
 		t.Fatalf("prompt = %v, want uncertainty after a successful paste", err)
 	}
 }

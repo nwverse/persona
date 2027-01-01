@@ -338,7 +338,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					if req.CodexThreadID != "" {
 						session = n.agentCallers().TaskCodexCaller(req.CodexThreadID)
 					} else {
-						session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
+						session = n.PaneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
 					}
 					if session == "" && len(line) > 0 {
 						session = n.agentCallers().A2AAgentCaller(ctx, line[0], parentPID, req, "")
@@ -528,12 +528,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			viewSession := sid
 			if viewSession == "" && !assistant && req.Pane != "" {
-				viewSession = n.paneCaller(req.Pane)
+				viewSession = n.PaneCaller(req.Pane)
 			}
 			detectedGuest, _, guestKind, guestTools, _ := n.guests(nil).Resolve(sid, n.mcpCallerCwd(c, sid))
 			guest := req.Guest || detectedGuest
 			paneGuestAgent := !assistant && req.SessionID == "" && req.Pane != "" && sid != "" &&
-				sid == n.paneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
+				sid == n.PaneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
 			if detectedGuest && ((!assistant && !paneGuestAgent) || !assistantguest.ToolAllowed(guestKind, guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
 				resp = toolgate.Denied()
 				break

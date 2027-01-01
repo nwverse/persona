@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func aiAct(f entry.Facet, text, ref, day, quote string) *entry.Entry {
@@ -844,4 +847,88 @@ func TestCardEndsRespectsLaterQuoteDate(t *testing.T) {
 			t.Fatalf("expected overall blocked on situations when second situation only cites invalidated line: counts=%v", run.Counts)
 		}
 	})
+}
+
+func TestSupersedeIncompleteSidecarEvidenceSkips(t *testing.T) {
+	dir := t.TempDir()
+	st1, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1.Lock()
+	st1.S.Entries["w-old-sidecar"] = &entry.Entry{
+		ID: "w-old-sidecar", Facet: entry.World, Grain: entry.Action,
+		Text: "project-x uses green build", Domain: entry.Work, Status: entry.Stable,
+		First: "2026-12-10", Last: "2026-12-28",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
+		Evidence: []entry.Evidence{
+			// Externalized row: later owner quote (2026-12-28).
+			{Source: entry.SrcChat, Ref: "chats/user-late", Day: "2026-12-28", N: 1, Role: "user", Quote: "keep green build"},
+			// Last row kept inline as representative: earlier AI quote (2026-12-10), not an owner quote.
+			{Source: entry.SrcAssistant, Ref: "chats/ai-early", Day: "2026-12-10", N: 1, Role: "assistant", Quote: "assistant noted green"},
+		},
+	}
+	st1.S.Entries["w-new-sidecar"] = &entry.Entry{
+		ID: "w-new-sidecar", Facet: entry.World, Grain: entry.Action,
+		Text: "project-x uses blue build", Domain: entry.Work, Status: entry.Candidate,
+		First: "2026-12-24", Last: "2026-12-24",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
+		Evidence: []entry.Evidence{
+			{Source: entry.SrcChat, Ref: "chats/user-mid", Day: "2026-12-24", N: 1, Role: "user", Quote: "switch to blue"},
+		},
+	}
+	if err := st1.Save(); err != nil {
+		st1.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := st1.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		st1.Unlock()
+		t.Fatal(err)
+	}
+	st1.Unlock()
+	_ = st1.Close()
+
+	st2, err := store.OpenWithOptions(dir, store.OpenOptions{LazyEvidence: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	st2.Lock()
+	defer st2.Unlock()
+
+	oldE, newE := st2.S.Entries["w-old-sidecar"], st2.S.Entries["w-new-sidecar"]
+	if oldE == nil || newE == nil || len(oldE.Evidence) != 1 || st2.S.EntryEvidenceCount(oldE) != 2 {
+		t.Fatalf("expected lazy old entry with 1 inline row and count=2: old=%+v count=%d", oldE, st2.S.EntryEvidenceCount(oldE))
+	}
+
+	evFiles, err := filepath.Glob(filepath.Join(dir, store.EvidenceDirName, "hot-evidence-gen-*.jsonl"))
+	if err != nil || len(evFiles) == 0 {
+		t.Fatalf("expected hot-evidence sidecar files under %s: %v", dir, err)
+	}
+	for _, f := range evFiles {
+		if err := os.Rename(f, f+".hidden"); err != nil {
+			t.Fatal(err)
+		}
+		f := f
+		defer func() { _ = os.Rename(f+".hidden", f) }()
+	}
+	if _, err := st2.S.EntryEvidenceStrict(oldE); err == nil {
+		t.Fatalf("expected EntryEvidenceStrict error after hiding sidecar")
+	}
+
+	var logged []string
+	c := &Curator{St: st2, Logf: func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }}
+	err = c.supersede(oldE.ID, newE.ID, "2026-12-24", "t")
+	if !errors.Is(err, errMissingQuoteDate) {
+		t.Fatalf("want errMissingQuoteDate when sidecar evidence is unreadable, got %v", err)
+	}
+	if len(logged) == 0 {
+		t.Fatalf("expected supersede skip log on incomplete evidence")
+	}
+	if !oldE.Live() || oldE.ValidTo != "" || oldE.ValidFrom != "" || len(oldE.Flags) != 0 {
+		t.Fatalf("old entry must remain untouched when evidence is unreadable: %+v", oldE)
+	}
+	if !newE.Live() || newE.ValidTo != "" || newE.ValidFrom != "" || len(newE.Flags) != 0 {
+		t.Fatalf("new entry must remain untouched when evidence is unreadable: %+v", newE)
+	}
 }

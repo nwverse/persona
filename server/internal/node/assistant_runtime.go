@@ -19,29 +19,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
-	"github.com/nwverse/persona/server/internal/node/larkgate"
-	"github.com/nwverse/persona/server/internal/node/secgate"
-	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
-
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -233,7 +233,7 @@ func (r *runtimeDelivery) admit(ctx context.Context, mode string) error {
 	}
 	if enforce {
 		if o := n.runtimes.ownerOf(r.id); o != nil && o != r.h {
-			return readonlyStartUnsupported()
+			return termflow.ReadonlyStartUnsupported()
 		}
 	}
 	r.readonly, r.state = enforce, state
@@ -355,7 +355,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		}
 		if roEnforce {
 			if o := n.runtimes.ownerOf(id); o != nil && o != h {
-				return "", readonlyStartUnsupported()
+				return "", termflow.ReadonlyStartUnsupported()
 			}
 		}
 	}
@@ -407,7 +407,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	}
 	if origin == originInbox && !noOwnerData {
 		if !n.runtimeSupportsInbox(h) {
-			return "", refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
+			return "", sessionexec.Refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 		}
 		if mode == "auto" || mode == proto.ModePlan {
 			mode = proto.ModeDefault
@@ -429,24 +429,24 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	execMeta, _ := ctx.Value(runtimeCacheExecutionKey{}).(modelExecution)
 	newRO := startedNew && execMeta.EnforceReadonly
 	if !startedNew && execMeta.EnforceReadonly && !roEnforce {
-		return "", readonlyStartUnsupported()
+		return "", termflow.ReadonlyStartUnsupported()
 	}
 	effectiveROLauncher := launcher
 	if newRO {
 		var roLauncherOK bool
 		effectiveROLauncher, roLauncherOK = runtimeextras.AssistantROLauncherDecision(h.agent() == agyAgent, h.helloLauncher(), launcher, func() bool { return n.runtimeSupportsEnforcedReadonly(h) }, func(l string) bool { return n.runtimeSupportsEnforcedReadonlyForLauncher(h, l) })
 		if !roLauncherOK {
-			return "", readonlyStartUnsupported()
+			return "", termflow.ReadonlyStartUnsupported()
 		}
 	}
 	router := !noOwnerData && (execMeta.IsRouter() || st.SessionProfile() == string(assistantwire.SessionProfileRouter))
 	if router {
 		if !h.routerIsolation() {
-			return "", refusal(assistantwire.CodeRouterRuntimeUnsupported, "this runtime does not support isolated router sessions", nil)
+			return "", sessionexec.Refusal(assistantwire.CodeRouterRuntimeUnsupported, "this runtime does not support isolated router sessions", nil)
 		}
 		var modeErr error
 		if mode, modeErr = modelswitch.ResolveRouterMode(true, mode, modeExplicit); modeErr != nil {
-			return "", refusal(assistantwire.CodeRouterPermissionUnsupported, modeErr.Error(), nil)
+			return "", sessionexec.Refusal(assistantwire.CodeRouterPermissionUnsupported, modeErr.Error(), nil)
 		}
 	}
 	if roEnforce || newRO {
@@ -454,7 +454,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	}
 	customPrompt, promptUnsupported := modelswitch.ResolveRuntimeSystemPrompt(supportsPolicy, noOwnerData, execMeta.SystemPrompt, st.SystemPrompt())
 	if promptUnsupported {
-		return "", refusal(assistantwire.CodeSystemPromptRuntime, "this runtime does not support custom router system_prompt", nil)
+		return "", sessionexec.Refusal(assistantwire.CodeSystemPromptRuntime, "this runtime does not support custom router system_prompt", nil)
 	}
 	isAgy := h.agent() == agyAgent
 	main, mainKnown := ctx.Value(nodeassistant.RuntimeMainConversationKey{}).(bool)
@@ -492,7 +492,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	if openingPending && n.runtimeStatus(h, id) == proto.StatusWorking {
 		if !canDefer {
 			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole(), role)
-			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
+			return "", sessionexec.Refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 		}
 		deferOpening()
 	}
@@ -535,11 +535,11 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	}
 	orch := sessionassistant.OrchestratorFrom(ctx)
 	if err := orch.Validate(); err != nil {
-		return "", refusal("invalid_orchestrator_model", err.Error(), nil)
+		return "", sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
 	}
 	if isGuest {
 		if !orch.Empty() {
-			return "", refusal("unsupported", "guest sessions do not support orchestrator settings", nil)
+			return "", sessionexec.Refusal("unsupported", "guest sessions do not support orchestrator settings", nil)
 		}
 		orch = nil
 	} else if visitor {
@@ -547,10 +547,10 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	}
 	if !orch.Empty() {
 		if !isAgy {
-			return "", refusal("unsupported", "orchestrator settings require an Antigravity runtime", nil)
+			return "", sessionexec.Refusal("unsupported", "orchestrator settings require an Antigravity runtime", nil)
 		}
 		if pickedModel != "" && !proto.IsOrchestratorModelID(pickedModel) {
-			return "", refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
+			return "", sessionexec.Refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
 		}
 	}
 	if isAgy && proto.IsOrchestratorModelID(pickedModel) {
@@ -590,7 +590,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 				return "", err
 			}
 			if len(turn.ReadonlySandbox) == 0 {
-				return "", readonlyStartUnsupported()
+				return "", termflow.ReadonlyStartUnsupported()
 			}
 		} else {
 			turn.EnforceReadonly = true
@@ -877,7 +877,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 			if err := n.agyRevokedGuest(id); err != nil {
 				return "", err
 			}
-			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-undelivered.not_saved"), nil)
+			return "", sessionexec.Refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "assistant-undelivered.not_saved"), nil)
 		}
 		if err := n.agyIdleCompactBeforeInput(ctx, h, id, text, images, true, true); err != nil {
 			return "", err
@@ -937,7 +937,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	if supportsPolicy && !noOwnerData {
 		turn.Supervision = &system
 	}
-	turn.WakeOnSend, _ = ctx.Value(a2aIdleKey{}).(bool)
+	turn.WakeOnSend, _ = termflow.RelayWake(ctx)
 	var resumePendingOrigin *runtimereg.PendingToken[*runtimeConn]
 	if origin == originInbox && !noOwnerData {
 		turn.Origin = new(originInbox)
@@ -1110,10 +1110,10 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		}) {
 			h.writes.Abandoned(id)
 		}
-		if !command && !maybeDelivered(err) {
+		if !command && !sessionexec.MaybeDelivered(err) {
 			n.ttft.disarmOwned(ttftKey, h.serial, ttftGen, sentAt)
 		}
-		if isRPCError(err) {
+		if runtimeextras.IsRPCError(err) {
 			return "", n.localizeSupervisionRefusal(ctx, n.runtimeBackgroundRefusal(ctx, id, err))
 		}
 		return "", fmt.Errorf("%s: %w", h.label(), err)
@@ -1236,7 +1236,7 @@ func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id stri
 	if h != nil && h.quarantined() {
 		return 0, runtimeextras.ErrRuntimeQuarantined(h.label())
 	}
-	if _, err := n.runtimes.checkDispatchCtx(h, id, isAgyDesktopSessionID(id), runtimeDispatchFrom(ctx)); err != nil {
+	if _, err := n.runtimes.checkDispatchCtx(h, id, isAgyDesktopSessionID(id), runtimeextras.RuntimeDispatchFrom(ctx)); err != nil {
 		return 0, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
@@ -1305,7 +1305,7 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 			return h.currentProfileGen() == cmp.Or(roGen, startGen) && h.currentCapGen() == cmp.Or(roCapGen, startCapGen) && (roLauncher == "" && n.runtimeSupportsEnforcedReadonly(h) || roLauncher != "" && n.runtimeSupportsEnforcedReadonlyForLauncher(h, roLauncher))
 		})
 		if !ok {
-			return nil, false, readonlyStartUnsupported()
+			return nil, false, termflow.ReadonlyStartUnsupported()
 		}
 		defer func() { n.runtimes.finishReadonlyStart(start, roSucceeded, roFinalID) }()
 	}
@@ -1332,10 +1332,10 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 	}
 	roFinalID = runtimeextras.StartTaintCandidateID(sess.SessionID, nil, runtimeIDRe.MatchString, n.readonlyExcludedID(h, start))
 	if start.AlreadyOwned(sess.SessionID) {
-		return nil, false, readonlyStartUnsupported()
+		return nil, false, termflow.ReadonlyStartUnsupported()
 	}
 	if sess.PermissionMode != "" && sess.PermissionMode != proto.ModeDefault {
-		return nil, false, readonlyStartUnsupported()
+		return nil, false, termflow.ReadonlyStartUnsupported()
 	}
 	if sess.StartError != "" {
 		return nil, false, fmt.Errorf("%s: %s", h.label(), sess.StartError)

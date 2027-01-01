@@ -73,7 +73,7 @@ func (c claudeCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant
 		return false
 	}
 	status, since, ok := claudeTurn(n, p)
-	if reason := nodeassistant.ClaudeEvidenceRejection(status, since, now, ok, timing, p.ID(), n.transcriptPath); reason != nodeassistant.StaleAllowed {
+	if reason := nodeassistant.ClaudeEvidenceRejection(status, since, now, ok, timing, p.ID(), n.TranscriptPath); reason != nodeassistant.StaleAllowed {
 		nodeassistant.LogStaleRejection(p.ID(), reason, quiet, n.logf)
 		return false
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,7 +52,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	if got := rows[threadMain]; got.Status != proto.StatusDone || got.AttentionReason != "" {
 		t.Fatalf("idle TRAE CLI session with Markdown list/blockquote = %+v, want status %q and empty attention", got, proto.StatusDone)
 	}
-	if err := n.checkPaneFor(context.Background(), "w1:p2", traexAgent, sendOpts{}); err != nil {
+	if err := n.terminalInput().Check(context.Background(), "w1:p2", n.cli(traexAgent), inputwire.SendOptions{}); err != nil {
 		t.Fatalf("checkPaneFor refused idle TRAE CLI composer: %v", err)
 	}
 
@@ -61,7 +62,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	if got := byID(listSessions(t, n))[threadMain]; got.Status != proto.StatusDone || got.AttentionReason != "" {
 		t.Fatalf("numbered draft session = %+v, want Done with no attention", got)
 	}
-	code, data := refusalOf(t, n.checkPaneFor(context.Background(), "w1:p2", traexAgent, sendOpts{}))
+	code, data := refusalOf(t, n.terminalInput().Check(context.Background(), "w1:p2", n.cli(traexAgent), inputwire.SendOptions{}))
 	if code != "input_draft" || data["draft"] != draft || data["delivered"] != "none" {
 		t.Fatalf("numbered draft send refusal = %q %+v", code, data)
 	}
@@ -73,7 +74,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	if got := rows[threadMain]; got.Status != proto.StatusBlocked {
 		t.Fatalf("TRAE CLI session on Folder access dialog = %+v, want status %q", got, proto.StatusBlocked)
 	}
-	if code, _ := refusalOf(t, n.checkPaneFor(context.Background(), "w1:p2", traexAgent, sendOpts{})); code != "dialog_open" {
+	if code, _ := refusalOf(t, n.terminalInput().Check(context.Background(), "w1:p2", n.cli(traexAgent), inputwire.SendOptions{})); code != "dialog_open" {
 		t.Fatalf("Folder access send refusal = %q, want dialog_open", code)
 	}
 
@@ -82,7 +83,7 @@ func TestTraexIdleMarkdownReplyDoesNotReportBlockedInHerdr(t *testing.T) {
 	if got := byID(listSessions(t, n))[threadMain]; got.Status != proto.StatusBlocked {
 		t.Fatalf("ASCII picker session = %+v, want Blocked", got)
 	}
-	if code, _ := refusalOf(t, n.checkPaneFor(context.Background(), "w1:p2", traexAgent, sendOpts{})); code != "dialog_open" {
+	if code, _ := refusalOf(t, n.terminalInput().Check(context.Background(), "w1:p2", n.cli(traexAgent), inputwire.SendOptions{})); code != "dialog_open" {
 		t.Fatalf("ASCII picker send refusal = %q, want dialog_open", code)
 	}
 }

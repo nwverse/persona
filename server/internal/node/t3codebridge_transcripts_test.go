@@ -21,7 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -152,8 +154,8 @@ func TestT3CodeClaudeThreadIsListedOnceAndTakesWhatIsSentToItsTranscript(t *test
 		t.Fatalf("a Resume of the thread's transcript answered %s", raw)
 	}
 	_, err = nodeCall(t, n, "session.send", map[string]any{"session_id": outside, "text": "and you", "client_msg_id": "m-2"})
-	if rpcCode(err) != notRunning {
-		t.Fatalf("a message to a Claude session no thread runs: %v, want %s", err, notRunning)
+	if runtimeextras.RPCCode(err) != termflow.NotRunning {
+		t.Fatalf("a message to a Claude session no thread runs: %v, want %s", err, termflow.NotRunning)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

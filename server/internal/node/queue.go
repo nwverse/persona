@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/rpc"
 	screenstate "github.com/nwverse/persona/server/internal/screen"
@@ -21,16 +22,16 @@ import (
 // Nothing is pressed when the queue is no longer expected, what the app shows (nil when it does not say).
 // It returns the messages that were queued so the phone can put the edited one in its composer.
 func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []string) ([]string, error) {
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return nil, n.paneless(id, "queue_edit_unsupported", "its queue is on its own screen, in no pane Persona can type in", err)
 	}
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	if p == "" {
 		return nil, fmt.Errorf("transcript for session %s not found", id)
 	}
@@ -58,7 +59,7 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 			})
 		}
 	}()
-	if err := n.sendKeys(ctx, pane, "up"); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, "up"); err != nil {
 		return nil, err
 	}
 	reconcile = true
@@ -69,9 +70,9 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 		lines += strings.Count(q, "\n") + 1
 	}
 	for i := 0; i < lines; i++ {
-		_ = n.sendKeys(ctx, pane, "ctrl+u", "backspace")
+		_ = n.paneIO().SendKeys(ctx, pane, "ctrl+u", "backspace")
 	}
-	_ = n.sendKeys(ctx, pane, "ctrl+u")
+	_ = n.paneIO().SendKeys(ctx, pane, "ctrl+u")
 	for _, k := range keep {
 		if k >= 0 && k < len(queue) {
 			if err := n.promptClaude(ctx, pane, queue[k]); err != nil {
@@ -88,7 +89,7 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 // order at its next step (#12789); err itself for any other session, such as one no claude has open.
 func (n *Node) paneless(id, code, why string, err error) error {
 	if c, ok := n.outsideClaude(id); ok && outsidePane(c) == "" {
-		return refusal(code, why, nil)
+		return sessionexec.Refusal(code, why, nil)
 	}
 	return err
 }
@@ -137,22 +138,22 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 	a, hasAgent := n.agent(id)
 	queue, ok := n.cli(a.Agent).(paneQueue)
 	if hasAgent && (a.Agent == "" || !ok) {
-		return refusal("send_now_unsupported", "only Claude Code and Antigravity CLI can send queued messages now", nil)
+		return sessionexec.Refusal("send_now_unsupported", "only Claude Code and Antigravity CLI can send queued messages now", nil)
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return n.paneless(id, "send_now_unsupported", "its send-now is a key on its own screen, in no pane Persona can press it in", err)
 	}
 	screen, err := n.readPane(ctx, pane, "visible", 80)
 	if err != nil {
 		if expected != "" {
-			return refusal("send_now_unrecognized", "The native send-now screen could not be read safely.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "The native send-now screen could not be read safely.", nil)
 		}
 		return err
 	}
 	// A fullscreen Claude Code scrolled up shows older lines, with the queued message and its hint off screen (#4537):
 	// back to the end with its own scroll key, which sends nothing, and the hint is read there.
-	if jump, ok := nodekit.ScrolledUp(screen); ok && n.sendKeys(ctx, pane, jump...) == nil {
+	if jump, ok := nodekit.ScrolledUp(screen); ok && n.paneIO().SendKeys(ctx, pane, jump...) == nil {
 		for deadline := time.Now().Add(sendNowScrollWait); time.Now().Before(deadline); {
 			select {
 			case <-ctx.Done():
@@ -167,7 +168,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 			}
 		}
 	}
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	var beforeSize int64
 	var beforeMod time.Time
 	hasStat := false
@@ -178,31 +179,31 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 		}
 	}
 	if expected != "" {
-		ansi, err := n.readPaneANSI(ctx, pane, "visible", 80)
+		ansi, err := n.ReadPaneANSI(ctx, pane, "visible", 80)
 		if err != nil {
-			return refusal("send_now_unrecognized", "The native input screen could not be read safely.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "The native input screen could not be read safely.", nil)
 		}
 		code, input := screenstate.CheckClaude(ansi)
 		if code != "" || !input.Box {
-			return refusal("send_now_unrecognized", "The native input is not empty or a dialog is open.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "The native input is not empty or a dialog is open.", nil)
 		}
 		screen = screenstate.Plain(ansi)
 		if !strings.Contains(strings.Join(strings.Fields(screen), ""), strings.Join(strings.Fields(expected), "")) {
-			return refusal("send_now_unrecognized", "The expected queued message is not visible.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "The expected queued message is not visible.", nil)
 		}
 		if !hasStat {
-			return refusal("send_now_unrecognized", "The queued message cannot be identified safely.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "The queued message cannot be identified safely.", nil)
 		}
 		st, err := os.Stat(p)
 		if err != nil {
-			return refusal("send_now_unrecognized", "The queued message cannot be read safely.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "The queued message cannot be read safely.", nil)
 		}
 		waiting := n.metaNow(p, st).queue
 		if len(waiting) == 0 {
-			return refusal("nothing_queued", "The message is no longer queued.", nil)
+			return sessionexec.Refusal("nothing_queued", "The message is no longer queued.", nil)
 		}
 		if len(waiting) != 1 || waiting[0] != expected {
-			return refusal("send_now_other_inputs", "Other inputs are queued; they must not be sent by this message.", nil)
+			return sessionexec.Refusal("send_now_other_inputs", "Other inputs are queued; they must not be sent by this message.", nil)
 		}
 	}
 	hint, keys := nodekit.SendNowOffer(screen)
@@ -210,25 +211,25 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 		switch strings.Join(keys, " ") {
 		case "ctrl+enter", "ctrl+x ctrl+s":
 		default:
-			return refusal("send_now_unrecognized", "This native send-now binding has not been verified for automatic delivery.", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "This native send-now binding has not been verified for automatic delivery.", nil)
 		}
 	}
 	if keys == nil {
 		// Something is queued but its hint is not one Persona can press: nothing pressed, and no guess at the keys.
 		if hint != "" {
-			return refusal("send_now_unrecognized", fmt.Sprintf("the screen offers send-now as %q, keys Persona cannot press", hint), nil)
+			return sessionexec.Refusal("send_now_unrecognized", fmt.Sprintf("the screen offers send-now as %q, keys Persona cannot press", hint), nil)
 		}
 		if p != "" {
 			if st, err := os.Stat(p); err == nil && len(n.metaNow(p, st).queue) > 0 {
-				return refusal("send_now_unrecognized", "messages are queued but the screen shows no send-now hint Persona knows", nil)
+				return sessionexec.Refusal("send_now_unrecognized", "messages are queued but the screen shows no send-now hint Persona knows", nil)
 			}
 		}
 		if queue.stillQueued(id, pane) {
-			return refusal("send_now_unrecognized", "messages are queued but the screen shows no send-now hint Persona knows", nil)
+			return sessionexec.Refusal("send_now_unrecognized", "messages are queued but the screen shows no send-now hint Persona knows", nil)
 		}
-		return refusal("nothing_queued", "nothing is queued for the agent any more", nil)
+		return sessionexec.Refusal("nothing_queued", "nothing is queued for the agent any more", nil)
 	}
-	if err := n.sendKeys(ctx, pane, keys...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, keys...); err != nil {
 		return err
 	}
 	for deadline := time.Now().Add(sendNowWait); time.Now().Before(deadline); {

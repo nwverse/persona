@@ -137,6 +137,12 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Common input, ordering and stopping for all terminal drivers.
+	{"node", "node/sessionexec/terminal", []string{"send.go", "sendsafe.go", "send_dialog_refusal.go", "typedstart.go", "firstprompt.go", "workagent_first.go", "worksent.go", "retire.go", "stopped.go"}, []string{"typedStart", "lostPrompts", "lostPrompt", "workFirst", "workSent", "workAgentPaneOwner", "workAgentSwitchOwner", "terminalTurn", "retireActivityGuard", "paneOwner", "a2aIdleKey", "a2aPriorityKey", "a2aPriorityOpts"}},
+	{"node", "node/sessionexec", nil, []string{"admissionKey", "sessionRouteKey", "deliveredNone", "deliveredUnknown", "refusal", "uncertain", "maybeDelivered", "deliveredOf"}},
+	{"node", "node/sessionexec/inputwire", nil, []string{"sendOpts", "paneMessage"}},
+	{"node", "node/agentexec/termhost", []string{"hosttmux.go", "hostherdrcore_program.go"}, []string{"tmuxHost", "herdrCoreHost", "herdrRoute", "herdrSession", "herdrSessions"}},
+	{"node", "node/runtimeextras", nil, []string{"runtimeDispatchCtx"}},
 	// Only the shared close paths moved. Stop, launch and session presentation have separate owners.
 	{"node", "node/agentexec/termhost/reclaim", []string{"finished_close.go", "close_after_exit.go", "close_occupant.go"}, nil},
 	{"node", "node/agentexec/termhost/reclaim", nil, []string{"finishedClock", "herdrTabMark", "finishedPane", "finishedTerminal", "finishedRestState", "keptPaneLook", "terminalOccupant", "orcaShell", "orcaTaskProcess"}},

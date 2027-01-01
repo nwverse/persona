@@ -25,6 +25,14 @@ export function hostSidebarChats(input) {
   return project(12, 'sidebar_chats', input);
 }
 
+export function hostFoldChanges(input) {
+  return project(12, 'fold_changes', input);
+}
+
+export function hostFoldSources(input) {
+  return project(12, 'fold_sources', input);
+}
+
 export function hostSessionSearch(input) {
   return project(12, 'session_search', input);
 }
@@ -35,6 +43,10 @@ export function hostChatSearch(input) {
 
 export function hostInbox(input) {
   return project(12, 'inbox', input);
+}
+
+export function hostDeepLinks(input) {
+  return project(12, 'deep_links', input);
 }
 
 function project(command, kind, input) {

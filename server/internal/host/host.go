@@ -358,7 +358,8 @@ func Mark(err, kind error) error {
 
 type marked struct{ err, kind error }
 
-func (m marked) Error() string   { return m.err.Error() }
+func (m marked) Error() string { return m.err.Error() }
+
 func (m marked) Unwrap() []error { return []error{m.err, m.kind} }
 
 // ReadOpts says what of a pane's screen to read.
@@ -541,3 +542,6 @@ type Frame struct {
 	Height int
 	Data   string
 }
+
+// ErrTerminalFinished marks a terminal that has ended or disappeared.
+var ErrTerminalFinished = errors.New("terminal finished")

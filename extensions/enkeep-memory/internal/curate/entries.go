@@ -2200,7 +2200,12 @@ func (c *Curator) supersede(oldID, newerID, day, run string) error {
 	for i, e := range [2]*entry.Entry{old, newer} {
 		for _, mid := range append([]string{e.ID}, e.Members...) {
 			if m := entryOrCold(c.St.S, mid); m != nil && (mid == e.ID || !m.Deleted) {
-				for _, ev := range append(slices.Clip(c.St.S.EntryEvidence(m)), entry.Evidence{Day: m.Last}, entry.Evidence{Day: m.First}) {
+				evs, err := c.St.S.EntryEvidenceStrict(m)
+				if err != nil {
+					c.logf("supersede %s/%s skipped: incomplete evidence for %s: %v", oldID, newerID, mid, err)
+					return fmt.Errorf("%w: %s: %w", errMissingQuoteDate, mid, err)
+				}
+				for _, ev := range append(slices.Clip(evs), entry.Evidence{Day: m.Last}, entry.Evidence{Day: m.First}) {
 					if claimRereadValidDay(ev.Day) {
 						all[i] = max(all[i], ev.Day)
 						if entry.IsOwnerQuote(ev, c.St.S.QuoteHint(ev.Ref), entry.ProfileDefault) {

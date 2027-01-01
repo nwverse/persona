@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	larkext "github.com/nwverse/persona/server/extensions/lark"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -20,6 +21,10 @@ import (
 func TestMain(m *testing.M) {
 	if os.Getenv("SYNCSUCC_TEST_PLUGIN") == "" {
 		os.Exit(m.Run())
+	}
+	if os.Getenv("SYNCSUCC_TEST_LARK") != "" {
+		_ = larkext.Run(context.Background(), "")
+		return
 	}
 	if at := os.Getenv("SYNCSUCC_TEST_SPEAKS"); at != "" {
 		_ = serve.Serve(context.Background(), os.Stdin, os.Stdout, speaking(at))

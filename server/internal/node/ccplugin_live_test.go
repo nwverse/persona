@@ -123,7 +123,7 @@ func TestCCPluginLive(t *testing.T) {
 	t.Logf("claude %d (pid %d) polls for %s, plugin %s on Claude Code %s", cmd.Process.Pid, pid, sid,
 		n.ccPlugins.Sessions[sid].Version, n.ccPlugins.Sessions[sid].Engine)
 	t.Cleanup(func() {
-		if p := n.transcriptPath(sid); p != "" {
+		if p := n.TranscriptPath(sid); p != "" {
 			_ = os.Remove(p)
 			_ = os.Remove(filepath.Dir(p)) // the scratch directory's project folder, when nothing else is in it
 		}
@@ -143,7 +143,7 @@ func TestCCPluginLive(t *testing.T) {
 	case <-time.After(3 * time.Minute):
 		t.Fatal("no answer to the message within 3 minutes")
 	}
-	path := n.transcriptPath(sid)
+	path := n.TranscriptPath(sid)
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -448,7 +448,7 @@ func TestDaemonStaysInItsCorner(t *testing.T) {
 		}
 		return map[string]any{"items": []any{}}, nil
 	}
-	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "acme.s1", "text": "x", "client_msg_id": "m-h"}); rpcCode(err) != "not_running" {
+	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "acme.s1", "text": "x", "client_msg_id": "m-h"}); runtimeextras.RPCCode(err) != "not_running" {
 		t.Fatalf("a handed-over send: %v", err)
 	}
 	if len(other.got("session.items")) != 0 || len(other.got("session.send")) != 0 {
@@ -530,7 +530,7 @@ func TestA2ADaemonToolsBindToListedSession(t *testing.T) {
 	if err := peer.Call(ctx, "mcp.call", map[string]any{"session_id": "s1", "name": "a2a_get", "assistant": true}, &result); err != nil || result.IsError {
 		t.Fatalf("scoped call: %+v %v", result, err)
 	}
-	if err := peer.Call(ctx, "mcp.call", map[string]any{"session_id": "s1", "name": "phone_contacts"}, nil); rpcCode(err) != "unsupported" {
+	if err := peer.Call(ctx, "mcp.call", map[string]any{"session_id": "s1", "name": "phone_contacts"}, nil); runtimeextras.RPCCode(err) != "unsupported" {
 		t.Fatalf("phone tool through daemon: %v", err)
 	}
 	if err := peer.Call(ctx, "mcp.call", map[string]any{"session_id": "other.session", "name": "a2a_get"}, &result); err != nil || !result.IsError {
@@ -555,7 +555,7 @@ func TestA2ADaemonToolsBindToListedSession(t *testing.T) {
 	}
 	d.push(t, "runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "s1", "status": "working"}}})
 	waitFor(t, "session busy", func() bool { return listed(t, n)["daemon.s1"].Status == proto.StatusWorking })
-	if _, err := nodeCall(t, n, "session.a2a.send", send); rpcCode(err) != "a2a_session_busy" {
+	if _, err := nodeCall(t, n, "session.a2a.send", send); runtimeextras.RPCCode(err) != "a2a_session_busy" {
 		t.Fatalf("busy daemon was not deferred: %v", err)
 	}
 	if len(d.got("session.send")) != 1 {

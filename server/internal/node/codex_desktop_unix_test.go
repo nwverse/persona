@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -103,7 +104,7 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 				oldOpen := codexdesktop.OpenCodexThread
 				codexdesktop.OpenCodexThread = func(string) error { t.Fatal("opened a view-only chat"); return nil }
 				t.Cleanup(func() { codexdesktop.OpenCodexThread = oldOpen })
-				ctx, queued := withSendQueued(context.Background())
+				ctx, queued := sessionexec.WithQueuedFlag(context.Background())
 				for name, run := range map[string]func() error{
 					"send":       func() error { return n.codexPool.Send(ctx, id, "hello", nil) },
 					"send image": func() error { return n.codexPool.Send(ctx, id, "look", []proto.Image{{Data: "invalid base64"}}) },
@@ -116,7 +117,7 @@ func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 					},
 				} {
 					err := run()
-					if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != deliveredNone || err.Error() != row.ReadOnlyReason {
+					if code, data := refusalOf(t, err); code != "codex_read_only" || data["delivered"] != sessionexec.DeliveredNone || err.Error() != row.ReadOnlyReason {
 						t.Fatalf("%s: %v, data %v", name, err, data)
 					}
 				}

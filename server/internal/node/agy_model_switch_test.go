@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -171,8 +172,8 @@ func TestAgyPaneSwitchGuardsAndRefusals(t *testing.T) {
 		seedAgents(t, n, f, a)
 		f.setScreens(agyTestPane, agySwitchIdleScreen, agySwitchIdleScreen)
 		_, err := request(t, n, "session.modes", map[string]any{"session_id": agyTestRow, "model": "gemini-4-neon-medium"})
-		if refusalCode(err) != notDelivered {
-			t.Fatalf("busy err = %v, want %s", err, notDelivered)
+		if refusalCode(err) != termflow.NotDelivered {
+			t.Fatalf("busy err = %v, want %s", err, termflow.NotDelivered)
 		}
 		if got := f.trace("agent.prompt"); len(got) != 0 {
 			t.Fatalf("typed into busy pane: %v", got)

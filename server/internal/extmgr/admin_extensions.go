@@ -239,6 +239,13 @@ func (h *Manager) adminExtensionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/admin/extensions/{id}/reconnect", one(func(w http.ResponseWriter, r *http.Request, _ *extensions, _ *extension.Extension) {
 		h.restoreStorage(w, r, false)
 	}))
+	names := h.displayNameRecovery()
+	mux.HandleFunc("GET /api/v1/admin/extensions/{id}/storage/mail-names", one(func(w http.ResponseWriter, r *http.Request, _ *extensions, _ *extension.Extension) {
+		names.Get(w, r)
+	}))
+	mux.HandleFunc("POST /api/v1/admin/extensions/{id}/storage/mail-names/restore", one(func(w http.ResponseWriter, r *http.Request, _ *extensions, _ *extension.Extension) {
+		names.Restore(w, r)
+	}))
 	mux.HandleFunc("POST /api/v1/admin/extensions/{id}/restart", one(func(w http.ResponseWriter, r *http.Request, ps *extensions, p *extension.Extension) {
 		if err := ps.restart(r.Context(), p, adminActor); err != nil {
 			writeExtensionResponseError(w, r, http.StatusConflict, "disabled", err)

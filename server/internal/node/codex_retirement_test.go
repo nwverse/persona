@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -85,8 +86,8 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 			if err == nil {
 				t.Fatalf("retirement did not refuse owner input: %v", out)
 			}
-			if code, _ := refusalOf(t, err); code != notRetirable {
-				t.Fatalf("retirement refusal = %v, want %s", err, notRetirable)
+			if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+				t.Fatalf("retirement refusal = %v, want %s", err, termflow.NotRetirable)
 			}
 			if st, _ := recordtest.Get(n.state, remoteRaw); st.StopCause.AllowsSupervisorResume() {
 				t.Fatal("refused retirement granted automatic recovery")

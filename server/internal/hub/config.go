@@ -19,15 +19,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mdp/qrterminal/v3"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/update"
-
-	"github.com/mdp/qrterminal/v3"
 )
 
 // MachineConfig keeps the historical hub name for registry.Entry.
@@ -148,7 +149,7 @@ type Config struct {
 
 	Security SecurityConfig `json:"security,omitempty"`
 	// Admin is who may open the admin UI (docs/operations/admin.md).
-	Admin AdminConfig `json:"admin,omitempty"`
+	Admin httpauth.AdminConfig `json:"admin,omitempty"`
 	// Tailcat tunes reaching machines over tailcat (tailcat.go).
 	Tailcat TailcatConfig `json:"tailcat,omitempty"`
 	// NodePackages is where node builds the hub has none of come from.

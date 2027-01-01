@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -239,7 +240,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 			"session_id":       convRow,
 			"text":             "a2a ping",
 			"a2a_wake_on_send": true,
-		}); rpcCode(err) != "a2a_session_busy" {
+		}); runtimeextras.RPCCode(err) != "a2a_session_busy" {
 			t.Fatalf("expected a2a_session_busy, got %v", err)
 		}
 		if got := len(host.got("session.send")); got != sendsBeforeA2A {

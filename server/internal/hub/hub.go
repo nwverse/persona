@@ -65,12 +65,9 @@ type Hub struct {
 	linkPing      [2]time.Duration     // tests: heartbeat interval and timeout of new links
 	listedWait    time.Duration        // tests: how long a started session is awaited in the list (0: listedWaitMax)
 	bus           busState             // the services' connections and the roster (bus.go)
-	// extProofs are the managers' proofs' nonces seen lately, extRoster the roster's answers lately about managers off
-	// the bus that proofs name (extensions_proof.go).
-	extProofs proofNonces
-	extRoster rosterSeen
-	// extLost are when this hub started and when managers' bus connections ended here lately (extensions_proof.go).
-	extLost busLosses
+	extProofs     httpauth.ExtensionProofs
+	proofNow      func() time.Time
+
 	// clarificationProofs are short-lived, one-time full-device web question proofs.
 	clarificationProofs hubClarificationProofBook
 	// tests: replaces os.Hostname
@@ -352,8 +349,8 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if h.bus.stats != nil {
 		defer h.bus.stats.flush(true)
 	}
-	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
-	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
+	h.extProofs.Start(time.Now()) // managers' extensions may call before their managers are back (extensions_proof.go)
+	h.teeErrors()                 // the log's error lines become reports while an extension takes them (error_reports.go)
 	defer telemetry.Start("persona-hub", b.Version, cfg.Telemetry, h.telemetryNames, h.logf).Stop()
 	h.builtinLooks = builtinPersonaFS()
 	h.live = newLiveActivities(h)
@@ -403,7 +400,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
-	if err := h.validateFixedManager(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
+	if err := h.managerDirectory().ValidateFixed(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
 		return err
 	}
 	h.startHelloWriters()
@@ -470,7 +467,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		h.upd.start(ctx)
 	}
 	go func() { // the admin UI's first-run setup code, while it has no password (httpauth/admin_setupcode.go)
-		if store, ok := h.adminDB(); ok {
+		if store, ok := h.store.(httpauth.AdminStore); ok && h.store != nil {
 			h.adminCore().Startup(ctx, store)
 		}
 	}()

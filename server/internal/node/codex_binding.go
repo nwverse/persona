@@ -5,17 +5,15 @@ import (
 	"errors"
 	"os"
 
-	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,10 +45,12 @@ func (n *Node) AllowsTranscript(path string) bool { return n.scopedTranscript(pa
 func (n *Node) SameHome(home string) bool {
 	return nodeassistant.SameScopePath(home, n.sessionScope.codex)
 }
-func (n *Node) Take(ctx context.Context, id string) (func(), error) { return n.inputTurn(ctx, id) }
+func (n *Node) Take(ctx context.Context, id string) (func(), error) {
+	return n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+}
 func (n *Node) Restrictions(ctx context.Context, id string) (bool, bool) {
-	_, a2a := ctx.Value(a2aIdleKey{}).(bool)
-	return a2a, n.steerBlocked(id)
+	_, a2a := termflow.RelayWake(ctx)
+	return a2a, n.SteerBlocked(id)
 }
 func (n *Node) MachineID() string                     { n.mu.Lock(); defer n.mu.Unlock(); return n.machineID }
 func (n *Node) Origin(id string) string               { return n.assistantOrigin(id) }
@@ -90,7 +90,7 @@ func (n *Node) Participants(id string) (assistant, guest bool) {
 	return
 }
 func (n *Node) PrepareImages(text string, images []proto.Image) (string, []string, error) {
-	paths, err := n.saveImages(images)
+	paths, err := n.SaveImages(images)
 	if err != nil {
 		return "", nil, err
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
@@ -598,7 +599,7 @@ func managersAddHub(t *testing.T) (*Hub, string, *rosterIdents, *fakeKeeper, *ht
 
 // handed: the hand-over to manager o carries machine mid.
 func handed(h *Hub, o, mid string) bool {
-	return slices.ContainsFunc(h.reg().ConfigForManager(o).Machines, func(raw json.RawMessage) bool { return machineEntryID(raw) == mid })
+	return slices.ContainsFunc(h.reg().ConfigForManager(o).Machines, func(raw json.RawMessage) bool { return httpauth.MachineEntryID(raw) == mid })
 }
 
 // add.manager: the computer is that manager's from the start, never the carrier's first. An online manager that keeps

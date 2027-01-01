@@ -50,7 +50,7 @@ func effortPickerSession(t *testing.T, grace time.Duration) testkit.EffortPicker
 
 func TestEffortPickerShown(t *testing.T) {
 	testkit.CheckEffortPickerShown(t, effortSlider330, func(text string) bool {
-		return modelpool.EffortPickerShown(screen.Plain(text))
+		return screen.EffortPickerShown(screen.Plain(text))
 	})
 }
 

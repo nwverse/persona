@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/base64"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -44,6 +45,25 @@ func ParseRecordWireSequence(text string) (extension.RecordSequence, error) {
 		return 0, extension.ErrRecordInvalid
 	}
 	return extension.RecordSequence(value), nil
+}
+
+// OwnerRecordPage validates the owner's collection page and returns its collection, limit and sequence cursor.
+func OwnerRecordPage(q url.Values, space string) (extension.RecordCollection, int, extension.RecordSequence, error) {
+	const defaultLimit, maxLimit, maxSpace = 100, 200, 80
+	collection := extension.RecordCollection(q.Get("collection"))
+	limit := defaultLimit
+	after := extension.RecordSequence(0)
+	var err error
+	if q.Has("after") {
+		after, err = ParseRecordWireSequence(q.Get("after"))
+	}
+	if err == nil && q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+	}
+	if err != nil || limit < 1 || limit > maxLimit || !collection.Valid() || len(space) > maxSpace {
+		return "", 0, 0, extension.ErrRecordInvalid
+	}
+	return collection, limit, after, nil
 }
 
 // DecodeRecordWireBytes decodes a canonical base64 field bounded by limit.

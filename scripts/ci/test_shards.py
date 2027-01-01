@@ -928,6 +928,10 @@ class ShardTests(unittest.TestCase):
             restored(tests, "server-go-build-v2-"),
             [key.replace("${{ env.CI_GO_CACHE }}", "build") for key in restored(checks, "server-go-build-v2-")[:3]],
         )
+        # Dedicated cross-platform/tagged build caches (build-windows, build-tags-darwin, build-tags, build-core) must
+        # not fall back to the Linux host `build` cache key, which can outrank them by recency and cause cold rebuilds (#52266).
+        self.assertEqual(len(restored(checks, "server-go-build-v2-")), 3)
+        self.assertNotIn("format('server-go-build-v2-", checks)
         self.assertEqual(len(restored(tests, "server-go-build-v2-")), 3)
         guards = (ROOT / ".github/workflows/pr-fast-guards.yml").read_text()
         self.assertEqual(restored(guards, "server-go-mod-v2-"), restored(tests, "server-go-mod-v2-"))

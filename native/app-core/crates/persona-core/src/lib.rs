@@ -5,6 +5,7 @@
 
 mod apple_text;
 mod compat;
+mod fold_input;
 mod markdown_syntax;
 mod projection_input;
 #[cfg(any(feature = "chat-search", feature = "session-search"))]
@@ -20,7 +21,10 @@ pub mod cache_window;
 #[cfg(feature = "chat-search")]
 pub mod chat_search;
 pub mod continuity;
+pub mod deep_links;
 pub mod entries;
+pub mod fold_changes;
+pub mod fold_sources;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;

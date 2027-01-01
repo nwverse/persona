@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -305,7 +306,7 @@ func TestHomeSpaceIsTheOwnServersPersonaWorkspace(t *testing.T) {
 			t.Errorf("%+v was taken for the home space", s)
 		}
 	}
-	if got := homeSpaceAmong(&herdrCoreHost{}, spaces); got != "" {
+	if got := homeSpaceAmong(&termherdr.CoreHost{}, spaces); got != "" {
 		t.Errorf("herdr-core home space = %q", got)
 	}
 }

@@ -16,8 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -68,7 +70,7 @@ func clearingSession(ctx context.Context) *sessionClearLaunch {
 }
 
 func clearUnsupported(reason string) error {
-	return refusal(proto.CodeClearUnsupported, reason, nil)
+	return sessionexec.Refusal(proto.CodeClearUnsupported, reason, nil)
 }
 
 // clearOwner is what one terminal CLI answers for clearing its own conversation: whether it is busy, how its launch
@@ -94,7 +96,7 @@ func (n *Node) clearSession(ctx context.Context, id, title string) (devicewire.S
 	if id == "" {
 		return result, clearUnsupported("a terminal Agent session is required")
 	}
-	if route, ok := sessionRouteFrom(ctx); ok && route.Kind != proto.SessionRouteTerminal {
+	if route, ok := sessionexec.RouteFrom(ctx); ok && route.Kind != proto.SessionRouteTerminal {
 		return result, clearUnsupported("this session does not use a terminal that Persona can restart")
 	}
 	ctx, cancel := context.WithTimeout(ctx, switchflow.ProbeWait)
@@ -106,9 +108,9 @@ func (n *Node) clearSession(ctx context.Context, id, title string) (devicewire.S
 		return result, clearUnsupported("visitor sessions cannot be cleared")
 	}
 	if n.switching().UnderWay(id) {
-		return result, refusal(proto.CodeClearBusy, "the agent is starting again", nil)
+		return result, sessionexec.Refusal(proto.CodeClearBusy, "the agent is starting again", nil)
 	}
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return result, err
 	}
@@ -141,7 +143,7 @@ func (n *Node) clearSession(ctx context.Context, id, title string) (devicewire.S
 		TabID: site.Agent().TabID, WorkspaceID: site.Agent().WorkspaceID, Status: proto.StatusIdle, Starting: true, UpdatedAt: time.Now().UTC()}
 	release, ok := n.switching().Occupy(id, row)
 	if !ok {
-		return result, refusal(proto.CodeClearBusy, "the agent is starting again", nil)
+		return result, sessionexec.Refusal(proto.CodeClearBusy, "the agent is starting again", nil)
 	}
 	defer release()
 	n.notifySessionsSoon()
@@ -166,7 +168,7 @@ func (n *Node) checkClearIdle(ctx context.Context, site clearSite, owner clearOw
 		return clearUnsupported("the Agent does not have a unique live terminal")
 	}
 	if n.switching().UnderWay(site.id) || n.clearSessionBusy(site.id, current, owner) {
-		return refusal(proto.CodeClearBusy, "the Agent must be idle before clearing its context", nil)
+		return sessionexec.Refusal(proto.CodeClearBusy, "the Agent must be idle before clearing its context", nil)
 	}
 	return nil
 }
@@ -174,7 +176,7 @@ func (n *Node) checkClearIdle(ctx context.Context, site clearSite, owner clearOw
 // clearSessionBusy holds the shared status/work-send conditions; the owner adds its own signs of a running turn.
 func (n *Node) clearSessionBusy(id string, current host.Agent, owner clearOwner) bool {
 	if current.AgentStatus != proto.StatusIdle && current.AgentStatus != proto.StatusDone ||
-		n.workSent.recent(current.PaneID, time.Now()) {
+		n.workSent.Recent(current.PaneID, time.Now()) {
 		return true
 	}
 
@@ -188,7 +190,7 @@ func (n *Node) planClear(ctx context.Context, site clearSite, owner clearOwner, 
 	id, engine := site.id, n.engineOf(site.Agent())
 	launcher, known := n.switching().Own(id)
 	if !known || n.offLauncher(id) {
-		return nil, refusal(proto.CodeSwitchLauncherMissing, "the Agent's current launcher could not be resolved", nil)
+		return nil, sessionexec.Refusal(proto.CodeSwitchLauncherMissing, "the Agent's current launcher could not be resolved", nil)
 	}
 	before, _ := n.state.Snapshot(id)
 	prev := before.View()
@@ -209,16 +211,16 @@ func (n *Node) planClear(ctx context.Context, site clearSite, owner clearOwner, 
 func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner clearOwner, p *sessionClearLaunch) (string, error) {
 	stillIdle := func() error {
 		if current, ok := n.agent(p.id); ok && current.PaneID == site.Agent().PaneID && n.clearSessionBusy(p.id, current, owner) {
-			return refusal(proto.CodeClearBusy, "the Agent became busy before it could exit", nil)
+			return sessionexec.Refusal(proto.CodeClearBusy, "the Agent became busy before it could exit", nil)
 		}
 		return nil
 	}
-	if quit, err := n.quitAgentRounds(ctx, p.id, site.Agent().PaneID, site.Host(), stillIdle); err != nil || !quit {
+	if quit, err := n.stops().Quit(ctx, p.id, site.Agent().PaneID, site.Host(), stillIdle); err != nil || !quit {
 		var coded *rpc.Error
 		if errors.As(err, &coded) && coded.Code == proto.CodeClearBusy {
 			return "", err
 		}
-		return "", refusal(proto.CodeClearNotStopped, fmt.Sprintf("the Agent did not quit: %v", err), nil)
+		return "", sessionexec.Refusal(proto.CodeClearNotStopped, fmt.Sprintf("the Agent did not quit: %v", err), nil)
 	}
 
 	leg := p.id
@@ -227,7 +229,7 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 	}
 	terminal := n.switching().Terminal(p.id, leg, site.Site, owner.StillOpen)
 	if err := terminal.AwaitShell(ctx); err != nil {
-		return "", refusal(proto.CodeClearFailedStopped, err.Error(), nil)
+		return "", sessionexec.Refusal(proto.CodeClearFailedStopped, err.Error(), nil)
 	}
 	// A pane can outlive its process's cached identity. Drop the binding only after confirming that the shell is back.
 	mark := owner.releaseForClear(site, p)
@@ -244,7 +246,7 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 		startErr = sessionexec.FreshBindingError(fresh, site.Agent().PaneID, p.id, p.sameID)
 	}
 	if startErr != nil {
-		if maybeDelivered(startErr) {
+		if sessionexec.MaybeDelivered(startErr) {
 			// The command may have reached a CLI that is still starting: stop where it is, without a second start,
 			// pane clear or rollback to the old conversation.
 			return "", startErr
@@ -260,9 +262,9 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 		n.logf("session %s: clear start failed: %v; recovery: %v", p.id, startErr, err)
 		if err != nil {
 			owner.withdrawExclusions(site, p)
-			return "", refusal(proto.CodeClearFailedStopped, fmt.Sprintf("the fresh start failed (%v), and the previous session could not resume (%v)", startErr, err), nil)
+			return "", sessionexec.Refusal(proto.CodeClearFailedStopped, fmt.Sprintf("the fresh start failed (%v), and the previous session could not resume (%v)", startErr, err), nil)
 		}
-		return "", refusal(proto.CodeClearFailed, "the fresh start failed and the previous session resumed in its terminal", nil)
+		return "", sessionexec.Refusal(proto.CodeClearFailed, "the fresh start failed and the previous session resumed in its terminal", nil)
 	}
 	if fresh.SessionID != p.id {
 		n.state.DetachPane(p.id)
@@ -293,13 +295,13 @@ func (c claudeCLI) clearBusy(id string, _ host.Agent) bool {
 func (c claudeCLI) prepareClear(ctx context.Context, site clearSite, p *sessionClearLaunch) error {
 	n := c.n
 	p.cwd = n.switchCwd(p.id, site.Agent())
-	r := n.resumeWith(p.id, sendOpts{})
+	r := n.resumeWith(p.id, inputwire.SendOptions{})
 	p.mode, p.effort = r.mode, cmp.Or(r.effort, p.previous.ModelEffort())
 	p.execution.ConfigDir = r.execution.ConfigDir
 	_, _, err := n.checkSwitchLauncher(ctx, p.id, p.launcher, p.execution.Model)
 	if p.execution.ConfigDir != "" {
 		if pinErr := n.checkPinnedClaudeProfile(ctx, p.launcher, p.execution.ConfigDir); pinErr != nil {
-			return refusal(proto.CodeSwitchConfigDir, pinErr.Error(), nil)
+			return sessionexec.Refusal(proto.CodeSwitchConfigDir, pinErr.Error(), nil)
 		}
 		var coded *rpc.Error
 		if errors.As(err, &coded) && coded.Code == proto.CodeSwitchConfigDir {
@@ -319,7 +321,7 @@ func (c claudeCLI) prepareClear(ctx context.Context, site clearSite, p *sessionC
 }
 
 func (c claudeCLI) checkComposer(ctx context.Context, site clearSite, _ *sessionClearLaunch) error {
-	if err := c.n.checkPaneFor(ctx, site.Agent().PaneID, c.n.engineOf(site.Agent()), sendOpts{readBox: true}); err != nil {
+	if err := c.n.terminalInput().Check(ctx, site.Agent().PaneID, c.n.cli(c.n.engineOf(site.Agent())), inputwire.SendOptions{ReadBox: true}); err != nil {
 		return err
 	}
 	return nil
@@ -426,13 +428,13 @@ func (c codexCLI) checkComposer(ctx context.Context, site clearSite, _ *sessionC
 	// Reading the screen here does not dismiss a pager or a pending question.
 	s, err := c.n.codexScreen(ctx, site.Agent().PaneID)
 	if err != nil {
-		return unreadBoxRefusal()
+		return termflow.UnreadBoxRefusal()
 	}
 	if s.View != screen.CodexComposer {
-		return refusal(screen.DialogOpen, "the Codex composer is not available", nil)
+		return sessionexec.Refusal(screen.DialogOpen, "the Codex composer is not available", nil)
 	}
 	if s.Draft != "" {
-		return refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), nil)
+		return sessionexec.Refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), nil)
 	}
 	return nil
 }
@@ -527,16 +529,16 @@ func (c agyCLI) prepareClear(ctx context.Context, site clearSite, p *sessionClea
 
 func (c agyCLI) checkComposer(ctx context.Context, site clearSite, p *sessionClearLaunch) error {
 	n := c.n
-	if err := n.checkPaneFor(ctx, site.Agent().PaneID, p.engine, sendOpts{readBox: true}); err != nil {
+	if err := n.terminalInput().Check(ctx, site.Agent().PaneID, n.cli(p.engine), inputwire.SendOptions{ReadBox: true}); err != nil {
 		return err
 	}
 	shown, err := n.readPane(ctx, site.Agent().PaneID, "visible", 60)
 	if err != nil {
-		return unreadBoxRefusal()
+		return termflow.UnreadBoxRefusal()
 	}
 	shownMode := agyPanePermissionMode(shown)
 	if agyHasDraft(shown) && shownMode == "" {
-		return refusal(screen.InputDraft, "the Antigravity composer has an unsent draft", nil)
+		return sessionexec.Refusal(screen.InputDraft, "the Antigravity composer has an unsent draft", nil)
 	}
 	if shownMode == proto.ModePlan {
 		p.mode = shownMode

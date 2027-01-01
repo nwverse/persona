@@ -178,10 +178,15 @@ extension LinkedMarkdown {
         return zip([0] + starts, starts + [lines.count]).map { from, to in
             let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = Self.pathsMemo(part) { PathMarkdown($0) }
             let there = Self.linkable(paths, model: model, scope: scope)
-            guard !there.isEmpty else { return part }
+            let personCandidates = PersonRefs.extractMarkdownPersonCandidates(part)
+            let matchedPeople = personCandidates.isEmpty ? [:] : (model?.peopleLookup.resolvedMap(for: personCandidates) ?? [:])
+            guard !there.isEmpty || !matchedPeople.isEmpty else { return part }
             let drawn = Self.settled(there, model: model, scope: scope, pin: nil)
-            let names = Self.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
-            return paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            let names = there.isEmpty ? [:] : Self.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
+            let step1 = there.isEmpty
+                ? part
+                : paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            return matchedPeople.isEmpty ? step1 : PersonMarkdown.linked(step1, resolved: matchedPeople.mapValues(\.name)).markdown
         }
         .joined(separator: "\n")
     }
@@ -1358,13 +1363,16 @@ enum ReplyText {
         }
     }
 
-    /// The places of the icons before linked files (`PathMarkdown.mark`) keep their room and copy as nothing.
+    /// The places of the icons before linked files (`PathMarkdown.mark`) and inline person avatars
+    /// (`PersonRefs.pillMark`) keep their room and copy as nothing.
     static func copyNoIcons(_ s: NSMutableAttributedString) {
         let text = s.mutableString
-        var r = text.range(of: PathMarkdown.mark)
-        while r.location != NSNotFound {
-            s.addAttribute(.replySource, value: "", range: r)
-            r = text.range(of: PathMarkdown.mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+        for mark in [PersonRefs.pillMark, PathMarkdown.mark] {
+            var r = text.range(of: mark)
+            while r.location != NSNotFound {
+                s.addAttribute(.replySource, value: "", range: r)
+                r = text.range(of: mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+            }
         }
     }
 

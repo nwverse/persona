@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -205,7 +206,7 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 	if err := f.n.assistantCompact(t.Context(), id, false); err == nil {
 		t.Fatal("compaction accepted a process that exited before /compact")
 	}
-	if got := f.n.transcriptPath(id); got != "" {
+	if got := f.n.TranscriptPath(id); got != "" {
 		t.Fatalf("the refused only transcript was not pruned: %q", got)
 	}
 	if input := f.file("external-stdin"); !strings.Contains(input, `"subtype":"initialize"`) || strings.Contains(input, "/compact") {
@@ -223,7 +224,7 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 		t.Error("the failed compaction left a startsBegun note")
 	}
 	res, err := f.n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 		t.Errorf("after the failed compaction: want not_found no_transcript, got %v %v", res, err)
 	}
 }

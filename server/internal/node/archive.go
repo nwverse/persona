@@ -10,10 +10,10 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 // Native archive (docs/protocol/protocol.md "session.archive"): when the user archives an agent session in Persona,
@@ -112,14 +112,14 @@ func (n *Node) codexArchive(ctx context.Context, id, home, thread string, archiv
 		return nativeArchiveResult{Native: nativeArchiveDone, Already: true}, nil
 	}
 	if archive && n.codexPool.ArchiveBusy(id, c, thread) {
-		return nativeArchiveResult{}, refusal(nativeArchiveBusy, "the agent is working: it is archived in Codex once it stops", nil)
+		return nativeArchiveResult{}, sessionexec.Refusal(nativeArchiveBusy, "the agent is working: it is archived in Codex once it stops", nil)
 	}
 	// Never from under an open terminal: a pane still running it (its TUI would lose the thread, on a shared daemon
 	// too), or, from the command line, any Codex process holding the rollout (or processes that could not be read).
 	if archive {
 		a, live := n.agent(id)
 		if (live && a.Agent == "codex") || (c == nil && n.codexPool != nil && n.codexHeldNow(path)) {
-			return nativeArchiveResult{}, refusal(nativeArchiveLive, "Codex still has this session open: it is archived in Codex once that Codex exits", nil)
+			return nativeArchiveResult{}, sessionexec.Refusal(nativeArchiveLive, "Codex still has this session open: it is archived in Codex once that Codex exits", nil)
 		}
 	}
 	via := "app_server"
@@ -144,9 +144,9 @@ func (n *Node) codexArchive(ctx context.Context, id, home, thread string, archiv
 	case errors.Is(err, errCodexNoArchiveCLI):
 		return archiveUnsupported("this Codex has no archive command (update Codex)"), nil
 	case err != nil:
-		return nativeArchiveResult{}, refusal(nativeArchiveFailed, "Codex did not "+codexArchiveVerb(archive)+" it: "+err.Error(), nil)
+		return nativeArchiveResult{}, sessionexec.Refusal(nativeArchiveFailed, "Codex did not "+codexArchiveVerb(archive)+" it: "+err.Error(), nil)
 	default:
-		return nativeArchiveResult{}, refusal(nativeArchiveFailed, "Codex answered, but the session is not "+codexArchiveVerb(archive)+"d", nil)
+		return nativeArchiveResult{}, sessionexec.Refusal(nativeArchiveFailed, "Codex answered, but the session is not "+codexArchiveVerb(archive)+"d", nil)
 	}
 }
 
