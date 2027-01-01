@@ -105,8 +105,10 @@ export interface ProjectedFilePreviewToolbar {
   archiveFilter: UIPlacementVisibility;
   /** Effective visibility for the remote URL preview sign-ins shortcut (`core/files.preview-signins`). */
   previewSignins: UIPlacementVisibility;
-  /** Positive gate for the remote URL preview sign-ins shortcut; false unless a user opts it in. */
+  /** Positive gate for the pinned remote URL preview sign-ins shortcut; false unless a user pins it. */
   showPreviewSignins: boolean;
+  /** Positive gate for the overflow-menu remote URL preview sign-ins shortcut; true only when moved to more. */
+  showPreviewSigninsMore: boolean;
   /** Effective exposure cap when provided by the layout bucket. */
   limit?: number;
 }
@@ -121,6 +123,7 @@ const BUNDLED_RESULT: ProjectedFilePreviewToolbar = {
   archiveFilter: "pinned",
   previewSignins: "hidden",
   showPreviewSignins: false,
+  showPreviewSigninsMore: false,
 };
 
 export function releasedFilePreviewToolbarSpec(): ReleasedRegionSpec<FilePreviewToolbarEntryID> {
@@ -205,7 +208,8 @@ export function projectFilePreviewToolbar(
     archiveEntryDownload,
     archiveFilter,
     previewSignins,
-    showPreviewSignins: (liveTail.get(FILE_PREVIEW_SIGNINS) ?? "hidden") !== "hidden",
+    showPreviewSignins: (liveTail.get(FILE_PREVIEW_SIGNINS) ?? "hidden") === "pinned",
+    showPreviewSigninsMore: (liveTail.get(FILE_PREVIEW_SIGNINS) ?? "hidden") === "more",
     limit: resolved.limit,
   };
 }

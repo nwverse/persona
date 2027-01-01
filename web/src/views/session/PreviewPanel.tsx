@@ -249,7 +249,16 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
     }
   };
 
-  const items: MenuItem[] = [
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const previewPlacement = useMemo(
+    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const previewPortVis = previewPlacement.previewPort;
+  const live = phase.kind === "live" ? phase : null;
+  const signinsMore = remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSigninsMore;
+  const items: MenuItem[] = remoteMode ? [] : [
     ...options.map((o) => ({
       key: o.key,
       label: o.name,
@@ -263,14 +272,19 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
     // opens custom localhost port dialog from servers menu
     { key: "other", label: t("preview.other_port"), icon: "plus", divider: options.length > 0, onSelect: () => setOther(true) },
   ];
-  const publicPlacements = usePublicUIPlacements();
-  const narrow = useMedia(NARROW);
-  const previewPlacement = useMemo(
-    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
-    [publicPlacements, narrow],
-  );
-  const previewPortVis = previewPlacement.previewPort;
-  const live = phase.kind === "live" ? phase : null;
+  if (remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSigninsMore) {
+    // projected core/files.preview-signins overflow menu row
+    items.push({
+      key: "preview-signins",
+      placementId: FILE_PREVIEW_SIGNINS,
+      label: t("machines-browserlogins.title"),
+      icon: "lock" as const,
+      onSelect: () => {
+        onClose();
+        navigate(browserSigninsPath(mid, remotePrivateAllowed ? "remote_private_allowed" : "remote_strict"));
+      },
+    });
+  }
   const livePortKey = live ? previewPortKey(mid, live.port) : "";
   const liveMode: PreviewMode = live
     ? initialPreviewMode({
@@ -334,11 +348,18 @@ export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwo
                 onClose={onClose}
               />
             )}
+            {remoteMode && machine?.remote_browser_cookies === true && previewPlacement.showPreviewSigninsMore
+              && !((options.length > 0 || live) && previewPortVis === "more") && (
+              <span data-ui-placement={FILE_PREVIEW_SIGNINS} className="inline-flex shrink-0 items-center">
+                {/* projected core/files.preview-signins overflow trigger */}
+                <IconButton data-ui-placement={FILE_PREVIEW_SIGNINS} icon="more" label={t("preview.more")} onClick={menu.open} active={Boolean(menu.anchor)} />
+              </span>
+            )}
             {(options.length > 0 || live) && previewPortVis !== "hidden" && (
               previewPortVis === "more" ? (
                 <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
                   {/* projected core/files.preview-port overflow trigger */}
-                  <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode} />
+                  <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode && !signinsMore} />
                 </span>
               ) : (
                 // projected core/files.preview-port switcher
