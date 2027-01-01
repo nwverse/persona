@@ -845,7 +845,10 @@ metadata. Run these synchronous projections off the UI thread. No production pag
   Omission wins even for Settings. Placement reserves explicit extension slots before filling up to three grouped
   extensions automatically, before masking. A new page travels with its next ordered neighbor. `{pages}` instead
   normalizes [legacy aliases](../../spec/fixtures/navigation/sidebar-page-aliases.json) without consulting the catalog.
-  Shared assignments win over aliases. Unavailable keys, group metadata and unrecognized fields survive.
+  Shared assignments win over aliases; a repeated JSON key is not an alias. Null lists and assignments behave
+  as empty ones. Unavailable keys, group metadata and unrecognized fields survive. A saved empty group ID means
+  the built-in section. It cannot declare an extension group (`UIGroup` in the extension manifest schema), so
+  in a malformed catalog it cannot claim one of the three automatic slots.
 - `usage_windows`: `{now,accounts}` takes the [manager's response](../../spec/fixtures/usage-windows/visibility.json)
   and an explicit RFC 3339 instant. `rows` retains each input ID in sequence, its `stale` decision and the indices
   of visible windows. `visible` lists IDs with at least one such window. No account labels or quota values are

@@ -92,6 +92,27 @@ class SidebarUsageBindingFixtureTest {
         }
     }
 
+    @Test fun emptyGroupIdsCannotAutoPlaceAnExtensionAndDuplicateKeysFail() {
+        val pages = listOf("p:x/a", "p:x/b", "p:x/c", "p:x/d")
+        val groups = listOf(SidebarPageGroup("", "Pages")) + List(3) { SidebarPageGroup("notes", "Notes") }
+        val arranged = arrangeSidebarSections(
+            pages = pages, prefs = SidebarPrefs.Empty, keyOf = { it }, groupOf = { groups[pages.indexOf(it)] },
+            sidebarEnabled = pages,
+        )
+        val input = buildJsonObject {
+            put("catalog", JsonArray(pages.mapIndexed { i, key -> buildJsonObject {
+                put("k", key)
+                put("group", buildJsonObject { put("id", groups[i].id); put("title", groups[i].title) })
+            } }))
+            put("record", buildJsonObject { put("sidebar_enabled", strings(pages)) })
+        }
+        val result = call(NativeBridge::projectNavigation, input).jsonObject
+        assertEquals(strings(arranged.sections.flatMap { it.pages }), result.getValue("shown"))
+        assertEquals(strings(arranged.more), result.getValue("more"))
+        assertEquals("", NativeBridge.projectNavigation("""{"pages":{"assign":{"kb":"a","kb":"b"}}}"""))
+        assertEquals("", NativeBridge.projectNavigation("""{"pages":{"future":1,"future":2}}"""))
+    }
+
     @Test fun accountIdentityAndLiveWindowIndicesMatchKotlin() {
         val doc = read("spec/fixtures/usage-windows/visibility.json")
         val rows = manifest.getValue("usage_windows").jsonArray

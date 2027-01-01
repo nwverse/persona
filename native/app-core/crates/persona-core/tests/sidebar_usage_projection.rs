@@ -44,7 +44,14 @@ fn alias_inputs() -> Vec<Value> {
         .unwrap()
         .extend([json!("schedules"), json!("knowledge")]);
     mixed["assign"]["knowledge"] = json!("");
-    vec![web.clone(), old, mixed]
+    vec![
+        web.clone(),
+        old,
+        mixed,
+        json!({"order":null,"shown":null,"hidden":null,"groups":null,"assign":null,"removed":null}),
+        json!({"groups":[{"id":"notes","title":"","appearance":{"accent":"blue"}},{"id":"","title":" My pages "}],
+            "assign":{"kb":""},"more":false,"layoutHint":{"compact":true}}),
+    ]
 }
 
 fn usage_input() -> Value {
@@ -75,12 +82,24 @@ fn every_fixture_and_complete_ordered_result() {
         );
     }
     assert_eq!(manifest["aliases"], json!(["web", "harmonyAliases"]));
-    for pages in alias_inputs() {
+    let arrangements = alias_inputs();
+    for pages in &arrangements[..3] {
         assert_eq!(
             project(navigation::project_json, &json!({"pages":pages})),
             read(ALIASES)["web"]
         );
     }
+    assert_eq!(
+        project(navigation::project_json, &json!({"pages":arrangements[3]})),
+        json!({"order":[],"shown":[],"hidden":[]})
+    );
+    assert_eq!(
+        project(navigation::project_json, &json!({"pages":arrangements[4]})),
+        json!({
+            "order":[], "shown":[], "hidden":[], "assign":{"kb":""}, "more":false,"layoutHint":{"compact":true},
+            "groups":[{"id":"notes","appearance":{"accent":"blue"}},{"id":"","title":" My pages "}]
+        })
+    );
     let usage = usage_input();
     let rows = &manifest["usage_windows"];
     assert_eq!(usage["accounts"].as_array().unwrap().len(), 4);
@@ -240,6 +259,22 @@ fn explicit_extensions_reserve_room_before_automatic_placement_and_omission() {
             "{input}"
         );
     }
+}
+
+#[test]
+fn the_default_section_is_not_an_extension_declaration() {
+    let input = json!({"catalog":[
+        {"k":"p:x/a","group":{"id":"","title":"Invalid"}},
+        {"k":"p:x/b","group":{"id":"notes","title":"Notes"}},
+        {"k":"p:x/c","group":{"id":"notes","title":"Other"}},
+        {"k":"p:x/d","group":{"id":"notes","title":"Other"}}],
+        "record":{"sidebar_enabled":["p:x/a","p:x/b","p:x/c","p:x/d"],"pages":{
+            "groups":[{"id":"","title":" My pages "}],"assign":null,"removed":null}}});
+    let result = project(navigation::project_json, &input);
+    assert_eq!(result["more"], json!(["p:x/a"]));
+    assert_eq!(result["shown"], json!(["p:x/b", "p:x/c", "p:x/d"]));
+    assert_eq!(result["sections"][0], json!({"id":"","title":"My pages","pages":[]}));
+    assert_eq!(result["sections"][1]["title"], "Notes");
 }
 
 #[test]
@@ -534,6 +569,11 @@ fn rejects_positional_ambiguous_and_answer_bearing_requests() {
                 r#"{"pages":{},"pages":{}}"#,
                 r#"{"catalog":[],"record":{"sidebar_enabled":[false]}}"#,
                 r#"{"pages":{"assign":{"kb":1}}}"#,
+                r#"{"pages":{"future":1,"future":2}}"#,
+                r#"{"pages":{"groups":[],"groups":[]}}"#,
+                r#"{"pages":{"groups":[{"id":"x","future":1,"future":2}]}}"#,
+                r#"{"pages":{"assign":{"kb":"a","kb":"b"}}}"#,
+                r#"{"catalog":[],"record":{"pages":{"assign":{"kb":"a","kb":"b"}}}}"#,
                 r#"{"pages":{"groups":[["bad","title"]]}}"#,
                 r#"{"catalog":[{"k":"home","group":["bad"]}],"record":{}}"#,
                 r#"{"catalog":[],"record":{"pages":[]}}"#,

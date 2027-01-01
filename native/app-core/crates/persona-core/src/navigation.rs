@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::de::{MapAccess, Visitor};
+use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -65,30 +65,44 @@ fn keys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PageKey>, D::Error> {
 
 // Read in wire order: first alias wins unless the shared ID itself is present, even if
 // its assignment is the empty string (move back to the built-in Pages section).
-fn assignments<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<PageKey, GroupId>, D::Error> {
-    struct Assignments;
-    impl<'de> Visitor<'de> for Assignments {
-        type Value = BTreeMap<PageKey, GroupId>;
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+struct Assignments(BTreeMap<PageKey, GroupId>);
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("page to group assignments")
-        }
+impl<'de> Deserialize<'de> for Assignments {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = Assignments;
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut out = BTreeMap::new();
-            while let Some((raw, group)) = map.next_entry::<String, GroupId>()? {
-                if let Some(key) = canonical_page_key(&raw) {
-                    if key.0 == raw {
-                        out.insert(key, group);
-                    } else {
-                        out.entry(key).or_insert(group);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("page to group assignments")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = HashSet::new();
+                let mut out = BTreeMap::new();
+                while let Some((raw, group)) = map.next_entry::<String, GroupId>()? {
+                    if let Some(key) = canonical_page_key(&raw) {
+                        if key.0 == raw {
+                            out.insert(key, group);
+                        } else {
+                            out.entry(key).or_insert(group);
+                        }
+                    }
+                    if !seen.insert(raw) {
+                        return Err(A::Error::custom("duplicate page assignment"));
                     }
                 }
+                Ok(Assignments(out))
             }
-            Ok(out)
         }
+        d.deserialize_map(Entries)
     }
-    d.deserialize_map(Assignments)
+}
+
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -105,13 +119,18 @@ struct Pages {
     hidden: Keys,
     #[serde(skip_serializing_if = "Option::is_none")]
     more: Option<bool>,
-    // Group IDs are not page IDs. Normalize only page references and pass whole groups through.
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, deserialize_with = "or_default")]
     groups: Vec<Record<Group>>,
-    #[serde(deserialize_with = "assignments", skip_serializing_if = "BTreeMap::is_empty")]
-    assign: BTreeMap<PageKey, GroupId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "Assignments::is_empty")]
+    assign: Assignments,
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "Vec::is_empty")]
     removed: Vec<GroupId>,
+}
+
+impl Assignments {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(Deserialize)]
@@ -129,6 +148,13 @@ struct Page {
     group: Option<Record<Group>>,
     #[serde(default)]
     top: bool,
+}
+
+impl Page {
+    fn declared_group(&self) -> Option<&Group> {
+        // The empty ID names the host's default section, never an extension UIGroup.
+        self.group.as_deref().filter(|g| !g.id.0.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -187,7 +213,7 @@ fn sections<'a>(catalog: &[&Page], prefs: &Pages) -> (Vec<Section<'a>>, HashMap<
     let removed: HashSet<_> = prefs.removed.iter().collect();
     let mut declared = HashMap::new();
     let mut groups = Vec::new();
-    for group in catalog.iter().filter_map(|p| p.group.as_ref()) {
+    for group in catalog.iter().filter_map(|p| p.declared_group()) {
         if !removed.contains(&group.id) && !declared.contains_key(&group.id) {
             declared.insert(&group.id, group.title.as_deref());
             groups.push(group);
@@ -242,7 +268,7 @@ pub fn arrange_sidebar(input: &Input) -> Projection<'_> {
     let omitted: HashSet<_> = record.sidebar_omitted.0.iter().collect();
     let hidden: HashSet<_> = prefs.hidden.0.iter().collect();
     let shown: HashSet<_> = prefs.shown.0.iter().collect();
-    let moved = |k: &PageKey| prefs.assign.get(k).and_then(|id| groups.get(id)).copied();
+    let moved = |k: &PageKey| prefs.assign.0.get(k).and_then(|id| groups.get(id)).copied();
     let chosen = |k: &PageKey| shown.contains(k) || moved(k).is_some();
     // Reserve explicit extension placements first. Both passes precede the visibility mask:
     // hiding one page must not silently promote another page out of More.
@@ -254,7 +280,7 @@ pub fn arrange_sidebar(input: &Input) -> Projection<'_> {
     let mut more = Vec::new();
     for page in pages {
         let key = &page.k;
-        let declared = page.group.as_ref().and_then(|g| groups.get(&g.id)).copied();
+        let declared = page.declared_group().and_then(|g| groups.get(&g.id)).copied();
         let listed = !hidden.contains(key)
             && (chosen(key) || page.top || {
                 let automatic = key.0.starts_with("p:") && declared.is_some() && extensions < EXTENSION_CAP;
@@ -290,12 +316,42 @@ struct Normalize<'a> {
     pages: &'a RawValue,
 }
 
+// Unknown members must round-trip literally, not as parsed Numbers or serde_json markers.
+// Reject repeated keys before forwarding rather than silently discarding a field.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Fields<'a>(BTreeMap<String, &'a RawValue>);
+
+impl<'de> Deserialize<'de> for Fields<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Fields<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a navigation object with unique keys")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(A::Error::custom("duplicate navigation field"));
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+        d.deserialize_map(Unique)
+    }
+}
+
 #[derive(Serialize)]
 struct Normalized<'a> {
     #[serde(flatten)]
     pages: &'a Pages,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Fields<'a>>,
     #[serde(flatten)]
-    extra: BTreeMap<String, &'a RawValue>,
+    extra: Fields<'a>,
 }
 
 /// Normalize pages separately: preferences of a hidden or unavailable page survive a read.
@@ -307,12 +363,24 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     let input: Record<Normalize> = serde_json::from_str(json).map_err(|_| INVALID)?;
     let raw = input.pages.get();
     let pages: Record<Pages> = serde_json::from_str(raw).map_err(|_| INVALID)?;
-    let mut extra: BTreeMap<String, &RawValue> = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    let mut extra: Fields = serde_json::from_str(raw).map_err(|_| INVALID)?;
     for field in ["order", "shown", "hidden", "more", "assign", "removed"] {
-        extra.remove(field);
+        extra.0.remove(field);
     }
-    if pages.groups.is_empty() {
-        extra.remove("groups");
+    let mut groups: Vec<Fields> = match extra.0.remove("groups") {
+        Some(value) if !pages.groups.is_empty() => serde_json::from_str(value.get()).map_err(|_| INVALID)?,
+        _ => Vec::new(),
+    };
+    for (fields, group) in groups.iter_mut().zip(&pages.groups) {
+        // Match readPrefs, which omits an empty title but trims a nonempty one only for display.
+        if group.title.as_deref().is_none_or(str::is_empty) {
+            fields.0.remove("title");
+        }
     }
-    serde_json::to_string(&Normalized { pages: &pages, extra }).map_err(|_| "navigation: invalid result")
+    serde_json::to_string(&Normalized {
+        pages: &pages,
+        groups,
+        extra,
+    })
+    .map_err(|_| "navigation: invalid result")
 }

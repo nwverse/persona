@@ -2674,6 +2674,8 @@ static void check_navigation(const char *fixtures, const JValue *manifest) {
     }
     jfree(doc);
     check_display_errors(persona_core_project_navigation, domain);
+    expect_empty(persona_core_project_navigation, domain, "duplicate_assignment", "{\"pages\":{\"assign\":{\"kb\":\"a\",\"kb\":\"b\"}}}");
+    expect_empty(persona_core_project_navigation, domain, "duplicate_extra", "{\"pages\":{\"future\":1,\"future\":2}}");
     expect_empty(persona_core_project_navigation, domain, "wrong_list", "{\"pages\":{\"shown\":true}}");
     expect_empty(persona_core_project_navigation, domain, "injected", "{\"catalog\":[],\"record\":{},\"shown\":[]}");
 }
@@ -2693,14 +2695,15 @@ static void check_usage_windows(const char *fixtures, const JValue *manifest) {
         jset(expected, "rows", jclone(rows));
         expect_projection(persona_core_project_usage_windows, domain, "filter", request, expected);
         JValue *wrong = jclone(expected);
-        if (!wrong || !jset(wrong, "visible", jnew(J_ARRAY))) {
-            fail(domain, "filter", "cannot build negative control");
-        } else {
-            JValue *actual = project_case(persona_core_project_usage_windows, request);
-            if (!actual || jequal(actual, wrong)) fail(domain, "filter", "wrong visibility not detected");
-            jfree(actual);
-        }
+        JValue *actual = project_case(persona_core_project_usage_windows, request);
+        if (!actual || !jset(wrong, "visible", jnew(J_ARRAY)) || jequal(actual, wrong))
+            fail(domain, "filter", "wrong visibility not detected");
         jfree(wrong);
+        wrong = jclone(expected);
+        if (!actual || !jset(jat(jget(wrong, "rows"), 0), "stale", jbool_value(1)) || jequal(actual, wrong))
+            fail(domain, "filter", "wrong stale flag not detected");
+        jfree(wrong);
+        jfree(actual);
         jfree(request);
         jfree(expected);
         for (size_t i = 0; i < 4; ++i) {

@@ -39,6 +39,12 @@ async function replayNavigation(project) {
     assert.deepEqual(actual, web);
     assert.deepEqual(actual, serializeSidebarPagesForWire(readSidebarPages(pages)));
   }
+  for (const pages of [
+    { order: null, shown: null, hidden: null, assign: null, removed: null, groups: null },
+    { groups: [{ id: 'notes', title: '', appearance: { accent: 'blue' } }], more: false }
+  ]) {
+    assert.deepEqual(await project({ pages }), serializeSidebarPagesForWire(readSidebarPages(pages)));
+  }
   const order = ['schedules', 'knowledge', 'devices', 'resources', 'token_usage', 'todo', 'overview', 'review_center', 'future', 'p:Team/Board'];
   assert.deepEqual((await project({ pages: { order } })).order, [...new Set(order.map(canonicalSidebarPageKey))]);
 }
@@ -121,6 +127,12 @@ for (const { domain, key, binding, replay, project, probe, pure, bad, duplicate 
     }
     await assert.rejects(host.projectionJSON(`{"kind":"${domain}","input":${duplicate}}`), new RegExp(`${domain}:`));
     assert.equal(hook(duplicate), '');
+    if (domain === 'navigation') {
+      for (const raw of ['{"pages":{"assign":{"kb":"a","kb":"b"}}}', '{"pages":{"future":1,"future":2}}']) {
+        assert.equal(hook(raw), '');
+        await assert.rejects(host.projectionJSON(`{"kind":"navigation","input":${raw}}`), /navigation:/);
+      }
+    }
     assert.equal(hook('not JSON'), '');
     native[key] = () => { throw new Error('not available'); };
     expectFallback();
