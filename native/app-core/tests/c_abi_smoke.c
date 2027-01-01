@@ -4276,8 +4276,78 @@ static void check_layout_wait_cache(const char *fixtures, const char *manifest_p
     jfree(manifest);
 }
 
+/* One expanded manifest, generated from the original fixtures and pinned names without Rust.
+ * Only the request crosses the ABI. Compare all fields, including note order and fragment bytes. */
+static void check_session_provider_inbox(const char *manifest_path) {
+    static const struct {
+        const char *operation;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"detail", 21, persona_core_project_session_info},
+        {"errors", 18, persona_core_project_session_info},
+        {"server", 14, persona_core_project_session_info},
+        {"encode", 7, persona_core_project_provider_import_link},
+        {"links", 54, persona_core_project_provider_import_link},
+        {"presence", 6, persona_core_project_inbox_sources},
+        {"options", 1, persona_core_project_inbox_sources},
+    };
+    JValue *doc = load_json(manifest_path);
+    const JValue *cases = jget(doc, "cases"), *names = jget(doc, "names");
+    if (jcount(doc) != 2 || jcount(cases) != 7 || jcount(names) != 7)
+        fail("session_provider_inbox", "manifest", "wrong suite set");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *op = suites[s].operation;
+        const JValue *rows = jget(cases, op), *ordered = jget(names, op);
+        Projection project = suites[s].project;
+        if (!ordered_manifest_matches(rows, ordered, suites[s].count)) {
+            fail(op, "manifest", "missing or reordered cases");
+            continue;
+        }
+        if (suites[s].count > 1) reject_swapped_names(op, "manifest", rows, ordered);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *request = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(ordered, i));
+            JValue *actual = project_case(project, request);
+            if (!text_is(jget(request, "operation"), op) || !actual || !want || !jequal(actual, want)) {
+                fail(op, name, "complete result differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(want);
+                if (wrong && wrong->kind == J_ARRAY) jpush(wrong, jbool_value(0));
+                else if (!jset(wrong, "unexpected", jbool_value(1))) fail(op, name, "cannot mutate expectation");
+                if (!wrong || jequal(actual, wrong)) fail(op, name, "wrong result not detected");
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        if (matched != suites[s].count) fail(op, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results\n", op, matched, suites[s].count);
+        if (s && suites[s - 1].project == project) continue;
+        check_display_errors(project, op);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(op, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        /* Pad a valid request, so a parser ignoring the byte limit would succeed. */
+        Buffer over = {0};
+        write_json(&over, jget(jat(rows, 0), "input"), 0);
+        while (!over.failed && over.length < 512 * 1024 + 1) buf_str(&over, "                ");
+        if (over.failed) fail(op, "overflow", "cannot build over-budget request");
+        else {
+            bad = project((const uint8_t *)over.data, 512 * 1024 + 1);
+            if (bad.data || bad.length || bad.capacity) fail(op, "overflow", "accepted over-budget request");
+            persona_core_bytes_free(bad);
+        }
+        buf_free(&over);
+    }
+    expect_empty(persona_core_project_session_info, "errors", "bad status",
+        "{\"operation\":\"errors\",\"input\":{\"target\":{\"machine_id\":\"m\",\"session_id\":\"s\"},\"status\":600,\"body\":\"{}\"}}");
+    jfree(doc);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 25) {
+    if (argc != 26) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4285,7 +4355,8 @@ int main(int argc, char **argv) {
                         "<reply language and look colors manifest> <injected and star manifest> "
                         "<sidebar and usage manifest> <message cases> <message manifest> "
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
-                        "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest>\n");
+                        "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest> "
+                        "<session, provider and Inbox sources manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4316,6 +4387,7 @@ int main(int argc, char **argv) {
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
         "agent-bots/rows.json", "agent-bots/order.json", "agent-bots/chats.json", "attention/cases.json",
+        "session-info/cases.json", "provider-import-link/cases.json", "inbox-sources/presence.json", "inbox-sources/options.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -4359,6 +4431,7 @@ int main(int argc, char **argv) {
     check_rewind_edit(argv[1], argv[22]);
     check_layout_wait_cache(argv[1], argv[23]);
     check_agent_summaries(argv[1], argv[24]);
+    check_session_provider_inbox(argv[25]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -27,7 +26,6 @@ type Launch struct {
 	cli          larkgate.CLILookup
 	home, dir    string
 	preparations *toolgate.Preparations
-	skillsMu     *sync.Mutex
 	logger       *log.Logger
 	categories   func(string, string) (string, bool)
 }
@@ -35,8 +33,8 @@ type Launch struct {
 func NewLaunch(link larkgate.Link, cli larkgate.CLILookup, home, dir string) Launch {
 	return Launch{link: link, cli: cli, home: home, dir: dir}
 }
-func (l Launch) WithSkills(prepared *toolgate.Preparations, mu *sync.Mutex, logger *log.Logger, categories func(string, string) (string, bool)) Launch {
-	l.preparations, l.skillsMu, l.logger, l.categories = prepared, mu, logger, categories
+func (l Launch) WithSkills(prepared *toolgate.Preparations, logger *log.Logger, categories func(string, string) (string, bool)) Launch {
+	l.preparations, l.logger, l.categories = prepared, logger, categories
 	return l
 }
 
@@ -98,7 +96,7 @@ func (n Launch) prepare(cwd, session string, sessionScoped bool) (env []string, 
 	}
 	skills := filepath.Join(cwd, ".claude", "skills")
 	if n.preparations.Prepared(cwd) {
-		n.preparations.SyncRuntime(cwd, skills, n.skillsMu, n.logger)
+		n.preparations.SyncRuntime(cwd, skills, n.logger)
 	}
 	bin := toolgate.AssistantBin(n.dir, n.home, cwd)
 	_ = os.MkdirAll(bin, 0o755)

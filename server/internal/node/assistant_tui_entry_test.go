@@ -577,11 +577,11 @@ func TestRunnerInputLaunchHandover(t *testing.T) {
 		p := testProc(s)
 		p.WatchedOn(&nodeassistant.Runner{}, nil, false)
 		raw, err := json.Marshal(recordOf(p, 0))
-		var rec runnerRecord
+		var rec nodeassistant.RunnerRecord
 		if err != nil || json.Unmarshal(raw, &rec) != nil {
 			t.Fatalf("runner record: %s, %v", raw, err)
 		}
-		start := rec.start("claude", false, nil, s.Stdin, "")
+		start := rec.Start("claude", false, nil, s.Stdin, "")
 		start.TUI = rec.TUI
 		return testProc(start)
 	}, func(p *nodeassistant.Process, in agentexec.ProcessInput) error { return tellClaude(p, in) })

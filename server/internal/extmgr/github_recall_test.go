@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // Mail cannot be taken back (a sent mail is out of the connector's hands), and neither can a send an extension recorded
@@ -37,7 +37,7 @@ func TestRecallSentNeverMailsNorRecordedSends(t *testing.T) {
 	if r := h.callConnector(context.Background(), asker{}, "mail_send", args); r.IsError {
 		t.Fatalf("send: %+v", r)
 	}
-	if _, err := st.RecordSentAsUser(context.Background(), db.SentAsUser{At: time.Now(), Connector: "github", Action: sentRecordAction, MessageRef: "5"}); err != nil {
+	if _, err := st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: time.Now(), Connector: "github", Action: sentRecordAction, MessageRef: "5"}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sentLedgerNow = time.Now })
@@ -45,7 +45,7 @@ func TestRecallSentNeverMailsNorRecordedSends(t *testing.T) {
 		{"mail", "cannot take back what it sent"},
 		{"github", "cannot take back this kind of message"},
 	} {
-		var row db.SentAsUser
+		var row connectorwire.SentAsUser
 		for _, r := range st.all() {
 			if r.Connector == tc.connector {
 				row = r
@@ -55,7 +55,7 @@ func TestRecallSentNeverMailsNorRecordedSends(t *testing.T) {
 			t.Fatalf("%s: no row with a message ref: %+v", tc.connector, row)
 		}
 		sentLedgerNow = func() time.Time { return row.At }
-		_, err := h.RecallSent(context.Background(), row.ID, func(context.Context, db.SentAsUser) error {
+		_, err := h.RecallSent(context.Background(), row.ID, func(context.Context, connectorwire.SentAsUser) error {
 			t.Errorf("%s: the user was asked", row.Connector)
 			return nil
 		})

@@ -486,7 +486,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		return nil, sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
 	}
 	p.Orchestrator = p.Orchestrator.Normalized()
-	if dec, blocked := n.stopLoss.CheckStart(cmp.Or(p.TodoCreationID, p.TaskID, p.CreationID), cmp.Or(p.SessionID, p.ResumeSessionID), p.Launcher, p.Model, n.lookupStopLossSession); blocked {
+	if dec, blocked := n.processes.StopLoss().CheckStart(cmp.Or(p.TodoCreationID, p.TaskID, p.CreationID), cmp.Or(p.SessionID, p.ResumeSessionID), p.Launcher, p.Model, n.lookupStopLossSession); blocked {
 		return nil, sessionexec.Refusal(proto.CodeStopLossBlocked, dec.Reason(), nil)
 	}
 	if p.Orchestrator != nil && p.ResumeSessionID != "" {

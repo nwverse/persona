@@ -106,7 +106,12 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 			}
 			rows = append(rows, facts...)
 			if typed && backgroundOn && a.Scope != "memory" {
-				background, limited, scanErr := kb.SearchAgentBackground(ctx, c.Dir(), a.Scope, a.Query)
+				background, limited, scanErr := func() ([]kb.AgentBackground, bool, error) {
+					if e := c.Current(); e != nil && e.Store != nil {
+						return e.Store.SearchAgentBackground(ctx, a.Scope, a.Query)
+					}
+					return kb.SearchAgentBackground(ctx, c.Dir(), a.Scope, a.Query)
+				}()
 				if scanErr != nil {
 					return proto.TextResult(kb.ErrSearchIncomplete.Error(), true)
 				}

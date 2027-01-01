@@ -54,10 +54,10 @@ func (c *Component) ReadToolCaller(ctx context.Context, machine, session string)
 // SourceTools are the external source tools: main gets read and write; direction leaders get read-only access.
 func (c *Component) SourceTools(ctx context.Context, machine, session string) []proto.Tool {
 	if c.ToolCaller(ctx, machine, session) {
-		return c.host.ToolsNamed(ctx, ReadTool, WriteTool)
+		return c.toolsNamed(ctx, ReadTool, WriteTool)
 	}
 	if c.ReadToolCaller(ctx, machine, session) {
-		return c.host.ToolsNamed(ctx, ReadTool)
+		return c.toolsNamed(ctx, ReadTool)
 	}
 	return nil
 }
@@ -78,7 +78,7 @@ func (c *Component) RunSourceTool(ctx context.Context, call w.ToolCall, raw json
 		if !ok {
 			return proto.TextResult("External source routing is unavailable.", true)
 		}
-		result, err := readExternalSources(ctx, store, raw)
+		result, err := c.readExternalSources(ctx, store, raw)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
@@ -114,7 +114,7 @@ type externalSourcesReadInput struct {
 	TargetID   w.ExternalTargetID   `json:"target_id"`
 }
 
-func readExternalSources(ctx context.Context, store SourceStore, raw json.RawMessage) (any, error) {
+func (c *Component) readExternalSources(ctx context.Context, store SourceStore, raw json.RawMessage) (any, error) {
 	var in *externalSourcesReadInput
 	if err := jsonv2.Unmarshal(raw, &in, jsonv2.RejectUnknownMembers(true)); err != nil || in == nil {
 		return nil, errors.New("invalid external source query")
@@ -142,9 +142,15 @@ func readExternalSources(ctx context.Context, store SourceStore, raw json.RawMes
 			if err != nil {
 				return nil, err
 			}
+			if id, err = c.boundTo(ctx, kind, id); err != nil {
+				return nil, err
+			}
 			in.TargetKind, in.TargetID = kind, id
 		}
 		list, err := store.ListExternalBindings(ctx, in.TargetKind, in.TargetID, "", in.Ref)
+		if err == nil {
+			err = named(ctx, c, list, bindingTarget)
+		}
 		return w.ExternalBindingList{Bindings: list}, err
 	case "inspect":
 		if len(path) == 0 || in.TargetKind != "" || in.TargetID != "" {
@@ -155,6 +161,9 @@ func readExternalSources(ctx context.Context, store SourceStore, raw json.RawMes
 			return nil, err
 		}
 		lookup, err := store.LookupExternalBindings(ctx, path)
+		if err == nil {
+			err = named(ctx, c, lookup.Matches, matchTarget)
+		}
 		return struct {
 			Path      []w.ExternalRef           `json:"path"`
 			Matches   []w.ExternalBindingMatch  `json:"matches"`
@@ -190,7 +199,13 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 	if err != nil {
 		return "", err
 	}
-	shown, err := json.Marshal(map[string]any{"change": in, "previous": change.before})
+	ids, err := c.identitiesOf(ctx, in.TargetKind, change.before) // before the change: its card and its answer name leads, in keeps the direction
+	if err != nil {
+		return "", err
+	}
+	asked := *in
+	asked.TargetID = shownTarget(ids, in.TargetKind, in.TargetID)
+	shown, err := json.Marshal(map[string]any{"change": asked, "previous": told(ids, change.before)})
 	if err != nil {
 		return "", err
 	}
@@ -199,10 +214,10 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 	card := proto.Interaction{
 		ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Kind: proto.IxPermission, ToolName: WriteTool, Summary: change.summary,
-		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(c.host.CardWait()),
+		ToolInput: shown, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(c.cardWaitDuration()),
 	}
 	deniedText := i18n.T(l, "assistant-external_sources.declined")
-	outcome, err := c.host.WaitPreparedCard(ctx, card, approvalops.Operation{
+	outcome, err := c.waitPreparedCard(ctx, card, approvalops.Operation{
 		Denied:  deniedText,
 		Durable: buildExternalSourcesDurable(call, in, change.before, card, deniedText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
@@ -210,7 +225,7 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 				return "", approvalops.ErrStale
 			}
 			if in.TargetID != "" {
-				if _, err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
+				if err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
 					return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 				}
 			}
@@ -223,7 +238,7 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 			case err != nil:
 				return "", err
 			}
-			text, err := json.Marshal(map[string]any{"saved": saved, "previous": change.before})
+			text, err := json.Marshal(map[string]any{"saved": told(ids, saved), "previous": told(ids, change.before)})
 			return string(text), err
 		},
 	})
@@ -286,11 +301,12 @@ func (c *Component) prepareExternalSourceChange(ctx context.Context, store exter
 			return change, err
 		}
 		binding = normalized
-		fixed, err := c.checkExternalTarget(ctx, binding.TargetKind, binding.TargetID)
-		if err != nil {
+		if binding.TargetID, err = c.boundTo(ctx, binding.TargetKind, binding.TargetID); err != nil {
 			return change, err
 		}
-		binding.TargetID = fixed
+		if err := c.checkExternalTarget(ctx, binding.TargetKind, binding.TargetID); err != nil {
+			return change, err
+		}
 		in.Ref, in.TargetKind, in.TargetID, in.Policy = &binding.ExternalRef, binding.TargetKind, binding.TargetID, &binding.Policy
 	}
 	var before *w.ExternalBinding
@@ -326,38 +342,38 @@ func (c *Component) prepareExternalSourceChange(ctx context.Context, store exter
 	return change, nil
 }
 
-func (c *Component) checkExternalTarget(ctx context.Context, kind w.ExternalTargetKind, id w.ExternalTargetID) (w.ExternalTargetID, error) {
+func (c *Component) checkExternalTarget(ctx context.Context, kind w.ExternalTargetKind, id w.ExternalTargetID) error {
 	if kind == w.ExternalTargetWatch {
 		ws, ok := c.host.Store().(WatchStore)
 		if !ok {
-			return id, errors.New("external watches are unavailable")
+			return errors.New("external watches are unavailable")
 		}
 		_, found, err := ws.ExternalWatch(ctx, w.ExternalWatchID(id))
 		if err != nil {
-			return id, err
+			return err
 		}
 		if !found {
-			return id, externalsourcestore.ErrWatchNotFound
+			return externalsourcestore.ErrWatchNotFound
 		}
-		return id, nil
+		return nil
 	}
 	if kind == w.ExternalTargetDirection {
-		fixed, exists, err := c.resolveDirectionTarget(ctx, kind, id)
+		exists, err := c.DirectionExists(ctx, id)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if !exists {
-			return "", errNoDirection
+			return errNoDirection
 		}
-		return fixed, nil
+		return nil
 	}
 	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
-		return id, err
+		return err
 	}
 	if _, exists := c.host.TodoTitle(string(id)); !exists {
-		return id, db.ErrTodoNotFound
+		return db.ErrTodoNotFound
 	}
-	return id, nil
+	return nil
 }
 
 func externalSourceLabel(ref w.ExternalRef) string {
@@ -389,11 +405,10 @@ func (c *Component) externalBindingLabel(ctx context.Context, binding w.External
 		if title, ok := c.host.TodoTitle(label); ok && title != "" {
 			label = title
 		}
-	} else if binding.TargetKind == w.ExternalTargetDirection {
-		if lead := c.directionLead(ctx, label); lead != "" {
-			if name, exists, loaded := c.host.Direction(ctx, lead); loaded && exists && name != "" {
-				label = name
-			}
+	} else if lead, err := c.leadOf(ctx, label); err == nil {
+		label = lead
+		if name, exists, loaded := c.directionSnapshot(ctx, lead); loaded && exists && name != "" {
+			label = name
 		}
 	}
 	return externalSourceLabel(binding.ExternalRef) + " → " + textfmt.Clip(textfmt.OneLine(label), 120)
@@ -417,8 +432,8 @@ func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRe
 	for _, m := range res.Matches {
 		label := strings.TrimSpace(m.TargetTitle)
 		if label == "" && m.TargetKind == w.ExternalTargetDirection {
-			if lead := c.directionLead(ctx, string(m.TargetID)); lead != "" {
-				if name, exists, loaded := c.host.Direction(ctx, lead); loaded && exists {
+			if lead, err := c.leadOf(ctx, string(m.TargetID)); err == nil {
+				if name, exists, loaded := c.directionSnapshot(ctx, lead); loaded && exists {
 					label = strings.TrimSpace(name)
 				}
 			}

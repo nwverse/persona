@@ -60,6 +60,7 @@ type PriorTurn struct {
 	lastText                      string
 	updatedAt                     time.Time
 	capacityTurn                  models.SessionTurnOutcome
+	stop                          stopEvidence
 
 	workingBeforeUnknown, reconnectedBeforeUnknown, lateRecovery bool
 	launcher, lastNonPlanMode                                    string
@@ -72,6 +73,8 @@ type Observation struct {
 	before  Previous
 	next    Previous
 	unsure  []proto.Session
+
+	reconnected bool // the first list of a new connection after one with a list
 }
 
 // Previous returns the machine's immutable snapshot. A machine never seen returns the zero value (nil rows).
@@ -181,6 +184,7 @@ func Observe(machine string, rows []proto.Session, conn time.Time, unsure []prot
 			capacityTurn:    models.SessionTurnOutcomeOf(sess),
 			lastText:        sess.LastText,
 			updatedAt:       sess.UpdatedAt,
+			stop:            stopEvidenceOf(sess),
 			launcher:        sess.Launcher,
 			lastNonPlanMode: lastNonPlan,
 			readOnly:        ro,
@@ -198,10 +202,10 @@ func Observe(machine string, rows []proto.Session, conn time.Time, unsure []prot
 		nextRows[id] = p
 	}
 	return Observation{
-		machine: machine,
-		before:  before,
-		next:    Previous{rows: nextRows, conn: conn},
-		unsure:  unsure,
+		machine: machine, reconnected: reconnected,
+		before: before,
+		next:   Previous{rows: nextRows, conn: conn},
+		unsure: unsure,
 	}
 }
 

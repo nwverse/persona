@@ -165,10 +165,10 @@ func newCompositeTestEnv(t *testing.T, lang i18n.Lang) *compositeTestEnv {
 	}
 }
 
-func (e *compositeTestEnv) auditRows() []db.SentAsUser {
+func (e *compositeTestEnv) auditRows() []connectorwire.SentAsUser {
 	e.st.auditMu.Lock()
 	defer e.st.auditMu.Unlock()
-	return append([]db.SentAsUser(nil), e.st.audit...)
+	return append([]connectorwire.SentAsUser(nil), e.st.audit...)
 }
 
 func (e *compositeTestEnv) sentOutbound() []connector.OutboundSend {

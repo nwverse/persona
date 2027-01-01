@@ -687,6 +687,29 @@ slowest answer and the stuck ones; a screenshot of each is taken when the page c
 1 second, a stuck answer, a page error, a request leaving the origin, or a conversation not drawn within 30 seconds;
 the last line is the verdict, and a watchdog ends a run that overruns with a timeout verdict.
 
+## Chat scroll smoothness and main-thread performance guard
+
+```sh
+node web/e2e/chat-scroll-perf.mjs <web origin> <artifact-directory> [--cpu-rate <x>] [--turns <n>] [--chromium <executable>]
+  [--max-long-task <ms>] [--max-tbt <ms>] [--max-frame-p95 <ms>] [--max-redundant-ro <n>] [--open-ms <ms>]
+```
+
+Opens the real app in a fresh headless Chromium against a synthetic hub (every hub request and the socket answered in
+the browser, every other origin refused) under CDP CPU throttling (`--cpu-rate`, 4 by default). The fixture is an
+invented conversation of `--turns` turns (210 by default, over 2,000 items) mixing folded supervision rows, long
+Markdown tables and code blocks, a full navigation rail and a live reply. Four scenarios are measured separately: the
+initial open and paint; continuous wheel scrolling up and down; continuous dragging of the native scrollbar thumb up and
+down; and wheel scrolling while streaming deltas and live items arrive. Each scroll scenario first sweeps once to fill
+the row-height cache, then measures a sweep over the same range, so a backward `scrollTop` move is a real jump rather
+than first-measure anchor compensation.
+
+`results.json` records, per scenario, the longest Long Task and Total Blocking Time, the rAF frame-gap p50/p95/max with
+the slowest frames, scroll travel, backward `scrollTop` jumps, and ResizeObserver subscriptions of virtual rows
+(redundant re-observations and unobservations of rows that stay mounted). The runner fails on a budget breach, a page
+error, a request leaving the origin, a stream that sent too little, or any redundant ResizeObserver re-subscription; the
+last line is the verdict. The browser is launched with classic scrollbars so the native thumb exists on every host.
+Screenshots and `results.json` stay outside git, and a nine-minute watchdog ends a run that overruns.
+
 ## Local interface and code fonts (#10243)
 
 ```sh

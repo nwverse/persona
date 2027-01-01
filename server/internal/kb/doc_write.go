@@ -83,6 +83,8 @@ func (e *Engine) PutDoc(w DocWrite, writer, source string, now time.Time) (DocWr
 	bodyHash := hex.EncodeToString(bodySum[:])
 
 	st := e.Store
+	st.enterContextDefer()
+	defer st.leaveContextDefer()
 	st.docMu.Lock()
 	defer st.docMu.Unlock()
 

@@ -1,6 +1,14 @@
 package persona.core.data
 
 import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import persona.core.contracts.ConversationBranch
+import persona.core.contracts.Item
+import persona.core.contracts.TailBranch
+import persona.core.domain.rewind.BranchViewState
+import persona.core.domain.rewind.RewindEligibility
+import persona.core.domain.rewind.SelectedBranch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import persona.core.contracts.FeedItem
@@ -52,6 +60,22 @@ object ProjectionAdapters {
     private val notices = ShadowInjectedAdapter(worker)
     private val prompts = ShadowStarPromptAdapter(worker)
     private val agents = ShadowAgentNamesAdapter(worker)
+    private val rewind = ShadowRewindAdapter(worker)
+    private val forward = ShadowForwardAdapter(worker)
+    private val times = ShadowTimeRuleAdapter(worker)
+
+    fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
+        assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) =
+        rewind.edit(session, item, readOnly, sending, queued, assistant, hasImages, imageOnly, local)
+    fun branchView(items: List<Item>, feed: List<FeedItem>, tails: List<TailBranch>, payloads: Map<String, ConversationBranch>,
+        selection: SelectedBranch?, local: BranchViewState) = rewind.view(items, feed, tails, selection,
+        selection?.let { payloads[it.branchId] }, local)
+    fun forwardWrite(xml: String, block: () -> ObservedForwardBlock?) = forward.write(xml, block)
+    fun forwardRead(text: String, count: Int, parsed: () -> ObservedForwardRead?) = forward.read(text, count, parsed)
+    fun chatTime(time: Instant, now: Instant, zone: ZoneId, unit: TimeUnit?, count: Int) =
+        times.observe(ProjectionKind.ChatTime, time, now, zone, unit, count.toLong())
+    fun agentTime(time: Instant, now: Instant, unit: TimeUnit, count: Long) =
+        times.observe(ProjectionKind.AgentTime, time, now, ZoneId.systemDefault(), unit, count)
 
     fun injected(text: String, local: Injected?) = notices.observe(text, local)
     fun starPrompt(before: StarPromptState, event: StarPromptEvent, now: Long, step: StarPromptStep) =

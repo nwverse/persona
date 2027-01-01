@@ -77,14 +77,17 @@ func (c *Component) ExecuteDurable(ctx context.Context, d approvalops.Durable, r
 		return "", fmt.Errorf("%w: invalid external source metadata: %v", approvalops.ErrNotApplied, err)
 	}
 	if in.TargetID != "" {
-		if _, err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
+		if err := c.checkExternalTarget(ctx, in.TargetKind, in.TargetID); err != nil {
 			return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 		}
+	}
+	ids, err := c.identitiesOf(ctx, in.TargetKind, meta.BeforeBinding)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 	}
 	var (
 		saved  any
 		before any
-		err    error
 	)
 	switch in.Action {
 	case "set_policy":
@@ -147,6 +150,6 @@ func (c *Component) ExecuteDurable(ctx context.Context, d approvalops.Durable, r
 	case err != nil:
 		return "", err
 	}
-	text, err := json.Marshal(map[string]any{"saved": saved, "previous": before})
+	text, err := json.Marshal(map[string]any{"saved": told(ids, saved), "previous": told(ids, before)})
 	return string(text), err
 }

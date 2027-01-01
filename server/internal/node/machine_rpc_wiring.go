@@ -25,7 +25,7 @@ func (n *Node) machineNodeInfo(ctx context.Context, params json.RawMessage) (any
 		return proto.NodeInfo{ClaudeVersion: n.claudeV.get(ctx)}, nil
 	}
 	if len(params) == 0 || parsed {
-		n.stopLoss.ObserveManagerSync(slices.Contains(q.ManagerFeatures, nodeproto.StopLossSync))
+		n.processes.StopLoss().ObserveManagerSync(slices.Contains(q.ManagerFeatures, nodeproto.StopLossSync))
 		// Omitting params also counts as a first handshake without source opt-in.
 		n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
 		if n.inventory.SetQueuedInternal(parsed && slices.Contains(q.ManagerFeatures, nodeproto.QueuedInternal)) {

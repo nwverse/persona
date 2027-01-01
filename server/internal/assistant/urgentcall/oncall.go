@@ -241,8 +241,9 @@ func (s *Component) RecordOncallCandidates(ctx context.Context, candidates []con
 }
 
 func (s *Component) redactOncallNotice(ctx context.Context, conv, title, body string) (string, string) {
-	if space, _ := s.host.SelfSpace(ctx, conv); s.host.ExitRedacts(ctx, title+"\n"+body, conv, space) {
-		return s.host.RedactedNotice(ctx, s.host.Lang(ctx), space)
+	redTitle, redBody, redaction := s.host.RedactNotice(ctx, conv, title, body)
+	if redaction != NoticeUnredacted {
+		return redTitle, redBody
 	}
 	return title, body
 }
@@ -356,7 +357,7 @@ func (s *Component) observeFallback(ctx context.Context, in assistantwire.Urgent
 		s.host.Logf("assistant: urgent_call oncall observe fallback skipped (severity=%s reason=%s)", in.Severity, reasonObservedMeanwhile)
 		return false
 	}
-	s.host.NorthStarNoted()
+	s.northStarNoted()
 	s.host.WorkEvent(machine, conv, SkippedEvent, map[string]any{
 		"reason": reason,
 		"rule":   string(assistantwire.UrgentTriggerOncall),
@@ -771,7 +772,7 @@ func (s *Component) deferOrFallbackDue(ctx context.Context, p pendingOncallEscal
 	if err == nil && !existed {
 		return time.Time{}
 	}
-	s.host.NorthStarNoted()
+	s.northStarNoted()
 	s.host.WorkEvent(string(p.Machine), string(p.Conversation), SkippedEvent, map[string]any{
 		"reason": reason,
 		"rule":   string(assistantwire.UrgentTriggerOncall),
@@ -866,7 +867,7 @@ func (s *Component) processPendingEscalations(ctx context.Context, now time.Time
 		ok, reason := EvaluateOncall(set, in, presence, recent, now, loc)
 		if !ok {
 			s.removePendingEscalation(ctx, p.Key, false, now)
-			s.host.NorthStarNoted()
+			s.northStarNoted()
 			s.host.WorkEvent(string(p.Machine), string(p.Conversation), SkippedEvent, map[string]any{
 				"reason": reason,
 				"rule":   string(assistantwire.UrgentTriggerOncall),

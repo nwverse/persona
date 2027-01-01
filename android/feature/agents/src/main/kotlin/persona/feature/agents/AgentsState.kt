@@ -33,6 +33,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.TimeUnit
+import persona.core.data.ProjectionAdapters
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -677,9 +679,24 @@ internal fun relativeTime(res: Resources, time: Instant?, now: Instant): String 
     val elapsed = Duration.between(time, now)
     fun count(id: Int, n: Long) = n.toInt().let { res.getQuantityString(id, it, it) }
     return when {
-        elapsed.seconds < 60 -> res.getString(R.string.agents_time_now)
-        elapsed.toMinutes() < 60 -> count(R.plurals.agents_time_minutes, elapsed.toMinutes())
-        elapsed.toHours() < 24 -> count(R.plurals.agents_time_hours, elapsed.toHours())
-        else -> count(R.plurals.agents_time_days, elapsed.toDays())
+        elapsed.seconds < 60 -> {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.agentTime(time, now, TimeUnit.SECONDS, 0)
+            res.getString(R.string.agents_time_now)
+        }
+        elapsed.toMinutes() < 60 -> {
+            val minutes = elapsed.toMinutes()
+            if (ProjectionAdapters.enabled) ProjectionAdapters.agentTime(time, now, TimeUnit.MINUTES, minutes)
+            count(R.plurals.agents_time_minutes, minutes)
+        }
+        elapsed.toHours() < 24 -> {
+            val hours = elapsed.toHours()
+            if (ProjectionAdapters.enabled) ProjectionAdapters.agentTime(time, now, TimeUnit.HOURS, hours)
+            count(R.plurals.agents_time_hours, hours)
+        }
+        else -> {
+            val days = elapsed.toDays()
+            if (ProjectionAdapters.enabled) ProjectionAdapters.agentTime(time, now, TimeUnit.DAYS, days)
+            count(R.plurals.agents_time_days, days)
+        }
     }
 }

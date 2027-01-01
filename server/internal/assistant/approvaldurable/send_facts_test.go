@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,9 +24,9 @@ type sendFactMemStore struct {
 	*platformtest.MemStore
 	mu             sync.Mutex
 	seq            int64
-	rows           []db.SentAsUser
+	rows           []connectorwire.SentAsUser
 	claims         map[string]string
-	aliases        []db.OutboundTargetAlias
+	aliases        []sentstore.OutboundTargetAlias
 	queryFactCalls int
 	forceStallOnce bool
 }
@@ -68,7 +69,7 @@ func (s *sendFactMemStore) SettleSendingToUnknown(_ context.Context, id string) 
 	return false, nil
 }
 
-func (s *sendFactMemStore) SentAsUserByID(_ context.Context, id int64) (db.SentAsUser, bool, error) {
+func (s *sendFactMemStore) SentAsUserByID(_ context.Context, id int64) (connectorwire.SentAsUser, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range s.rows {
@@ -76,10 +77,10 @@ func (s *sendFactMemStore) SentAsUserByID(_ context.Context, id int64) (db.SentA
 			return r, true, nil
 		}
 	}
-	return db.SentAsUser{}, false, nil
+	return connectorwire.SentAsUser{}, false, nil
 }
 
-func (s *sendFactMemStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *sendFactMemStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seq++
@@ -94,7 +95,7 @@ func (s *sendFactMemStore) RecordSentAsUser(_ context.Context, row db.SentAsUser
 	return row.ID, nil
 }
 
-func (s *sendFactMemStore) RecordSentAsUserIntent(_ context.Context, row db.SentAsUser) (int64, bool, error) {
+func (s *sendFactMemStore) RecordSentAsUserIntent(_ context.Context, row connectorwire.SentAsUser) (int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ev := row.OutboundEventID.Normalize(); ev != "" {
@@ -149,7 +150,7 @@ func (s *sendFactMemStore) SetSentAsUserSettlementSeq(_ context.Context, id int6
 			s.rows[i].Action = action
 		}
 		if len(targetMerge) > 0 {
-			s.rows[i].Target = db.MergeSentAsUserTargetAddOnly(s.rows[i].Target, targetMerge)
+			s.rows[i].Target = sentstore.MergeSentAsUserTargetAddOnly(s.rows[i].Target, targetMerge)
 		}
 		return s.rows[i].SettledSeq, true, nil
 	}
@@ -167,14 +168,14 @@ func (s *sendFactMemStore) ReconcilePendingSentAsUser(ctx context.Context, id in
 	return seq, true, nil
 }
 
-func (s *sendFactMemStore) PendingSentAsUsers(ctx context.Context, limit int) ([]db.SentAsUser, error) {
+func (s *sendFactMemStore) PendingSentAsUsers(ctx context.Context, limit int) ([]connectorwire.SentAsUser, error) {
 	return s.PendingSentAsUsersAfter(ctx, 0, limit)
 }
 
-func (s *sendFactMemStore) PendingSentAsUsersAfter(_ context.Context, afterID int64, limit int) ([]db.SentAsUser, error) {
+func (s *sendFactMemStore) PendingSentAsUsersAfter(_ context.Context, afterID int64, limit int) ([]connectorwire.SentAsUser, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range s.rows {
 		if r.ID > afterID && parseRowOutcome(r.LetThrough) == "pending" {
 			out = append(out, r)
@@ -205,18 +206,18 @@ func (s *sendFactMemStore) CurrentSentAsUserSeq(_ context.Context) (int64, error
 	return maxSeq, nil
 }
 
-// QuerySendFacts mirrors db/sent_as_user.go's exact strict SQL filter semantics.
-func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery) ([]db.SentAsUser, error) {
+// QuerySendFacts mirrors connector/sentstore/sent_as_user.go's exact strict SQL filter semantics.
+func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q sentstore.SendFactQuery) ([]connectorwire.SentAsUser, error) {
 	for _, f := range q.Targets {
 		if strings.TrimSpace(f.Connector) == "" || strings.TrimSpace(f.Target) == "" {
-			return nil, db.ErrInvalidTargetAlias
+			return nil, sentstore.ErrInvalidTargetAlias
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.queryFactCalls++
 	acct := strings.TrimSpace(q.AccountScope)
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range s.rows {
 		fact := SendFactFromRow(r)
 		if q.DeliveredOnly && !fact.Delivered() {
@@ -286,7 +287,7 @@ func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery)
 		}
 		out = append(out, r)
 	}
-	slices.SortFunc(out, func(a, b db.SentAsUser) int {
+	slices.SortFunc(out, func(a, b connectorwire.SentAsUser) int {
 		if c := cmp.Compare(SendFactFromRow(a).SettledSeq(), SendFactFromRow(b).SettledSeq()); c != 0 {
 			return c
 		}
@@ -309,7 +310,7 @@ func (s *sendFactMemStore) QuerySendFacts(_ context.Context, q db.SendFactQuery)
 	return out, nil
 }
 
-func (s *sendFactMemStore) SentAsUserWatermark(ctx context.Context, q db.SendFactQuery) (int64, error) {
+func (s *sendFactMemStore) SentAsUserWatermark(ctx context.Context, q sentstore.SendFactQuery) (int64, error) {
 	q.DeliveredOnly = true
 	q.IncludePending = false
 	rows, err := s.QuerySendFacts(ctx, q)
@@ -325,8 +326,8 @@ func (s *sendFactMemStore) SentAsUserWatermark(ctx context.Context, q db.SendFac
 	return maxSeq, nil
 }
 
-func (s *sendFactMemStore) UpsertOutboundTargetAlias(_ context.Context, edge db.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error) {
-	canon, err := db.CanonicalizeOutboundTargetAlias(edge)
+func (s *sendFactMemStore) UpsertOutboundTargetAlias(_ context.Context, edge sentstore.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error) {
+	canon, err := sentstore.CanonicalizeOutboundTargetAlias(edge)
 	if err != nil {
 		return "", false, err
 	}
@@ -365,14 +366,14 @@ func (s *sendFactMemStore) UpsertOutboundTargetAlias(_ context.Context, edge db.
 	return canon.Status, conflicted, nil
 }
 
-func (s *sendFactMemStore) ExpandOutboundTargetAliases(_ context.Context, accountScope string, kind connectorwire.TargetKind, connector, target, thread string) ([]db.OutboundTargetAliasEndpoint, error) {
+func (s *sendFactMemStore) ExpandOutboundTargetAliases(_ context.Context, accountScope string, kind connectorwire.TargetKind, connector, target, thread string) ([]sentstore.OutboundTargetAliasEndpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if strings.TrimSpace(accountScope) == "" || !kind.Valid() || strings.TrimSpace(connector) == "" || strings.TrimSpace(target) == "" {
-		return nil, db.ErrInvalidTargetAlias
+		return nil, sentstore.ErrInvalidTargetAlias
 	}
-	endpoint := db.OutboundTargetAliasEndpoint{Connector: connector, Target: target, Thread: thread}
-	var out []db.OutboundTargetAliasEndpoint
+	endpoint := sentstore.OutboundTargetAliasEndpoint{Connector: connector, Target: target, Thread: thread}
+	var out []sentstore.OutboundTargetAliasEndpoint
 	for _, e := range s.aliases {
 		if e.AccountScope != accountScope || e.Kind != kind || e.Status != connectorwire.AliasStatusActive {
 			continue
@@ -386,14 +387,14 @@ func (s *sendFactMemStore) ExpandOutboundTargetAliases(_ context.Context, accoun
 	return out, nil
 }
 
-func (s *sendFactMemStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, kind connectorwire.TargetKind, connector, target, thread string) ([]db.OutboundTargetAlias, error) {
+func (s *sendFactMemStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, kind connectorwire.TargetKind, connector, target, thread string) ([]sentstore.OutboundTargetAlias, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !kind.Valid() || strings.TrimSpace(connector) == "" || strings.TrimSpace(target) == "" {
-		return nil, db.ErrInvalidTargetAlias
+		return nil, sentstore.ErrInvalidTargetAlias
 	}
-	endpoint := db.OutboundTargetAliasEndpoint{Connector: connector, Target: target, Thread: thread}
-	var out []db.OutboundTargetAlias
+	endpoint := sentstore.OutboundTargetAliasEndpoint{Connector: connector, Target: target, Thread: thread}
+	var out []sentstore.OutboundTargetAlias
 	distinct := map[string]bool{}
 	for _, e := range s.aliases {
 		if e.AccountScope == "" || e.AccountScope == "default" || e.Kind != kind || e.Status != connectorwire.AliasStatusActive {
@@ -596,7 +597,7 @@ func TestReconcileInterruptedSendsRecoveryStaleSameBootAndIdempotency(t *testing
 	comp.SetBootEpoch("boot-current")
 
 	// Row 1: prior-boot dangling pending row with 'sending' claim -> MUST transition to outcome_unknown + claim unknown.
-	id1, _ := st.RecordSentAsUser(context.Background(), db.SentAsUser{
+	id1, _ := st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"c1","account_scope":"acct_1","target_kind":"group"}`),
@@ -606,7 +607,7 @@ func TestReconcileInterruptedSendsRecoveryStaleSameBootAndIdempotency(t *testing
 	st.claims["inbox:s1"] = db.SendStateSending
 
 	// Row 2: prior-boot pending row whose claim already settled delivered -> row settles outcome_unknown, claim stays delivered.
-	id2, _ := st.RecordSentAsUser(context.Background(), db.SentAsUser{
+	id2, _ := st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"c1","account_scope":"acct_1","target_kind":"group"}`),
@@ -616,7 +617,7 @@ func TestReconcileInterruptedSendsRecoveryStaleSameBootAndIdempotency(t *testing
 	st.claims["inbox:s2"] = db.SendStateDelivered
 
 	// Row 3: live in-flight row (even with foreign epoch) -> MUST be skipped!
-	id3, _ := st.RecordSentAsUser(context.Background(), db.SentAsUser{
+	id3, _ := st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{
 		Connector:       "conn_a",
 		Action:          "message_send",
 		Target:          json.RawMessage(`{"chat":"c1"}`),
@@ -628,7 +629,7 @@ func TestReconcileInterruptedSendsRecoveryStaleSameBootAndIdempotency(t *testing
 	defer releaseLive()
 
 	// Row 4: fresh current-boot pending row -> MUST be skipped!
-	id4, _ := st.RecordSentAsUser(context.Background(), db.SentAsUser{
+	id4, _ := st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{
 		At:              time.Now(),
 		Connector:       "conn_a",
 		Action:          "message_send",
@@ -639,7 +640,7 @@ func TestReconcileInterruptedSendsRecoveryStaleSameBootAndIdempotency(t *testing
 	st.claims["inbox:s4"] = db.SendStateSending
 
 	// Row 5: stale (>5m old) same-boot non-in-flight pending row -> MUST be recovered!
-	id5, _ := st.RecordSentAsUser(context.Background(), db.SentAsUser{
+	id5, _ := st.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{
 		At:              time.Now().Add(-10 * time.Minute),
 		Connector:       "conn_a",
 		Action:          "message_send",
@@ -747,14 +748,14 @@ func TestTargetAliasesQuerySendFactsAndWatermarkSeam(t *testing.T) {
 	}
 
 	// Insert delivered send via conn_a (acct_1) and via single-account peer conn_b (account_scope="default", thread-level).
-	idChat, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	idChat, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "conn_a",
 		Text:            "Chat-level send",
 		Target:          json.RawMessage(`{"chat":"feed_1","account_scope":"acct_1","target_kind":"group"}`),
 		LetThrough:      json.RawMessage(`{"outcome":"sent"}`),
 		OutboundEventID: "obe_00000000000000000000000000000201",
 	})
-	idThread, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	idThread, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "conn_b",
 		Text:            "Thread-level send on default single-account peer",
 		Target:          json.RawMessage(`{"chat":"canon_1","thread_id":"thr_9","account_scope":"default","target_kind":"group"}`),
@@ -762,7 +763,7 @@ func TestTargetAliasesQuerySendFactsAndWatermarkSeam(t *testing.T) {
 		OutboundEventID: "obe_00000000000000000000000000000202",
 	})
 	// Non-delivered outcome_unknown send on conn_b must NOT advance delivered watermark.
-	_, _ = st.RecordSentAsUser(ctx, db.SentAsUser{
+	_, _ = st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "conn_b",
 		Text:            "Uncertain send",
 		Target:          json.RawMessage(`{"chat":"canon_1","account_scope":"acct_1","target_kind":"group"}`),
@@ -776,7 +777,7 @@ func TestTargetAliasesQuerySendFactsAndWatermarkSeam(t *testing.T) {
 		t.Fatalf("QuerySendFacts(kA) = %d facts (%+v), err=%v", len(facts), facts, err)
 	}
 	// Thread-scoped TargetWatermark on kBThread (primary conn_b with acct_1 vs default peer) with acct_1 row:
-	idThreadAcct1, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	idThreadAcct1, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "conn_b",
 		Text:            "Thread-level send acct_1",
 		Target:          json.RawMessage(`{"chat":"canon_1","thread_id":"thr_9","account_scope":"acct_1","target_kind":"group"}`),

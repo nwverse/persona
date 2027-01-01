@@ -297,6 +297,7 @@ func (s *Service) turnResumeComponent() *turnresume.Component {
 		turnresume.WithConversationDisabled(s.healthWriteDisabled),
 		turnresume.WithFinishRestart(missingreply.RestartNotice(s, s.broadcastFeedItem)),
 		turnresume.WithReplyAttempted(missingreply.ReplyAttempted(s)),
+		turnresume.WithQueuedFor(s.relays.QueueCount),
 	)
 }
 
