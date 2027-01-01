@@ -300,7 +300,7 @@ func (n *Node) conversationEditBlocked(id string, p *nodeassistant.Process) bool
 		return true
 	}
 	n.mu.Lock()
-	blocked := n.hookFlights.active(id) || n.recoveries().Of(id) != nil
+	blocked := n.hookFlights.active(id) || n.processes.Recoveries().Of(id) != nil
 	n.mu.Unlock()
 	if blocked || p == nil {
 		return blocked

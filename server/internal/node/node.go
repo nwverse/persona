@@ -203,7 +203,6 @@ type Node struct {
 	// controlWait, startupWait: when set, how long a Claude Code process has for a control request and for its start before
 	// the first one (tests; agentexec.ProcessStart).
 	controlWait, startupWait time.Duration
-	startTries               nodeassistant.StartTries // zero: the usual one
 	// shellSettled: the fixture's shell is already ready (tests whose herdr call traces have no settle reads).
 	// A real node always watches the new tab's shell (shellsettle.go).
 	shellSettled bool
@@ -256,8 +255,6 @@ type Node struct {
 	repoAdapters *localext.RepoAdapters
 	// deliveryVerifiers holds optional fixed gate-status commands read from the node-local trusted config.
 	deliveryVerifiers *localext.DeliveryVerifiers
-	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
-	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
 	startOps sessionexec.StartOps
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
@@ -316,7 +313,6 @@ type Node struct {
 	// assistantState is the single handle for assistant-Chat fields that no root
 	// white-box test pins by a bare Node selector; see assistantState.
 	assistantState assistantState
-	exitErrors     map[string]assistantExitError // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	// session id -> last manager-attested categories (categories_env.go)
 
 	searchBook          transcriptindex.SearchBook[*searchSlot] // one sessions.search scan per node at a time
@@ -445,20 +441,12 @@ type Node struct {
 	cursor cursor.Local
 	// cursorStarts: how the manager wants new Cursor sessions started (node.configure cursor_acp, cursor_default_permission_mode)
 	cursorStarts cursor.StartSettings
-
-	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
-	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
-	usageRetried nodeassistant.UsageRetries
-
 	// Antigravity automatic compaction. Policy, account reservations, and per-session
 	// tracking each own their synchronization; pendingIxSessions stores immutable snapshots.
 	agyIdlePolicy     compactbeforeinput.AgyIdlePolicy
 	agyQuota          compactbeforeinput.AgyQuotaGate
 	agyIdle           agy.IdleCompactor[*runtimeowner.Conn]
 	pendingIxSessions atomic.Pointer[map[string]bool]
-	// carriedFailures came with the conversations taken over, resumed once this connection's session state is loaded.
-	carriedFailures []nodeassistant.Carried
-
 	// The active manager session uses the registry belonging to its process's runtime services.
 	runtimes       *runtimeowner.Directory
 	runtimeHost    *RuntimeHost
@@ -466,9 +454,7 @@ type Node struct {
 	// resident is the process-long L1 kernel shared by every Node generation (nil on standalone/test Nodes).
 	resident *resident.Resident
 	mgrEpoch resident.ConnEpoch
-	// handsOn is what a resident node's connections hand on to each other; nil when this one is the node's only connection.
-	handsOn *nodeassistant.Resident
-	reviews *sessionexec.LoadedConnection[reviewSeat] // residentShare.reviews, nil like handsOn
+	reviews  *sessionexec.LoadedConnection[reviewSeat] // residentShare.reviews, nil for a standalone connection
 	// Resuming (attach_resume.go): a resident node keeps a connection whose transport ended resumeWindow for the
 	// manager to take back; onPeer is told the connection's peer once it is made.
 	resumeWindow time.Duration
@@ -567,8 +553,6 @@ type assistantState struct {
 	skillImports        assistantskills.Importer             // native skill-directory importer
 	settledCompactions  nodeassistant.SettledCompactions     // Compaction=Done rows for conversations with no live process or transcript (#24951)
 	assistantCategories map[string]agentexec.CategoriesState // session id -> last manager-attested categories
-	recoveries          *nodeassistant.Recoveries            // shared by generations/keeper
-	recoveryClosed      bool                                 // the ending Node halted recovery attempts
 	assistantSkillsMu   sync.Mutex                           // native skill dirs/instructions across concurrent prepares
 	resumeSignIn        resumeSignInCache                    // launcher sign-in per profile for resume
 	ctxOpenTodoIndex    map[string]string                    // last raw Todo index across compaction (baseline only)
@@ -777,7 +761,6 @@ func New(version string, args ...any) (*Node, error) {
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
 	n.syncHerdrHostBlocked()
 	n.resetSignals()
-	n.assistantState.recoveries = nodeassistant.NewRecoveries()
 	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
 		diskindex.ConfigureRoot(cacheDir, diskindex.DefaultMaxBytes)
@@ -842,7 +825,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer cancel()
 	n.serveCtx = hooks.WithNodeLife(ctx, ctx)
 	defer func() { n.readonlyReports.Get().RevokeAllOwned() }() // standalone ends grants; resident shares them through carry
-	if n.handsOn != nil {
+	if n.processes.Resident() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
 	defer n.withdraws.looks.Open(ctx)() // nothing of this connection reads transcripts once it has ended
@@ -892,7 +875,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.archiveStreams.CloseAll()
 	defer n.fullViews().CloseAll() // none of the web's full herdr clients outlives this hub connection
 	defer func() {
-		if n.handsOn == nil {
+		if n.processes.Resident() == nil {
 			n.existingSourceProxy().Close()
 		}
 	}() // release standalone Node attribution proxy after warm agy pool stops
@@ -942,7 +925,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.codexPool.Connect(n.peer, n.state, n.execution())
 	go n.codexPool.Run(ctx, n.readyCh(), configWait, n.notifySessions)
 	var adopted []*nodeassistant.Process
-	if n.handsOn != nil { // before the state loads: a conversation taken over has lost no background task
+	if n.processes.Resident() != nil { // before the state loads: a conversation taken over has lost no background task
 		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
 		adopted = n.takeOverAssistants()
 	}
@@ -967,7 +950,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.warmTranscripts(ctx)
 	reaped := make(chan struct{})
 	go func() { defer close(reaped); n.reapAssistants(ctx) }()
-	if n.handsOn == nil {
+	if n.processes.Resident() == nil {
 		// The end of this connection is the end of its conversations (stopAtConnectionEnd): returned only once they
 		// have exited, since the process exits right after (`node --stdio`) and they would go on without it (#4259).
 		defer func() {
@@ -3381,7 +3364,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 
 // capabilities is what this node announces: hand-offs of secrets only from a resident node (secrets.Announced).
 func (n *Node) capabilities() []string {
-	capabilities := secrets.Announced(nodeproto.Announced, n.handsOn != nil)
+	capabilities := secrets.Announced(nodeproto.Announced, n.processes.Resident() != nil)
 	if n.external != nil {
 		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)
 	}

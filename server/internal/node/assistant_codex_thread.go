@@ -313,7 +313,11 @@ type assistantCodexSend struct{ n *Node }
 
 var _ nodeassistant.CodexEffects = assistantCodexSend{}
 
-func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) { e.n.clearAssistantExitError(p.ID()) }
+func (e assistantCodexSend) TurnBegins(p *nodeassistant.Process) {
+	e.n.mu.Lock()
+	e.n.processes.ClearExitErrorByProcess(p)
+	e.n.mu.Unlock()
+}
 
 func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, images []proto.Image) (string, []string, error) {
 	n := ownerOf(p, e.n)
