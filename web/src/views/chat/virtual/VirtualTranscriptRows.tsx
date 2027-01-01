@@ -379,12 +379,15 @@ export function VirtualTranscriptRows({
   const applyRowHeights = useCallback((updates: readonly RowHeightUpdate[]) => {
     if (!updates.length) return;
     const current = virtualizerRef.current;
-    // One fresh view of the virtualizer's slots for the whole batch, before any resize moves them.
-    if (current && updates.some((update) => !lastHeightRef.current.has(update.el))) current.getTotalSize();
+    // One fresh view of the virtualizer's slots for the whole batch, before any resize moves them. A row whose
+    // measurement key changed (width bucket, session scope, fold state) also starts from its newly reserved slot.
+    const needsSlot = (update: RowHeightUpdate) => !lastHeightRef.current.has(update.el) || measuredKeyRef.current.get(update.el) !== update.key;
+    if (current && updates.some(needsSlot)) current.getTotalSize();
     for (const { index, el, height, key, report } of updates) {
       const row = rowsRef.current[index];
       const slot = slotOf(height);
       const previousSlot = lastHeightRef.current.get(el);
+      const previousKey = measuredKeyRef.current.get(el);
       lastHeightRef.current.set(el, slot);
       measuredKeyRef.current.set(el, key);
       if (row) {
@@ -395,8 +398,9 @@ export function VirtualTranscriptRows({
         if (height > 0 && estimatesRef.current.get(row.key) === 0) estimatesRef.current.set(row.key, height); // it draws something after all
       }
       let was: number | undefined;
-      if (previousSlot === undefined) {
-        // First measurement after a mount: compare with the slot size the virtualizer reserved for this row.
+      if (previousSlot === undefined || previousKey !== key) {
+        // First measurement after a mount or a key change: compare with the slot size the virtualizer reserved
+        // for this row under the current key.
         was = current?.measurementsCache[index]?.size;
         if (was !== undefined && Math.abs(was - slot) < 0.5) was = undefined;
       } else if (Math.abs(previousSlot - slot) >= 0.5) {

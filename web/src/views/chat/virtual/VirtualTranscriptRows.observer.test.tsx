@@ -206,4 +206,38 @@ describe("transcript row ResizeObserver subscriptions", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)); });
     expect(commits).toBe(afterScroll);
   });
+
+  it("takes the first-measurement path when a row's measurement key changes", async () => {
+    let rowHeight = 150;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return DOMRect.fromRect({ width: 800, height: this.dataset.virtualKey ? rowHeight : 0 });
+    });
+    const changes: { index: number; was: number; now: number }[] = [];
+    const list = rows();
+    const render = async (widthBucket: number) => {
+      await act(async () => root.render(
+        <VirtualTranscriptRows
+          measurements={{ sessionKey: "mac/s1", widthBucket }}
+          rows={list}
+          scroller={scroller}
+          onRowSizeChange={(change) => changes.push(change)}
+        />,
+      ));
+      await settle();
+    };
+
+    // The first measurement caches the row height under the first key (estimate 120, measured 150).
+    await render(20);
+    expect(changes.some((change) => change.was === 120 && change.now === 150)).toBe(true);
+
+    // A width bucket change gives the row a new measurement key and a new estimate slot. Its first measurement
+    // under the new key must report the slot-to-actual delta (120 -> 200), not the old key's height (150 -> 200).
+    changes.length = 0;
+    rowHeight = 200;
+    await render(21);
+    const reported = changes.find((change) => change.now === 200);
+    expect(reported).toBeTruthy();
+    expect(reported!.was).toBe(120);
+    expect(changes.some((change) => change.was === 150)).toBe(false);
+  });
 });
