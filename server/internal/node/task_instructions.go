@@ -2,9 +2,9 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"path/filepath"
-	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -52,7 +52,7 @@ func codexTaskArgs(argv []string, instructions string) []string {
 	if instructions == "" {
 		return argv
 	}
-	return codexstart.InsertBeforeDashDash(argv, []string{"-c", codexTaskConfig(instructions)})
+	return codexstart.InsertBeforeDashDash(argv, []string{"-c", codexterminal.TaskConfig(instructions)})
 }
 
 func codexKeptTaskInstructions(st record.View) string {
@@ -68,11 +68,5 @@ func codexTaskFlags(text string, q func(string) string) string {
 	if text == "" {
 		return ""
 	}
-	return " -c " + q(codexTaskConfig(text))
-}
-
-// Herdr refuses an apostrophe even inside quoted argv; TOML's Unicode escape preserves it.
-func codexTaskConfig(text string) string {
-	value, _ := json.Marshal(text)
-	return "developer_instructions=" + strings.ReplaceAll(string(value), "'", `\u0027`)
+	return " -c " + q(codexterminal.TaskConfig(text))
 }

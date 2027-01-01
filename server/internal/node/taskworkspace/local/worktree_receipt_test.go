@@ -15,7 +15,7 @@ func TestAgentWorktreeReceiptRejectsUnownedCheckout(t *testing.T) {
 	home, repo := workspaceTemp(t), workspaceRemote(t, "main")
 	in := WorktreeCreateParams{Cwd: repo, Branch: "role-task-2", Path: filepath.Join(home, "checkout"), ForAgent: true, WorkspaceKey: "stage"}
 	call := func(req WorktreeCreateParams, create func() (proto.WorktreeCreateResult, error)) (proto.WorktreeCreateResult, error) {
-		n := New(&State{}, home, home, nil, false, testHost{})
+		n := newTestService(&State{}, home, home, nil, false, testHost{})
 		return n.CreateWorktreeOnce(ctx, req, false, create)
 	}
 	unexpected := func() (proto.WorktreeCreateResult, error) {
@@ -89,7 +89,7 @@ func TestAgentWorktreeReceiptGuardsReservedDestination(t *testing.T) {
 	ctx := t.Context()
 	home, repo := workspaceTemp(t), workspaceRemote(t, "main")
 	in := WorktreeCreateParams{Cwd: repo, Branch: "role-task", Path: filepath.Join(home, "checkout"), ForAgent: true, WorkspaceKey: "stage"}
-	n := New(&State{}, home, home, nil, false, testHost{})
+	n := newTestService(&State{}, home, home, nil, false, testHost{})
 	stop := errors.New("interrupted before worktree add")
 	_, err := n.CreateWorktreeOnce(ctx, in, true, func() (proto.WorktreeCreateResult, error) {
 		return proto.WorktreeCreateResult{}, stop

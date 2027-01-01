@@ -469,7 +469,7 @@ func (c *Component) hydrateExecDeclTarget(
 	needLive := effHost != "" || companionHost(host) || wantModel != "" || wantRO || hasPreset || len(c.StoredLaunchers(ctx)) > 0 || missingAlias ||
 		slices.ContainsFunc(aliases, func(a string) bool { a = strings.TrimSpace(a); return a != "" && a != "claude" })
 	if exists && needLive {
-		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, unhidden...)), c.host.AgentStartListTimeout())
+		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, unhidden...)), c.agentStartListTimeout())
 		res, err := c.machineLauncherListing(lctx, machine, effHost)
 		if err == nil {
 			nodeLaunchers = res.Launchers

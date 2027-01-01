@@ -101,7 +101,7 @@ func newNoticeTurn(t *testing.T, words string, vouched bool, tasks ...Task) (*Co
 	}
 	h := &noticeTurnHost{ownerTurnHost: turn, pause: pause}
 	c.host = h
-	c.userOpenedFn = h.UserOpened
+	wireOwnerTurnHost(c, h.ownerTurnHost)
 	return c, h
 }
 

@@ -5,7 +5,7 @@ package local
 // tables that lived in internal/node/fileedit_test.go and the Windows
 // validation block of machine_files_write_test.go; the orchestration cases that
 // need the Node guard kernel stay in the node root as integration tests and
-// exercise this engine through the BrowserHost adapter.
+// exercise this engine through the BrowserGuard and BrowserShortcuts ports.
 
 import (
 	"os"

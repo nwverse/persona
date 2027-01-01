@@ -41,6 +41,9 @@ import { bindModelNamesCore, clearModelNamesCore } from '../core/ModelNamesProje
 import { bindPermissionTitleCore, clearPermissionTitleCore } from '../core/PermissionTitleProjection';
 import { bindTokenFormatCore, clearTokenFormatCore } from '../core/TokenFormatProjection';
 import { bindToolNamesCore, clearToolNamesCore } from '../core/ToolNamesProjection';
+import { bindNavigationCore, clearNavigationCore } from '../core/NavigationProjection';
+import { bindUsageWindowsCore, clearUsageWindowsCore } from '../core/UsageWindowsProjection';
+import { bindFileKindsCore, clearFileKindsCore } from '../core/FileKindsProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -125,6 +128,33 @@ function projectToolNames(input: string): string {
   }
 }
 
+@Concurrent
+function projectNavigation(input: string): string {
+  try {
+    return native.coreProjectNavigation(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectUsageWindows(input: string): string {
+  try {
+    return native.coreProjectUsageWindows(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectFileKinds(input: string): string {
+  try {
+    return native.coreProjectFileKinds(input);
+  } catch (_) {
+    return '';
+  }
+}
+
 function optionalWorker(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
   try {
     return available() ? project : undefined;
@@ -181,6 +211,9 @@ function ensureProjectionTargetsAttached(): void {
     bindPermissionTitleCore(projectionWorker(hooks.coreProjectPermissionTitle));
     bindTokenFormatCore(projectionWorker(hooks.coreProjectTokenCount));
     bindToolNamesCore(projectionWorker(hooks.coreProjectToolNames));
+    bindNavigationCore(projectionWorker(hooks.coreProjectNavigation));
+    bindUsageWindowsCore(projectionWorker(hooks.coreProjectUsageWindows));
+    bindFileKindsCore(projectionWorker(hooks.coreProjectFileKinds));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -196,6 +229,9 @@ function ensureProjectionTargetsAttached(): void {
     clearPermissionTitleCore();
     clearTokenFormatCore();
     clearToolNamesCore();
+    clearNavigationCore();
+    clearUsageWindowsCore();
+    clearFileKindsCore();
   });
 }
 
@@ -225,14 +261,35 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectToolNames = optionalWorker(() => typeof native.coreProjectToolNames === 'function', projectToolNames);
   hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
   hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
-  hooks.coreProjectFileKinds = displayReplay(() => typeof native.coreProjectFileKinds === 'function',
-    (input: string): string => native.coreProjectFileKinds(input));
+  hooks.coreProjectInjected = displayReplay(() => typeof native.coreProjectInjected === 'function',
+    (input: string): string => native.coreProjectInjected(input));
+  hooks.coreProjectStarPrompt = displayReplay(() => typeof native.coreProjectStarPrompt === 'function',
+    (input: string): string => native.coreProjectStarPrompt(input));
+  hooks.coreProjectFileKinds = optionalWorker(() => typeof native.coreProjectFileKinds === 'function', projectFileKinds);
   hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
     (input: string): string => native.coreProjectCountsViews(input));
   hooks.coreProjectReplyLanguage = displayReplay(() => typeof native.coreProjectReplyLanguage === 'function',
     (input: string): string => native.coreProjectReplyLanguage(input));
   hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
     (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
+  hooks.coreProjectNavigation = optionalWorker(() => typeof native.coreProjectNavigation === 'function', projectNavigation);
+  hooks.coreProjectUsageWindows = optionalWorker(() => typeof native.coreProjectUsageWindows === 'function', projectUsageWindows);
+  hooks.coreProjectAgentNames = displayReplay(() => typeof native.coreProjectAgentNames === 'function',
+    (input: string): string => native.coreProjectAgentNames(input));
+  hooks.coreProjectForward = displayReplay(() => typeof native.coreProjectForward === 'function',
+    (input: string): string => native.coreProjectForward(input));
+  hooks.coreProjectTimeRule = displayReplay(() => typeof native.coreProjectTimeRule === 'function',
+    (input: string): string => native.coreProjectTimeRule(input));
+  hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
+    (input: string): string => native.coreProjectInputClip(input));
+  hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
+    (input: string): string => native.coreProjectTodoCounts(input));
+  hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
+    (input: string): string => native.coreProjectPrefScope(input));
+  hooks.coreProjectFileTypesExt = displayReplay(() => typeof native.coreProjectFileTypesExt === 'function',
+    (input: string): string => native.coreProjectFileTypesExt(input));
+  hooks.coreProjectFileTypes = displayReplay(() => typeof native.coreProjectFileTypes === 'function',
+    (head: Uint8Array): string => native.coreProjectFileTypes(head));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -426,6 +483,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectCardActions) names.push('coreProjectCardActions');
   if (hooks.coreProjectLinkRouting) names.push('coreProjectLinkRouting');
   if (hooks.coreProjectPermissionTitle) names.push('coreProjectPermissionTitle');
+  if (hooks.coreProjectInjected) names.push('coreProjectInjected');
+  if (hooks.coreProjectStarPrompt) names.push('coreProjectStarPrompt');
   if (hooks.coreProjectModelNames) names.push('coreProjectModelNames');
   if (hooks.coreProjectFileKinds) names.push('coreProjectFileKinds');
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
@@ -433,6 +492,16 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
   if (hooks.coreProjectReplyLanguage) names.push('coreProjectReplyLanguage');
   if (hooks.coreProjectLookColors) names.push('coreProjectLookColors');
+  if (hooks.coreProjectNavigation) names.push('coreProjectNavigation');
+  if (hooks.coreProjectUsageWindows) names.push('coreProjectUsageWindows');
+  if (hooks.coreProjectAgentNames) names.push('coreProjectAgentNames');
+  if (hooks.coreProjectForward) names.push('coreProjectForward');
+  if (hooks.coreProjectTimeRule) names.push('coreProjectTimeRule');
+  if (hooks.coreProjectInputClip) names.push('coreProjectInputClip');
+  if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
+  if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
+  if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');
+  if (hooks.coreProjectFileTypes) names.push('coreProjectFileTypes');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

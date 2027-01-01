@@ -3,6 +3,8 @@ package node
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
@@ -24,7 +26,7 @@ import (
 
 // namesCodexThread: a row of session id names Codex thread t as its conversation.
 func namesCodexThread(id, t string) bool {
-	return rolloutUUID(t) && runtimeowner.ValidID(id)
+	return codexrewrite.IsUUID(t) && runtimeowner.ValidID(id)
 }
 
 // codexClaim is the runtime session a Codex thread is listed as, and whether that session runs (is not offline).

@@ -99,7 +99,7 @@ func TestSharedCodexQuestionCancelIsOneEmptyReplyWithoutInterrupt(t *testing.T) 
 
 func TestTerminalQuestionCancelNeverSendsEscape(t *testing.T) {
 	n, _ := testNode(t)
-	if err := n.codexAnswer(context.Background(), "session", "question", proto.Resolution{Cancel: true}); err == nil {
+	if err := n.answerInteraction(context.Background(), "session", "question", time.Time{}, proto.Resolution{Cancel: true}, false, false); err == nil {
 		t.Fatal("unsupported cancellation accepted")
 	}
 }

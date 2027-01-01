@@ -3,7 +3,6 @@ package node
 import (
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -574,16 +576,16 @@ func TestCodexListPassSharesInitialDirectoryStamps(t *testing.T) {
 		}
 		return os.Stat(path)
 	}
-	first := newMissLookIn(home, pass.rolloutFacts(), false)
-	if stamp := dirStampsIn([]string{dir}, pass.files())[0]; stamp != first.stamp[len(first.stamp)-1] || calls != 1 {
-		t.Fatalf("initial stamp = %d with %d stats, want %d with one", stamp, calls, first.stamp[len(first.stamp)-1])
+	first := codexhistory.NewMissLookIn(home, pass.rolloutFacts().reads(), false)
+	if stamp := codexhistory.DirectoryStamps([]string{dir}, pass.files().stat)[0]; stamp != first.Stamp[len(first.Stamp)-1] || calls != 1 {
+		t.Fatalf("initial stamp = %d with %d stats, want %d with one", stamp, calls, first.Stamp[len(first.Stamp)-1])
 	}
 	at := time.Now().Add(-time.Hour)
 	if err := os.Chtimes(dir, at, at); err != nil {
 		t.Fatal(err)
 	}
-	refreshed := newMissLookIn(home, pass.rolloutFacts(), true)
-	if stamp := refreshed.stamp[len(refreshed.stamp)-1]; stamp == first.stamp[len(first.stamp)-1] {
+	refreshed := codexhistory.NewMissLookIn(home, pass.rolloutFacts().reads(), true)
+	if stamp := refreshed.Stamp[len(refreshed.Stamp)-1]; stamp == first.Stamp[len(first.Stamp)-1] {
 		t.Fatalf("renewed look reused the initial stamp %d", stamp)
 	}
 }

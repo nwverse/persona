@@ -289,7 +289,7 @@ func TestReadBotsPreservesMetaOnBotChatsError(t *testing.T) {
 	o.Fake.Handle("bots.items.list", func(map[string]any) any {
 		return map[string]any{"botId": orcaisotest.BotID, "botName": "mybot", "items": []any{}}
 	})
-	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, startLocal{}, t.Logf)
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, startDeps(), t.Logf)
 	b.readBots(t.Context(), nil, nil, nil)
 	if name, ok := b.bots.botMeta().botNameFor("orca_side_s1"); !ok || name != "mybot" {
 		t.Fatalf("initial botName = %q, %v", name, ok)
@@ -339,7 +339,7 @@ func TestWhichOpenChatsAreNobodys(t *testing.T) {
 		open("of second", "/work/site", orcart.Worktree{}), open("plain", "/work/site", orcart.Worktree{}), open("in its folder", "/bots/helper/notes", orcart.Worktree{}),
 		open("in its workspace", "/work/tree", orcart.Worktree{Bot: "Helper"}), open("in a home", "/work/other", orcart.Worktree{BotHome: true}), open("nowhere", "", orcart.Worktree{})}
 	local := &listLocal{}
-	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, local, t.Logf)
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, testBridgeDeps(local, local), t.Logf)
 	seen := func() (ids []string) {
 		for id, name := range chatNames(chats, nil, nil, b.bots.botMeta()) {
 			if name.nobodys {

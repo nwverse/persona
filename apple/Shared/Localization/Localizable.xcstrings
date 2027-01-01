@@ -356578,6 +356578,52 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "需要确认" } },
         "ja": { "stringUnit": { "state": "translated", "value": "確認が必要" } }
       }
+    },
+    "Read the group with /read": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read the group with /read"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "/read でグループを読む"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在群聊中使用 /read 读取群消息"
+          }
+        }
+      }
+    },
+    "In a group the bot is in, your own \"@bot /read <task>\" reads the last 40 messages (or the range you name), with their images and files, as you, then does the task. The answer comes to your private chat with the bot first, with buttons to post it under your message in the group or not. Others' messages never trigger it": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In a group the bot is in, your own \"@bot /read <task>\" reads the last 40 messages (or the range you name), with their images and files, as you, then does the task. The answer comes to your private chat with the bot first, with buttons to post it under your message in the group or not. Others' messages never trigger it"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボットがいるグループで、あなた自身が「@ボット /read タスク」と送ると、あなたとして直近 40 件（または指定した範囲）のメッセージと画像・添付ファイルを読んでからタスクを行います。回答はまずボットとの個別チャットに届き、グループのそのメッセージに返信するかをボタンで選べます。ほかの人のメッセージでは動きません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在机器人所在的群聊中，当你本人发送「@机器人 /read 任务」时，系统会先以你的身份读取最近 40 条消息（或你指定的范围）及其中包含的图片与附件，再执行任务。结果会先私聊发送给你，你可通过卡片上的按钮决定是否回复到群聊原消息下方。其他人的消息不会触发此功能"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

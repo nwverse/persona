@@ -97,7 +97,7 @@ func reclaimFixture(t *testing.T) worktreeReclaimFixture {
 	runPullGit(t, repo, "remote", "add", "origin", origin)
 	runPullGit(t, repo, "push", "-q", "origin", "main")
 	h := &worktreeReclaimTestHost{}
-	svc := New(new(State), home, filepath.Join(home, ".persona"), nil, false, h)
+	svc := newTestService(new(State), home, filepath.Join(home, ".persona"), nil, false, h)
 	h.svc = svc
 	return worktreeReclaimFixture{svc: svc, host: h, home: home, repo: repo}
 }

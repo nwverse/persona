@@ -137,7 +137,7 @@ func (c *Component) readChannelReference(ctx context.Context, reference, channel
 	if _, ok := extension.ReferenceScheme(reference); !ok {
 		return "", "", i18n.Err("hub-extension_secrets.not_reference")
 	}
-	refs := c.host.SecretRefs()
+	refs := c.secretRefs()
 	if refs == nil {
 		return "", "", noSecretProvider(reference)
 	}
@@ -209,8 +209,8 @@ func (s *Component) channelConfigView(c StoredChannel, caps map[string]proto.Run
 		if raw, err := s.OpenKey(c.KeySealed); err == nil {
 			if ref, ok := extension.ReferenceOf(raw); ok {
 				cred = &channelCredential{Source: ChannelKeyReference}
-				if s.host.SecretRefs() != nil {
-					if p, ok := s.host.SecretRefs().SecretProviderOf(ref); ok {
+				if refs := s.secretRefs(); refs != nil {
+					if p, ok := refs.SecretProviderOf(ref); ok {
 						cred.Provider = p.Extension
 					}
 				}
@@ -238,7 +238,8 @@ type foldedKey struct {
 // saving). The channel then keeps the value, so its computers never ask the provider. One that cannot be read now is
 // left out: the channel keeps the reference, as a channel folded in before did, until rotate-key reads it.
 func (c *Component) readFoldedKeys(ctx context.Context, in proto.ChannelConfig) map[string]foldedKey {
-	if len(in.ReplaceLaunchers) == 0 || c.host.SecretRefs() == nil {
+	refs := c.secretRefs()
+	if len(in.ReplaceLaunchers) == 0 || refs == nil {
 		return nil
 	}
 	list, err := c.ReadStoredLaunchers(ctx)
@@ -255,12 +256,12 @@ func (c *Component) readFoldedKeys(ctx context.Context, in proto.ChannelConfig) 
 		if !ok {
 			continue
 		}
-		v, err := c.host.SecretRefs().LauncherSecret(ctx, ref, name, "")
+		v, err := refs.LauncherSecret(ctx, ref, name, "")
 		if v = strings.TrimSpace(v); err != nil || v == "" || looksLikeReference(v) {
 			c.host.Logf("execution: fold %s into %s: its key's reference is kept as it is until rotate-key: %v", name, in.Name, err)
 			continue
 		}
-		p, _ := c.host.SecretRefs().SecretProviderOf(ref)
+		p, _ := refs.SecretProviderOf(ref)
 		out[name] = foldedKey{was: list[i].KeySealed, value: v, provider: p.Extension}
 	}
 	return out

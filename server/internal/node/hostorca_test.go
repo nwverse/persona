@@ -252,7 +252,7 @@ func nodeTestMain(m *testing.M) int {
 	detectShellProxy = func(context.Context) shellProxy { return shellProxy{} }
 	// Nor the user's herdr or herdr-core: their sockets point nowhere, and no session named in the environment picks
 	// another. These tests run from inside a herdr pane, whose HERDR_SOCKET_PATH names the user's running server, and
-	// the tests that build a node's default hosts (engineHostsFor) pinged it, listed its Agents and subscribed to its
+	// the tests that build a node's default hosts (engineDrivers.hosts) pinged it, listed its Agents and subscribed to its
 	// events (#13549); without it the default socket is the one under the real home. A test that wants a herdr gives its
 	// client the fake's socket.
 	os.Setenv("HERDR_SOCKET_PATH", noHerdrSocket)
@@ -1157,7 +1157,7 @@ func TestOrcaChildWorktreeNamesItsParent(t *testing.T) {
 }
 
 func TestOrcaEngineRegistration(t *testing.T) {
-	if hs := engineHosts(proto.EngineOrca, nil); len(hs) != 1 || hs[0].Kind() != host.Orca {
+	if hs := engineDrivers.hosts(proto.EngineHostsOf(proto.EngineOrca), nil); len(hs) != 1 || hs[0].Kind() != host.Orca {
 		t.Errorf("orca hosts %v", hs)
 	}
 }
