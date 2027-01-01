@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -171,9 +172,23 @@ func (e *Engine) ModelChatCompressor() ChatCompressor {
 // while it ran counts its line threshold from there and is due again once the chat is quiet (CompressRaced): a chat in
 // the middle of a burst is not compressed again at every round only to lose the race again.
 func (e *Engine) DueForCompression(now time.Time) []*Chat {
+	out, _ := e.DueForCompressionContext(context.Background(), now)
+	return out
+}
+
+// DueForCompressionContext bounds the disk scan and leaves incomplete work due.
+func (e *Engine) DueForCompressionContext(ctx context.Context, now time.Time) ([]*Chat, error) {
+	var chats []*Chat
+	err := heavydisk.Scan(ctx, func(scan context.Context) (err error) {
+		chats, err = e.Store.ChatsContext(scan)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
 	pace := e.pacing()
 	var out []*Chat
-	for _, c := range e.Store.Chats() {
+	for _, c := range chats {
 		if c.Pending == 0 || now.Before(c.CompressRetryAt) {
 			continue
 		}
@@ -189,7 +204,7 @@ func (e *Engine) DueForCompression(now time.Time) []*Chat {
 		}
 		return out[i].Pending > out[j].Pending
 	})
-	return out
+	return out, ctx.Err()
 }
 
 func samePendingWork(current, snapshot *Chat) bool {
@@ -240,7 +255,7 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 	if deferred(ctx, err) {
 		return err
 	}
-	return e.commitCompression(ctx, epoch, func() error {
+	return e.commitCompression(ctx, epoch, func(context.Context) error {
 		return e.recordCompressionFailure(c, w, err)
 	})
 }
@@ -401,7 +416,7 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 		return e.compressFailed(ctx, c, w, epoch, err)
 	}
 	if strings.TrimSpace(news) == "" {
-		return e.commitCompression(ctx, epoch, func() error {
+		return e.commitCompression(ctx, epoch, func(context.Context) error {
 			_, err := e.putCompressedLocked(c, func(cur *Chat) {
 				switch {
 				case w.after > 0: // the rest of the backlog is gone (removed meanwhile): what came after it waits
@@ -439,7 +454,7 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 }
 
 // Acquire chatMu before the durable policy lock, as live ingestion does.
-func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func() error) error {
+func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func(context.Context) error) error {
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -449,7 +464,12 @@ func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func
 		if epoch != e.Store.purgeEpoch.Load() {
 			return memorypurge.ErrRevoked
 		}
-		return write()
+		phase, end, err := heavydisk.BeginPhase(ctx)
+		if err != nil {
+			return err
+		}
+		defer end()
+		return write(phase)
 	})
 }
 
@@ -461,12 +481,12 @@ func (e *Engine) publishChatDigest(ctx context.Context, c *Chat, w compressWindo
 	if _, ok := e.Store.Chat(c.ID); !ok {
 		return nil // The forgotten chat has no result to publish.
 	}
-	return e.commitCompression(ctx, epoch, func() error {
-		return e.writeChatDigest(c, w, d)
+	return e.commitCompression(ctx, epoch, func(phase context.Context) error {
+		return e.writeChatDigest(phase, c, w, d)
 	})
 }
 
-func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest) error {
+func (e *Engine) writeChatDigest(ctx context.Context, c *Chat, w compressWindow, d kbwire.ChatDigest) error {
 	fresh, ok := e.Store.Chat(c.ID)
 	if !ok || !sameChatArchive(fresh, c) {
 		return nil
@@ -533,7 +553,9 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 	if err != nil || !written {
 		return err
 	}
-	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	// The remaining derived writes and remote index callbacks need no disk exclusivity.
+	heavydisk.SessionFrom(ctx).End()
+	e.indexContext(ctx, KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	// A DM is mostly about the other person: their profile follows it. Group-only contacts inherit a bounded derived
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.
 	if c.Kind == "dm" || c.Kind == "mail" {
@@ -551,7 +573,7 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 				return true
 			})
 			if personWritten && p != nil {
-				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+				e.indexContext(ctx, KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 			}
 		}
 	} else if c.Importance != "" || c.Relevance > 0 {
@@ -607,7 +629,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 		return true
 	})
 	if written && p != nil {
-		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		e.indexContext(ctx, KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 		return true
 	}
 	return false

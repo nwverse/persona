@@ -311,7 +311,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 	// The models are counted per lane run (kb_lanes.go: kbCounted, through the run's context).
 	// Retries: the steps' backoffs carry over to the engine after this one (the hub's settings changed; #4247).
 	e := &kb.Engine{Store: k.store, Retries: &k.retries, Model: kbCounted("kb", c.kbModel("kb")), ModelFor: func(id string) kb.Model { return kbCounted(id, c.kbModel(id)) },
-		Owner: c.host.Owner(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
+		Owner: c.host.Owner(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, IndexContext: c.kbIndexEntityContext, Unindex: c.kbUnindex, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
 		Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.host.TopicsNow, AliasExpand: set.AliasExpand, LexiconDir: c.kb.dir,
 		ProjectsExistingOnly: func() bool { return set.ProjectsExistingOnly },
 		Pacing:               c.kbPacingNow, // how often the steps may rewrite (kb_pacing.go)
@@ -397,11 +397,15 @@ func kbError(err error) error {
 
 // kbIndexEntity mirrors an entity into the index table, when the store has one.
 func (c *Component) kbIndexEntity(kind, id, name string, t kb.Tagging, one string, updated time.Time) {
+	c.kbIndexEntityContext(context.Background(), kind, id, name, t, one, updated)
+}
+
+func (c *Component) kbIndexEntityContext(ctx context.Context, kind, id, name string, t kb.Tagging, one string, updated time.Time) {
 	idx, ok := c.host.Store().(kbIndex)
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := idx.PutKBEntity(ctx, kind, id, name, t.Importance, t.Relevance, t.Tags, one, updated); err != nil {
 		c.host.Logf("kb index: %v", err)
@@ -641,6 +645,10 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 		return
 	}
 	defer session.End()
+	// These legacy passes mix local maintenance with index/provider callbacks.
+	// Admission respects host work; store mutation locks protect their writes.
+	// Never carry a disk claim into those callbacks.
+	session.End()
 	// Compression maintenance (RetagMail, ClearStaleCompressBackoff) belongs to the selected writer in the
 	// chat-compression lane; only archive-wide maintenance runs here.
 	for step := c.kb.startupStep; step < 7; step++ {
@@ -725,13 +733,13 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		return
 	}
 	// The chat compression and project scan steps moved to the dedicated chat-compression lane (kb_lanes.go), where
-	// they share the disk lock and track pressure deferrals separately.
+	// disk scans acquire short claims and track pressure deferrals separately.
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
 	// sweeps and the summaries are the module's and do nothing without it.
 	s.guarded(ctx, func() {
-		s.heavyDiskStep(ctx, e, kbHeavyRecPrune, true, func(context.Context) {
+		s.admittedDiskStep(ctx, e, kbHeavyRecPrune, true, func(context.Context) {
 			if n := e.PruneRecordings(time.Now()); n > 0 {
 				s.host.Logf("kb: pruned %d recording(s)", n)
 			}
@@ -751,7 +759,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	}
 	daily := !s.archiveControl.paused() && time.Since(r.prune) >= 24*time.Hour
 	if daily { // a day's prune deferred for the heavy-disk lock or pressure stays due, the posts' daily upkeep with it
-		daily = s.heavyDiskStep(ctx, e, kbHeavyPrune, true, func(context.Context) {
+		daily = s.admittedDiskStep(ctx, e, kbHeavyPrune, true, func(context.Context) {
 			r.prune = time.Now()
 			s.guarded(ctx, func() {
 				if n := e.Prune(time.Now()); n > 0 {
@@ -813,6 +821,8 @@ func (c *Component) ExtraDirs(ctx context.Context) []string {
 // nothing live every project it was merged into along the way is busy, so none is finished on a guess. While the to-dos
 // can't be read every project counts as busy.
 func (c *Component) ProjectBusy(ctx context.Context, e *kb.Engine) func(slug string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	filed, err := c.host.OpenTodoProjects(ctx)
 	if err != nil {
 		return func(string) bool { return true }

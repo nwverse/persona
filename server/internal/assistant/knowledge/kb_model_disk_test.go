@@ -1,0 +1,240 @@
+//go:build linux || darwin || freebsd || netbsd || openbsd || dragonfly
+
+package knowledge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/prompts"
+)
+
+type diskBlockingModel struct {
+	started chan context.Context
+	release chan struct{}
+}
+
+func (m diskBlockingModel) JSONMax(ctx context.Context, _, _ string, _ int, out any) error {
+	select {
+	case m.started <- ctx:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-m.release:
+		return json.Unmarshal([]byte(`{"summary":"Synthetic project summary","one_line":"Synthetic overview"}`), out)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func waitDiskSignal[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the synthetic worker")
+		var zero T
+		return zero
+	}
+}
+
+func TestProjectModelWaitReleasesDiskAndValidatesWriteback(t *testing.T) {
+	for _, scenario := range []string{"success", "concurrent edit", "host takes lock"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, e, _, tool := heavyDiskFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			m := diskBlockingModel{make(chan context.Context, 1), make(chan struct{})}
+			e.Model, e.ModelFor = m, nil
+			if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active", Dirty: true}); err != nil {
+				t.Fatal(err)
+			}
+			scans := &kbProjectScans{links: time.Now()}
+			ended := make(chan struct{})
+			go func() { defer close(ended); c.kbProjectUpkeep(ctx, e, scans) }()
+			modelCtx := waitDiskSignal(t, m.started)
+			if deadline, ok := modelCtx.Deadline(); !ok || time.Until(deadline) > 6*time.Minute {
+				t.Fatal("project model has no bounded deadline")
+			}
+			// A separate flock descriptor must succeed before the model is released.
+			tool.lock()
+			if scenario == "concurrent edit" {
+				p, _ := e.Store.Project("garden")
+				p.Goal = "A newer owner goal"
+				if err := e.Store.PutProject(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario != "host takes lock" {
+				tool.unlock()
+			}
+			close(m.release)
+			waitDiskSignal(t, ended)
+			p, _ := e.Store.Project("garden")
+			summary := e.Store.Summary(kb.KindProject, "garden")
+			if scenario == "success" {
+				if p.Dirty || !strings.Contains(summary, "Synthetic project summary") {
+					t.Fatalf("successful writeback: dirty=%v summary=%q", p.Dirty, summary)
+				}
+			} else if !p.Dirty || summary != "" {
+				t.Fatalf("stale or deferred result was published: dirty=%v summary=%q", p.Dirty, summary)
+			}
+			if scenario == "concurrent edit" && p.Goal != "A newer owner goal" {
+				t.Fatal("concurrent edit was overwritten")
+			}
+			if scenario == "host takes lock" {
+				tool.unlock()
+				if !scans.due(time.Now()) {
+					t.Fatal("deferred publication consumed the scan cadence")
+				}
+				c.kbProjectUpkeep(ctx, e, scans)
+				p, _ = e.Store.Project("garden")
+				if p.Dirty {
+					t.Fatal("host deferral poisoned the project retry state")
+				}
+			}
+			tool.lock()
+			tool.unlock()
+		})
+	}
+}
+
+func TestProjectModelCancellationLeavesDiskFreeAndProjectDirty(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			c, e, _, tool := heavyDiskFixture(t)
+			ctx := newStopCtx(t.Context())
+			defer ctx.stop(context.Canceled)
+			m := diskBlockingModel{make(chan context.Context, 1), make(chan struct{})}
+			e.Model, e.ModelFor = m, nil
+			if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active", Dirty: true}); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				c.kbProjectUpkeep(ctx, e, &kbProjectScans{links: time.Now()})
+			}()
+			modelCtx := waitDiskSignal(t, m.started)
+			tool.lock()
+			ctx.stop(cause)
+			waitDiskSignal(t, ended)
+			if !errors.Is(modelCtx.Err(), cause) {
+				t.Fatalf("model cancellation = %v, want %v", modelCtx.Err(), cause)
+			}
+			tool.unlock()
+			tool.lock()
+			tool.unlock()
+			p, _ := e.Store.Project("garden")
+			if !p.Dirty || e.Store.Summary(kb.KindProject, "garden") != "" {
+				t.Fatal("canceled model published a result")
+			}
+		})
+	}
+}
+
+func TestCompressionModelWaitReleasesDiskAndPreservesNewMessages(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	at := time.Now().Add(-time.Hour).Truncate(time.Minute)
+	src := ConnectorSource{id: "example", connector: "example"}
+	chat := kb.SourceChat{ID: "garden", Name: "Garden", Kind: "pr"}
+	ingest := func(id string, at time.Time) {
+		t.Helper()
+		if _, err := e.Ingest(ctx, src, chat, []kb.SourceMessage{{ID: id, SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Synthetic project update", At: at}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ingest("first", at)
+	started, release := make(chan context.Context, 1), make(chan struct{})
+	if err := c.SetChatCompressor(ctx, chatCompressorFunc(func(ctx context.Context, _ prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+		started <- ctx
+		select {
+		case <-release:
+			return kbwire.ChatDigest{Summary: "Synthetic chat summary"}, nil
+		case <-ctx.Done():
+			return kbwire.ChatDigest{}, ctx.Err()
+		}
+	})); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	go func() { defer close(ended); c.kbCompressionLane(ctx, e, &kbCompressionScans{}) }()
+	modelCtx := waitDiskSignal(t, started)
+	if deadline, ok := modelCtx.Deadline(); !ok || time.Until(deadline) > 3*time.Minute {
+		t.Fatal("compressor has no bounded deadline")
+	}
+	tool.lock()
+	ingest("second", at.Add(time.Minute))
+	tool.unlock()
+	close(release)
+	waitDiskSignal(t, ended)
+	current, _ := e.Store.Chat(kb.ChatID("example", "garden"))
+	if current.Pending == 0 || !current.CoveredUntil.IsZero() {
+		t.Fatalf("concurrent messages lost: pending=%d covered=%v", current.Pending, current.CoveredUntil)
+	}
+	if !strings.Contains(e.Store.Summary(kb.KindChat, current.ID), "Synthetic chat summary") {
+		t.Fatal("compression result was not committed")
+	}
+	tool.lock()
+	tool.unlock()
+}
+
+func TestProjectIndexCallbackRunsAfterDiskRelease(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := diskBlockingModel{make(chan context.Context, 1), make(chan struct{})}
+	close(m.release)
+	e.Model, e.ModelFor = m, nil
+	if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active", Dirty: true}); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	e.IndexContext = nil
+	e.Index = func(_, _, _ string, _ kb.Tagging, _ string, _ time.Time) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		c.kbProjectUpkeep(ctx, e, &kbProjectScans{links: time.Now()})
+	}()
+	waitDiskSignal(t, started)
+	tool.lock()
+	tool.unlock()
+	close(release)
+	waitDiskSignal(t, ended)
+}
+
+func TestMixedMaintenanceAdmissionDoesNotHoldDiskForCallbacks(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	called := false
+	if !c.admittedDiskStep(t.Context(), e, kbHeavyRecPrune, false, func(context.Context) {
+		called = true
+		tool.lock()
+		tool.unlock()
+	}) || !called {
+		t.Fatal("mixed maintenance did not run")
+	}
+	tool.lock()
+	if c.admittedDiskStep(t.Context(), e, kbHeavyPrune, false, func(context.Context) {
+		t.Error("host exclusion did not defer maintenance admission")
+	}) {
+		t.Fatal("maintenance started while the host held the disk")
+	}
+	tool.unlock()
+}

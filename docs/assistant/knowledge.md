@@ -378,9 +378,24 @@ Invalid values fall back to normal with an archive-lane warning.
 
 Heavy disk work also coordinates with host tools that load the same disk, such as a scheduled backup of the data directory (#39909).
 Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in
-`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. This covers the one-time open maintenance, the archive lane's
-full-archive scan (compression, project rewrites, finished projects), recording retention, the daily prune, the index lane and the
-`kb/stats` entry-count scan and disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
+`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. Compression and project upkeep use admission followed by
+separate disk phases: context-aware candidate scans and local publication reacquire the lock without waiting, with a five-second
+cooperative budget. Prompt preparation, model calls, project busy queries, deduplication, Moments linking and remote index callbacks
+hold no disk claim. Project calls retain their six-minute model budget; chat compression retains three minutes, deduplication two
+minutes and Moments linking three minutes. Caller cancellation propagates to each model call and the project busy query (at most
+five seconds). Project and chat index publication also carries the caller context with a five-second cap.
+
+A host job that wins the lock during inference defers publication: projects stay dirty, chat messages stay pending, and the scan
+stays due without a model-failure backoff. A project commit still compares the frozen metadata and evidence under the metadata lock;
+compression rereads live chat metadata under the apply/chat locks, preserving newly arrived messages. Atomic local writes already
+admitted finish together before observers run. The disk budget is cooperative: it is checked between scan files and before admitting
+a commit, and never unlocks underneath a filesystem operation already in the kernel. It is not a hard deadline for a stalled syscall.
+
+Startup maintenance, recording retention and the daily prune also check host exclusion before admission, then release the claim:
+these mixed operations contain index or provider callbacks and use their existing store mutation locks for consistency. Admission
+is not a reservation for their entire run; host work can begin after admission. The pure disk index lane, summary receipt scan and
+`kb/stats` entry-count scan and disk walk continue to hold their cooperative sessions and release at yield boundaries. A host tool
+takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
 and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.
 Taking the lock never waits. When another process holds it, the step stays due, logs one
 `kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update, count scan and disk walk give

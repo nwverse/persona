@@ -248,14 +248,14 @@ func (c *Component) kbCompressionLane(ctx context.Context, e *kb.Engine, scans *
 	if scans.writer == writer && !scans.due(now) {
 		return
 	}
-	// The full chat scan takes the same heavy-disk lock the archive scan held upstream (kb_heavy_disk.go): a host
-	// tool (backup/snapshot) holding it defers this pass, and because ran is not called the scan stays due.
+	// Host work defers admission. Each disk phase reacquires independently;
+	// settings, extension calls and models never inherit a held session.
 	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
 	if !ok {
 		return
 	}
 	defer session.End()
-	ctx = heavydisk.WithSession(ctx, session)
+	ctx = heavydisk.WithPhases(ctx, session)
 	scans.writer = writer
 	scans.ran(now, c.compressChats(ctx, e, writer, scans))
 }
@@ -295,7 +295,11 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	if compressor == nil {
 		return false
 	}
-	for i, chat := range e.DueForCompression(time.Now()) {
+	chats, err := e.DueForCompressionContext(ctx, time.Now())
+	if err != nil {
+		return true // A host job or canceled scan leaves compression due.
+	}
+	for i, chat := range chats {
 		if c.archiveControl.paused() || i >= kbCompressMax {
 			return true
 		}
@@ -310,6 +314,9 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 			defer release()
 			return e.CompressWith(ctx, chat, compressor)
 		}()
+		if errors.Is(err, heavydisk.ErrBusy) {
+			return true
+		}
 		if ai.IsPaused(err) || ai.IsNotConfigured(err) {
 			break // keep the work due until a model is available
 		}
@@ -332,15 +339,18 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 	defer done()
 	now := time.Now()
 	if scans.due(now) {
-		// Share the disk lock with compression, but keep independent pressure deadlines.
+		// Admit the scan, then release the lock before any model or hub work.
 		session, ok := c.beginHeavyDisk(ctx, e, kbHeavyProjects, true)
 		if !ok {
 			return
 		}
 		defer session.End()
-		ctx = heavydisk.WithSession(ctx, session)
+		ctx = heavydisk.WithPhases(ctx, session)
 		more := false
-		c.guarded(ctx, func() { more = e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax })
+		c.guarded(ctx, func() {
+			n, err := e.RefreshProjectsWithError(ctx, kbRefreshProjectsMax)
+			more = err != nil || n >= kbRefreshProjectsMax
+		})
 		if ctx.Err() != nil {
 			return
 		}

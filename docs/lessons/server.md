@@ -1,5 +1,15 @@
 # Lessons: hub / node and networking
 
+## Disk admission must end before remote work (#52848)
+
+A whole maintenance lane can include inference, extension calls, settings reads, index mirrors and provider callbacks.
+A cooperative filesystem lock around that lane then reserves an idle disk while a network response is pending.
+Carry the lock capability separately from a held session. Reacquire only for disk scans and local publication, leave
+work due if a host job wins meanwhile, and validate the original snapshot before writing. A cancellation timer must
+never release a claim underneath an unfinished atomic write. Prove the boundary with a blocked synthetic model and
+an independent nonblocking flock descriptor before releasing the model; an elapsed-time assertion alone misses it.
+
+
 ## Check the computers before taking the update snapshot (#52440)
 
 An empty restart interruption list can still leave a computer unable to confirm an idle session.

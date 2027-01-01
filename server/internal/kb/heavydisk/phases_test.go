@@ -1,0 +1,96 @@
+package heavydisk
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func phaseFixture(t *testing.T) (context.Context, *Lock) {
+	t.Helper()
+	l := New(filepath.Join(t.TempDir(), FileName))
+	s, err := l.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.End)
+	ctx := WithPhases(t.Context(), s)
+	if s.Held() || SessionFrom(ctx).Held() {
+		t.Fatal("phase context retained admission's hold")
+	}
+	return ctx, l
+}
+
+func TestDiskPhaseCancellationAndDeadlineRelease(t *testing.T) {
+	ctx, l := phaseFixture(t)
+	for _, expired := range []bool{false, true} {
+		parent, cancel := context.WithCancel(ctx)
+		if expired {
+			cancel()
+			parent, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		}
+		err := Scan(parent, func(scan context.Context) error {
+			if !SessionFrom(scan).Held() {
+				t.Fatal("disk phase did not acquire its own claim")
+			}
+			if deadline, ok := scan.Deadline(); !ok || time.Until(deadline) > PhaseTimeout {
+				t.Fatal("disk phase has no bounded deadline")
+			}
+			cancel()
+			return nil // Scan must still detect canceled work.
+		})
+		cancel()
+		want := context.Canceled
+		if expired {
+			want = context.DeadlineExceeded
+		}
+		if !errors.Is(err, want) || holders(l) != 0 {
+			t.Fatalf("phase = %v, holders=%d; want %v and no holders", err, holders(l), want)
+		}
+	}
+}
+
+func TestDiskPhaseReleasesOnErrorAndPanic(t *testing.T) {
+	ctx, l := phaseFixture(t)
+	want := errors.New("synthetic read failure")
+	if err := Scan(ctx, func(context.Context) error { return want }); !errors.Is(err, want) {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("synthetic panic did not propagate")
+			}
+		}()
+		_ = Scan(ctx, func(context.Context) error { panic("synthetic panic") })
+	}()
+	if holders(l) != 0 {
+		t.Fatalf("error or panic leaked %d holders", holders(l))
+	}
+}
+
+func TestConcurrentDiskPhasesHaveIndependentClaims(t *testing.T) {
+	ctx, l := phaseFixture(t)
+	var workers sync.WaitGroup
+	for range 16 {
+		workers.Go(func() {
+			for range 10 {
+				if err := Scan(ctx, func(scan context.Context) error {
+					if !SessionFrom(scan).Held() {
+						t.Error("concurrent phase lost its claim")
+					}
+					return nil
+				}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	workers.Wait()
+	if holders(l) != 0 {
+		t.Fatalf("concurrent phases leaked %d holders", holders(l))
+	}
+}

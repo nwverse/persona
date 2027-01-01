@@ -168,6 +168,18 @@ func (c *Component) heavyDiskStep(ctx context.Context, e *kb.Engine, step string
 	return true
 }
 
+// admittedDiskStep checks host exclusion before mixed maintenance. Such work
+// includes provider and index callbacks, so it uses store mutation locks rather
+// than holding a process-wide disk claim across the entire operation.
+func (c *Component) admittedDiskStep(ctx context.Context, e *kb.Engine, step string, yieldToPressure bool, f func(context.Context)) bool {
+	s, ok := c.beginHeavyDisk(ctx, e, step, yieldToPressure)
+	if !ok {
+		return false
+	}
+	f(heavydisk.WithPhases(ctx, s))
+	return true
+}
+
 // dueHeavyDisk is a periodic step's start: now, and the lock when due(now) says it is due and beginHeavyDisk lets it
 // run (with pressure yielding). ok false: it does not run this round and stays as due as it was.
 func (c *Component) dueHeavyDisk(ctx context.Context, e *kb.Engine, step string, due func(time.Time) bool) (time.Time, *heavydisk.Session, bool) {
