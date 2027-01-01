@@ -13,6 +13,7 @@ const (
 	FrontLaneMain  = "main"  // the main conversation's queue
 	FrontLaneFront = "front" // answered beside it
 	FrontLaneLead  = "lead"  // handed to the direction lead in Lead
+	FrontLaneSteer = "steer" // the main conversation's, in the turn that runs
 )
 
 // frontLaneKeep is how long a claim is kept. A message is retried for minutes.

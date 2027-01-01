@@ -3021,7 +3021,7 @@ to answer such a message beside it, or hand it to a direction lead. It does both
 switch, both off by default:
 
 - `front_lane`: a message that reading can answer is answered at once, and one that belongs to a lead goes to that lead.
-  Every other outcome, `steer` included, goes to the main conversation.
+  A correction goes into the main conversation's running turn, and everything else to its queue.
 - `front_lane_shadow`: where each message would have gone is counted. Delivery does not wait for the lane and does not
   change. It does nothing while `front_lane` is on.
 
@@ -3051,7 +3051,7 @@ switch, both off by default:
 it for the main conversation. Two things cannot then act on one message, and none is lost:
 
 - **A claim comes first.** `assistant_front_lane_claims` has one row per conversation, `client_msg_id` and part: `main`,
-  `front` or `lead` with the lead. It is inserted before the message goes anywhere, so the first writer wins, and only the
+  `steer`, `front` or `lead` with the lead. It is inserted before the message goes anywhere, so the first writer wins, and only the
   owner changes it, from `lead` to `main` ("To a lead" below). A retry, also
   after a restart, reads the row and decides nothing. An idle conversation's messages get a row too: a retry that finds it
   working must not be answered beside it. A claim that cannot be read or written refuses the send, and the app tries again.
@@ -3074,6 +3074,15 @@ it for the main conversation. Two things cannot then act on one message, and non
 - **What the main conversation knows.** The owner's next message to it carries what was answered since the last one
   (`assistant/front_lane_told.md`), so it neither answers again nor contradicts it. This starts no turn. A retry carries
   the same again, and a message that did not go in leaves it to the next one.
+
+### A correction
+
+A message that corrects, narrows or stops what the main conversation is doing is claimed as `steer`. It stays the main
+conversation's message and is in its transcript like any other. Only its way in differs: it goes with
+`interject_background: true`, as the owner's message into a background round does ("Interjecting while it answers").
+On an engine that cannot take it into the turn, this can stop the turn. A message the owner sent with Queue keeps it, and
+so does every message while a card, a question or a compaction waits. A retry reads the claim, but one that comes more than
+a minute after the decision is an ordinary message: the work it was about may be over.
 
 ### To a lead
 

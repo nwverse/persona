@@ -23,6 +23,10 @@ const (
 	answerWithin = 6 * time.Second
 )
 
+// steersFor is how long after its decision a correction goes into the running turn. A later try is an ordinary message:
+// the turn it was about may be over.
+const steersFor = time.Minute
+
 // What decided, beside those of Route.
 const (
 	byFull     = "full"      // too many messages were being decided about
@@ -52,7 +56,7 @@ type Store interface {
 }
 
 // Lane takes the owner's messages to the main conversation that can be answered while it works, or that belong to a
-// direction lead (#52083). Every message gets one claim, written before anything acts on it: whoever holds the claim is
+// direction lead (#52083), and sends a correction into the running turn. Every message gets one claim, written before anything acts on it: whoever holds the claim is
 // the only one that acts. Everything else, and any doubt, is the conversation's, and goes the way it always did.
 type Lane struct {
 	line    *Line
@@ -75,8 +79,12 @@ func New(line *Line, store Store, router modapi.OwnerMessageRouter, leads Leads,
 	return Lane{line: line, store: store, router: router, leads: leads, state: state, message: message, show: show, decided: decided}
 }
 
+// interjects is the send parameter of a message that is read in the running turn (session.send).
+const interjects = "interject_background"
+
 // Take decides who has the owner's message p and says whether somebody beside the conversation does. Then it must not be
-// delivered. An error means that the sender tries again.
+// delivered. A correction is delivered into the running turn, as p.Params then says. An error means that the sender tries
+// again.
 func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error) {
 	l.line.recovered.Do(func() { _ = l.Recover(ctx, p.SessionID) }) // an answer it misses comes with a retry of its message
 	back, _ := p.Params[assistantwire.FrontLaneBackParam].(string)
@@ -105,8 +113,11 @@ func (l Lane) Take(ctx context.Context, p assistantwire.SendParams) (bool, error
 			return false, fmt.Errorf("front lane: %w", err)
 		}
 	}
-	if c.Claim == db.FrontLaneMain {
+	if c.Claim == db.FrontLaneMain || c.Claim == db.FrontLaneSteer {
 		wait(ctx, before)
+		if c.Claim == db.FrontLaneSteer && time.Since(c.At) < steersFor {
+			p.Params[interjects] = true
+		}
 		return false, nil
 	}
 	return true, l.settle(ctx, c, claimed)
@@ -191,6 +202,10 @@ func (l Lane) decide(ctx context.Context, p assistantwire.SendParams, text strin
 			return db.FrontLaneClaim{Claim: db.FrontLaneFront, Said: text, Answer: answer}
 		}
 		route.By = byNoAnswer
+	case modapi.OwnerMessageSteer:
+		if p.Params["steer"] != false { // the owner asked for the queue
+			return db.FrontLaneClaim{Claim: db.FrontLaneSteer}
+		}
 	}
 	return toMain
 }

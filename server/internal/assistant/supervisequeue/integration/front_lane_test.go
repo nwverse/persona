@@ -208,6 +208,9 @@ func (m laneModule) RouteOwnerMessage(_ context.Context, msg modapi.OwnerMessage
 	if strings.HasSuffix(msg.Text, "?") {
 		return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageAnswer, By: "model"}
 	}
+	if strings.HasPrefix(msg.Text, "Only") {
+		return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageSteer, By: "model"}
+	}
 	return modapi.OwnerMessageRoute{Outcome: modapi.OwnerMessageLeadTo, Lead: "lead-conv", By: "model"}
 }
 func (laneModule) AnswerOwnerMessage(ctx context.Context, msg modapi.OwnerMessage) string {
@@ -385,6 +388,19 @@ func TestFrontLaneAnswers(t *testing.T) {
 		svc, asked = start(proto.StatusWorking)
 		if taken(send(svc, "message-0003", "How many are left?")) || len(*asked) != 0 {
 			t.Error("a message the conversation has was answered as well")
+		}
+		// A correction is the conversation's, in the turn that runs, and a retry of it is too. Other work waits.
+		const interjects = "interject_background"
+		for range 2 {
+			if out := send(svc, "message-0005", "Only the first page"); taken(out) || out[interjects] != true || !strings.HasSuffix(out["text"].(string), "Only the first page") {
+				t.Errorf("a correction goes out as %v", out)
+			}
+		}
+		if out := send(svc, "message-0006", "Then the second page"); out[interjects] == true {
+			t.Errorf("other work goes out as %v", out)
+		}
+		if len(answers()) != 1 {
+			t.Errorf("a correction is in the feed: %+v", answers())
 		}
 		// A message that carried what was settled and did not go in leaves it to the next one.
 		svc.ConversationSent(t.Context(), assistant.ConversationSent{MachineID: "server", SessionID: "main-conv", ClientMsgID: "message-0002", Outcome: assistantwire.ConversationFailed})

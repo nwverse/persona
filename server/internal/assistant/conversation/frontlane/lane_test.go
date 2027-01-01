@@ -75,7 +75,7 @@ func (s *memStore) FrontLaneTaken(_ context.Context, conversation string, since 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range s.rows {
-		if c.Conversation == conversation && c.Claim != db.FrontLaneMain && !c.At.Before(since) {
+		if c.Conversation == conversation && (c.Claim == db.FrontLaneFront || c.Claim == db.FrontLaneLead) && !c.At.Before(since) {
 			out = append(out, c)
 		}
 	}
@@ -191,6 +191,7 @@ func TestTake(t *testing.T) {
 		module  *module
 		change  func(*world, *assistantwire.SendParams)
 		taken   bool
+		steers  bool
 		counted string
 	}{
 		"a question it can answer":  {module: answers(), taken: true, counted: "answer model"},
@@ -202,7 +203,10 @@ func TestTake(t *testing.T) {
 		"too long for a lead": {module: &module{outcome: modapi.OwnerMessageLeadTo}, counted: "main invalid", change: func(_ *world, p *assistantwire.SendParams) {
 			p.Params["text"] = strings.Repeat("word ", 500)
 		}},
-		"a correction":                   {module: &module{outcome: modapi.OwnerMessageSteer}, counted: "steer model"},
+		"a correction": {module: &module{outcome: modapi.OwnerMessageSteer}, steers: true, counted: "steer model"},
+		"a correction for the queue": {module: &module{outcome: modapi.OwnerMessageSteer}, counted: "steer model", change: func(_ *world, p *assistantwire.SendParams) {
+			p.Params["steer"], p.Params["interject_background"] = false, false
+		}},
 		"a question it cannot answer":    {module: &module{outcome: modapi.OwnerMessageAnswer}, counted: "answer no_answer"},
 		"a late decision":                {module: &module{outcome: modapi.OwnerMessageAnswer, answer: "a", routing: time.Minute}, counted: "main timeout"},
 		"a late answer":                  {module: &module{outcome: modapi.OwnerMessageAnswer, answer: "a", writing: time.Minute}, counted: "answer no_answer"},
@@ -237,6 +241,9 @@ func TestTake(t *testing.T) {
 				}
 				if (len(w.shown) == 1) != tc.taken {
 					t.Errorf("shown: %v", w.shown)
+				}
+				if steers, _ := p.Params[interjects].(bool); steers != tc.steers {
+					t.Errorf("into the running turn: %v", steers)
 				}
 				if got := strings.Join(w.counted, ","); got != tc.counted {
 					t.Errorf("counted %q, want %q", got, tc.counted)
@@ -300,6 +307,30 @@ func TestRetryKeepsTheClaim(t *testing.T) {
 				t.Errorf("one message went two ways: %v, %d shown", taken, len(shown))
 			}
 		})
+	})
+}
+
+// A correction stays the conversation's, and goes into the running turn with every try of the moment it is about.
+func TestCorrectionAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, shown := newStore(), map[string]assistantwire.FrontLaneAnswer{}
+		st.lost = true
+		if taken, err := newWorld(st, &module{outcome: modapi.OwnerMessageSteer}, shown).lane.Take(t.Context(), message("m1", "Only the first page")); taken || err == nil {
+			t.Fatalf("an unknown claim was reported as %v, %v", taken, err)
+		}
+		for _, tc := range []struct {
+			after  time.Duration
+			steers bool
+		}{{0, true}, {30 * time.Second, true}, {time.Minute, false}} {
+			<-time.After(tc.after)
+			again, m := message("m1", "Only the first page"), &module{outcome: modapi.OwnerMessageAnswer, answer: "a"}
+			w := newWorld(st, m, shown)
+			w.works = false // a manager that restarted, and a turn that ended
+			taken, err := w.lane.Take(t.Context(), again)
+			if steers, _ := again.Params[interjects].(bool); err != nil || taken || steers != tc.steers || m.asked != 0 || len(shown) != 0 {
+				t.Errorf("after %s more: taken %v, into the running turn %v, asked %d times, shown %v (%v)", tc.after, taken, steers, m.asked, shown, err)
+			}
+		}
 	})
 }
 
