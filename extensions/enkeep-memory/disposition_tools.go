@@ -181,7 +181,7 @@ func addProposedRuleSuggestion(item map[string]any, backing []*entry.Entry, ls *
 	var best map[string]any
 	bestDay, reason := "", "no existing destination suggestion"
 	for _, e := range backing {
-		if e != nil && e.MapSuggestion != nil && e.MapSuggestion.Day != "" {
+		if e != nil && e.ResolvedDisposition() == nil && e.MapSuggestion != nil && e.MapSuggestion.Day != "" {
 			if sug, why := correctionDailySuggestion(e, ls); sug != nil && (best == nil || e.MapSuggestion.Day > bestDay) {
 				best, bestDay = sug, e.MapSuggestion.Day
 			} else if best == nil && why != "" {
