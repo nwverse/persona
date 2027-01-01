@@ -110,12 +110,18 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 
 | Path | Owner or source | Hub-version-coupled | Upgrade backup | Purpose |
 | --- | --- | --- | --- | --- |
+| `.pending-writes/` | [Knowledge write queue](../../server/internal/assistant/kbtools/pending.go) | Yes | Yes | Private writes awaiting classification. The existing knowledge root backup includes this directory. |
 | `.search/` | [Knowledge search](../../server/internal/kb/search_index.go) | No | No | Full-text index can be rebuilt from the knowledge files. |
 | `.lock` | [Manager knowledge base](../../server/internal/assistant/knowledge/kb_lock_unix.go) | No | No | Process lock for the active knowledge-base writer. |
 | `.heavy-disk.lock` | [Knowledge heavy-disk lock](../../server/internal/kb/heavydisk/heavydisk.go) | No | No | Cooperative `flock(2)` lock that heavy knowledge-base disk work shares with host tools such as a backup; never truncated, renamed or removed (`PERSONA_HEAVY_DISK_LOCK` overrides the path). |
 | `recordings/*/attachments/audio/` | [Manager meeting transcription](../../server/internal/recordingwire/rules.go) | No | No | Intermediate Hub-transcribed audio is deleted after minutes are written. |
 | `outbound_compose.jsonl*` | [Manager outbound composer](../../server/internal/assistant/outboundcomposeadapt/telemetry.go) | No | No | Bounded rotating anonymous telemetry log (`outbound_compose.jsonl` and `.1`, up to 20 MiB each) is transient operational diagnostics. |
 | `outbound_doc_writes.jsonl*` | [Manager outbound doc write ledger](../../server/internal/assistant/outboundcomposeadapt/doc_ledger.go) | No | No | Bounded rotating anonymous local doc write ledger (`outbound_doc_writes.jsonl` and `.1`, up to 10 MiB each) is transient operational diagnostics for zero-RPC staleness checks. |
+
+The manager stores pending writes in a private directory (0700) with one file per write (0600). A file ending in
+`.pending` is eligible for background classification. A `.held` file requires private review after a policy refusal,
+a conflicting edit or an interrupted application. Check the live entry before recovering a held write to avoid a
+duplicate. Older managers ignore the directory. Keep it with the knowledge base during backup and rollback.
 
 The registered knowledge root (`data/` or the configured `kb_dir`) includes `.source-event-receipts/` in its
 version-coupled backup. These Manager-owned commit receipts are needed to reconcile the Postgres event stream after

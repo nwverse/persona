@@ -389,6 +389,11 @@ func (c *Component) tagResolved(ctx context.Context, text string, focus []string
 // It reports the resolved categories, whether the space is registered (known), whether a main-space CLI launcher
 // skipped tagging, and any synchronous tagging failure. Never expose the model error to callers of a tool.
 func (c *Component) ExitTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool) (cats []string, known, cliSkipped bool, tagErr error) {
+	return c.exitTag(ctx, text, sid, space, budget, enabled, c.Tag)
+}
+
+func (c *Component) exitTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool,
+	tag func(context.Context, string, []string, time.Duration) ([]string, error)) (cats []string, known, cliSkipped bool, tagErr error) {
 	floor, known := c.host.TrackFloor(ctx, space)
 	text = strings.TrimSpace(text)
 	if !known || len(floor) > 0 || text == "" || !enabled {
@@ -409,7 +414,7 @@ func (c *Component) ExitTag(ctx context.Context, text, sid, space string, budget
 	if r := []rune(text); len(r) > TurnText {
 		clipped = string(r[:TurnText])
 	}
-	got, err := c.Tag(ctx, clipped, c.Focus(ctx, space), budget)
+	got, err := tag(ctx, clipped, c.Focus(ctx, space), budget)
 	if err == nil || ai.IsNotConfigured(err) {
 		out, _ := c.normalize(append(got, floor...))
 		return out, true, false, nil
@@ -418,13 +423,49 @@ func (c *Component) ExitTag(ctx context.Context, text, sid, space string, budget
 	return floor, true, false, err
 }
 
+// tagKB requires a complete answer even if another scene cached a partial one.
+func (c *Component) tagKB(ctx context.Context, text string, focus []string, budget time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	known, _ := c.host.Categories()
+	return infotagcap.TagKBInfo(ctx, c.host.Models().PurposeModel(models.PurposeInfoTag), text, focus, known)
+}
+
+// RetryKBWrite requires a real classification. A missing model, CLI skip or
+// conversation fallback must never release a previously unclassified write.
+func (c *Component) RetryKBWrite(ctx context.Context, text, space string, budget time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	modelsHost := c.host.Models()
+	binding, err := modelsHost.ResolveModel(ctx, models.PurposeInfoTag)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := modelsHost.ApiConfig(ctx, binding)
+	if err != nil || !cfg.Configured() || space == "" && cfg.RunLauncher != "" {
+		return nil, errors.New("knowledge classification unavailable")
+	}
+	// Never promote a whole pending entry on the strength of a clipped prefix.
+	focus := c.Focus(ctx, space)
+	var cats []string
+	for part := range slices.Chunk([]rune(text), TurnText) {
+		got, err := c.tagKB(ctx, string(part), focus, budget)
+		if err != nil {
+			return nil, err
+		}
+		cats = append(cats, got...)
+	}
+	out, _ := c.normalize(cats)
+	return out, ctx.Err()
+}
+
 // KBWriteTag classifies text for a kb_update/kb_relations write in conversation sid of space:
 //   - synchronous tagging completion or unneeded call keeps known unchanged;
 //   - main-space CLI launcher skip falls back to the conversation's known CategoryState (allowing normal text when no
 //     sensitive category is attached, preserving known sensitive categories, and failing closed on store read errors);
-//   - real tagging timeout or model failure returns known=false so EvaluateKBWrite fails closed.
+//   - real tagging failure returns known=false so only private pending storage is possible.
 func (c *Component) KBWriteTag(ctx context.Context, text, sid, space string, budget time.Duration, enabled bool) (cats []string, known bool, tagErr error) {
-	cats, known, cliSkipped, tagErr := c.ExitTag(ctx, text, sid, space, budget, enabled)
+	cats, known, cliSkipped, tagErr := c.exitTag(ctx, text, sid, space, budget, enabled, c.tagKB)
 	if tagErr != nil {
 		return cats, false, tagErr
 	}

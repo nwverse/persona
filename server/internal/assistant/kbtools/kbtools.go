@@ -339,11 +339,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly
 		}
-		var a struct {
-			Kind string `json:"kind"`
-			ID   string `json:"id"`
-			kb.UserUpdate
-		}
+		var a updateArgs
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
 		}
@@ -360,7 +356,11 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			if text := UpdateWriteText(args); text != "" {
 				cats, err := inspect(text)
 				if err != nil {
-					return "", err
+					// Administrative actions require the original live authority.
+					if len(a.RetireMemory) != 0 || a.Unmerge || a.MergeInto != "" || a.RepublishSummary {
+						return "", err
+					}
+					return c.savePending(ctx, e, name, args, err)
 				}
 				a.SensitiveCategories = cats
 			}

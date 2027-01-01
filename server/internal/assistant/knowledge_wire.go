@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -41,6 +42,11 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 		return s.RecordingRuntime().RecordingConnectionIDs(ctx)
 	}
 	opts.BroadcastEvent = s.broadcastEvent
+	opts.RetryWrites = func(ctx context.Context, e *kb.Engine) {
+		if !s.noInfoTag {
+			kbtools.RetryPendingWrites(ctx, e, usageTables, s.trackUse, infoTagOf(s).RetryKBWrite, s.infoTagKBWriteBudget(ctx))
+		}
+	}
 	return knowledge.New(knowledgeHost{s, s}, opts)
 }
 func (h knowledgeHost) HandleFallback(pattern string, fn http.HandlerFunc) {

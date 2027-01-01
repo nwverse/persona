@@ -416,3 +416,27 @@ func TestKBDefaultModelIsNotSorting(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingWritesUseBackgroundAdmission(t *testing.T) {
+	done := make(chan struct{})
+	c := New(nil, Options{RetryWrites: func(context.Context, *kb.Engine) { close(done) }})
+	set := c.LaneSet(&Rounds{})
+	for _, lane := range set.lanes {
+		lane.due = lane.name == "pending-writes"
+	}
+	ready := func() bool { return true }
+	run := func(l *Lane) { l.run(t.Context(), nil) }
+	set.startDueAdmitted(ready, func(*Lane, int) bool { return false }, run)
+	if set.busy() {
+		t.Fatal("pending writes bypassed background admission")
+	}
+	set.startDue(ready, run)
+	if l := waitEnded(t, set); l.name != "pending-writes" {
+		t.Fatal("wrong lane")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("pending write callback did not run")
+	}
+}

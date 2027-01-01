@@ -80,17 +80,19 @@ func relationGetPeople(ctx context.Context, engine *kb.Engine, kind, id string, 
 	return key, self
 }
 
+type relationArgs struct {
+	Kind            string              `json:"kind"`
+	ID              string              `json:"id"`
+	RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
+	RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
+}
+
 func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args json.RawMessage) (string, error) {
 	caller := kbrel.CallerFromContext(ctx)
 	if !kbrel.CanWrite(caller) {
 		return "", errors.New("relations require a known writable assistant space; nothing was saved")
 	}
-	var a struct {
-		Kind            string              `json:"kind"`
-		ID              string              `json:"id"`
-		RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
-		RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
-	}
+	var a relationArgs
 	if err := knowledge.DecodeParams("kb_relations", args, &a); err != nil {
 		return "", err
 	}
@@ -101,7 +103,10 @@ func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args js
 		if text := UpdateWriteText(args); text != "" {
 			cats, err := inspect(text)
 			if err != nil {
-				return "", err
+				if validation := validateRelationPayload(engine, caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); validation != nil {
+					return "", validation
+				}
+				return c.savePending(ctx, engine, "kb_relations", args, err)
 			}
 			if len(cats) > 0 {
 				return "", fmt.Errorf("this isn't written to knowledge-base relations: relation metadata carries sensitive categories (scene: kb_write, rule: deny, categories: %s); record sensitive notes on the entity with kb_update instead. Nothing was saved", strings.Join(cats, ", "))

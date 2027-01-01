@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,12 +115,24 @@ func Normalize(cats, known []string) (out []string, ok bool) {
 
 // TagInfoWith asks m for text's categories and keeps only known values.
 func TagInfoWith(ctx context.Context, m JSONModel, text string, focus, known []string) ([]string, error) {
+	return tagInfo(ctx, m, text, focus, known, false)
+}
+
+// TagKBInfo requires a complete answer. Only an explicit empty list means general.
+func TagKBInfo(ctx context.Context, m JSONModel, text string, focus, known []string) ([]string, error) {
+	return tagInfo(ctx, m, text, focus, known, true)
+}
+
+func tagInfo(ctx context.Context, m JSONModel, text string, focus, known []string, strict bool) ([]string, error) {
 	var out struct {
 		Categories []string `json:"categories"`
 	}
 	if err := m.JSON(ctx, prompts.RenderInfoTag(prompts.InfoTag{Focus: focus}), text, &out); err != nil {
 		return nil, err
 	}
-	cats, _ := Normalize(out.Categories, known)
+	cats, ok := Normalize(out.Categories, known)
+	if strict && (!ok || out.Categories == nil) {
+		return nil, errors.New("incomplete knowledge category answer")
+	}
 	return cats, nil
 }

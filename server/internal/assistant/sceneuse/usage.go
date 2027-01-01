@@ -240,6 +240,10 @@ func FormatKBWriteDeny(space string, info InfoUse) error {
 const kbWriteDeniedNext = "Nothing was saved, and retrying or rewording gets the same answer: this space's policy keeps it out of " +
 	"the knowledge base. Keep it in this conversation; only the owner can let this space write the knowledge base"
 
+// TagFailure distinguishes a model outage from a policy refusal. It never carries
+// model output. Only writers with private pending storage may recover this error.
+type TagFailure struct{ error }
+
 // EvaluateKBWrite decides a knowledge-base write: plaintext credentials are always hard-denied with their matched
 // credential kinds disclosed; otherwise Usage(info, SceneKBWrite) decides whether the write is allowed (returning any
 // known sensitive categories to attach as metadata on the stored entry) or denied with an observable error.
@@ -262,8 +266,8 @@ func EvaluateKBWrite(t Tables, info InfoUse, credentialKinds []string, tagErr er
 				if errors.Is(tagErr, context.DeadlineExceeded) {
 					reason = "category tagging timed out"
 				}
-				return nil, fmt.Errorf("%s. Nothing was saved. You can retry later.", FormatDenyError(SceneKBWrite, rule, info,
-					"this isn't written to the knowledge base: "+reason))
+				return nil, TagFailure{fmt.Errorf("%s. Nothing was saved. You can retry later.", FormatDenyError(SceneKBWrite, rule, info,
+					"this isn't written to the knowledge base: "+reason))}
 			}
 		}
 		return nil, fmt.Errorf("%s. %s", FormatDenyError(SceneKBWrite, rule, info,

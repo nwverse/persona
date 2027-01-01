@@ -97,3 +97,15 @@ func golden(t *testing.T, name, got string) {
 		t.Errorf("%s differs from %s\n--- got ---\n%s\n--- want ---\n%s", name, path, got, want)
 	}
 }
+
+func TestKBRequiresCompleteClassification(t *testing.T) {
+	known := []string{"health"}
+	for _, answer := range []string{`{}`, `{"categories":null}`, `{"categories":["unknown"]}`, `{"categories":["health","other"]}`} {
+		if _, err := infotagcap.TagKBInfo(t.Context(), &tagModel{answer: answer}, "Sample", nil, known); err == nil {
+			t.Fatalf("incomplete answer accepted: %s", answer)
+		}
+	}
+	if cats, err := infotagcap.TagKBInfo(t.Context(), &tagModel{answer: `{"categories":[]}`}, "Sample", nil, known); err != nil || len(cats) != 0 {
+		t.Fatal("explicit general answer rejected")
+	}
+}

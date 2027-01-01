@@ -1,0 +1,289 @@
+package kbtools
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
+
+// Pending writes are private KB records. Search skips dot directories and no
+// entity, edge, receipt or index entry exists for these bytes until promotion.
+// The queue contains the record itself, so restarting needs no in-memory job.
+const pendingDir = ".pending-writes"
+
+type updateArgs struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+	kb.UserUpdate
+}
+
+type pendingWrite struct {
+	Category string          `json:"category"`
+	Tool     string          `json:"tool"`
+	Space    string          `json:"space"`
+	NotOwner bool            `json:"not_owner"`
+	Retain   bool            `json:"retain"`
+	Target   string          `json:"target"`
+	Stamp    int64           `json:"stamp"`
+	Args     json.RawMessage `json:"args"`
+}
+
+func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, args json.RawMessage, refusal error) (string, error) {
+	var failure sceneuse.TagFailure
+	caller := kbrel.CallerFromContext(ctx)
+	if !errors.As(refusal, &failure) || !kbrel.CanWrite(caller) || e.Store.ReadOnly() {
+		return "", refusal
+	}
+	// The queue also holds structural arguments that UpdateWriteText omits.
+	if len(outboundscan.CredentialKinds(string(args))) != 0 {
+		return "", errors.New("plaintext credentials are never stored in the knowledge base")
+	}
+	p := pendingWrite{Category: "unknown", Tool: tool, Space: caller.Space, Args: args,
+		NotOwner: caller.Guest || c.host.OutwardReader(ctx) || requestrole.NotOwner(ctx),
+		Retain:   canRetainSummary(ctx)}
+	var err error
+	p.Target, p.Stamp, err = p.target(e)
+	if err != nil {
+		return "", err
+	}
+	if err := p.store(e.Store.Dir); err != nil {
+		return "", errors.New("could not save the private pending knowledge write")
+	}
+	return "Saved privately (categories: unknown). Classification pending.", nil
+}
+
+// Pin the destination before waiting for the model. Recheck after the call
+// so a delayed replacement cannot routinely overwrite a newer edit. An
+// append-only project log may coexist with other appends to the same project.
+func (p pendingWrite) target(e *kb.Engine) (string, int64, error) {
+	var a struct{ Kind, ID string }
+	if json.Unmarshal(p.Args, &a) != nil || !knowledge.RPCKind(a.Kind) || strings.TrimSpace(a.ID) == "" {
+		return "", 0, kb.ErrNotFound
+	}
+	id, _ := e.ResolveEntityID(a.Kind, a.ID, nil)
+	if e.ArchiveHidden(a.Kind, id) {
+		return "", 0, kb.ErrNotFound
+	}
+	path := e.Store.Path(a.Kind, id, "meta.json")
+	switch a.Kind {
+	case kb.KindDoc, kb.KindMeeting, kb.KindEvent:
+		path = e.Store.Path(a.Kind, id) + ".json"
+	}
+	if p.Tool == "kb_relations" {
+		path = filepath.Join(e.Store.Dir, ".relations.json")
+	}
+	st, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return id, 0, nil
+	}
+	if err != nil {
+		return "", 0, kb.ErrNotFound
+	}
+	return id, st.ModTime().UnixNano(), nil
+}
+
+func (p pendingWrite) unchanged(e *kb.Engine) bool {
+	id, stamp, err := p.target(e)
+	if err != nil || p.Target != id {
+		return false
+	}
+	if stamp == p.Stamp {
+		return true
+	}
+	if p.Tool != "kb_update" || p.Stamp != 0 && stamp == 0 {
+		return false
+	}
+	var a updateArgs
+	if json.Unmarshal(p.Args, &a) != nil || a.Kind != kb.KindProject || a.Log == "" {
+		return false
+	}
+	for name := range rawObjectFields(p.Args) {
+		switch name {
+		case "kind", "id", "log", "source", "op_id":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (p pendingWrite) store(base string) error {
+	dir := filepath.Join(base, pendingDir)
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if !privateDir(dir) {
+		return errors.New("unsafe pending directory")
+	}
+	name := fmt.Sprintf("%d-0-%s.pending", time.Now().UnixNano(), rand.Text())
+	return p.writeFile(filepath.Join(dir, name))
+}
+
+func (p pendingWrite) writeFile(path string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".write-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(p)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func privateDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir() && info.Mode().Perm()&0077 == 0
+}
+
+type writeTagger func(context.Context, string, string, time.Duration) ([]string, error)
+type trackPolicy func(context.Context, string) sceneuse.InfoUse
+
+// RetryPendingWrites runs in the single KB lane for this store. File names
+// order due work ahead of backed-off attempts. Limit model work per round.
+func RetryPendingWrites(ctx context.Context, e *kb.Engine, tables sceneuse.Tables, track trackPolicy, tag writeTagger, budget time.Duration) {
+	dir := filepath.Join(e.Store.Dir, pendingDir)
+	if e.Store.ReadOnly() || !privateDir(dir) {
+		return
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	left := 4
+	for _, f := range files {
+		if ctx.Err() != nil || left == 0 {
+			return
+		}
+		if !f.Type().IsRegular() || !strings.HasSuffix(f.Name(), ".pending") {
+			continue
+		}
+		parts := strings.SplitN(f.Name(), "-", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		due, err := strconv.ParseInt(parts[0], 10, 64)
+		attempt, parseErr := strconv.ParseUint(parts[1], 10, 8)
+		if err != nil || parseErr != nil || due > time.Now().UnixNano() {
+			continue
+		}
+		path := filepath.Join(dir, f.Name())
+		raw, err := os.ReadFile(path)
+		var p pendingWrite
+		if err != nil {
+			continue
+		}
+		if json.Unmarshal(raw, &p) != nil || p.Category != "unknown" || (p.Tool != "kb_update" && p.Tool != "kb_relations") {
+			hold(path)
+			continue
+		}
+		text := UpdateWriteText(p.Args)
+		if text == "" || len(outboundscan.CredentialKinds(text)) > 0 || tables.PolicyOf(track(ctx, p.Space)).DeniesKBWrite() {
+			hold(path)
+			continue
+		}
+		left--
+		cats, err := tag(ctx, text, p.Space, budget)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			// Persist exponential backoff across restarts, capped at roughly four hours.
+			next := time.Now().Add(time.Minute << min(attempt, 8))
+			name := fmt.Sprintf("%d-%d-%s", next.UnixNano(), min(attempt+1, 8), parts[2])
+			_ = os.Rename(path, filepath.Join(dir, name))
+			continue
+		}
+		info := track(ctx, p.Space)
+		info.Categories = append(info.Categories, cats...)
+		approved, err := sceneuse.EvaluateKBWrite(tables, info, nil, nil)
+		// Claim before applying. An interrupted or rejected mutation stays
+		// private for inspection rather than replaying a possibly completed edit.
+		if ctx.Err() != nil || !hold(path) {
+			continue
+		}
+		if err == nil && (p.Tool != "kb_relations" || len(approved) == 0) && p.unchanged(e) {
+			if err := p.apply(ctx, e, approved); err == nil {
+				_ = os.Remove(path + ".held")
+				continue
+			}
+		}
+		// Preserve a confirmed category even when the graph cannot carry it,
+		// the policy changed or another edit won. No content enters the log.
+		p.Category = sceneuse.CategorySummary(info)
+		if err := p.writeFile(path + ".held"); err != nil && e.Logf != nil {
+			e.Logf("kb: could not update private classification metadata")
+		}
+		if e.Logf != nil {
+			e.Logf("kb: a private pending write needs review")
+		}
+	}
+}
+
+func hold(path string) bool {
+	return os.Rename(path, path+".held") == nil
+}
+
+func (p pendingWrite) apply(ctx context.Context, e *kb.Engine, cats []string) error {
+	switch p.Tool {
+	case "kb_update":
+		var a updateArgs
+		if err := json.Unmarshal(p.Args, &a); err != nil {
+			return err
+		}
+		if err := kb.ValidateUserUpdatePayload(p.Args); err != nil {
+			return err
+		}
+		if a.Unmerge || a.MergeInto != "" || a.RepublishSummary || len(a.RetireMemory) != 0 {
+			return kb.ErrNotOwner
+		}
+		for _, cat := range cats {
+			if !kbwire.IsSensitiveCategory(cat) {
+				return errors.New("unsupported sensitivity")
+			}
+		}
+		if a.AckTimelineThrough == nil && a.LockLists == nil {
+			a.LockLists = new(false)
+		}
+		a.NotOwner, a.LocalOnly, a.SensitiveCategories = p.NotOwner, !p.Retain, cats
+		apply := e.ApplyUser
+		if !p.NotOwner && p.Space == "" && p.Retain {
+			apply = e.ApplyUserWithRetain
+		}
+		_, err := apply(a.Kind, a.ID, a.UserUpdate)
+		return err
+	case "kb_relations":
+		var a relationArgs
+		if err := json.Unmarshal(p.Args, &a); err != nil {
+			return err
+		}
+		caller := kbrel.Caller{Known: true, Space: p.Space}
+		if err := validateRelationPayload(e, &caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
+			return err
+		}
+		return applyRelationArgs(kbrel.WithCaller(ctx, caller), e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove)
+	}
+	return errors.New("unknown pending write")
+}
