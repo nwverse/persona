@@ -195,6 +195,25 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectInbox === 'function') {
       hooks.coreProjectInbox = projectInbox;
     }
+    // Replay only. Keep both optional probes after the hooks used on production paths.
+    if (typeof native.coreProjectFoldChanges === 'function') {
+      hooks.coreProjectFoldChanges = (input: string): string => {
+        try {
+          return native.coreProjectFoldChanges(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectFoldSources === 'function') {
+      hooks.coreProjectFoldSources = (input: string): string => {
+        try {
+          return native.coreProjectFoldSources(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
   } catch (_) {
     return hooks;
   }
@@ -235,6 +254,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectTriage) names.push('coreProjectTriage');
   if (hooks.coreProjectSidebarChats) names.push('coreProjectSidebarChats');
+  if (hooks.coreProjectFoldChanges) names.push('coreProjectFoldChanges');
+  if (hooks.coreProjectFoldSources) names.push('coreProjectFoldSources');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');
