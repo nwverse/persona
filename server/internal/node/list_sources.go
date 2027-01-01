@@ -115,7 +115,7 @@ func (plainCLI) checkUltracodeStart(context.Context) error { return ultracode.Ot
 func (plainCLI) owesTranscript(string) bool                { return false }
 func (plainCLI) restored(*proto.Session, record.View)      {}
 func (c plainCLI) canBypass(s *proto.Session, _ *listRound) bool {
-	return c.n.hooks.CanBypass(s.SessionID)
+	return c.n.flow.Turns().CanBypass(s.SessionID)
 }
 func (plainCLI) runtimeMode(*proto.Session)                                                    {}
 func (plainCLI) runtimeRow(*proto.Session, []proto.Session, bool, bool, time.Time, *listRound) {}

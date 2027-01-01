@@ -20,7 +20,7 @@ var (
 )
 
 func (n *Node) stops() termflow.Stops {
-	state := termflow.NewStopState(switchSessions{n}, n, n, n.state, &n.panes, &n.readonlyReports, &n.inventory, n.peer != nil)
+	state := termflow.NewStopState(switchSessions{n}, n, n, n.state, &n.panes, &n.reportGrants, &n.inventory, n.peer != nil)
 	kinds := runtimeowner.EngineKinds()
 	engines := make(map[string]string, len(kinds))
 	for _, kind := range kinds {

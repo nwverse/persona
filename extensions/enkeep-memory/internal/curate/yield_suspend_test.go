@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // A pressure that stays high must not keep the pass parked: it holds the day's transaction, the run lock and its
@@ -30,7 +31,7 @@ func TestDailyPressure_ALongPauseSuspendsThePassAndTheDayResumes(t *testing.T) {
 		"digest, out of memory": {step: "daily", at: 2, reason: "mem_soft_limit", inPlace: 30 * time.Second},
 		"consolidate":           {step: "consolidate", at: 1, reason: "mem_soft_limit", inPlace: 30 * time.Second},
 		"signals":               {step: ckptSignalSteps[0], at: 1, reason: "db_fg_pool", inPlace: 2 * time.Minute},
-		"exits":                 {step: ckptExportSteps[0], at: 1, reason: "io_psi", inPlace: 2 * time.Minute},
+		"exits":                 {step: ckptExportSteps[0], at: 1, reason: "db_fg_wait", inPlace: 2 * time.Minute},
 		"stance, committed":     {step: "stance", at: 1, reason: "load_avg", inPlace: 2 * time.Minute, committed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -112,6 +113,64 @@ func TestDailyPressure_ALongPauseSuspendsThePassAndTheDayResumes(t *testing.T) {
 			}
 			if pending, _ := PendingDailyCheckpoint(dir, ckptDay); pending {
 				t.Fatal("the resumed day left its checkpoint")
+			}
+			sameDay(t, dir, inner.counts(), wantCalls, wantPrint)
+		})
+	}
+}
+
+func TestDailyPressure_BackgroundOnlyL2SlowsInsteadOfSuspending(t *testing.T) {
+	wantCalls, wantPrint := referenceDay(t)
+
+	for _, tc := range []struct {
+		name        string
+		reasons     []string
+		wantSuspend bool
+	}{
+		{"background_only_runs_as_L1", []string{"io_psi", "load", "cpu_psi"}, false},
+		{"background_with_fg_active_runs_as_L1", []string{"io_psi", "fg_active", "load"}, false},
+		{"background_with_mem_soft_limit_suspends", []string{"io_psi", "mem_soft_limit"}, true},
+		{"background_with_db_fg_wait_suspends", []string{"io_psi", "db_fg_wait"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inner := newCkptStepModel(ckptClock())
+			c := openPressureCurator(t, dir, inner, true)
+			c.Pressure = pressure.NewClient(func(context.Context) (ext.Pressure, error) {
+				return ext.Pressure{Tier: ext.PressureL2, Reasons: tc.reasons, RetryAfterMS: 5000}, nil
+			}, nil)
+			var clock sync.Mutex
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			c.TuneGovernor = func(g *pressure.Governor) {
+				g.Now = func() time.Time {
+					clock.Lock()
+					defer clock.Unlock()
+					return now
+				}
+				g.Sleep = func(ctx context.Context, d time.Duration) error {
+					if d > 5*time.Second {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					clock.Lock()
+					now = now.Add(d)
+					clock.Unlock()
+					return ctx.Err()
+				}
+			}
+
+			run, err := c.RunDaily(context.Background(), ckptDay, false)
+			if tc.wantSuspend {
+				if !errors.Is(err, pressure.ErrSuspended) || errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v, want pressure.ErrSuspended", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunDaily under %v failed: %v", tc.reasons, err)
+			}
+			if run.Counts["pressure_l2_pauses"] != 0 || run.Counts["pressure_l1_yields"] == 0 {
+				t.Fatalf("counts = %v, want l1 yields without l2 pauses", run.Counts)
 			}
 			sameDay(t, dir, inner.counts(), wantCalls, wantPrint)
 		})

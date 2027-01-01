@@ -5,6 +5,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"os/exec"
@@ -47,12 +48,12 @@ func TestLiveReadonlyCodexTaskToolsAndProjectDenial(t *testing.T) {
 		t.Fatal("unregistered test thread")
 	}
 	var tokenQueries atomic.Int32
-	originalTokenQuery := readonlyPeerRestrictedSIDs
-	t.Cleanup(func() { readonlyPeerRestrictedSIDs = originalTokenQuery })
-	readonlyPeerRestrictedSIDs = func(pid int) ([]string, error) {
+	originalTokenQuery := readonlyreport.RestrictedSIDs
+	t.Cleanup(func() { readonlyreport.RestrictedSIDs = originalTokenQuery })
+	readonlyreport.RestrictedSIDs = func(pid int) ([]string, error) {
 		tokenQueries.Add(1)
 		root, start := n.codexPool.PaneProcess("w:p1")
-		t.Logf("sandbox peer pid=%d lineage=%v root=%v start=%v", pid, readonlyProcessLineage(pid), root, start)
+		t.Logf("sandbox peer pid=%d lineage=%v root=%v start=%v", pid, readonlyreport.ProcessLineage(pid, procStartMarkOf), root, start)
 		return originalTokenQuery(pid)
 	}
 	ctx, cancel := context.WithCancel(t.Context())

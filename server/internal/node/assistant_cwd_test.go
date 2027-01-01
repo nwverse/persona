@@ -356,10 +356,10 @@ func TestHookCardsArePlacedInTheConversationsDirectory(t *testing.T) {
 		{"main, from a skill's folder", mainSession, filepath.Join(assistant, ".claude", "skills", "x"), assistant, "assistant"},
 		{"no process", agentSession, "/work/app/web", "/work/app/web", "web"},
 	} {
-		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion", SessionID: wireids.SessionID(c.session),
+		raw, _ := json.Marshal(hookwire.Input{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion", SessionID: wireids.SessionID(c.session),
 			Cwd: c.hookCwd, ToolUseID: hookwire.ToolUseID("toolu_" + string(rune('a'+i))), ToolInput: question})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+		_, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 		cancel()
 		if err != nil {
 			t.Fatal(err)

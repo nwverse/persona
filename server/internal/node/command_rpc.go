@@ -40,7 +40,7 @@ func (n *Node) BatchIdentity(checkPolicy bool) (machine string, valid bool) {
 }
 
 func (n *Node) BatchAccess(session string) (origin, mode string, guest bool) {
-	origin, cwd := n.assistantOriginCwd(session)
+	origin, cwd := n.AssistantOriginCwd(session)
 	guest, _, _, _, _ = n.guests(nil).Resolve(session, cwd)
 	mode, _ = n.modesOf(session)
 	return origin, mode, guest
@@ -75,7 +75,7 @@ func (n *Node) commandGate() approval.Gate {
 func (n *Node) CommandContext(session string, withOrigin bool) (mode, origin, launchCwd string) {
 	mode, _ = n.modesOf(session)
 	if withOrigin {
-		origin, launchCwd = n.assistantOriginCwd(session)
+		origin, launchCwd = n.AssistantOriginCwd(session)
 	}
 	return
 }

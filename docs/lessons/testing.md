@@ -827,6 +827,12 @@ An unrecognized transcript line returns the four JSON bytes `null`. Compare the 
 assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
 Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
 
+## Stream a large projection batch into Node (#52648)
+
+A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
+`readFileSync(0)` reader failed with `EAGAIN` between writes. Read the complete batch with
+`await json(process.stdin)` from `node:stream/consumers`, then compare the result count as well as every row.
+
 ## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
 
 Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.

@@ -2386,7 +2386,7 @@ its own safety checks ("Dangerous rm operation …", asked in bypass mode too, w
 them, plain or with `updatedPermissions`; a deny it takes. herdr kept saying working, so no screen card came, and every message was
 refused as `dialog_open` with nothing on the phone to answer.
 
-- Don't take a hook's return for the dialog's end: read the pane after an allow (`node/allowwatch.go`) and let what is on screen
+- Don't take a hook's return for the dialog's end: read the pane after an allow (`node/hooks/allowwatch.go`) and let what is on screen
   decide the state.
 - Measure a hook's effect on a real pty with a throwaway `--settings` hook and an empty config directory, answering both ways: the
   same check that ignored allow honoured deny.

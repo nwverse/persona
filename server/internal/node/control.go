@@ -294,7 +294,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
 		if codex {
-			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
+			if argv, err = n.reportLaunch().CodexArgs(launcher, argv, mode); err != nil {
 				return nil, err
 			}
 		} else if !owner.supportsReadonly() && !(mode == proto.ModePlan && resume == "" && !execution.EnforceReadonly &&
@@ -700,7 +700,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		_ = renameSlot(ctx, launch, created.SlotID, name)
 	}
 
-	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
+	secgate.NotePaneStart(n.dir, launcher, &n.managed) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
 	c := recordwire.ClaudeStart{Effort: effort, Mode: storedMode, PlanThen: planThen, InstructionFile: instructionFile, InstructionChannel: instructionChannel,
 		ExplicitMode: explicitMode, Readonly: enforceReadonly, Visitor: visitor, SkipLiveReplies: skipLive, Policy: mcpPolicy}
 	if n.state.StartClaude(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, execution.terminal(), execution.Source, c, resumePick) {
@@ -750,7 +750,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 		return nil, b.CwdMismatch()
 	}
-	n.bindPaneSeen(pane, id, time.Now)
+	n.BindPaneSeen(pane, id, time.Now)
 	n.state.ConfirmPaneRun(id, pane, n.boot.node)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])

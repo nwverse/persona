@@ -1328,7 +1328,7 @@ func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
 func (s *Service) expireLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
-	_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
+	_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
 	for {
 		select {
 		case <-ctx.Done():
@@ -1341,9 +1341,9 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
-		_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger when the start could not
-		s.endDepartedCodexQuestions("")          // also after a restart, and after an end that could not be saved
-		s.questionTimeoutTick(time.Now())        // Agents' questions nobody answered in time go on (ask_timeout.go)
+		_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger when the start could not
+		s.endDepartedCodexQuestions("")             // also after a restart, and after an end that could not be saved
+		s.questionTimeoutTick(time.Now())           // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 

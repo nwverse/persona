@@ -49,7 +49,7 @@ func writeQuestionTranscript(t *testing.T, input json.RawMessage, id string, ans
 }
 
 func questionHookInput(event string, input json.RawMessage, id, transcriptPath string) json.RawMessage {
-	raw, _ := json.Marshal(hookInput{HookEventName: event, SessionID: decidedSession, ToolName: "AskUserQuestion",
+	raw, _ := json.Marshal(hookwire.Input{HookEventName: event, SessionID: decidedSession, ToolName: "AskUserQuestion",
 		ToolUseID: hookwire.ToolUseID(id), ToolInput: hookwire.Payload(input), TranscriptPath: transcriptPath})
 	return raw
 }
@@ -61,7 +61,7 @@ func TestClaudeQuestionResumeAfterNodeReplacementUsesTranscript(t *testing.T) {
 	input, _ := json.Marshal(map[string]any{"questions": questions})
 	path := writeQuestionTranscript(t, input, "toolu_restart", false)
 	pre := questionHookInput("PreToolUse", input, "toolu_restart", path)
-	if _, err := old.handleHook(context.Background(), sockRequest{Input: pre}); err != nil {
+	if _, err := old.hookRequest(context.Background(), sockRequest{Input: pre}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -73,13 +73,13 @@ func TestClaudeQuestionResumeAfterNodeReplacementUsesTranscript(t *testing.T) {
 	defer cancel()
 	done := make(chan any, 1)
 	go func() {
-		out, _ := n.handleHook(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true, AgentPID: 4242, AgentStart: "linux:7"})
+		out, _ := n.hookRequest(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true, AgentPID: 4242, AgentStart: "linux:7"}, nil, nil)
 		done <- out
 	}()
 	waitFor(t, "the resumed card", func() bool { asked, _ := h.counts(); return asked == 1 })
 	postInput, _ := json.Marshal(map[string]any{"questions": questions, "answers": map[string]string{"Which?": "A"}})
 	post := questionHookInput("PostToolUse", postInput, "toolu_restart", path)
-	if _, err := n.handleHook(context.Background(), sockRequest{Input: post}); err != nil {
+	if _, err := n.hookRequest(context.Background(), sockRequest{Input: post}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -101,7 +101,7 @@ func TestClaudeQuestionResumeAfterNodeReplacementSeesTerminalResult(t *testing.T
 	path := writeQuestionTranscript(t, input, "toolu_finished", true)
 	permissionInput, _ := json.Marshal(map[string]any{"questions": questions, "annotations": map[string]any{}})
 	permission := questionHookInput("PermissionRequest", permissionInput, "", path)
-	out, err := n.handleHook(context.Background(), sockRequest{Input: permission, Attempt: "a1", Resume: true})
+	out, err := n.hookRequest(context.Background(), sockRequest{Input: permission, Attempt: "a1", Resume: true}, nil, nil)
 	waitFor(t, "the restored card to be withdrawn", func() bool { _, cancelled := h.counts(); return cancelled == 1 })
 	asked, cancelled := h.counts()
 	if err != nil || out != nil || asked != 0 || cancelled != 1 {
@@ -116,16 +116,16 @@ func TestClaudeQuestionResumeWithPairStillReadsTerminalResult(t *testing.T) {
 	questions := []map[string]any{{"question": "Which?", "options": []map[string]any{{"label": "A"}, {"label": "B"}}}}
 	input, _ := json.Marshal(map[string]any{"questions": questions})
 	path := writeQuestionTranscript(t, input, "toolu_paired", true)
-	pre := hookInput{HookEventName: "PreToolUse", SessionID: decidedSession, ToolName: "AskUserQuestion",
+	pre := hookwire.Input{HookEventName: "PreToolUse", SessionID: decidedSession, ToolName: "AskUserQuestion",
 		ToolUseID: "toolu_paired", ToolInput: input, TranscriptPath: path}
 	n.toolGate.Questions().Before(pre, time.Now())
 	permission := questionHookInput("PermissionRequest", input, "", path)
-	var in hookInput
+	var in hookwire.Input
 	_ = json.Unmarshal(permission, &in)
 	n.toolGate.Questions().Pair(in, "a1", false, time.Now()) // replay restored Pre + Permission, but Post was lost
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	out, err := n.handleHook(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true})
+	out, err := n.hookRequest(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true}, nil, nil)
 	waitFor(t, "the paired restored card to be withdrawn", func() bool { _, cancelled := h.counts(); return cancelled == 1 })
 	asked, cancelled := h.counts()
 	if err != nil || out != nil || asked != 0 || cancelled != 1 {
@@ -159,7 +159,7 @@ func TestClaudeQuestionResumeWithIdenticalTranscriptCallsDoesNotGuess(t *testing
 	permission := questionHookInput("PermissionRequest", input, "", path)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	out, err := n.handleHook(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true})
+	out, err := n.hookRequest(ctx, sockRequest{Input: permission, Attempt: "a1", Resume: true}, nil, nil)
 	waitFor(t, "the ambiguous restored card to be withdrawn", func() bool { _, cancelled := h.counts(); return cancelled == 1 })
 	asked, cancelled := h.counts()
 	if err != nil || out != nil || asked != 0 || cancelled != 1 {
@@ -169,7 +169,7 @@ func TestClaudeQuestionResumeWithIdenticalTranscriptCallsDoesNotGuess(t *testing
 	// No PreToolUse is pending in this replacement Node. The outstanding transcript id still isolates Q2.
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel2()
-	out, err = n.handleHook(ctx2, sockRequest{Input: permission, Attempt: "a2"})
+	out, err = n.hookRequest(ctx2, sockRequest{Input: permission, Attempt: "a2"}, nil, nil)
 	waitFor(t, "the outstanding ambiguous card to be withdrawn", func() bool { _, cancelled := h.counts(); return cancelled == 2 })
 	asked, cancelled = h.counts()
 	if err != nil || out != nil || asked != 0 || cancelled != 2 {
@@ -177,13 +177,13 @@ func TestClaudeQuestionResumeWithIdenticalTranscriptCallsDoesNotGuess(t *testing
 	}
 	postInput, _ := json.Marshal(map[string]any{"questions": questions, "answers": map[string]string{"Which?": "A"}})
 	post := questionHookInput("PostToolUse", postInput, "toolu_new", path)
-	if _, err := n.handleHook(context.Background(), sockRequest{Input: post}); err != nil {
+	if _, err := n.hookRequest(context.Background(), sockRequest{Input: post}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	// Q1's Post is deliberately absent: its transcript result already completed it. Q2's Post frees Q3.
 	pre := questionHookInput("PreToolUse", input, "toolu_third", path)
-	if _, err := n.handleHook(context.Background(), sockRequest{Input: pre}); err != nil {
+	if _, err := n.hookRequest(context.Background(), sockRequest{Input: pre}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	ctx3, cancel3 := context.WithCancel(context.Background())
@@ -191,7 +191,7 @@ func TestClaudeQuestionResumeWithIdenticalTranscriptCallsDoesNotGuess(t *testing
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		out, _ := n.handleHook(ctx3, sockRequest{Input: permission, Attempt: "a3"})
+		out, _ := n.hookRequest(ctx3, sockRequest{Input: permission, Attempt: "a3"}, nil, nil)
 		done <- out
 	}()
 	waitFor(t, "the next new question's card", func() bool { asked, _ := h.counts(); return asked == 1 })
@@ -227,7 +227,7 @@ func TestClaudeQuestionResumedBeforeDelayedReplayUsesTranscript(t *testing.T) {
 	close(n.stateMissed) // the first state load failed: the gate opens, the replay waits for a later state
 	replayed := make(chan struct{})
 	go func() {
-		n.replaySpool(context.Background(), sp)
+		n.replay().Run(context.Background(), sp, n.replayed, n.stateReady, n.stateMissed)
 		close(replayed)
 	}()
 	select {
@@ -235,7 +235,7 @@ func TestClaudeQuestionResumedBeforeDelayedReplayUsesTranscript(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the delayed replay did not open the hook gate")
 	}
-	out, err := n.handleHook(context.Background(), sockRequest{Input: permission, Attempt: "a1", Resume: true})
+	out, err := n.hookRequest(context.Background(), sockRequest{Input: permission, Attempt: "a1", Resume: true}, nil, nil)
 	if err != nil || out != nil || len(fh.interactions()) != 0 {
 		t.Fatalf("Resume raced the delayed replay and created a stale card: %v, %v", out, err)
 	}

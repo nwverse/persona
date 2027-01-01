@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -175,7 +177,7 @@ func TestExternalAdapterAssistantAdmission(t *testing.T) {
 	}
 	requireExternalCode(t, f.n.checkExternalAssistant(context.Background(), id, launcher, execution, true), "adapter_scope_required")
 	for _, value := range []string{"on", "not-a-policy"} {
-		t.Setenv(agentSandboxEnv, value)
+		t.Setenv(doctor.SandboxEnv, value)
 		requireExternalCode(t, f.n.checkExternalAssistant(context.Background(), id, launcher, execution, false), "adapter_sandbox_unsupported")
 	}
 }
@@ -263,12 +265,12 @@ func TestExternalAdapterRejectsManagedPolicyPresence(t *testing.T) {
 				if err := os.Mkdir(path, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				claudeManagedSettingsDirs = []string{path}
+				secgate.ClaudeManagedSettingsDirs = []string{path}
 			} else {
 				if err := os.WriteFile(path, []byte(`{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				claudeManagedSettings = []string{path}
+				secgate.ClaudeManagedSettings = []string{path}
 			}
 			requireExternalCode(t, f.n.externalSettingsModeCheck(t.TempDir(), nil, nil), "adapter_config_conflict")
 		})
@@ -470,10 +472,14 @@ done
 
 func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, modelExecution, func(string)) {
 	t.Helper()
-	// Under /tmp with a short name, not the run's TMPDIR: a runner-hosted test's gate socket sits below this root
-	// (<root>/pr4-…/run/runners/<id>.gate), and a unix socket address holds 108 bytes on Linux and 104 on macOS. Under
-	// scripts/test/server_test_env.py's /tmp/pst-…/tmp the path came to 120 bytes or more (#23124).
-	trustRoot, err := os.MkdirTemp("/tmp", "ea-")
+	// Keep the root short for Unix sockets. A sandbox may provide a
+	// user-owned sticky /tmp, which correctly fails the adapter trust check.
+	// Use the test runner's private temporary directory in that case.
+	parent := "/tmp"
+	if info, err := os.Stat(parent); err == nil && !localext.TrustedInfo(info, true, false) {
+		parent = ""
+	}
+	trustRoot, err := os.MkdirTemp(parent, "ea-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +498,7 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 	t.Setenv("TMPDIR", trustRoot)
 	t.Setenv("GOTMPDIR", trustRoot)
 	f := cliTest(t)
-	t.Setenv(agentSandboxEnv, "off")
+	t.Setenv(doctor.SandboxEnv, "off")
 	isolateManagedClaudeSettings(t)
 	t.Setenv("ProgramFiles", trustRoot)
 	root, err := filepath.EvalSymlinks(f.dir)
@@ -557,14 +563,14 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 func isolateManagedClaudeSettings(t *testing.T) {
 	t.Helper()
 	oldFiles := claudeManagedSettingsFiles
-	oldMac, oldMacDirs := claudeManagedSettings, claudeManagedSettingsDirs
-	oldLinux, oldLinuxDirs := claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs
+	oldMac, oldMacDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
+	oldLinux, oldLinuxDirs := secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs
 	claudeManagedSettingsFiles = func() []string { return nil }
-	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-	claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = nil, nil
+	secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
+	secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = nil, nil
 	t.Cleanup(func() {
 		claudeManagedSettingsFiles = oldFiles
-		claudeManagedSettings, claudeManagedSettingsDirs = oldMac, oldMacDirs
-		claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = oldLinux, oldLinuxDirs
+		secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = oldMac, oldMacDirs
+		secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = oldLinux, oldLinuxDirs
 	})
 }
