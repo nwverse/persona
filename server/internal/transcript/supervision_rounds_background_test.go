@@ -95,6 +95,46 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 			t.Fatalf("unknown fold scope round = %+v, want Silent=false", vis)
 		}
 
+		// Pre-upgrade node work folds that contain supervision_finish, interaction_answer, persona_call, or missing/capped
+		// tool_names must fail closed even when owner_alert is explicitly "none".
+		for _, tc := range []struct {
+			name string
+			fold proto.Fold
+		}{
+			{
+				name: "legacy fold with interaction_answer",
+				fold: proto.Fold{Items: 4, Tools: 2, ToolNames: []string{"Read", "mcp__persona__interaction_answer"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
+			},
+			{
+				name: "legacy fold with supervision_finish",
+				fold: proto.Fold{Items: 4, Tools: 2, ToolNames: []string{"Read", "mcp__persona__supervision_finish"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
+			},
+			{
+				name: "legacy fold with persona_call dispatcher",
+				fold: proto.Fold{Items: 4, Tools: 2, ToolNames: []string{"Read", "mcp__persona__persona_call"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
+			},
+			{
+				name: "legacy fold with missing tool_names",
+				fold: proto.Fold{Items: 4, Tools: 2, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
+			},
+			{
+				name: "legacy fold with capped tool_names",
+				fold: proto.Fold{Items: 20, Tools: 10, ToolNames: []string{"T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10"}, OwnerAlert: proto.FoldOwnerAlertNone, UnrecoveredError: proto.FoldErrorNone},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := tc.fold
+				legacy := []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "Supervise", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+					{Seq: 2, TS: t0.Add(2 * time.Second), Role: "assistant", Kind: proto.KindFold, Fold: &f},
+					closeItem(3),
+				}
+				if vis := SupervisionRoundVisibilities(legacy); len(vis) != 1 || vis[0].Silent {
+					t.Fatalf("%s: vis = %+v, want Silent=false", tc.name, vis)
+				}
+			})
+		}
+
 		// An errored interaction_answer that is retried successfully inside a FoldWork run must still fail open
 		// identically for raw and FoldWork pages.
 		retriedAnswer := []proto.Item{

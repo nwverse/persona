@@ -523,7 +523,8 @@ func roundBoundaryFactsWithFold(group []proto.Item, pending, plans map[string]bo
 }
 
 // safeWorkFoldForSilentBackground reports whether a FoldWork placeholder inside a round carries verified clean metadata
-// (known work scope "" or "work", no owner alert, no supervision-user action, and no unrecovered/unknown tool error).
+// (known work scope "" or "work", no owner alert, no supervision-user action, no unrecovered/unknown tool error, and
+// no potentially unverified supervision finish or interaction_answer call hidden by a pre-upgrade node's FoldWork).
 func safeWorkFoldForSilentBackground(f *proto.Fold) bool {
 	if f == nil || (f.Scope != "" && f.Scope != proto.FoldScopeWork) || f.SupervisionUser {
 		return false
@@ -534,7 +535,30 @@ func safeWorkFoldForSilentBackground(f *proto.Fold) bool {
 	if f.UnrecoveredError.IsUnrecovered() || f.UnrecoveredError == proto.FoldErrorUnknown && f.Errors > 0 {
 		return false
 	}
+	if foldMayHideFinishTool(f) {
+		return false
+	}
 	return true
+}
+
+// foldMayHideFinishTool fails closed when a work fold's tool inventory is missing/truncated, contains a meta-dispatcher
+// (persona_call / persona_tool_call), or names supervision_finish / interaction_answer. Pre-upgrade nodes could fold an
+// unverified finish receipt with owner_alert:"none", so silent background classification requires raw receipt evidence
+// whenever any of those tools may be inside a fold.
+func foldMayHideFinishTool(f *proto.Fold) bool {
+	if f.Tools > 0 && len(f.ToolNames) == 0 || len(f.ToolNames) >= proto.FoldToolNamesMax {
+		return true
+	}
+	for _, raw := range f.ToolNames {
+		if compat.IsFoldMetaTool(raw) {
+			return true
+		}
+		switch PersonaToolName(raw) {
+		case "supervision_finish", "interaction_answer", "persona_call", "persona_tool_call":
+			return true
+		}
+	}
+	return false
 }
 
 // completedFoldedBackgroundRound reports whether round is a background round that FoldBackground's own provenance and
