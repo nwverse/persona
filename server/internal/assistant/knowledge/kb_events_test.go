@@ -145,6 +145,39 @@ func TestKBEventsDoNotBlockWritesAndQueueIsBounded(t *testing.T) {
 	}
 }
 
+func TestKBEventsRecoverAfterNilPublisherTransition(t *testing.T) {
+	pub1 := &kbEventTestHub{fakeHub: newFakeHub()}
+	pub2 := &kbEventTestHub{fakeHub: newFakeHub()}
+	var mu sync.Mutex
+	var current EventPublisher = pub1
+	s := New(pub1, Options{EventPublisher: func() EventPublisher {
+		mu.Lock()
+		defer mu.Unlock()
+		p := current
+		if p == pub1 {
+			// Simulate the publisher disappearing right after kbQueueEvent checks it.
+			current = nil
+		}
+		return p
+	}})
+
+	s.kbChanged(kb.Change{Kind: kb.KindChat, ID: "first", What: "metadata"})
+	settleKBEvents(t, s)
+	if got := pub1.eventsNow(); len(got) != 1 {
+		t.Fatalf("first publisher events = %+v, want 1", got)
+	}
+
+	mu.Lock()
+	current = pub2
+	mu.Unlock()
+
+	s.kbChanged(kb.Change{Kind: kb.KindChat, ID: "second", What: "summary"})
+	settleKBEvents(t, s)
+	if got := pub2.eventsNow(); len(got) != 1 {
+		t.Fatalf("second publisher events = %+v, want 1", got)
+	}
+}
+
 type sourceEventTestStore struct {
 	*db.DB
 	*eventstore.Store
