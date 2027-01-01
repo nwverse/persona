@@ -81,7 +81,7 @@ func TestA2ALaunchStartsAgyOnTheCompanion(t *testing.T) {
 		t.Fatalf("writable agy launch = %+v; starts %v", task, starts)
 	}
 	startedLaunch(t, ctx, s, st, parent,
-		`{"machine_id":"box","cwd":"/code/app","launcher":"claude","message_id":"m-claude","text":"Review the change."}`)
+		`{"machine_id":"box","cwd":"/code/app","launcher":"claude","capability":"readonly","message_id":"m-claude","text":"Review the change."}`)
 	if starts = startsOf(h.fakeHub); len(starts) != 2 || !unset(starts[1]["host"]) || starts[1]["permission_mode"] != "plan" {
 		t.Fatalf("a claude launch named a host: %v", starts)
 	}
@@ -96,7 +96,7 @@ func TestA2ALaunchRefusesAReadOnlyStartNoPaneHolds(t *testing.T) {
 	for _, launcher := range []string{"agy", "pi"} {
 		id := "m-" + launcher
 		res := startedCall(ctx, s, parent, "a2a_send",
-			`{"machine_id":"box","cwd":"/code/app","launcher":"`+launcher+`","message_id":"`+id+`","text":"Review the change."}`)
+			`{"machine_id":"box","cwd":"/code/app","launcher":"`+launcher+`","capability":"readonly","message_id":"`+id+`","text":"Review the change."}`)
 		if text := resultText(res); !res.IsError || !strings.HasPrefix(text, launcher+" on box ") ||
 			!strings.Contains(text, "cannot enforce a read-only dispatch") || !strings.Contains(text, "claude") {
 			t.Fatalf("read-only %s launch: %s", launcher, text)
@@ -125,7 +125,7 @@ func TestA2ALaunchRefusesAReadOnlyStartNoPaneHolds(t *testing.T) {
 // whose outcome stays unknown says that Persona could not confirm it.
 func TestA2ALaunchSaysWhyItDidNotStart(t *testing.T) {
 	launch := func(id string) string {
-		return `{"machine_id":"box","cwd":"/code/app","launcher":"agy","message_id":"` + id + `","text":"Review the change."}`
+		return `{"machine_id":"box","cwd":"/code/app","launcher":"agy","capability":"readonly","message_id":"` + id + `","text":"Review the change."}`
 	}
 	t.Run("refused by the node", func(t *testing.T) {
 		s, h, st, parent := startedHostFixture(t, companionLaunchers())
@@ -235,7 +235,7 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	if res := startedCall(dCtx, s, parent, "dispatch_start", dispatch); res.IsError || !strings.Contains(resultText(res), "Task ") {
 		t.Fatalf("dispatch retry: %s", resultText(res))
 	}
-	refused := `{"machine_id":"box","cwd":"/code/app","launcher":"agy","message_id":"m-refused","text":"Review the change."}`
+	refused := `{"machine_id":"box","cwd":"/code/app","launcher":"agy","capability":"readonly","message_id":"m-refused","text":"Review the change."}`
 	for range 2 {
 		if res := startedCall(ctx, s, parent, "a2a_send", refused); !res.IsError || !strings.Contains(resultText(res), "cannot enforce a read-only dispatch") {
 			t.Fatalf("refused launch: %s", resultText(res))
@@ -250,7 +250,7 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 }
 
 // dispatch_start takes the same host: an agy launcher starts on the companion where that runs it, in dispatch_start's
-// own mode (Allow all for agy, dispatchAllowAll), in a pane while no companion runs it, and in the default host when
+// inherited mode, in a pane while no companion runs it, and in the default host when
 // the companion went away. A read-only start (Model configuration › Agents in plan) that its launcher cannot hold is
 // refused before its task is recorded, also without the A2A store; one whose companion went away fails with the
 // node's reason instead of going to a pane.
@@ -283,7 +283,7 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 			}
 			for _, start := range startsOf(h.fakeHub) {
 				if start["permission_mode"] != "bypassPermissions" {
-					t.Fatalf("dispatch_start lost its own mode: %v", start)
+					t.Fatalf("dispatch_start lost the inherited mode: %v", start)
 				}
 			}
 			if task, err := a2ahop.DecodeA2A(st.A2ARequest(ctx, parent.Owner, "d-agy")); err != nil || task == nil || task.Launch.Pending || failedWith(task) != "" {
@@ -295,7 +295,7 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		s, h, _, parent := startedHostFixture(t, companionLaunchers())
 		ctx := t.Context()
 		setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.agy", PermissionMode: "plan"})
-		if res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review the change.","message_id":"d-plan"}`); res.IsError {
+		if res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","capability":"readonly","prompt":"Review the change.","message_id":"d-plan"}`); res.IsError {
 			t.Fatalf("dispatch_start in plan: %s", resultText(res))
 		}
 		starts := startsOf(h.fakeHub)
@@ -306,7 +306,7 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 		h.launcherList = paneLaunchers()
 		h.mu.Unlock()
 		s.models().InvalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
-		if res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"Review without companion.","message_id":"d-plan-pane"}`); res.IsError {
+		if res := startedCall(ctx, s, parent, "dispatch_start", `{"machine":"box","cwd":"/code/app","launcher":"agy","capability":"readonly","prompt":"Review without companion.","message_id":"d-plan-pane"}`); res.IsError {
 			t.Fatalf("dispatch_start in plan without companion: %s", resultText(res))
 		}
 		if starts := startsOf(h.fakeHub); len(starts) != 2 || starts[1]["launcher"] != "agy" || starts[1]["enforce_readonly"] != nil {

@@ -31,6 +31,30 @@ type rolePermEnv struct {
 	st  *roleBoundaryStore
 }
 
+// The manager reads a tool caller from its connected computer's inventory.
+type roleCallerDevices struct {
+	*devices.Devices
+	callers []proto.Session
+}
+
+func (d roleCallerDevices) Summary(machine string) (devices.Summary, bool) {
+	for _, row := range d.callers {
+		if row.MachineID == machine && !row.Assistant {
+			return devices.Summary{ID: machine, Name: machine}, true
+		}
+	}
+	return d.Devices.Summary(machine)
+}
+
+func (d roleCallerDevices) Session(machine, id string) (proto.Session, bool) {
+	for _, row := range d.callers {
+		if row.MachineID == machine && row.SessionID == id {
+			return row, true
+		}
+	}
+	return d.Devices.Session(machine, id)
+}
+
 func newRolePermEnv(t *testing.T, globalTier string, roles map[string]assistantwire.ModelTier, sessions []proto.Session) *rolePermEnv {
 	t.Helper()
 	ctx := context.Background()
@@ -60,7 +84,7 @@ func newRolePermEnv(t *testing.T, globalTier string, roles map[string]assistantw
 	}
 	st := newRoleBoundaryStore(mem)
 	svc := assistant.New(assistant.Options{
-		Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return st },
+		Hub: hub, Devices: roleCallerDevices{devices.New(devices.Options{}), sessions}, Store: func() assistant.Store { return st },
 		Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant",
 	})
 	return &rolePermEnv{svc: svc, hub: hub, st: st}

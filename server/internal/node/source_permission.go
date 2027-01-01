@@ -143,7 +143,9 @@ func (cli codexCLI) attestProcess(p *nodeassistant.Process, id string, current f
 		}
 		release, held := p.TryHoldSettings()
 		if !held {
-			return nodekit.CodexPolicy{}, "", "", "", false
+			// Only contention on this live process permits a second read.
+			policy, thread, turn, _ := c.Proof()
+			return policy, thread, turn, "", false
 		}
 		defer release()
 		mode := n.codexPermissionMode(id)
@@ -156,8 +158,6 @@ func (cli codexCLI) attestProcess(p *nodeassistant.Process, id string, current f
 		return policy, thread, turn, mode, active && p.Origin() != originInbox && current()
 	})
 }
-
-func permissionClass(mode string) string { return nodekit.PermissionClass(mode) }
 
 func (n *Node) putSourcePermission(c net.Conn, params map[string]any, session, name string, args json.RawMessage) {
 	if p := n.sourcePermission(c, session, name, args); p.Valid() {
