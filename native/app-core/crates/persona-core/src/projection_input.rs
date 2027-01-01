@@ -200,7 +200,12 @@ impl TryFrom<String> for Time {
 
 /// Unit variants also accept externally tagged objects. A projection tag must be a string.
 pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    T::deserialize(String::deserialize(d)?.into_deserializer())
+    // Avoid an owned tag for plain JSON strings. Escapes still decode before matching.
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Word<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+    let word = Word::deserialize(d)?;
+    T::deserialize(word.0.as_ref().into_deserializer())
 }
 
 /// As for `word`, an explicit null is allowed but {"variant":null} is not.
