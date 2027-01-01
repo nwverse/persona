@@ -86,9 +86,7 @@ func ChildCases(tool, source string) []ChildCase {
 				cases = append(cases, ChildCase{agent + "-readonly", "readonly", "plan", "", "", ""})
 			}
 		}
-		if tool != "task_spawn" {
-			cases = append(cases, ChildCase{"overwide-narrow", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"})
-		}
+		cases = append(cases, ChildCase{"overwide-narrow", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"})
 		if tool == "a2a_send" {
 			cases = append(cases, ChildCase{"explicit-accept", "workspace", "acceptEdits", "prompting", "workspace", "acceptEdits"})
 		}
