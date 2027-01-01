@@ -51,6 +51,7 @@ func TestPhonePagesUsePlainLanguage(t *testing.T) {
 		"kb_lookup", "owner_aliases", "ui_only", "pending_user_confirm", "vmrss", "vmhwm",
 		"heapalloc", "heapinuse", "gomemlimit", "gogc", "state.json", "events.jsonl",
 		"conversation_deleted", "bad_request", "digest_only", "no_items", "s3",
+		"①", "②", "③", "④", "⑤", "⑥",
 	}
 	for _, p := range pages {
 		for _, locale := range []string{"zh-Hans", "en"} {

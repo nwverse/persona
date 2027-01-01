@@ -130,7 +130,7 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 				line(t.f("……还有 %d 条，在插件页上看", "…%d more on the page", len(fresh)-i))
 				break
 			}
-			line(fmt.Sprintf("- %s %s", facetShort(e.Facet), short(e.Shown(), 80)))
+			line(fmt.Sprintf("- %s · %s", t.facetLabel(e.Facet), short(e.Shown(), 80)))
 		}
 		line(t.s("不对的话在插件页上点「不对」或删掉，立刻撤回。", "If one is wrong, mark it wrong or delete it on the page: it is withdrawn at once."))
 	}
@@ -204,7 +204,7 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 			if i >= 8 {
 				break
 			}
-			line(fmt.Sprintf("- %s %s", facetShort(e.Facet), short(e.Shown(), 80)))
+			line(fmt.Sprintf("- %s · %s", t.facetLabel(e.Facet), short(e.Shown(), 80)))
 			rep.Asked = append(rep.Asked, e.ID)
 		}
 		line(t.s("在插件页上点「对」或「不对」；不回答就照旧。", "Mark them right or wrong on the page; unanswered, they stay as they are."))

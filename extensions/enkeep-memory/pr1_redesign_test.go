@@ -441,7 +441,7 @@ func TestPR1PriorityOnlyMarksDisplayedProposals(t *testing.T) {
 		st.Proposals = append(st.Proposals, &store.Proposal{ID: fmt.Sprintf("K-risk-%03d", i), Status: "pending", Risk: "high"})
 	}
 	st.Proposals = append(st.Proposals, &store.Proposal{ID: "K-kind", Status: "pending", Kind: "portrait_fact", Risk: "low"})
-	home, _ := render(t, a, page{Tab: tabStart}, "en")
+	render(t, a, page{Tab: tabStart}, "en")
 	if st.Proposal("K-risk-000").Shown != "" {
 		t.Fatal("home started expiry")
 	}

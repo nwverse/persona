@@ -62,12 +62,6 @@ func (t tr) facetLabel(f entry.Facet) string {
 	return string(f)
 }
 
-// facetShort is the facet's number alone, for compact controls.
-func facetShort(f entry.Facet) string {
-	return map[entry.Facet]string{entry.Interaction: "①", entry.Tools: "②", entry.Judgement: "③", entry.Workflow: "④",
-		entry.World: "⑤", entry.People: "⑤′", entry.Persona: "⑥"}[f]
-}
-
 func (t tr) grainLabel(g entry.Grain) string {
 	switch g {
 	case entry.Abstract:
