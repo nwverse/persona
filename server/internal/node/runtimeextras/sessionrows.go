@@ -664,6 +664,7 @@ func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtim
 // SanitizeAskInteraction clears caller-supplied card presentation fields and pins the cwd the apps display.
 func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessionCwd, execCwd string) proto.Interaction {
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
+	ix.OutboundReviewState = ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
 	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview, ix.RequiresReview = nil, false, false, nil, false
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false

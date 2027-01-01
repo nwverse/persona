@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -183,7 +184,7 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	recordtest.Put(n.state, startID, recordtest.Row{TaskInstructions: rules, TaskInstructionFile: file, TaskInstructionChannel: "claude"})
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", TaskInstructionFile: file}, startID)
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", TaskInstructionFile: file}, startID)
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {
 		t.Fatalf("restore=%q %v", argv, ok)
 	}

@@ -194,7 +194,7 @@ func TestKeptHealthConversationStillNeedsTheCardThroughTheNextConnection(t *test
 	r := newSpaceRig(t, sendAllowed)
 	keeper := residentOf(r.n)
 	base := r.processIn(filepath.Join(r.state, identity.SpaceHealth), "h1")
-	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, logger: log.New(io.Discard, "", 0)}
+	next := joinTestResident(&Node{dir: t.TempDir(), logger: log.New(io.Discard, "", 0)}, keeper)
 	next.commands.Share(&keeper.gates)
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(r.api.URL, sendAllowed)}}, time.Now())
 	next.commandLink().Proxy() // the proxy goes by the next connection's config from now on

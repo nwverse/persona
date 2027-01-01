@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,10 +19,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
+	"github.com/nwverse/persona/server/internal/workspaceboard/boardstore"
 )
 
 func TestWorkspaceBoardMetadataNeverExecutesSession(t *testing.T) {
@@ -608,15 +611,13 @@ func TestWorkspaceBoardBrowserHarness(t *testing.T) {
 	if os.Getenv("WORKSPACE_BOARD_QA") != "1" {
 		t.Skip("manual isolated browser harness")
 	}
-	databaseURL := os.Getenv("WORKSPACE_BOARD_QA_DATABASE_URL")
-	if databaseURL == "" {
-		databaseURL = os.Getenv("PERSONA_TEST_DATABASE_URL")
-	}
+	databaseURL := cmp.Or(os.Getenv("WORKSPACE_BOARD_QA_DATABASE_URL"), os.Getenv("PERSONA_TEST_DATABASE_URL"))
 	database, err := db.Open(context.Background(), databaseURL, db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
+	store := repositorystore.New(database)
 	makeService := func() *Service {
 		d := newBoardDevs()
 		d.add("computer", func(_ context.Context, method string, p json.RawMessage) (any, error) {
@@ -638,10 +639,10 @@ func TestWorkspaceBoardBrowserHarness(t *testing.T) {
 		})
 		d.setSessions("computer", []proto.Session{{SessionID: "one", Cwd: "/projects/design", SpaceID: "design", SpaceName: "Design", Agent: "codex"}, {SessionID: "two", Cwd: "/projects/design", SpaceID: "design", SpaceName: "Design", Agent: "codex"}})
 		d.add("offline", nil)
-		s, _ := newBoardService(t, database, d)
+		s, _ := newBoardService(t, store, d)
 		return s
 	}
-	initial, err := database.WorkspaceBoard(context.Background())
+	initial, err := store.WorkspaceBoard(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,13 +650,12 @@ func TestWorkspaceBoardBrowserHarness(t *testing.T) {
 		state := initial
 		for _, item := range []struct{ id, mid, space, title, cwd, col string }{{"design", "computer", "design", "Design refresh", "/projects/design", "doing"}, {"api", "computer", "api", "API cleanup", "/projects/api", "todo"}, {"report", "offline", "report", "Report follow-up", "/projects/report", "review"}} {
 			w := qualifyWorkspace(item.mid, proto.Workspace{Source: "herdr", SourceID: item.space})
-			title := item.title
-			state, err = workspaceboard.Apply(state, workspaceboard.Mutation{Action: "add_card", ID: item.id, MachineID: item.mid, WorkspaceID: w.ID, Source: "herdr", SourceID: item.space, Title: &title, Cwd: item.cwd, ColumnID: item.col})
+			state, err = workspaceboard.Apply(state, workspaceboard.Mutation{Action: "add_card", ID: item.id, MachineID: item.mid, WorkspaceID: w.ID, Source: "herdr", SourceID: item.space, Title: &item.title, Cwd: item.cwd, ColumnID: item.col})
 			if err != nil {
 				t.Fatal(err)
 			}
 		}
-		if _, err = database.SaveWorkspaceBoard(context.Background(), initial.Revision, state); err != nil {
+		if _, err = store.SaveWorkspaceBoard(context.Background(), initial.Revision, state); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -800,7 +800,7 @@ func TestWorkspaceBoardBatchFailuresDoNotCommitOrBroadcast(t *testing.T) {
 		{"missing revision", `{"action":"batch_cards","changes":[{"id":"a","pinned":true}]}`, roleFull, nil, 400, 0},
 		{"read only", valid, roleAnswer, nil, 403, 0},
 		{"read conflict", strings.Replace(valid, `"revision":0`, `"revision":1`, 1), roleFull, nil, 409, 0},
-		{"save conflict", valid, roleFull, db.ErrWorkspaceBoardConflict, 409, 1},
+		{"save conflict", valid, roleFull, boardstore.ErrWorkspaceBoardConflict, 409, 1},
 		{"store unavailable", valid, roleFull, errors.New("store unavailable"), 503, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

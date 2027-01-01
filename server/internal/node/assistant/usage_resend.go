@@ -65,7 +65,7 @@ func NewTurnUsageActions(
 // process go that holds the inflated count, and resends a message refused as too long because of it, at most once per
 // UsageRetryEvery unless a Stop, close or newer message comes first. again was registered before the refused turn ended;
 // nil when it was not refused as too long.
-func CheckTurnUsage(p *Process, path string, again *Again, retries *UsageRetries, warm *WarmPool, actions TurnUsageActions, logf func(string, ...any)) {
+func (o *Owner) CheckTurnUsage(p *Process, path string, again *Again, warm *WarmPool, actions TurnUsageActions, logf func(string, ...any)) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -94,7 +94,7 @@ func CheckTurnUsage(p *Process, path string, again *Again, retries *UsageRetries
 	if actions.takeForRetry == nil || !actions.takeForRetry(id, p) {
 		return
 	}
-	mayRetry := retries != nil && retries.Take(id, time.Now())
+	mayRetry := o.usageRetries.Take(id, time.Now())
 	if warm != nil {
 		warm.Forget(id)
 	}

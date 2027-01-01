@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +11,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
 // Universal orca helpers for every node compile shard. Mechanically split from the former
@@ -232,7 +234,7 @@ func orcaWorktreeNode(t *testing.T) *orcaWorktreeFixture {
 		if _, err := git(t.Context(), repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
 			args = []string{"worktree", "add", "--", path, branch}
 		}
-		if out, err := gitRun(t.Context(), repo, gitOpTimeout, args...); err != nil {
+		if out, err := scan.GitRun(t.Context(), repo, scan.GitOpTimeout, args...); err != nil {
 			return orcarttest.Fail{Code: "git: " + out}
 		}
 		id := "repo1::" + path

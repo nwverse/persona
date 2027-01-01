@@ -39,7 +39,7 @@ func (c *autoExt) Describe(_ context.Context, name string, args json.RawMessage)
 	c.mu.Lock()
 	c.described = append(c.described, string(args))
 	c.mu.Unlock()
-	return connector.Action{Name: name}, name + " " + string(args), nil
+	return connector.Action{Name: name, Preview: &proto.ApprovalMessagePreview{Channel: "message_send", Operation: "send", Body: "full body"}}, name + " " + string(args), nil
 }
 func (c *autoExt) Do(_ context.Context, name string, args json.RawMessage) (string, error) {
 	c.mu.Lock()
