@@ -293,4 +293,3 @@ func TestRecordingAuxWriteSealedTrimmedMetaAndFailClosed(t *testing.T) {
 		t.Fatalf("undecodable meta.json must not allow aux write, got writes=%d", plainCore.writes)
 	}
 }
-

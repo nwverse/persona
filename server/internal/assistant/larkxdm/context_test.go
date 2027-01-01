@@ -250,4 +250,3 @@ func TestReadLarkxDMProjectSummariesDecodesSealedAndRejectsOpaqueWithoutDecoder(
 		t.Fatalf("expected no guest session start after SummaryDecoder failure, got %d", len(hFail.starts))
 	}
 }
-

@@ -1847,4 +1847,3 @@ func TestStoreSPIRound8DistillSummaryHashTransientOpenErrorAndRecordingCoreMeta(
 		t.Fatalf("decoded trimmed meta = (%+v, %v), raw=%s", decoded, err, openedMeta)
 	}
 }
-

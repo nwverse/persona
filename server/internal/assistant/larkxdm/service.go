@@ -90,12 +90,12 @@ type Service struct {
 	workspace      WorkspaceHost
 	threadBinder   FullSessionThreadBinder
 	summaryDecoder SummaryDecoder
-	once         sync.Once
-	policyMu     sync.RWMutex
-	book         larkxDMBook
-	starts       visitorStarts // the visitors' starts (visitor_starts.go)
-	review       func(context.Context, string, string) (reviewDecision, error)
-	newID        func() string
+	once           sync.Once
+	policyMu       sync.RWMutex
+	book           larkxDMBook
+	starts         visitorStarts // the visitors' starts (visitor_starts.go)
+	review         func(context.Context, string, string) (reviewDecision, error)
+	newID          func() string
 	// unrestricted reports the owner's explicit default-off escape for full DM sessions.
 	unrestricted func(context.Context) bool
 }
