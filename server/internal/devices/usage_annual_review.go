@@ -187,7 +187,7 @@ func (d *Devices) annualReview(ctx context.Context, year int, now time.Time) (de
 
 	bounds := annualReviewDayBounds(year, now, loc)
 	if len(bounds) < 2 {
-		_, out.Stored = d.opts.Store.(usageProjectStore)
+		_, out.Stored = d.usageProjectStore()
 		return out, nil
 	}
 

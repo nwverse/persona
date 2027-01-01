@@ -28,5 +28,4 @@ internal/rpc
 internal/telemetry
 internal/textfmt
 internal/transcript
-internal/usagemeter
 internal/wireids

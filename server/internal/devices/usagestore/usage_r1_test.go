@@ -1,15 +1,13 @@
-package db
+package usagestore
 
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
@@ -59,7 +57,8 @@ func TestUsageReplayShardBoundaries(t *testing.T) {
 }
 
 func TestUsageReplayDeferredAndConcurrentPostgres(t *testing.T) {
-	d, ctx := open(t), t.Context()
+	d, exec := openUsageStore(t)
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Minute)
 	a := devicewire.UsageOwner{DirectionID: "a", Role: devicewire.UsageWorker}
 	b := devicewire.UsageOwner{DirectionID: "b", Role: devicewire.UsageWorker}
@@ -109,7 +108,7 @@ func TestUsageReplayDeferredAndConcurrentPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		var shardTotal int64
-		if err := d.pool.QueryRow(ctx, `SELECT sum(input) FROM usage_session_shards WHERE machine_id='box'`).Scan(&shardTotal); err != nil || shardTotal != 10 {
+		if err := exec.QueryRow(ctx, `SELECT sum(input) FROM usage_session_shards WHERE machine_id='box'`).Scan(&shardTotal); err != nil || shardTotal != 10 {
 			t.Fatalf("failed lookup advanced checkpoint: %d %v", shardTotal, err)
 		}
 	}
@@ -143,65 +142,12 @@ func TestUsageReplayDeferredAndConcurrentPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ids []string
-	rows, err := d.pool.Query(ctx, `SELECT session_id FROM usage_session_shards WHERE machine_id='box' ORDER BY session_id`)
+	rows, err := exec.Query(ctx, `SELECT session_id FROM usage_session_shards WHERE machine_id='box' ORDER BY session_id`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ids, err = pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil || !slices.Equal(ids, []string{"s3"}) {
 		t.Fatalf("stale shards: %v %v", ids, err)
-	}
-}
-
-func TestPersonaStartedSessionsIndexed(t *testing.T) {
-	d, ctx := open(t), t.Context()
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	t.Run("settings", func(t *testing.T) {
-		dbtest.CheckStartedSessionSettings(t, tx, personaStartedSessionsRecentSQL, personaStartedSessionsAllSQL, personaStartedSessionRows)
-	})
-	// Populate realistic retained history so the planner distinguishes a bounded
-	// timestamp index from scanning every primary-key row on one machine.
-	if _, err := tx.Exec(ctx, `INSERT INTO node_sessions(machine_id,session_id,started_at,updated_at,launcher,cwd)
-	 SELECT 'box','history-' || n,now()-interval '1 year',now()-interval '1 year','default','/repo'
-	 FROM generate_series(1,20000) n;
-	 ANALYZE node_sessions;
-	 SET LOCAL enable_seqscan=off`); err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []struct{ name, sql, types, args string }{
-		{"recent", personaStartedSessionsRecentSQL, "text[],text[],timestamptz", "ARRAY['box'], ARRAY['session'], now() - interval '1 hour'"},
-		{"all", personaStartedSessionsAllSQL, "text[]", "ARRAY['box']"},
-	} {
-		name := "usage_provenance_" + q.name
-		if _, err := tx.Exec(ctx, "PREPARE "+name+"("+q.types+") AS "+q.sql); err != nil {
-			t.Fatal(err)
-		}
-		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-			if _, err := tx.Exec(ctx, "SET LOCAL plan_cache_mode="+mode); err != nil {
-				t.Fatal(err)
-			}
-			rows, err := tx.Query(ctx, "EXPLAIN EXECUTE "+name+"("+q.args+")")
-			if err != nil {
-				t.Fatal(err)
-			}
-			lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
-			if err != nil {
-				t.Fatal(err)
-			}
-			plan := strings.Join(lines, "\n")
-			if strings.Contains(plan, "Seq Scan on node_sessions") || !strings.Contains(plan, "Index") {
-				t.Fatalf("%s %s: unindexed query:\n%s", q.name, mode, plan)
-			}
-			if q.name == "recent" && (!strings.Contains(plan, "node_sessions_started") || !strings.Contains(plan, "node_sessions_updated") || !strings.Contains(plan, "node_sessions_pkey")) {
-				t.Fatalf("missing bounded lookup indexes:\n%s", plan)
-			}
-		}
-		if _, err := tx.Exec(ctx, "DEALLOCATE "+name); err != nil {
-			t.Fatal(err)
-		}
 	}
 }

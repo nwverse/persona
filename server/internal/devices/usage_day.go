@@ -66,7 +66,7 @@ func (d *Devices) usageDayFor(ctx context.Context, cal time.Time, loc *time.Loca
 	start := usageDayStart(y, m, dd, loc)
 	end := usageDayStart(y, m, dd+1, loc)
 	if !end.After(start) {
-		_, stored := d.opts.Store.(usageProjectStore)
+		_, stored := d.usageProjectStore()
 		return devicewire.UsageDay{
 			Date:     cal.Format(time.DateOnly),
 			Zone:     loc.String(),
