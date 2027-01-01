@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/autofresh"
@@ -979,48 +978,30 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			AuditFleetAutonomy: func(context.Context, string, string, string, string, string, string, json.RawMessage, json.RawMessage, string, json.RawMessage, proto.DecisionClass, func(context.Context) error) error {
 				return nil
 			},
-			CardWait:                      func() time.Duration { return time.Second },
-			Direction:                     func(context.Context, string) (string, bool, bool) { return "", false, true },
 			DispatchScheduleGuard:         func(context.Context, string, string) error { return nil },
 			EnsureTodosLoaded:             func(context.Context) error { return nil },
 			InternalFleetAutonomyCallerOK: func(context.Context, string, string) bool { return false },
-			IsGuest:                       func(context.Context, string, string) bool { return false },
-			IsPageRoutineConversation:     func(context.Context, string, string) bool { return false },
 			KnownSpace:                    func(context.Context, string) (string, error) { return "", nil },
 			SourceRequiresChosenSender:    func(string) bool { return false },
 			SavedLeaders:                  func(context.Context) ([]string, bool) { return nil, true },
 			MainOn:                        func(context.Context, string, string) bool { return false },
-			OwnerTurnTexts:                func(context.Context, string, string) ([]string, bool) { return nil, false },
 			TodoTitle:                     func(string) (string, bool) { return "", false },
 			TodosChanged:                  func(context.Context) {},
-			ToolsNamed:                    func(context.Context, ...string) []proto.Tool { return nil },
 			TrackTitle:                    func(context.Context, string) (string, bool) { return "", false },
-			WaitPreparedCard: func(context.Context, proto.Interaction, approvalops.Operation) (approvalops.Outcome, error) {
-				return approvalops.Outcome{}, nil
-			},
-			WatchesChanged: func(context.Context) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewExternalSources(nil, nonNilRequest, full) })
 		assertMissingPortPanic(t, "Request", func() { NewExternalSources(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ExternalSourcesPorts]{
 			{"AuditFleetAutonomy", func(p *ExternalSourcesPorts) { p.AuditFleetAutonomy = nil }},
-			{"CardWait", func(p *ExternalSourcesPorts) { p.CardWait = nil }},
-			{"Direction", func(p *ExternalSourcesPorts) { p.Direction = nil }},
 			{"DispatchScheduleGuard", func(p *ExternalSourcesPorts) { p.DispatchScheduleGuard = nil }},
 			{"EnsureTodosLoaded", func(p *ExternalSourcesPorts) { p.EnsureTodosLoaded = nil }},
 			{"InternalFleetAutonomyCallerOK", func(p *ExternalSourcesPorts) { p.InternalFleetAutonomyCallerOK = nil }},
-			{"IsGuest", func(p *ExternalSourcesPorts) { p.IsGuest = nil }},
-			{"IsPageRoutineConversation", func(p *ExternalSourcesPorts) { p.IsPageRoutineConversation = nil }},
 			{"KnownSpace", func(p *ExternalSourcesPorts) { p.KnownSpace = nil }},
 			{"SavedLeaders", func(p *ExternalSourcesPorts) { p.SavedLeaders = nil }},
 			{"MainOn", func(p *ExternalSourcesPorts) { p.MainOn = nil }},
-			{"OwnerTurnTexts", func(p *ExternalSourcesPorts) { p.OwnerTurnTexts = nil }},
 			{"TodoTitle", func(p *ExternalSourcesPorts) { p.TodoTitle = nil }},
 			{"TodosChanged", func(p *ExternalSourcesPorts) { p.TodosChanged = nil }},
-			{"ToolsNamed", func(p *ExternalSourcesPorts) { p.ToolsNamed = nil }},
 			{"TrackTitle", func(p *ExternalSourcesPorts) { p.TrackTitle = nil }},
-			{"WaitPreparedCard", func(p *ExternalSourcesPorts) { p.WaitPreparedCard = nil }},
-			{"WatchesChanged", func(p *ExternalSourcesPorts) { p.WatchesChanged = nil }},
 			{"SourceRequiresChosenSender", func(p *ExternalSourcesPorts) { p.SourceRequiresChosenSender = nil }},
 		}, func(p ExternalSourcesPorts) { NewExternalSources(nonNilBase, nonNilRequest, p) })
 		if NewExternalSources(nonNilBase, nonNilRequest, full) == nil {

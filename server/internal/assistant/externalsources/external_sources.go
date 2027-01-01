@@ -157,7 +157,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 // DirectionExists says whether direction id exists: in the direction book, or named a leader in the saved settings
 // before the book is reconciled.
 func (c *Component) DirectionExists(ctx context.Context, id assistantwire.ExternalTargetID) (bool, error) {
-	_, exists, loaded := c.host.Direction(ctx, string(id))
+	_, exists, loaded := c.directionSnapshot(ctx, string(id))
 	if !loaded {
 		return false, errors.New("could not read directions")
 	}

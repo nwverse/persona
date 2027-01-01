@@ -1080,7 +1080,7 @@ The trace contains the fixture and matrix requests only. Omit both trace options
 `persona_core_project_rewind_edit` returns an empty buffer on failure. `NativeBridge.projectRewindEdit` returns
 an empty string, never a successful decision. Neither symbol ships in Android Release. The HarmonyOS hook
 `coreProjectRewindEdit` is optional. `projectRewindEditOrFallback` runs the caller's pure TypeScript reader
-once on an unavailable hook, native failure or rejected result. No page uses this replay.
+once on an unavailable hook, native failure or rejected result. The live readers supply a cache, not a synchronous replay.
 
 ## Graph layout, pending minutes and cache estimates (#52893)
 
@@ -1401,6 +1401,22 @@ cover real host JNI, malformed replies and a stalled queue. All comparisons use 
 [Release checks](../../android/app/src/testRelease/java/persona/android/ProjectionReleaseCallSitesTest.kt)
 inspect the callers, generated siblings and inert stubs before shrinking.
 
+### Edit eligibility, branch views, forwarding and relative time (#52927)
+
+- The Android domain jar is shared. Observe `Rewind.eligibility` at the chat menu before its action-service
+  override, and `BranchView.resolve` with the same selected branch and loaded snapshot. The worker sends
+  ownership marks, effective live flags, anchors, versions and IDs, not message text, previews or feed bodies.
+  Kotlin can show a guest image action or infer a detached branch banner that the native result lacks.
+- `ChatLinkContext.xml` supplies each encoded forward. `ForwardMessage.read` and `readAll` supply the full
+  parse before filtering. The Debug chat adapter maps attributes, origins, adjacent groups and remaining text
+  on the worker. Preserve differences in whitespace, entities and non-leading blocks. Never read photo data.
+- `relativeTime` in chat and Agents compares the actual pre-localization choice using the supplied instants.
+  The worker resolves both calendar dates with the captured zone. Whole units, yesterday, elapsed days and
+  month/day without a year remain local choices, even when the native reader rounds up or shows a date.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/RewindForwardTimeProjectionTest.kt)
+exercise host JNI, validation, disagreement and dropped work. Release removes the guarded calls before R8.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -1409,7 +1425,8 @@ row objects in the same order and the same file summaries with or without the na
 layout, theme, copy, control, navigation or interaction changes. No screen waits for a result or receives a second
 update from Rust. A background completion only fills a disposable cache; it cannot mutate a row or publish UI state.
 
-`NativeCore` registers optional `@Concurrent` functions and passes only strings to `taskpool`. The synchronous reader immediately
+`NativeCore` registers optional `@Concurrent` functions and passes strings or an owned file prefix to `taskpool`.
+The synchronous reader immediately
 uses the existing TypeScript implementation on a miss, rejection, missing hook, incompatible input or invalid reply.
 A later read can reuse a validated result only for the exact same input. Large snapshots and permission
 specs keep one pair. Short tool names keep eight per operation and token labels keep 32, evicting the oldest
@@ -1473,6 +1490,18 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   to the same static driver ID. Blank defaults, unknown IDs and descriptors still follow the client.
   Each scalar slot keeps at most 16 answers. [Consumer tests](../../harmony/tests/core-host/forward-time-agent-consumers.test.mjs)
   check skipped local work, rejected answers and stale tasks after clear, reset and rebind.
+- `evaluateRewindEligibility` and `evaluateRewindPoint` (#52927) have separate eight-entry caches. Keep
+  descriptor-dependent legacy decisions local. Only an any-point request needs the text for draft restoration.
+  `projectBranchView` caches one complete ID projection with at most 128 rows and 128 versions. Resolve IDs
+  against the current snapshot, keep its partial flag and bypass ambiguous identities. Never execute a rewind.
+- `offersReplyTranslation` uses the finished reply already held by the model. Four entries distinguish the
+  exact text, hint and target. Require agreement on the hint family and all three offers. The model has no
+  original byte count, so do not infer one from a clip marker or try to hydrate a reply.
+- `detectRichFileKind` can skip rich preview checks for a validated script/stream extension. MIME and text
+  flags still decide the result. `decodeArchivePreviewText` can skip the NUL scan of a matching prefix of
+  at most 576 bytes. It still checks the suffix and decodes text locally. An unknown MIME cannot choose
+  either path. [Host tests](../../harmony/tests/core-host/rewind-language-file-consumers.test.mjs) cover
+  all six slots, including subarray offsets, late completion and the original local fallback.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
