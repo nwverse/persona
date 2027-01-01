@@ -102,7 +102,7 @@ func (s *Service) relateBatches(ctx context.Context, c assistantwire.InboxSource
 
 // relateBatch relates one batch: by the model, else by the connector's fallback; then has each event written.
 func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing) {
-	fullCfg, allowed := s.inboxVisibilityBatchAllowed(ctx, c.ID, t)
+	fullCfg, allowed := s.inboxAccess().BatchAllowed(ctx, c.ID, t)
 	if !allowed {
 		s.noteGroupWhy(c.ID, "chat visibility or its configuration withheld this batch before any model or connector read")
 		return

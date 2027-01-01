@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -14,17 +15,29 @@ import (
 
 const maxBodyBytes = 1 << 20
 
-// machinePattern bounds a machine identifier: 1 to 128 characters of letters, digits, dot, underscore, colon, at or
-// dash. Every Skydive route refuses anything else before touching the controller map or the host seam.
+// machinePattern bounds a canonical machine id: 1 to 128 characters of letters, digits, dot, underscore, colon, at or
+// dash. Resolved canonical ids must match it before any controller map entry or host call happens.
 var machinePattern = lazyre.New(`^[A-Za-z0-9._:@-]{1,128}$`)
 
-func validMachine(machine string) bool {
-	return machinePattern.MatchString(machine)
+func validCanonicalMachine(machine string) bool { return machinePattern.MatchString(machine) }
+
+// validMachineInput bounds a raw HTTP machine input accepted as a display name, id or ssh alias: 1 to 128 runes with
+// no ASCII control character. The host resolves it to a canonical id before controller lookup.
+func validMachineInput(machine string) bool {
+	if machine == "" || utf8.RuneCountInString(machine) > 128 {
+		return false
+	}
+	for _, r := range machine {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func machineRequired(w http.ResponseWriter, machine string) bool {
-	if !validMachine(machine) {
-		writeJSON(w, http.StatusBadRequest, errorResponse{Code: "bad_machine", Message: "machine must be 1-128 characters of letters, digits, dot, underscore, colon, at or dash"})
+	if !validMachineInput(machine) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Code: "bad_machine", Message: "machine must be 1-128 characters without control characters"})
 		return false
 	}
 	return true

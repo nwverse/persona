@@ -71,8 +71,10 @@ func (m Module) Register(h modapi.Host) error {
 	if err := addWorkspaceRoutes(h, config, governance, governanceRoutes(governance)); err != nil {
 		return err
 	}
-	// The OKR write/collection feature is retired: the four record collections stay frozen and only the read board
-	// route/tool remain. The direction port supplies tenure resolution; the lead authority guards the read tool.
+	// The legacy OKR collections stay frozen and read-only. The new independent direction_okr and
+	// direction_metrics records own the lightweight OKR and optional observation board; the legacy
+	// GET route projects the new records for old phone clients. The direction port supplies existence
+	// checks and tenure; the lead authority guards every OKR/metrics tool.
 	okr := newOKRStore(h.Records())
 	if config != nil {
 		okr.directions = config

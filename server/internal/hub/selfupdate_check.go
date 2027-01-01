@@ -62,7 +62,7 @@ func (h *Hub) layerInputs() ([]updatelayers.ManagerInput, []updatelayers.NodeInp
 		managers = append(managers, updateprogram.LayerManager{ID: p.ID, Name: p.Name, Switch: p.Switch})
 	}
 	var nodes []updateprogram.LayerNode
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		nodes = append(nodes, updateprogram.LayerNode{ID: m.ID, Name: m.Name, DeployPhase: m.DeployPhase, LegacyRunners: m.LegacyRunners})
 	}
 	return updateprogram.LayerInputs(managers, nodes)
@@ -74,18 +74,19 @@ func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	pendingCards, _ := h.reported.cards.Snapshot()
 	f := updateprogram.BusyFleet{Cards: pendingCards, LocalSlot: h.slot != nil,
 		HubOnly: h.slot != nil && !h.upd.nodesEnabled(), Lang: h.userLang()}
-	for _, m := range h.machinesNow() {
-		deploying := m.snapshot().Deploying
-		m.mu.Lock()
-		info := m.info
-		m.mu.Unlock()
-		list, archived := m.keptWhole()
-		f.Machines = append(f.Machines, updateprogram.MachineActivity{
-			ID: m.cfg.ID, Name: m.name(), Info: info, Local: m.cfg.Kind == "local", Deploying: deploying,
-			Sessions: list, Archived: archived,
-		})
+	for _, m := range h.reg().MachinesNow() {
+		f.Machines = append(f.Machines, m.activity())
 	}
 	return f
+}
+
+func (m *Machine) activity() updateprogram.MachineActivity {
+	deploying := m.snapshot().Deploying
+	list, archived := m.keptWhole()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local", Deploying: deploying,
+		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived}
 }
 
 func (h *Hub) updateBusy() []busyItem { return updateprogram.ActivityBusy(h.busyFleet()) }
@@ -99,7 +100,7 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	lang := h.userLang()
 	name := device
 	var sessions []busyItem
-	if m := h.machineByID(device); m != nil {
+	if m := h.reg().MachineByID(device); m != nil {
 		pendingCards, _ := h.reported.cards.Snapshot()
 		cards := updateprogram.UnwaitedCards(pendingCards)
 		m.mu.Lock()
@@ -118,19 +119,16 @@ func (h *Hub) verifyIdleRoster(reserve bool) error {
 	return h.verifyIdleOf(reserve, func(owner string) bool { return owner != busAssistant || !h.assistantProc.Asked() })
 }
 
-// verifyIdleOf supplies the Hub's roster and connection facts to updateprogram's idle checker. Source is called under
-// m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
 func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
-	f := updateprogram.IdleFleet[*Machine]{
-		Machines: h.machinesNow,
-		MissingEntry: func() (string, bool) {
-			for _, entry := range h.knownEntries() {
-				if h.machineByID(entry.ID) == nil {
-					return entry.ID, true
-				}
-			}
-			return "", false
-		},
+	return updateprogram.VerifyIdleOf(h.idleFleet(), asked, reserve)
+}
+
+// idleFleet supplies the Hub's roster and connection facts to updateprogram's idle checker. Source is called under
+// m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
+func (h *Hub) idleFleet() updateprogram.IdleFleet[*Machine] {
+	return updateprogram.IdleFleet[*Machine]{
+		Machines:     h.reg().MachinesNow,
+		MissingEntry: h.reg().MissingEntry,
 		DevicesOwner: h.devicesOwner,
 		DevicesUp:    h.devicesUp,
 		Owner:        func(m *Machine) string { return m.ownerOrCarrier() },
@@ -142,7 +140,6 @@ func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
 			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info, m.owner, m.cfg.ID, m.sessions, cards,
 				m.online, m.listedOnce && !time.Now().Before(m.warmUntil))
 		},
-		Busy: h.updateBusy,
+		Activity: (*Machine).activity, Fleet: h.busyFleet, BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
 	}
-	return updateprogram.VerifyIdleOf(f, asked, reserve)
 }

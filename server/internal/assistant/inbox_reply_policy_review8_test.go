@@ -182,7 +182,7 @@ func TestInboxReplyPolicyIdenticalReplacementRequiresFreshIndependentReviewLegac
 		t.Fatal(err)
 	}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy.RequireIndependentReview = true })
-	h.Service.classifyInboxReplyPolicies(t.Context(), h.in.cfg.ReplyPolicy)
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), h.in.cfg.ReplyPolicy)
 	if !it.ReplyReviewed {
 		t.Fatal("test setup did not reclassify the original item with independent review")
 	}

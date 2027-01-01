@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -73,6 +74,16 @@ func TestLedgerViewsAndRecovery(t *testing.T) {
 		b.ResumeSetup(t.Context(), "server", "", func(a, b string) bool { return a == b })
 		failIf(t, len(b.SetupTargets()) != 0 || !pick(t, b, "side"), "the setup changed, and it still waits")
 		b.EndPicked()
+	})
+	t.Run("the owner asks for what a setup holds", func(t *testing.T) {
+		for code, timed := range map[string]bool{"launcher_missing": true, assistantwire.CodeCodexHomeMismatch: false} {
+			b := ledgerOf(t, &ledgerHost{}, state{Queue: linesOf(map[string][]Message{"side": {sendFrom("a", "one")}})})
+			b.PaceFailure("server", "server", "side", &rpc.Error{Code: code})
+			failIf(t, b.timed("side") != timed || pick(t, b, "side"), "%s: timer %v, or it goes on trying", code, b.timed("side"))
+			failIf(t, b.RetryNow(t.Context(), "other") || pick(t, b, "side"), "%s: asking for another conversation ends the hold", code)
+			failIf(t, !b.RetryNow(t.Context(), "side") || b.timed("side") || !pick(t, b, "side"), "%s: the owner asked, and it still waits", code)
+			b.EndPicked()
+		}
 	})
 	t.Run("a conversation that takes nothing", func(t *testing.T) {
 		b := ledgerOf(t, &ledgerHost{}, state{})

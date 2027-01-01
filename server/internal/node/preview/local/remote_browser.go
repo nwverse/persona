@@ -177,13 +177,9 @@ func startRemotePreviewBrowser(ctx context.Context, allowPrivate bool) (*preview
 	b.proxyAuth = proxy.auth
 	if profile.Ephemeral {
 		remoteBrowserEphemeral.Store(b, true)
-	}
-	stop := b.stop
-	b.stop = func() {
-		remoteBrowserEphemeral.Delete(b)
-		if stop != nil {
-			stop()
-		}
+		// The exit goroutine may already have called b.stop before this line (a browser that exits during startup);
+		// addStopHook runs the cleanup now in that case and on stop otherwise, without overwriting b.stop.
+		b.addStopHook(func() { remoteBrowserEphemeral.Delete(b) })
 	}
 	return b, nil
 }

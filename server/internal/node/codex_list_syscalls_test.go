@@ -7,19 +7,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -123,16 +124,8 @@ func TestCodexSharedRemoteInAndDesktopRunningUsePass(t *testing.T) {
 	if err := os.Symlink(realHome, alias); err != nil {
 		t.Fatal(err)
 	}
-	remote := &codexRemote{
-		spec:  proto.CodexServer{ID: "r1", Home: realHome, Endpoint: codexhome.ControlEndpoint(realHome)},
-		ready: true,
-		wire:  &nodeassistant.CodexConn{},
-	}
-	n.codices.mu.Lock()
-	n.codices.remotes[remote.spec.ID] = remote
-	n.codices.desktopHomes = map[string]bool{realHome: true}
-	n.codices.mu.Unlock()
-
+	fixtureDiscovery{Node: n, process: codexdiscovery.Process{Home: realHome, Desktop: true}}.discover()
+	_, remote := connectRemoteFixture(t, n, realHome, "r1")
 	pass := newListRound()
 	evalCalls := map[string]int{}
 	pass.fs.evalPath = func(path string) (string, error) {
@@ -140,14 +133,14 @@ func TestCodexSharedRemoteInAndDesktopRunningUsePass(t *testing.T) {
 		return filepath.EvalSymlinks(path)
 	}
 	for range 5 {
-		if got := n.codexSharedRemoteIn(alias, pass.files()); got != remote {
+		if got := n.codexPool.SharedRemote(alias, pass.files().realPath); got != remote {
 			t.Fatalf("codexSharedRemoteIn = %v, want %v", got, remote)
 		}
 	}
 	if evalCalls[alias] != 1 {
 		t.Fatalf("codexSharedRemoteIn resolved %q %d times in one pass, want 1", alias, evalCalls[alias])
 	}
-	if got := n.codexSharedRemoteIn(alias, nil); got != remote {
+	if got := n.codexPool.SharedRemote(alias, nil); got != remote {
 		t.Fatalf("codexSharedRemote = %v, want %v", got, remote)
 	}
 
@@ -237,7 +230,7 @@ func TestCodexSourceArchivedSkipsEvalSymlinks(t *testing.T) {
 		pass := newListRound()
 		pass.fs.evalPath = eval
 		return func(path string) bool {
-			return n.codexSourceArchived(remoteRaw, codexSource{home: home, thread: remoteRaw, path: path}, pass.codexFacts())
+			return n.codexSourceArchived(remoteRaw, codexdaemon.NewSource(home, remoteRaw, path), pass.codexFacts())
 		}
 	})
 }
@@ -245,13 +238,12 @@ func TestCodexSourceArchivedSkipsEvalSymlinks(t *testing.T) {
 func TestCodexSessionsInEarlySkipsDBGuardians(t *testing.T) {
 	home := t.TempDir()
 	n := remoteTestNode(t)
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}, LegacyHome: home})
 	const guardianID = "019a0000-0000-7000-8000-000000000701"
 	const normalID = "019a0000-0000-7000-8000-000000000702"
-	n.codices.mu.Lock()
-	n.codices.threads[guardianID] = codexSource{home: home, thread: guardianID}
-	n.codices.threads[normalID] = codexSource{home: home, thread: normalID}
-	n.codices.mu.Unlock()
+
+	fixtureSource(n.codexPool, guardianID, codexdaemon.NewSource(home, guardianID, ""))
+	fixtureSource(n.codexPool, normalID, codexdaemon.NewSource(home, normalID, ""))
 
 	guardianRow := appdb.Thread{ID: guardianID, Source: `{"subagent":{"other":"guardian"}}`, Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
 	normalRow := appdb.Thread{ID: normalID, Source: "vscode", Title: "normal-chat", Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
@@ -260,7 +252,13 @@ func TestCodexSessionsInEarlySkipsDBGuardians(t *testing.T) {
 
 	pass := newListRound()
 	pass.rollouts.paginated[home] = nil
-	pass.codex.apps[home] = &codexAppState{projectless: map[string]bool{normalID: true}}
+	if err := os.WriteFile(filepath.Join(home, ".codex-global-state.json"), []byte("{\"projectless-thread-ids\":[\""+normalID+"\"]}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pass.codex.apps[home] = codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
+	if !pass.codex.apps[home].Listed(normalID) {
+		t.Fatal("missing listed chat")
+	}
 	pass.rollouts.looks[home] = &missLook{}
 	pass.codex.checkedRolloutPaths = map[string]bool{home: true}
 
@@ -281,9 +279,8 @@ func TestAssistantSessionRouteSkipsCodexTranscriptLookup(t *testing.T) {
 	n := remoteTestNode(t)
 	const codexID = "019a0000-0000-7000-8000-000000000801"
 	rollout := filepath.Join(home, "sessions", "2026", "12", "15", "rollout-2026-12-15T00-00-00-"+codexID+".jsonl")
-	n.codices.mu.Lock()
-	n.codices.threads[codexID] = codexSource{home: home, thread: codexID, path: rollout}
-	n.codices.mu.Unlock()
+
+	fixtureSource(n.codexPool, codexID, codexdaemon.NewSource(home, codexID, rollout))
 
 	pass := newListRound()
 	stats := 0
@@ -420,16 +417,15 @@ func TestSessionListPollArchiveStatCompressedRollouts(t *testing.T) {
 		if err := os.Chtimes(p, day, day); err != nil {
 			t.Fatal(err)
 		}
-		n.registerCanonicalCodex(home, id, p)
+		n.codexPool.RegisterCanonical(home, id, p)
 		paths = append(paths, p)
 		if i == 0 {
 			heldID, heldPath = id, p
 		}
 	}
-	n.codices.mu.Lock()
-	n.codices.liveRollouts = map[string]string{heldID: codexHolderCLI}
-	primeCodexHome(n.codices.index, home, true, false, time.Hour)
-	n.codices.mu.Unlock()
+
+	fixtureHolder(n, heldID, codexHolderCLI)
+	primeCodexHome(n.codexPool.Index(), home, true, false, time.Hour)
 
 	wantRows := n.sessionListIn(context.Background(), false, nil)
 	wantJSON, err := json.Marshal(wantRows)
@@ -473,23 +469,23 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	origProbe := probeCodexWriterLock
 	probes := map[string]int{}
 	lockedSet := map[string]bool{}
-	probeCodexWriterLock = func(src codexSource) bool {
-		probes[src.thread]++
-		return lockedSet[src.thread]
+	probeCodexWriterLock = func(src codexdaemon.Source) bool {
+		probes[src.Thread()]++
+		return lockedSet[src.Thread()]
 	}
 	t.Cleanup(func() { probeCodexWriterLock = origProbe })
 
 	at := time.Now().Add(time.Hour)
-	absentA := codexSource{home: home, thread: "44444444-4444-4444-8444-000000000001"}
-	absentB := codexSource{home: home, thread: "44444444-4444-4444-8444-000000000002"}
-	presentHeld := codexSource{home: home, thread: "44444444-4444-4444-8444-000000000003"}
-	presentFree := codexSource{home: home, thread: "44444444-4444-4444-8444-000000000004"}
+	absentA := codexdaemon.NewSource(home, "44444444-4444-4444-8444-000000000001", "")
+	absentB := codexdaemon.NewSource(home, "44444444-4444-4444-8444-000000000002", "")
+	presentHeld := codexdaemon.NewSource(home, "44444444-4444-4444-8444-000000000003", "")
+	presentFree := codexdaemon.NewSource(home, "44444444-4444-4444-8444-000000000004", "")
 
 	// 1. Missing lockDir: zero OS lock probes, one stat on lockDir.
 	pass, stats, reads := countedPollDirNamesPass(t, n, at)
-	for _, src := range []codexSource{absentA, absentB} {
+	for _, src := range []codexdaemon.Source{absentA, absentB} {
 		if n.codexWriterLockHeldIn(src, pass.codexFacts()) {
-			t.Fatalf("missing lockDir reported %s held", src.thread)
+			t.Fatalf("missing lockDir reported %s held", src.Thread())
 		}
 	}
 	if len(probes) != 0 || stats[lockDir] != 1 || reads[lockDir] != 0 {
@@ -500,7 +496,7 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{presentHeld.thread, presentFree.thread} {
+	for _, id := range []string{presentHeld.Thread(), presentFree.Thread()} {
 		if err := os.WriteFile(filepath.Join(lockDir, id+".lock"), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -509,7 +505,7 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	if err := os.Chtimes(lockDir, old, old); err != nil {
 		t.Fatal(err)
 	}
-	lockedSet[presentHeld.thread] = true
+	lockedSet[presentHeld.Thread()] = true
 
 	// Cold pass reads lockDir once, probes present files once even when asked twice, never probes absent files.
 	pass, _, reads = countedPollDirNamesPass(t, n, at)
@@ -524,13 +520,13 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 			t.Fatal("free lock file reported held")
 		}
 	}
-	if reads[lockDir] != 1 || probes[absentA.thread] != 0 || probes[absentB.thread] != 0 ||
-		probes[presentHeld.thread] != 1 || probes[presentFree.thread] != 1 {
+	if reads[lockDir] != 1 || probes[absentA.Thread()] != 0 || probes[absentB.Thread()] != 0 ||
+		probes[presentHeld.Thread()] != 1 || probes[presentFree.Thread()] != 1 {
 		t.Fatalf("cold pass reads=%d probes=%v, want 1 read and 1 probe each for present files only", reads[lockDir], probes)
 	}
 
 	// 3. Warm pass: 0 directory reads, still probes existing lock file and observes lock state flip without dir change.
-	lockedSet[presentFree.thread] = true
+	lockedSet[presentFree.Thread()] = true
 	pass, _, reads = countedPollDirNamesPass(t, n, at.Add(time.Second))
 	if !n.codexWriterLockHeldIn(presentFree, pass.codexFacts()) {
 		t.Fatal("warm pass missed newly acquired lock on existing .lock file")
@@ -538,27 +534,27 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 	if n.codexWriterLockHeldIn(absentA, pass.codexFacts()) {
 		t.Fatal("absent thread falsely held on warm pass")
 	}
-	if reads[lockDir] != 0 || probes[absentA.thread] != 0 || probes[presentFree.thread] != 2 {
+	if reads[lockDir] != 0 || probes[absentA.Thread()] != 0 || probes[presentFree.Thread()] != 2 {
 		t.Fatalf("warm pass reads=%d probes=%v, want 0 reads, 0 absent probes, 2 presentFree probes", reads[lockDir], probes)
 	}
 
 	// 4. Creating a brand-new .lock file updates lockDir and is observed immediately on the next pass.
-	if err := os.WriteFile(filepath.Join(lockDir, absentA.thread+".lock"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(lockDir, absentA.Thread()+".lock"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	bump := old.Add(time.Minute)
 	if err := os.Chtimes(lockDir, bump, bump); err != nil {
 		t.Fatal(err)
 	}
-	lockedSet[absentA.thread] = true
+	lockedSet[absentA.Thread()] = true
 	pass, _, reads = countedPollDirNamesPass(t, n, at.Add(2*time.Second))
-	if !n.codexWriterLockHeldIn(absentA, pass.codexFacts()) || reads[lockDir] != 1 || probes[absentA.thread] != 1 {
-		t.Fatalf("newly created lock file: held probe=%d reads=%d, want 1 each", probes[absentA.thread], reads[lockDir])
+	if !n.codexWriterLockHeldIn(absentA, pass.codexFacts()) || reads[lockDir] != 1 || probes[absentA.Thread()] != 1 {
+		t.Fatalf("newly created lock file: held probe=%d reads=%d, want 1 each", probes[absentA.Thread()], reads[lockDir])
 	}
 
 	// 5. Nil pass always probes directly.
-	if !n.codexWriterLockHeldIn(absentA, nil) || probes[absentA.thread] != 2 {
-		t.Fatalf("nil pass did not probe directly: probes=%d", probes[absentA.thread])
+	if !n.codexWriterLockHeldIn(absentA, nil) || probes[absentA.Thread()] != 2 {
+		t.Fatalf("nil pass did not probe directly: probes=%d", probes[absentA.Thread()])
 	}
 
 	// 6. Permission/read error on lockDir falls back to direct probe (fail-safe).
@@ -569,16 +565,16 @@ func TestCodexWriterLockHeldInUsesDirNamesAndMemoizesPerPass(t *testing.T) {
 		}
 		return os.Stat(p)
 	}
-	lockedSet[absentB.thread] = true
-	if !n.codexWriterLockHeldIn(absentB, pass.codexFacts()) || probes[absentB.thread] != 1 {
-		t.Fatalf("lockDir stat error did not fall back to direct probe: probes=%d", probes[absentB.thread])
+	lockedSet[absentB.Thread()] = true
+	if !n.codexWriterLockHeldIn(absentB, pass.codexFacts()) || probes[absentB.Thread()] != 1 {
+		t.Fatalf("lockDir stat error did not fall back to direct probe: probes=%d", probes[absentB.Thread()])
 	}
 
 	// 7. Test hook n.takeovers.lockHeld takes precedence over pass.
 	hookCalled := 0
-	n.takeovers.lockHeld = func(src codexSource) bool {
+	n.takeovers.lockHeld = func(src codexdaemon.Source) bool {
 		hookCalled++
-		return src.thread == absentB.thread
+		return src.Thread() == absentB.Thread()
 	}
 	t.Cleanup(func() { n.takeovers.lockHeld = nil })
 	pass, _, _ = countedPollDirNamesPass(t, n, at.Add(4*time.Second))
@@ -595,12 +591,12 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 	b.Setenv("CLAUDE_CONFIG_DIR", "")
 	n, base := testNode(b)
 	n.hosts = herdrHosts(nil)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = filepath.Join(base, ".persona")
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	home := canonicalCodexHome(n.codexHome(), n.home)
 	cwd := b.TempDir()
 	now := time.Now()
@@ -634,7 +630,7 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 		if err := os.Chtimes(p, day, day); err != nil {
 			b.Fatal(err)
 		}
-		n.registerCanonicalCodex(home, id, p)
+		n.codexPool.RegisterCanonical(home, id, p)
 	}
 	lockDir := filepath.Join(home, "thread-writer-locks")
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
@@ -644,7 +640,7 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 	if err := os.Chtimes(lockDir, old, old); err != nil {
 		b.Fatal(err)
 	}
-	primeCodexHome(n.codices.index, home, true, false, time.Hour)
+	primeCodexHome(n.codexPool.Index(), home, true, false, time.Hour)
 
 	for _, mode := range []struct {
 		name string

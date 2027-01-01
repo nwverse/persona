@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
@@ -60,11 +61,11 @@ func TestOfflineCodexAssistantNegativeCache(t *testing.T) {
 			if pass.rolloutFacts().homeUnavailable(home) || len(rows) != 0 {
 				t.Fatalf("second poll reached the filesystem cache or returned rows: %+v", rows)
 			}
-			n.codices.mu.Lock()
-			miss, ok := n.codices.assistantMisses.Get(id)
+
+			miss, ok := n.codexPool.AssistantMiss(id)
 			miss = codexhome.NewAssistantMiss(miss.Source(), miss.Manager(), time.Now().Add(-time.Second))
-			n.codices.assistantMisses.Put(id, miss)
-			n.codices.mu.Unlock()
+			n.codexPool.RecordAssistantMiss(id, miss)
+
 			if !ok {
 				t.Fatal("first failed lookup was not cached")
 			}
@@ -85,7 +86,7 @@ func TestOfflineCodexAssistantBackfillKeepsConcurrentState(t *testing.T) {
 	writeOfflineAssistantHeader(t, n.home, id, cwd, nil)
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Tasks: []string{"previous task"}})
 	changedCwd := filepath.Join(n.home, "new-workspace")
-	n.takeovers.lockHeld = func(codexSource) bool { // hangs if the validation holds the records
+	n.takeovers.lockHeld = func(codexdaemon.Source) bool { // hangs if the validation holds the records
 		recordtest.Edit(n.state, id, func(st *recordtest.Row) bool {
 			st.Cwd = changedCwd
 			st.Tasks = []string{"current task"}

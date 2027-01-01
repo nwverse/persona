@@ -74,6 +74,17 @@ func asNode(t *testing.T, defs, script string) string {
 	return string(out)
 }
 
+// The production constructor seeds the tool path before launching a process.
+// Fixtures that install a private CLI supply the same path to the launcher.
+func installTestToolPath(t *testing.T, path string) {
+	t.Helper()
+	t.Setenv("PATH", path)
+	previous := workspace.NodePath
+	workspace.NodePath = &workspace.ToolPath{}
+	workspace.NodePath.Reset(path)
+	t.Cleanup(func() { workspace.NodePath = previous })
+}
+
 func saveAndRestoreNodeLauncherState(t *testing.T) {
 	t.Helper()
 	origPath := os.Getenv("PATH")

@@ -206,7 +206,7 @@ func DisplayCapability(capability, deliveredMode string) string {
 //   - the task is not read-only (`!readonly`),
 //   - the owner's explicitly persisted global tier is Full access (`explicitGlobalTier == TierFullAccess`),
 //   - the caller's verified capability ceiling is `"full"`,
-//   - the caller has no guest, meeting, inbox, outward/external, external-watch-wake, taint, or trust-check restriction,
+//   - the caller has no guest, meeting, inbox, non-owner-channel outward/external, external-watch-wake, taint, or trust-check restriction,
 //   - no continuation execution grant or read-only scope-change gate binds the task (`!boundContinuation`).
 func InheritFullAccessOverBareWorkspace(capability, permission string, readonly bool, explicitGlobalTier, callerCeiling string, callerRestricted, boundContinuation bool) string {
 	if readonly || boundContinuation || callerRestricted ||

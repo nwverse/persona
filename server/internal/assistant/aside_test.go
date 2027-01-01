@@ -88,10 +88,10 @@ func TestAsideUnknownSourceRefused(t *testing.T) {
 func TestAsideOriginAndSupervision(t *testing.T) {
 	s, _ := asideService(t)
 	ctx := t.Context()
-	if origin, known := s.managerOriginDecision(ctx, "server", "side1", "", false); origin != conversationhistory.OriginAside || !known {
+	if origin, known := s.inboxAccess().ManagerOriginDecision(ctx, "server", "side1", "", false); origin != conversationhistory.OriginAside || !known {
 		t.Fatalf("side chat origin decision = %q, %v", origin, known)
 	}
-	if origin, known := s.managerOriginDecision(ctx, "other", "side1", "", false); origin != "" || known {
+	if origin, known := s.inboxAccess().ManagerOriginDecision(ctx, "other", "side1", "", false); origin != "" || known {
 		t.Fatalf("side chat on another machine = %q, %v: want unknown", origin, known)
 	}
 	if s.liveSideSupervisor(ctx, "side1") {

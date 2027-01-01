@@ -8,21 +8,29 @@
 package schedule
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
-	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,69 +56,38 @@ type Host interface {
 	ArmReceiptRecheck(w DelayedWait, persisted bool)
 	// Ask is Service.ask (1 uses).
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
-	// ClearConversationOriginDevice is Service.clearConversationOriginDevice (2 uses).
-	ClearConversationOriginDevice(sid string)
 	// ConfirmOutboundOrErr is Service.confirmOutboundOrErr (2 uses).
 	ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
 	// CrossSpaceDenied is Service.crossSpaceDenied (6 uses).
 	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
 	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
 	DefaultPermissionMode(ctx context.Context) string
-	// EnsureFanoutLoaded is Service.ensureFanoutLoaded (1 uses).
-	EnsureFanoutLoaded(ctx context.Context)
 	// ExitRedact is Service.exitRedact (4 uses).
 	ExitRedact(ctx context.Context, text string, sid string, space string) bool
-	// FanoutSenderWindow is Service.fanoutSenderWindow (2 uses).
-	FanoutSenderWindow(sender string, now time.Time) map[string]time.Time
-	// HandedOver is Service.handedOver (1 uses).
-	HandedOver(id string) bool
-	// HumanSentFirst is Service.humanSentFirst (1 uses).
-	HumanSentFirst(session string, text string, line string) bool
-	// HumanSentHas is Service.humanSentHas (2 uses).
-	HumanSentHas(session string, id string, text string, picture bool, line string) bool
-	// IsGuest is Service.isGuest (2 uses).
-	IsGuest(ctx context.Context, machine string, session string) bool
 	// IsInboxAgent is Service.isInboxAgent (1 uses).
 	IsInboxAgent(sessionID string) bool
 	// IsInboxModelCall is Service.isInboxModelCall (1 uses).
 	IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool
 	// IsInternalScheduleCaller is the notify gate's IsInternalScheduleCaller (notifygate.Component) (2 uses).
 	IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool
-	// IsStopping is Service.isStopping (7 uses).
-	IsStopping() bool
-	// KeepNoticeLater is Service.keepNoticeLater (2 uses).
-	KeepNoticeLater(to string, src string, title string, text string) (int, bool)
 	// KeepWorkoutReceipt must succeed before deletion or pruning can remove the upload's deduplication key.
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
 	// KnownMain is Service.knownMain (4 uses).
 	KnownMain(ctx context.Context) (string, bool)
-	// LastTurnItems is Service.lastTurnItems (4 uses).
-	LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool)
 	// LoadWork is Service.loadWork (1 uses).
 	LoadWork(ctx context.Context) bool
 	// ManagerOriginDecision is Service.managerOriginDecision (1 uses).
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
 	MissingAssistantMachine(ctx context.Context) error
-	// OwnerFindingDropRequest is ownerFindingDropRequest (2 uses).
-	OwnerFindingDropRequest(r *http.Request) bool
 	// Models is the models component itself, Service.models (60 uses of 30 of its methods): a task's model record,
 	// launchers and tiers, and the models' lock (LockModels, UnlockModels) the schedule holds around a task's model
 	// edit, as it did before the move. With Knowledge, it is the one place a component reaches a sibling component.
 	Models() *models.Component
 	// Muted is Service.muted (2 uses).
 	Muted(machineID string, sessionID string) bool
-	// NodeCall is Service.nodeCall (1 uses).
+	// NodeCall calls machine's node directly when a device layer is present, else falls back to Call.
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
-	// NodeLayer is Service.nodeLayer (1 uses).
-	NodeLayer() bool
-	// NoteAsked records that the conversation pushed what matters itself (donealert.Book).
-	NoteAsked(session string)
-	// NoteReportTurn marks the turn a scheduled run starts to be pushed whatever its length (donealert.Book).
-	NoteReportTurn(session string)
-	// ObserveStoreWriteErr is Service.observeStoreWriteErr (12 uses).
-	ObserveStoreWriteErr(err error)
-	OwnerHold(now time.Time) func(Task, time.Time) time.Duration
 	// PrepareSpace is Service.prepareSpace (3 uses).
 	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
 	// PrepareWorkoutRun assembles the report and selects the training chat for its local start day.
@@ -122,22 +99,14 @@ type Host interface {
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
 	// RetargetFormerMainTask is Service.retargetFormerMainTask (1 uses).
 	RetargetFormerMainTask(ctx context.Context, t *Task, run *ScheduleRun)
-	// RunRetry is Service.runRetry (4 uses).
-	RunRetry() time.Duration
 	// ScheduleFailureTarget is Service.scheduleFailureTarget (2 uses).
 	ScheduleFailureTarget(ctx context.Context, t Task) (string, bool)
-	// ScheduledWake is Service.scheduledWake (2 uses).
-	ScheduledWake(id string, now time.Time)
 	// SelfSpace is Service.selfSpace (2 uses).
 	SelfSpace(ctx context.Context, self string) (string, bool)
 	// SendModel is Service.sendModel (1 uses).
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
 	// SettingsMachineID is Service.settingsMachineID (6 uses).
 	SettingsMachineID(ctx context.Context) string
-	// SkillCatalogFor is Service.skillCatalogFor (1 uses).
-	SkillCatalogFor(ctx context.Context, machine string, sid string, params map[string]any) (assistantskills.Catalog, error)
-	// SkillOwner is Service.skillOwner (1 uses).
-	SkillOwner() string
 	// SnapshotOld is Service.snapshotOld (5 uses).
 	SnapshotOld()
 	// SpaceCwd is Service.spaceCwd (4 uses).
@@ -146,40 +115,11 @@ type Host interface {
 	CheckSpaceTaskCwd(ctx context.Context, machine string, space string, cwd string) error
 	// StartTaskConversation is Service.startTaskConversation (1 uses).
 	StartTaskConversation(ctx context.Context, t Task, text string, ex TaskExecution, newSessionID string) (proto.Session, error)
-	// StoreInstalled is Service.storeInstalled (1 uses).
-	StoreInstalled() bool
 	TaskKnowledge(ctx context.Context) (dir string, enabled bool)
-	// TaskOwnOrigin is Service.taskOwnOrigin (1 uses).
-	TaskOwnOrigin(ctx context.Context, t Task) bool
-	// TitleFixed names a new scheduled conversation after its task.
-	TitleFixed(machine, id string, started time.Time, topic string)
 	// TransientTriageOn is Service.transientTriageOn (1 uses).
 	TransientTriageOn(ctx context.Context) bool
-	// UserOpened is Service.userOpened (1 uses).
-	UserOpened(ctx context.Context, id string) bool
-	// ValidateTaskSelections is Service.validateTaskSelections (2 uses).
-	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
-	// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
-	// AgentState is the state a session row shows (fleet.go).
-	AgentState(sess proto.Session, seenAt time.Time) string
-	// ListScopeIncludes: scope lists raw (conversations.go).
-	ListScopeIncludes(scope spaceprofile.ListScope, raw string) bool
-	// NewGuestSessionID is a new conversation id the assistant picks itself (guest.go).
-	NewGuestSessionID() string
-	// NextFanoutSlot is the next time sender may wake a conversation (conversation_fanout.go).
-	NextFanoutSlot(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
-	// SameTurn: c is still at the turn that began at turnAt (agents_work.go).
-	SameTurn(c proto.Session, turnAt time.Time) bool
-	// SendUnknown: err leaves unknown whether a send went out (tools.go).
-	SendUnknown(err error) bool
-	// StateWithBackground: sess's state with its background work (fleet.go).
-	StateWithBackground(host string, sess proto.Session) (string, bool)
-	// WithTaskViewMemo is ctx with a memo of the task views (devices_list_cache.go).
-	WithTaskViewMemo(ctx context.Context) context.Context
-	// SettingCardWait is how long a settings card waits for the owner (settings_tool.go).
-	SettingCardWait() time.Duration
 }
 
 // ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
@@ -279,6 +219,33 @@ type Component struct {
 	questions         OwnQuestions
 	sourceChecks      questionChecks
 	fleetLocal        func() bool // this manager publishes the session states itself, so it can read one before that
+
+	// Direct collaborators owned by independent subpackages (not wrapped behind scheduleHost).
+	doneAlerts    *donealert.Book
+	originDevices *connector.OriginDevices
+	fanoutWoken   *keptwatch.Woken
+	titles        *titlebook.Book
+	originsOf     func() *origins.Book
+	relaysOf      func() *relay.Ledger
+	humanSent     *sharedelegation.HumanSends
+	guests        *meetingbook.Port
+	writerLease   *writerlease.Watch
+	inventory     func() tooltelemetry.Inventory
+	storeFn       *atomic.Pointer[func() platform.Store]
+	stopping      *atomic.Bool
+	skillOwnerID  string
+	// Test-only overrides (nil / zero in production).
+	nextFanoutSlot           func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
+	lastTurnFn               func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
+	userOpenedFn             func(ctx context.Context, id string) bool
+	taskOriginFn             func(ctx context.Context, t Task) bool
+	sendUnknownFn            func(error) bool
+	keepNoticeFn             func(to, src, title, text string) (int, bool)
+	handedOverFn             func(string) bool
+	humanSentHasFn           func(session, id, text string, picture bool, line string) bool
+	humanSentFirstFn         func(session, text, line string) bool
+	isGuestFn                func(ctx context.Context, machine, session string) bool
+	validateTaskSelectionsFn func(ctx context.Context, machine, sid string, params map[string]any, promptSelections bool) error
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog
@@ -402,6 +369,34 @@ func WithReadyGate(p ReadyGate) Option {
 func WithTodoBook(p TodoBook) Option {
 	return func(c *Component) { c.todoBook = p }
 }
+
+// WithCollaborators wires independent subpackage books and runtime flags directly onto Component without routing them through Host.
+func WithCollaborators(
+	done *donealert.Book,
+	originDevices *connector.OriginDevices,
+	fanoutWoken *keptwatch.Woken,
+	titles *titlebook.Book,
+	originsOf func() *origins.Book,
+	relaysOf func() *relay.Ledger,
+	humanSent *sharedelegation.HumanSends,
+	guests meetingbook.Port,
+	writerLease *writerlease.Watch,
+	inventory func() tooltelemetry.Inventory,
+	storeFn *atomic.Pointer[func() platform.Store],
+	stopping *atomic.Bool,
+	skillOwnerID string,
+) Option {
+	return func(c *Component) {
+		c.doneAlerts, c.originDevices, c.fanoutWoken = done, originDevices, fanoutWoken
+		c.titles, c.originsOf, c.relaysOf, c.humanSent = titles, originsOf, relaysOf, humanSent
+		c.guests, c.writerLease, c.inventory, c.storeFn = &guests, writerLease, inventory, storeFn
+		c.stopping, c.skillOwnerID = stopping, skillOwnerID
+	}
+}
+
+func (c *Component) isStopping() bool             { return c.stopping != nil && c.stopping.Load() }
+func (c *Component) skillOwner() string           { return cmp.Or(c.skillOwnerID, assistantwire.AssistantID) }
+func (c *Component) runRetryDelay() time.Duration { return cmp.Or(c.sched.RunRetry, RunRetryDelay) }
 
 // logf, lang, location and store are the Host's base under the names they had as the Service's methods, which
 // schedule_todo.go still reads them by, so that git sees the file moved from the root's (#23799).

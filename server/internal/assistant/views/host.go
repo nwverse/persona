@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,6 +39,21 @@ type PageRoutines interface {
 	RoutineConversation(ctx context.Context, machine string, session string) (bool, error)
 	Rule(ctx context.Context, id string, l i18n.Lang) string
 	Times(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool)
+}
+
+// ScheduleRefresh is the narrow schedule collaborator views uses to run and observe a watch page's manual refresh.
+// *schedule.Component satisfies it directly.
+type ScheduleRefresh interface {
+	RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error)
+	WaitTurnEndTracked(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool)
+	LastTurnAPIError(ctx context.Context, machine string, sid string) string
+}
+
+// TimelineModels is the narrow models collaborator views uses for the timeline importance judge's client and cache
+// fingerprint. *models.Component satisfies it directly.
+type TimelineModels interface {
+	PurposeModel(id string) *ai.Client
+	ModelFingerprint(ctx context.Context, id string) (string, error)
 }
 
 // Host is what the views take from the rest of the assistant: the platform's base, and what they ask of the other
@@ -66,22 +80,16 @@ type Host interface {
 	ConversationEvent(ctx context.Context, conversation string, ev any)
 	// ConversationSpace is Service.conversationSpace.
 	ConversationSpace(ctx context.Context, id string) (string, bool)
-	// DashboardsSetting is Service.dashboardsSetting.
-	DashboardsSetting(ctx context.Context) bool
 	// DenyMainRead is Service.denyMainRead.
 	DenyMainRead(ctx context.Context, space string) bool
-	// DetachPendingApprovalsOnOwnerMessage is Service.detachPendingApprovalsOnOwnerMessage.
-	DetachPendingApprovalsOnOwnerMessage(machine string, session string)
 	// ExitRedacts is Service.exitRedacts.
 	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
 	// GuestOf is Service.guestOf.
 	GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error)
-	// HealthCardAction is healthtell.Component.CardAction.
-	HealthCardAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput)
-	// IsBackground is Service.isBackground.
-	IsBackground(ctx context.Context, id string) bool
-	// LastTurnAPIError is Service.lastTurnAPIError.
-	LastTurnAPIError(ctx context.Context, machine string, sid string) string
+	// HandleModuleCardAction dispatches module-owned card actions (Health and owner-words progress); handled is false for regular cards.
+	HandleModuleCardAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput) bool
+	// IsBackgroundSupervisor reports whether session (or its attested fork base) is the background supervisor.
+	IsBackgroundSupervisor(ctx context.Context, session string) bool
 	// TimelineHistory returns the durable conversation history store with its enablement gate (nil when off).
 	TimelineHistory(ctx context.Context) TimelineHistoryStore
 	// MainChat is Service.mainChat.
@@ -90,57 +98,31 @@ type Host interface {
 	OpenTaskPlansForSession(ctx context.Context, session string) []time.Time
 	// OutwardReader is Service.outwardReader.
 	OutwardReader(ctx context.Context, machine string, session string) bool
-	// OwnerInterjects is Service.ownerInterjects.
-	OwnerInterjects(id string, params map[string]any)
-	// OwnerWordsProgress is Service.ownerWordsProgress.
-	OwnerWordsProgress() modapi.OwnerWordsProgressPort
+	// PrepareOwnerSend fills model params and records owner-turn side effects (UserSpoke, approval detachment, and optional round preemption).
+	PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
 	// PageRoutines returns the explicit page-routine collaborator (pageroutine.Component with request-scoped capture).
 	PageRoutines() PageRoutines
 	// PendingInteractionsForSession is Service.pendingInteractionsForSession.
 	PendingInteractionsForSession(machine string, session string) []proto.Interaction
-	// PushPageAlert is Service.pushPageAlert.
-	PushPageAlert(ctx context.Context, n assistantwire.Notification)
 	// LogicalTimelinePage serves one logical-history page of the given conversation for the timeline tail scan;
 	// hasMore reports whether another older page exists.
 	LogicalTimelinePage(ctx context.Context, conversation *db.LogicalConversation, before *int, limit int) (items []proto.Item, hasMore bool, err error)
 	// RedactedNotice is Service.redactedNotice.
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// RunTaskNow is Service.runTaskNow.
-	RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error)
 	// SameMachine is Service.sameMachine.
 	SameMachine(a string, b string) bool
-	// SendModel is Service.sendModel.
-	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
+	// Schedule returns the narrow schedule collaborator for watch-page manual refresh (*schedule.Component).
+	Schedule() ScheduleRefresh
 	// SendOnce is Service.sendOnce.
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
 	// ShowInSidebar is Service.showInSidebar.
 	ShowInSidebar(ctx context.Context, keys []string) error
 	// StartingPageScope reports whether a starting conversation is outward or a scheduled routine while tools are listed.
 	StartingPageScope(ctx context.Context, machine string, session string) (outward, routine, starting bool)
-	// SupervisionHoldKey is Service.supervisionHoldKey.
-	SupervisionHoldKey(ctx context.Context, self string) string
-	// TimelineHighlightsEnabled is Service.timelineHighlightsEnabled.
-	TimelineHighlightsEnabled(ctx context.Context) bool
-	// PurposeModelFingerprint is the models owner's binding fingerprint for a purpose.
-	PurposeModelFingerprint(ctx context.Context, purpose string) (string, error)
-	// TimelineImportancePurposeModel is Service.timelineImportancePurposeModel.
-	TimelineImportancePurposeModel() *ai.Client
-	// UserSpoke is Service.UserSpoke.
-	UserSpoke(ctx context.Context, r assistantwire.SessionRef)
-	// WaitTurnEndTracked is Service.waitTurnEndTracked.
-	WaitTurnEndTracked(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool)
-	// ZoneName is Service.zoneName.
-	ZoneName(ctx context.Context) string
-
-	// The root's request, model-error and card-action rules the views apply as the rest of the assistant does.
-
-	// InfoTagFailure is the root's infoTagFailure: why a model call failed, never the text.
-	InfoTagFailure(err error) string
-	// ModelPaused is the root's modelPaused: the model's connection is held; quota: its quota is used up.
-	ModelPaused(err error) (paused, quota bool)
-	// ViewActionRetryable is the root's viewActionRetryable: a card action's failed delivery is tried again, and the
-	// words for what it waits on.
-	ViewActionRetryable(l i18n.Lang, err error) (bool, string)
+	// TimelineModels returns the narrow models collaborator for the timeline importance judge (*models.Component).
+	TimelineModels() TimelineModels
+	// ViewSettings returns the root's effective/last-good settings slice for dashboards, timeline highlights, and timezone.
+	ViewSettings(ctx context.Context) SettingsView
 }
 
 // Component is the assistant's conversation cards, pages and timeline highlights, with the state that was the

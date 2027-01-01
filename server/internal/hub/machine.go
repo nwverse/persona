@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -218,10 +219,9 @@ func (m *Machine) kind() string {
 
 // setKind takes the computer's entry's new kind (a switch from ssh to Persona Link, or back); nothing else changes.
 func (m *Machine) setKind(kind string) { m.kindNow.Store(&kind) }
-
 func (m *Machine) snapshot() proto.Machine {
-	computer, browser, iphone := m.hub.extrasOf(m) // before m.mu: it takes it
-	desktop := m.hub.desktopOf(m)
+	computer, browser, iphone := m.hub.extrasOf(m)                         // before m.mu: it takes it
+	desktop, moduleState := m.hub.desktopOf(m), m.hub.defaultModuleState() // before m.mu: both read live state outside the machine lock
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	warm := m.warmLocked(time.Now())
@@ -263,6 +263,7 @@ func (m *Machine) snapshot() proto.Machine {
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
 	s.PreviewURL = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.PreviewURL)
+	s.PreviewWebRTC = previeworigin.LivePreviewWebRTC(previeworigin.NodeInfo{Protocol: m.info.Protocol, Capabilities: m.info.Capabilities}, moduleState)
 	if m.lastSeen.After(s.LastSeen) { // the session lists the hub got since the manager's last report
 		s.LastSeen = m.lastSeen
 	}
@@ -290,8 +291,7 @@ func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
 }
 
 // canDeployLocked is whether the manager can update the machine's node from here, before it said (its own rules,
-// internal/devices deploy_rpc.go): the hub machine's goes with the hub; one reached over its link or connector needs a
-// node that updates itself; an offline one waits.
+// internal/devices deploy_rpc.go): a local hub machine goes with the hub; a linked/connector node needs self-update; offline waits.
 func (m *Machine) canDeployLocked() (bool, string) {
 	if m.cfg.Kind == "local" {
 		return false, i18n.T(m.hub.userLang(), "hub-machine.deploy_local")

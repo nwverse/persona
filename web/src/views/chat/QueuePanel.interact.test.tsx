@@ -983,6 +983,39 @@ describe("QueuePanel relayed group", () => {
     expect(texts()).toEqual(["备忘"]);
   });
 
+  it("hides Deliver now while updates are paused yet keeps the relayed group readable without posting (#52050)", () => {
+    const quiet = "来自「日报」（不唤醒）：备忘";
+    const deferred = "来自「行程」（稍后唤醒）：提醒";
+    const paused = { ...persona([quiet, deferred], 2), updates_paused: true, updates_paused_count: 2 };
+    render(<QueuePanel session={paused} draftKey="qp-rg-paused" canEdit offline={false} persona="Nova" />);
+
+    expect(deliver()).toBeNull();
+    expect(summary()).not.toBeNull();
+    click(summary());
+    expect(host.querySelector("[data-queue-relayed-list]")).not.toBeNull();
+    expect(texts()).toEqual(["备忘", "提醒"]);
+    expect(vi.mocked(api)).not.toHaveBeenCalled();
+
+    // Preserves Deliver now for ordinary unpaused conversations.
+    render(<QueuePanel session={{ ...paused, updates_paused: false }} draftKey="qp-rg-unpaused" canEdit offline={false} persona="Nova" />);
+    expect(deliver()).not.toBeNull();
+  });
+
+  it.each([
+    { name: "coded account_restricted (unpaused)", over: { turn_error_code: "account_restricted" } },
+    { name: "coded account_restricted (paused)", over: { turn_error_code: "account_restricted", updates_paused: true } },
+    { name: "raw account_suspended envelope", over: { turn_error: 'API Error: 429 {"error":{"type":"account_suspended"}}' } },
+  ])("hides Deliver now under $name while keeping relayed rows readable (#52050)", ({ over }) => {
+    const quiet = "来自「日报」（不唤醒）：备忘";
+    const restricted = { ...persona([quiet], 1), ...over };
+    render(<QueuePanel session={restricted} draftKey="qp-rg-restricted" canEdit offline={false} persona="Nova" />);
+
+    expect(deliver()).toBeNull();
+    click(summary());
+    expect(texts()).toEqual(["备忘"]);
+    expect(vi.mocked(api)).not.toHaveBeenCalled();
+  });
+
   it("queues quiet relays once without a body or opening the disclosure, then waits for the hub's queue update", async () => {
     let resolveDelivery!: (value: unknown) => void;
     vi.mocked(api).mockReturnValueOnce(new Promise((resolve) => { resolveDelivery = resolve; }));

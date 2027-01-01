@@ -474,4 +474,20 @@ final class ControlProtocolWireTests: XCTestCase {
         let elementData = try ControlProtocol.encoder().encode(element)
         XCTAssertEqual(try ControlProtocol.decoder().decode(ControlElement.self, from: elementData), element)
     }
+
+    func testDecodeFillModeWindowAndScreen() throws {
+        let raw = """
+        {"type":"result","id":13,"ok":true,"op":"screen","screen":{"apps":[{"name":"TextEdit","bundle_id":"com.apple.TextEdit","pid":42,"running":true,"active":true}],"windows":[{"window_id":9,"app_name":"TextEdit","title":"Doc","pid":42,"is_on_screen":true,"bounds":{"x":10,"y":20,"width":300,"height":400},"layer":0,"z_index":3}]},"tree":{"revision":1,"window":{"x":100,"y":50,"width":800,"height":600,"scale":2}}}
+        """
+        let result = try ControlProtocol.decoder().decode(ControlResult.self, from: Data(raw.utf8))
+        XCTAssertEqual(result.screen?.apps.first?.bundleID, "com.apple.TextEdit")
+        XCTAssertEqual(result.screen?.windows.first?.windowID, 9)
+        XCTAssertEqual(result.screen?.windows.first?.bounds.width, 300)
+        XCTAssertEqual(result.tree?.window?.x, 100)
+        XCTAssertEqual(result.tree?.window?.scale, 2)
+        let actionRaw = #"{"op":"fill","ref":"e:2","text":"","fill_mode":"set_value"}"#
+        let action = try ControlProtocol.decoder().decode(ControlAction.self, from: Data(actionRaw.utf8))
+        XCTAssertEqual(action.fillMode, "set_value")
+        XCTAssertEqual(action.text, "")
+    }
 }

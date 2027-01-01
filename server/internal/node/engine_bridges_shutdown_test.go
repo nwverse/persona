@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"context"
 	"errors"
@@ -186,8 +187,8 @@ func TestNodeServeStopsEngineBridgesOnEOF(t *testing.T) {
 		t.Fatal(err)
 	}
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 
 	ctx, cancel := context.WithCancel(t.Context())
 	hubSide, nodeSide := net.Pipe()

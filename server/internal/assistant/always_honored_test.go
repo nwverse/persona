@@ -151,7 +151,7 @@ func TestAlwaysHonoredIsTheManagersWord(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = s.ask(ctx, proto.Interaction{ID: "ix_todo", MachineID: "mac", SessionID: "conv", Kind: proto.IxPermission, OutwardWrite: true,
+		_, _ = s.Ask(ctx, proto.Interaction{ID: "ix_todo", MachineID: "mac", SessionID: "conv", Kind: proto.IxPermission, OutwardWrite: true,
 			ToolName: "todo_delete", ExpiresAt: time.Now().Add(time.Hour)})
 	}()
 	deadline := time.Now().Add(5 * time.Second)

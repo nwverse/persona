@@ -39,10 +39,7 @@ func (h *managedCacheTestHost) setStore(st platform.Store) {
 }
 
 func (h *managedCacheTestHost) DeviceList(context.Context) []assistantwire.Device { return h.devices }
-func (h *managedCacheTestHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context {
-	return ctx
-}
-func (h *managedCacheTestHost) DeviceLayer() DeviceLayer { return nil }
+func (h *managedCacheTestHost) DeviceLayer() DeviceLayer                          { return nil }
 func (h *managedCacheTestHost) GatewayPool(_ context.Context, launcher string) (GatewayQuotaPool, bool) {
 	p, ok := h.pools[launcher]
 	return p, ok

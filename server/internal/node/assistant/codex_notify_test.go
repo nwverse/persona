@@ -60,9 +60,9 @@ func TestCodexNotificationActivityAndThreadPredicates(t *testing.T) {
 		}
 	}
 
-	ev, ok := ParseW123CodexNotification(json.RawMessage(`{"threadId":"th-1","turnId":"top-turn","turn":{"id":"obj-turn","status":"completed"}}`))
+	ev, ok := ParseCodexNotification(json.RawMessage(`{"threadId":"th-1","turnId":"top-turn","turn":{"id":"obj-turn","status":"completed"}}`))
 	if !ok {
-		t.Fatal("ParseW123CodexNotification failed")
+		t.Fatal("ParseCodexNotification failed")
 	}
 	if got := CodexNotificationActivityTurn("turn/completed", ev); got != "obj-turn" {
 		t.Fatalf("turn/completed activity turn = %q, want obj-turn", got)
@@ -87,25 +87,25 @@ func TestCodexNotificationActivityAndThreadPredicates(t *testing.T) {
 }
 
 func TestCodexTurnFailureAndFailureKinds(t *testing.T) {
-	if f, k, msf := W123CodexTurnFailure("interrupted", json.RawMessage(`{"message":"cancelled"}`)); f != "" || k != "" || msf {
+	if f, k, msf := CodexTurnFailure("interrupted", json.RawMessage(`{"message":"cancelled"}`)); f != "" || k != "" || msf {
 		t.Fatalf("interrupted turn produced failure: (%q, %q, %v)", f, k, msf)
 	}
-	if f, _, _ := W123CodexTurnFailure("failed", nil); f == "" {
+	if f, _, _ := CodexTurnFailure("failed", nil); f == "" {
 		t.Fatal("failed turn without turn.error must produce generic failure")
 	}
-	if f, _, _ := W123CodexTurnFailure("completed", nil); f != "" {
+	if f, _, _ := CodexTurnFailure("completed", nil); f != "" {
 		t.Fatalf("completed turn without error produced %q", f)
 	}
 
-	kinds, eff := W123CodexFailureKinds("", true, "model_service_failure")
+	kinds, eff := CodexFailureKinds("", true, "model_service_failure")
 	if len(kinds) != 2 || kinds[1] != "model_service_failure" || eff != proto.TurnErrorTransient {
 		t.Fatalf("service failure kinds = %v, eff = %q", kinds, eff)
 	}
-	kinds, eff = W123CodexFailureKinds(proto.TurnErrorUsageLimit, true, "model_service_failure")
+	kinds, eff = CodexFailureKinds(proto.TurnErrorUsageLimit, true, "model_service_failure")
 	if len(kinds) != 2 || eff != proto.TurnErrorUsageLimit {
 		t.Fatalf("usage limit kind must not downgrade to transient: kinds=%v eff=%q", kinds, eff)
 	}
-	kinds, eff = W123CodexFailureKinds(proto.TurnErrorUser, true, "model_service_failure")
+	kinds, eff = CodexFailureKinds(proto.TurnErrorUser, true, "model_service_failure")
 	if len(kinds) != 2 || eff != proto.TurnErrorUser {
 		t.Fatalf("user kind must not downgrade to transient: kinds=%v eff=%q", kinds, eff)
 	}

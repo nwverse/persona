@@ -964,7 +964,7 @@ func (s *Service) assignPendingPlacementChecked(ctx context.Context, planID, con
 	if !candidate.preservePermission {
 		if candidate.CallerPermission != nil {
 			candidate.Permission = *candidate.CallerPermission
-			candidate.normalizeReadonlyPermission(s.settings(stage1Ctx).Permissions.Readonly())
+			candidate.normalizeReadonlyPermission()
 		}
 		candidate.Permission = dispatchcap.TaskDefault(fit, candidate.Readonly, candidate.Permission, configuredMode, nil)
 	}

@@ -4,7 +4,7 @@
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -28,6 +28,10 @@ import { connect, flushPushes, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { agentRowMenuItems } from "./AgentRowMenu";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { preloadSidebarTree } from "./SidebarTreeLazy";
+import { preloadSidebarDirections } from "./SidebarDirectionsLazy";
+
+beforeAll(() => Promise.all([preloadSidebarTree(), preloadSidebarDirections()]));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

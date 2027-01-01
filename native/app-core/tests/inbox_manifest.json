@@ -1,0 +1,126 @@
+{
+  "section_titles": {
+    "action": "需要你",
+    "working": "进行中",
+    "fyi": "知悉即可",
+    "noise": "已折叠",
+    "done": "已处理"
+  },
+  "files": {
+    "item_state.json": {
+      "operation": "inbox_item_state",
+      "cases": [
+        "inbox_decode_triage_assertions",
+        "unknown_tier_is_triaged_action"
+      ]
+    },
+    "hub_order.json": {
+      "operation": "hub_inbox_order",
+      "cases": [
+        "hub_orders_by_update",
+        "hub_order_reversed_input",
+        "hub_order_empty"
+      ]
+    },
+    "sections.json": {
+      "operation": "inbox_list",
+      "cases": [
+        "untriaged_and_done_test_assertions",
+        "tiers_and_done_sections",
+        "expanded_noise_and_done",
+        "empty_inbox",
+        "input_order_is_authoritative",
+        "read_and_agent_do_not_change_tier"
+      ]
+    },
+    "filters.json": {
+      "operation": "inbox_list",
+      "cases": [
+        "inbox_filter_feishu",
+        "inbox_filter_mail_account",
+        "inbox_filter_group_includes_bot",
+        "inbox_filter_dm_excludes_bot",
+        "inbox_filter_mail_kind",
+        "inbox_filter_mention",
+        "inbox_filter_incompatible_source_kind",
+        "search_four_fields_only",
+        "source_filter_compares_account"
+      ]
+    },
+    "agents.json": {
+      "operation": "inbox_list",
+      "cases": [
+        "waiting_agents_before_items",
+        "agent_only",
+        "source_hides_agents",
+        "kind_hides_agents",
+        "search_agents",
+        "agent_mute_allow_override"
+      ]
+    },
+    "ties.json": {
+      "operation": "inbox_list",
+      "cases": [
+        "equal_times_use_id_extension",
+        "equal_times_reversed_input"
+      ]
+    },
+    "status.json": {
+      "operation": "inbox_list",
+      "cases": [
+        "status_sections_with_working",
+        "working_never_folds",
+        "old_hub_without_status"
+      ]
+    },
+    "bar.json": {
+      "operation": "inbox_bar",
+      "cases": [
+        "opens_on_needs_you",
+        "all_is_the_stacked_page",
+        "fyi_alone",
+        "done_alone",
+        "empty_choices_leave_the_bar",
+        "a_chosen_choice_stays_while_empty",
+        "nothing_needs_you_while_fyi_has_some",
+        "all_caught_up",
+        "all_caught_up_under_all",
+        "done_from_the_hubs_day_counts",
+        "day_counts_dont_apply_under_a_filter",
+        "a_source_filter_counts_and_hides_agents",
+        "the_agent_kind",
+        "filtered_to_nothing",
+        "filtered_section_empty_elsewhere_not",
+        "search_counts_where_the_matches_are",
+        "search_without_matches",
+        "a_muted_agent_is_not_counted",
+        "unknown_status_falls_back_to_tier",
+        "old_hub_without_status",
+        "done_filtered_empty",
+        "collapsed_alone",
+        "a_chosen_collapsed_stays_while_empty"
+      ]
+    },
+    "bar_landing.json": {
+      "operation": "inbox_bar_landing",
+      "cases": [
+        "action",
+        "untriaged",
+        "working",
+        "fyi",
+        "unknown_status",
+        "collapsed",
+        "done"
+      ]
+    },
+    "bar_search.json": {
+      "operation": "inbox_bar_search",
+      "cases": [
+        "typing_shows_all_and_clearing_returns",
+        "picking_during_a_search_narrows_it",
+        "searching_from_all",
+        "entering_opens_on_needs_you"
+      ]
+    }
+  }
+}

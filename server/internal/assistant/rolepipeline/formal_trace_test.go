@@ -202,6 +202,9 @@ func (h *formalTraceHost) Save(_ context.Context, p *assistantwire.RolePipeline,
 	return h.store.save(p, expected, now)
 }
 func (h *formalTraceHost) Call(_ context.Context, _, method string, params, out any) error {
+	if err, ok := cleanCheckout(h.store.load, method, out); ok && h.callFn == nil {
+		return err
+	}
 	if h.callFn == nil {
 		return errors.New("no device call configured")
 	}
@@ -742,7 +745,7 @@ func (d *formalTraceDriver) decideRefused() {
 	if p.Delivery != nil {
 		wantErr = ErrConflict
 	}
-	_, err := Decide(p, assistantwire.RolePipelineReceipt{
+	_, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: p.Current, Kind: assistantwire.RoleReceiptKind("maybe"), Summary: "not a receipt",
 	}, d.now)
 	if !errors.Is(err, wantErr) {
@@ -757,7 +760,7 @@ func (d *formalTraceDriver) decideRefused() {
 func (d *formalTraceDriver) implementPass() {
 	d.t.Helper()
 	p := d.doc()
-	dec, err := Decide(p, assistantwire.RolePipelineReceipt{
+	dec, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: formalTraceHead, Summary: "implemented",
 	}, d.now)
 	if err != nil || !dec.Accepted || p.Current != 1 || p.State != assistantwire.RolePipelineRunning {
@@ -770,7 +773,7 @@ func (d *formalTraceDriver) implementPass() {
 func (d *formalTraceDriver) blockedStage0() {
 	d.t.Helper()
 	p := d.doc()
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "missing input",
 	}, d.now); err != nil || p.State != assistantwire.RolePipelineNeedsUser {
 		d.t.Fatalf("BlockedStage0: err=%v state=%s", err, p.State)
@@ -801,7 +804,7 @@ func (d *formalTraceDriver) seatVerdict(role, verdict, action string) {
 	if verdict == assistantwire.RoleVerdictChanges {
 		receipt.Findings = []string{"the change still leaks"}
 	}
-	if _, err := Decide(p, receipt, d.now); err != nil {
+	if _, err := decideClean(p, receipt, d.now); err != nil {
 		d.t.Fatalf("%s(%s): %v", action, role, err)
 	}
 	if got := formalTraceSeatState(p, role); (verdict == assistantwire.RoleVerdictPass && got != assistantwire.RolePipelineSeatStatePassed) ||
@@ -836,7 +839,7 @@ func (d *formalTraceDriver) seatFail(role string) {
 func (d *formalTraceDriver) seatBlocked(role string) {
 	d.t.Helper()
 	p := d.doc()
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: 1, Kind: assistantwire.RoleReceiptBlocked, SeatRole: d.roleSlug(role), Summary: "seat blocked",
 	}, d.now); err != nil {
 		d.t.Fatalf("SeatBlocked(%s): %v", role, err)
@@ -1429,13 +1432,13 @@ func formalTraceAssertCoverage(t *testing.T, cov *formalTraceCoverage) {
 func TestFormalTraceReproCompletedCancelledAbsorption(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	p := formalTraceInitialPipeline(t, now)
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: formalTraceHead,
 	}, now); err != nil {
 		t.Fatalf("stage 0 pass: %v", err)
 	}
 	for _, role := range []assistantwire.CollaborationRoleSlug{formalTraceRoleR, formalTraceRoleQ} {
-		if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+		if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 			StageIndex: 1, Kind: assistantwire.RoleReceiptDone, SeatRole: role,
 			Head: formalTraceHead, Verdict: assistantwire.RoleVerdictPass, Summary: "ok",
 		}, now); err != nil {
@@ -1448,7 +1451,7 @@ func TestFormalTraceReproCompletedCancelledAbsorption(t *testing.T) {
 	if CloseForTask(p, assistantwire.RolePipelineClosedTaskClosed, now) {
 		t.Fatal("CloseForTask mutated a completed pipeline")
 	}
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{
 		StageIndex: p.Current, Kind: assistantwire.RoleReceiptDone, Head: formalTraceHead, Verdict: assistantwire.RoleVerdictPass,
 	}, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Decide on completed pipeline: err=%v, want ErrInvalid", err)

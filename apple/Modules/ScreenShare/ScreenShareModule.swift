@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 /// The `screen-share` module (#14017, part of #13432 and #13430; docs/apple/ios.md "Modules"): a Mac's live screen over

@@ -353,7 +353,7 @@ func newDirectionLook(s *Service, tb *treeBuild) *directionLook {
 		rows, listed = tb.sessions, tb.listed
 	}
 	archived := func(ctx context.Context, machine, id string) bool {
-		row, ok, _ := s.archivedRow(ctx, machine, id)
+		row, ok, _ := s.archives().Lookup(ctx, machine, id)
 		return ok && row.Archived || s.archive().Has(id)
 	}
 	lookup := sidebar.NewDirectionLookup(rows, listed, s.sessions, s.directionSessionInfo, archived, ErrNoDevice)
@@ -526,5 +526,5 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 	if err := out.Deliveries(ctx, s.openTodoRepositories, s.listTaskLinks); err != nil {
 		return "", err
 	}
-	return out.Result(ctx, s.schedule(), s.location(ctx), private)
+	return out.Result(ctx, s.schedule().DirectionOverviewRoutines(s.location(ctx), private))
 }

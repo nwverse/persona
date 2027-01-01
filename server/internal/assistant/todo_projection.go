@@ -842,7 +842,7 @@ func (s *Service) todoRunCards(want map[string]map[string]bool) map[[2]string][]
 }
 
 func (s *Service) taskVisibility() fleetinventory.TaskVisibility {
-	return fleetinventory.NewTaskVisibility(s.agentDirs, &s.agentArchives.snapshot, s.archivedRow)
+	return fleetinventory.NewTaskVisibility(s.agentDirs, s.agentArchives.Published(), s.archives().Lookup)
 }
 
 func (s *Service) taskRunLinks(ctx context.Context, links []TodoAgent) []TodoAgent {
@@ -865,9 +865,9 @@ func (s *Service) todoRunSessions(ctx context.Context, machine string, want map[
 	if !ok {
 		return nil, ErrNoDevice
 	}
-	mark := s.archiveMark()
+	mark := s.archives().Mark()
 	rows, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool { return want[c.SessionID] })
-	list, err := s.archivedListed(ctx, m.ID, s.decorateInventory(m.ID, rows, false), mark)
+	list, err := s.archives().Listed(ctx, m.ID, s.decorateInventory(m.ID, rows, false), mark)
 	list, err = s.taskVisibility().Complete(ctx, m.ID, want, list, err, s.logf)
 	if err != nil {
 		return nil, err

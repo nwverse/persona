@@ -1119,42 +1119,59 @@ func (s *fi2LifecycleStore) ListActiveMessageSendApprovalsForOrigin(_ context.Co
 
 type fi2DurableHost struct {
 	*platformtest.FakeBase
+	journal bool
 }
 
 func (h *fi2DurableHost) ApplyHubSetting(context.Context, string, proto.Resolution) (string, error) {
 	return "", nil
 }
-func (h *fi2DurableHost) ApplyOwnSetting(context.Context, assistantwire.ToolCall, string, string, json.RawMessage, string, string, string) (string, error) {
-	return "", nil
+func (h *fi2DurableHost) PrepareOwnSetting(context.Context, assistantwire.ToolCall, string, string, json.RawMessage, string) (string, string, func(context.Context) (string, error), error) {
+	return "", "", nil, nil
 }
 func (h *fi2DurableHost) ApprovalWaitingWindow() time.Duration { return time.Hour }
 func (h *fi2DurableHost) BatchSettingsHooks(assistantwire.ToolCall) settings.BatchHooks {
 	return settings.BatchHooks{}
 }
 func (h *fi2DurableHost) DiscardHubSetting(context.Context, string, string)               {}
+func (h *fi2DurableHost) Messages() approvaldurable.MessageExecutor                       { return h }
+func (h *fi2DurableHost) Sources() approvaldurable.SourceExecutor                         { return h }
 func (h *fi2DurableHost) DiscardMessageSend(context.Context, approvalops.Durable, string) {}
-func (h *fi2DurableHost) ExecuteExternalSources(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
+func (h *fi2DurableHost) ExecuteDurable(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
 	return "", nil
 }
 func (h *fi2DurableHost) ExecuteMessageSend(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
 	return "", nil
 }
-func (h *fi2DurableHost) ExecuteRepositoryAdd(context.Context, approvalops.Durable, proto.Resolution) (string, error) {
-	return "", nil
+func (h *fi2DurableHost) SaveBinding(context.Context, json.RawMessage) (string, bool, error) {
+	return "", false, nil
 }
-func (h *fi2DurableHost) FinishJournal(context.Context, proto.Interaction, string, string, bool) {}
-func (h *fi2DurableHost) HasApprovalJournal(context.Context, proto.Interaction) (bool, error) {
-	return false, nil
+func (h *fi2DurableHost) Journal() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
+	return &fi2JournalSteps{found: h.journal}, nil
 }
-func (h *fi2DurableHost) HistoryTimeout() time.Duration                                { return 5 * time.Second }
-func (h *fi2DurableHost) HubKeepsSettings() bool                                       { return false }
-func (h *fi2DurableHost) LivePreparedCreatedAt(string) (time.Time, bool)               { return time.Time{}, false }
-func (h *fi2DurableHost) RecordEnd(proto.Interaction, string, *proto.Resolution) error { return nil }
-func (h *fi2DurableHost) RecordEndBy(proto.Interaction, string, string, *proto.Resolution) error {
+func (h *fi2DurableHost) HistoryTimeout() time.Duration                  { return 5 * time.Second }
+func (h *fi2DurableHost) HubKeepsSettings() bool                         { return false }
+func (h *fi2DurableHost) LivePreparedCreatedAt(string) (time.Time, bool) { return time.Time{}, false }
+func (h *fi2DurableHost) RecordEndOccurrenceStrictBy(proto.Interaction, string, string, *proto.Resolution) error {
 	return nil
 }
-func (h *fi2DurableHost) RestoresItself(proto.Interaction) bool    { return false }
 func (h *fi2DurableHost) TellResolved(assistantwire.FleetResolved) {}
+
+type fi2JournalSteps struct {
+	approvaldurable.JournalSteps
+	found bool
+}
+
+func (s *fi2JournalSteps) Record(_ platform.Base, _ context.Context, _ proto.Interaction) (approvaldurable.JournalEntry, bool, error) {
+	return approvaldurable.JournalEntry{}, s.found, nil
+}
+func (s *fi2JournalSteps) Applying(_ approvaldurable.JournalPort, _ context.Context, _ proto.Interaction) error {
+	return nil
+}
+func (s *fi2JournalSteps) Finished(_ approvaldurable.JournalPort, _ context.Context, _ proto.Interaction, _, _ string, _ bool) approvaldurable.JournalEntry {
+	return approvaldurable.JournalEntry{}
+}
+func (s *fi2JournalSteps) Aborted(_ approvaldurable.JournalPort, _ context.Context, _ proto.Interaction) {
+}
 
 type fi2ResolvePort struct {
 	approvaldurable.ResolvePort
@@ -1163,9 +1180,11 @@ type fi2ResolvePort struct {
 	cards   cardbook.Book
 }
 
-func (p *fi2ResolvePort) Hello(ctx context.Context) assistantwire.Hello         { return p.base.Hello(ctx) }
-func (p *fi2ResolvePort) Cards() *cardbook.Book                                 { return &p.cards }
-func (p *fi2ResolvePort) ClearCardNotice(string, time.Time)                     {}
+func (p *fi2ResolvePort) Hello(ctx context.Context) assistantwire.Hello { return p.base.Hello(ctx) }
+func (p *fi2ResolvePort) Cards() *cardbook.Book                         { return &p.cards }
+func (p *fi2ResolvePort) Journal() (approvaldurable.JournalSteps, approvaldurable.JournalPort) {
+	return &fi2JournalSteps{}, nil
+}
 func (p *fi2ResolvePort) RecordEndBy(string, string, string, *proto.Resolution) {}
 func (p *fi2ResolvePort) RecordEndOccurrenceStrictBy(proto.Interaction, string, string, *proto.Resolution) error {
 	return nil
@@ -1181,12 +1200,15 @@ func (p *fi2ResolvePort) AlreadyAnswered(id, status string, _ proto.Resolution) 
 	return errors.New("already answered " + id + ":" + status)
 }
 func (p *fi2ResolvePort) TerminalError(n cardbook.TerminalNotice) error { return n.Msg }
-func (p *fi2ResolvePort) JournalApplying(context.Context, proto.Interaction) error {
+func (p *fi2ResolvePort) Applying(_ approvaldurable.JournalPort, _ context.Context, _ proto.Interaction) error {
 	return nil
 }
-func (p *fi2ResolvePort) KeepAlways(proto.Interaction, proto.Resolution)                           {}
-func (p *fi2ResolvePort) JournalFinished(context.Context, proto.Interaction, string, string, bool) {}
-func (p *fi2ResolvePort) JournalAborted(context.Context, proto.Interaction)                        {}
+func (p *fi2ResolvePort) KeepAlways(proto.Interaction, proto.Resolution) {}
+func (p *fi2ResolvePort) Finished(_ approvaldurable.JournalPort, _ context.Context, _ proto.Interaction, _, _ string, _ bool) approvaldurable.JournalEntry {
+	return approvaldurable.JournalEntry{}
+}
+func (p *fi2ResolvePort) Aborted(_ approvaldurable.JournalPort, _ context.Context, _ proto.Interaction) {
+}
 func (p *fi2ResolvePort) DispatchConversationScheduled(context.Context, string, string) bool {
 	return false
 }

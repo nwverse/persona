@@ -47,13 +47,11 @@
       "preset": "read_only",
       "enabled": true,
       "before": [
-        {"key": "assistant.readonly_mode", "value": {"kind": "text", "text": "prompt"}},
         {"key": "assistant.task_workspace_preference", "value": {"kind": "text", "text": "prefer-new"}},
         {"key": "assistant.auto_supervision_mode", "value": {"kind": "text", "text": "all"}},
         {"key": "assistant.autopull_idle_directions", "value": {"kind": "boolean", "boolean": true}}
       ],
       "expected": [
-        {"key": "assistant.readonly_mode", "before": {"kind": "text", "text": "prompt"}, "after": {"kind": "text", "text": "sandbox"}},
         {"key": "assistant.task_workspace_preference", "before": {"kind": "text", "text": "prefer-new"}, "after": {"kind": "text", "text": "prefer-existing"}},
         {"key": "assistant.auto_supervision_mode", "before": {"kind": "text", "text": "all"}, "after": {"kind": "text", "text": "off"}},
         {"key": "assistant.autopull_idle_directions", "before": {"kind": "boolean", "boolean": true}, "after": {"kind": "boolean", "boolean": false}}

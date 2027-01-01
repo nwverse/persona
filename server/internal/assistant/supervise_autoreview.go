@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -84,8 +85,9 @@ var (
 
 // autoReviewBook holds the lazily created code-review runtime coordinator (Singleflight, BudgetTracker, blocked streaks, cleanup).
 type autoReviewBook struct {
-	mu    sync.Mutex
-	coord *codereview.Coordinator
+	manual manualreview.Launches
+	mu     sync.Mutex
+	coord  *codereview.Coordinator
 }
 
 func (s *Service) codeReviewCoord() *codereview.Coordinator {
@@ -489,6 +491,23 @@ func (s *Service) updateAutoReview(ctx context.Context, todoID, id string, chang
 	return ok
 }
 
+func (s *Service) reviewHost() manualreview.Host {
+	return manualreview.NewHost(s.updateSupervisionGuarded, s.linkReviewer, s.signal, s.codeReviewHost())
+}
+
+func (s *Service) manualReviewer(ctx context.Context, machine, sid string) (manualreview.Ref, bool) {
+	machine = s.canonical(machine)
+	if s.ensureTodosLoaded(ctx) != nil {
+		return manualreview.Ref{}, false
+	}
+	s.autoRuns.manual.Wait(ctx, machine, sid, func() bool { _, active := s.loadedTaskOf(machine, sid); return active })
+	if !s.isReviewer(machine, sid) {
+		return manualreview.Ref{}, false
+	}
+	rows, _ := s.todos.linkedTodos(machine, sid, s.sameMachine)
+	return manualreview.Find(rows, machine, sid)
+}
+
 // linkReviewer records the reviewer on the todo (sourceReview, released: see above).
 func (s *Service) linkReviewer(ctx context.Context, todoID, mid, sid, cwd, agent, via string) error {
 	now := time.Now().UTC()
@@ -771,6 +790,13 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 // autoReviewTurnEnded: a session on machine finished a turn; when it is a running review's reviewer, its answer ends
 // the review (and any deduplicated Singleflight followers). Called from TurnEnded, on its own.
 func (s *Service) autoReviewTurnEnded(ctx context.Context, machine, sid string) {
+	if ref, ok := s.manualReviewer(ctx, machine, sid); ok && !s.hasPendingSessionInteraction(machine, sid) {
+		reply, _, _ := s.codeReviewCoord().ReadReplyAndBudget(ctx, s.codeReviewHost(), machine, sid)
+		if err := s.reviewHost().Record(ctx, ref, supervisequeue.UpReportDone, cmp.Or(reply, "Review ended without a final report"), nil, time.Now().UTC(), false); err != nil {
+			s.logf("manual review completion: %v", err)
+		}
+		return
+	}
 	runs := s.runsOfReviewer(ctx, machine, sid)
 	if len(runs) == 0 {
 		return
@@ -948,7 +974,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	cap, modelLed := s.maxReworkRounds(ctx), s.autonomousOrchestration(ctx)
 	text := agentdelivery.ReworkText(r.Round, cap, todobook.MaxTotalReworkRounds, r.ReworkKind, checks, note, leader)
 	reply := reworkescalation.ManualReply(leader)
-	if retry == "" {
+	if retry == "" && !v.ManualRework() {
 		action, handled, retryCtx := s.reworkEscalate(ctx, t, v, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), text)
 		if handled {
 			if err := codereview.RoutedManual(ctx, token, edit); err != nil {
@@ -976,9 +1002,14 @@ func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
 	}
 	coord, host := s.codeReviewCoord(), s.codeReviewHost()
 	limits := codereview.BudgetLimits(s.reviewConfig(ctx))
-	runs := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.Supervision != nil && t.Supervision.AutoReview != nil })
+	runs := s.todosWhere(ctx, "*", func(t *Todo) bool {
+		return t.Supervision != nil && (t.Supervision.AutoReview != nil || t.Supervision.HasRunningReview())
+	})
 	activeRuns := make(map[string]bool)
 	for _, t := range runs {
+		if err := s.reviewHost().Reconcile(ctx, t, now, max(autoReviewStartWait, taskStartTimeout+taskFailTimeout), limits.MaxDuration, s.session, s.autoReviewTurnEnded); err != nil {
+			s.logf("review recovery: %v", err)
+		}
 		v := t.Supervision
 		if v == nil || v.AutoReview == nil {
 			continue

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
@@ -127,7 +128,7 @@ func (p federationPort) DeviceAccessDenied(w http.ResponseWriter) {
 }
 func (p federationPort) AdmitClient(w http.ResponseWriter, r *http.Request, credential any) *http.Request {
 	pr, _ := credential.(principal)
-	return p.Hub.admitClient(w, r, pr)
+	return p.Hub.clientAdmission().Admit(w, r, pr)
 }
 func (p federationPort) RequestSigned(r *http.Request) bool {
 	return principalOf(r.Context()).signed != nil

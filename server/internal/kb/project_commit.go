@@ -104,12 +104,12 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
 		path := s.path(KindProject, current.Slug, "summary.md")
 		body := stripLeadingH1(d.Summary)
-		limit := projectSummaryLimit(current.Kind)
+		limit := ProjectSummaryLimit(current.Kind)
 		if size := utf8.RuneCountInString(body); size > limit {
 			e.logf("event=project_summary_truncated project=%q kind=%q runes=%d limit=%d", current.Slug, current.Kind, size, limit)
 			body = clip(body, limit-1) // Reserve one rune for the ellipsis.
 		}
-		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+body) + "\n")
+		next := []byte(strings.TrimSpace(projectSummaryHeading(current.Name)+body) + "\n")
 		old, _, err := readRegularFileStrict(path)
 		if err != nil {
 			return err

@@ -7,7 +7,9 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -175,23 +177,17 @@ func TestSendToABusyNearlyFullAgentWaitsForTheTurnThenCompacts(t *testing.T) {
 	}
 }
 
-// A running agent's failed compaction: nothing sent, the reason, its context kept, and the replacement as the fallback.
 func TestSendToARunningNearlyFullAgentWhoseCompactionFails(t *testing.T) {
-	s, f := newQuietService(t)
-	f.setSessions("box", nearlyFull(boxAgent("live0001")))
-	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
-		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "compacting it failed: it did not start compacting within 1m30s"}
-	})
-	_, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "live0001", "text": "next step"})
-	if err == nil {
-		t.Fatal("a failed compaction passed for a delivery")
-	}
-	for _, want := range []string{"could not compact live0001 on box", "did not start compacting", "keeps running with its context as it was",
-		"nothing was sent", "start a replacement"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("refusal lacks %q: %v", want, err)
+	deliverytest.CheckLiveCompactSend(t, func(t *testing.T, st *deliverytest.CompactStore, c proto.Session, text string) (string, error, string, deliverytest.Expand) {
+		s, f := newQuietServiceOn(t, st)
+		f.setSessions("box", nearlyFull(c))
+		f.answerNode(DeviceSessionSend, st.Reply)
+		res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": c.SessionID, "text": text})
+		if sends := sessionSendCalls(f); len(sends) != 1 || sends[0]["compact_if_full"] != true || (sends[0]["require_idle_compact"] == true) != (c.Agent == "agy") {
+			t.Fatal("expected one checked send")
 		}
-	}
+		return res, err, s.tasks.sendFailures.ParkWarning("conv1", time.Now(), time.UTC), s.toolExpandEvent
+	}, boxAgent("live0001"), boxAgent("agy-0002"))
 }
 
 // Below the threshold nothing changes: a running agent's send carries no compact_if_full, and a resume still starts

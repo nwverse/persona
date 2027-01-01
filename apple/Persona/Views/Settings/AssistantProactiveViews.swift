@@ -1,6 +1,7 @@
 import BeautifulUI
 import MarkdownUI
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 // Settings › Assistant: what the assistant does on its own (routines, follow-ups it scheduled), what it remembers, and what it

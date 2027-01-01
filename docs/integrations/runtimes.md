@@ -639,7 +639,7 @@ A runtime that declares `caps.assistant` must:
    assistant-only tools go only to assistant chats, called as `mcp.call {…, assistant: true}`. node treats a call as the assistant's only when "this runtime declared the assistant, the session is its, and it's an assistant chat";
    otherwise as a regular tool (with no assistant-only tools).
    A runtime that gives an assistant chat Persona's MCP server instead (`personad mcp` with `PERSONA_ASSISTANT=1` and the chat's `PERSONA_SESSION_ID`, as the Antigravity runtime does)
-   must start that server in its own process tree: node takes the server's word only from a descendant of the process connected to its runtime socket with `caps.assistant` (`node/clicall.go` `mcpAssistantOf`),
+   must start that server in its own process tree: node takes the server's word only from a descendant of the process connected to its runtime socket with `caps.assistant` (`node/secgate/tools/process.go` `MCPAssistantOf`),
    and only for a session id of the runtime's own shape (not empty, not a Claude or Codex uuid) that, once the runtime lists it, is this runtime's assistant chat.
 3. Lark always goes through tools declared by extension command gates (`proto.CommandGate.Tool`): node first passes the Lark gate (reads allowed, writes others will see confirmed on the phone, configured rules deny), then runs
    the skill's script on node; Auth-held credentials live only in node's proxy, never in the runtime. The generic opt-in snapshot above excludes those credentials and their proxy address. The tools carry `shell` (the command name and the skill script's path); when the runtime sees them in the assistant chat's shell
@@ -722,7 +722,8 @@ never grants supervision. Inventory is descriptive; the execution path checks ag
 | Antigravity CLI | Isolated worker policy directory in each Assistant conversation's own process; checked against agy 1.5.14 (#12883) |
 | OpenCode ACP companion | Isolated worker; pinned-version startup verification of process instructions, preferring ACP append when advertised |
 | OpenCode plugin | No isolated instruction channel; supervision refused |
-| DSH / Grok | No verified separate channel; supervision refused |
+| Grok Build ACP (`grok-chat`) | Dedicated Assistant workers on the verified build, with a no-prompt native system-message check at startup. Creation appends ACP `_meta.rules`; changes cold-load the same native session with the original base and the new instructions (#52198, `integrations/grok/README.md`). |
+| DSH | No verified separate channel; supervision refused |
 | Cursor ACP / TRAE ACP | No verified channel or per-session MCP identity contract; supervision refused |
 | Cursor SDK | Optional separate runtime under evaluation; no capability is advertised until account and permission contracts pass |
 | pi / omp / other runtimes | Only an explicitly advertised, verified runtime channel permits supervision; unknown capability is refused |
@@ -2097,7 +2098,7 @@ the policy-capable pi-web companion use the contracts merged in #12569
 `assistant policy/context and tool authority are isolated to the actual pi session`
 in `integrations/pi/test/assistant.test.js`. Tests use fake runtimes/models.
 
-Unproven supervision channels (plugin paths, DSH, Grok, Cursor ACP and TRAE)
+Unproven supervision channels (plugin paths, DSH, unverified Grok builds, Cursor ACP and TRAE)
 remain refused by the isolation rules. Their refusal does
 not imply that Codex or a verified pi companion is ineligible.
 
@@ -2105,7 +2106,7 @@ not imply that Codex or a verified pi companion is ineligible.
 
 An out-of-process driver can advertise its capability descriptor and optional driver-level methods over `runtime.sock` using the additive `driver.*` namespace specified in `docs/protocol/protocol.md` ("Optional driver SPI namespace (`driver.*`)").
 
-- **Pure Go client (`integrations/runtime-sdk-go`)**: standalone Go module (`github.com/nwverse/persona/integrations/runtime-sdk-go`) with zero dependency on `server/internal` or `sdk/go`. It exports `Client`, strongly typed `DriverDescriptor` DTOs aligned field-by-field with `server/internal/proto/driver.go`, `runtime.hello` negotiation, automatic reconnect, request-response correlation, event deduplication, and `client_msg_id` send deduplication.
+- **Pure Go client (`integrations/runtime-sdk-go`)**: standalone Go module (`github.com/nwverse/persona/integrations/runtime-sdk-go`) with zero dependency on `server/internal` or `sdk/go`. It exports `Client`, strongly typed `DriverDescriptor` DTOs aligned field-by-field with `server/internal/proto/driver.go`, `runtime.hello` negotiation, automatic reconnect, request-response correlation, event deduplication, and `client_msg_id` send deduplication. Its subpackage `integrations/runtime-sdk-go/acp` also provides a stdlib-only, transport-agnostic ACP JSON-RPC 2.0 v1 client (`Transport` / `NewStreamTransport`, bounded line reader, concurrent call correlation, notifications, bidirectional permission/tool request handling, and typed `initialize` / `session/new` / `session/prompt` / `session/cancel` helpers) for local stdio or remote stream/WebSocket ACP integrations.
 - **Handshake negotiation**: pass a `DriverDescriptor` and optional `DriverSPIHandlers` in `runtime.hello` (`driver` field + `caps.driver_spi: true`). The node advertises `"driver_spi"` in `runtime.hello`'s `features` array when it supports the namespace.
 - **Optional `driver.*` methods**: `driver.descriptor` (on-demand descriptor fetch), `driver.descriptor.changed` (runtime → node push event), `driver.health`, `driver.models`, `driver.invoke`, and `driver.takeover`. Any optional method a driver does not implement returns `code: unsupported`.
 - **Backward compatibility**: if an older node omits `"driver_spi"` from `runtime.hello` `features`, the client never emits any `driver.*` request or event on the wire and returns `ErrDriverSPIUnsupported` (`code: unsupported`) locally. Likewise, if a runtime omits `caps.driver_spi`, the node never calls `driver.*` methods on that connection. A descriptor is presentation and capability metadata only and never grants execution authority.

@@ -1,7 +1,124 @@
 {
-  "workspace_okr_get/en": {
-    "Name": "workspace_okr_get",
-    "Description": "Read a direction's current OKR cycle, the latest current value, baseline, trend and freshness for every metric, the four independent controls and recent measurement intervals. If tenure_id is omitted, the direction's authoritative scope is resolved automatically; pass an explicit historical tenure_id to read an earlier tenure. This is read-only: it never starts collection, proposals or notifications.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+  "workspace_metrics_record/en": {
+    "Name": "workspace_metrics_record",
+    "Description": "Record one reading for an existing metric. A value of zero is valid and retained; values must be finite. Provide a stable id for idempotent retries (same id and content replays without a version bump; same id different content is rejected). Omit at to stamp the current time; pass revision only for optimistic concurrency.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id",
+        "metric_id",
+        "id",
+        "value"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "metric_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "note": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "workspace_metrics_record/ja": {
+    "Name": "workspace_metrics_record",
+    "Description": "Record one reading for an existing metric. A value of zero is valid and retained; values must be finite. Provide a stable id for idempotent retries (same id and content replays without a version bump; same id different content is rejected). Omit at to stamp the current time; pass revision only for optimistic concurrency.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id",
+        "metric_id",
+        "id",
+        "value"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "metric_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "note": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "workspace_metrics_record/zh-Hans": {
+    "Name": "workspace_metrics_record",
+    "Description": "Record one reading for an existing metric. A value of zero is valid and retained; values must be finite. Provide a stable id for idempotent retries (same id and content replays without a version bump; same id different content is rejected). Omit at to stamp the current time; pass revision only for optimistic concurrency.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id",
+        "metric_id",
+        "id",
+        "value"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "metric_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "note": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "workspace_metrics_save/en": {
+    "Name": "workspace_metrics_save",
+    "Description": "Save the independent optional metrics board for a direction. Metrics are not linked to key results and are never collected automatically. Omitted fields are kept; metrics merge by id and arrays replace when provided; remove_metric_ids removes definitions; table replaces the small manual table (columns and row widths must match) and null clears it. Pass revision only for optimistic concurrency.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -12,15 +129,292 @@
         "direction_id": {
           "type": "string"
         },
-        "tenure_id": {
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "unit": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "remove_metric_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "table": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "workspace_metrics_save/ja": {
+    "Name": "workspace_metrics_save",
+    "Description": "Save the independent optional metrics board for a direction. Metrics are not linked to key results and are never collected automatically. Omitted fields are kept; metrics merge by id and arrays replace when provided; remove_metric_ids removes definitions; table replaces the small manual table (columns and row widths must match) and null clears it. Pass revision only for optimistic concurrency.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id"
+      ],
+      "properties": {
+        "direction_id": {
           "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "unit": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "remove_metric_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "table": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "workspace_metrics_save/zh-Hans": {
+    "Name": "workspace_metrics_save",
+    "Description": "Save the independent optional metrics board for a direction. Metrics are not linked to key results and are never collected automatically. Omitted fields are kept; metrics merge by id and arrays replace when provided; remove_metric_ids removes definitions; table replaces the small manual table (columns and row widths must match) and null clears it. Pass revision only for optimistic concurrency.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "unit": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "target": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "remove_metric_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "table": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "workspace_okr_get/en": {
+    "Name": "workspace_okr_get",
+    "Description": "Read one direction's lightweight OKR, its progress notes, and the independent optional metrics board. The OKR is incremental context (objective, boundaries, key results); it is not an approval or control engine. Use include to select all, okr or metrics; kr_id and metric_id are mutually exclusive and page their notes or readings newest-first with cursor/limit (default 20, max 100). The response also carries legacy_changed when the frozen old records changed after import; report that honestly and never overwrite the current records automatically. The lead can read disabled but retained data.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "include": {
+          "type": "string",
+          "enum": [
+            "all",
+            "okr",
+            "metrics"
+          ]
+        },
+        "kr_id": {
+          "type": "string"
+        },
+        "metric_id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
         }
       }
     }
   },
   "workspace_okr_get/ja": {
     "Name": "workspace_okr_get",
-    "Description": "Read a direction's current OKR cycle, the latest current value, baseline, trend and freshness for every metric, the four independent controls and recent measurement intervals. If tenure_id is omitted, the direction's authoritative scope is resolved automatically; pass an explicit historical tenure_id to read an earlier tenure. This is read-only: it never starts collection, proposals or notifications.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Read one direction's lightweight OKR, its progress notes, and the independent optional metrics board. The OKR is incremental context (objective, boundaries, key results); it is not an approval or control engine. Use include to select all, okr or metrics; kr_id and metric_id are mutually exclusive and page their notes or readings newest-first with cursor/limit (default 20, max 100). The response also carries legacy_changed when the frozen old records changed after import; report that honestly and never overwrite the current records automatically. The lead can read disabled but retained data.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -31,15 +425,34 @@
         "direction_id": {
           "type": "string"
         },
-        "tenure_id": {
+        "include": {
+          "type": "string",
+          "enum": [
+            "all",
+            "okr",
+            "metrics"
+          ]
+        },
+        "kr_id": {
           "type": "string"
+        },
+        "metric_id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
         }
       }
     }
   },
   "workspace_okr_get/zh-Hans": {
     "Name": "workspace_okr_get",
-    "Description": "Read a direction's current OKR cycle, the latest current value, baseline, trend and freshness for every metric, the four independent controls and recent measurement intervals. If tenure_id is omitted, the direction's authoritative scope is resolved automatically; pass an explicit historical tenure_id to read an earlier tenure. This is read-only: it never starts collection, proposals or notifications.",
+    "Description": "Read one direction's lightweight OKR, its progress notes, and the independent optional metrics board. The OKR is incremental context (objective, boundaries, key results); it is not an approval or control engine. Use include to select all, okr or metrics; kr_id and metric_id are mutually exclusive and page their notes or readings newest-first with cursor/limit (default 20, max 100). The response also carries legacy_changed when the frozen old records changed after import; report that honestly and never overwrite the current records automatically. The lead can read disabled but retained data.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -50,8 +463,405 @@
         "direction_id": {
           "type": "string"
         },
-        "tenure_id": {
+        "include": {
+          "type": "string",
+          "enum": [
+            "all",
+            "okr",
+            "metrics"
+          ]
+        },
+        "kr_id": {
           "type": "string"
+        },
+        "metric_id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      }
+    }
+  },
+  "workspace_okr_note/en": {
+    "Name": "workspace_okr_note",
+    "Description": "Append one progress note to an existing key result. Notes are append-only history; this tool never changes KR status. Provide a stable id for idempotent retries: repeating the same id and content returns the original result with replayed true and no version bump; the same id with different content is rejected. Pass revision only for optimistic concurrency; on revision_conflict read first.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id",
+        "kr_id",
+        "id",
+        "text"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "kr_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "workspace_okr_note/ja": {
+    "Name": "workspace_okr_note",
+    "Description": "Append one progress note to an existing key result. Notes are append-only history; this tool never changes KR status. Provide a stable id for idempotent retries: repeating the same id and content returns the original result with replayed true and no version bump; the same id with different content is rejected. Pass revision only for optimistic concurrency; on revision_conflict read first.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id",
+        "kr_id",
+        "id",
+        "text"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "kr_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "workspace_okr_note/zh-Hans": {
+    "Name": "workspace_okr_note",
+    "Description": "Append one progress note to an existing key result. Notes are append-only history; this tool never changes KR status. Provide a stable id for idempotent retries: repeating the same id and content returns the original result with replayed true and no version bump; the same id with different content is rejected. Pass revision only for optimistic concurrency; on revision_conflict read first.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id",
+        "kr_id",
+        "id",
+        "text"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "kr_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "workspace_okr_save/en": {
+    "Name": "workspace_okr_save",
+    "Description": "Create or update a direction's lightweight OKR by stable key-result id. The first objective must be created with enabled true and a non-empty objective; missing criteria, evidence, commits, linked tasks or revision never block a write. Omitted fields are kept; arrays replace the whole list when provided ([] clears it); remove_kr_ids removes KRs without deleting their history notes. A new KR needs a non-empty title. Pass revision only to guard against concurrent edits; on revision_conflict read the current record and merge instead of overwriting. Returns the new revision and updated_at.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "guardrails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "out_of_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "scale": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "met",
+                  "partial",
+                  "not_met",
+                  "paused",
+                  null
+                ]
+              },
+              "criteria": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "linked_task_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "remove_kr_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "workspace_okr_save/ja": {
+    "Name": "workspace_okr_save",
+    "Description": "Create or update a direction's lightweight OKR by stable key-result id. The first objective must be created with enabled true and a non-empty objective; missing criteria, evidence, commits, linked tasks or revision never block a write. Omitted fields are kept; arrays replace the whole list when provided ([] clears it); remove_kr_ids removes KRs without deleting their history notes. A new KR needs a non-empty title. Pass revision only to guard against concurrent edits; on revision_conflict read the current record and merge instead of overwriting. Returns the new revision and updated_at.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "guardrails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "out_of_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "scale": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "met",
+                  "partial",
+                  "not_met",
+                  "paused",
+                  null
+                ]
+              },
+              "criteria": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "linked_task_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "remove_kr_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "workspace_okr_save/zh-Hans": {
+    "Name": "workspace_okr_save",
+    "Description": "Create or update a direction's lightweight OKR by stable key-result id. The first objective must be created with enabled true and a non-empty objective; missing criteria, evidence, commits, linked tasks or revision never block a write. Omitted fields are kept; arrays replace the whole list when provided ([] clears it); remove_kr_ids removes KRs without deleting their history notes. A new KR needs a non-empty title. Pass revision only to guard against concurrent edits; on revision_conflict read the current record and merge instead of overwriting. Returns the new revision and updated_at.",
+    "InputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction_id"
+      ],
+      "properties": {
+        "direction_id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "guardrails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "out_of_scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key_results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "scale": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "met",
+                  "partial",
+                  "not_met",
+                  "paused",
+                  null
+                ]
+              },
+              "criteria": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "linked_task_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "remove_kr_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     }

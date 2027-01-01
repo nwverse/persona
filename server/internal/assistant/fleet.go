@@ -213,7 +213,7 @@ func (g guardedStore) UpdateInteractionDeadline(ctx context.Context, id string, 
 	return st.UpdateInteractionDeadline(ctx, id, created, expires)
 }
 
-func (s *Service) updateInteractionDeadline(ctx context.Context, id string, created, expires time.Time) error {
+func (s *Service) UpdateInteractionDeadline(ctx context.Context, id string, created, expires time.Time) error {
 	st := s.fleetStore()
 	if st == nil {
 		return nil // no interaction table: the in-memory card is the only card
@@ -363,7 +363,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 	}
 	once := context.WithoutCancel(ctx)
 	s.fleet.started.Do(func() {
-		s.restoreInteractions(once)
+		s.RestoreInteractions(once)
 		loops, stop := context.WithCancel(ctx)
 		context.AfterFunc(s.runCtx(), stop)
 		s.fleet.loops.Go(func() { s.expireLoop(loops) })

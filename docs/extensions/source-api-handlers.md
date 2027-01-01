@@ -26,7 +26,7 @@ that the proposed behavior exists.
 | Media/egress | Ordinary outbound source HTTP uses the checked runtime broker, with an 8 MiB body bound and a 120-second request bound (`server/internal/extension/egress/runtime.go`). Native extension HTTP streaming is not a source-handler data plane. |
 | Source RPC | Existing source RPC ceilings are 8 MiB encoded frames, eight concurrent requests and 128 pending calls (`server/internal/extmgr/extension_source.go`). Process-attempt identity exists, but general handler cancellation and late-result fencing do not. |
 | Durable state | The installation-owned storage contract from #1187 binds installation/grant/process attempt and supplies Postgres transactions and replay receipts (`docs/extensions/extensions.md`). It does not confirm an external effect or make guest memory durable. |
-| Sensitive sessions | Since #2245, legacy extension tokens put rename under `agents.control` and restricted mode changes under `agents.permission_mode` (`server/internal/extwire/scopes.go`, `server/internal/hub/extension_modes.go`). The latter is limited to extension-opened conversations. These standing token grants are not operation-specific owner tickets and are not source-handler authorization. |
+| Sensitive sessions | Since #2245, legacy extension tokens put rename under `agents.control` and restricted mode changes under `agents.permission_mode` (`server/internal/extwire/scopes.go`, `server/internal/hub/httpauth/extension_modes.go`). The latter is limited to extension-opened conversations. These standing token grants are not operation-specific owner tickets and are not source-handler authorization. |
 
 ### 1.2 Phase boundary
 

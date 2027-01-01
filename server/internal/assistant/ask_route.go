@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellread"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"slices"
 	"strconv"
 	"strings"
@@ -407,7 +408,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 		return false
 	}
 	forget := func() {}
-	if ix.ToolName == workCardTool {
+	if toolcaps.ForQuestion(ix.ToolName).Work() {
 		lookup, done := context.WithTimeout(context.Background(), 3*time.Second)
 		escalated := s.escalatedByID(lookup, ix.ID)
 		var fresh bool
@@ -444,7 +445,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	}
 	shown := ix
 	shown.Delegating = true
-	s.show(shown)
+	s.ShowCard(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed", map[string]any{"to": ladder[0], "kind": ix.Kind, "todo": todo, "id": ix.ID})
 	if !routable(ix) {
 		s.rememberDelegated(ix) // a restart keeps the statement as the supervisor's, so its repeat still goes to the owner
@@ -596,7 +597,7 @@ func (s *Service) askTick(now time.Time) {
 		}
 	}
 	for _, ix := range due.Shown {
-		s.show(ix) // Restore the app controls without sending an alert to another surface.
+		s.ShowCard(ix) // Restore the app controls without sending an alert to another surface.
 		s.releaseUnreviewed(ix.ID)
 	}
 }
@@ -891,7 +892,7 @@ func (e *interactionExpectation) attribute() {
 }
 func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r proto.Resolution, remember, steer bool, handed cardbook.Handed) (bool, error) {
 	// A standalone receipt can start a turn. Keep manager-only decisions local.
-	if ix.ToolName == workCardTool && !workResolutionSends(ix, r) {
+	if toolcaps.ForQuestion(ix.ToolName).Work() && !workResolutionSends(ix, r) {
 		r.ReceiptMessage, r.AttachReceipt = "", false
 	}
 	resolve := func(beforeRelease func()) error {

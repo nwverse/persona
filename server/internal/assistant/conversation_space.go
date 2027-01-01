@@ -204,7 +204,7 @@ func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows [
 			agent = "claude"
 		}
 		return proto.AssistantExecutionIdentity(agent, "", "", launcher), ""
-	}, s.physicalAliases, s.logf, s.logicalHistory().LogicalChanged)
+	}, s.PhysicalAliases, s.logf, s.logicalHistory().LogicalChanged)
 }
 
 func (s *Service) listedSpace(c proto.Session) (string, bool) {

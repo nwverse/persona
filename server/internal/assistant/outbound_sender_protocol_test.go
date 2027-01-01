@@ -1273,12 +1273,12 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h, larkPlug, larkCLI := newDualHub(t, false)
-				in := messageSendInput{
+				in := approvaldurable.MessageSendInput{
 					Channel: "lark", Target: "oc_synthetic_group", Text: "@Alice Chen @Bob please check",
 					Key:      "durable-restart-" + string(tc.selectedSender),
 					Mentions: []outboundtext.Mention{{UserID: "7000000000000000001", Name: "Alice Chen"}, {UserID: "ou_synthetic_bob", Name: "Bob"}},
 				}
-				meta := messageSendDurableMeta{
+				meta := approvaldurable.MessageSendDurableMeta{
 					SendID: "send-" + string(tc.selectedSender), Scenario: "assistant_message", Identity: "bot", ToneCard: proto.ToneCardRef{ID: "tc_00000000000000e5", Version: 6},
 					PrepOptions: []assistantwire.InboxOutboundOption{
 						{Key: "lark:acct:1:user", Connector: "lark", OptionKey: "acct:1:user", Label: "Me (Alice)", Identity: connectorwire.OutboundIdentityUser, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: "oc_synthetic_group", ResolvedTarget: "700123456"},
@@ -1286,11 +1286,11 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 					},
 				}
 				now := time.Now().UTC()
-				durable := buildMessageSendDurable("server", "s1", in, meta, proto.Interaction{
+				durable := approvaldurable.BuildMessageSendDurable("server", "s1", in, meta, proto.Interaction{
 					ID: "ix_restart_" + string(tc.selectedSender), DecisionClass: proto.DecisionOutward, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 				}, "replaced", "denied", "unanswered")
 				yes := true
-				if _, err := h.Service.executeDurableMessageSend(context.Background(), *durable, proto.Resolution{
+				if _, err := approvaldurable.NewMessageExecutor(messageSendPortFor(h.Service), nil).ExecuteMessageSend(context.Background(), *durable, proto.Resolution{
 					Allow: &yes, SelectedSender: tc.selectedSender, EditedText: "\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob", ApprovedTextSHA256: proto.DraftSHA256("\u8bf7@Alice Chen\u4eca\u5929\u770b\u4e0b\uff0c\u6284\u9001 @Bob"),
 				}); err != nil {
 					t.Fatalf("executeDurableMessageSend: %v", err)

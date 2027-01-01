@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,15 +26,15 @@ func TestCodexSendNowReachableUnderLeasedAppServerRoute(t *testing.T) {
 	// seeding so the seed stays on the app-server test wire.
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "codex", PaneID: "wR:p1", AgentStatus: proto.StatusWorking}})
 
-	ctx := withSessionRoute(context.Background(), proto.SessionRouteRef{
+	ctx := sessionexec.WithSessionRoute(context.Background(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteAppServer, ID: "one",
 	})
 	if _, err := n.handleMethod(ctx, "session.queue.send_now",
 		[]byte(`{"session_id":"`+id+`","expected_queue_revision":"`+terminalRevision("q1")+`"}`)); err != nil {
 		t.Fatalf("Send now must be reachable under the leased app_server route: %v", err)
 	}
-	if f.count("turn/steer") != 1 || f.count("thread/queue/delete") != 1 {
+	if f.Count("turn/steer") != 1 || f.Count("thread/queue/delete") != 1 {
 		t.Fatalf("want one steer and one delete, got steer=%d delete=%d",
-			f.count("turn/steer"), f.count("thread/queue/delete"))
+			f.Count("turn/steer"), f.Count("thread/queue/delete"))
 	}
 }

@@ -1223,7 +1223,6 @@ type assistantView struct {
 	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference"`
 	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
-	ReadonlyMode              string `json:"readonly_mode"`
 	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
 	PermissionTier            string `json:"permission_tier"`
 	assistantwire.PermissionStateView
@@ -1473,7 +1472,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
 		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
 		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
-		ApprovalMirrorTools:           approvalMirrorToolNames(v),
+		ApprovalMirrorTools:           settings.MirrorToolNames(s.settings(ctx).ApprovalMirrorTools),
 		StartRequestedTasks:           quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
 		HerdrTerminalReclaim:      v.Closing.Reclaims(),
 		HerdrTerminalGraceMinutes: v.Closing.GraceMinutes(),
@@ -1497,7 +1496,6 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
 		PermissionTier:                  v.Permissions.Tier(),
 		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),
@@ -1747,7 +1745,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 		},
 		convtags.RowTags,
 	).WithOfflineMetadata(
-		s.titleOf, s.titleMachine, s.physicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
+		s.titleOf, s.titleMachine, s.PhysicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
 	).WithOfflineDedupe(func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) })
 	return sidebar.PreserveOffline(ctx, machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor, v.normalizedPins(), existing, host)
 }

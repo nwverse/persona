@@ -1401,6 +1401,22 @@ func (w *cardWalker) formatTableCellForColumn(v any, col tableColumnDef, depth i
 	}
 }
 
+func isOpaquePersonID(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(lower, "ou_") ||
+		strings.HasPrefix(lower, "on_") ||
+		strings.HasPrefix(lower, "cli_")
+}
+
+func visiblePersonName(m map[string]any) string {
+	for _, field := range []string{"user_name", "name"} {
+		if v := strings.TrimSpace(cardTextField(m[field])); v != "" && !isOpaquePersonID(v) {
+			return v
+		}
+	}
+	return ""
+}
+
 func (w *cardWalker) formatPersonsTableCell(v any, depth int) string {
 	if depth > maxCardExtractDepth {
 		w.truncated = true
@@ -1420,8 +1436,17 @@ func (w *cardWalker) formatPersonsTableCell(v any, depth int) string {
 		if name := w.lookupMentionName(x); name != "" {
 			return name
 		}
-		if idMap, ok := x["id"].(map[string]any); ok {
-			return w.lookupMentionName(idMap)
+		idMap, hasIDMap := x["id"].(map[string]any)
+		if hasIDMap {
+			if name := w.lookupMentionName(idMap); name != "" {
+				return name
+			}
+		}
+		if name := visiblePersonName(x); name != "" {
+			return name
+		}
+		if hasIDMap {
+			return visiblePersonName(idMap)
 		}
 		return ""
 	case []any:
@@ -1454,17 +1479,26 @@ func (w *cardWalker) formatOptionsTableCell(v any, optionLabels map[string]strin
 		if label, ok := optionLabels[trimmed]; ok {
 			return label
 		}
+		if len(optionLabels) > 0 {
+			return ""
+		}
 		return trimmed
 	case float64:
 		s := strconv.FormatFloat(x, 'f', -1, 64)
 		if label, ok := optionLabels[s]; ok {
 			return label
 		}
+		if len(optionLabels) > 0 {
+			return ""
+		}
 		return s
 	case bool:
 		s := strconv.FormatBool(x)
 		if label, ok := optionLabels[s]; ok {
 			return label
+		}
+		if len(optionLabels) > 0 {
+			return ""
 		}
 		return s
 	case map[string]any:

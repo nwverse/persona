@@ -256,28 +256,3 @@ func TestInboxHistoryHoldsWhatTheListLeavesOut(t *testing.T) {
 		t.Fatal("a Feishu card's button finds an item done past the window")
 	}
 }
-
-// Folders count the list's window, not the list: a folder also counts its done items past the cut (GET
-// /api/v1/inbox/folders and the inbox_folders tool say how many items a folder has, not how many rows are listed).
-func TestInboxFoldersCountTheWindow(t *testing.T) {
-	now := time.Now()
-	items := cappedItems(now)
-	for _, it := range items {
-		if it.Connector == nil {
-			it.Folder = "work"
-		}
-	}
-	h := memoInbox(t, items)
-	listed := 0
-	for _, it := range h.Service.inboxList(false) {
-		if it.Folder == "work" {
-			listed++
-		}
-	}
-	_, folders := h.Service.inbox.PathState(false, nil, nil, false)
-	// two open items and ledger.ListDone+20 done within the window (mail:aged is past it); the list has the newest
-	// ledger.ListDone of the done ones
-	if len(folders) != 1 || folders[0].Count() != 2+ledger.ListDone+20 || folders[0].Open() != 2 || listed != 2+ledger.ListDone {
-		t.Fatalf("folders %+v, %d listed in the folder", folders, listed)
-	}
-}

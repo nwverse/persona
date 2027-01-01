@@ -35,7 +35,7 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	if err := os.Symlink(home, alias); err != nil {
 		t.Fatal(err)
 	}
-	n.configureCodex(proto.CodexConfig{Homes: []string{alias}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{alias}})
 
 	const (
 		cli      = "0c000000-0000-4000-8000-000000000001"
@@ -61,10 +61,9 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	write(dayDir, program, `"originator":"codex_exec","source":"exec"`, "/work/eval")
 	write(dayDir, held, cliMeta, "/work/held")
 	write(archived, archive, cliMeta, "/work/old")
-	heldID := n.registerCodex(home, held, "") // its public id: the raw one only where home is the legacy home
-	n.codices.mu.Lock()
-	n.codices.liveRollouts = map[string]string{heldID: codexHolderCLI}
-	n.codices.mu.Unlock()
+	heldID := n.codexPool.Register(home, held, "") // its public id: the raw one only where home is the legacy home
+
+	fixtureHolder(n, heldID, codexHolderCLI)
 
 	want := n.codexSessionsIn(map[string]bool{}, nil)
 	pass := newListRound()

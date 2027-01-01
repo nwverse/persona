@@ -23,8 +23,8 @@ func TestRoundForkInheritsAssistantIdentityAndStaysHidden(t *testing.T) {
 
 	n, _, _ := claudeConversation(t, roundStarted("2.1.322", 1), false, recordtest.Row{Launcher: "claude", Origin: "conv1", OriginKnown: true, SupervisionInstructions: "rules"}, forkID)
 	out := sendRound(t, n, "once-fork-1")
-	if out["context"] != nodeassistant.W123RoundFresh {
-		t.Fatalf("sendRound = %v, want context=%q", out, nodeassistant.W123RoundFresh)
+	if out["context"] != nodeassistant.RoundFresh {
+		t.Fatalf("sendRound = %v, want context=%q", out, nodeassistant.RoundFresh)
 	}
 
 	st := awaitRecord(n, forkID, func(v recordtest.Row) bool { return v.RoundForkOf != "" })
@@ -62,9 +62,9 @@ func TestRoundForkInheritsAssistantIdentityAndStaysHidden(t *testing.T) {
 			defer processes.Register(roundConversation, "", live)
 			ask := mcpRelay(t, n)
 			reqTools := mcpTools(true, forkID)
-			reqTools["tool_set"] = nodeassistant.W123RoundToolSet
-			if got := ask(reqTools); got["assistant"] != true || got["session_id"] != roundConversation || got["tool_set"] != nodeassistant.W123RoundToolSet {
-				t.Fatalf("mcp.tools relayed %v, want assistant=true session_id=%q tool_set=%q", got, roundConversation, nodeassistant.W123RoundToolSet)
+			reqTools["tool_set"] = nodeassistant.RoundToolSet
+			if got := ask(reqTools); got["assistant"] != true || got["session_id"] != roundConversation || got["tool_set"] != nodeassistant.RoundToolSet {
+				t.Fatalf("mcp.tools relayed %v, want assistant=true session_id=%q tool_set=%q", got, roundConversation, nodeassistant.RoundToolSet)
 			}
 			if got := ask(mcpCall(true, forkID)); got["assistant"] != true || got["session_id"] != roundConversation {
 				t.Fatalf("mcp.call relayed %v, want assistant=true session_id=%q", got, roundConversation)

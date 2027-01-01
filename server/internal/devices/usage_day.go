@@ -14,30 +14,73 @@ import (
 // the day's total is its day there; the parts come from the rows by directory with their detail (usage_projects.go's
 // dirSpans), which name the machine and the model of every row in one read.
 
-// usageDayDate is the day ?date= names (2006-01-02) at its midnight in loc, or yesterday's without it. Only the
-// calendar's days are taken (GET /api/v1/usage/days' most, today included): ok is false for any other.
-func usageDayDate(v string, now time.Time, loc *time.Location) (day time.Time, ok bool) {
-	y, m, d := now.In(loc).Date()
-	if v == "" {
-		return time.Date(y, m, d-1, 0, 0, 0, 0, loc), true
+// usageDayCalendar resolves ?date= (2006-01-02) to a normalized UTC calendar date, or
+// yesterday's local calendar date in loc when v is empty. Only days within the calendar
+// window ([today-usageDaysMax+1, today]) are accepted.
+func usageDayCalendar(v string, now time.Time, loc *time.Location) (cal time.Time, ok bool) {
+	if loc == nil {
+		loc = time.UTC
 	}
-	day, err := time.ParseInLocation(time.DateOnly, v, loc)
-	if err != nil || day.After(time.Date(y, m, d, 0, 0, 0, 0, loc)) || day.Before(time.Date(y, m, d-usageDaysMax+1, 0, 0, 0, 0, loc)) {
+	y, m, d := now.In(loc).Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	if v == "" {
+		return today.AddDate(0, 0, -1), true
+	}
+	parsed, err := time.Parse(time.DateOnly, v)
+	if err != nil {
 		return time.Time{}, false
 	}
-	return day, true
+	earliest := time.Date(y, m, d-usageDaysMax+1, 0, 0, 0, 0, time.UTC)
+	if parsed.After(today) || parsed.Before(earliest) {
+		return time.Time{}, false
+	}
+	return parsed, true
 }
 
-// usageDay sums the day from day's midnight in loc to the next one: every machine's tokens, and each machine's and
-// each model's part of them, largest first.
+// usageDayDate is the day ?date= names (2006-01-02) at its first instant in loc, or yesterday's without it. Only the
+// calendar's days are taken (GET /api/v1/usage/days' most, today included): ok is false for any other.
+func usageDayDate(v string, now time.Time, loc *time.Location) (day time.Time, ok bool) {
+	cal, ok := usageDayCalendar(v, now, loc)
+	if !ok {
+		return time.Time{}, false
+	}
+	y, m, d := cal.Date()
+	return usageDayStart(y, m, d, loc), true
+}
+
+// usageDay sums the day from day's first instant in loc to the next day's: every machine's tokens, and each
+// machine's and each model's part of them, largest first.
 func (d *Devices) usageDay(ctx context.Context, day time.Time, loc *time.Location) (devicewire.UsageDay, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
 	y, m, dd := day.In(loc).Date()
-	bounds := []time.Time{time.Date(y, m, dd, 0, 0, 0, 0, loc), time.Date(y, m, dd+1, 0, 0, 0, 0, loc)}
+	return d.usageDayFor(ctx, time.Date(y, m, dd, 0, 0, 0, 0, time.UTC), loc)
+}
+
+func (d *Devices) usageDayFor(ctx context.Context, cal time.Time, loc *time.Location) (devicewire.UsageDay, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	y, m, dd := cal.Date()
+	start := usageDayStart(y, m, dd, loc)
+	end := usageDayStart(y, m, dd+1, loc)
+	if !end.After(start) {
+		_, stored := d.opts.Store.(usageProjectStore)
+		return devicewire.UsageDay{
+			Date:     cal.Format(time.DateOnly),
+			Zone:     loc.String(),
+			Machines: []devicewire.UsagePart{},
+			Models:   []devicewire.UsagePart{},
+			Stored:   stored,
+		}, nil
+	}
+	bounds := []time.Time{start, end}
 	spans, stored, err := d.dirSpans(ctx, bounds, true, nil)
 	if err != nil {
 		return devicewire.UsageDay{}, err
 	}
-	out := devicewire.UsageDay{Date: bounds[0].Format(time.DateOnly), Zone: loc.String(), Stored: stored}
+	out := devicewire.UsageDay{Date: cal.Format(time.DateOnly), Zone: loc.String(), Stored: stored}
 	machines, models := partSums{}, partSums{}
 	for _, s := range spans {
 		if s.Span != 0 {
@@ -62,12 +105,12 @@ func (d *Devices) usageDay(ctx context.Context, day time.Time, loc *time.Locatio
 func (d *Devices) usageDayRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/usage/day", func(w http.ResponseWriter, r *http.Request) {
 		loc := d.location()
-		day, ok := usageDayDate(r.URL.Query().Get("date"), time.Now(), loc)
+		cal, ok := usageDayCalendar(r.URL.Query().Get("date"), time.Now(), loc)
 		if !ok {
 			writeErr(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
 			return
 		}
-		out, err := d.usageDay(r.Context(), day, loc)
+		out, err := d.usageDayFor(r.Context(), cal, loc)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return

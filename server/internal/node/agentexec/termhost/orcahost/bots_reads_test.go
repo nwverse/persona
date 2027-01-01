@@ -154,7 +154,7 @@ func TestRapidReadsOfTheBotsNeverUndoEachOther(t *testing.T) {
 // ends: both are known after it, in the same refresh (#50569).
 func TestRecheckBotsKeepsWhatAReadOfAllLearnedMeanwhile(t *testing.T) {
 	f := orcarttest.New(t)
-	b := NewBridge(&orcart.Client{MetaPath: f.MetaPath}, nil, startLocal{}, t.Logf)
+	b := NewBridge(&orcart.Client{MetaPath: f.MetaPath}, nil, startDeps(), t.Logf)
 	at := func(a, other int) *botChatMeta {
 		m := newBotChatMeta()
 		for id, version := range map[string]int{"/a": a, "/b": other} {

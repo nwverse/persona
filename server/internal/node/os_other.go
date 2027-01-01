@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
@@ -33,11 +35,7 @@ func scanOrcaProcsOS() (map[string][]orca.Proc, error) {
 	return nil, errors.New("no process scan here")
 }
 
-// scanCodexProcessesOS and scanOpenRolloutsOS are Windows' (codex_procs_windows.go); macOS and Linux use ps, lsof and
-// /proc.
-func scanCodexProcessesOS() ([]codexProcess, bool) { return nil, false }
-
-func scanOpenRolloutsOS([]codexProcess) (map[int][]string, bool) { return nil, false }
+func scanOpenRolloutsOS([]codexdiscovery.Process) (map[int][]string, bool) { return nil, false }
 
 // codexStartShellProgram loads a native launcher's functions from the user's supported login shell, even if another
 // shell's rc file exists. Unknown or unavailable shells retain the general launcher's supported-shell fallback.

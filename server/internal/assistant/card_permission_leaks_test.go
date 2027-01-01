@@ -368,7 +368,7 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 				CreatedAt: now, ExpiresAt: now.Add(2 * time.Hour),
 			}
 			pendCard(ft.s, cardbooktest.Card{Ix: inApp, Told: true})
-			ft.s.armPendingReminder(inApp)
+			ft.s.ArmPendingReminder(inApp)
 			elapse(pendingReminderDelay + time.Second)
 			if got := ft.pushesOf(assistantwire.NotifyInput, 1, 0); len(got) != 0 {
 				t.Fatalf("unpushed in-app card fired %d reminder pushes, want 0", len(got))
@@ -392,7 +392,7 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 			if got := ft.pushesOf(assistantwire.NotifyInput, 1, 0); len(got) != 1 {
 				t.Fatalf("initial escalated pushes = %d, want 1", len(got))
 			}
-			ft.s.armPendingReminder(escIx)
+			ft.s.ArmPendingReminder(escIx)
 			elapse(pendingReminderDelay + time.Second)
 			if got := ft.pushesOf(assistantwire.NotifyInput, 2, 0); len(got) != 2 {
 				t.Fatalf("escalated card reminder pushes = %d, want 2 (initial + 1 reminder)", len(got))
@@ -553,7 +553,7 @@ func TestStaleClaimedOrToldPermissionDoesNotPush(t *testing.T) {
 		if !e.s.routeAsk(claimed) {
 			t.Fatal("routeAsk returned false for an already-claimed card")
 		}
-		e.s.announce(claimed)
+		e.s.Announce(claimed)
 
 		// Gone (cancelled) supervised permission.
 		gone := askPermission("ix_race_gone", "worker-1")
@@ -561,7 +561,7 @@ func TestStaleClaimedOrToldPermissionDoesNotPush(t *testing.T) {
 		if !e.s.routeAsk(gone) {
 			t.Fatal("routeAsk returned false for a cancelled/missing supervised card")
 		}
-		e.s.announce(gone)
+		e.s.Announce(gone)
 
 		e.settle()
 		if e.pushesOf(claimed.ID) != 0 || e.pushesOf(gone.ID) != 0 {
@@ -1002,7 +1002,7 @@ func TestFeishuDirectNonSixClassPermissionPostsDirectCardWithoutPhonePush(t *tes
 	if ft.s.inputCardSource(ix, false) != cardAgentPermission {
 		t.Fatalf("fixture source = %q, want %q", ft.s.inputCardSource(ix, false), cardAgentPermission)
 	}
-	if !ft.s.nonMainAssistantPermission(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
+	if !mirrorsFor(ft.s).NonMain(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
 		t.Fatal("fixture is not an eligible direct write approval")
 	}
 

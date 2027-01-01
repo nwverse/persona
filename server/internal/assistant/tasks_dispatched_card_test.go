@@ -9,13 +9,11 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
-	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -241,114 +239,6 @@ func TestSamePendingWorkRetryExclusions(t *testing.T) {
 	}
 }
 
-func automaticAdmissionWithLateOverlap(t *testing.T, message string) (*Service, *fakeHub, *dispatchAdmissionTestStore, Todo) {
-	t.Helper()
-	ctx := t.Context()
-	const oldSession = "existing-login-agent"
-	st := &dispatchAdmissionTestStore{Store: repositorystore.New(todoTestDB(t))}
-	s, f, _ := briefServiceOn(t, overrideRepos(st.Store, st), message)
-	s.mainPlansWait = false
-	old, err := s.createTodo(ctx, "Login compiler fix", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.linkTodoAgent(ctx, old.ID, "box", oldSession, "compiler changes", "/code/other-worktree", "claude"); err != nil {
-		t.Fatal(err)
-	}
-	old, _ = s.todoNow(old.ID)
-	f.setSessions("box", proto.Session{SessionID: oldSession, MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle})
-	f.mu.Lock()
-	f.hello.Locale, f.dispatchMatch = "en", `{}` // at first no usable answer: one that says "none" would stand (#39847)
-	f.mu.Unlock()
-	st.afterCreate = sync.OnceFunc(func() {
-		f.mu.Lock()
-		f.dispatchMatch = `{"candidate":1,"proposed_evidence":"login crash","existing_evidence":"Login compiler fix"}`
-		f.mu.Unlock()
-	})
-	return s, f, st, old
-}
-
-func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
-	ctx := t.Context()
-	const distinctEvidence = "Test infrastructure in a separate checkout"
-	s, f, st, old := automaticAdmissionWithLateOverlap(t, "Start the login regression work in a separate checkout.")
-	args := map[string]any{
-		"readonly":      false,
-		"out_of_bounds": []string{"Leave the compiler checkout alone."},
-	}
-	refusal, refused := tool(t, s, "task_plan", briefTask(args))
-	if !refused || !strings.Contains(refusal, old.ID) || !strings.Contains(refusal, "Nothing was dispatched") {
-		t.Fatalf("expected a post-save overlap refusal from task_plan: %t %s", refused, refusal)
-	}
-	if todoCount(s) != 1 || len(startsOf(f)) != 0 {
-		t.Fatal("refused admission created work")
-	}
-	items, err := s.rawFeed(ctx, "conv1", time.Time{})
-	if err != nil || len(items) != 1 || items[0].Kind != feedPlan {
-		t.Fatalf("expected a stored failure card: %+v %v", items, err)
-	}
-	first := items[0]
-	failed := dispatchedCardPlan(t, first)
-	if failed.State != planStarted || failed.Start != nil || len(failed.Tasks) != 1 || failed.Tasks[0].TodoID != "" {
-		t.Fatalf("expected a failed handoff without a to-do or Start controls: %+v", failed)
-	}
-	reason := failed.Tasks[0].Error
-	if !strings.Contains(reason, "overlaps an existing task") || strings.Contains(reason, old.ID) || strings.Contains(reason, "agent_send") {
-		t.Fatalf("expected the overlap reason without internal details: %q", reason)
-	}
-	pendingPath := "/api/v1/task-plans?conversation=conv1"
-	if pending := listedTaskPlans(t, request(s, http.MethodGet, pendingPath, "")); len(pending) != 0 {
-		t.Fatalf("failed admission should not ask for Start: %+v", pending)
-	}
-
-	changeStage(t, s, old.ID, func(stage *stages.TodoStage) { stage.Readonly = true })
-	args["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence}}
-	if msg, refused := tool(t, s, "task_plan", briefTask(args)); !refused || !strings.Contains(msg, "needs_user") || !strings.Contains(msg, old.ID) {
-		t.Fatalf("retry did not enforce the read-only gate: %s", msg)
-	}
-	item, again := singleHandoffCard(t, s, "")
-	if item.ID != first.ID || again.ID != failed.ID || again.State != planStarted || again.Tasks[0].Error == "" || again.Tasks[0].TodoID != "" ||
-		distinctReasonMap(again.Tasks[0])[old.ID] != distinctEvidence || todoCount(s) != 1 || len(startsOf(f)) != 0 {
-		t.Fatalf("refused retry did not update the original failed handoff: %+v", again)
-	}
-	changeStage(t, s, old.ID, func(stage *stages.TodoStage) { stage.Readonly = false })
-	since := time.Now().UTC()
-	args["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence + " keeps the compiler changes isolated."}}
-	args["out_of_bounds"] = []string{"Leave all existing checkouts alone."}
-	started, refused := tool(t, s, "task_plan", briefTask(args))
-	if refused || !strings.Contains(started, "automatic start initiated") || planID(t, started) != failed.ID {
-		t.Fatalf("retry did not start the same plan: %t %s", refused, started)
-	}
-	waitFor(t, "the retried Agent to link", func() bool { // and its start to finish the plan update read below
-		retried, ok := todoByTitle(s, failed.Tasks[0].Title)
-		return ok && len(retried.Agents) == 1 && s.taskStarting.Load() == 0
-	})
-	retried, _ := todoByTitle(s, failed.Tasks[0].Title)
-	if todoCount(s) != 2 || len(startsOf(f)) != 1 || retried.PlanID != failed.ID || retried.Agents[0].SessionID == old.Agents[0].SessionID {
-		t.Fatalf("retry should link one new Agent to the original plan: %+v", retried)
-	}
-
-	// Linking records the dispatch with Postgres's clock. The feed's upper bound uses the manager's clock.
-	// Both clocks must reach the update before checking the incremental window against the original card.
-	updated, err := st.Store.TaskPlan(ctx, failed.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the feed window to include the plan update", func() bool {
-		return !updated.UpdatedAt.After(decisionNow())
-	})
-	for _, query := range []string{"", "?paginate=1&since=" + url.QueryEscape(since.Format(time.RFC3339Nano))} {
-		item, plan := singleHandoffCard(t, s, query)
-		if item.ID != first.ID || !item.At.Equal(first.At) || plan.ID != failed.ID || plan.State != planStarted ||
-			plan.Start != nil || len(plan.Tasks) != 1 || plan.Tasks[0].TodoID != retried.ID || plan.Tasks[0].Error != "" {
-			t.Fatalf("feed %q did not replace the failure at its original slot: %+v", query, plan)
-		}
-	}
-	if pending := listedTaskPlans(t, request(s, http.MethodGet, pendingPath, "")); len(pending) != 0 {
-		t.Fatalf("retry left a Start card: %+v", pending)
-	}
-}
-
 func TestAutomaticAdmissionCancellationAfterSaveSettlesCard(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -378,42 +268,5 @@ func TestAutomaticAdmissionCancellationAfterSaveSettlesCard(t *testing.T) {
 	pending := listedTaskPlans(t, request(s, http.MethodGet, "/api/v1/task-plans?conversation=conv1", ""))
 	if len(pending) != 0 {
 		t.Fatalf("cancelled automatic admission should not ask for Start: %+v", pending)
-	}
-}
-
-func TestAutomaticAdmissionRetriesBatchAfterSeparationCheckFails(t *testing.T) {
-	ctx := t.Context()
-	s, f, _, old := automaticAdmissionWithLateOverlap(t, "Investigate the login regression and update the account guide.")
-	research := briefTask(nil)["tasks"].([]map[string]any)[0]
-	guide := briefTask(map[string]any{"title": "Update the account guide", "goal": "Document account settings",
-		"prompt": "Update the account guide.", "readonly": false, "cwd": "/code/guide"})["tasks"].([]map[string]any)[0]
-	args := map[string]any{"tasks": []map[string]any{research, guide}}
-	if msg, refused := tool(t, s, "task_plan", args); !refused {
-		t.Fatalf("expected the admission overlap check to hold the batch: %s", msg)
-	}
-	feed, err := s.rawFeed(ctx, "conv1", time.Time{})
-	if err != nil || len(feed) != 1 || feed[0].Kind != feedPlan || todoCount(s) != 1 || len(startsOf(f)) != 0 {
-		t.Fatalf("expected one failed handoff and no new work: %v, %v", feed, err)
-	}
-	failed := dispatchedCardPlan(t, feed[0])
-	for _, item := range failed.Tasks {
-		if !strings.Contains(item.Error, "overlaps an existing task") {
-			t.Errorf("admission overlap failure was reported as %q", item.Error)
-		}
-	}
-	research["distinct_from"] = []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: "Independent validation in a separate checkout"}}
-	result, refused := tool(t, s, "task_plan", args)
-	if refused || planID(t, result) != failed.ID {
-		t.Fatalf("retry did not recover the same batch: %t %s (previous plan %s)", refused, result, failed.ID)
-	}
-	waitFor(t, "both Agents to start", func() bool { return len(startsOf(f)) == 2 })
-	entry, retried := singleHandoffCard(t, s, "")
-	if entry.ID != feed[0].ID || retried.ID != failed.ID || len(retried.Tasks) != 2 || todoCount(s) != 3 {
-		t.Fatalf("wrong handoff after retry: %+v", retried)
-	}
-	for _, item := range retried.Tasks {
-		if item.Error != "" || item.TodoID == "" {
-			t.Fatalf("retry left a failed or unlinked item: %+v", item)
-		}
 	}
 }

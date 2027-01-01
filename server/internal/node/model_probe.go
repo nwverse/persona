@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-
 	"sync"
 	"time"
 
@@ -77,17 +76,17 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 // launcherOrchestratorCheck queries the runtime that would run this Assistant binding.
 // An absent owner or an older companion leaves the configuration unverified.
 func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessionID string, roles *proto.OrchestratorConfig) (bool, error) {
-	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles, refusal); err != nil {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles); err != nil {
 		return false, err
 	}
 	if !launchers.AssistantPurpose(ctx) {
 		return false, nil
 	}
 	h := n.assistantRuntime(name)
-	if h == nil || h.agent() != agyAgent {
+	if h == nil || h.Agent() != agyAgent {
 		return false, nil
 	}
-	if sessionID != "" && !n.runtimes.owns(h, sessionID) {
+	if sessionID != "" && !n.runtimes.Owns(h, sessionID) {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -96,5 +95,5 @@ func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessi
 	if err != nil {
 		return false, nil
 	}
-	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
+	return runtimeextras.CheckAgyOrchestrator(ctx, h.Peer(), channel, model, sessionID, roles)
 }

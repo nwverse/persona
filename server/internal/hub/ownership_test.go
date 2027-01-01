@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -163,14 +164,14 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	a := connectFakeManager(t, h, srv, assistantwire.AssistantID)
 	b := connectFakeManager(t, h, srv, "m-0a0b0c")
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0a0b0c"); err != nil { // the roster says mb is its
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0a0b0c"); err != nil { // the roster says mb is its
 		t.Fatal(err)
 	}
 	a.report(t, "ma")
 	b.report(t, "mb")
 	eventually(t, 5*time.Second, "both machines reported", func() bool {
-		return h.machineOwner("ma") == assistantwire.AssistantID && h.machineOwner("mb") == "m-0a0b0c" &&
-			h.localMachine("mb") != nil && h.localMachine("ma") != nil
+		return h.reg().MachineOwner("ma") == assistantwire.AssistantID && h.reg().MachineOwner("mb") == "m-0a0b0c" &&
+			h.reg().MachineByID("mb") != nil && h.reg().MachineByID("ma") != nil
 	})
 
 	for _, tc := range []struct {
@@ -217,18 +218,18 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 	}
 
 	machines := map[string]string{}
-	for _, m := range h.machineList() {
+	for _, m := range h.reg().MachineList() {
 		machines[m.ID] = m.Manager
 	}
 	if machines["ma"] != assistantwire.AssistantID || machines["mb"] != "m-0a0b0c" {
 		t.Fatalf("machines' managers: %v", machines)
 	}
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "s1"}}})
-	if list := h.decorated(h.localMachine("mb")); len(list) != 1 || list[0].Manager != "m-0a0b0c" {
+	if list := h.decorated(h.reg().MachineByID("mb")); len(list) != 1 || list[0].Manager != "m-0a0b0c" {
 		t.Fatalf("sessions' manager: %+v", list)
 	}
 	var who map[string]any
-	if err := h.localMachine("mb").call(context.Background(), "panes.list", map[string]any{}, &who); err != nil || who["who"] != "m-0a0b0c" {
+	if err := h.reg().MachineByID("mb").call(context.Background(), "panes.list", map[string]any{}, &who); err != nil || who["who"] != "m-0a0b0c" {
 		t.Fatalf("node call through mb's manager: %v %v", who, err)
 	}
 
@@ -275,14 +276,14 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 		t.Fatalf("inbox without the offline manager: %v", out)
 	}
 	eventually(t, 5*time.Second, "mb shown offline, still m-0a0b0c's", func() bool {
-		for _, m := range h.machineList() {
+		for _, m := range h.reg().MachineList() {
 			if m.ID == "mb" {
 				return !m.Online && m.Manager == "m-0a0b0c"
 			}
 		}
 		return false
 	})
-	if m := h.localMachine("ma"); m == nil || !m.snapshot().Online {
+	if m := h.reg().MachineByID("ma"); m == nil || !m.snapshot().Online {
 		t.Fatal("the other manager's machine went offline too")
 	}
 }
@@ -421,13 +422,13 @@ func TestMovesKeepTheOtherMachinesOwners(t *testing.T) {
 
 	st := &ownersStore{kept: map[string]json.RawMessage{}}
 	h := newHub(st)
-	_ = h.loadMachineOwners(ctx)
+	_ = h.reg().LoadOwners(ctx, h)
 	var wg sync.WaitGroup
 	for _, mv := range [][2]string{{"ma", "m-0a0a0a"}, {"mc", "m-0c0c0c"}} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := h.moveMachine(ctx, mv[0], mv[1]); err != nil {
+			if _, err := h.reg().MoveMachine(ctx, mv[0], mv[1]); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -436,27 +437,27 @@ func TestMovesKeepTheOtherMachinesOwners(t *testing.T) {
 	if got := st.owners(t); got["ma"] != "m-0a0a0a" || got["mc"] != "m-0c0c0c" {
 		t.Fatalf("two moves at once: kept %v", got)
 	}
-	if h.entryOwner("ma") != "m-0a0a0a" || h.entryOwner("mc") != "m-0c0c0c" {
-		t.Fatalf("two moves at once: owners now %s %s", h.entryOwner("ma"), h.entryOwner("mc"))
+	if h.reg().EntryOwner("ma") != "m-0a0a0a" || h.reg().EntryOwner("mc") != "m-0c0c0c" {
+		t.Fatalf("two moves at once: owners now %s %s", h.reg().EntryOwner("ma"), h.reg().EntryOwner("mc"))
 	}
 
 	st = &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"mb":"m-0b0b0b"}`)}, readFails: 1}
 	h = newHub(st)
-	_ = h.loadMachineOwners(ctx)
-	if _, err := h.moveMachine(ctx, "ma", "m-0a0a0a"); err != nil {
+	_ = h.reg().LoadOwners(ctx, h)
+	if _, err := h.reg().MoveMachine(ctx, "ma", "m-0a0a0a"); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.owners(t); got["mb"] != "m-0b0b0b" || got["ma"] != "m-0a0a0a" {
 		t.Fatalf("a move after an unread start: kept %v", got)
 	}
-	if h.entryOwner("mb") != "m-0b0b0b" {
-		t.Fatalf("mb is %s's now", h.entryOwner("mb"))
+	if h.reg().EntryOwner("mb") != "m-0b0b0b" {
+		t.Fatalf("mb is %s's now", h.reg().EntryOwner("mb"))
 	}
 
 	st = &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"mb":"m-0b0b0b"}`)}, readFails: 2}
 	h = newHub(st)
-	_ = h.loadMachineOwners(ctx)
-	if _, err := h.moveMachine(ctx, "ma", "m-0a0a0a"); err == nil {
+	_ = h.reg().LoadOwners(ctx, h)
+	if _, err := h.reg().MoveMachine(ctx, "ma", "m-0a0a0a"); err == nil {
 		t.Fatal("a move over owners that cannot be read went through")
 	}
 	if got := st.owners(t); len(got) != 1 || got["mb"] != "m-0b0b0b" {
@@ -470,15 +471,15 @@ func TestReleaseKeepsMovesWhole(t *testing.T) {
 	st := &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"ma":"m-0a0a0a"}`)}}
 	h.bus.idents = st
 	ctx := context.Background()
-	if err := h.loadMachineOwners(ctx); err != nil {
+	if err := h.reg().LoadOwners(ctx, h); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); h.releaseMachines(ctx, "m-0a0a0a") }()
+	go func() { defer wg.Done(); h.reg().ReleaseMachines(ctx, "m-0a0a0a") }()
 	go func() {
 		defer wg.Done()
-		if _, err := h.moveMachine(ctx, "mb", "m-0b0b0b"); err != nil {
+		if _, err := h.reg().MoveMachine(ctx, "mb", "m-0b0b0b"); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -486,19 +487,19 @@ func TestReleaseKeepsMovesWhole(t *testing.T) {
 	if got := st.owners(t); got["ma"] != "" || got["mb"] != "m-0b0b0b" {
 		t.Fatalf("kept %v", got)
 	}
-	if h.entryOwner("ma") != devicesOwner || h.entryOwner("mb") != "m-0b0b0b" {
-		t.Fatalf("owners now %s %s", h.entryOwner("ma"), h.entryOwner("mb"))
+	if h.reg().EntryOwner("ma") != devicesOwner || h.reg().EntryOwner("mb") != "m-0b0b0b" {
+		t.Fatalf("owners now %s %s", h.reg().EntryOwner("ma"), h.reg().EntryOwner("mb"))
 	}
 }
 
 func TestMergedExtensionsKeepOfflineManagers(t *testing.T) {
 	h, srv, store := newBusHub(t)
 	t.Cleanup(func() {
-		if err := store.PutSetting(context.Background(), managerDefaultKey, ""); err != nil {
+		if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, ""); err != nil {
 			t.Error(err)
 		}
 	})
-	if err := store.PutSetting(context.Background(), managerDefaultKey, assistantwire.AssistantID); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, assistantwire.AssistantID); err != nil {
 		t.Fatal(err)
 	}
 	reads := &rosterReads{DB: store}
@@ -541,7 +542,7 @@ func TestMergedExtensionsKeepOfflineManagers(t *testing.T) {
 	if code, _ := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/extensions", map[string]string{ManagerHeader: missing}); code != http.StatusServiceUnavailable {
 		t.Fatalf("installed manager without cache: %d", code)
 	}
-	if err := store.PutSetting(context.Background(), managerDefaultKey, b); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, b); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()
@@ -565,7 +566,7 @@ func TestMergedExtensionsKeepOfflineManagers(t *testing.T) {
 func TestMergedExtensionsExcludeRemovedExternalAssistant(t *testing.T) {
 	h, srv, store := newBusHub(t)
 	t.Cleanup(func() {
-		if err := store.PutSetting(context.Background(), managerDefaultKey, ""); err != nil {
+		if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, ""); err != nil {
 			t.Error(err)
 		}
 	})
@@ -575,7 +576,7 @@ func TestMergedExtensionsExcludeRemovedExternalAssistant(t *testing.T) {
 	const a, b = assistantwire.AssistantID, "m-0b0b0b"
 	connectFakeManager(t, h, srv, a)
 	connectFakeManager(t, h, srv, b)
-	if err := store.PutSetting(context.Background(), managerDefaultKey, b); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, b); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

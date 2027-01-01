@@ -33,6 +33,7 @@ export interface FeedPathOptions {
   readonly pendingCursor?: string;
   readonly beforeClear?: boolean;
   readonly plansRef?: boolean;
+  readonly timelineMeta?: boolean;
 }
 
 export interface PagedFeedSnapshot {
@@ -43,6 +44,7 @@ export interface PagedFeedSnapshot {
   readonly hydratedItems: Record<string, Object>[];
   readonly hydratedPendingItems: Record<string, Object>[];
   readonly plans: Record<string, Record<string, Object>>;
+  readonly timelineEntries: Record<string, Object>[];
   readonly hasMore: boolean;
   readonly nextCursor: string;
   readonly olderCursor: string;
@@ -123,17 +125,18 @@ export function buildConversationFeedPath(
   const olderCursor = (options?.olderCursor || '').trim();
   const hasTailCount = options?.tail !== undefined && Number.isFinite(options.tail) && options.tail > 0;
   const plansSuffix = options?.plansRef ? '&plans=' + PLANS_REF_VALUE : '';
+  const timelineMetaSuffix = options?.timelineMeta ? '&timeline_meta=1' : '';
   const managerSuffix = manager ? '&manager=' + encodeSegment(manager) : '';
 
   if (pendingCursor) {
-    return base + 'pending_cursor=' + encodeSegment(pendingCursor) + managerSuffix + plansSuffix;
+    return base + 'pending_cursor=' + encodeSegment(pendingCursor) + managerSuffix + plansSuffix + timelineMetaSuffix;
   }
   if (olderCursor) {
-    return base + 'older_cursor=' + encodeSegment(olderCursor) + managerSuffix + plansSuffix;
+    return base + 'older_cursor=' + encodeSegment(olderCursor) + managerSuffix + plansSuffix + timelineMetaSuffix;
   }
   if (hasTailCount) {
     const clamped = clampFeedTailLimit(options!.tail!);
-    return base + 'tail=' + String(clamped) + managerSuffix + plansSuffix;
+    return base + 'tail=' + String(clamped) + managerSuffix + plansSuffix + timelineMetaSuffix;
   }
 
   let path = base + 'paginate=1' + managerSuffix;
@@ -141,6 +144,7 @@ export function buildConversationFeedPath(
   else if (since) path += '&since=' + encodeSegment(since);
   if (options?.beforeClear) path += '&before_clear=1';
   if (plansSuffix) path += plansSuffix;
+  if (timelineMetaSuffix) path += timelineMetaSuffix;
   return path;
 }
 
@@ -283,6 +287,16 @@ export function parsePagedFeedSnapshot(
     }
   }
 
+  const rawTimelineEntries = source['timeline_entries'];
+  const timelineEntries: Record<string, Object>[] = [];
+  if (Array.isArray(rawTimelineEntries)) {
+    const arr = rawTimelineEntries as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const rec = asRecord(arr[i]);
+      if (rec) timelineEntries.push(rec);
+    }
+  }
+
   return {
     clearFloorSeq: wireClearFloor(source),
     clearFloorAt: validFeedTime(source['clear_floor_at']),
@@ -291,6 +305,7 @@ export function parsePagedFeedSnapshot(
     hydratedItems,
     hydratedPendingItems,
     plans,
+    timelineEntries,
     hasMore,
     nextCursor,
     olderCursor,
@@ -420,4 +435,255 @@ export function latestFeedInstant(items: readonly Record<string, Object>[]): str
     }
   }
   return newest;
+}
+
+/** Whether a manager roster entry or client default feature set advertises `assistant_timeline_v1`. */
+export function supportsFeedTimelineMetaForManager(
+  managerId: string,
+  managers: readonly Object[] | undefined,
+  rosterDefaultId: string | undefined,
+  clientFeatures: readonly string[] | undefined
+): boolean {
+  if (Array.isArray(managers) && managers.length > 0) {
+    for (let i = 0; i < managers.length; i++) {
+      const row = managers[i] as Record<string, Object> | undefined;
+      if (!row || typeof row !== 'object') continue;
+      const dataFn = row['data'];
+      const data = typeof dataFn === 'function' ? asRecord((dataFn as () => Object).call(row)) : asRecord(row);
+      const rowId = asString(row['id']) || (data ? asString(data['id']) : '');
+      if (rowId !== managerId) continue;
+      if (data) {
+        if (Object.prototype.hasOwnProperty.call(data, 'online') && data['online'] !== true) return false;
+        if (Object.prototype.hasOwnProperty.call(data, 'assistant_timeline_v1')) {
+          return data['assistant_timeline_v1'] === true;
+        }
+        const rawFeatures = data['features'];
+        if (Array.isArray(rawFeatures)) {
+          return (rawFeatures as Object[]).some((f: Object): boolean => f === 'assistant_timeline_v1');
+        }
+      }
+      break;
+    }
+  }
+  const defaultId = (rosterDefaultId || '').trim();
+  const isDefault = !managerId || (defaultId !== '' && managerId === defaultId) ||
+    ((!managers || managers.length === 0) && defaultId === '');
+  return isDefault && Array.isArray(clientFeatures) && clientFeatures.includes('assistant_timeline_v1');
+}
+
+function feedTimelineEntryKey(entry: Record<string, Object>): string {
+  const anchor = asRecord(entry['anchor']);
+  return (anchor ? asString(anchor['item_id']) : '') || asString(entry['id']);
+}
+
+function sameFeedTimelineEntry(a: Record<string, Object>, b: Record<string, Object>): boolean {
+  return asString(a['id']) === asString(b['id']) &&
+    asString(a['class_id']) === asString(b['class_id']) &&
+    asString(a['eligibility']) === asString(b['eligibility']) &&
+    asString(a['lock_reason']) === asString(b['lock_reason']);
+}
+
+/**
+ * Whether a feed `timeline_entries` record depends on live linked todo state (`audience`, `owner_requested`, or task
+ * lifecycle), regardless of its current eligibility. Routine `supervision` routed receipts depend only on immutable
+ * body facts, whereas `inbox_auto_forward`, `settled_dispatch`, and `active_task_card` can transition between locked
+ * and movable as todo state changes.
+ */
+export function isTodoDependentFeedTimelineEntry(entry: Record<string, Object>): boolean {
+  const anchor = asRecord(entry['anchor']);
+  if (!anchor || asString(anchor['source_kind']) !== 'feed') return false;
+  const classId = asString(entry['class_id']);
+  return classId === 'inbox_auto_forward' || classId === 'settled_dispatch' || classId === 'active_task_card';
+}
+
+/** Whether a feed `timeline_entries` record is both todo-dependent and currently `movable`. */
+export function isTodoDependentMovableFeedTimelineEntry(entry: Record<string, Object>): boolean {
+  return isTodoDependentFeedTimelineEntry(entry) && asString(entry['eligibility']) === 'movable';
+}
+
+/**
+ * Fails closed any cached movable todo-dependent feed `timeline_entries` (`inbox_auto_forward`, `settled_dispatch`,
+ * `active_task_card`) by marking them `locked_outside` with `lock_reason: 'unknown'` until a fresh authoritative feed
+ * projection replaces them, and reports `hasTodoDependent` even when entries are already locked so subsequent todo
+ * edits still trigger reprojection (docs/SUPER_RULES.md rule 5).
+ */
+export function invalidateTodoDependentFeedTimelineEntries(
+  entries: readonly Record<string, Object>[]
+): { readonly entries: Record<string, Object>[]; readonly changed: boolean; readonly hasTodoDependent: boolean } {
+  if (!entries.length) return { entries: entries.slice(), changed: false, hasTodoDependent: false };
+  let changed = false;
+  let hasTodoDependent = false;
+  const next: Record<string, Object>[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (isTodoDependentFeedTimelineEntry(entry)) hasTodoDependent = true;
+    if (isTodoDependentMovableFeedTimelineEntry(entry)) {
+      changed = true;
+      const locked = copyRecord(entry);
+      locked['eligibility'] = 'locked_outside';
+      locked['lock_reason'] = 'unknown';
+      next.push(locked);
+    } else {
+      next.push(entry);
+    }
+  }
+  return { entries: changed ? next : entries.slice(), changed, hasTodoDependent };
+}
+
+/** Drop feed `timeline_entries` whose anchor `item_id` is no longer retained in `items`. */
+export function pruneFeedTimelineEntries(
+  entries: readonly Record<string, Object>[],
+  items: readonly Record<string, Object>[]
+): Record<string, Object>[] {
+  if (!entries.length) return entries.slice();
+  const kept = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const id = asString(items[i]['id']);
+    if (id) kept.add(id);
+  }
+  const filtered = entries.filter((entry: Record<string, Object>): boolean => {
+    const anchor = asRecord(entry['anchor']);
+    const itemId = anchor ? asString(anchor['item_id']) : '';
+    return !itemId || kept.has(itemId);
+  });
+  return filtered.length === entries.length ? entries.slice() : filtered;
+}
+
+/** Collects anchored `item_id` strings from a batch of feed `timeline_entries` into `target`. */
+export function collectTimelineEntryItemIds(
+  entries: readonly Record<string, Object>[],
+  target: Set<string>
+): void {
+  for (let i = 0; i < entries.length; i++) {
+    const anchor = asRecord(entries[i]['anchor']);
+    const itemId = anchor ? asString(anchor['item_id']) : '';
+    if (itemId) target.add(itemId);
+  }
+}
+
+/**
+ * Converts stale todo-dependent feed `timeline_entries` whose anchor `item_id` was not covered by a fresh
+ * head/tail reprojection into fail-closed `locked_outside` / `unknown` tombstones instead of deleting them,
+ * so both adopted (`policy != null`) and legacy (`policy == null`) folding keep them fail-visible until their
+ * older page is authoritatively re-read. Returns the uncovered item ids still awaiting reconciliation.
+ */
+export function tombstoneUncoveredTodoDependentFeedTimelineEntries(
+  entries: readonly Record<string, Object>[],
+  coveredItemIds: ReadonlySet<string>
+): { readonly entries: Record<string, Object>[]; readonly changed: boolean; readonly uncoveredIds: string[] } {
+  if (!entries.length) return { entries: entries.slice(), changed: false, uncoveredIds: [] };
+  let changed = false;
+  const uncoveredIds: string[] = [];
+  const next: Record<string, Object>[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!isTodoDependentFeedTimelineEntry(entry)) {
+      next.push(entry);
+      continue;
+    }
+    const anchor = asRecord(entry['anchor']);
+    const itemId = anchor ? asString(anchor['item_id']) : '';
+    if (!itemId || !coveredItemIds.has(itemId)) {
+      if (itemId) uncoveredIds.push(itemId);
+      if (asString(entry['eligibility']) !== 'locked_outside' || asString(entry['lock_reason']) !== 'unknown') {
+        changed = true;
+        const locked = copyRecord(entry);
+        locked['eligibility'] = 'locked_outside';
+        locked['lock_reason'] = 'unknown';
+        next.push(locked);
+      } else {
+        next.push(entry);
+      }
+    } else {
+      next.push(entry);
+    }
+  }
+  return { entries: changed ? next : entries.slice(), changed, uncoveredIds };
+}
+
+/**
+ * Reports whether any todo-dependent entry in `incoming` disagrees with an already-held entry for the same item id
+ * (indicating a delayed/out-of-order live push for an existing item rather than a brand-new post-reconciliation item).
+ */
+export function conflictsWithHeldTodoDependentTimelineEntry(
+  existing: readonly Record<string, Object>[],
+  incoming: readonly Record<string, Object>[]
+): boolean {
+  if (!existing.length || !incoming.length) return false;
+  const existingByKey = new Map<string, Record<string, Object>[]>();
+  for (let i = 0; i < existing.length; i++) {
+    const key = feedTimelineEntryKey(existing[i]);
+    if (!key) continue;
+    let list = existingByKey.get(key);
+    if (!list) { list = []; existingByKey.set(key, list); }
+    list.push(existing[i]);
+  }
+  for (let i = 0; i < incoming.length; i++) {
+    const entry = incoming[i];
+    if (!isTodoDependentFeedTimelineEntry(entry)) continue;
+    const key = feedTimelineEntryKey(entry);
+    const held = key ? existingByKey.get(key) : undefined;
+    if (held && held.length > 0 && held.some((prev: Record<string, Object>): boolean => !sameFeedTimelineEntry(prev, entry))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Retains only uncovered ids still present in `items` and not yet refreshed in `refreshedIds`. */
+export function pruneUncoveredTodoTimelineIds(
+  uncovered: ReadonlySet<string>,
+  items: readonly Record<string, Object>[],
+  refreshedIds?: ReadonlySet<string>
+): Set<string> {
+  if (!uncovered.size) return new Set<string>();
+  const kept = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const id = asString(items[i]['id']);
+    if (id) kept.add(id);
+  }
+  const next = new Set<string>();
+  uncovered.forEach((id: string): void => {
+    if (kept.has(id) && !(refreshedIds && refreshedIds.has(id))) next.add(id);
+  });
+  return next;
+}
+
+/** Merge incoming feed `timeline_entries`, preserving intra-batch conflicts so callers fail closed. */
+export function mergeFeedTimelineEntries(
+  existing: readonly Record<string, Object>[],
+  incoming: readonly Record<string, Object>[],
+  items: readonly Record<string, Object>[],
+  lockTodoDependentMovableIncoming: boolean = false
+): Record<string, Object>[] {
+  const usable = lockTodoDependentMovableIncoming
+    ? invalidateTodoDependentFeedTimelineEntries(incoming).entries
+    : incoming;
+  if (!usable.length) return pruneFeedTimelineEntries(existing, items);
+  const incomingByKey = new Map<string, Record<string, Object>[]>();
+  for (let i = 0; i < usable.length; i++) {
+    const entry = usable[i];
+    const key = feedTimelineEntryKey(entry);
+    if (!key) continue;
+    let list = incomingByKey.get(key);
+    if (!list) { list = []; incomingByKey.set(key, list); }
+    if (!list.some((prev: Record<string, Object>): boolean => sameFeedTimelineEntry(prev, entry))) {
+      list.push(entry);
+    }
+  }
+  const byKey = new Map<string, Record<string, Object>[]>();
+  for (let i = 0; i < existing.length; i++) {
+    const entry = existing[i];
+    const key = feedTimelineEntryKey(entry);
+    if (!key) continue;
+    let list = byKey.get(key);
+    if (!list) { list = []; byKey.set(key, list); }
+    list.push(entry);
+  }
+  incomingByKey.forEach((list: Record<string, Object>[], key: string): void => { byKey.set(key, list); });
+  const merged: Record<string, Object>[] = [];
+  byKey.forEach((list: Record<string, Object>[]): void => {
+    for (let i = 0; i < list.length; i++) merged.push(list[i]);
+  });
+  return pruneFeedTimelineEntries(merged, items);
 }

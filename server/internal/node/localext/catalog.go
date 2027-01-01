@@ -104,7 +104,7 @@ func claudeCatalog(in request, f facts) ([]assistantskills.Entry, error) {
 			return nil, errors.New("cannot establish the launcher's skill settings")
 		}
 	}
-	return VisibleClaudeSkills(entries, profile, in.Cwd, readSettingsFile,
+	return VisibleClaudeSkills(entries, profile, in.Cwd, ReadClaudeSettingsFile,
 		readManagedSettings(f), map[string]any{"skillOverrides": f.UserOverrides}, own)
 }
 
@@ -112,12 +112,12 @@ func readManagedSettings(f facts) func() ([]map[string]any, error) {
 	paths := f.ManagedPaths
 	return func() ([]map[string]any, error) {
 		return ReadClaudeManagedSettings(paths.MacFiles, paths.MacDirs,
-			paths.LinuxFiles, paths.LinuxDirs, os.Getenv("ProgramFiles"), readSettingsFile)
+			paths.LinuxFiles, paths.LinuxDirs, os.Getenv("ProgramFiles"), ReadClaudeSettingsFile)
 	}
 }
 
-// Use the same handling of blank files, UTF-8 BOMs and JSON null as Claude.
-func readSettingsFile(path string) (map[string]any, error) {
+// ReadClaudeSettingsFile uses Claude's handling of blank files, UTF-8 BOMs and JSON null.
+func ReadClaudeSettingsFile(path string) (map[string]any, error) {
 	raw, err := claude.ReadSettingsRaw(path)
 	if err != nil || raw == nil {
 		return nil, err

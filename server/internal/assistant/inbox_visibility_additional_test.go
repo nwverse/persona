@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -198,7 +199,7 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 
 	// The failed quarantine write restores the old session and pending notes. Keep the store failing so the delivery
 	// pass reaches its own authorization check rather than being saved by a later successful quarantine.
-	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
+	h.Service.inboxAccess().Quarantine(t.Context(), visibilityTestConfig())
 	if it.VisibilityExcluded || it.Agent.SessionID == "" || len(it.Agent.Pending) == 0 {
 		t.Fatalf("test setup did not exercise rollback: excluded=%v agent=%+v", it.VisibilityExcluded, it.Agent)
 	}
@@ -305,14 +306,14 @@ func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID], h.Service.inbox.look().Items()[ordinary.ID] = allowed, private, ordinary
 	linkVisibilityTestMerge(h, memberSurvivor, visibilityTestMergeMember(memberSurvivor))
 
-	out, err := h.Service.toolInboxFolders(t.Context(), json.RawMessage(`{}`))
+	out, err := h.Service.inboxOrganizer().ToolFolders(t.Context(), json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "SECRET-PRIVATE-FOLDER") || !strings.Contains(out, "ordinary/folder (1, 1 open)") {
 		t.Fatalf("folder paths or counts include excluded items: %s", out)
 	}
-	if err := h.Service.fileBatch(t.Context(), []string{allowed.ID}); err != nil {
+	if err := assist.FileBatch(t.Context(), h.Service.inbox.Book, organizerHost{h.Service}, []string{allowed.ID}); err != nil {
 		t.Fatal(err)
 	}
 	got := calls()
@@ -349,7 +350,7 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	if failed := h.Service.inbox.Save(t.Context(), h.Service.inbox.inboxRefs([]*record.InboxItem{sent, unsent})); len(failed) != 0 {
 		t.Fatalf("test setup could not save retained rows: %+v", failed)
 	}
-	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
+	h.Service.inboxAccess().Quarantine(t.Context(), visibilityTestConfig())
 
 	next := newInboxHub(t)
 	st := h.st

@@ -16,7 +16,9 @@ func crossFoldHub(t *testing.T, kids, parents, hidden int) (h *Hub, mac, box *Ma
 	h = newTestHub(t)
 	mac = newMachine(h, MachineConfig{ID: "mac"})
 	box = newMachine(h, MachineConfig{ID: "box"})
-	h.machines, h.byID["mac"], h.byID["box"] = []*Machine{mac, box}, mac, box
+	h.reg().ReplaceRosterOrder([]*Machine{mac, box})
+	h.reg().PutMachine("mac", mac)
+	h.reg().PutMachine("box", box)
 	at := func(n int) time.Time { return time.Unix(int64(5000+n), 0) }
 	mac.sessions = make([]proto.Session, parents)
 	for i := range mac.sessions {

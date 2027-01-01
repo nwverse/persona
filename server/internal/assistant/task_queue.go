@@ -200,13 +200,7 @@ func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superv
 // admissionQueueLoop retries queued starts until they pass the gate or exceed the queue bounds.
 func (s *Service) admissionQueueLoop(ctx context.Context) {
 	placementrank.RunDurationWakeLoop(ctx, s.admission.wake.Chan(), admissionQueueSweep, func(c context.Context) time.Duration {
-		if !s.tasks.admissionClaimsRecovered.Load() {
-			rctx, cancel := context.WithTimeout(c, taskFailTimeout)
-			if err := s.recoverAdmissionQueueClaims(rctx, s.tasks.recoverBefore); err != nil {
-				s.logf("admission queue: recover stale claims: %v", err)
-			}
-			cancel()
-		}
+		s.tasks.admissionClaimsRecovered.Retry(c, taskFailTimeout, s.tasks.recoverBefore, s.recoverAdmissionQueueClaims, s.logf)
 		return placementrank.NextWakeDelay(s.taskMetaNow(), s.sweepAdmissionQueueDue(c), admissionQueueSweep)
 	})
 }
@@ -231,19 +225,18 @@ func (s *Service) recoverAdmissionQueueClaims(ctx context.Context, before time.T
 }
 
 func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*TaskPlan, before time.Time) error {
-	return s.tasks.admissionClaimsRecovered.Recover(func(visit taskapp.VisitAdmission) {
+	return s.tasks.admissionClaimsRecovered.Recover(s.tasks.starts.AdmissionBusy, func(visit taskapp.VisitAdmission) {
 		for _, p := range plans {
 			if p.State != planStarted {
 				continue
 			}
 			for i, pt := range p.Tasks {
-				pt.Queue = cmp.Or(pt.Queue, pt.closedAdmission)
-				q := pt.Queue
+				q := cmp.Or(pt.Queue, pt.closedAdmission)
 				// TrackAdmission precedes the claim write. Wall time cannot identify its owner.
-				if pt.TodoID == "" || pt.Error != "" || !admissionQueueClaimRecoverable(pt, q) || pt.reconnectQueued() && q.QueuedAt.After(before) || s.tasks.starts.AdmissionBusy(pt.TodoID) {
+				if pt.TodoID == "" || pt.Error != "" || !admissionQueueClaimRecoverable(pt, q) || pt.reconnectQueued() && q.QueuedAt.After(before) {
 					continue
 				}
-				pt.planID, pt.planIndex = p.ID, i
+				pt.planID, pt.planIndex, pt.Queue = p.ID, i, q
 				snapshot := startfailure.ClaimSnapshot(q, pt.run, pt.StartOpID)
 				visit(p.ID, i, pt.TodoID, snapshot, func() error {
 					todo, ok, _, err := s.todoNowResult(ctx, pt.TodoID)
@@ -715,37 +708,44 @@ func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt P
 		return startfailure.ErrAttemptSuperseded
 	}
 	machine := cmp.Or(pt.Queue.ReconnectMachine, pt.Machine)
-	status, ok := s.queryStartOpStatus(ctx, machine, pt.StartOpID)
-	if ok {
-		if pt.sentAdmission() && status.State == proto.StartStatusPending && (closed || time.Now().Before(pt.Queue.NextAt.Add(pt.planStartTimeout()))) {
-			return startfailure.ErrStillPending
-		}
-		row, stopped, _ := startfailure.UnkeyedStartOutcome(status, pt.TodoID, machine, "",
-			func() (map[string]bool, bool) { return s.knownTodoSessionIDs(ctx, machine) },
-			func(sid string) proto.Session { row, _ := s.session(ctx, machine, sid); return row },
-			func(sid string) bool { _, stopped := s.startedSession(ctx, machine, sid); return stopped })
-		pt.startedAgent = row.Agent
-		// A closed task registers even a permission mismatch for retirement only.
-		if closed && row.SessionID != "" {
-			return s.linkPlanAgent(ctx, pt, machine, row.SessionID, true)
-		}
-		if row.SessionID != "" && !(pt.Readonly && startfailure.SessionReportsWritable(row)) {
-			if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) || s.linkPlanAgent(ctx, pt, machine, row.SessionID, false) != nil {
-				return taskapp.AdmissionWrite(false)
+	stale, err := taskapp.StaleClosedAdmission(ctx, s.todoDB(), pt.TodoID, pt.closedAdmission != nil)
+	if err != nil {
+		return err
+	}
+	if !stale {
+		status, ok := s.queryStartOpStatus(ctx, machine, pt.StartOpID)
+		if ok {
+			if pt.sentAdmission() && status.State == proto.StartStatusPending && (closed || time.Now().Before(pt.Queue.NextAt.Add(pt.planStartTimeout()))) {
+				return startfailure.ErrStillPending
 			}
-			return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
-				if sameStartSettlement(*current, pt) {
-					current.Queue, current.StartOpID, current.dispatchActionKey = nil, "", ""
+			row, stopped, _ := startfailure.UnkeyedStartOutcome(status, pt.TodoID, machine, "",
+				func() (map[string]bool, bool) { return s.knownTodoSessionIDs(ctx, machine) },
+				func(sid string) proto.Session { row, _ := s.session(ctx, machine, sid); return row },
+				func(sid string) bool { _, stopped := s.startedSession(ctx, machine, sid); return stopped })
+			pt.startedAgent = row.Agent
+			// A closed task registers even a permission mismatch for retirement only.
+			if closed && row.SessionID != "" {
+				return s.linkPlanAgent(ctx, pt, machine, row.SessionID, true)
+			}
+			if row.SessionID != "" && !(pt.Readonly && startfailure.SessionReportsWritable(row)) {
+				if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) || s.linkPlanAgent(ctx, pt, machine, row.SessionID, false) != nil {
+					return taskapp.AdmissionWrite(false)
 				}
-			})
+				return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
+					if sameStartSettlement(*current, pt) {
+						current.Queue, current.StartOpID, current.dispatchActionKey = nil, "", ""
+					}
+				})
+			}
+			stale = closed && stopped
 		}
-		if closed && stopped {
-			return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
-				if pt.matchesClearedLaunch(*current) && startfailure.SameQueue(current.closedAdmission, pt.Queue) {
-					current.closedAdmission, current.StartOpID = nil, ""
-				}
-			})
-		}
+	}
+	if stale {
+		return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
+			if pt.matchesClearedLaunch(*current) && startfailure.SameQueue(current.closedAdmission, pt.Queue) {
+				current.closedAdmission, current.StartOpID = nil, ""
+			}
+		})
 	}
 	if closed {
 		return startfailure.ErrStillPending

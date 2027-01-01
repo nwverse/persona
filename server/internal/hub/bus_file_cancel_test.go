@@ -68,9 +68,8 @@ func checkBusCancellation(t *testing.T, method, operation, params string, direct
 }
 
 func setBusNodeReady(h *Hub) {
-	h.devices.mu.Lock()
-	defer h.devices.mu.Unlock()
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
+
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 }
 
 func TestOrdinaryChannelSendKeepsUncertainOutcome(t *testing.T) {
@@ -79,7 +78,7 @@ func TestOrdinaryChannelSendKeepsUncertainOutcome(t *testing.T) {
 		h.store = newSentStore()
 		playManager(t, h, handler)
 		setBusNodeReady(h)
-		m := h.byID["m1"]
+		m := h.reg().MachineByID("m1")
 		m.mu.Lock()
 		m.peer = &busNode{h: h, id: m.cfg.ID}
 		m.mu.Unlock()

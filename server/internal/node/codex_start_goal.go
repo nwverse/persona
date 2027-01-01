@@ -7,6 +7,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -47,7 +50,7 @@ func (n *Node) codexGoalAfterStart(id, pane, goal string) {
 // an active-turn composer advertising "tab to queue message" on a text-typeable host, it pastes first and submits once
 // the box shows the complete paste; otherwise it falls back to n.prompt.
 func (n *Node) codexGoalPrompt(ctx context.Context, pane, text string, allowTab, tabToQueue bool) (string, error) {
-	if (n.codexPaste.Waits || (allowTab && tabToQueue)) && host.ParsePane(pane).Kind != host.Botmux && n.canTypeText(pane) {
+	if (n.codexPaste.Waits || (allowTab && tabToQueue)) && host.ParsePane(pane).Kind != host.Botmux && n.paneIO().CanTypeText(pane) {
 		key := codexhome.GoalActionSubmitEnter
 		err := n.codexPasteSubmitKey(ctx, pane, text, func(s screen.CodexScreen) string {
 			key = codexhome.StartGoalSubmitKey(allowTab, text, s)
@@ -55,7 +58,7 @@ func (n *Node) codexGoalPrompt(ctx context.Context, pane, text string, allowTab,
 		})
 		return key, err
 	}
-	return codexhome.GoalActionSubmitEnter, n.prompt(ctx, pane, text)
+	return codexhome.GoalActionSubmitEnter, n.terminalInput().Prompt(ctx, pane, text)
 }
 
 func (n *Node) codexStartGoal(ctx context.Context, id, pane, goal string, unlock func()) codexhome.StartOutcome {
@@ -64,13 +67,15 @@ func (n *Node) codexStartGoal(ctx context.Context, id, pane, goal string, unlock
 		n.codexPath,
 		codexRolloutVersion,
 		codexGoalMinVersion,
-		func(ctx context.Context, pane string) error { return n.checkPaneFor(ctx, pane, "codex", sendOpts{}) },
+		func(ctx context.Context, pane string) error {
+			return n.terminalInput().Check(ctx, pane, n.cli("codex"), inputwire.SendOptions{})
+		},
 		n.codexScreen,
 		func(ctx context.Context, pane, cmd string) error {
 			_, err := n.codexGoalPrompt(ctx, pane, cmd, false, false)
 			return err
 		},
-		deliveryRefusal,
+		termflow.Botmux(botmuxRejection).Refusal,
 		n.codexGoalSubmitted,
 		n.codexGoalRecorded,
 		func(pane, cmd string) { n.execution().Input().Typed(pane, cmd) },
@@ -84,10 +89,10 @@ func (n *Node) codexGoalSubmitted(ctx context.Context, pane, path, cmd string, t
 	return codexhome.ConfirmSubmitted(ctx, pane, path, cmd, typedAt, preEmpty, codexhome.NewConfirmPorts(
 		n.codexGoalRecorded,
 		n.codexScreen,
-		n.sendKeys,
-		func(err error) bool { return errors.Is(err, errTerminalFinished) },
-		n.refreshFinishedHerdrPane,
-		uncertain,
+		n.paneIO().SendKeys,
+		func(err error) bool { return errors.Is(err, host.ErrTerminalFinished) },
+		func(pane string) { n.RefreshPaneAfterExit(pane, true) },
+		sessionexec.Uncertain,
 		codexConfirm,
 		codexStep,
 	))
@@ -110,15 +115,17 @@ func (n *Node) codexTextGoal(ctx context.Context, id, pane, goal string, native 
 		n.logf,
 		func(id string) func() { return n.execution().Writes().Take(id) },
 		n.sessionOfPane,
-		func(ctx context.Context, pane string) error { return n.checkPaneFor(ctx, pane, "codex", sendOpts{}) },
+		func(ctx context.Context, pane string) error {
+			return n.terminalInput().Check(ctx, pane, n.cli("codex"), inputwire.SendOptions{})
+		},
 		n.codexScreen,
 		func(ctx context.Context, pane, text string, tabToQueue bool) (string, error) {
 			return n.codexGoalPrompt(ctx, pane, text, true, tabToQueue)
 		},
-		n.sendKeys,
-		func(err error) bool { return errors.Is(err, errTerminalFinished) },
-		n.refreshFinishedHerdrPane,
-		uncertain,
+		n.paneIO().SendKeys,
+		func(err error) bool { return errors.Is(err, host.ErrTerminalFinished) },
+		func(pane string) { n.RefreshPaneAfterExit(pane, true) },
+		sessionexec.Uncertain,
 		func(pane, goal string) { n.execution().Input().Typed(pane, goal) },
 		codexConfirm,
 		codexStep,

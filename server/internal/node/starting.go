@@ -14,7 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -197,7 +199,7 @@ func refusalArgs(data json.RawMessage) map[string]string {
 }
 
 // wait blocks while the session is starting and returns the start's error, if it failed.
-func (l *startLog) wait(ctx context.Context, id string) error {
+func (l *startLog) Wait(ctx context.Context, id string) error {
 	r := l.get(id)
 	if r == nil {
 		return nil
@@ -277,7 +279,7 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 		return nil, err
 	}
 	if kind == "" && n.defaultKind() == "" { // no host enabled: refused before a starting row shows up on the phone
-		return nil, noEngineRefusal()
+		return nil, termflow.NoEngineRefusal()
 	}
 	if id == "" {
 		id = newUUID()
@@ -297,7 +299,7 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 	if _, ok := n.codexLauncher(context.Background(), launcher); ok {
 		// Codex picks its thread's id when it gets the first message: there is no id to answer with yet. The app
 		// starts a Codex with its first message and waits (codex_start.go).
-		return nil, refusal("codex_needs_prompt", "新建 Codex 会话要连第一条消息一起发（更新 App 后再试）。", nil)
+		return nil, sessionexec.Refusal("codex_needs_prompt", "新建 Codex 会话要连第一条消息一起发（更新 App 后再试）。", nil)
 	}
 	now := time.Now().UTC()
 	spec := &startSpec{kind: kind, cwd: cwd, launcher: launcher, prompt: prompt, workspaceID: workspaceID, mode: mode,

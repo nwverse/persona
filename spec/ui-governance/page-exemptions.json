@@ -385,6 +385,11 @@
       "rationale": "Body of the iOS photo cleanup review sheet (grouped thumbnail grid, full-resolution preview with keep/select toggle, and bottom delete/archive action bar), matching apple/Persona/Views/Rewind/ and apple/Persona/Views/Mail/. The directory holds only the standalone review sheet and its local PhotoKit helpers: deep-link routing (HubPageRouting.swift) and sheet presentation (HubLinkSheet.swift) stay outside it, no file under it carries a protected shell or conversation symbol, and slots.json registers no host under it."
     },
     {
+      "client": "apple",
+      "root": "apple/Persona/Features/PeopleLookup/",
+      "rationale": "Body of the iOS native person profile card sheet/popover and its local view helpers (PersonCardView, PersonCardSheetHost, LookUpPeople), matching apple/Persona/Views/Rewind/ and apple/Persona/Views/Photos/. The directory holds only the standalone profile card body and local presentation helpers: chat message-body entries, routing, and modal hosts (ChatView.swift, ChatModalPresenter.swift, ChatNavigationLinks.swift, MessageViews.swift) stay outside in governed directories, the root path matches no protected shell or conversation pattern, no file under it carries any SHARED_SYMBOLS, and slots.json registers no host under it."
+    },
+    {
       "client": "web",
       "root": "web/src/admin/pages/",
       "rationale": "Standalone server-administration sub-app pages (/admin, built separately via build-subapps.mjs); verified independent of main client shell, conversation, and navigation surfaces."

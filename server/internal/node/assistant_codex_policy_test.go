@@ -70,7 +70,7 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 						return n.sourcePermissionIn([]int{os.Getpid()}, p.ID(), "task_spawn", json.RawMessage(`{}`))
 					}
 					proof := read()
-					if proof.Class != permissionClass(tc.mode) {
+					if proof.Class != nodekit.PermissionClass(tc.mode) {
 						t.Fatalf("thread and turn proof: %+v", proof)
 					}
 					asked := nodekit.Owners{} // before another process takes the conversation, under the same id
@@ -104,7 +104,7 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 						if err := askCodex(t.Context(), n, c, "", "policy check", nil); err != nil {
 							t.Fatal(err)
 						}
-						if got := read(); got.Class != permissionClass(tc.mode) {
+						if got := read(); got.Class != nodekit.PermissionClass(tc.mode) {
 							t.Fatalf("the new turn's proof: %+v", got)
 						}
 					}
@@ -274,7 +274,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	if err := json.Unmarshal(f.sent("thread/resume")[0].Params, &resumed); err != nil {
 		t.Fatal(err)
 	}
-	if resumed.ApprovalPolicy != "never" || resumed.ThreadID != testThread || n.transcriptPath(testThread) != rollout {
+	if resumed.ApprovalPolicy != "never" || resumed.ThreadID != testThread || n.TranscriptPath(testThread) != rollout {
 		t.Fatalf("persisted resume changed identity or policy: %+v", resumed)
 	}
 	for _, mode := range []string{proto.ModeBypass, "default", "auto", "plan", "acceptEdits"} {

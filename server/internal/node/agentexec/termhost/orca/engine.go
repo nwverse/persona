@@ -20,6 +20,7 @@ type EngineReport struct {
 	mu        sync.Mutex
 	list      []proto.Engine
 	pollEvery time.Duration
+	extraKick chan struct{}
 }
 
 // Said records list as what the hub was last told (node.info) and returns list.

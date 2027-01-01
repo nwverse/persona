@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"log"
 	"os"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -42,7 +44,7 @@ func TestLiveCodexDaemon(t *testing.T) {
 	keepSynced(t, lc)
 	dc := &daemonCases{lc: lc, hub: hub, d: d, bin: bin}
 	if err := lc.until(30*time.Second, "the pane joined on the app-server", dc.joined); err != nil {
-		route, note := n.codexRoute(lc.id)
+		route, note := n.codexPool.Route(lc.id, n.state, n.codexArgv)
 		t.Fatalf("%v: route %s (%s)\n%s", err, route, note, lc.plain())
 	}
 	rounds, _ := strconv.Atoi(os.Getenv("PERSONA_CODEX_ROUNDS"))
@@ -269,18 +271,18 @@ func daemonNode(t *testing.T, c *herdr.Client, d *liveDaemon) (*Node, *liveHub) 
 	n.logger = log.New(os.Stderr, "node: ", log.Lmicroseconds)
 	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = t.TempDir()
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil } // never the processes (and daemons) in use
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil }) // never the processes (and daemons) in use
 	off := false
 	home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
 	spec := proto.CodexServer{ID: "live-daemon", Home: home, Endpoint: "unix://" + d.sock}
-	n.configureCodex(proto.CodexConfig{Discovery: &off, Servers: []proto.CodexServer{spec}})
+	n.codexPool.Configure(proto.CodexConfig{Discovery: &off, Servers: []proto.CodexServer{spec}})
 	hub := newLiveHub(t, n)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() {
 		for {
-			n.ensureCodexRemote(ctx, spec)
+			n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 			select {
 			case <-ctx.Done():
 				return
@@ -315,7 +317,7 @@ type daemonCases struct {
 }
 
 func (dc *daemonCases) joined() bool {
-	route, _ := dc.lc.n.codexRoute(dc.lc.id)
+	route, _ := dc.lc.n.codexPool.Route(dc.lc.id, dc.lc.n.state, dc.lc.n.codexArgv)
 	return route == codexdaemon.RouteAppServer
 }
 
@@ -370,7 +372,7 @@ func (dc *daemonCases) caseSend(n int) error {
 	lc := dc.lc
 	off := lc.size()
 	word := fmt.Sprintf("pong%d", n)
-	if err := lc.n.send(bg, lc.id, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := lc.n.sender().Send(bg, lc.id, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "UserMessage", word); err != nil {
@@ -393,7 +395,7 @@ func (dc *daemonCases) caseDraft(n int) error {
 	time.Sleep(500 * time.Millisecond)
 	off := lc.size()
 	word := fmt.Sprintf("draftpong%d", n)
-	if err := lc.n.send(bg, lc.id, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := lc.n.sender().Send(bg, lc.id, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "UserMessage", word); err != nil {
@@ -675,7 +677,7 @@ func (dc *daemonCases) caseFallback(n int) error {
 	}
 	f := dc.fallback
 	f.sync()
-	if route, note := f.n.codexRoute(f.id); route != codexdaemon.RouteTerminal || note == "" {
+	if route, note := f.n.codexPool.Route(f.id, f.n.state, f.n.codexArgv); route != codexdaemon.RouteTerminal || note == "" {
 		return fmt.Errorf("route %q %q", route, note)
 	}
 	off := f.size()

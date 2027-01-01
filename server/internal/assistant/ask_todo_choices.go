@@ -312,7 +312,7 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 	}
 	s.todoRowSet(ctx, commit.done)
 	s.recordLateAnswer(a, choices, "", "")
-	go s.releaseHeldAsks(to)
+	go s.ReleaseHeldAsks(to)
 	if c, ok := s.session(ctx, machine, to); ok {
 		s.drainRelays(machine, []proto.Session{c})
 	}

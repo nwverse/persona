@@ -99,9 +99,9 @@ func TestNodePolicySettingsFailuresStayDisabled(t *testing.T) {
 	if u.nodesEnabled() || u.h.devicesConfig().AutoUpdateNodes {
 		t.Fatal("failed save enabled deployment")
 	}
-	u.h.devices.mu.Lock()
-	due := u.h.devices.due || u.h.devices.nodeUpdateDue
-	u.h.devices.mu.Unlock()
+
+	due := u.h.reg().ConfigDue() || u.h.reg().NodeUpdateDueFlag()
+
 	if due {
 		t.Fatal("failed save scheduled a config broadcast or node update")
 	}
@@ -117,8 +117,8 @@ func TestNodePolicySettingsFailuresStayDisabled(t *testing.T) {
 // any node deployment. Two managers retain their own machine lists.
 func TestNodePolicyBroadcastAndExplicitPackageRecheck(t *testing.T) {
 	h := newTestHub(t)
-	_, _ = h.devices.owners.Restore(context.Background(), nil, false, nil)
-	_ = h.devices.owners.Transfer(context.Background(), nil, "two", "m-two", "")
+
+	h.restoreOwner("two", "m-two")
 	h.cfg.Machines = []MachineConfig{{ID: "one"}, {ID: "two"}}
 	var managers []nodePolicyManagerFixture
 	for _, id := range []string{devicesOwner, "m-two"} {

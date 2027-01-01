@@ -56,14 +56,14 @@ func (n *Node) failClosedUnattestedSessionCategories(id string) {
 }
 
 func (n *Node) processCategoriesLocked(cwd, session string) agentexec.CategoriesState {
-	key := assistantPrepareDir(cwd)
+
 	if session != "" {
 		if st, ok := n.assistantState.assistantCategories[session]; ok {
 			return st
 		}
 	}
-	prep := n.assistantPrepared[key]
-	return agentexec.CategoriesState{Value: prep.categories, Known: prep.categoriesKnown}
+	return n.preparations.Categories(cwd)
+
 }
 
 func (n *Node) processCategories(cwd, session string) (string, bool) {
@@ -83,7 +83,7 @@ func categoriesStricter(have, want agentexec.CategoriesState) bool {
 }
 
 // noteLiveCategories: the SessionStart hook of the process that owns file made its Bash commands read them from it.
-func noteLiveCategories(file string) {
+func (*Node) Categories(file string) {
 	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
 		if file != "" && p.StartedWith().CategoriesFile == file {
 			p.ReadsCategoriesLive()

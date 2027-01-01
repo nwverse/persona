@@ -317,7 +317,7 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 					}
 				})
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				x := newQuietFixture(t, s, f, func(task *schedule.Task) {
 					if c.closedState != "" {
 						task.TodoID = "closed"

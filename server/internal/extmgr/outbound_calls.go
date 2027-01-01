@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -341,6 +342,12 @@ func (h *Manager) outboundMessageChat(ctx context.Context, p assistantwire.Inbox
 // chosen (connector, option_key). It never falls back to another connector or
 // identity on failure.
 func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboundSendParams) (assistantwire.InboxOutboundSendResult, error) {
+	if p.Connector == cliwire.ConnectorID {
+		if !h.bots.admission.TryRLock() {
+			return assistantwire.InboxOutboundSendResult{Outcome: connectorwire.OutboundOutcomeUnavailable}, nil
+		}
+		defer h.bots.admission.RUnlock()
+	}
 	if h.drQuarantined() {
 		return assistantwire.InboxOutboundSendResult{
 			Outcome: connectorwire.OutboundOutcomeRefused,

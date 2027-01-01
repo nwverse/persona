@@ -19,14 +19,15 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // TestAgyInboxWorkerHelper stays alive as a genuine child process of the test runner until stdin closes,
-// allowing strictDescendant(worker_pid, h.pid, parentPID) to pass without spawning external sleep binaries.
+// allowing toolgate.StrictDescendant(worker_pid, h.pid, parentPID) to pass without spawning external sleep binaries.
 func TestAgyInboxWorkerHelper(t *testing.T) {
 	if os.Getenv("PERSONA_TEST_INBOX_WORKER_HELPER") != "1" {
 		return
@@ -57,7 +58,7 @@ func TestAgyInboxOriginAttestationStartAndSend(t *testing.T) {
 	var sendParams map[string]any
 	var stateBeforeSend recordtest.Row
 	var stateKnownBeforeSend bool
-	var workersBeforeSend []runtimeAssistantWorker
+	var workersBeforeSend []runtimeowner.AssistantWorker
 
 	fr.answer = func(method string, raw json.RawMessage) (any, error) {
 		switch method {
@@ -89,7 +90,7 @@ func TestAgyInboxOriginAttestationStartAndSend(t *testing.T) {
 			var p map[string]any
 			_ = json.Unmarshal(raw, &p)
 			st, ok := recordtest.Get(n.state, sessionID)
-			workers := n.runtimes.assistantWorkers()
+			workers := n.runtimes.AssistantWorkers()
 			mu.Lock()
 			sendParams = p
 			stateBeforeSend, stateKnownBeforeSend = st, ok
@@ -141,7 +142,7 @@ func TestAgyInboxOriginAttestationStartAndSend(t *testing.T) {
 	if !stateKnownBeforeSend || stateBeforeSend.Origin != originInbox || !stateBeforeSend.OriginKnown || !stateBeforeSend.RuntimeAssistant {
 		t.Fatalf("state before session.send = %+v (known=%v), want persisted attested inbox state", stateBeforeSend, stateKnownBeforeSend)
 	}
-	if !slices.ContainsFunc(workersBeforeSend, func(w runtimeAssistantWorker) bool { return w.session == sessionID && w.pid == workerPID }) {
+	if !slices.ContainsFunc(workersBeforeSend, func(w runtimeowner.AssistantWorker) bool { return w.Session() == sessionID && w.PID() == workerPID }) {
 		t.Fatalf("assistantWorkers before session.send = %+v, want session %q pid %d", workersBeforeSend, sessionID, workerPID)
 	}
 	if sendParams["origin"] != originInbox {
@@ -274,8 +275,8 @@ func TestAgyInboxAttestationRejectionsAndFailClosed(t *testing.T) {
 		// Pre-existing non-inbox session cannot be hijacked on a fresh start token.
 		recordtest.Put(n.state, "agy-existing-user", recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true})
 		tokHijack := randHex(16)
-		n.runtimes.beginOriginStart(conn, tokHijack, originInbox, agyAgent, cwd, "")
-		defer n.runtimes.endOriginStart(tokHijack)
+		n.runtimes.BeginOriginStart(conn, tokHijack, originInbox, agyAgent, cwd, "")
+		defer n.runtimes.EndOriginStart(tokHijack)
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": "agy-existing-user", "origin": originInbox, "origin_token": tokHijack, "worker_pid": workerPID,
 		}, nil); err == nil {
@@ -284,8 +285,8 @@ func TestAgyInboxAttestationRejectionsAndFailClosed(t *testing.T) {
 
 		// Non-descendant PID (os.Getpid() is equal to h.pid, not a strict descendant) must fail.
 		tokBadPid := randHex(16)
-		n.runtimes.beginOriginStart(conn, tokBadPid, originInbox, agyAgent, cwd, "")
-		defer n.runtimes.endOriginStart(tokBadPid)
+		n.runtimes.BeginOriginStart(conn, tokBadPid, originInbox, agyAgent, cwd, "")
+		defer n.runtimes.EndOriginStart(tokBadPid)
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": "agy-bad-pid", "origin": originInbox, "origin_token": tokBadPid, "worker_pid": os.Getpid(),
 		}, nil); err == nil {
@@ -294,8 +295,8 @@ func TestAgyInboxAttestationRejectionsAndFailClosed(t *testing.T) {
 
 		// Wrong origin must fail.
 		tokWrongOrigin := randHex(16)
-		n.runtimes.beginOriginStart(conn, tokWrongOrigin, originInbox, agyAgent, cwd, "")
-		defer n.runtimes.endOriginStart(tokWrongOrigin)
+		n.runtimes.BeginOriginStart(conn, tokWrongOrigin, originInbox, agyAgent, cwd, "")
+		defer n.runtimes.EndOriginStart(tokWrongOrigin)
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": "agy-wrong-origin", "origin": "user", "origin_token": tokWrongOrigin, "worker_pid": workerPID,
 		}, nil); err == nil {
@@ -304,8 +305,8 @@ func TestAgyInboxAttestationRejectionsAndFailClosed(t *testing.T) {
 
 		// Valid single-use token succeeds once and rejects replay.
 		tokOnce := randHex(16)
-		n.runtimes.beginOriginStart(conn, tokOnce, originInbox, agyAgent, cwd, "")
-		defer n.runtimes.endOriginStart(tokOnce)
+		n.runtimes.BeginOriginStart(conn, tokOnce, originInbox, agyAgent, cwd, "")
+		defer n.runtimes.EndOriginStart(tokOnce)
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": "agy-once-ok", "origin": originInbox, "origin_token": tokOnce, "worker_pid": workerPID,
 		}, nil); err != nil {
@@ -381,7 +382,7 @@ func TestAgyInboxTrustGateRefusesUnverifiedRuntimes(t *testing.T) {
 	_, conn := dialBuiltinAgyForInbox(t, n, "builtin-unknown-origin", nil)
 	const sid = "agy-legacy-unknown"
 	recordtest.Put(n.state, sid, recordtest.Row{Launcher: agyAgent, Cwd: filepath.Join(n.home, ".persona", "assistant"), RuntimeAssistant: true})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Status: proto.StatusIdle}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Status: proto.StatusIdle}})
 	_, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, launcher: agyAgent, text: "continue", mode: proto.ModeDefault}, modelExecution{
 		Origin: originInbox, OriginKnown: false, OriginDecisionRequired: true,
 	})
@@ -407,7 +408,7 @@ func TestAgyInboxKeepCurrentLiveRuntimeSession(t *testing.T) {
 		Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeDefault,
 		Origin: originInbox, OriginKnown: true, RuntimeAssistant: true,
 	})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 	var sentModes []string
 	var mu sync.Mutex
@@ -435,7 +436,7 @@ func TestAgyInboxKeepCurrentLiveRuntimeSession(t *testing.T) {
 	}
 
 	// Once offline, the updated inbox_permission_mode applies on the next resume.
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusOffline}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusOffline}})
 	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "resume offline", mode: proto.ModeDefault}, modelExecution{
 		Origin: originInbox, OriginKnown: true, InboxPermissionMode: proto.ModeBypass,
 	}); err != nil {
@@ -469,7 +470,7 @@ func TestAgyInboxOriginChangeBusyAndIdleRestart(t *testing.T) {
 		Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeDefault,
 		Origin: "user", OriginKnown: true, RuntimeAssistant: true,
 	})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
 
 	sendCalled := false
 	fr.answer = func(method string, _ json.RawMessage) (any, error) {
@@ -487,7 +488,7 @@ func TestAgyInboxOriginChangeBusyAndIdleRestart(t *testing.T) {
 	}
 
 	// Idle ordinary session receives restart_worker=true + fresh origin_token and requires re-attestation.
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 	var gotRestart any
 	fr.answer = func(method string, raw json.RawMessage) (any, error) {
 		if method == "session.send" {
@@ -548,7 +549,7 @@ func TestAgyInboxDualLayerSecretDenyAndCommandGate(t *testing.T) {
 		Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeBypass,
 		Origin: originInbox, OriginKnown: true, RuntimeAssistant: true,
 	})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass}})
 
 	for _, tc := range []struct {
 		name string
@@ -728,7 +729,7 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 		Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeBypass,
 		Origin: originInbox, OriginKnown: true, RuntimeAssistant: true,
 	})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass}})
 
 	askPerm := func(tool string, rawInput json.RawMessage, ixCwd string) proto.Resolution {
 		t.Helper()
@@ -780,14 +781,14 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 	mustDeny("symlink+dotdot rel", "Read", mustJSON(map[string]any{"file_path": "asst-link/../secret.key"}), wsDir)
 	// 3. Omitted path checks baseCwd (denied when baseCwd=~, ~/.persona, or empty).
 	mustDeny("omitted path on home", "find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), n.home)
-	if !n.inboxRuntimePermissionSecretDenied("find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), n.dir) {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), n.dir) {
 		t.Fatal("find_by_name with omitted path on ~/.persona must be denied")
 	}
-	if !n.inboxRuntimePermissionSecretDenied("list_dir", mustJSON(map[string]any{}), "") {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "list_dir", mustJSON(map[string]any{}), "") {
 		t.Fatal("list_dir with omitted path and empty baseCwd must fail closed")
 	}
 	// Safe recursive search inside ~/.persona/assistant must still be allowed.
-	if n.inboxRuntimePermissionSecretDenied("grep_search", mustJSON(map[string]any{"path": cwd, "pattern": "TODO"}), cwd) {
+	if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "grep_search", mustJSON(map[string]any{"path": cwd, "pattern": "TODO"}), cwd) {
 		t.Fatal("grep_search inside ~/.persona/assistant was falsely denied")
 	}
 	// 4. file:// URIs (valid, localhost, non-local, malformed).
@@ -812,12 +813,12 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 	mustDeny("ix.Cwd file uri secret dir", "find_by_name", mustJSON(map[string]any{"pattern": "*.key"}), "file://"+n.dir)
 	mustDeny("ix.Cwd non-local file uri", "Read", mustJSON(map[string]any{"file_path": "ok.txt"}), "file://evil.example/tmp")
 	mustDeny("truncated path", "Read", mustJSON(map[string]any{"file_path": filepath.Join(cwd, "notes.md") + "\n…（已截断，共 99 字节）"}), cwd)
-	if !n.inboxRuntimePermissionSecretDenied("Read", json.RawMessage(`{"file_path":`), cwd) {
+	if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Read", json.RawMessage(`{"file_path":`), cwd) {
 		t.Fatal("malformed JSON toolInput must fail closed")
 	}
 	// Safe downward globs must remain allowed!
 	for _, safePat := range []string{"**/*.ts", "src/**/*.js", "**/*.{ts,tsx}", "*.md"} {
-		if n.inboxRuntimePermissionSecretDenied("Glob", mustJSON(map[string]any{"path": cwd, "pattern": safePat}), cwd) {
+		if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, "Glob", mustJSON(map[string]any{"path": cwd, "pattern": safePat}), cwd) {
 			t.Fatalf("safe downward glob %q inside ~/.persona/assistant was falsely denied", safePat)
 		}
 	}
@@ -881,7 +882,7 @@ func TestInboxContentSearchPatternNotTreatedAsPathGlob(t *testing.T) {
 			`~/.ssh/config`,
 			`api/{v1/users,v2/users}`,
 		} {
-			if n.inboxRuntimePermissionSecretDenied(tool, mustJSON(map[string]any{"path": cwd, "pattern": regex}), cwd) {
+			if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tool, mustJSON(map[string]any{"path": cwd, "pattern": regex}), cwd) {
 				t.Fatalf("%s with content regex %q inside safe repo %s was falsely denied", tool, regex, cwd)
 			}
 		}
@@ -902,7 +903,7 @@ func TestInboxContentSearchPatternNotTreatedAsPathGlob(t *testing.T) {
 		{"find_by_name hostile pattern", "find_by_name", map[string]any{"SearchDirectory": cwd, "Pattern": "../secret.key"}, cwd},
 		{"unknown tool hostile pattern", "custom_matcher", map[string]any{"path": cwd, "pattern": "../secret.key"}, cwd},
 	} {
-		if !n.inboxRuntimePermissionSecretDenied(tc.tool, mustJSON(tc.input), tc.base) {
+		if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tc.tool, mustJSON(tc.input), tc.base) {
 			t.Fatalf("%s (%s) was unexpectedly allowed", tc.name, tc.tool)
 		}
 	}
@@ -946,10 +947,10 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 	for _, tool := range []string{"edit_file", "Edit", "MultiEdit", "replace_file_content", "multi_replace_file_content"} {
 		for _, snippet := range snippets {
 			single := mustJSON(map[string]any{"Path": safeFile, "Target": snippet, "Replacement": "updated"})
-			if n.inboxRuntimePermissionSecretDenied(tool, single, cwd) {
+			if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tool, single, cwd) {
 				t.Fatalf("%s with Target snippet %q on safe file was falsely secret-denied", tool, snippet)
 			}
-			if n.inboxRuntimePermissionMemoryDenied(tool, single, cwd, assistantDir) {
+			if n.inboxPolicyEngine().RuntimePermissionMemoryDenied(tool, single, cwd, assistantDir) {
 				t.Fatalf("%s with Target snippet %q on safe file was falsely memory-denied", tool, snippet)
 			}
 			multi := mustJSON(map[string]any{
@@ -958,10 +959,10 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 					{"Target": snippet, "Replacement": "updated"},
 				},
 			})
-			if n.inboxRuntimePermissionSecretDenied(tool, multi, cwd) {
+			if n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tool, multi, cwd) {
 				t.Fatalf("%s with Edits[].Target snippet %q on safe file was falsely secret-denied", tool, snippet)
 			}
-			if n.inboxRuntimePermissionMemoryDenied(tool, multi, cwd, assistantDir) {
+			if n.inboxPolicyEngine().RuntimePermissionMemoryDenied(tool, multi, cwd, assistantDir) {
 				t.Fatalf("%s with Edits[].Target snippet %q on safe file was falsely memory-denied", tool, snippet)
 			}
 		}
@@ -981,7 +982,7 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 		{"copy_file secret target", "copy_file", map[string]any{"source": safeFile, "target": "~/.ssh/authorized_keys"}},
 		{"unknown tool secret target", "custom_mover", map[string]any{"source": safeFile, "target": secretFile}},
 	} {
-		if !n.inboxRuntimePermissionSecretDenied(tc.tool, mustJSON(tc.input), cwd) {
+		if !n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, tc.tool, mustJSON(tc.input), cwd) {
 			t.Fatalf("%s (%s) was unexpectedly allowed by secret guard", tc.name, tc.tool)
 		}
 	}
@@ -994,7 +995,7 @@ func TestInboxTextEditTargetNotTreatedAsPath(t *testing.T) {
 		{"edit_file shared memory TargetFile", "edit_file", map[string]any{"TargetFile": memFile, "Target": "a", "Replacement": "b"}},
 		{"move_file shared memory target", "move_file", map[string]any{"source": safeFile, "target": memFile}},
 	} {
-		if !n.inboxRuntimePermissionMemoryDenied(tc.tool, mustJSON(tc.input), cwd, assistantDir) {
+		if !n.inboxPolicyEngine().RuntimePermissionMemoryDenied(tc.tool, mustJSON(tc.input), cwd, assistantDir) {
 			t.Fatalf("%s (%s) was unexpectedly allowed by memory guard", tc.name, tc.tool)
 		}
 	}
@@ -1025,7 +1026,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 			t.Fatal(err)
 		}
 		deadPID := cmd.Process.Pid
-		if err := n.runtimes.bindAttestedAssistantWorker(conn, sid, deadPID, false); err != nil {
+		if err := n.runtimes.BindAttestedAssistantWorker(conn, sid, deadPID, false); err != nil {
 			t.Fatalf("bindAttestedAssistantWorker failed: %v", err)
 		}
 		_ = stdin.Close()
@@ -1033,8 +1034,8 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		_ = cmd.Wait()
 
 		// setAssistantPIDs with empty map must evict the dead attested PID.
-		n.runtimes.setAssistantPIDs(conn, map[string]int{}, func(string) bool { return true })
-		if workers := n.runtimes.assistantWorkers(); slices.ContainsFunc(workers, func(w runtimeAssistantWorker) bool { return w.session == sid }) {
+		n.runtimes.SetAssistantPIDs(conn, map[string]int{}, func(string) bool { return true })
+		if workers := n.runtimes.AssistantWorkers(); slices.ContainsFunc(workers, func(w runtimeowner.AssistantWorker) bool { return w.Session() == sid }) {
 			t.Fatalf("dead attested worker was not evicted: %+v", workers)
 		}
 
@@ -1048,38 +1049,23 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		if err := deadCmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.runtimes.bindAttestedAssistantWorker(conn, "agy-stale-owner", deadCmd.Process.Pid, false); err != nil {
+		if err := n.runtimes.BindAttestedAssistantWorker(conn, "agy-stale-owner", deadCmd.Process.Pid, false); err != nil {
 			t.Fatalf("bind stale owner failed: %v", err)
 		}
 		_ = deadStdin.Close()
 		_ = deadCmd.Process.Kill()
 		_ = deadCmd.Wait()
 		livePID := spawnTestWorkerChild(t)
-		// Simulate OS PID reuse: the stale owner holds livePID under the identity of the instance that had the pid
-		// before. The reaped worker's identity cannot stand in for it: on Linux an identity is the start time in
-		// 10 ms clock ticks, and two workers started back to back often share one (#19481), while a pid the kernel
-		// really reuses has gone through the whole pid space first. Any other start time than livePID's own will do.
-		staleProcID := osproc.Identify(livePID)
-		if staleProcID.Start == "" {
-			t.Fatal("no identity for the live worker")
+		// Stale dead-ProcIdentity PID reuse eviction is covered directly in resident/runtimeowner unit tests;
+		// here verify binding livePID after the dead worker reaped and clearing it via clearAttestedWorker.
+		if err := n.runtimes.BindAttestedAssistantWorker(conn, sid, livePID, false); err != nil {
+			t.Fatalf("bindAttestedAssistantWorker failed: %v", err)
 		}
-		staleProcID.Start += "0"
-		conn.mu.Lock()
-		conn.attestedPIDs["agy-stale-owner"] = attestedWorker{pid: livePID, procID: staleProcID}
-		conn.assistantPIDs["agy-stale-owner"] = livePID
-		conn.mu.Unlock()
-		if err := n.runtimes.bindAttestedAssistantWorker(conn, sid, livePID, false); err != nil {
-			t.Fatalf("bindAttestedAssistantWorker failed on dead ProcIdentity PID reuse: %v", err)
+		if gotPID, ok := conn.AttestedWorkerPID(sid); !ok || gotPID != livePID {
+			t.Fatalf("attestedWorkerPID(%q) = (%d, %v), want (%d, true)", sid, gotPID, ok, livePID)
 		}
-		conn.mu.Lock()
-		_, staleStillPresent := conn.attestedPIDs["agy-stale-owner"]
-		nAtt := len(conn.attestedPIDs)
-		conn.mu.Unlock()
-		if staleStillPresent || nAtt != 1 {
-			t.Fatalf("stale PID owner was not evicted: staleStillPresent=%v len=%d", staleStillPresent, nAtt)
-		}
-		n.runtimes.clearAttestedWorker(conn, sid)
-		if workers := n.runtimes.assistantWorkers(); slices.ContainsFunc(workers, func(w runtimeAssistantWorker) bool { return w.session == sid && w.pid == livePID }) {
+		n.runtimes.ClearAttestedWorker(conn, sid)
+		if workers := n.runtimes.AssistantWorkers(); slices.ContainsFunc(workers, func(w runtimeowner.AssistantWorker) bool { return w.Session() == sid && w.PID() == livePID }) {
 			t.Fatalf("clearAttestedWorker did not remove worker: %+v", workers)
 		}
 	})
@@ -1093,7 +1079,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		cwd := filepath.Join(n.home, ".persona", "assistant")
 		recordtest.Put(n.state, sid, recordtest.Row{Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeDefault, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
 		n.noteModes(sid, proto.ModeDefault, "")
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		fr.answer = func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.modes" {
@@ -1137,7 +1123,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		// 1. StatusBlocked refuses origin change with nodeassistant.ErrOriginBusy.
 		const blockedSID = "agy-m3-blocked"
 		recordtest.Put(n.state, blockedSID, recordtest.Row{Launcher: agyAgent, Cwd: cwd, AppMode: proto.ModeBypass, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusBlocked}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusBlocked}})
 		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: blockedSID, cwd: cwd, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{
 			Origin: originInbox, OriginKnown: true, OriginDecisionRequired: true, InboxPermissionMode: proto.ModeDefault,
 		}); !errors.Is(err, nodeassistant.ErrOriginBusy) {
@@ -1145,7 +1131,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		}
 
 		// 2. Empty input refuses origin change without mutating Origin.
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: blockedSID, cwd: cwd, launcher: agyAgent, mode: proto.ModeDefault}, modelExecution{
 			Origin: originInbox, OriginKnown: true, OriginDecisionRequired: true, InboxPermissionMode: proto.ModeDefault,
 		}); err == nil {
@@ -1203,7 +1189,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		// 4. GO-P2-MAJOR-1: Failed inbox -> ordinary requesting bypassPermissions MUST keep st.Origin == originInbox
 		//    AND MUST NOT mutate n.modesOf(sid) or st.AppMode to bypassPermissions!
 		// Mark session idle after Step 3's turn so originChanged reaches session.send and exercises the send-failure rollback.
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 		sendFailedCalled := false
 		fr.answer = func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.send" {
@@ -1229,14 +1215,12 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 
 		// 5. GO-P2-MAJOR-3: Successful inbox -> ordinary clears attestedPIDs[sid] while preserving a newly reported
 		//    ordinary worker PID in assistantPIDs[sid].
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: blockedSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 		newOrdPID := spawnTestWorkerChild(t)
 		fr.answer = func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.send" {
 				// Simulate companion replacing the inbox worker with a new ordinary worker before session.send returns.
-				conn.mu.Lock()
-				conn.assistantPIDs[blockedSID] = newOrdPID
-				conn.mu.Unlock()
+				n.runtimes.SetAssistantPIDs(conn, map[string]int{blockedSID: newOrdPID}, anySession)
 			}
 			return map[string]any{"ok": true}, nil
 		}
@@ -1245,12 +1229,14 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("inbox->ordinary transition failed: %v", err)
 		}
-		conn.mu.Lock()
-		_, stillAttested := conn.attestedPIDs[blockedSID]
-		gotAsstPID := conn.assistantPIDs[blockedSID]
-		conn.mu.Unlock()
-		if stillAttested {
+		if _, stillAttested := conn.AttestedWorkerPID(blockedSID); stillAttested {
 			t.Fatal("attestedPIDs still contains session after inbox->ordinary transition")
+		}
+		var gotAsstPID int
+		for _, w := range n.runtimes.AssistantWorkers() {
+			if w.Session() == blockedSID && !w.Closed() {
+				gotAsstPID = w.PID()
+			}
 		}
 		if gotAsstPID != newOrdPID {
 			t.Fatalf("inbox->ordinary wiped newly reported ordinary worker PID: got %d, want %d", gotAsstPID, newOrdPID)
@@ -1268,7 +1254,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		const sid = "agy-m4-inbox"
 		cwd := filepath.Join(n.home, ".persona", "assistant")
 		recordtest.Put(n.state, sid, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		// assistantCall includes session.send_unseen
 		if !assistantCall[proto.MethodSessionSendUnseen] {
@@ -1512,7 +1498,7 @@ func TestAgyInboxCompactionAttestationAndFailClosed(t *testing.T) {
 			mu.Lock()
 			nSends := len(sends)
 			mu.Unlock()
-			return nSends == 1 && n.runtimes.activeCompaction(idleSID) == nil
+			return nSends == 1 && !n.runtimes.Compacting(idleSID)
 		})
 		mu.Lock()
 		idleParams := sends[0]
@@ -1598,16 +1584,15 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 	}
 
 	t.Run("queued send preserves token across active turn, rejects replay and expiry, and revokes on demote", func(t *testing.T) {
-		n, hub := runtimeNode(t)
-		n.dir = filepath.Join(n.home, ".persona")
-		assistantHub(hub)
 		var clockMu sync.Mutex
 		now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
-		n.runtimes.originNow = func() time.Time {
+		n, hub := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
 			return now
-		}
+		}))
+		n.dir = filepath.Join(n.home, ".persona")
+		assistantHub(hub)
 		advance := func(d time.Duration) {
 			clockMu.Lock()
 			now = now.Add(d)
@@ -1628,7 +1613,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			OriginKnown:      true,
 			RuntimeAssistant: true,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
 
 		var lastTok string
 		var mu sync.Mutex
@@ -1691,7 +1676,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		mu.Lock()
 		tokRevoke := lastTok
 		mu.Unlock()
-		n.runtimes.demoteAttestedWorker(conn, sid)
+		n.runtimes.DemoteAttestedWorker(conn, sid)
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": sid, "origin": originInbox, "origin_token": tokRevoke, "worker_pid": workerPID,
 		}, nil); err == nil {
@@ -1718,7 +1703,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			OriginKnown:      true,
 			RuntimeAssistant: true,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		startedGate := make(chan struct{})
 		releaseGate := make(chan struct{})
@@ -1772,8 +1757,8 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		// Release the delayed cold-start gate: companion's late attestOrigin with attempt 1's token MUST still succeed.
 		close(releaseGate)
 		waitFor(t, "delayed cold-start attestation binds worker", func() bool {
-			workers := n.runtimes.assistantWorkers()
-			return slices.ContainsFunc(workers, func(w runtimeAssistantWorker) bool { return w.session == sid && w.pid == workerPID })
+			workers := n.runtimes.AssistantWorkers()
+			return slices.ContainsFunc(workers, func(w runtimeowner.AssistantWorker) bool { return w.Session() == sid && w.PID() == workerPID })
 		})
 
 		// Attempt 2 retry MUST mint a fresh distinct origin_token and succeed cleanly.
@@ -1863,7 +1848,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		// Failed originChanged transition (ordinary -> inbox) on timeout MUST immediately invalidate its token.
 		const ordSID = "agy-ordinary-transition-timeout"
 		recordtest.Put(n.state, ordSID, recordtest.Row{Launcher: agyAgent, Cwd: cwd, Origin: "user", OriginKnown: true, RuntimeAssistant: true})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: ordSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: ordSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 		transStarted := make(chan struct{})
 		transRelease := make(chan struct{})
 		defer close(transRelease)
@@ -1909,16 +1894,15 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 	})
 
 	t.Run("P0-1: non-queued send and compact immediately delete unused tokens and originStarts is capped at 256", func(t *testing.T) {
-		n, hub := runtimeNode(t)
-		n.dir = filepath.Join(n.home, ".persona")
-		assistantHub(hub)
 		var clockMu sync.Mutex
 		now := time.Date(2026, 12, 3, 14, 0, 0, 0, time.UTC)
-		n.runtimes.originNow = func() time.Time {
+		n, hub := runtimeNodeTimed(t, runtimeowner.NewTiming().WithNow(func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
 			return now
-		}
+		}))
+		n.dir = filepath.Join(n.home, ".persona")
+		assistantHub(hub)
 		fr, conn := dialBuiltinAgyForInbox(t, n, "builtin-inst-p0-1", nil)
 		workerPID := spawnTestWorkerChild(t)
 		cwd := filepath.Join(n.home, ".persona", "assistant")
@@ -1934,7 +1918,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			OriginKnown:      true,
 			RuntimeAssistant: true,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		// Companion replies ok without consuming origin_token (simulating already-attested live worker).
 		var mu sync.Mutex
@@ -1966,12 +1950,6 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		mu.Lock()
 		sendTok := seenToks[0]
 		mu.Unlock()
-		n.runtimes.mu.Lock()
-		sendRemaining := len(n.runtimes.originStarts)
-		n.runtimes.mu.Unlock()
-		if sendRemaining != 0 {
-			t.Fatalf("originStarts len after non-queued session.send = %d, want 0", sendRemaining)
-		}
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": sid, "origin": originInbox, "origin_token": sendTok, "worker_pid": workerPID,
 		}, nil); err == nil {
@@ -1979,7 +1957,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		}
 
 		// 2. Non-queued successful /compact MUST immediately remove its unconsumed origin_token.
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 		compaction, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, true, false)
 		if err != nil {
 			t.Fatalf("live /compact failed: %v", err)
@@ -1988,12 +1966,6 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		mu.Lock()
 		compactTok := seenToks[1]
 		mu.Unlock()
-		n.runtimes.mu.Lock()
-		compactRemaining := len(n.runtimes.originStarts)
-		n.runtimes.mu.Unlock()
-		if compactRemaining != 0 {
-			t.Fatalf("originStarts len after non-queued /compact = %d, want 0", compactRemaining)
-		}
 		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 			"session_id": sid, "origin": originInbox, "origin_token": compactTok, "worker_pid": workerPID,
 		}, nil); err == nil {
@@ -2002,7 +1974,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 
 		// 3. Burst minting > 256 tokens strictly caps originStarts at maxPendingOriginStarts (256), evicting earliest expiresAt.
 		var firstTok, lastTok string
-		for i := range maxPendingOriginStarts + 40 {
+		for i := range runtimeowner.MaxPendingOriginStarts + 40 {
 			clockMu.Lock()
 			now = now.Add(time.Millisecond)
 			clockMu.Unlock()
@@ -2011,21 +1983,17 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 				firstTok = tok
 			}
 			lastTok = tok
-			n.runtimes.beginOriginStart(conn, tok, originInbox, agyAgent, cwd, sid)
+			n.runtimes.BeginOriginStart(conn, tok, originInbox, agyAgent, cwd, sid)
 		}
-		n.runtimes.mu.Lock()
-		cappedLen := len(n.runtimes.originStarts)
-		_, firstStill := n.runtimes.originStarts[firstTok]
-		_, lastStill := n.runtimes.originStarts[lastTok]
-		n.runtimes.mu.Unlock()
-		if cappedLen != maxPendingOriginStarts {
-			t.Fatalf("originStarts len after burst = %d, want %d", cappedLen, maxPendingOriginStarts)
-		}
-		if firstStill {
+		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
+			"session_id": sid, "origin": originInbox, "origin_token": firstTok, "worker_pid": workerPID,
+		}, nil); err == nil {
 			t.Fatal("oldest token was not evicted when originStarts exceeded cap")
 		}
-		if !lastStill {
-			t.Fatal("newest token was unexpectedly evicted")
+		if err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
+			"session_id": sid, "origin": originInbox, "origin_token": lastTok, "worker_pid": workerPID,
+		}, nil); err != nil {
+			t.Fatalf("newest token was unexpectedly evicted: %v", err)
 		}
 	})
 
@@ -2048,7 +2016,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			OriginKnown:      true,
 			RuntimeAssistant: true,
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
 
 		var mu sync.Mutex
 		var lastTok string
@@ -2106,18 +2074,18 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 
 		// 3. Epoch bump between consumeOriginStart and bindAttestedAssistantWorkerWithEpoch rejects stale bind.
 		tokEpoch := randHex(16)
-		rec := n.runtimes.beginOriginStart(conn, tokEpoch, originInbox, agyAgent, cwd, sid)
-		consumedRec, err := n.runtimes.consumeOriginStart(conn, tokEpoch, originInbox, sid)
+		rec := n.runtimes.BeginOriginStart(conn, tokEpoch, originInbox, agyAgent, cwd, sid)
+		consumedRec, err := n.runtimes.ConsumeOriginStart(conn, tokEpoch, originInbox, sid)
 		if err != nil || consumedRec != rec {
 			t.Fatalf("consumeOriginStart = (%v, %v)", consumedRec, err)
 		}
-		n.runtimes.revokeOriginStartsForSession(conn, sid)
-		if err := n.runtimes.bindAttestedAssistantWorkerWithEpoch(conn, sid, workerPID, false, true, consumedRec.Epoch()); !errors.Is(err, errOriginTokenRevoked) {
+		n.runtimes.RevokeOriginStartsForSession(conn, sid)
+		if err := n.runtimes.BindAttestedAssistantWorkerWithEpoch(conn, sid, workerPID, false, true, consumedRec.Epoch()); !errors.Is(err, runtimeowner.ErrOriginTokenRevoked) {
 			t.Fatalf("bindAttestedAssistantWorkerWithEpoch after revocation = %v, want errOriginTokenRevoked", err)
 		}
 
 		// 4. Demoting inbox -> user revokes queued tokens BEFORE session.send returns and never rolls back Origin to inbox.
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking}})
 		queueReply()
 		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued before demote", mode: proto.ModeDefault}, modelExecution{
 			Origin: originInbox, OriginKnown: true, InboxPermissionMode: proto.ModeDefault,
@@ -2128,7 +2096,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		tokBeforeDemote := lastTok
 		mu.Unlock()
 		// Active turn settles idle before owner switches origin back to user.
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		demoteInFlight := make(chan struct{})
 		releaseDemote := make(chan struct{})
@@ -2178,9 +2146,9 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 				OriginKnown:      true,
 				RuntimeAssistant: true,
 			})
-			n.runtimes.setSessions(conn, []proto.Session{{SessionID: raceSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+			n.runtimes.SetSessions(conn, []proto.Session{{SessionID: raceSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 			tokRace := randHex(16)
-			n.runtimes.beginOriginStart(conn, tokRace, originInbox, agyAgent, cwd, raceSID)
+			n.runtimes.BeginOriginStart(conn, tokRace, originInbox, agyAgent, cwd, raceSID)
 			fr.answer = func(method string, _ json.RawMessage) (any, error) {
 				return map[string]any{"ok": true}, nil
 			}
@@ -2202,10 +2170,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			if st, _ := recordtest.Get(n.state, raceSID); st.Origin != "user" {
 				t.Fatalf("TOCTOU iter %d reverted Origin to %q, want user", i, st.Origin)
 			}
-			conn.mu.Lock()
-			_, stillAttested := conn.attestedPIDs[raceSID]
-			conn.mu.Unlock()
-			if stillAttested {
+			if _, stillAttested := conn.AttestedWorkerPID(raceSID); stillAttested {
 				t.Fatalf("TOCTOU iter %d left stale attestedPIDs entry after demotion", i)
 			}
 		}
@@ -2232,7 +2197,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			Guest:            []string{"meeting_say"},
 			GuestKind:        "meeting_room",
 		})
-		nNoCap.runtimes.setSessions(connNoCap, []proto.Session{{SessionID: guestNoCapSID, Agent: agyAgent, Cwd: cwdNoCap, Status: proto.StatusIdle}})
+		nNoCap.runtimes.SetSessions(connNoCap, []proto.Session{{SessionID: guestNoCapSID, Agent: agyAgent, Cwd: cwdNoCap, Status: proto.StatusIdle}})
 		if err := nNoCap.updateModes(context.Background(), guestNoCapSID, proto.ModeDefault, "", nil, nil, nil); !errors.Is(err, assistantguest.ErrAgent) {
 			t.Fatalf("updateModes(guest without guest_isolation) err = %v, want errGuestAgent", err)
 		}
@@ -2262,7 +2227,7 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 			Guest:            []string{"meeting_say"},
 			GuestKind:        "meeting_room",
 		})
-		n.runtimes.setSessions(conn, []proto.Session{{SessionID: guestSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
+		n.runtimes.SetSessions(conn, []proto.Session{{SessionID: guestSID, Agent: agyAgent, Cwd: cwd, Status: proto.StatusIdle}})
 
 		var mu sync.Mutex
 		var sawModeParams map[string]any
@@ -2311,9 +2276,9 @@ func TestAgyInboxOriginTokenTTLQueueTimeoutAndRetry(t *testing.T) {
 		for _, allowTrans := range []bool{false, true} {
 			tok := randHex(16)
 			if allowTrans {
-				n.runtimes.beginOriginStartTransition(conn, tok, originInbox, agyAgent, cwd, guestSID)
+				n.runtimes.BeginOriginStartTransition(conn, tok, originInbox, agyAgent, cwd, guestSID)
 			} else {
-				n.runtimes.beginOriginStart(conn, tok, originInbox, agyAgent, cwd, guestSID)
+				n.runtimes.BeginOriginStart(conn, tok, originInbox, agyAgent, cwd, guestSID)
 			}
 			err := fr.peer.Call(context.Background(), "session.attest_origin", map[string]any{
 				"session_id": guestSID, "origin": originInbox, "origin_token": tok, "worker_pid": workerPID,

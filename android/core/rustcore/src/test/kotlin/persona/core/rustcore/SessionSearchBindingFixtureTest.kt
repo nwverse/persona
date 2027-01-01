@@ -46,6 +46,17 @@ class SessionSearchBindingFixtureTest {
         println("JNI session-search: ${cases.size}/32 complete ordered results")
     }
 
+    @Test fun webCompatibilityThroughJni() {
+        val cases = read("spec/fixtures/session-search/web-compat.json").jsonObject.getValue("cases").jsonArray.map { it.jsonObject }
+        val names = listOf("legacy_offline_errors", "herdr_display_titles")
+        assertEquals(names, cases.map { it.getValue("name").jsonPrimitive.content })
+        for (case in cases) {
+            val raw = NativeBridge.projectSessionSearch(case.getValue("input").toString())
+            val actual = Json.parseToJsonElement(raw).jsonArray
+            assertEquals(case.getValue("name").jsonPrimitive.content, case.getValue("expected"), actual)
+        }
+    }
+
     @Test fun malformedSnapshotsAreNotEmptySearchResults() {
         val input = context + ("query" to JsonPrimitive("parser"))
         val first = input.getValue("sessions").jsonArray.first()

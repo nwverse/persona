@@ -15,8 +15,9 @@ import (
 )
 
 // FrontWait is what the hub's front process (hubedge, which holds the port) waits for before the hub replaces it after
-// an update: every computer to confirm that it is idle. It has no limit, so it says in the log what holds it, and
-// `personad hub doctor` asks the running hub for it (#42083). A nil one notes nothing.
+// an update: the computers whose sessions that cuts, those without a resident node, to confirm that they are idle
+// (VerifyRefreshIdle). That wait has no limit, so it says in the log what holds it, and `personad hub doctor` asks the
+// running hub for it (#42083). A nil one notes nothing.
 type FrontWait struct {
 	name func(machine string) string
 	logf func(string, ...any)
@@ -55,12 +56,14 @@ func (w *FrontWait) Watch(check func() error) func() error {
 type idleSlot interface {
 	SetIdle(check func() error)
 	SetReleaseCheck(check func() error)
+	SetRefreshCheck(check func(reserve bool) error)
 }
 
-// WatchSlot gives slot its two idle checks, watched.
-func (w *FrontWait) WatchSlot(slot idleSlot, idle, release func() error) {
+// WatchSlot gives slot its idle checks, watched: an update's two, and the one of the front process's replacement.
+func (w *FrontWait) WatchSlot(slot idleSlot, idle, release func() error, refresh func(reserve bool) error) {
 	slot.SetIdle(w.Watch(idle))
 	slot.SetReleaseCheck(w.Watch(release))
+	slot.SetRefreshCheck(func(reserve bool) error { return w.Watch(func() error { return refresh(reserve) })() })
 }
 
 // Handover runs an update's switch, which asks the slot's checks. refusal is the check's own answer, which names the
@@ -140,7 +143,7 @@ func (w *FrontWait) refused(err error) {
 	case reason == frontNotReady:
 		why = "the installed program does not pass its upgrade check (personad upgrade check)"
 	case name != "":
-		why = "computer " + name + " does not confirm that it is idle: " + reason
+		why = "replacing it could interrupt sessions on computer " + name + ", which does not confirm that it is idle: " + reason
 	}
 	w.logf("update: the hub's front process still runs the previous program, waiting since %s: %s", since.Format(time.RFC3339), why)
 }

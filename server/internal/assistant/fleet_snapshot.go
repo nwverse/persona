@@ -5,10 +5,12 @@ import (
 	"sort"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -204,7 +206,7 @@ func (s *Service) pendingInteractionsForSession(machine, session string) []proto
 		}
 	}
 	for _, ix := range raw {
-		if ix.ToolName == sessionReviewTool && !reviewCurrent[ix.ID] {
+		if toolcaps.ForQuestion(ix.ToolName).Review() && !reviewCurrent[ix.ID] {
 			continue
 		}
 		add(ix)
@@ -226,7 +228,7 @@ func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 		ix.TaskTitle, ix.Titles.TaskTodo = l.Title, wireids.TodoID(l.TodoID)
 	}
 	ix, _ = s.followRow(ix)
-	return s.withPreparedStaleness(ix)
+	return approvaldurable.Display(context.Background(), ix, s, s)
 }
 
 // followRow is ix as its session's row has it now, titled as the title policy lets it, and what it calls a bot's chat.

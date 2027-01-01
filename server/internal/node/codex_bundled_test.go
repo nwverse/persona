@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,9 +17,10 @@ import (
 // withBundledCodex makes path the ChatGPT app's bundled Codex CLI for the test ("" for none).
 func withBundledCodex(t *testing.T, path string) {
 	t.Helper()
-	old := bundledCodexCLIs
-	bundledCodexCLIs = func() []string { return []string{path} }
-	t.Cleanup(func() { bundledCodexCLIs = old })
+	old, single := codexdesktop.BundledCodexCLIs, bundledCodexCLI
+	bundledCodexCLI = func() string { return path }
+	codexdesktop.BundledCodexCLIs = func() []string { return []string{path} }
+	t.Cleanup(func() { codexdesktop.BundledCodexCLIs, bundledCodexCLI = old, single })
 }
 
 // fakeBundledCodex is an executable named codex in a directory of its own, as the app bundles it.

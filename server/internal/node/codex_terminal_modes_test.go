@@ -15,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -109,7 +112,7 @@ func TestCodexTerminalRow(t *testing.T) {
 	}{
 		{"listed", "0.169.1", "gpt-a", true, []string{"low", "medium", "high"}, "medium"},
 		{"prerelease", "0.171.0-alpha.13", "gpt-a", true, []string{"low", "medium", "high"}, "medium"},
-		{"not in the cache", "0.169.1", "gpt-z", true, codexEffortLevels, "medium"},
+		{"not in the cache", "0.169.1", "gpt-z", true, codex.EffortLevels, "medium"},
 		{"no levels", "0.169.1", "gpt-c", true, nil, ""},
 		{"older Codex", "0.168.2", "gpt-a", false, nil, "medium"},
 	} {
@@ -396,7 +399,7 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
 		err := cxModes(t, n, map[string]any{"model": "gpt-b", "effort": "low"})
 		var re *rpc.Error
-		if refusalCode(err) != proto.CodeModesCodexUnconfirmed || !errors.As(err, &re) || deliveredOf(re) != deliveredUnknown {
+		if refusalCode(err) != proto.CodeModesCodexUnconfirmed || !errors.As(err, &re) || sessionexec.DeliveredOf(re) != sessionexec.DeliveredUnknown {
 			t.Fatalf("err %v", err)
 		}
 		if got := n.pickedModel(cxID); got != "" {
@@ -458,14 +461,13 @@ func TestCodexTerminalModesRefused(t *testing.T) {
 	t.Run("subagent", func(t *testing.T) {
 		// Its parent drives it, through the app-server the parent runs on: nothing is typed into the pane.
 		n, f, _ := cxTerminalNode(t, proto.StatusIdle, "0.169.1", "gpt-a", "medium")
-		n.codices = newCodexRegistry()
+		resetCodexPool(n)
 		home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
-		n.codices.config.LegacyHome = home // the default home keeps the thread ids as they are
-		if id := n.registerCodex(home, cxID, ""); id != cxID {
+		n.codexPool.Configure(proto.CodexConfig{LegacyHome: home}) // the default home keeps the thread ids as they are
+		if id := n.codexPool.Register(home, cxID, ""); id != cxID {
 			t.Fatalf("registered as %q", id)
 		}
-		n.codices.remotes = map[string]*codexRemote{"daemon": {n: n, spec: proto.CodexServer{ID: "daemon", Home: home}, ready: true,
-			threads: map[string]remoteThread{cxID: {id: cxID, publicID: cxID, parent: "01a19756-0000-7000-8000-0000000000aa"}}}}
+		fixtureLoaded(t, n, home, "daemon", cxID, map[string]any{"parentThreadId": "01a19756-0000-7000-8000-0000000000aa"})
 		if _, _, ok := n.codexOnTerminal(cxID); ok {
 			t.Fatal("a subagent counted as on the terminal route")
 		}

@@ -4,12 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/node/codexapptest"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sqlitecli"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +11,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
 // Universal codexapp shard helpers (Refs #33387); helpers only, no Test/Benchmark/Fuzz/Example.
@@ -38,8 +40,8 @@ func projectSQL(t *testing.T, home, sql string) string {
 // invoke several sqlite3 subprocesses (desktop projects and sidebar threads). Under multi-shard CPU contention that
 // scan can outlast the production 100ms/300ms budgets, and a list that stops waiting leaves the home's threads out of
 // its rows (#15981, #15990). Stall-isolation tests use boundedTestNode to keep the production budgets.
-func fixtureCodexIndex(r *codexRegistry) {
-	r.index = codexhome.NewHomeIndex(5*time.Second, 5*time.Second, 0)
+func fixtureCodexIndex(n *Node) {
+	fixtureIndex(n, codexhome.NewHomeIndex(5*time.Second, 5*time.Second, 0))
 }
 
 const (
@@ -108,11 +110,11 @@ func codexHistoryNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), append(meta, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
 	return n, f, cwd
 }
 
@@ -129,14 +131,16 @@ func codexAppNode(t *testing.T) (*Node, *fakeCodexBus, *fakeCodexAppSeed, *[]str
 	busHome, bus := startFakeCodexBus(t, "")
 	n, _ := testNode(t)
 	n.dir, n.home = t.TempDir(), filepath.Dir(busHome)
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.transcriptMetaCache.ClearMetaAndScans()
 	shellLaunchers(t)
 	cli := writeExecutable(t, filepath.Join(t.TempDir(), "codex"), "#!/bin/sh\n")
 	seed := &fakeCodexAppSeed{}
 	opened := &[]string{}
-	oldCLI, oldSeed, oldOpen := codexAppCLI, seedCodexAppChat, codexdesktop.OpenCodexThread
+	oldCLI, oldSeed, oldOpen := codexAppCLI, codexdesktop.StartChat, codexdesktop.OpenCodexThread
 	codexAppCLI = func() (string, error) { return cli, nil }
-	seedCodexAppChat = func(_ context.Context, cli, home, dir, title string) (string, error) {
+	codexdesktop.StartChat = func(_ context.Context, cli, home, dir, title string) (string, error) {
 		seed.mu.Lock()
 		defer seed.mu.Unlock()
 		if seed.fail != nil {
@@ -144,7 +148,7 @@ func codexAppNode(t *testing.T) (*Node, *fakeCodexBus, *fakeCodexAppSeed, *[]str
 		}
 		thread := newUUID()
 		seed.seeds = append(seed.seeds, codexAppSeed{cli, home, dir, title, thread})
-		writeCodexAppRollout(t, home, thread, codexAppClient, dir)
+		writeCodexAppRollout(t, home, thread, codexdesktop.ClientName, dir)
 		bus.later = thread
 		return thread, nil
 	}
@@ -156,7 +160,7 @@ func codexAppNode(t *testing.T) (*Node, *fakeCodexBus, *fakeCodexAppSeed, *[]str
 		bus.opened.Store(true)
 		return nil
 	}
-	t.Cleanup(func() { codexAppCLI, seedCodexAppChat, codexdesktop.OpenCodexThread = oldCLI, oldSeed, oldOpen })
+	t.Cleanup(func() { codexAppCLI, codexdesktop.StartChat, codexdesktop.OpenCodexThread = oldCLI, oldSeed, oldOpen })
 	return n, bus, seed, opened
 }
 

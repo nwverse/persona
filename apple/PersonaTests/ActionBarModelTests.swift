@@ -65,6 +65,65 @@ struct ActionBarModelTests {
         #expect(model.worked == 0, "nothing waited for the background")
     }
 
+    @Test func phoneFinishedStaysReachableWhenTheLastTaskFinishesAndIsRead() async throws {
+        let source = Source()
+        source.todos = [todo("last", at: 10, origin: "side", running: true)]
+        let model = ActionBarModel { [self] in
+            var snapshot = inputs("side", source)
+            snapshot.finishedScope = .conversation
+            return snapshot
+        }
+        model.appeared()
+        defer { model.disappeared() }
+        #expect(model.current().entries(open: nil) == [.running])
+        source.todos[0] = todo("last", at: 10, origin: "side", done: true)
+        try await settle(model)
+        #expect(model.current().entries(open: nil) == [.finished])
+        #expect(model.current().finished.first?.fresh == true)
+
+        source.todos[0].seenAt = now
+        try await settle(model)
+        let read = model.current()
+        #expect(read.entries(open: nil) == [.finished])
+        #expect(read.entries(open: nil, reading: true) == [.finished])
+        #expect(read.finished.first?.fresh == false)
+        #expect(read.count(.finished) == 1)
+        #expect(read.count(.running) == 0)
+        source.todos = []
+        try await settle(model)
+        #expect(model.current().entries(open: nil).isEmpty)
+        #expect(model.current().entries(open: .finished) == [.finished])
+    }
+
+    @Test func phoneFinishedShowsOnlyThisConversationsHistoryNewestFirst() {
+        let source = Source()
+        var old = todo("old", at: 3000, done: true)
+        old.doneAt = now - 48 * 3600
+        var directed = todo("directed", at: 2000, origin: "", done: true)
+        directed.directionID = "main"
+        directed.doneAt = now - 24 * 3600
+        source.todos = [
+            old, directed, todo("recent", at: 10, done: true), todo("run", at: 1),
+            todo("other", at: 2, origin: "other", done: true), todo("personal", at: 3, origin: "", done: true),
+        ]
+        var snapshot = inputs("main", source)
+        snapshot.finishedScope = .conversation
+        let bar = AssistantActionBar.work(snapshot)
+        #expect(bar.entries(open: nil) == [.running, .finished])
+        #expect(bar.entries(open: .running) == [.running, .finished])
+        #expect(!bar.offersFinishedLink(for: .running))
+        #expect(bar.finished.map(\.id) == ["task:recent", "task:directed", "task:old"])
+        #expect(bar.finished.map(\.fresh) == [true, false, false])
+        #expect(bar.count(.finished) == 3)
+        #expect(bar.count(.running) == 1)
+        snapshot.conversation = "other"
+        snapshot.isMain = false
+        #expect(AssistantActionBar.work(snapshot).finished.map(\.id) == ["task:other"])
+        // The server can also match an indirect child whose summary carries no origin.
+        snapshot.membership = .init(ids: ["old"], authoritative: true)
+        #expect(AssistantActionBar.work(snapshot).finished.map(\.id) == ["task:old"])
+    }
+
     @Test func theSameDataPushedAHundredTimesIsNotWorkedOutAgain() async throws {
         let source = Source()
         source.todos = (0..<20).map { todo("t\($0)", at: Double($0)) }

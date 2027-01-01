@@ -37,7 +37,7 @@ func writeH2Fixture(t *testing.T) string {
 			}
 		}
 	}
-	mkChat("h2-open-dm", "openwechat", "2025-06-15T10:00:00Z", map[string]string{
+	mkChat("h2-open-dm", "whatsapp", "2025-06-15T10:00:00Z", map[string]string{
 		"2025-06-14": "- 09:00 SynthPol: Older imported message\n",
 		"2025-06-15": "- 09:00 SynthPol: Newer imported message\n- 09:01 Rho: Reply\n",
 	})
@@ -85,7 +85,7 @@ func h2EventRaw(t *testing.T, v any) json.RawMessage {
 }
 
 func TestHistoryKBChangedDirtyWiringAndDiscoverLoop(t *testing.T) {
-	a, st := newH2TestApp(t, true, []string{"openwechat"})
+	a, st := newH2TestApp(t, true, []string{"whatsapp"})
 	ctx := t.Context()
 
 	// A completed daily Done record covers h2-open-dm's older day (Unit.Ref prefix form).
@@ -150,7 +150,7 @@ func TestHistoryKBChangedDirtyWiringAndDiscoverLoop(t *testing.T) {
 		t.Fatalf("queue pending = %d, want 1", len(pending))
 	}
 	item := pending[0]
-	if item.Chat != "h2-open-dm" || item.Day != "2025-06-15" || item.Era != history.EraHistory || item.Source != "openwechat" {
+	if item.Chat != "h2-open-dm" || item.Day != "2025-06-15" || item.Era != history.EraHistory || item.Source != "whatsapp" {
 		t.Fatalf("unexpected queue item: %+v", item)
 	}
 
@@ -185,7 +185,7 @@ func TestHistoryKBChangedDirtyWiringAndDiscoverLoop(t *testing.T) {
 
 func TestHistoryDirtyGatesAndDisabledZeroWrite(t *testing.T) {
 	// Enabled app with a restricted source list: exercise the event-shape and source gates.
-	a, st := newH2TestApp(t, true, []string{"openwechat"})
+	a, st := newH2TestApp(t, true, []string{"whatsapp"})
 	hs, err := history.Open(st.Dir)
 	if err != nil {
 		t.Fatal(err)

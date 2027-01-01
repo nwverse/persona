@@ -14,13 +14,14 @@ import org.gradle.api.tasks.testing.Test
  */
 fun Project.configureFilteredTestRuns() {
     // Opt-in intra-module test fork parallelism and worker heap/recycle tuning for high-CPU/memory CI runners (#50718,
-    // #51464); local builds keep their 16 GB-friendly defaults. Modules whose tests require serial execution or
-    // per-class isolation (e.g. :core:domain shadow JNI counters, :core:data Room per-test forks) declare explicit
-    // `maxParallelForks = 1` / `forkEvery = 1` overrides; those per-class `forkEvery = 1` tasks stay at 1 even when
-    // CI raises the Robolectric recycling threshold via `persona.testForkEvery`.
+    // #51464, #52100); local builds keep their 16 GB-friendly defaults. Modules whose tests require serial execution
+    // declare explicit `maxParallelForks = 1` overrides (e.g. :core:domain shadow JNI counters); tasks that only need
+    // per-class JVM isolation (`forkEvery = 1`, e.g. :core:data testDebugUnitTest) keep `forkEvery = 1` even when CI
+    // raises `persona.testForkEvery`, while still allowing separate isolated worker JVMs to run in parallel.
     val configuredForks = parsePositiveIntProperty("persona.testMaxParallelForks")
     val configuredForkEvery = parsePositiveLongProperty("persona.testForkEvery")
     val configuredMaxHeap = providers.gradleProperty("persona.testMaxHeapSize").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    val configuredTestCpus = parsePositiveIntProperty("persona.testJvmCpus")
     if (configuredMaxHeap != null) {
         require(Regex("""[1-9][0-9]*[mMgG]""").matches(configuredMaxHeap)) {
             "persona.testMaxHeapSize must look like 1536m or 2g (got '$configuredMaxHeap')"
@@ -31,7 +32,7 @@ fun Project.configureFilteredTestRuns() {
             maxParallelForks = configuredForks
         }
     }
-    if (configuredForkEvery != null || configuredMaxHeap != null) {
+    if (configuredForkEvery != null || configuredMaxHeap != null || configuredTestCpus != null) {
         // Apply after build scripts configure module defaults (such as forkEvery = 40 / maxHeapSize = "1536m") while
         // preserving strict per-class isolation (forkEvery == 1L).
         afterEvaluate {
@@ -41,6 +42,11 @@ fun Project.configureFilteredTestRuns() {
                 }
                 if (configuredMaxHeap != null && !maxHeapSize.isNullOrEmpty()) {
                     maxHeapSize = configuredMaxHeap
+                }
+                if (configuredTestCpus != null) {
+                    // Bound each forked test JVM's GC/JIT/ForkJoin thread pool on multi-pod shared heavy nodes so
+                    // concurrent Robolectric workers do not spawn 30-core GC pools per fork (#52100).
+                    jvmArgs("-XX:ActiveProcessorCount=$configuredTestCpus")
                 }
             }
         }

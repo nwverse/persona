@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
@@ -65,7 +67,7 @@ func unixCodexDesktopQueueCLI(home string) string {
 		return ""
 	}
 	// A PATH CLI cannot open the desktop app. Use it only with a live route for this home.
-	if cli := AgentExecutableOnDisk("codex"); cli != "" {
+	if cli := agentExecutableOnDisk("codex"); cli != "" {
 		if _, err := codexQueueHelp(ctx, cli, home); err == nil {
 			return cli
 		}
@@ -78,8 +80,8 @@ func codexDesktopQueueProfileLive(home, defaultHome, userHome string) bool {
 		return true
 	}
 	target := canonicalCodexHome(home, userHome)
-	for _, p := range ScanCodexProcesses() {
-		if p.desktop && canonicalCodexHome(firstNonEmpty(p.home, defaultHome), userHome) == target && codexQueueDesktopProcess(p.pid, "") {
+	for _, p := range scanProcesses() {
+		if p.Desktop && canonicalCodexHome(firstNonEmpty(p.Home, defaultHome), userHome) == target && codexQueueDesktopProcess(p.PID, "") {
 			return true
 		}
 	}
@@ -154,7 +156,7 @@ func codexQueueHelp(ctx context.Context, cli, home string) (help string, err err
 }
 
 func codexQueueCommand(ctx context.Context, cli, home string, args ...string) (*exec.Cmd, error) {
-	base := withoutEnv(DesktopSeedEnv(os.Environ()), []string{"CODEX_HOME"})
+	base := withoutEnv(seedEnv(os.Environ()), []string{"CODEX_HOME"})
 	program, env, err := codexstart.StartProgram(cli, true, append(base, "CODEX_HOME="+home))
 	if err != nil {
 		return nil, err
@@ -165,15 +167,15 @@ func codexQueueCommand(ctx context.Context, cli, home string, args ...string) (*
 		path := withDirsAfter(envValue(env, "PATH"), []string{bin})
 		cmd.Env = append(withoutEnv(env, []string{"PATH"}), "PATH="+path)
 	}
-	KillGroupOnCancel(cmd)
-	PrepareDesktopChild(cmd)
+	osproc.KillGroupOnCancel(cmd)
+	prepareChild(cmd)
 	return cmd, nil
 }
 
 // A bundled app-server launched by Persona is not a desktop owner. Verify the GUI process or its ancestry.
 func codexQueueDesktopProcess(pid int, app string) bool {
 	for pid > 1 && pid != os.Getpid() {
-		path, err := ProcessExecPath(pid)
+		path, err := osproc.ProcessExecPath(pid)
 		if err != nil {
 			return false
 		}
@@ -294,17 +296,17 @@ func (n *Driver) EnqueueCodexDesktop(ctx context.Context, cli string, src Source
 		ctx = sessionexec.WithSendTrace(ctx, id)
 	}
 	cli = codexQueueThreadCLI(ctx, cli, src)
-	s, err := StartCodexStdio(ctx, cli, src.home, os.TempDir())
+	s, err := openQueueSession(ctx, cli, src.home, os.TempDir())
 	if err != nil {
 		return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err, false)
 	}
-	defer s.close()
+	defer s.Close()
 
 	// list verifies queue support before opening a window. A retry during a restart may
 	// refer to a submission that Codex already persisted but has not yet consumed.
-	pending, err := SubmissionPending(ctx, s.call, src.thread, id)
+	pending, err := SubmissionPending(ctx, s.Call, src.thread, id)
 	if err != nil {
-		s.close()
+		s.Close()
 		if errors.Is(err, ErrQueuePaginationIncomplete) {
 			// Incomplete pagination cannot rule out an existing submission; never fall back to blind CLI enqueue.
 			return uncertain(err)
@@ -327,11 +329,11 @@ func (n *Driver) EnqueueCodexDesktop(ctx context.Context, cli string, src Source
 			ClientUserMessageID string `json:"clientUserMessageId"`
 		} `json:"queuedSubmission"`
 	}
-	if err := s.call(ctx, "thread/queue/add", params, &ack); err != nil {
-		var rejected *codexError
+	if err := s.Call(ctx, "thread/queue/add", params, &ack); err != nil {
+		var rejected *serverError
 		if errors.As(err, &rejected) {
-			if rejected.code == -32601 { // Method missing is a confirmed non-delivery, safe to fall back.
-				s.close()
+			if rejected.Code == -32601 { // Method missing is a confirmed non-delivery, safe to fall back.
+				s.Close()
 				return n.fallbackCodexDesktopQueue(ctx, cli, src, input, err, true)
 			}
 			return refusal("codex_read_only", err.Error(), nil)
@@ -343,7 +345,7 @@ func (n *Driver) EnqueueCodexDesktop(ctx context.Context, cli string, src Source
 	}
 	sessionexec.MarkQueued(ctx, false)
 	n.chats.Queued(src, id)
-	n.chats.Changed()
+	n.changes.Notify()
 	return nil
 }
 
@@ -397,7 +399,7 @@ func (n *Driver) enqueueCodexDesktopCLI(ctx context.Context, cli string, src Sou
 	}
 	sessionexec.MarkQueued(ctx, false)
 	n.chats.Queued(src, id)
-	n.chats.Changed()
+	n.changes.Notify()
 	return nil
 }
 

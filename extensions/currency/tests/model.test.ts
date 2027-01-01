@@ -84,6 +84,52 @@ test("state only permits validated conversion targets and local unit selections"
   assert.equal(transition(initialState, "unknown", { from: "BTC" }).converted, false);
 });
 
+test("mode and dimension switches reset incompatible negative amounts while preserving valid carried amounts", () => {
+  const negCelsius = transition(transition(initialState, "mode:units"), "convert", { amount: "-10", from: "C", to: "F" });
+  assert.deepEqual(negCelsius, { mode: "units", amount: "-10", from: "°C", to: "°F", dimension: "temperature", converted: true });
+
+  const toMass = transition(negCelsius, "dimension:mass");
+  assert.deepEqual(toMass, { mode: "units", amount: "1", from: "kg", to: "lb", dimension: "mass", converted: false });
+  assert.deepEqual(readState(encodeState(toMass)), toMass);
+
+  const toCurrency = transition(negCelsius, "mode:currency");
+  assert.deepEqual(toCurrency, { mode: "currency", amount: "1", from: "USD", to: "CNY", dimension: "length", converted: false });
+  assert.deepEqual(readState(encodeState(toCurrency)), toCurrency);
+
+  const tabCurrency = transition(negCelsius, "tab", { tab: "currency" });
+  assert.deepEqual(tabCurrency, toCurrency);
+  assert.deepEqual(readState(encodeState(tabCurrency)), tabCurrency);
+
+  const toUnits = transition(negCelsius, "mode:units");
+  assert.deepEqual(toUnits, { mode: "units", amount: "1", from: "km", to: "mi", dimension: "length", converted: false });
+  assert.deepEqual(readState(encodeState(toUnits)), toUnits);
+
+  const tabUnits = transition(negCelsius, "tab", { tab: "units" });
+  assert.deepEqual(tabUnits, toUnits);
+  assert.deepEqual(readState(encodeState(tabUnits)), tabUnits);
+
+  // Valid negative Celsius still fits the default temperature target (°C -> °F).
+  const toTempFromCelsius = transition(negCelsius, "dimension:temperature");
+  assert.deepEqual(toTempFromCelsius, { mode: "units", amount: "-10", from: "°C", to: "°F", dimension: "temperature", converted: false });
+  assert.deepEqual(readState(encodeState(toTempFromCelsius)), toTempFromCelsius);
+
+  // -400 °F is above absolute zero, but -400 °C is below absolute zero (-273.15 °C).
+  const coldFahrenheit = transition(transition(initialState, "mode:units"), "convert", { amount: "-400", from: "F", to: "C" });
+  assert.deepEqual(coldFahrenheit, { mode: "units", amount: "-400", from: "°F", to: "°C", dimension: "temperature", converted: true });
+  const toTempFromColdF = transition(coldFahrenheit, "dimension:temperature");
+  assert.deepEqual(toTempFromColdF, { mode: "units", amount: "1", from: "°C", to: "°F", dimension: "temperature", converted: false });
+  assert.deepEqual(readState(encodeState(toTempFromColdF)), toTempFromColdF);
+
+  // Non-negative amounts are preserved across mode and dimension switches.
+  const posCelsius = transition(transition(initialState, "mode:units"), "convert", { amount: "25", from: "C", to: "F" });
+  assert.deepEqual(transition(posCelsius, "dimension:mass"), { mode: "units", amount: "25", from: "kg", to: "lb", dimension: "mass", converted: false });
+  assert.deepEqual(transition(posCelsius, "mode:currency"), { mode: "currency", amount: "25", from: "USD", to: "CNY", dimension: "length", converted: false });
+  assert.deepEqual(transition(posCelsius, "mode:units"), { mode: "units", amount: "25", from: "km", to: "mi", dimension: "length", converted: false });
+
+  // Negative inputs remain rejected for non-temperature units.
+  assert.equal(transition(toMass, "convert", { amount: "-2", from: "kg", to: "lb" }), toMass);
+});
+
 test("zero fractional rates are rejected, terminating decimals round half-up, and display/clip/page handle edge cases", () => {
   // Zero exchange rates with fractional zeros must be rejected.
   for (const zero of ["0.0", "0.00", "00.000000"]) {

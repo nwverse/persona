@@ -179,13 +179,123 @@ const FROM_COLUMNS = `(([names, texts]) => {
   return out;
 })`;
 
+/** The field separator of catalogPacked(): a control character that never occurs in a catalog key or text. */
+export const PACK_SEP = "\u001e";
+/** The one-byte characters catalogPacked() substitutes for frequent key-name words; none is in a key name's alphabet.
+ *  Letters come first so the tokens share the key names' character context when compressed. */
+const PACK_ASCII = Array.from({ length: 94 }, (_, i) => String.fromCharCode(33 + i))
+  .filter((ch) => !/[a-z0-9_\-: `$\\]/.test(ch));
+export const PACK_TOKENS = [
+  ...PACK_ASCII.filter((ch) => /[A-Z]/.test(ch)),
+  ...PACK_ASCII.filter((ch) => !/[A-Z]/.test(ch)),
+].join("");
+
+/**
+ * A flat catalog packed for client-startup and client-early as one string: a space-separated dictionary of frequent
+ * words of the namespace and key names, then PACK_SEP, then one line per namespace (`ns:name name...`, its key names
+ * front-coded against the previous name in the namespace with a one-character prefix length at U+0030 + length)
+ * whose frequent words are replaced by single PACK_TOKENS characters, then PACK_SEP and each text in key order,
+ * separated by PACK_SEP. Smaller to send than catalogColumns() because the dictionary removes repeated words and the
+ * texts need no JSON quoting. undefined when the packed form cannot round-trip exactly: an empty catalog, an unsafe
+ * key or namespace character, a text holding PACK_SEP, a prefix longer than 74 characters, or columns that
+ * catalogColumns() itself would not preserve in order (the caller then uses columns or flat).
+ */
+export function catalogPacked(catalog: Catalog): string | undefined {
+  if (!Object.keys(catalog).length) return undefined;
+  if (!catalogColumns(catalog)) return undefined;
+  const lists = new Map<string, string[]>();
+  for (const key of Object.keys(catalog)) {
+    const dot = key.indexOf(".");
+    const ns = key.slice(0, dot);
+    const name = key.slice(dot + 1);
+    if (!/^[a-z0-9-]+$/.test(ns) || !/^[a-z0-9_-]+$/.test(name)) return undefined;
+    const list = lists.get(ns);
+    if (list) list.push(name);
+    else lists.set(ns, [name]);
+  }
+  const texts = Object.values(catalog);
+  if (texts.some((text) => text.includes(PACK_SEP))) return undefined;
+  const counts = new Map<string, number>();
+  for (const [ns, names] of lists) {
+    for (const word of [ns, ...names].flatMap((s) => s.split(/[_-]/))) {
+      if (word) counts.set(word, (counts.get(word) ?? 0) + 1);
+    }
+  }
+  const dictionary = [...counts]
+    .filter(([word, count]) => word.length > 1 && count > 1)
+    .sort((a, b) => b[1] * (b[0].length - 1) - a[1] * (a[0].length - 1) || b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .slice(0, PACK_TOKENS.length)
+    .map(([word]) => word);
+  const tokens = new Map(dictionary.map((word, i) => [word, PACK_TOKENS[i]]));
+  const ordered = [...dictionary].sort((a, b) => b.length - a.length);
+  const encode = (s: string): string => {
+    let out = "";
+    for (let i = 0; i < s.length;) {
+      const hit = ordered.find((word) => s.startsWith(word, i));
+      if (hit) {
+        out += tokens.get(hit);
+        i += hit.length;
+      } else {
+        out += s[i++];
+      }
+    }
+    return out;
+  };
+  const lines: string[] = [];
+  for (const [ns, names] of lists) {
+    let previous = "";
+    const encoded: string[] = [];
+    for (const name of names) {
+      let same = 0;
+      while (same < previous.length && same < name.length && previous[same] === name[same]) same++;
+      if (same > 74) return undefined;
+      previous = name;
+      encoded.push(String.fromCharCode(48 + same) + encode(name.slice(same)));
+    }
+    lines.push(`${encode(ns)}:${encoded.join(" ")}`);
+  }
+  return `${dictionary.join(" ")}${PACK_SEP}${lines.join("\n")}${PACK_SEP}${texts.join(PACK_SEP)}`;
+}
+
+/** The way back from catalogPacked() to the flat catalog, as source text: it is part of the module and runs in the page. */
+const FROM_PACKED = `((raw) => {
+  const parts = raw.split(${JSON.stringify(PACK_SEP)});
+  const dict = parts[0].split(" ");
+  const token = ${JSON.stringify(PACK_TOKENS)};
+  const expand = (s) => s.replace(/[^a-z0-9_-]/g, (c) => dict[token.indexOf(c)]);
+  const out = {};
+  let i = 2;
+  for (const line of parts[1].split("\\n")) {
+    const colon = line.indexOf(":");
+    const ns = expand(line.slice(0, colon));
+    let previous = "";
+    for (const raw of line.slice(colon + 1).split(" ")) {
+      const name = previous.slice(0, raw.charCodeAt(0) - 48) + expand(raw.slice(1));
+      out[ns + "." + name] = parts[i++];
+      previous = name;
+    }
+  }
+  return out;
+})`;
+
+/** `text` as a template literal body whose cooked value is exactly `text` (line terminators and template escapes). */
+function templateBody(text: string): string {
+  return text
+    .replace(/\\/g, "\\\\")
+    .replace(/`/g, "\\`")
+    .replace(/\$\{/g, "\\${")
+    .replace(/\r/g, "\\r")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 // The import form imports every namespace JSON, so the dev server treats each as its own module and an edit to one
 // reloads only it. The inline form (the build and tests) reads and flattens them here into one module holding one
 // JSON.parse of a string: in the bundle that is about 26 KB smaller gzipped per language than ~300 object literals
 // (each key's namespace prefix repeated, and per-module wrapping), and engines parse JSON faster than the same object
 // as code; under Vitest every test file loads the catalogs, and ~300 JSON modules per language through the module
 // runner were most of the suite's setup time. client-startup and client-early, whose bytes have budgets
-// (src/startup-preload.ts), hold columns instead of the flat object: smaller to send, but slower to run. client-rest
+// (src/startup-preload.ts), hold a packed form instead of the flat object: smaller to send, but slower to run. client-rest
 // stays flat: it is ten times their size, and rebuilding it would lengthen one main-thread task.
 //
 // The file form (Vitest) holds the flat catalog's JSON in a file the module reads: every test file is a fresh worker that
@@ -201,8 +311,12 @@ export function catalogModule(metaPath: string, kind: Kind, inline: boolean | "f
   if (inline) {
     const catalog = readCatalog(dir, kind);
     const columns = kind === "client-startup" || kind === "client-early" ? catalogColumns(catalog) : undefined;
+    const packed = columns && catalogPacked(catalog);
     const json = `JSON.parse(${JSON.stringify(JSON.stringify(columns ?? catalog))})`;
-    return [`export default ${columns ? `${FROM_COLUMNS}(${json})` : json};`, fallbacks].join("\n");
+    const body = packed
+      ? `${FROM_PACKED}(\`${templateBody(packed)}\`)`
+      : columns ? `${FROM_COLUMNS}(${json})` : json;
+    return [`export default ${body};`, fallbacks].join("\n");
   }
   const path = (file: string) => JSON.stringify(file.replace(/\\/g, "/"));
   const namespaces = catalogFiles(metaPath, kind);

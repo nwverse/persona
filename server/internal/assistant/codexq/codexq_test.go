@@ -722,3 +722,16 @@ func TestAnswerLocalDismissOnOfflineOrGoneSessionSucceeds(t *testing.T) {
 		})
 	}
 }
+
+func TestStripCardFieldsClearsUntrustedOutboundReviewState(t *testing.T) {
+	got := StripCardFields(proto.Interaction{
+		Kind: proto.IxPermission, OutwardWrite: true,
+		OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete,
+	})
+	if got.OutboundReviewState != "" {
+		t.Fatalf("untrusted outbound review state survived: %+v", got)
+	}
+	if !got.OutwardWrite {
+		t.Fatal("permission outward flag changed")
+	}
+}

@@ -14,6 +14,7 @@ func init() {
 		"GET "+TaskWorkspacePath+"/capabilities",
 		"GET "+TaskWorkspacePath+"/directions",
 		"GET "+TaskWorkspacePath+"/directions/{id}",
+		"GET "+TaskWorkspacePath+"/directions/{id}/okr",
 		"POST "+TaskWorkspacePath+"/directions",
 		"PUT "+TaskWorkspacePath+"/directions/{id}/name",
 		"PUT "+TaskWorkspacePath+"/directions/{id}/notes",
@@ -40,6 +41,7 @@ func init() {
 		"GET "+TaskWorkspacePath+"/triage/window",
 		"POST "+TaskWorkspacePath+"/triage/corrections",
 		"GET "+TaskWorkspacePath+"/okr/directions/{id}",
+		"GET "+TaskWorkspacePath+"/okr/overview",
 	)
 }
 

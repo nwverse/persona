@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit/managerweb"
 )
@@ -46,7 +47,7 @@ func webManager(t *testing.T, h *Hub, srv *httptest.Server, opts extmgr.Options)
 
 func TestHealthReconnectWebDevice(t *testing.T) {
 	h, srv, _ := newBusHub(t)
-	h.cfg.Token = randomToken()
+	h.cfg.Token = httpauth.RandomToken()
 	h.cfg.Sharing = &SharingConfig{PublicOrigin: "https://share.example.test"}
 	_, device := relayDevice(t, srv, h.cfg.Token, "Browser", "web")
 	managerweb.CheckReconnect(t, h.cfg.Sharing.PublicOrigin, func(opts extmgr.Options) { webManager(t, h, srv, opts) }, func(method, path, body string) (int, map[string]any) {
@@ -82,7 +83,7 @@ func TestWebBundleOwnerAPIRequiresAuthenticDeviceNotReview(t *testing.T) {
 	}
 	mkDevice := func(enroll bool) string {
 		t.Helper()
-		token, id := randomToken(), randomToken()
+		token, id := httpauth.RandomToken(), httpauth.RandomToken()
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Role: roleFull, Name: "Fixture device", Kind: "ios"}, hashToken(token)); err != nil {
 			t.Fatal(err)
 		}

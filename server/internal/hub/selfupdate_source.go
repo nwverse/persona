@@ -98,7 +98,7 @@ type (
 
 func (a hubActivity) OnlineNodes() []string {
 	var out []string
-	for _, m := range a.h.machinesNow() {
+	for _, m := range a.h.reg().MachinesNow() {
 		m.mu.Lock()
 		if m.online {
 			out = append(out, m.cfg.ID)
@@ -113,6 +113,9 @@ func (a hubActivity) RefusalBusy(refusal error, shown []busyItem) []busyItem {
 	return a.h.idleRefusalBusy(refusal, shown)
 }
 func (a hubActivity) CheckIdle(reserve bool) error { return a.h.verifyIdleRoster(reserve) }
+func (a hubActivity) CheckRefreshIdle(reserve bool) error {
+	return updateprogram.VerifyRefreshIdle(a.h.idleFleet(), reserve)
+}
 func (a hubActivity) CheckAssistantIdle() error {
 	return a.h.assistantProc.Ask(func() error {
 		return a.h.verifyIdleOf(true, func(owner string) bool { return owner == busAssistant })

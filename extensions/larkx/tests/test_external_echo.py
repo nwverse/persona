@@ -1305,9 +1305,7 @@ class DeliveryRandomTest(unittest.TestCase):
                 seen["later"] += bool(want)
         check_and_forget()
         for name, count in seen.items():
-            self.assertGreater(count, 0, name)
-        for name in ("claims", "releases", "finishes", "reclaims"):
-            self.assertGreater(seen[name], 10, name)
+            self.assertGreater(count, 10, name)
         store.close()
 
 

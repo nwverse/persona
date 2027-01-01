@@ -502,8 +502,8 @@ const codexStaleWorking = 30 * time.Second
 func (n *Node) codexTurnOverIn(id string, now time.Time, pass *listRound) bool {
 	// Paginated history can contain only older completed turns while a continuation runs. The live owner's
 	// cached observation wins even when this node joined after turn/started and has not observed a turn ID.
-	if _, thread, err := n.codexOwner(id); err == nil &&
-		(thread.status == proto.StatusWorking || thread.status == proto.StatusBlocked) {
+	if _, thread, err := n.codexPool.Owner(id); err == nil &&
+		(thread.Status() == proto.StatusWorking || thread.Status() == proto.StatusBlocked) {
 		return false
 	}
 	p := n.transcriptPathIn(id, pass)

@@ -167,6 +167,31 @@ struct NavigationCountsTests {
         #expect(model.agentsWaiting == nil)
     }
 
+    /// U8-UNKNOWN-NOT-ZERO: an absent optional `inbox_unread` leaves the ready Agents and To-dos counts available,
+    /// while per-ID availability reports the optional ID unknown (never 0) and the app icon total stays hidden.
+    @Test func absentOptionalInboxUnreadKeepsReadyCountsAvailable() async throws {
+        let model = try await app([try paired("home")])
+        try await roster(["assistant"], group: "", model: model)
+        try push(Self.frame("assistant", agents: 2, todos: 5, persona: 1), group: "", model: model)
+        let scope: [String: CountsViewStore.Scope] = ["": .manager("assistant")]
+
+        #expect(model.tabCount(.agentsNeedsYou) == .authoritative(2))
+        #expect(model.tabCount(.personaCards) == .authoritative(1))
+        #expect(model.todoNavigationCount == 5)
+        #expect(model.badges == TabBadges(assistant: 1, agents: 2))
+        let availability = model.resolveNavigationCountsEach([.agentsNeedsYou, .inboxUnread], in: scope)
+        #expect(availability.available == [.agentsNeedsYou: 2])
+        #expect(availability.unavailable == [.inboxUnread])
+        #expect(model.resolveNavigationCounts([.agentsNeedsYou, .inboxUnread], in: scope) == .unavailable)
+        #expect(model.appIconCount { 8 } == 0)
+
+        // A later frame updates the cached per-ID answer too.
+        try push(Self.frame("assistant", agents: 3, todos: 6, persona: 2, rev: 2), group: "", model: model)
+        #expect(model.resolveNavigationCountsEach([.agentsNeedsYou, .inboxUnread], in: scope)
+            == CountsAvailability(available: [.agentsNeedsYou: 3], unavailable: [.inboxUnread]))
+        #expect(model.todoNavigationCount == 6)
+    }
+
     @Test func aMixedHubScopeDoesNotUseTheLegacyTotal() async throws {
         let model = try await app([try paired("home"), try paired("old", group: "old")])
         model.countsHello(HubHello(), group: "old")

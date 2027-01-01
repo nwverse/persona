@@ -10,7 +10,7 @@ const TIP_GAP = 8;
 
 export type SubtaskTooltipProps = {
   kind: "running" | "deferred";
-  badge: "starting" | "running" | "deferred";
+  badge: "starting" | "running" | "queued" | "deferred";
   status?: ConversationSubtaskStatus;
   tipId: string;
   tipRef: RefObject<HTMLDivElement | null>;
@@ -89,18 +89,24 @@ export default function SubtaskTooltip({ kind, badge, status, tipId, tipRef, anc
     ? [
       status.starting > 0 ? `${t("sidebar.subtask_starting")} ${status.starting}` : "",
       status.running > 0 ? `${t("sidebar.subtask_tip_running")} ${status.running}` : "",
+      status.queued > 0 ? `${t("lib-state-labels.queued")} ${status.queued}` : "",
     ].filter(Boolean).join(" · ")
     : "";
+  const tipPhaseRank = { starting: 0, running: 1, queued: 2 } as const;
   const runningRows = kind === "running" && status
     ? status.items
-      .filter((item) => item.phase === "running" || item.phase === "starting")
-      .sort((a, b) => (a.phase === b.phase ? a.key.localeCompare(b.key) : a.phase === "starting" ? -1 : 1))
+      .filter((item): item is typeof item & { phase: "starting" | "running" | "queued" } =>
+        item.phase === "running" || item.phase === "starting" || item.phase === "queued")
+      .sort((a, b) => (a.phase === b.phase ? a.key.localeCompare(b.key) : tipPhaseRank[a.phase] - tipPhaseRank[b.phase]))
       .slice(0, TIP_MAX_ROWS)
     : [];
   const deferredRows = kind === "deferred" && status ? status.deferredItems.slice(0, TIP_MAX_ROWS) : [];
-  const headerTitle = kind === "running" ? t("sidebar.subtask_tip_running_title") : t("sidebar.subtask_tip_deferred_title");
-  const hint = kind === "running" ? t("sidebar.subtask_tip_hint_running") : t("sidebar.subtask_tip_hint_deferred");
   const starting = kind === "running" && (badge === "starting" || status?.phase === "starting");
+  const queued = kind === "running" && (badge === "queued" || status?.phase === "queued");
+  const headerTitle = kind === "running"
+    ? (queued ? t("lib-state-labels.queued") : t("sidebar.subtask_tip_running_title"))
+    : t("sidebar.subtask_tip_deferred_title");
+  const hint = kind === "running" ? t("sidebar.subtask_tip_hint_running") : t("sidebar.subtask_tip_hint_deferred");
   const onTipBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
     const next = event.relatedTarget as Node | null;
     if (next && (tipRef.current?.contains(next) || anchorRef.current?.contains(next))) return;
@@ -124,7 +130,7 @@ export default function SubtaskTooltip({ kind, badge, status, tipId, tipRef, anc
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           {kind === "running"
-            ? <SubtaskRunMark starting={starting} tone="tooltip" />
+            ? <SubtaskRunMark starting={starting} queued={queued} tone="tooltip" />
             : <Icon name="clock" size={12} className="shrink-0 text-tooltip-muted" />}
           <span className="truncate text-sm font-semibold">{headerTitle}</span>
           <span className="shrink-0 rounded-full border border-tooltip-border px-1.5 text-submeta text-tooltip-muted tabular-nums">{t("sidebar.subtask_tip_total", { count: total })}</span>
@@ -139,9 +145,11 @@ export default function SubtaskTooltip({ kind, badge, status, tipId, tipRef, anc
             data-tooltip-row=""
             className="flex min-w-0 items-center gap-2 px-1.5 py-1 text-meta"
           >
-            <SubtaskRunMark starting={item.phase === "starting"} tone="tooltip" />
+            <SubtaskRunMark starting={item.phase === "starting"} queued={item.phase === "queued"} tone="tooltip" />
             <span className="min-w-0 flex-1 truncate">{item.title || t("lib-format.untitled_session")}</span>
-            <span className="shrink-0 text-submeta text-tooltip-muted tabular-nums">{t(item.phase === "starting" ? "sidebar.subtask_starting" : "sidebar.subtask_tip_running")}</span>
+            <span className="shrink-0 text-submeta text-tooltip-muted tabular-nums">
+              {t(item.phase === "starting" ? "sidebar.subtask_starting" : item.phase === "queued" ? "lib-state-labels.queued" : "sidebar.subtask_tip_running")}
+            </span>
           </li>
         ))}
         {deferredRows.map((item) => (

@@ -44,14 +44,37 @@ describe("what counts as a gap", () => {
 });
 
 describe("a write through a gap", () => {
+  it.each([200, 202, 500, 502, 503, 504])("keeps an unreadable %i message response without repeating the POST", async (status) => {
+    const res = new Response(null, { status, headers: { "X-Request-Id": "request-1" } });
+    vi.spyOn(res, "text").mockRejectedValue(new TypeError("connection lost"));
+    const fetcher = vi.fn().mockResolvedValueOnce(res).mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const clock = fakeClock();
+    const path = "/sessions/m/s/messages";
+    const error = await apiOp(path, { method: "POST", opId: OP, json: { text: "Review spacing" } }, clock).catch(e => e);
+    expect.soft(fetcher).toHaveBeenCalledTimes(1);
+    expect.soft(clock.waits).toEqual([]);
+    assert.instanceOf(error, ApiError);
+    expect(error).toMatchObject({
+      status, requestId: "request-1", requestPath: path, bodyReadFailed: true, isJson: false,
+      body: { delivered: "unknown", operation_id: OP },
+    });
+    expect(error.code).toBeUndefined();
+    expect(isTransient(error)).toBe(false);
+  });
+
   it.each([
     [502, { retryable: false }],
     [503, { error: "Unavailable", retryable: false }],
     [504, { retryable: false }],
     [503, { stop_reason: "refusal" }],
     [503, { stop_reason: " REFUSAL " }],
+    [502, { stop_reason: "refusal" }],
+    [504, { stop_reason: "refusal" }],
     [503, { stop_details: { type: "refusal" } }],
     [503, { stop_details: { type: " REFUSAL " } }],
+    [502, { stop_details: { type: "refusal" } }],
+    [504, { stop_details: { type: "refusal" } }],
     [503, { error: { message: "safety classifier refused" } }],
     [503, { error: { message: "Safety classifier refused the request." } }],
     [503, { error: { message: "the model's safety classifier refused the request" } }],
@@ -61,6 +84,23 @@ describe("a write through a gap", () => {
     [503, { error: { code: "account_disabled" } }],
     [503, { error: { code: "account_suspended" } }],
     [503, { error: { reason: "billing_account_suspended" } }],
+    [502, { error: { type: "account_suspended" } }],
+    [504, { error: { type: "account_suspended" } }],
+    [502, { error: { stop_reason: "refusal" } }],
+    [503, { error: { stop_reason: "refusal" } }],
+    [504, { error: { stop_reason: "refusal" } }],
+    [503, { error: { stop_reason: " REFUSAL " } }],
+    [503, { error: { stop_details: { type: "refusal" } } }],
+    [502, { error: { code: "safeguards_refusal" } }],
+    [503, { error: { code: "safeguards_refusal" } }],
+    [504, { error: { code: "safeguards_refusal" } }],
+    [503, { error: { retryable: false } }],
+    [502, { response: { error: { retryable: false } } }],
+    [503, { response: { error: { retryable: false } } }],
+    [504, { response: { error: { retryable: false } } }],
+    [503, { response: { error: { stop_reason: "refusal" } } }],
+    [503, { response: { error: { code: "safeguards_refusal" } } }],
+    [503, { response: { error: { type: "account_suspended" } } }],
     [503, { delivered: "unknown" }],
   ] as const)("returns the first %i for %j without repeating the message POST", async (status, body) => {
     const fetcher = vi.fn().mockResolvedValueOnce(response(body, status)).mockResolvedValue(response({ ok: true }));
@@ -75,11 +115,12 @@ describe("a write through a gap", () => {
     expect(result.body).toEqual(body);
   });
 
-  it.each([
-    { error: "Unavailable" },
-    { error: { message: "Unavailable; previous request: safety classifier refused" }, trace: { stop_reason: "refusal" } },
-  ])("retries a 503 outage with the same message op id for %j", async (body) => {
-    const fetcher = vi.fn().mockResolvedValueOnce(response(body, 503)).mockResolvedValue(response({ ok: true }));
+  it.each([502, 503, 504].flatMap((status) => [
+    [status, { error: "Unavailable" }],
+    [status, { error: { message: "Unavailable; previous request: safety classifier refused" }, trace: { stop_reason: "refusal" } }],
+    [status, { error: { message: "Unavailable", trace: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false } }, request: { error: { retryable: false } } }],
+  ] as const))("retries a %i outage with the same message op id for %j", async (status, body) => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response(body, status)).mockResolvedValue(response({ ok: true }));
     vi.stubGlobal("fetch", fetcher);
     const clock = fakeClock();
     await expect(apiOp("/sessions/m/s/messages", { method: "POST", opId: OP, json: { text: "fixture" } }, clock)).resolves.toEqual({ ok: true });

@@ -295,7 +295,7 @@ func (h larkHost) AskSensitive(ctx context.Context, ix proto.Interaction) bool {
 }
 
 func (h larkHost) AskDirect(ctx context.Context, ix proto.Interaction) bool {
-	return h.s.nonMainAssistantPermission(ctx, ix)
+	return mirrorsFor(h.s).NonMain(ctx, ix)
 }
 func (h larkHost) AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool {
 	return channelpace.PersonaStarted(ctx, handlerHost{h.s}, ix.MachineID, ix.SessionID)

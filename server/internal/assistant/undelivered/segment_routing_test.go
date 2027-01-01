@@ -2,6 +2,7 @@ package undelivered
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -20,10 +21,14 @@ import (
 
 type segmentResolverHost struct {
 	*fakeHost
-	conv *db.LogicalConversation
+	conv    *db.LogicalConversation
+	resolve func(machine, session string) (*db.LogicalConversation, error)
 }
 
-func (h *segmentResolverHost) LogicalInputConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+func (h *segmentResolverHost) LogicalInputConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	if h.resolve != nil {
+		return h.resolve(machine, session)
+	}
 	return h.conv, nil
 }
 
@@ -170,12 +175,12 @@ func undeliveredOf(t *testing.T, c *Component, sid string) []KeptMessage {
 	return views[sid]
 }
 
-func TestDeliveryTargetFollowsTheActiveSegment(t *testing.T) {
+func TestDeliveryTargetUsesTheLogicalRoot(t *testing.T) {
 	host := &segmentResolverHost{fakeHost: &fakeHost{}, conv: segmentConversation()}
 	c := New(host, nil)
 	machine, session := c.deliveryTarget(t.Context(), KeptMessage{Machine: "mobile", Session: "mobile-chat"})
-	if machine != "linux" || session != "linux-chat" {
-		t.Fatalf("delivery target = %s/%s, want linux/linux-chat", machine, session)
+	if machine != "server" || session != "side-chat" {
+		t.Fatalf("delivery target = %s/%s, want server/side-chat", machine, session)
 	}
 }
 
@@ -185,5 +190,113 @@ func TestDeliveryTargetWithoutLogicalConversationKeepsOwner(t *testing.T) {
 	machine, session := c.deliveryTarget(t.Context(), KeptMessage{Machine: "mobile", Session: "mobile-chat"})
 	if machine != "mobile" || session != "mobile-chat" {
 		t.Fatalf("delivery target = %s/%s, want the unchanged owner", machine, session)
+	}
+}
+
+func TestDeliverKeptUsesRootForLogicalSendRelayAndTranscript(t *testing.T) {
+	c, h := newSegmentBook(t, segmentConversation())
+	type nodeCall struct{ target, method, session string }
+	var calls []nodeCall
+	h.HandleCalls(func(_ context.Context, target, method string, params any) (any, error) {
+		p, _ := params.(map[string]any)
+		session, _ := p["session_id"].(string)
+		calls = append(calls, nodeCall{target, method, session})
+		if method == assistantwire.DeviceSessionItems {
+			return map[string]any{"items": []proto.Item{}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	var prepared [][2]string
+	h.messageParams = func(_ context.Context, p assistantwire.SendParams, _ bool) (map[string]any, error) {
+		prepared = append(prepared, [2]string{p.MachineID, p.SessionID})
+		return p.Params, nil
+	}
+	var relays [][2]string
+	h.withOwnerRelayLater = func(_ context.Context, machine, sid, _ string, _ map[string]any, _ bool) (func(bool), error) {
+		relays = append(relays, [2]string{machine, sid})
+		return func(bool) {}, nil
+	}
+	k := KeptMessage{
+		Machine: "mobile", Session: "mobile-chat", ID: "retry-root", Human: true, Lang: "en",
+		TriedAt: time.Now().Add(-time.Minute), // first inspect the transcript for the earlier try
+		Params:  map[string]any{"text": "hello", "client_msg_id": "retry-root"},
+	}
+	doubt, _, err := c.deliverKept(t.Context(), k)
+	if err != nil || doubt {
+		t.Fatalf("deliverKept = doubt %v, err %v", doubt, err)
+	}
+	if len(prepared) != 1 || prepared[0] != [2]string{"server", "side-chat"} {
+		t.Fatalf("MessageParams targets = %v, want the logical root", prepared)
+	}
+	if len(relays) != 1 || relays[0] != [2]string{"server", "side-chat"} {
+		t.Fatalf("relay targets = %v, want the logical root", relays)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("node calls = %+v, want transcript lookup then send", calls)
+	}
+	for _, call := range calls {
+		if call.target != "server" || call.session != "side-chat" {
+			t.Fatalf("%s went to %s/%s, want server/side-chat", call.method, call.target, call.session)
+		}
+	}
+	if calls[0].method != assistantwire.DeviceSessionItems || calls[1].method != assistantwire.DeviceSessionSend {
+		t.Fatalf("node call order = %+v", calls)
+	}
+}
+
+func TestActionConversationKeyDoesNotTrustADirectHitOutsideTheRoot(t *testing.T) {
+	c, h := newSegmentBook(t, segmentConversation())
+	keepSegmentMessage(t, c, "other", "side-chat", "direct-other", "other root", proto.UndeliveredFailed)
+	h.resolve = func(machine, _ string) (*db.LogicalConversation, error) {
+		if machine == "" {
+			return segmentConversation(), nil
+		}
+		return nil, nil // the direct row's stored pair is unrelated to the requested root
+	}
+	if got := c.actionConversationKey(t.Context(), "side-chat", "direct-other"); got != "" {
+		t.Fatalf("direct hit from another ownership pair returned book %q", got)
+	}
+	h.resolve = func(string, string) (*db.LogicalConversation, error) {
+		return nil, errors.New("ambiguous root")
+	}
+	if got := c.actionConversationKey(t.Context(), "side-chat", "direct-other"); got != "" {
+		t.Fatalf("ambiguous public id returned book %q", got)
+	}
+}
+
+func TestDeliverKeptAbortsBeforeNodeIOOnResolutionError(t *testing.T) {
+	c, h := newSegmentBook(t, segmentConversation())
+	h.resolve = func(string, string) (*db.LogicalConversation, error) {
+		return nil, errors.New("index unavailable")
+	}
+	prepared := false
+	h.messageParams = func(context.Context, assistantwire.SendParams, bool) (map[string]any, error) {
+		prepared = true
+		return nil, nil
+	}
+	_, _, err := c.deliverKept(t.Context(), KeptMessage{
+		Machine: "mobile", Session: "mobile-chat", ID: "unresolved",
+		Params: map[string]any{"text": "hello"},
+	})
+	if err == nil || prepared {
+		t.Fatalf("deliverKept err=%v prepared=%v; want an ownership error before preparation", err, prepared)
+	}
+}
+
+func TestUndeliveredLookReadsThePublicRootTranscript(t *testing.T) {
+	c, h := newSegmentBook(t, segmentConversation())
+	var target, session string
+	h.HandleCalls(func(_ context.Context, machine, method string, params any) (any, error) {
+		if method == assistantwire.DeviceSessionItems {
+			target = machine
+			p, _ := params.(map[string]any)
+			session, _ = p["session_id"].(string)
+		}
+		return map[string]any{"items": []proto.Item{}}, nil
+	})
+	k := KeptMessage{Machine: "mobile", Session: "mobile-chat", ID: "look-root", TriedAt: time.Now().Add(-time.Minute)}
+	c.undeliveredLook(t.Context(), "mobile-chat", k)
+	if target != "server" || session != "side-chat" {
+		t.Fatalf("transcript read = %s/%s, want server/side-chat", target, session)
 	}
 }

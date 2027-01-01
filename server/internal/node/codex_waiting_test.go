@@ -6,6 +6,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,9 +244,9 @@ func codexWaitNode(t *testing.T) (n *Node, f *fakeHerdr, home, cwd string) {
 	t.Helper()
 	n, f, home = herdrNode(t)
 	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
-	n.codices.checked, n.codices.scan = nil, func() []codexProcess { return nil }
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	return n, f, home, mkdir(t, filepath.Join(home, "proj"))
 }
@@ -275,12 +277,12 @@ func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
 	pathA := writeWaitRollout(t, home, cwd, threadA, time.Now().Add(-5*time.Second), "make the tests pass")
 	pathB := writeWaitRollout(t, home, cwd, threadB, time.Now().Add(-4*time.Second), "write the docs")
 	tui, daemon := holdOpenPID(t, pathB), holdOpenPID(t, pathA)
-	n.codices.scan = func() []codexProcess {
-		return []codexProcess{
-			{pid: tui, home: filepath.Join(home, ".codex"), pane: "w1:p3"},
-			{pid: daemon, home: filepath.Join(home, ".codex"), pane: "w1:p2", endpoint: "unix://"},
+	setProcesses(n, func() []codexdiscovery.Process {
+		return []codexdiscovery.Process{
+			{PID: tui, Home: filepath.Join(home, ".codex"), Pane: "w1:p3"},
+			{PID: daemon, Home: filepath.Join(home, ".codex"), Pane: "w1:p2", Endpoint: "unix://"},
 		}
-	}
+	})
 	// Nothing on p2's screen yet: B goes to p3 (its process), A to nobody.
 	f.setScreen("w1:p2", cxReady)
 	f.setScreen("w1:p3", cxReady)
@@ -315,19 +317,19 @@ func TestCodexWaitingRowsInOneDirectory(t *testing.T) {
 func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 	for _, tt := range []struct {
 		name string
-		proc codexProcess
+		proc codexdiscovery.Process
 		pane string
 	}{
-		{"herdr without hosts", codexProcess{pane: "w1:p2"}, "w1:p2"},
-		{"herdr-core", codexProcess{herdrCore: "hc-7"}, host.PaneRef{Kind: host.HerdrCore, ID: "hc-7"}.String()},
-		{"tern", codexProcess{ternPane: "42"}, host.PaneRef{Kind: host.Tern, ID: "42"}.String()},
-		{"orca", codexProcess{orcaPane: "orca-7"}, host.PaneRef{Kind: host.Orca, ID: "orca-7"}.String()},
+		{"herdr without hosts", codexdiscovery.Process{Pane: "w1:p2"}, "w1:p2"},
+		{"herdr-core", codexdiscovery.Process{HerdrCore: "hc-7"}, host.PaneRef{Kind: host.HerdrCore, ID: "hc-7"}.String()},
+		{"tern", codexdiscovery.Process{TernPane: "42"}, host.PaneRef{Kind: host.Tern, ID: "42"}.String()},
+		{"orca", codexdiscovery.Process{OrcaPane: "orca-7"}, host.PaneRef{Kind: host.Orca, ID: "orca-7"}.String()},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n, home := testNode(t)
-			n.codices = newCodexRegistry()
+			resetCodexPool(n)
 			codexHome := filepath.Join(home, ".codex")
-			n.configureCodex(proto.CodexConfig{Homes: []string{codexHome}})
+			n.codexPool.Configure(proto.CodexConfig{Homes: []string{codexHome}})
 			cwd := mkdir(t, filepath.Join(home, "proj"))
 			const thread = "01a19a00-0000-7000-8000-00000000000a"
 			began := time.Now().Add(-time.Minute)
@@ -336,12 +338,12 @@ func TestCodexWaitingRowHerdrCoreAndOtherEngines(t *testing.T) {
 			mustNoErr(t, err)
 			codexHome = canonicalCodexHome(codexHome, home)
 			proc := tt.proc
-			proc.pid, proc.home = holdOpenPID(t, path), codexHome
-			n.codices.checked = nil
-			n.codices.scan = func() []codexProcess { return []codexProcess{proc} }
+			proc.PID, proc.Home = holdOpenPID(t, path), codexHome
+
+			setProcesses(n, func() []codexdiscovery.Process { return []codexdiscovery.Process{proc} })
 
 			held := n.codexHeldThreads()
-			id := n.codexPublicID(codexHome, thread)
+			id := n.codexPool.PublicID(codexHome, thread)
 			if !held.ok {
 				t.Fatal("could not read the rollout holder")
 			}
@@ -419,11 +421,11 @@ func TestCodexWaitingRowAfterARestart(t *testing.T) {
 func TestCodexWaitingRowGoesWithCodex(t *testing.T) {
 	n, f, _, cwd := codexWaitNode(t)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
-	token, err := n.issueReadonlyReports()
+	token, err := n.reports().Issue()
 	mustNoErr(t, err)
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now(), token)
 	w := n.codexWaitOf("w1:p2")
-	if g, ok := n.readonlyReports.Make().Grant(token); !ok || g.Pane() != w.Pane() || g.Session() != w.ID() || g.Ready() == nil {
+	if g, ok := n.reportGrants.Make().Grant(token); !ok || g.Pane() != w.Pane() || g.Session() != w.ID() || g.Ready() == nil {
 		t.Fatalf("the row did not take its start's grant: %+v", g)
 	}
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
@@ -436,7 +438,7 @@ func TestCodexWaitingRowGoesWithCodex(t *testing.T) {
 	if n.panes.View().WaitByID(w.ID()) != nil || len(n.codexLooks) != 0 {
 		t.Fatalf("the row, or what the looks for it came to, stayed: %v", n.codexLooks)
 	}
-	if bound := boundTo(n, "w1:p2"); bound != "" || n.readonlyReports.Make().Has(token) {
+	if bound := boundTo(n, "w1:p2"); bound != "" || n.reportGrants.Make().Has(token) {
 		t.Errorf("pane still bound to %q, or its grant stayed", bound)
 	}
 }
@@ -454,8 +456,8 @@ func TestCodexWaitingRowGoesWithItsLostPane(t *testing.T) {
 		t.Fatal("renamed a row whose pane is gone")
 	}
 	st, _ := recordtest.Get(n.state, w.ID())
-	if n.panes.View().WaitByID(w.ID()) != nil || boundTo(n, "w1:p2") != "" || n.readonlyReports.Make().Has(token) || st.Pane != "" {
-		t.Errorf("row waits %v, pane bound to %q, granted %v, saved as %q", n.panes.View().WaitByID(w.ID()) != nil, boundTo(n, "w1:p2"), n.readonlyReports.Make().Has(token), st.Pane)
+	if n.panes.View().WaitByID(w.ID()) != nil || boundTo(n, "w1:p2") != "" || n.reportGrants.Make().Has(token) || st.Pane != "" {
+		t.Errorf("row waits %v, pane bound to %q, granted %v, saved as %q", n.panes.View().WaitByID(w.ID()) != nil, boundTo(n, "w1:p2"), n.reportGrants.Make().Has(token), st.Pane)
 	}
 	// The host lists a Codex there again.
 	if rows := rowsIn(t, n, "w1:p2"); len(rows) != 1 || !isCodexWaitID(rows[0].SessionID) || rows[0].SessionID == w.ID() {
@@ -499,7 +501,7 @@ func TestCodexWaitingRowTakesTheThreadItsTitleNames(t *testing.T) {
 func TestCodexWaitingRowStopsScanningForAThreadNotItsOwn(t *testing.T) {
 	n, f, home, cwd := codexWaitNode(t)
 	scans := 0
-	n.codices.scan = func() []codexProcess { scans++; return nil }
+	setProcesses(n, func() []codexdiscovery.Process { scans++; return nil })
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 	f.setScreen("w1:p2", cxReady)
 	n.openCodexWait(context.Background(), "w1:p2", cwd, "codex", "", modelExecution{}, time.Now().Add(-time.Minute), "")
@@ -593,7 +595,7 @@ func TestCodexWaitPromotionToARevokedGuest(t *testing.T) {
 	recordtest.OnSave(n.state, func(id string, v recordtest.Row) { saved[id] = v })
 	tok := bindReadonlyReport(t, n, "w1:p2", w.ID())
 	attached := n.attachCodexWait(t.Context(), w, startThread, "revoked target")
-	g, _ := n.readonlyReports.Make().Grant(tok)
+	g, _ := n.reportGrants.Make().Grant(tok)
 	if row, wrote := saved[w.ID()]; !attached || boundTo(n, "w1:p2") != startThread || g.Session() != startThread || len(saved) != 1 || !wrote || row.Pane != "" {
 		t.Errorf("attached %v, pane bound to %q, grant for %q, wrote %+v", attached, boundTo(n, "w1:p2"), g.Session(), saved)
 	}
@@ -621,7 +623,7 @@ func TestCodexWaitPromotionPreservesExistingTargetAndGrant(t *testing.T) {
 	if got.SegmentRetired != target.SegmentRetired || got.RetiredAtEpoch != 7 || got.MinSegmentEpoch != 5 || got.SegmentOperation != "op" || !slices.Equal(got.SegmentInputs, target.SegmentInputs) || !reflect.DeepEqual(got.Compaction, target.Compaction) || !reflect.DeepEqual(got.IdleCompaction, target.IdleCompaction) || len(got.AutomaticCompacts) != 1 || got.DiscussionLedger != "ledger" || !reflect.DeepEqual(got.CodexGoalPause, target.CodexGoalPause) || !reflect.DeepEqual(got.AgyIdleUncompactable, target.AgyIdleUncompactable) || !reflect.DeepEqual(got.AgyIdleCompacted, target.AgyIdleCompacted) || got.CreationID != "creation" || got.Incarnation != "inc" || got.TodoCreationID != "todo" || got.StopCause != proto.StopUser || got.StopCauseAt != 11 || !got.RemoteAgent || !slices.Equal(got.Guest, target.Guest) || got.GuestKind != "meeting" || got.GuestWebRead == nil || got.GuestRoomID != "room" || got.RevokedGuestRoomID != "revoked" || !got.ExternalResume || got.LaunchTranscript != "transcript" || got.StartOpID != "start" || !got.IsSubagent || got.ParentSessionID != "parent" || got.ParentMachineID != "machine" || got.SubagentOrigin != "origin" || got.Pane != "w1:p2" {
 		t.Fatalf("promotion lost target state: %+v", got)
 	}
-	g, gok := n.readonlyReports.Make().Grant(tok)
+	g, gok := n.reportGrants.Make().Grant(tok)
 	pt, pok := saved[startThread]
 	pw, wok := saved[w.ID()]
 	if !gok || g.Session() != startThread || g.Pane() != "w1:p2" || !pok || !wok || pw.Pane != "" || pt.CreationID != "creation" || pt.TodoCreationID != "todo" || pt.StopCauseAt != 11 || pt.GuestKind != "meeting" || !pt.SegmentRetired || !pt.RemoteAgent || !reflect.DeepEqual(pt.Compaction, target.Compaction) || !slices.Equal(pt.Guest, target.Guest) {
@@ -688,7 +690,7 @@ func TestALookOfAnEndedConnectionEndsNoGrant(t *testing.T) {
 			life, end := context.WithCancel(t.Context())
 			old.serveCtx = life
 			next := &Node{state: newRecords(), bin: old.bin}
-			next.readonlyReports.Set(old.readonlyReports.Make())
+			next.reportGrants.Set(old.reportGrants.Make())
 			end()
 			session := cmp.Or(tc.next, w.ID())
 			token := bindReadonlyReport(t, next, w.Pane(), session)
@@ -699,7 +701,7 @@ func TestALookOfAnEndedConnectionEndsNoGrant(t *testing.T) {
 			if old.panes.View().WaitByID(w.ID()) == w {
 				t.Fatal("the row still waits: the look did nothing")
 			}
-			if g, ok := next.readonlyReports.Get().Grant(token); !ok || g.Session() != session {
+			if g, ok := next.reportGrants.Get().Grant(token); !ok || g.Session() != session {
 				t.Fatalf("the next connection's grant is there %v, for %q, want %q", ok, g.Session(), session)
 			}
 		})
@@ -713,7 +715,7 @@ func TestWaitPromotionWriteOrder(t *testing.T) {
 		t.Helper()
 		s := newRecords()
 		var book panes.PaneBook
-		grants := new(Node).paneGrants()
+		grants := readonlyreport.NewPaneGrants(new(readonlyreport.Holder))
 		w := panes.NewWait(waitID, pane, "", time.Time{}, manual, "")
 		book.AddWait(grants, w, "")
 		if replaceWith != nil {

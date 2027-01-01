@@ -34,8 +34,8 @@ type webPublishPageRoutines struct {
 }
 
 func (h webPublishViewsHost) AssistantID() string { return h.assistantID }
-func (h webPublishViewsHost) DashboardsSetting(context.Context) bool {
-	return false
+func (h webPublishViewsHost) ViewSettings(context.Context) SettingsView {
+	return SettingsView{}
 }
 func (h webPublishViewsHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
 	return nil, h.guest, h.guestErr

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Copy Diagnostics (#3783): the chat's trace says where a reply went in structure only, and never carries a word of it.
 @MainActor

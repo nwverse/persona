@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +32,7 @@ func (n *Node) orcaAgentWorktreeAdd(ctx context.Context, o *orcaHost, repo local
 		return res, false, nil
 	}
 	if err != nil {
-		return res, true, refusal("worktree_failed", localws.GitFailure(err), nil)
+		return res, true, sessionexec.Refusal("worktree_failed", localws.GitFailure(err), nil)
 	}
 	base := n.localWorkspace().CheckoutsDir(o, repo.Name())
 	candidates := []string{branch}
@@ -51,11 +53,11 @@ func (n *Node) orcaAgentWorktreeAdd(ctx context.Context, o *orcaHost, repo local
 		}
 		created, err := o.CreateWorktreeUnder(ctx, src.WorktreeID, b, dest, src.WorktreeID)
 		if err != nil {
-			return res, true, refusal("worktree_failed", localws.GitFailure(err), nil)
+			return res, true, sessionexec.Refusal("worktree_failed", localws.GitFailure(err), nil)
 		}
 		n.localWorkspace().PortableWorktreeLinks(created.Path)
 		n.localWorkspace().WorktreeLocalFiles(ctx, repo.Root(), created.Path)
-		n.markWorktreeShell(withAgentWorktree(ctx, true), o, created)
+		n.reclaimer().MarkWorktreeShell(reclaim.WithAgentWorktree(ctx, true), o, created)
 		_ = n.refreshHosts(ctx, o) // the new worktree is a workspace the start finds
 		return proto.WorktreeAdded{Path: created.Path, Branch: created.Branch, Root: repo.Root(), WorkspaceID: proto.PaneWorkspaceID(created.SpaceID)}, true, nil
 	}

@@ -5,15 +5,15 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
@@ -153,9 +153,6 @@ func maybeDelivered(err error) bool { return MaybeDelivered(err) }
 
 func deliveredOf(e *rpc.Error) string { return DeliveredOf(e) }
 
-// errSeamNotWired is returned by node-bound seams before the node bridge installs them.
-var errSeamNotWired = errors.New("codexdesktop: node seam not wired")
-
 // ---- pure leaf ports ----
 
 func rolloutUUID(id string) bool { return codexrewrite.IsUUID(id) }
@@ -183,46 +180,31 @@ func codexWriterLockHeldOS(src Source) bool {
 	return codextakeover.WriterLockHeld(src.home, src.thread)
 }
 
-// ---- node-bound seams (installed by the node bridge) ----
-
-// CodexStdio is the engine view of a bundled Codex CLI stdio connection.
-type CodexStdio struct {
-	callFn  func(ctx context.Context, method string, params any, out any) error
-	closeFn func()
-}
-
-// NewCodexStdio builds the stdio handle from the node bridge's call/close functions.
-func NewCodexStdio(callFn func(ctx context.Context, method string, params any, out any) error, closeFn func()) *CodexStdio {
-	return &CodexStdio{callFn: callFn, closeFn: closeFn}
-}
-
-func (s *CodexStdio) call(ctx context.Context, method string, params any, out any) error {
-	if s == nil || s.callFn == nil {
-		return errSeamNotWired
-	}
-	return s.callFn(ctx, method, params, out)
-}
-
-func (s *CodexStdio) close() {
-	if s != nil && s.closeFn != nil {
-		s.closeFn()
-	}
-}
-
-var (
-	CodexRolloutReader    func(f *os.File) (io.Reader, func(), error)
-	StartCodexStdio       func(ctx context.Context, cli, home, dir string) (*CodexStdio, error)
-	BundledCodexCLIs      func() []string
-	ScanCodexProcesses    func() []Process
-	ProcessExecPath       func(pid int) (string, error)
-	PrepareDesktopChild   func(cmd *exec.Cmd)
-	KillGroupOnCancel     func(cmd *exec.Cmd)
-	AgentExecutableOnDisk func(bin string) string
-	DesktopSeedEnv        func(env []string) []string
-)
-
 // Seam constants that are pure values.
 const (
-	codexAppClient       = "persona_codex_app"
+	ClientName           = "persona_codex_app"
 	codexAssistantClient = "persona"
 )
+
+// Queue probes and short-lived metadata sessions use the same environment.
+func seedEnv(env []string) []string {
+	return desktop.SeedEnv(env, modelswitch.AssistantEnvNames("PERSONA_TRACK_KIND", "PERSONA_CATEGORIES"))
+}
+
+func agentExecutableOnDisk(bin string) string {
+	return modelswitch.ExecutableOnDisk(bin, []string{"/opt/homebrew/bin", "/usr/local/bin"}, "/usr/bin")
+}
+
+var scanProcesses = func() []codexdiscovery.Process {
+	processes, _ := codexdiscovery.Scan()
+	return processes
+}
+
+type queueSession interface {
+	Call(context.Context, string, any, any) error
+	Close() error
+}
+
+var openQueueSession = func(ctx context.Context, cli, home, dir string) (queueSession, error) {
+	return openStdio(ctx, cli, home, dir)
+}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -157,7 +158,7 @@ func TestPersonaStartedSessionsWaitForInitialConfiguration(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFor(t, "runtime inventory", func() bool {
-				_, _, found := n.runtimes.rowOf(local)
+				_, _, found := n.runtimes.RowOf(local)
 				return found
 			})
 			n.notifySessions()
@@ -211,7 +212,7 @@ func TestPersonaStartedSessionsKeepCompanionStartWithoutProvenance(t *testing.T)
 		return history(method, params)
 	}
 	runtime.mu.Unlock()
-	waitFor(t, "companion launcher", func() bool { return n.runtimes.launcherRuntime(launcher) != nil })
+	waitFor(t, "companion launcher", func() bool { return n.runtimes.LauncherRuntime(launcher) != nil })
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{
 		"machine_id": "m1", "persona_started_sessions_only": true,
 	}); err != nil {
@@ -284,7 +285,7 @@ func TestStoredObservationOnlyRecordsAreNotPersonas(t *testing.T) {
 	if _, ours := recordtest.Get(n.state, reportSession); ours {
 		t.Fatal("an observation-only record read as Persona's session")
 	}
-	if !n.takesReport(hookInput{SessionID: reportSession, HookEventName: "Stop"}) {
+	if !n.flow.Observation(n, n, bashGate{n}).TakesReport(hookwire.Input{SessionID: reportSession, HookEventName: "Stop"}) {
 		t.Fatal("its global hooks' reports are dropped")
 	}
 	row := proto.Session{SessionID: reportSession, Agent: "claude", Status: proto.StatusOffline}
@@ -316,7 +317,7 @@ func TestResumedBranchIsStartedByPersona(t *testing.T) {
 			recordtest.Put(n.state, startID, recordtest.Row{Launcher: "claude", Cwd: cwd})
 		}, true},
 		{"observed before", func(n *Node, _ string) {
-			n.ultraSwitches().Hooked(hookInput{SessionID: startID, HookEventName: "SessionStart", Source: "startup"})
+			n.ultraSwitches().Hooked(hookwire.Input{SessionID: startID, HookEventName: "SessionStart", Source: "startup"})
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

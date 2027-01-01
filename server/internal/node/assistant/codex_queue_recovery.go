@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -144,7 +146,7 @@ func (m *QueueMove) reconcile(ctx context.Context, call CodexQueueCallFunc, entr
 }
 
 func (r *QueueRecovery) snapshot(ctx context.Context, call CodexQueueCallFunc, thread string) ([]string, []string, string, int, error) {
-	ctx, cancel := context.WithTimeout(ctx, codexqueue.ListTimeout)
+	ctx, cancel := context.WithTimeout(ctx, codexcache.ListTimeout)
 	defer cancel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -220,7 +222,7 @@ func (c *CodexConn) ProjectCodexQueue(session, thread string, ttl time.Duration,
 		return nil, "", 0, false
 	}
 	texts, revision, internal, unknown := c.queueCache.ProjectInternal(session, ttl, false, func() ([]string, []string, string, int, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), codexqueue.ListTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), codexcache.ListTimeout)
 		defer cancel()
 		defer c.queueRecovery.Begin()()
 		if ctx.Err() != nil || !live() {

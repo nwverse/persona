@@ -44,6 +44,13 @@ Files mentioning each type after stripping comments and string text with `script
 - Settings (#49264, #50042): the iOS and visionOS hosts share `PersonaSettings`. Field conversion imports only
   Foundation. Chart geometry imports only `PersonaExtensionWire`, a product of the `PersonaWire` package. The hosts
   still import that product directly for the chart inputs. Watch, widgets and shares do not link `PersonaSettings`.
+- Identity (#50641): `SessionIdentity.swift` in the existing `PersonaWire` target has no imports. The values remain
+  `nonisolated` and `Sendable` even when used by a MainActor host. The iOS and visionOS apps (including optional
+  module sources), Watch, both share extensions and `PersonaTests` use the product directly. The widgets and notification
+  extensions already link it but do not compile `Models.swift`. No target compiles a second copy of either ID.
+  A saved `machine/session` belongs to the default group. For an external link the same text leaves the owner unspecified:
+  `AppModel.resolve` in `HubLinks.swift` checks the live groups, while `|machine/session` explicitly selects the default.
+  Keep that lookup, navigation, disk access and the inbox adapter in the host.
 
 ## One row per pull request
 
@@ -60,7 +67,7 @@ for `AppModel` to move. Package and target names are proposals until their slice
 | 5. Chat composer | iOS and visionOS hosts → `PersonaChat` → Swift standard library (#49348). `ComposerBannerCoordinator` takes value inputs; `ChatView`, stores and rendering stay in the host. | `ComposerBannerCoordinatorTests` in SwiftPM cover each protected prompt, single-slot priority and which advisories yield. |
 | 6. Assistant start | Assistant host → `PersonaAssistant` (logic target): move `AssistantStartDecision`. Feed generation, operation and outcome in; perform navigation and haptics in the caller. | Split stale completion cases from `DictationControlRequestTests`; leave routing and real pending-state tests there. |
 | 7. Conversation order | `Persona`, `PersonaVision` and `PersonaTests` → `PersonaAssistant` → Foundation (#51112). `ConversationOrder` sorts generic rows and moves IDs. `ConversationArrange.swift` keeps the `Session` overload and optimistic writes to the hub. | SwiftPM `ConversationOrderTests` cover sorting, moves, filtered steps and drop offsets. The hosted suite checks `sessionID`, Recent and wire encoding. `ConversationArrangeTests` cover concurrent writes and rollback. |
-| 8. Identity | Extract `MachineRef` and `SessionKey` from `Models.swift` together into `PersonaWire` after separating host lookups. No new wire format or duplicate ID. | Pin grouped and default paths, decoding and older cache keys. Keep app navigation and restoration tests. |
+| 8. Identity | Host and tests → `PersonaWire` for `MachineRef` and `SessionKey` together. Keep `AppModel` lookups out of the values. | `SessionIdentityTests` pin default and grouped paths, Codable bytes and legacy cache keys. `MultiHubTests`, `AgentsTabNavigationTests` and `PhoneChatsTests` keep routing and restoration in the app. |
 | 9. Stream pacing | `PersonaAppCore` → `PersonaWire` for keys. Move `DeltaPacer` with its clock inputs; keep transport, observation and publication inside the app. | Move pure `StreamPacingTests` cases, retain live reply and wake-order coverage. |
 | 10. Shared presentation | Extract the numeric metrics in `SidebarMetrics.swift` into a design target. Keep the `Theme.Sidebar` adapter in the host until `Theme` can move. Pass style and preference values down, never a singleton. | Keep token and isolation scans covering the new paths. Check watch availability, dynamic type and light/dark parity. |
 | 11. Settings UI | Host → Settings UI → Settings logic + design. Start with one extension-field editor; pass values, bindings and actions. Keep catalog, routing and resources in the host. | Existing field tests plus host save/cancel, localization and screenshots. |

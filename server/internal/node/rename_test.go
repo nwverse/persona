@@ -67,14 +67,14 @@ func TestRenameCodexUsesItsAppServer(t *testing.T) {
 	if err := n.renameSession(context.Background(), remoteRaw, nil, &title); err != nil {
 		t.Fatal(err)
 	}
-	got := f.sent("thread/name/set")
+	got := f.Sent("thread/name/set")
 	st, _ := recordtest.Get(n.state, remoteRaw) // it carries no title, so the rename gives it none
 	if len(got) != 1 || got[0]["threadId"] != remoteRaw || got[0]["name"] != "Review the build" || len(got[0]) != 2 || st.InheritedTitle != "" {
 		t.Fatalf("rename params %v, inherited title %q", got, st.InheritedTitle)
 	}
-	f.mu.Lock()
-	f.reject = "thread/name/set"
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Reject = "thread/name/set"
+	f.Mu.Unlock()
 	if err := n.renameSession(context.Background(), remoteRaw, nil, &title); err == nil {
 		t.Fatal("a refused rename reported success")
 	}

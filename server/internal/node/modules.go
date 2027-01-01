@@ -8,13 +8,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // hubModules is the run-time module switch as this computer's hub announced it (node.configure's hub_features, by the
 // clients' rule: moduleswitch.FromFeatures). A node has no settings row; its hub's manager reads the `modules` row and
-// announces a module.<id> flag for each module it loaded. The node's provider seams (imessageport, …) ask it. It is the
+// announces a module.<id> flag for each module it loaded. The node's provider seams (imessageport, ...) ask it. It is the
 // process's, not one connection's: a node serves one hub, and a reconnect's node.configure replaces it. Before the
 // first node.configure, or from a hub that publishes no module flags, every module is on.
 var hubModules atomic.Pointer[moduleswitch.Set]
@@ -48,15 +49,9 @@ func (n *Node) applyHubModules(features []string) {
 	changed, terms := n.syncExtraEngineHostsLocked(on)
 	n.eng.use.Unlock()
 
-	if !screenLinksOn() {
-		n.links.EndAll()
-		screenport.EndAll(n.media)
-	}
+	screenport.ApplyModuleSwitch(screenLinksOn(), n.links.EndAll, n.media)
 	if wasOn != on {
-		select {
-		case n.engRep.extraKick <- struct{}{}:
-		default:
-		}
+		n.engRep.ModulesChanged()
 	}
 	n.terms.End(n.peer, terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
 	if changed && !n.sessionListingPending.Load() {
@@ -74,28 +69,6 @@ func (n *Node) screenLinks() screenport.Links { return n.links.Active(screenLink
 // Stop it on deselection. A guest cannot bind itself or choose the approved machine.
 func (n *Node) BindScreenProvider(selected wireids.MachineID, dial func(context.Context) (net.Conn, error)) (func(), bool) {
 	return n.links.BindProvider(screenLinksOn, selected, dial)
-}
-
-// nodeScreenHost adapts the live Node to screenport.Host for the screen-share module's per-node service. Every method
-// reads n lazily: n.streams is created when the node starts serving, after New builds the media service.
-type nodeScreenHost struct{ n *Node }
-
-func (h *nodeScreenHost) Logf() func(string, ...any) {
-	if h.n.logger != nil {
-		return h.n.logger.Printf
-	}
-	return func(string, ...any) {}
-}
-
-func (h *nodeScreenHost) Streams() screenport.StreamHost { return h.n.streams }
-
-func (h *nodeScreenHost) AwakeWatch() func() { return awake.watch() }
-
-func (h *nodeScreenHost) Session(pair string) screenport.Session {
-	if links := h.n.screenLinks(); links != nil {
-		return links.Get(pair)
-	}
-	return nil
 }
 
 // screenMedia returns the per-node screen-share media service when this build has the module and the hub has it on;
@@ -119,6 +92,9 @@ func (n *Node) screenMethod(ctx context.Context, method string, params json.RawM
 func init() {
 	nodeRPC("screen.helper_install", func(n *Node, ctx context.Context, params json.RawMessage) (any, error) {
 		return n.screenMethod(ctx, "screen.helper_install", params)
+	})
+	nodeRPC("preview.rtc.signal", func(n *Node, ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error) {
+		return screenport.PreviewRTCSignal(n.screenMedia(), ctx, sig)
 	})
 }
 

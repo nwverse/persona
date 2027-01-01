@@ -15,6 +15,8 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,7 +32,7 @@ func (n *Node) assistantCompactRuntime(ctx context.Context, id string, onlyRunni
 	}
 	callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	host, label, _ := n.runtimes.belongs(id)
+	host, label, _ := n.runtimes.Belongs(id)
 	if host == nil && !onlyRunning {
 		var err error
 		host, err = n.runtimeFor(callCtx, "session.send", id)
@@ -48,7 +50,7 @@ func (n *Node) assistantCompactRuntime(ctx context.Context, id string, onlyRunni
 		}
 	}
 	if !onlyRunning && nodeassistant.Automatic(origin) {
-		if cli, ok := n.cli(host.agent()).(runtimeCompacter); ok {
+		if cli, ok := n.cli(host.Agent()).(runtimeCompacter); ok {
 			return cli.autoCompact(ctx, host, id)
 		}
 	}
@@ -58,38 +60,38 @@ func (n *Node) assistantCompactRuntime(ctx context.Context, id string, onlyRunni
 
 // runtimeCompacter is a CLI whose companion compacts on an account it shares with others and tells more of it.
 type runtimeCompacter interface {
-	autoCompact(ctx context.Context, h *runtimeConn, id string) error
+	autoCompact(ctx context.Context, h *runtimeowner.Conn, id string) error
 	// compactChannel is the account conversation id runs on through launcher.
-	compactChannel(ctx context.Context, h *runtimeConn, id, launcher string) (*agyChannelSpec, error)
+	compactChannel(ctx context.Context, h *runtimeowner.Conn, id, launcher string) (*agyChannelSpec, error)
 	// compactBegun and compactSent are said around the request; stopped: the list showed the conversation as stopped.
 	compactBegun(id string, assistant bool)
 	compactSent(id string, at time.Time) (stopped bool)
 }
 
-func (c agyCLI) compactChannel(ctx context.Context, h *runtimeConn, id, launcher string) (*agyChannelSpec, error) {
+func (c agyCLI) compactChannel(ctx context.Context, h *runtimeowner.Conn, id, launcher string) (*agyChannelSpec, error) {
 	return c.n.agyChannelForRuntime(c.n.withSessionAgySource(ctx, id), h, launcher)
 }
 func (c agyCLI) compactBegun(id string, assistant bool) {
-	c.n.prewarmMCPDiscovery(id, assistant, localext.AgyPrewarmQuery(id, assistant))
+	c.n.catalog().Prewarm(id, assistant, localext.AgyPrewarmQuery(id, assistant))
 }
 func (c agyCLI) compactSent(id string, at time.Time) bool { return c.n.clearAgyStopped(id, at) }
 
 // The manager decides when the main conversation and direction leads are due.
 // Share the account gate with silent compacts. A busy refusal lets queued
 // messages through immediately.
-func (c agyCLI) autoCompact(ctx context.Context, host *runtimeConn, id string) error {
+func (c agyCLI) autoCompact(ctx context.Context, host *runtimeowner.Conn, id string) error {
 	n := c.n
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
-	if n.runtimes.activeCompaction(id) != nil {
+	if n.runtimes.ActiveCompaction(id) != nil {
 		return nodeassistant.RuntimeCompactingRefusal(ctx)
 	}
 	busy := func() error {
-		return refusal("busy", i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
+		return sessionexec.Refusal("busy", i18n.T(i18n.From(ctx), "assistant-conversation_segments.busy"), nil)
 	}
-	row, ok := host.row(id)
-	if !ok || row.Starting || (row.Status != proto.StatusIdle && row.Status != proto.StatusDone) || !n.runtimes.ownsLive(host, id) {
+	row, ok := host.Row(id)
+	if !ok || row.Starting || (row.Status != proto.StatusIdle && row.Status != proto.StatusDone) || !n.runtimes.LiveOwner(host, id) {
 		return busy()
 	}
 	permit, ok := n.agyQuota.Reserve(agyIdleQuotaScope(host, row), n.agyNow())
@@ -97,10 +99,10 @@ func (c agyCLI) autoCompact(ctx context.Context, host *runtimeConn, id string) e
 		return busy()
 	}
 	finish := func(err error) {
-		live := n.runtimes.ownsLive(host, id)
+		live := n.runtimes.LiveOwner(host, id)
 		n.agyQuota.Finish(permit, id, n.agyNow(), live && err == nil, live && agy.QuotaFailure(err))
 	}
-	if !n.runtimes.ownsLive(host, id) {
+	if !n.runtimes.LiveOwner(host, id) {
 		n.agyQuota.Finish(permit, id, n.agyNow(), false, false)
 		return busy()
 	}
@@ -117,7 +119,7 @@ func (c agyCLI) autoCompact(ctx context.Context, host *runtimeConn, id string) e
 	return nil
 }
 
-func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeConn, id string, isAssistant, silent, onlyRunning bool) (*nodeassistant.RuntimeCompact, error) {
+func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeowner.Conn, id string, isAssistant, silent, onlyRunning bool) (runtimeowner.Compaction, error) {
 	n.forgetCacheWarm(id)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -133,7 +135,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	roEnforce := false
 	var err error
 	if host != nil {
-		roGen, roCapGen = host.currentProfileGen(), host.currentCapGen()
+		roGen, roCapGen = host.CurrentProfileGen(), host.CurrentCapGen()
 		roEnforce, err = n.readonlyActionGate(ctx, host, id, roGen, roCapGen, false, false, nil, st.Launcher(), false)
 		if err != nil {
 			return nil, err
@@ -161,30 +163,30 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	assistant, allowOwner := scope.Environment()
 	if visitor && isolate {
 		guestKind = sessionassistant.GuestVisitor
-		guestTools = assistantguest.VisitorRuntimeTools(n.discoverMCP, ctx, id, true)
+		guestTools = assistantguest.VisitorRuntimeTools(n.catalog().Discover, ctx, id, true)
 	} else if visitor {
-		n.logf("%s", nodekit.VisitorUnisolatedLog(id, cmp.Or(host.agent(), st.Launcher(), "runtime")))
+		n.logf("%s", nodekit.VisitorUnisolatedLog(id, cmp.Or(host.Agent(), st.Launcher(), "runtime")))
 	}
 	if inbox && host != nil && !n.runtimeSupportsInbox(host) {
-		return nil, refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
+		return nil, sessionexec.Refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"), map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
 	}
 	var agyChannel *agyChannelSpec
 	var own runtimeCompacter
 	if host != nil {
-		own, _ = n.cli(host.agent()).(runtimeCompacter)
+		own, _ = n.cli(host.Agent()).(runtimeCompacter)
 	}
 	if own != nil && st.Launcher() != "" {
 		if agyChannel, err = own.compactChannel(ctx, host, id, st.Launcher()); err != nil {
 			return nil, err
 		}
 	}
-	writeProfile, err := n.writes().Runtime(ctx, host.writeSupport(), cwd, main, n.knownAgyDirs)
+	writeProfile, err := n.writes().Runtime(ctx, host.WriteSupport(), cwd, main, n.knownAgyDirs)
 	if err != nil {
 		return nil, err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(host))
 	defer cancel()
-	compaction, err := n.runtimes.beginCompaction(ctx, host, id, silent, onlyRunning)
+	compaction, sent, err := n.runtimes.BeginCompaction(ctx, host, id, silent, onlyRunning, func() { n.publishSessionsSoon() })
 	if err != nil {
 		return nil, err
 	}
@@ -209,29 +211,29 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		env = n.assistantEnvForRuntime(host, cwd, id)
 	}
 	req := compaction.Request(scope, cwd, localAgy, instructions, env)
-	if main && host != nil && host.writeSupport().Confines() {
-		req.Writes = agentexec.NewWriteBoundary(writeProfile.ForRuntime(host.writeSupport().Profiles()))
+	if main && host != nil && host.WriteSupport().Confines() {
+		req.Writes = agentexec.NewWriteBoundary(writeProfile.ForRuntime(host.WriteSupport().Profiles()))
 	}
 	req.Channel = agyChannel
 	if roEnforce && host != nil {
 		req.Mode = proto.ModeDefault
 		if _, gateErr := n.readonlySendGate(ctx, host, id, roGen, roCapGen, true, false, &req, st.Launcher(), false); gateErr != nil {
-			n.finishRuntimeCompaction(host, id, compaction, gateErr)
+			sent(gateErr)
 			return nil, gateErr
 		}
 	}
-	var compactPendingOrigin *runtimereg.PendingToken[*runtimeConn]
+	var compactPendingOrigin *runtimereg.PendingToken[*runtimeowner.Conn]
 	if inbox {
 		compactToken := randHex(16)
-		compactPendingOrigin = n.runtimes.beginOriginStart(host, compactToken, originInbox, st.Launcher(), cwd, id)
+		compactPendingOrigin = n.runtimes.BeginOriginStart(host, compactToken, originInbox, st.Launcher(), cwd, id)
 		defer func() {
 			if compactPendingOrigin != nil {
-				n.runtimes.abortOriginStart(compactPendingOrigin)
+				n.runtimes.AbortOriginStart(compactPendingOrigin)
 			}
 		}()
 		req.Origin, req.OriginToken, req.InboxPolicy = new(originInbox), compactToken, n.inboxRuntimePolicy(cwd).ForRuntime()
 	}
-	var compactPendingGuest *runtimereg.PendingToken[*runtimeConn]
+	var compactPendingGuest *runtimereg.PendingToken[*runtimeowner.Conn]
 	if isolate {
 		compactRoomID := ""
 		if isGuest {
@@ -240,27 +242,27 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		compactPendingGuest, req.Guest = n.beginGuestIsolation(host, guestKind, guestTools, st.Launcher(), cwd, compactRoomID, id)
 		defer func() {
 			if compactPendingGuest != nil {
-				n.runtimes.abortGuestStart(compactPendingGuest)
+				n.runtimes.AbortGuestStart(compactPendingGuest)
 			}
 		}()
 	}
 	sentAt := time.Now()
 	if host != nil {
 		if _, lateErr := n.readonlyActionGate(ctx, host, id, roGen, roCapGen, roEnforce, true, nil, st.Launcher(), false); lateErr != nil {
-			n.finishRuntimeCompaction(host, id, compaction, lateErr)
+			sent(lateErr)
 			return nil, lateErr
 		}
 	}
-	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
-	reply, err := host.sender().Send(callCtx, agentexec.SessionBinding(id), req)
+	finishAgy := n.runtimes.AgyWorkBegin(host, "session.send", id)
+	reply, err := host.Sender().Send(callCtx, agentexec.SessionBinding(id), req)
 	guestEscalated, err := scope.SendResult(reply, err)
 	finishAgy(err, false)
 	if compactPendingOrigin != nil {
-		n.runtimes.releaseOriginStartRecForCall(compactPendingOrigin, reply.Queued(), err)
+		n.runtimes.ReleaseOriginStartRecForCall(compactPendingOrigin, reply.Queued(), err)
 		compactPendingOrigin = nil
 	}
 	if compactPendingGuest != nil && (err == nil || (errors.Is(err, context.DeadlineExceeded) && !guestEscalated)) {
-		n.runtimes.releaseGuestStartRecForCall(compactPendingGuest, reply.Queued(), err)
+		n.runtimes.ReleaseGuestStartRecForCall(compactPendingGuest, reply.Queued(), err)
 		compactPendingGuest = nil
 	}
 	if err != nil {
@@ -276,7 +278,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 			}
 		}
 		n.logRuntimeSendErr(host, "session.send", id, err)
-		n.finishRuntimeCompaction(host, id, compaction, err)
+		sent(err)
 		return nil, err
 	}
 	if own != nil && own.compactSent(id, sentAt) {
@@ -287,64 +289,9 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	if reply.Queued() {
 		queued := nodeassistant.QueuedCompaction()
-		n.finishRuntimeCompaction(host, id, compaction, errors.New(queued.Message))
+		sent(errors.New(queued.Message))
 		return nil, queued
 	}
-	lang := i18n.From(ctx)
-	go func() {
-		n.finishRuntimeCompaction(host, id, compaction, compaction.AwaitSettlement(host.peer.Done(), lang))
-	}()
+	sent(nil)
 	return compaction, nil
-}
-
-func (b *runtimeRegistry) activeCompaction(id string) *nodeassistant.RuntimeCompact {
-	if b == nil || id == "" {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.compactions.Active(id)
-}
-
-func (b *runtimeRegistry) beginCompaction(ctx context.Context, host *runtimeConn, id string, silent, onlyRunning bool) (*nodeassistant.RuntimeCompact, error) {
-	var generation string
-	if onlyRunning {
-		generation = randHex(16)
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var row proto.Session
-	if host != nil {
-		row, _ = host.row(id)
-	}
-	return b.compactions.Begin(ctx, host, id, row, b.owner[id] == host, silent, generation)
-}
-
-func (b *runtimeRegistry) compactionCheckpoint(h *runtimeConn, id string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.compactions.Checkpoint(h, id)
-}
-
-func (b *runtimeRegistry) settleGeneration(h *runtimeConn, id, failure, generation string, checkpoint bool) bool {
-	if b == nil || h == nil || id == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.compactions.Notify(h, id, failure, generation, checkpoint)
-}
-
-func (n *Node) finishRuntimeCompaction(host *runtimeConn, id string, c *nodeassistant.RuntimeCompact, err error) {
-	b := n.runtimes
-	b.mu.Lock()
-	var row proto.Session
-	var found bool
-	if c.Silent() && host != nil {
-		row, found = host.row(id)
-	}
-	_, known := b.known[id]
-	b.compactions.Finish(id, c, row, found, known, err)
-	b.mu.Unlock()
-	n.publishSessionsSoon()
 }

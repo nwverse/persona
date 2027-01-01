@@ -281,7 +281,8 @@ func TestAdmissionQueueTimedOutRetryIsGivenUp(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
 	out, err := s.runTool(context.Background(), "server", "conv1", "task_retry", raw)
 	mustDo(t, err)
-	if !strings.Contains(out, "retry 2 of") {
+	// Manual task_retry receipts count the start identity but do not show the automatic remedy cap.
+	if !strings.Contains(out, "retry 2") || strings.Contains(out, "of 3") {
 		t.Fatalf("the second task_retry: %q", out)
 	}
 	waitFor(t, "the failed task reopened and queued again", func() bool {
@@ -1918,4 +1919,49 @@ func TestAuditCloseBetweenPendingAndStartedPG(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultiPlanBusyAdmissionRecoveryPG(t *testing.T) {
+	st, old, f, p, td := queuedSettlement(t)
+	holdAdmissionReply(t, old, f)
+	s, h, _ := quietAdmissionHub(t, st)
+	ctx := t.Context()
+	second := loadAdmissionRecoveryTask(t, s, p.ID)
+	second.StartOpID = "other-op"
+	mustDo(t, s.savePlan(ctx, &TaskPlan{ID: "second", Conversation: p.Conversation, State: planStarted, Tasks: []PlanTask{second}, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt}))
+	probes := 0
+	h.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
+		probes++
+		return proto.StartStatus{State: proto.StartStatusPending}, nil
+	})
+	recoverClaims := func() { mustDo(t, s.recoverAdmissionQueueClaims(ctx, s.tasks.recoverBefore)) }
+	recoverClaims()
+	claim := s.tasks.starts.TrackAdmission(td.ID)
+	recoverClaims()
+	s.tasks.starts.Finish(claim, proto.Session{}, false)
+	if probes != 2 || s.tasks.admissionClaimsRecovered.Load() {
+		t.Fatalf("busy pass: probes=%d done=%v", probes, s.tasks.admissionClaimsRecovered.Load())
+	}
+	answerAdmissionStarted(h)
+	recoverClaims()
+	for _, id := range []string{p.ID, "second"} {
+		if loadedQueue(t, s, id) != nil || len(taskStartMachines(h)) != 0 {
+			t.Fatalf("unsettled or replayed launch for %s", id)
+		}
+	}
+}
+
+func TestStaleClosedAdmissionPG(t *testing.T) {
+	platformtest.CheckStaleAdmissions(t, todoTestDB, func(t *testing.T, st *platformtest.ClosedAdmissionStore, startup bool) error {
+		s, h, _ := quietAdmissionHub(t, st)
+		h.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
+			t.Error("probed a stale launch")
+			return nil, rpc.ErrDropped
+		})
+		if startup {
+			return s.recoverAdmissionQueueClaims(t.Context(), s.tasks.recoverBefore)
+		}
+		s.sweepAdmissionQueue(t.Context())
+		return nil
+	})
 }

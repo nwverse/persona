@@ -6,29 +6,30 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
-type codexHookRemote struct{ remote *codexRemote }
+type codexHookRemote struct{ remote *codexdaemon.Remote }
 
-func (r codexHookRemote) Home() string { return r.remote.spec.Home }
+func (r codexHookRemote) Home() string { return r.remote.Spec().Home }
 
 func (r codexHookRemote) Trust(ctx context.Context) ([]codexhooks.HooksListEntry, error) {
-	return r.remote.codexHooksTrust(ctx)
+	return r.remote.CodexHooksTrust(ctx, doctor.DoctorDialTimeout)
 }
 
 type codexHookSource struct{ n *Node }
 
 func (s codexHookSource) Homes() []string {
-	homes := s.n.codexInventory().Homes
-	if r := s.n.codices; r != nil {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		for _, remote := range r.remotes {
-			if !slices.Contains(homes, remote.spec.Home) {
-				homes = append(homes, remote.spec.Home)
+	homes := s.n.codexPool.Inventory().Homes
+	if r := s.n.codexPool; r != nil {
+
+		for _, remote := range r.Remotes() {
+			if !slices.Contains(homes, remote.Spec().Home) {
+				homes = append(homes, remote.Spec().Home)
 			}
 		}
 	}
@@ -36,13 +37,12 @@ func (s codexHookSource) Homes() []string {
 }
 
 func (s codexHookSource) Remotes() []doctor.HomeRemote {
-	if s.n.codices == nil {
+	if s.n.codexPool == nil {
 		return nil
 	}
-	s.n.codices.mu.Lock()
-	defer s.n.codices.mu.Unlock()
-	out := make([]doctor.HomeRemote, 0, len(s.n.codices.remotes))
-	for _, remote := range s.n.codices.remotes {
+	remotes := s.n.codexPool.Remotes()
+	out := make([]doctor.HomeRemote, 0, len(remotes))
+	for _, remote := range remotes {
 		out = append(out, codexHookRemote{remote: remote})
 	}
 	return out

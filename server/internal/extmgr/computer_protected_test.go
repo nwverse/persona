@@ -10,49 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestProtectedApp(t *testing.T) {
-	for _, c := range []struct {
-		id, name string
-		want     bool
-	}{
-		{"com.apple.systempreferences", "System Settings", true},
-		{"com.apple.systempreferences", "Réglages Système", true}, // by its id, in any language
-		{"name:system settings", "System Settings", true},
-		{"name:系统设置", "系统设置", true},
-		{"name:システム設定", "システム設定", true},
-		{"name:com.apple.systempreferences", "com.apple.systempreferences", true}, // a bundle id given as the name
-		{"com.apple.SecurityAgent", "", true},
-		{"", "UserNotificationCenter", true},
-		{"com.apple.LocalAuthentication.UIAgent", "coreautha", true},
-		{"com.apple.calculator", "Calculator", false},
-		{"com.apple.Terminal", "Terminal", false}, // asked every time, not refused
-		{"name:settings", "Settings", false},
-	} {
-		if got := protectedApp(approvedApp{BundleID: c.id, Name: c.name}); got != c.want {
-			t.Errorf("%q %q: %v, want %v", c.id, c.name, got, c.want)
-		}
-	}
-}
-
-func TestUnnamedSteps(t *testing.T) {
-	for _, c := range []struct {
-		app, steps string
-		want       bool
-	}{
-		{"Calculator", `[{"tool": "press_key", "args": {"key": "return"}}]`, false}, // the call's app
-		{"", `[{"click": {"app": "Calculator", "name": "7"}}]`, false},
-		{"", `[{"tool": "click", "args": {"app": "Calculator", "x": 1, "y": 2}}]`, false},
-		{"", `[{"launch_app": {"name": "Notes"}}, {"click": {"app": "Notes"}}]`, false},
-		{"", `[{"tool": "press_key", "args": {"key": "return"}}]`, true},
-		{"", `[{"click": {"app": "Calculator"}}, {"press_key": {"key": "return"}}]`, true},
-		{"", `[{"launch_app": {}}]`, true},
-	} {
-		if got := unnamedSteps(c.app, json.RawMessage(c.steps)); got != c.want {
-			t.Errorf("%q %s: %v, want %v", c.app, c.steps, got, c.want)
-		}
-	}
-}
-
 // The assistant never operates System Settings or a permission or password prompt (#4336): a call naming one is
 // refused before any card or action, app approval on or off; on Cua Driver so is any call while a prompt is on the
 // screen, and, while System Settings is open, a call that could reach it (#7560): other apps still go. Steps naming

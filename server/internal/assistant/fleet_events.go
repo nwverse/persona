@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentbrowser "github.com/nwverse/persona/server/internal/assistant/autonomy/agentbrowser"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
@@ -132,7 +133,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 				if p["report_only"] != true {
 					s.fleet.list.NoteHook(machine, sid)
 				}
-				s.resetIdleObservation(machine, sid)
+				s.idleArchives().ResetObservation(machine, sid)
 				event, _ := p["event"].(string)
 				stopSig, _ := p["stop_sig"].(string)
 				s.fleet.done.NoteHook(machine, sid, event, stopSig)
@@ -242,7 +243,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		}
 		// Once the hook has released its turn, transport cancellation and terminal dismissal cannot take the decision
 		// away from the owner.
-		resolveFlow.End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
+		(approvaldurable.ResolveFlow{}).End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
 		return
 	case cardbook.NodeEndCard:
 		if p.CreatedAt.IsZero() {
@@ -253,7 +254,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		if err := s.recordEndOccurrenceStrict(ix, status, resolution); err != nil {
 			s.logf("record node interaction occurrence outcome: %v", err)
 		}
-		s.finishPending(live)
+		s.FinishPending(live)
 		return
 	}
 
@@ -261,14 +262,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	// unjournaled cards; no occurrence read or delayed ID-only write is needed.
 	if p.CreatedAt.IsZero() {
 		readCtx, cancel := context.WithTimeout(runCtx, historyTimeout)
-		_, protected, err := s.approvals.Find(journalPort(s), readCtx, func(a approvaldurable.JournalEntry) bool {
-			// Legacy commands lack both occurrence fields and may lack a kind.
-			legacyCommand := a.CreatedAt.IsZero() && (a.Kind == "" || a.Kind == proto.IxPermission)
-			if a.ID != p.ID || a.Finalized || (a.Fingerprint == "" && !legacyCommand) {
-				return false
-			}
-			return a.Status == "applying" || a.Result != "" || !a.WaitingUntil.IsZero()
-		})
+		protected, err := s.approvals.ProtectsLegacyEnd(readCtx, s, p.ID)
 		cancel()
 		if err == nil && !protected {
 			s.recordEnd(p.ID, status, resolution)
@@ -297,7 +291,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 			return
 		}
 		if rec != nil && rec.Status == "pending" {
-			released, err := s.detachedNodeEndAfterRelease(ctx, rec.Interaction)
+			released, err := s.approvals.ReleasedEnd(ctx, s, rec.Interaction)
 			if err != nil {
 				// The terminal event is one-shot. Recheck this exact stored
 				// occurrence after the journal recovers, including legacy events.
@@ -321,10 +315,21 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		s.FinishInteraction(p.ID)
 	}
 }
+func (s *Service) agentBrowserNodeRequest(ctx context.Context, machine string, raw json.RawMessage) (any, bool, error) {
+	canon := s.canonical(machine)
+	res := agentbrowser.Handle(ctx, canon, raw, agentbrowser.NewHost(
+		func(ctx context.Context) agentbrowser.Policy { return s.settings(ctx).Permissions.CurrentPolicy() },
+		s.autonomousCaller, s.guestOf, s.nodeSession,
+		func() (agentbrowser.Bridge, bool) { b, ok := s.ext.(agentbrowser.Bridge); return b, ok },
+	))
+	return res, true, nil
+}
 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case agentbrowser.NodeMethod:
+		return s.agentBrowserNodeRequest(ctx, machine, params)
 	case assistantwire.NodeVisitorBind:
 		out, err := larkxComponent(s).BindVisitor(ctx, machine, params)
 		return out, true, err
@@ -457,7 +462,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, true, err
 		}
 		p.Interaction.MachineID = machine
-		s.resetIdleObservation(machine, p.Interaction.SessionID)
+		s.idleArchives().ResetObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum

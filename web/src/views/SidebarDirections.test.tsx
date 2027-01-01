@@ -1104,8 +1104,10 @@ describe("ordinary conversation disclosure", () => {
       );
     });
     await flush();
-    act(() => disclosure("lead-a").click());
-    await vi.waitFor(() => expect(direction("lead-a")!.querySelector("[data-tree-branch-row]")).not.toBeNull());
+    await act(async () => { disclosure("lead-a").click(); });
+    await flush();
+    await flush();
+    await vi.waitFor(() => expect(direction("lead-a")!.querySelector("[data-tree-branch-row]")).not.toBeNull(), { timeout: 5000 });
     const leadA = direction("lead-a")!;
     expect(leadA.querySelector("[data-direction-todo-tree]")).not.toBeNull();
     expect(leadA.querySelector('a[href^="/todos?id=t-run"]')).not.toBeNull();

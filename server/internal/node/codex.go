@@ -11,12 +11,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/usagezst"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -103,6 +104,12 @@ func (c *rolloutCache) publishCompleted(snapshot *rolloutSnapshot) {
 }
 
 // The slice and index are built anew each scan. Segments also include older files of a continued thread.
+func (s *rolloutSnapshot) EachRollout(visit func(id, path string)) {
+	for _, f := range s.rollouts {
+		visit(f.id, f.path)
+	}
+}
+
 type rolloutSnapshot struct {
 	rollouts     []codexRollout
 	byID         map[string]string
@@ -133,10 +140,8 @@ func (n *Node) codexHome() string {
 }
 
 func (n *Node) legacyCodexHome() string {
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		home := n.codices.config.LegacyHome
-		n.codices.mu.Unlock()
+	if n.codexPool != nil {
+		home := n.codexPool.LegacyHome()
 		if home != "" {
 			return home
 		}
@@ -148,14 +153,14 @@ func (n *Node) codexPath(id string) string {
 	return n.codexPathIn(id, nil)
 }
 func (n *Node) codexPathIn(id string, pass *rolloutRound) string {
-	if s, ok := n.codexSource(id); ok {
-		return rolloutPathIn(s.home, s.thread, pass)
+	if s, ok := n.codexPool.Source(id); ok {
+		return rolloutPathIn(s.Home(), s.Thread(), pass)
 	}
 	return rolloutPathIn(n.legacyCodexHome(), id, pass)
 }
 func (n *Node) codexTitleIn(id string, pass *rolloutRound) (string, bool) {
-	if s, ok := n.codexSource(id); ok {
-		return threadTitleIn(s.home, s.thread, pass)
+	if s, ok := n.codexPool.Source(id); ok {
+		return threadTitleIn(s.Home(), s.Thread(), pass)
 	}
 	return threadTitleIn(n.codexHome(), id, pass)
 }
@@ -297,7 +302,7 @@ func rolloutSegments(home string) []codexRollout {
 	return slices.Clone(c.completed.segments)
 }
 
-func codexRolloutReader(f *os.File) (io.Reader, func(), error) { return usagezst.OpenFile(f) }
+func codexRolloutReader(f *os.File) (io.Reader, func(), error) { return transcript.OpenRollout(f) }
 
 // readRolloutMeta reads a rollout's first line (session_meta, tens of KB of instructions); whole says that line was all
 // written, and only then is what it says worth keeping. Codex 0.167 creates the file empty and writes the line 8–19 ms
@@ -609,7 +614,7 @@ func (n *Node) codexSessionWith(update codexhome.PaneUpdate, a host.Agent, taken
 	postStartup := !n.codexPanes.AppearedAtFrom(update, a.PaneID).IsZero()
 	matched := ""
 	for _, r := range rollouts(home) {
-		id := n.codexPublicID(home, r.id)
+		id := n.codexPool.PublicID(home, r.id)
 		if !n.codexPanes.AllowRolloutGuessWith(update, a.PaneID, id, r.started) {
 			continue
 		}
@@ -643,7 +648,7 @@ func (n *Node) codexByTitle(home string, a host.Agent, prefer string, taken map[
 			continue // a pane shows its conversation, never a subagent's thread
 		}
 		matches++
-		public := n.codexPublicID(home, id)
+		public := n.codexPool.PublicID(home, id)
 		if _, used := taken[public]; used {
 			claimed = true
 			continue

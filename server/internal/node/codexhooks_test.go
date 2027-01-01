@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +13,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -61,6 +65,7 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := remoteTestNode(t)
 			n.Version = "fixture"
+			n.bindCodex()
 			home := realPath(n.codexHome())
 			path := filepath.Join(home, "hooks.json")
 			if err := os.MkdirAll(home, 0o700); err != nil {
@@ -69,7 +74,7 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 			if _, err := codexhooks.InstallHooks(path, "personad codex-hook"); err != nil {
 				t.Fatal(err)
 			}
-			f := &remoteFixture{home: home, response: func(method string, params map[string]any) (any, bool) {
+			f := &codexdriver.Server{Home: home, Response: func(method string, params map[string]any) (any, bool) {
 				if method == "initialize" && (tc.userAgent != nil || tc.platformOs != nil) {
 					return map[string]any{"codexHome": home, "userAgent": tc.userAgent, "platformOs": tc.platformOs}, true
 				}
@@ -106,18 +111,18 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 				}
 				return map[string]any{"data": []any{map[string]any{"cwd": n.home, "hooks": hooks, "errors": errors, "warnings": warnings}}}, true
 			}}
-			server := httptest.NewServer(http.HandlerFunc(f.serve))
+			server := httptest.NewServer(http.HandlerFunc(f.Serve))
 			t.Cleanup(server.Close)
 			connectFixtureEndpoint(t, n, home, "hooks", "ws"+strings.TrimPrefix(server.URL, "http"))
-			var adapterFix *remoteFixture
+			var adapterFix *codexdriver.Server
 			if tc.colocatedAdapter {
-				adapterFix = &remoteFixture{home: home, response: func(method string, _ map[string]any) (any, bool) {
+				adapterFix = &codexdriver.Server{Home: home, Response: func(method string, _ map[string]any) (any, bool) {
 					if method == "initialize" {
 						return map[string]any{"codexHome": home, "userAgent": claudeCodexUA, "platformOs": "macos"}, true
 					}
 					return map[string]any{"data": []any{}}, method == "hooks/list"
 				}}
-				adapterSrv := httptest.NewServer(http.HandlerFunc(adapterFix.serve))
+				adapterSrv := httptest.NewServer(http.HandlerFunc(adapterFix.Serve))
 				t.Cleanup(adapterSrv.Close)
 				connectFixtureEndpoint(t, n, home, "adapter", "ws"+strings.TrimPrefix(adapterSrv.URL, "http"))
 			}
@@ -159,11 +164,11 @@ func TestCodexHooksListTrustDoctor(t *testing.T) {
 				}
 				wantStatus(t, runDoctorTest(context.Background(), e.opts), "codex-hooks", doctor.DoctorWarn, "")
 			}
-			if got := f.count("hooks/list"); got != wantCalls {
+			if got := f.Count("hooks/list"); got != wantCalls {
 				t.Fatalf("hooks/list calls = %d, want %d", got, wantCalls)
 			}
-			if adapterFix != nil && adapterFix.count("hooks/list") != 0 {
-				t.Fatalf("co-located claude-codex adapter received %d hooks/list calls, want 0", adapterFix.count("hooks/list"))
+			if adapterFix != nil && adapterFix.Count("hooks/list") != 0 {
+				t.Fatalf("co-located claude-codex adapter received %d hooks/list calls, want 0", adapterFix.Count("hooks/list"))
 			}
 		})
 	}
@@ -173,7 +178,7 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	n := remoteTestNode(t)
 	other := realPath(t.TempDir())
-	n.configureCodex(proto.CodexConfig{Homes: []string{other}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{other}})
 	if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +199,7 @@ func TestCodexHooksDoctorChecksEveryHome(t *testing.T) {
 	defer close(release)
 	codexHookHomes.Probe(other, time.Now(), func() []string { <-release; return nil })
 	n.bin = "personad"
-	n.ensureCodexHooks([]string{other, realPath(n.codexHome())})
+	n.EnsureCodexHooks([]string{other, realPath(n.codexHome())})
 	installed, _ := os.ReadFile(filepath.Join(n.codexHome(), "hooks.json"))
 	if c, _ := n.codexHooksCheckIn(context.Background(), "en"); !strings.Contains(string(installed), "--persona-home") || len(c.Items) != 1 || !strings.Contains(c.Items[0], other) {
 		t.Fatalf("blocked home affected the healthy home: %+v", c)
@@ -216,15 +221,15 @@ func TestCodexHooksListRespectsCallerDeadline(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	n := remoteTestNode(t)
 	f, c := connectRemoteFixture(t, n, n.codexHome(), "hooks")
-	f.mu.Lock()
-	f.drop = "hooks/list"
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Drop = "hooks/list"
+	f.Mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := c.codexHooksTrust(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.CodexHooksTrust(ctx, doctor.DoctorDialTimeout); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline: %v", err)
 	}
-	if entries, err := (&codexRemote{}).codexHooksTrust(context.Background()); err != nil || entries != nil {
+	if entries, err := (&codexdaemon.Remote{}).CodexHooksTrust(context.Background(), doctor.DoctorDialTimeout); err != nil || entries != nil {
 		t.Fatalf("disconnected server: %v, %v", entries, err)
 	}
 }
@@ -276,8 +281,8 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	}
 	send("SessionStart")
 	id := n.codexHookPane(a)
-	src, ok := n.codexSource(id)
-	if !ok || src.thread != remoteRaw || src.path != path || id == remoteRaw {
+	src, ok := n.codexPool.Source(id)
+	if !ok || src.Thread() != remoteRaw || src.Path() != path || id == remoteRaw {
 		t.Fatalf("profile binding = %q, %+v", id, src)
 	}
 	report.TurnID, report.Tool, report.ToolUseID = "turn-1", "request_user_input", "call-1"
@@ -298,14 +303,14 @@ func TestCodexHookReportsTurnsWithoutRebindingToSubagents(t *testing.T) {
 	if got := n.codexHookPane(a); got != id || n.codexHook(id).status != proto.StatusDone {
 		t.Fatalf("subagent changed parent pane or turn: %q", got)
 	}
-	n.codices.byPane = map[string]string{pane: home}
+	n.codexPool.BindPane(pane, home)
 	writeFile(t, filepath.Join(home, "session_index.jsonl"), `{"id":"`+remoteOther+`","thread_name":"Resumed"}`+"\n")
 	for _, current := range []host.Agent{
 		{PaneID: pane, ForegroundPID: 42, AgentSession: &host.AgentSession{Kind: "id", Value: remoteOther}},
 		{PaneID: pane, ForegroundPID: 42, Title: "Resumed | Work"},
 	} {
 		match, ok := n.codexPaneIdentity(current, id, false, nil, time.Now().Add(time.Second))
-		if !ok || match.id != n.codexPublicID(home, remoteOther) {
+		if !ok || match.id != n.codexPool.PublicID(home, remoteOther) {
 			t.Fatalf("current pane lost to cached hook: %+v", match)
 		}
 	}

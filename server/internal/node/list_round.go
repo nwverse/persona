@@ -2,17 +2,21 @@ package node
 
 import (
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,10 +36,10 @@ type listRound struct {
 	guests  sessionassistant.GuestDirMemo
 	// runtimes is the runtime session each Codex thread is listed as (runtimecodex.go); the list has that row, so the
 	// thread's own is left out and its subagents hang off the session.
-	runtimes    map[string]codexClaim
+	runtimes    map[string]runtimewire.CodexThreadClaim
 	runtimeRows map[string]*proto.Session
 	// runtimeSnap captures unlisted runtime state and initial-list generation atomically with appendSessions.
-	runtimeSnap runtimeListSnapshot
+	runtimeSnap runtimeowner.ListSnapshot
 	// assistantRoutes memoizes assistantSessionRoute within one rebuild.
 	assistantRoutes map[string]assistantRouteMemo
 	// agentKinds maps a listed session id to its row's agent kind, so transcript lookup can skip a TRAE probe.
@@ -56,7 +60,7 @@ func newListRound() *listRound {
 		rolloutSnapshots: map[string]*rolloutSnapshot{}, paginated: map[string]map[string]appdb.Thread{},
 		looks: map[string]*missLook{}, titles: map[string]*codexhistory.TitleSnapshot{}}
 	codex := &codexRound{rollouts: rollouts, unavailable: map[string]bool{}, liveRows: map[string]proto.Session{},
-		desktop: map[string]bool{}, desktopQueue: map[string]string{}, desktopRun: map[string]bool{}, apps: map[string]*codexAppState{},
+		desktop: map[string]bool{}, desktopQueue: map[string]string{}, desktopRun: map[string]bool{}, apps: map[string]*codexdesktop.Sidebar{},
 		checkedRolloutPaths: map[string]bool{}, writerLockDirs: map[string]writerLockDirEntry{}}
 	return &listRound{fs: fs, rollouts: rollouts, codex: codex, claude: &claudeRound{}, agy: &agyRound{}}
 }
@@ -88,9 +92,9 @@ func (p *listRound) claudeFacts() *claudeRound   { return p.parts().claude }
 func (p *listRound) agyFacts() *agyRound         { return p.parts().agy }
 
 // runtimeOf is the runtime session that names Codex thread as its conversation; the zero claim when none does.
-func (p *listRound) runtimeOf(thread string) codexClaim {
+func (p *listRound) runtimeOf(thread string) runtimewire.CodexThreadClaim {
 	if p == nil || thread == "" {
-		return codexClaim{}
+		return runtimewire.CodexThreadClaim{}
 	}
 	return p.runtimes[thread]
 }
@@ -112,7 +116,7 @@ func (p *listRound) ownPersona(n *Node) ownPersona {
 		return n.ownPersonaOf()
 	}
 	if p.persona == nil {
-		homeReal := n.codexHomeAlias.Resolve(n.home, time.Now(), realHome)
+		homeReal := n.codexHomeAlias.Resolve(n.home, time.Now(), localpath.RealHome)
 		o := ownPersonaWithHome(n.home, homeReal, p.files(), sessionassistant.GuestPathFold(), n.dir, identity.DataDir(n.home))
 		p.persona = &o
 	}

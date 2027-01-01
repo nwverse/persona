@@ -76,9 +76,8 @@ struct AssistantActionBarTests {
     private func ids(_ rows: [AssistantEntries.Row]) -> [String] { rows.map(\.id) }
 
     /// Empty 0-count summary entries (`needsYou`, `running`, `verify`) stay hidden on the collapsed bar to maximize
-    /// chat density, appearing whenever they hold active items or while their tray is open; Finished appears on the
-    /// bar only while its tray is open, reachable from any open tray's header.
-    @Test func finishedIsNotPersistentOnCollapsedBar() {
+    /// chat density. Outside the phone layout, recent completions still open from another tray's header.
+    @Test func recentFinishedOpensFromTheTrayHeader() {
         #expect(ActionTray.allCases == [.needsYou, .running, .verify, .finished, .summary, .canWait])
         let empty = ActionTrayContent(split([]))
         #expect(empty.entries(open: nil) == [])

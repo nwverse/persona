@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 )
 
@@ -25,9 +24,9 @@ func TestAssistantEmptyProfileRetriesFailedSeed(t *testing.T) {
 		}
 		return writeFileAtomic(path, body)
 	}
-	var mu sync.Mutex
+	d := setupProfiles(home)
 	profile := filepath.Join(t.TempDir(), "profiles", "claude")
-	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, write, nil); err == nil {
+	if err := d.prepareProfile(profile, []string{source}, write, nil); err == nil {
 		t.Fatal("seed write failure did not abort the first start")
 	}
 	if _, err := os.Stat(profile); !os.IsNotExist(err) {
@@ -35,7 +34,7 @@ func TestAssistantEmptyProfileRetriesFailedSeed(t *testing.T) {
 	}
 
 	fail = false
-	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, write, nil); err != nil {
+	if err := d.prepareProfile(profile, []string{source}, write, nil); err != nil {
 		t.Fatalf("second start did not retry the seed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(profile, "settings.json")); err != nil {

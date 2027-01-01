@@ -149,7 +149,8 @@ extension ChatView {
     var headerRoom: CGFloat {
         #if os(iOS)
         if compactFloatingActive {
-            return CompactFloatingChromeMetrics.topScrollRoom + (style == .assistant ? topExtra : 0)
+            return CompactFloatingChromeMetrics.topScrollRoom(hasVerticalRail: usesFoldedCompactRail)
+                + (style == .assistant ? topExtra : 0)
         }
         #endif
         // Asked of the whole header, then less what of it stands beside the status bar (`ChatChrome.lift`).

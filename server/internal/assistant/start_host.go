@@ -4,9 +4,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -32,6 +38,55 @@ type launchCustodyMeta struct {
 // origin, else the session that started it (machine/session).
 type startFromKey struct{}
 
+func (s *Service) childCaller(ctx context.Context, machine, session string) (proto.Session, bool, error) {
+	parent, ok := s.session(ctx, machine, session)
+	if !ok || session == "" || parent.SessionID != session || parent.Archived || parent.StartError != "" || parent.Status == proto.StatusOffline ||
+		switchStopped(parent) || parent.Origin == OriginMeeting || parent.Origin == conversationhistory.OriginInbox ||
+		sessionauth.IsMeetingRoomCwd(parent.Cwd) || sessionauth.IsGuestCwd(parent.Cwd, "", "") {
+		return parent, false, errors.New("cannot verify the calling session")
+	}
+	restrictions := s.callerRestrictions(ctx, machine, session)
+	root := requestrole.Visitor(ctx)
+	// VisitorCall already restricts the tools on this tree. Keep its isolation
+	// and require read-only execution even if the process reports full access.
+	if root != "" && root != requestrole.UnsureVisitor && restrictions == (callerRestrictions{external: true}) && s.visitor(ctx, machine, session) == root {
+		return parent, true, nil
+	}
+	if root != "" || restrictions != (callerRestrictions{}) {
+		return parent, false, errors.New("cannot start a child from a restricted or unverified caller")
+	}
+	readonly, err := s.isReadonlyTaskSession(ctx, machine, session)
+	return parent, readonly, err
+}
+
+// checkChildStart checks for revocation. A session row can narrow or veto the
+// admitted result, but never create a grant or select fresh launch defaults.
+func (s *Service) checkChildStart(ctx context.Context, parentMachine, parentSession string, r assistantwire.ResolvedLaunchWire, params map[string]any) error {
+	parent, _ := s.session(ctx, parentMachine, parentSession)
+	ro, roErr := s.isReadonlyTaskSession(ctx, parentMachine, parentSession)
+	limit, _ := s.resolvedLaunchFor(ctx, parentMachine, parentSession)
+	if err := permconfirm.CheckChildParams(parent, limit, ro, roErr, s.models().NamesMode(ctx, r), r, params); err != nil {
+		return err
+	}
+	bc, cwd := s.sessionBoundaryContext(ctx, parentMachine, parentSession)
+	if bc != nil && len(bc.WritableRoots) > 0 {
+		m, _ := s.machineByName(ctx, parentMachine)
+		target, _ := params["cwd"].(string)
+		if !s.sameMachine(parentMachine, string(r.Machine)) {
+			return errors.New("cannot transfer local writable_roots to another computer")
+		}
+		var err error
+		bc, err = gates.LaunchBoundary(bc, m.Home, cwd, target)
+		if err != nil {
+			return err
+		}
+	}
+	if bc.Active() && !proto.MergeBoundaryConstraints(r.BoundaryConstraints, bc).Equal(r.BoundaryConstraints) {
+		return errors.New("the caller's boundaries changed before launch; nothing was started")
+	}
+	return nil
+}
+
 func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, custody launchCustodyMeta) (proto.Session, error) {
 	if t, _ := s.todoNow(custody.TodoID); t.Origin != "" || custody.ParentSession != "" {
 		ctx = context.WithValue(ctx, startFromKey{}, cmp.Or(t.Origin, leaderRef(custody.ParentMachine, custody.ParentSession)))
@@ -39,6 +94,14 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 	s.models().ApplyResolvedToParams(ctx, r, params)
 	if err := custody.confirmed.checkReplacementParams(params); err != nil {
 		return proto.Session{}, err
+	}
+	if isSubagentOrigin(custody.Origin) {
+		if err := s.checkChildStart(ctx, custody.ParentMachine, custody.ParentSession, r, params); err != nil {
+			return proto.Session{}, err
+		}
+		if r.PlanThen != "" {
+			params["plan_then"] = r.PlanThen
+		}
 	}
 	if params["permission_mode"] == "plan" {
 		s.setPlanThen(ctx, string(r.Machine), params, r.Capability)
@@ -64,6 +127,9 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 		s.models().RecordStartFailure(ctx, mid, cmp.Or(launcher, r.LegacyLauncher, r.Runtime), err)
 	} else if res.Session.SessionID != "" {
 		s.recordCustodyResolvedLaunch(ctx, mid, res.Session.SessionID, r, custody)
+		if isSubagentOrigin(custody.Origin) && params["permission_mode"] != nil {
+			custody.confirmed = &PlanTask{spawnedSubagent: true, Permission: r.LegacyMode, Capability: r.Capability}
+		}
 		err = s.checkStartedPermission(ctx, custody.confirmed, mid, res.Session, false)
 	}
 	return res.Session, err

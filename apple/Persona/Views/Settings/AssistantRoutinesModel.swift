@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// What the assistant's pages (Scheduled Tasks, Memory) need from the app: the hub, error reporting, toasts and opening a

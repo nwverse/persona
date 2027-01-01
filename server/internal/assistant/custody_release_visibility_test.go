@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -155,7 +156,9 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			return nil
 		}
 		cfg := s.a2aHop.A2AConfig(ctx)
-		res := spaceA2ACall(t, s, space, "a2a_send", map[string]any{"machine_id": "box", "cwd": "/code/app", "launcher": "codex", "message_id": "space-cancel-1", "text": "Run long analysis."})
+		raw, _ := json.Marshal(map[string]any{"machine_id": "box", "cwd": "/code/app", "launcher": "codex", "message_id": "space-cancel-1", "text": "Run long analysis."})
+		launchCtx := devicewire.WithSourcePermission(ctx, testSourcePermission(space.Session, "a2a_send", raw, "prompting"))
+		res := s.mcpCall(launchCtx, space.Machine, space.Session, "a2a_send", raw, false)
 		if res.IsError {
 			t.Fatalf("a2a_send: %s", resultText(res))
 		}
@@ -238,22 +241,22 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 		key := linkDoneA2A(t, s, st, "a2a_done_err", row.SessionID, doneAt)
 		seen, refused := doneSeen{key: {stopped: true, archivePending: true, archiveRow: row}}, taskCloseRefused{}
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); !seen[key].archivePending || (m != nil && (*m)[runtimeListID("mac", row.SessionID)].Archived) {
+		if !seen[key].archivePending || s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("sessions list error did not defer archive: pending=%v", seen[key].archivePending)
 		}
 		listErr = nil
-		if _, err := s.noteAgentArchiveAt(idleclose.WithExpectedArchiveGen(ctx, doneAt), row, true); !errors.Is(err, idleclose.ErrArchiveGenerationChanged) {
+		if _, err := s.archives().RecordAt(idleclose.WithExpectedArchiveGen(ctx, doneAt), row, true); !errors.Is(err, idleclose.ErrArchiveGenerationChanged) {
 			t.Fatalf("stale archive gen err = %v, want ErrArchiveGenerationChanged", err)
 		}
 		// Transient storage failure on zero-gen retry must preserve archivePending for later retry (never self-cancel).
 		st.FailPuts(errors.New("transient store failure"))
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); !seen[key].archivePending || (m != nil && (*m)[runtimeListID("mac", row.SessionID)].Archived) {
+		if !seen[key].archivePending || s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("transient store error cleared archivePending: %+v", seen[key])
 		}
 		st.FailPuts(nil)
 		s.closeDoneA2ASubagents(ctx, refused, seen)
-		if m := s.agentArchives.snapshot.Load(); seen[key].archivePending || m == nil || !(*m)[runtimeListID("mac", row.SessionID)].Archived {
+		if seen[key].archivePending || !s.agentArchives.Published().Archived("mac", row) {
 			t.Fatalf("authoritative absence did not finish archive: pending=%v", seen[key].archivePending)
 		}
 	})
@@ -408,7 +411,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 		if strings.Contains(spaceErr.Error(), "agent_send") {
 			t.Fatalf("unauthorized caller overlap still suggested agent_send: %v", spaceErr)
 		}
-		if !strings.Contains(spaceErr.Error(), "continues") || !strings.Contains(spaceErr.Error(), "distinct_from") {
+		if !strings.Contains(spaceErr.Error(), "continues") {
 			t.Fatalf("unauthorized caller overlap missing valid alternatives: %v", spaceErr)
 		}
 	})

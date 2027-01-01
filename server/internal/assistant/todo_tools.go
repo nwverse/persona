@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -571,12 +572,12 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		t = s.reconcileUndispatchedWait(ctx, t, now)
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
+			"): " + saved(t, duphints.ReuseText(duphints.ReuseCreate(), s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
 		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
 			"): " + saved(t, ""), nil
 	default:
-		return "Created: " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
+		return "Created: " + saved(t, duphints.ReuseText(duphints.ReuseCreate(), s.activeReuseHints(ctx, self, 3))), nil
 	}
 }
 
@@ -991,7 +992,7 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 	if autonomy.ExecuteTodoManage(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, machine, self), ix, todoID, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, s.todoManageGuard(ctx, machine)) {
 		return "", nil // autonomous: a trusted caller, no privacy boundary and no live work, audited first (todo_gate.go)
 	}
-	r, err := s.ask(ctx, ix)
+	r, err := s.Ask(ctx, ix)
 	if errors.Is(err, errUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", nil
 	}

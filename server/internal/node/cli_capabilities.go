@@ -10,6 +10,8 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,8 +22,8 @@ func (n *Node) cliCapabilityEngine(launcher string) assistantwire.CLIEngine {
 	if engine := assistantwire.EngineForCLIName(launcher); engine != "" {
 		return engine
 	}
-	if runtime := n.runtimes.launcherRuntime(launcher); runtime != nil {
-		return assistantwire.EngineForCLIName(runtime.agent())
+	if runtime := n.runtimes.LauncherRuntime(launcher); runtime != nil {
+		return assistantwire.EngineForCLIName(runtime.Agent())
 	}
 	detail, _ := mprobe.DefaultLauncherCache.CachedDetail(launcher)
 	return assistantwire.EngineForCLIName(detail.Agent)
@@ -34,12 +36,12 @@ func init() {
 }
 
 func (n *Node) cliCapabilities(in assistantwire.CLICapabilitiesRequest) assistantwire.CLICapabilities {
-	return localext.CLICapabilities(in, n.cliCapabilityEngine(in.Launcher), n.home, n.codexHome, n.skillSelection(cmp.Or(in.Cwd, assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"))))
+	return localext.CLICapabilities(in, n.cliCapabilityEngine(in.Launcher), n.home, n.codexHome, n.preparations.Selection(cmp.Or(in.Cwd, assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"))))
 }
 
 // A current profile cannot reconstruct an offline session.
 func (n *Node) addContextInventory(s *proto.Session, p *listRound) {
-	if s.ContextBreakdown() == nil || s.Status == proto.StatusOffline || !filepath.IsAbs(n.home) || s.SourceInstanceID == agyRemoteRuntimeID {
+	if s.ContextBreakdown() == nil || s.Status == proto.StatusOffline || !filepath.IsAbs(n.home) || s.SourceInstanceID == runtimeowner.AgyRemoteRuntimeID {
 		return
 	}
 	profile, _, tools, _ := n.cli(s.Agent).contextSources(s, false)
@@ -52,16 +54,16 @@ func (n *Node) addContextInventory(s *proto.Session, p *listRound) {
 func (n *Node) sessionContextDetail(ctx context.Context, id string) (any, error) {
 	var s *proto.Session
 	if list, at := n.inventory.Probe(); !at.IsZero() {
-		s = localext.ContextSession(list, id, agyRemoteRuntimeID)
+		s = localext.ContextSession(list, id, runtimeowner.AgyRemoteRuntimeID)
 	}
 	if s != nil {
 		if guest, _, _, _, _ := n.guests(nil).Lookup(id, s.Cwd, false); !guest {
 			profile, transcriptPath, tools, deferred := n.cli(s.Agent).contextSources(s, true)
 			assistantDir := assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")
 			return localext.NewContextSources(n.home, profile, transcriptPath, tools, deferred).
-				InAssistant(assistantDir, n.memoryOwner().Dir(cmp.Or(s.Cwd, assistantDir)), n.sessionFlags().Visitor(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.discoverMCP).
+				InAssistant(assistantDir, n.memoryOwner().Dir(cmp.Or(s.Cwd, assistantDir)), n.sessionFlags().Visitor(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.catalog().Discover).
 				Collect(ctx, s)
 		}
 	}
-	return nil, refusal("not_found", i18n.T(i18n.From(ctx), "assistant-conversation_segments.unavailable"), nil)
+	return nil, sessionexec.Refusal("not_found", i18n.T(i18n.From(ctx), "assistant-conversation_segments.unavailable"), nil)
 }

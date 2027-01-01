@@ -261,12 +261,12 @@ var nodeIDMints = map[string]string{
 		"carry); start.continue starts again under the id its failed start listed",
 	"Node.startAsyncIn":   "a background start's session when none is given: session.start with async (agents.start_params; KeepStart)",
 	"Node.runtimeStartOn": "a runtime's new session when none is given: session.start on a runtime (agents.start_params; KeepStart; a visitor's start runs on none)",
-	"Node.prepareCodexEffort": "a Codex thread the node starts for a new Codex Agent: session.start (agents.start_params; KeepStart), panes.agent and " +
+	"codexdaemon.Registry.PrepareEffort": "a Codex thread the node starts for a new Codex Agent: session.start (agents.start_params; KeepStart), panes.agent and " +
 		"session.clear (carry), and an engine switch to Codex (codexCLI.startLeg's)",
-	"seedCodexAppWithSettings": "a thread Codex's app starts for a new Agent in it: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
-	"Node.newDesktopSession":   "a session Claude's desktop app starts: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
-	"orcaLocal.NewID":          "a session the Orca engine starts: session.start in it (agents.start_params; KeepStart; a visitor's start runs in no runtime engine)",
-	"orcaBridgeLocal.StartID":  "an Orca chat's session for a start that names no usable id: session.start in that engine (agents.start_params; KeepStart)",
+	"codexdesktop.seedWithSettings": "a thread Codex's app starts for a new Agent in it: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
+	"Node.newDesktopSession":        "a session Claude's desktop app starts: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
+	"orcaLocal.NewID":               "a session the Orca engine starts: session.start in it (agents.start_params; KeepStart; a visitor's start runs in no runtime engine)",
+	"orcaBridgeLocal.StartID":       "an Orca chat's session for a start that names no usable id: session.start in that engine (agents.start_params; KeepStart)",
 	"Node.forkWith": "a branch or side chat of a Claude Code session: session.fork (the hub: carry, which asks agents.forks and reports the " +
 		"start's end), assistant.aside when the manager gave no id (the manager's own: KeepStart)",
 	"Node.forkRuntime": "a branch of a runtime's Claude conversation: session.fork (carry)",
@@ -280,28 +280,51 @@ var nodeIDMints = map[string]string{
 	"Node.openAssistantCodex": "an assistant conversation's Codex thread: assistant.send of a new conversation (KeepStart), a segment's (Starting)",
 	"Node.spawnAssistantWith": "an assistant conversation's process when none is given: assistant.send (KeepStart), a warm spare (assistant.warm), listed only once an assistant.send takes it, which answers under its id (KeepStart)",
 	// Another id, no session's.
-	"Node.ccPluginInterrupt":       "a message to Claude Code's channel plugin",
-	"Node.ccPluginSend":            "a message to Claude Code's channel plugin",
-	"Node.ccPluginSetSettings":     "a message to Claude Code's channel plugin",
-	"Node.ensureCodexRemote":       "a remote Codex connection's generation",
-	"Node.prepareClaudeTakeover":   "a takeover's token (the takeover resumes the session's own id)",
-	"Node.prepareCodexTakeover":    "a takeover's token (the takeover resumes the session's own id)",
-	"Node.runtimeAsk":              "a runtime's question's key",
-	"Node.sendCodexDesktop":        "a message's client id",
-	"Node.sourceClaudeSettingsFor": "a settings file's name",
-	"Node.startClaude":             "an interactive bridge launch that owns stdin inputs, not a session",
-	"RuntimeHost.runOrcaBridge":    "an Orca bridge connection's instance",
-	"channelStartBook.call":        "a channel start's lease",
-	"Node.sendCodexInput":          "a queued message's client id",
-	"scriptInteractionID":          "an interaction's id",
-	"standby.keep":                 "a spooled hook entry's id",
-	"var processIdentity":          "this node process's instance",
+	"ccplugin.Delivery.Interrupt":                "a message to Claude Code's channel plugin",
+	"ccplugin.Delivery.Send":                     "a message to Claude Code's channel plugin",
+	"ccplugin.Delivery.Settings":                 "a message to Claude Code's channel plugin",
+	"Node.prepareClaudeTakeover":                 "a takeover's token (the takeover resumes the session's own id)",
+	"Node.prepareCodexTakeover":                  "a takeover's token (the takeover resumes the session's own id)",
+	"Node.runtimeAsk":                            "a runtime's question's key",
+	"Node.sourceClaudeSettingsFor":               "a settings file's name",
+	"Node.startClaude":                           "an interactive bridge launch that owns stdin inputs, not a session",
+	"RuntimeHost.runOrcaBridge":                  "an Orca bridge connection's instance",
+	"channelStartBook.call":                      "a channel start's lease",
+	"codexdaemon.Registry.ensureRemote":          "a remote Codex connection's generation",
+	"codexdaemon.Registry.sendInput":             "a queued message's client id",
+	"codexdesktop.Driver.EnqueueCodexDesktop":    "a native desktop queue message's client id",
+	"codexdesktop.Driver.Send":                   "a desktop follow-up message's client id",
+	"codexdesktop.Driver.SendOrHoldCodexDesktop": "a held desktop message's client id",
+	"codexdesktop.Driver.StartCodexDesktopTurn":  "a desktop turn message's client id",
+	"codexdesktop.codexDesktop.request":          "a Codex desktop bus RPC request id",
+	"hooks.InteractionID":                        "a hook interaction",
+	"hooks.Observer.Notify":                      "a spooled notification",
+	"hooks.Spool.keepHookEvent":                  "a deferred hook event",
+	"hooks.ScriptInteractionID":                  "an interaction's id",
+	"standby.keep":                               "a spooled hook entry's id",
+	"var processIdentity":                        "this node process's instance",
+}
+
+// nodeIDMintDirs are the node packages scanned by TestEveryIDTheNodeMakesIsListed, with the optional prefix added to
+// subpackage entries in nodeIDMints.
+var nodeIDMintDirs = []struct{ dir, prefix string }{
+	{filepath.Join("..", "node"), ""},
+	{filepath.Join("..", "node", "agentexec", "claude", "ccplugin"), "ccplugin."},
+	{filepath.Join("..", "node", "hooks"), "hooks."},
+	{filepath.Join("..", "node", "agentexec", "codex", "codexdaemon"), "codexdaemon."},
+	{filepath.Join("..", "node", "agentexec", "codex", "codexdesktop"), "codexdesktop."},
 }
 
 // TestEveryIDTheNodeMakesIsListed: see nodeIDMints.
 func TestEveryIDTheNodeMakesIsListed(t *testing.T) {
 	t.Parallel()
-	found := nodeIDMakers(t, filepath.Join("..", "node"))
+	var found []string
+	for _, pkg := range nodeIDMintDirs {
+		for _, name := range nodeIDMakers(t, pkg.dir) {
+			found = append(found, pkg.prefix+name)
+		}
+	}
+	slices.Sort(found)
 	for _, name := range found {
 		if nodeIDMints[name] == "" {
 			t.Errorf("node's %s makes an id (newUUID, or a Codex thread): list it in nodeIDMints with what it names; a session's "+
@@ -317,7 +340,7 @@ func TestEveryIDTheNodeMakesIsListed(t *testing.T) {
 }
 
 // nodeIDMakers are the functions (a method as Type.name; a package-level variable as var name) of the package in dir that
-// call newUUID or name "thread/start".
+// call newUUID or uuid.NewString, or name "thread/start".
 func nodeIDMakers(t *testing.T, dir string) []string {
 	t.Helper()
 	var out []string
@@ -327,6 +350,10 @@ func nodeIDMakers(t *testing.T, dir string) []string {
 			case *ast.CallExpr:
 				id, ok := c.Fun.(*ast.Ident)
 				found = found || ok && id.Name == "newUUID"
+				if fn, ok := c.Fun.(*ast.SelectorExpr); ok && fn.Sel.Name == "NewString" {
+					pkg, ok := fn.X.(*ast.Ident)
+					found = found || ok && pkg.Name == "uuid"
+				}
 			case *ast.BasicLit:
 				s, _ := strconv.Unquote(c.Value)
 				found = found || s == "thread/start"

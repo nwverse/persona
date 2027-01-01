@@ -125,7 +125,7 @@ func TestClaimedQuestionCancellationSurvivesDisconnectAndExpiry(t *testing.T) {
 	ix := resumable("cancel-race")
 	ix.Kind, ix.CanCancel = proto.IxQuestion, true
 	ix.ExpiresAt = time.Now().Add(100 * time.Millisecond)
-	s.record(ix)
+	s.Record(ix)
 	p := pendCard(s, cardbooktest.Card{Ix: ix})
 	result := make(chan error, 1)
 	go func() { result <- s.resolve(ix.ID, proto.Resolution{Cancel: true}) }()

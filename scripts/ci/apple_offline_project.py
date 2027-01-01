@@ -86,13 +86,18 @@ SOURCES = {
         {"path": "Shared/ExtensionNotificationActions.swift"},
     ],
 }
+# Keep the direct identity product even when a target also consumes extension DTOs.
+# The host and PersonaTests both name SessionKey; neither imports it through the other.
+WIRE_PRODUCTS = (
+    {"package": "PersonaWire"},
+    {"package": "PersonaWire", "product": "PersonaExtensionWire"},
+)
 DEPENDENCIES = {
     "Persona": [
         {"target": "PersonaWatch"},
         {"target": "PersonaShare"},
         {"sdk": "LiveCommunicationKit.framework", "weak": True},
-        {"package": "PersonaWire"},
-        {"package": "PersonaWire", "product": "PersonaExtensionWire"},
+        *WIRE_PRODUCTS,
         {"package": "PersonaClientInfo"},
         {"package": "PersonaAppCore"},
         # The host renders charts; the geometry suite runs in SwiftPM, not in PersonaTests.
@@ -114,8 +119,7 @@ DEPENDENCIES = {
         {"package": "TasksKernel", "product": "TaskWorkspace"},
     ],
     "PersonaTests": [
-        {"package": "PersonaWire"},
-        {"package": "PersonaWire", "product": "PersonaExtensionWire"},
+        *WIRE_PRODUCTS,
         {"package": "PersonaClientInfo"},
         {"package": "PersonaAppCore"},
         {"package": "PersonaAssistant"},
@@ -132,13 +136,11 @@ DEPENDENCIES = {
         {"package": "PersonaTerminalVT"},
     ],
     "PersonaWidgets": [
-        {"package": "PersonaWire"},
-        {"package": "PersonaWire", "product": "PersonaExtensionWire"},
+        *WIRE_PRODUCTS,
         {"package": "PersonaClientInfo"},
     ],
     "PersonaNotify": [
-        {"package": "PersonaWire"},
-        {"package": "PersonaWire", "product": "PersonaExtensionWire"},
+        *WIRE_PRODUCTS,
     ],
 }
 OFFLINE_ACTION = {

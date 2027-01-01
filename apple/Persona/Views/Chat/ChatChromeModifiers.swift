@@ -29,12 +29,16 @@ extension ChatView {
             isHosted: host != nil
         )
     }
+    /// True when iPhone Duo's folded cover screen vertical rail is active for compact floating chrome.
+    var usesFoldedCompactRail: Bool {
+        duoFoldedCodexEdge != nil
+    }
     #endif
 
     /// Whether vertical system toolbar items (`sideBarItems`) are hosted in the navigation bar's side column.
     var showsSystemSideBar: Bool {
         #if os(iOS)
-        sideBars && !usesExpandedSideHeaderCapsuleOnly
+        sideBars && !usesExpandedSideHeaderCapsuleOnly && !(compactFloatingActive && usesFoldedCompactRail)
         #else
         sideBars
         #endif
@@ -269,7 +273,8 @@ extension ChatView {
             isHostedSheet: host != nil,
             isChatPane: pane == .chat,
             isPickMode: pick.on,
-            isSideBars: sideBars
+            isSideBars: sideBars,
+            hasFoldedDuoRail: usesFoldedCompactRail
         )
     }
 
@@ -330,7 +335,11 @@ extension ChatView {
         let s = session
         let isWorking = status.isActive
         let canInterrupt = s?.canInterrupt == true
-        let showTerminal = style == .dev && s?.canTerminal == true
+        let showTerminal = CompactFloatingChromeState.showsCompactTerminalShortcut(
+            isAgentChat: style == .dev,
+            canTerminal: s?.canTerminal == true,
+            placements: headerShellPlacements
+        )
         let queuedCount = (s?.queued ?? []).count
         let showScroll: Bool = {
             #if DEBUG

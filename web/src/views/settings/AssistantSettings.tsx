@@ -70,7 +70,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   dictation_transcription_ready?: boolean;
   manager?: string;
   default_permission_mode?: string;
-  readonly_mode?: "sandbox" | "prompt";
   machine_id?: string;
   /** The main chat and the node it is routed through (not where it runs: `MainExecution`'s location). */
   main?: string;
@@ -405,7 +404,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [permissionConfirmOpen, setPermissionConfirmOpen] = useState(false);
   const pendingPermissionMode = useRef<string>(BYPASS_MODE);
-  const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [replyWakeBusy, setReplyWakeBusy] = useState(false);
   const setReplyWakeDefault = async (value: "immediate" | "deferred" | "none") => {
@@ -498,16 +496,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     void savePermissionMode(mode, false);
   };
   const confirmPermission = () => void savePermissionMode(pendingPermissionMode.current, true);
-  const setReadonlyMode = async (mode: "sandbox" | "prompt") => {
-    setReadonlyBusy(true);
-    try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { readonly_mode: mode } });
-      if (r.manager !== manager || r.readonly_mode !== mode) throw new Error(t("settings-assistantsettings.readonly_mode_unconfirmed"));
-      setInfo((i) => i ? { ...i, readonly_mode: r.readonly_mode } : i);
-    } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally { setReadonlyBusy(false); }
-  };
   const [deliveryBusy, setDeliveryBusy] = useState(false);
   const setDeliveryGate = async (gate: string) => {
     setDeliveryBusy(true);
@@ -1684,15 +1672,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             onChange={(e) => void setPermission(e.target.value)}>
             <option value="" disabled>{t("settings-assistantsettings.default_permissions_unset")}</option>
             {permissionModes().map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
-          </select>
-        </Row>
-        <Row label={t("settings-assistantsettings.readonly_mode")} hint={t("settings-assistantsettings.readonly_mode_hint")} wrapHint stackOnNarrow anchor="readonly-mode">
-          <select aria-label={t("settings-assistantsettings.readonly_mode")} value={info?.readonly_mode ?? "sandbox"}
-            disabled={!info || info.manager !== manager || readonlyBusy}
-            className={settingsFieldClass}
-            onChange={(e) => void setReadonlyMode(e.target.value as "sandbox" | "prompt")}>
-            <option value="sandbox">{t("settings-assistantsettings.readonly_mode_sandbox")}</option>
-            <option value="prompt">{t("settings-assistantsettings.readonly_mode_prompt")}</option>
           </select>
         </Row>
       </Group>

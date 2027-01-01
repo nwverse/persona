@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The height the chat page has (the list and the composer together), for what sits above the composer to size

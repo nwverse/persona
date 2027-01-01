@@ -26,7 +26,7 @@ export const wire = await import(wireUrl.href);
 
 // The helper's frames: a u32 little-endian length, a tag byte, then the fields.
 const MAX_FRAME = 16 * 1024 * 1024;
-export const Command = {config: 1, create: 2, dispatch: 3, flush: 4, drain: 5, close: 6, reencode: 7, samples: 8, transport: 9, sort: 10, state: 11, projection: 12, sync: 13, drainLaunch: 14};
+export const Command = {config: 1, create: 2, dispatch: 3, flush: 4, drain: 5, close: 6, reencode: 7, samples: 8, transport: 9, sort: 10, state: 11, projection: 12, sync: 13, drainLaunch: 14, lookColors: 15};
 export const Record = {ok: 1, error: 2, changed: 3, effect: 4, sample: 5, end: 6};
 export const PayloadKind = {latest: 1, newer: 2, reloaded: 3, older: 4, range: 5, frame: 6};
 export const WireType = {
@@ -288,6 +288,10 @@ class HostCore {
   }
   async projection(kind, input) {
     return this.projectionJSON(JSON.stringify({kind, input}));
+  }
+  async lookColors(rgba) {
+    const value = await this.#call(Command.lookColors, rgba);
+    return JSON.parse(Buffer.from(value).toString('utf8'));
   }
 
   #flag(value) {

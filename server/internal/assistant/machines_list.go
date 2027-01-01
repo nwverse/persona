@@ -23,11 +23,7 @@ func known(v any) machineFact           { return placementrank.KnownFact(v) }
 func unknown(reason string) machineFact { return placementrank.UnknownFact(reason) }
 
 func (s *Service) silentNode(d Device, sample *proto.MetricSample, now time.Time) (bool, time.Duration) {
-	var connectedAt time.Time
-	if d.Reachable && sample != nil && s.devs != nil {
-		connectedAt = s.devs.ConnectedAt(d.ID)
-	}
-	return placementrank.SilentNode(d, sample, connectedAt, now)
+	return placementrank.SilentNode(d, sample, s.logicalHistory().PhysicalConnectedAt(d.ID, d.Reachable), now)
 }
 
 func (s *Service) isHubMachine(ctx context.Context, d Device, m *proto.Machine) bool {
@@ -64,20 +60,19 @@ func (s *Service) collectMachineSnapshots(ctx context.Context, excludeSpaceSessi
 	admCfg := s.admissionSettings(ctx)
 	snaps := make([]machineResourceSnapshot, 0, len(listed.Devices))
 	for _, d := range listed.Devices {
+		d, physical := s.logicalHistory().PhysicalDeviceState(d)
+		if !physical {
+			continue
+		}
 		m, sample, outdated := s.devs.MachineResources(d.ID)
 		now := s.machineNowTime()
 		row := placementrank.NewMachineFacts(d.ID, d.Name, s.secretFill().Fact(d))
-		sum := assistantwire.MachineResourceSummary{
-			ID:    wireids.MachineID(d.ID),
-			Name:  d.Name,
-			State: assistantwire.MachineResourceStatePending,
-			IsHub: s.isHubMachine(ctx, d, m),
-		}
+		sum := assistantwire.MachineResourceSummary{ID: wireids.MachineID(d.ID), Name: d.Name, State: assistantwire.MachineResourceStatePending, IsHub: s.isHubMachine(ctx, d, m)}
 		stale, silent := s.silentNode(d, sample, now)
 		placementrank.RecordConnection(&row, &sum, d, m, stale, silent)
 		placementrank.RecordPlatform(&row, &sum, d, m, outdated)
 		if sample != nil {
-			placementrank.RecordResourceSample(&row, &sum, d, sample, s.devs.ConnectedAt(d.ID), now)
+			placementrank.RecordResourceSample(&row, &sum, d, sample, s.logicalHistory().PhysicalConnectedAt(d.ID, true), now)
 		}
 		if d.Reachable {
 			if shown, ok := s.devs.Shown(d.ID); ok && !shown.Listed {

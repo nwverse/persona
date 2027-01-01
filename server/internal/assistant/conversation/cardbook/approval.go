@@ -3,6 +3,7 @@ package cardbook
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -657,4 +658,37 @@ func (b *Book) NoteOnApproval(id string, at time.Time, note func()) (proto.Inter
 	}
 	note()
 	return c.displayLocked(), true
+}
+
+// LocalPreparedCard reports whether id is a local card or a prepared card that
+// has not reached a terminal state. The durable replay uses it to avoid
+// re-running a request this manager already owns.
+func (b *Book) LocalPreparedCard(id string) bool {
+	v, ok := b.View(id)
+	return ok && (v.Local() || v.HasPrepared() && !v.PreparedTerminal())
+}
+
+// LivePreparedCreatedAt reports the creation time of a live durable prepared card.
+func (b *Book) LivePreparedCreatedAt(id string) (time.Time, bool) {
+	v, ok := b.View(id)
+	if !ok || !v.PreparedDurable() {
+		return time.Time{}, false
+	}
+	return v.Ix().CreatedAt, true
+}
+
+// ExplanationInput returns the tool input of a told, unclaimed, plain
+// permission card the owner is allowed to explain. All privacy/shape gates are
+// evaluated here so the HTTP route only decides whether the feature is on.
+func (b *Book) ExplanationInput(id string, created time.Time) (string, json.RawMessage) {
+	v, ok := b.View(id)
+	if !ok || v.Claimed() || !v.Told() {
+		return "", nil
+	}
+	ix := v.Ix()
+	if !ix.CreatedAt.Equal(created) || ix.Kind != proto.IxPermission || ix.Private || ix.Secret ||
+		len(ix.Fields) != 0 || ix.EditableText != "" {
+		return "", nil
+	}
+	return ix.ToolName, ix.ToolInput
 }

@@ -314,7 +314,6 @@ type Devices struct {
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
 	reqPrefix     string
 	reqSeq        atomic.Uint64
-	backfillGate  readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
 	jitterFn      func(max time.Duration) time.Duration
 	resyncGate    resyncGate // bounds concurrent fleet resync handshakes / rehooks (resync_throttle.go)
 	stateLoadGate resyncGate // independent leaf gate for state.load DB reads (resync_throttle.go)
@@ -1004,7 +1003,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
-	if p.Method == "session.items" && isBackfillItemsParams(params) {
+	if isBackfillRead(p.Method, p.Backfill || devicewire.IsBackfillRead(ctx)) {
 		release, acqErr := d.acquireBackfillRead(ctx, m)
 		if acqErr != nil {
 			return nil, acqErr
@@ -1069,6 +1068,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.history" {
 		out = m.historyTold(out)
 	}
+	m.noteRoster(p.Method, out)
 	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}
@@ -1526,7 +1526,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
-	if method == "session.items" && isBackfillItemsParams(params) {
+	if isBackfillRead(method, devicewire.IsBackfillRead(ctx)) {
 		release, err := d.acquireBackfillRead(ctx, m)
 		if err != nil {
 			return nil, err
@@ -1556,6 +1556,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 		m.recordModeSet(actor, sid, from, to, out)
 	}
 	d.observeQuotaCheck(method, out)
+	m.noteRoster(method, out)
 	if method == "node.doctor" || method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, method, params, out)
 	}

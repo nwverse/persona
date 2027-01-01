@@ -151,7 +151,7 @@ func (h *Manager) BindNodeStorageRun(ctx context.Context, machineID, extensionID
 		return "", &rpc.Error{Code: extension.CodePermissionDenied, Message: "storage.bind: no active host lease"}
 	}
 	if !pl.Record.UsesPublicRuntime() || pl.Record.Granted.Storage == nil {
-		return "", storeError(ctx, storage.ErrDenied)
+		return "", storage.CallError(ctx, storage.ErrDenied)
 	}
 	boundRun, err := nodecallback.MachineBoundRun(
 		machineID,
@@ -161,15 +161,15 @@ func (h *Manager) BindNodeStorageRun(ctx context.Context, machineID, extensionID
 		processRun,
 	)
 	if err != nil {
-		return "", storeError(ctx, storage.ErrDenied)
+		return "", storage.CallError(ctx, storage.ErrDenied)
 	}
 	backend, err := ps.storageBackend()
 	if err != nil {
-		return "", storeError(ctx, err)
+		return "", storage.CallError(ctx, err)
 	}
 	scope, err := ps.storageScope(pl, boundRun)
 	if err != nil || scope.Granted == nil {
-		return "", storeError(ctx, storage.ErrDenied)
+		return "", storage.CallError(ctx, storage.ErrDenied)
 	}
 	scope.Start = true
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -177,7 +177,7 @@ func (h *Manager) BindNodeStorageRun(ctx context.Context, machineID, extensionID
 	initial, _ := json.Marshal(storage.NewState())
 	_, err = backend.ExtensionStorage(call, scope, initial, storage.BindRun(scope.Run))
 	if err != nil {
-		return "", storeError(ctx, err)
+		return "", storage.CallError(ctx, err)
 	}
 	return boundRun, nil
 }

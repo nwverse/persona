@@ -88,7 +88,7 @@ func (c *ProcessCache) Read(
 
 // PaneProcesses are the agent processes in front whose ORCA_PANE_KEY is the pane, claude first.
 func (h *Host) PaneProcesses(ctx context.Context, pane host.PaneRef) ([]int, error) {
-	procs, err := h.local.Processes(ProcessesMaxAge)
+	procs, err := h.probes.Processes(ProcessesMaxAge)
 	if err != nil {
 		return nil, err
 	}

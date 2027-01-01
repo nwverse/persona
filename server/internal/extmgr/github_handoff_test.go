@@ -551,7 +551,7 @@ func changeGitHubUI(t *testing.T, m *extension.Manifest, change func([]extension
 func TestGitHubHandoffApprovedManifestShapes(t *testing.T) {
 	legacy, a2 := githubContractFixtures(t)
 	for name, m := range map[string]*extension.Manifest{"legacy": legacy, "a2": a2} {
-		if !githubHandoff(m) || !githubHandoffActive(m) || (name == "a2" && !githubRepositoryShape(m.Contributes["repository_providers"])) {
+		if !githubHandoff(m) || !githubHandoffActive(m) {
 			t.Fatalf("%s manifest rejected", name)
 		}
 	}

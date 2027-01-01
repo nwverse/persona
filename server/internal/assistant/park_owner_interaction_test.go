@@ -210,7 +210,7 @@ func TestParkedLinkedInteractionIsOneOwnerAskAndResolvesThroughTheExistingPath(t
 	s, f, todo, store := newParkOwnerService(t)
 	ix := parkOwnerPrompt()
 	pendCard(s, cardbooktest.Card{Ix: ix, Told: true})
-	s.record(ix)
+	s.Record(ix)
 	releaseParkWorker(t, s, todo.ID)
 	if _, err := reviewErr(s, todo.ID, parkExternalInteractionArgs("external_event", ix.ID)); err != nil {
 		t.Fatal(err)

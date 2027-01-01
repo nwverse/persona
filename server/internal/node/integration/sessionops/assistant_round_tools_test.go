@@ -67,9 +67,9 @@ func TestMCPToolsForwardsToolSet(t *testing.T) {
 	n.configure()
 	ask := mcpRelay(t, n)
 	req := mcpTools(false, "sess-round")
-	req["tool_set"] = nodeassistant.W123RoundToolSet
-	if got := ask(req); got["tool_set"] != nodeassistant.W123RoundToolSet {
-		t.Fatalf("relayed %v, want tool_set %q", got, nodeassistant.W123RoundToolSet)
+	req["tool_set"] = nodeassistant.RoundToolSet
+	if got := ask(req); got["tool_set"] != nodeassistant.RoundToolSet {
+		t.Fatalf("relayed %v, want tool_set %q", got, nodeassistant.RoundToolSet)
 	}
 	// Any other process asks for none, and none is passed on: the whole list.
 	if got := ask(mcpTools(false, "sess-other")); got["tool_set"] != "" && got["tool_set"] != nil {

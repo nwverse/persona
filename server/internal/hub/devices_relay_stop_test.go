@@ -58,7 +58,7 @@ func newRelayStopTestHub(t *testing.T) (*Hub, *atomic.Int32, func()) {
 		wsConnections: map[*client]struct{}{},
 		clients:       map[*client]struct{}{},
 	}
-	h.devices.kept = map[string]string{"m1": "mgr-1"}
+	h.restoreKeepers(map[string]string{"m1": "mgr-1"})
 	h.bus.current = map[string]*busConn{
 		"mgr-1": {peer: hubPeer},
 	}

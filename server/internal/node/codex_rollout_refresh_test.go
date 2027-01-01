@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"log"
 	"maps"
 	"os"
@@ -24,6 +23,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -63,7 +65,7 @@ func TestCodexListKeepsHistoryDuringTitleReload(t *testing.T) {
 				writeIndex(original, now.Add(-time.Minute))
 
 				var logs bytes.Buffer
-				index := n.codices.index
+				index := n.codexPool.Index()
 				n.logger = log.New(&logs, "", 0)
 				assertList := func(wantTitle string) {
 					t.Helper()
@@ -109,7 +111,7 @@ func TestCodexListKeepsHistoryDuringTitleReload(t *testing.T) {
 				})
 				if reader == "index warm-up" {
 					index.Invalidate(home)
-					go n.indexCodexHome(home, time.Now().Add(codexhome.DefaultListWait))
+					go n.IndexCodexHome(home, time.Now().Add(codexhome.DefaultListWait))
 				} else {
 					go threadTitle(home, id)
 				}
@@ -157,7 +159,7 @@ func TestCodexListKeepsCompletedRolloutsDuringHomeIndexScan(t *testing.T) {
 				home := canonicalCodexHome(n.codexHome(), n.home)
 				const id = "bef00000-0000-4000-8000-000000000011"
 				path := writeCodexTestRollout(t, home, id, n.home, "codex-tui", "cli", time.Now())
-				index := n.codices.index
+				index := n.codexPool.Index()
 				var baseline proto.Session
 				if tc.firstScan {
 					// A rollout lookup can complete before the first home index scan has verified the home.
@@ -175,13 +177,13 @@ func TestCodexListKeepsCompletedRolloutsDuringHomeIndexScan(t *testing.T) {
 				var logs bytes.Buffer
 				n.logger = log.New(&logs, "", 0)
 				index = codexhome.NewHomeIndex(0, 0, tc.expiredGrace)
-				n.codices.index = index
+				fixtureIndex(n, index)
 				if !tc.firstScan {
 					primeCodexHome(index, home, true, false, time.Minute)
 					index.Invalidate(home)
 				}
 				entered, release := blockCodexGlobsFor(t, n, home, &codexAppDBGlob)
-				n.indexCodexHome(home, time.Time{})
+				n.IndexCodexHome(home, time.Time{})
 				select {
 				case <-entered:
 				case <-time.After(2 * time.Second):
@@ -195,8 +197,8 @@ func TestCodexListKeepsCompletedRolloutsDuringHomeIndexScan(t *testing.T) {
 				if !wantUnavailable {
 					// Force the list to use the completed byID even though an ordinary lookup would rescan.
 					expireRollouts(home, false)
-					n.cacheCodexSourcePath(id, path, "")
-					if src, ok := n.codexSource(id); !ok || src.path != "" {
+					n.codexPool.CacheSourcePath(id, path, "")
+					if src, ok := n.codexPool.Source(id); !ok || src.Path() != "" {
 						t.Fatal("could not clear the remembered rollout path")
 					}
 				}
@@ -256,7 +258,7 @@ func TestCodexListKeepsCompletedRolloutsDuringHomeIndexScan(t *testing.T) {
 				} else if !strings.Contains(logs.String(), "reason=scan_or_probe_stalled snapshot_rows=1") {
 					t.Fatalf("unavailable home log = %q, want scan_or_probe_stalled with one completed row", &logs)
 				}
-				if !n.codexHomeStalled(home) || n.codexHomeReadable(home, time.Now().Add(codexhome.DefaultListWait)) {
+				if !n.codexHomeStalled(home) || n.CodexHomeReadable(home, time.Now().Add(codexhome.DefaultListWait)) {
 					t.Fatal("list changed the in-flight index availability")
 				}
 
@@ -294,7 +296,7 @@ func TestCodexListRejectsIneligibleHomeIndexSnapshots(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := boundedTestNode(t)
 				home := canonicalCodexHome(n.codexHome(), n.home)
-				index := n.codices.index
+				index := n.codexPool.Index()
 
 				// Establish the named previous scan outcome through the real
 				// public Scan completion path, then invalidate it so the status
@@ -419,9 +421,9 @@ func TestCodexListRolloutCacheContention(t *testing.T) {
 					missing = "bef00000-0000-4000-8000-000000000013"
 				)
 				path := writeCodexTestRollout(t, home, id, n.home, "codex-tui", "cli", time.Now())
-				index := n.codices.index
+				index := n.codexPool.Index()
 				index = codexhome.NewHomeIndex(0, 0, grace)
-				n.codices.index = index
+				fixtureIndex(n, index)
 				baseline := requireCodexSession(t, n.codexSessions(map[string]bool{}), id)
 				if baseline.Status != proto.StatusOffline || !baseline.Capabilities.Read {
 					t.Fatalf("baseline is not readable history: %+v", baseline)
@@ -506,7 +508,7 @@ func TestCodexListKeepsCompletedRolloutsDuringOlderRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := boundedTestNode(t)
 		n.hosts = host.NewRegistry(&fakeTakeoverLauncherHost{kind: host.Herdr})
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
+		n.takeovers.lockHeld = func(codexdaemon.Source) bool { return false }
 		home := canonicalCodexHome(n.codexHome(), n.home)
 		const (
 			known   = "bef00000-0000-4000-8000-000000000001"
@@ -520,7 +522,7 @@ func TestCodexListKeepsCompletedRolloutsDuringOlderRefresh(t *testing.T) {
 		path := writeCodexTestRollout(t, home, known, n.home, "codex-tui", "cli", now)
 		otherPath := writeCodexTestRollout(t, home, other, n.home, "codex-tui", "cli", now.Add(-time.Second))
 		agedPath := writeCodexTestRollout(t, home, aged, n.home, "codex-tui", "cli", now.AddDate(0, 0, -31))
-		n.registerCanonicalCodex(home, aged, agedPath)
+		n.codexPool.RegisterCanonical(home, aged, agedPath)
 		if err := os.WriteFile(filepath.Join(home, "session_index.jsonl"),
 			[]byte(`{"id":"`+known+`","thread_name":"`+title+`"}`+"\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -552,11 +554,11 @@ func TestCodexListKeepsCompletedRolloutsDuringOlderRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 		expireRollouts(home, true)
-		index := n.codices.index
+		index := n.codexPool.Index()
 		const grace = 2 * time.Second
 		index.Invalidate(home)
 		index = codexhome.NewHomeIndex(0, 0, grace)
-		n.codices.index = index
+		fixtureIndex(n, index)
 		primeCodexHome(index, home, true, false, time.Minute)
 		index.Invalidate(home)
 		entered, release := blockCodexGlobsFor(t, n, home, &rolloutRefreshGlob)
@@ -573,7 +575,7 @@ func TestCodexListKeepsCompletedRolloutsDuringOlderRefresh(t *testing.T) {
 		}
 
 		// Force one row to use the completed byID rather than its registry path.
-		n.cacheCodexSourcePath(other, otherPath, "")
+		n.codexPool.CacheSourcePath(other, otherPath, "")
 		start := time.Now()
 		if during := encode(list()); !bytes.Equal(during, want) {
 			t.Fatalf("list changed during the slow older-day refresh\nbefore: %s\nduring: %s", want, during)
@@ -608,10 +610,10 @@ func TestCodexListKeepsCompletedRolloutsDuringOlderRefresh(t *testing.T) {
 
 		// A miss in that snapshot is inconclusive. It cannot erase a remembered path.
 		movedPath := filepath.Join(filepath.Dir(path), "rollout-moved-"+moved+".jsonl")
-		n.registerCanonicalCodex(home, moved, movedPath)
-		src, _ := n.codexSource(moved)
+		n.codexPool.RegisterCanonical(home, moved, movedPath)
+		src, _ := n.codexPool.Source(moved)
 		n.listedCodexSource(moved, src, pass.codexFacts())
-		if after, _ := n.codexSource(moved); after.path != movedPath {
+		if after, _ := n.codexPool.Source(moved); after.Path() != movedPath {
 			t.Fatal("an in-progress relist erased a remembered path")
 		}
 
@@ -655,13 +657,13 @@ func TestCodexListRejectsFirstRolloutRefreshWithoutSnapshot(t *testing.T) {
 		home := canonicalCodexHome(n.codexHome(), n.home)
 		const id = "bef00000-0000-4000-8000-000000000004"
 		path := writeCodexTestRollout(t, home, id, n.home, "codex-tui", "cli", time.Now())
-		n.registerCanonicalCodex(home, id, path)
-		n.codices.lastRows = map[string]proto.Session{id: {
+		n.codexPool.RegisterCanonical(home, id, path)
+		fixtureList(n, proto.Session{
 			SessionID: id, SourceThreadID: id, SourceKind: "codex_history", Status: proto.StatusIdle,
 			Capabilities: &proto.SessionCapabilities{Read: true},
-		}}
+		})
 		// Independently verify the home to exercise the missing rollout snapshot guard.
-		index := n.codices.index
+		index := n.codexPool.Index()
 		if !index.Available(home, time.Now().Add(codexhome.DefaultListWait), func() (time.Duration, bool) { return time.Second, true }) {
 			t.Fatal("could not prime index readiness")
 		}
@@ -702,9 +704,15 @@ func TestCodexListRejectsFirstRolloutRefreshWithoutSnapshot(t *testing.T) {
 func TestCodexListUsesCachedAppReadersDuringRolloutRefresh(t *testing.T) {
 	home := t.TempDir()
 	const id = "bef00000-0000-4000-8000-000000000006"
-	src := codexSource{home: home, thread: id}
-	app := &codexAppState{}
-	codexAppStates.Store(home, codexAppStateCache{state: app})
+	src := codexdaemon.NewSource(home, id, "")
+	app := codexdesktop.LoadSidebar(home, func(string) (appdb.Snapshot, error) {
+		var snapshot appdb.Snapshot
+		snapshot.SetProjects(map[string]appdb.CodexAppProject{})
+		return snapshot, nil
+	})
+	if app == nil {
+		t.Fatal("missing seeded sidebar")
+	}
 	seedCodexAppRows(home, map[string]appdb.Thread{id: {ID: id}}, nil, nil)
 	seedCodexPagedRows(home, map[string]appdb.Thread{id: {ID: id, Paginated: true}})
 
@@ -716,7 +724,7 @@ func TestCodexListUsesCachedAppReadersDuringRolloutRefresh(t *testing.T) {
 	codexAppDBGlob, codexNumberedDBGlob = noGlob, noGlob
 	t.Cleanup(func() {
 		codexAppDBGlob, codexNumberedDBGlob = appGlob, numberedGlob
-		codexAppStates.Delete(home)
+
 		appdb.StateRows.Invalidate(home)
 		appdb.PagedRows.Invalidate(home)
 	})
@@ -742,95 +750,96 @@ func assertCodexRefreshUnavailable(t *testing.T, row proto.Session) {
 
 func TestCodexListKeepsJoinedLiveHerdrPaneStableDuringRolloutRefresh(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
-	synctest.Test(t, func(t *testing.T) {
-		n := boundedTestNode(t)
-		n.hosts = host.NewRegistry(&fakeTakeoverLauncherHost{kind: host.Herdr})
-		n.takeovers.lockHeld = func(codexSource) bool { return false }
-		home := canonicalCodexHome(n.codexHome(), n.home)
-		const (
-			id     = "bef00000-0000-4000-8000-000000000010"
-			todoID = "todo_eaac6170309dfb5a"
-		)
-		now := time.Now()
-		path := writeCodexTestRollout(t, home, id, n.home, "codex-tui", "cli", now)
-		n.registerCanonicalCodex(home, id, path)
-		recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", TodoCreationID: todoID})
-		owner := &codexRemote{
-			n:     n,
-			spec:  proto.CodexServer{ID: "discovered-live", Home: home},
-			ready: true,
-			threads: map[string]remoteThread{
-				id: {id: id, publicID: id, status: proto.StatusDone, joined: true, cwd: n.home, model: "gpt-5.4", effort: "high"},
-			},
-		}
-		n.codices.mu.Lock()
-		n.codices.remotes["discovered-live"] = owner
-		n.codices.mu.Unlock()
-		seedLiveAgent(n, id, host.Agent{
-			Agent: "codex", PaneID: "w7:p3", TabID: "w7:t3", WorkspaceID: "w7",
-			Cwd: n.home, ForegroundCwd: n.home, AgentStatus: proto.StatusDone,
-			Tokens: map[string]string{"persona_todo_ref": todoID + "@m1/" + id},
-		})
-
-		list := func() []proto.Session { return n.sessionList(context.Background(), false) }
-		encodeRow := func(rows []proto.Session) []byte {
-			t.Helper()
-			data, err := json.Marshal(requireCodexSession(t, rows, id))
-			if err != nil {
-				t.Fatal(err)
-			}
-			return data
-		}
-
-		baselineRows := list()
-		baseline := requireCodexSession(t, baselineRows, id)
-		if !baseline.StartedByPersona || baseline.CreationID() != todoID ||
-			baseline.PaneID != "w7:p3" || baseline.Host != "herdr" || baseline.SpaceKind != "herdr" || baseline.SpaceID != "w7" ||
-			baseline.SourceKind != "" || baseline.CodexRoute != codexdaemon.RouteAppServer ||
-			baseline.Capabilities == nil || !baseline.Capabilities.Terminal {
-			t.Fatalf("unexpected baseline live pane row: %+v (caps=%+v)", baseline, baseline.Capabilities)
-		}
-		want := encodeRow(baselineRows)
-
-		expireRollouts(home, true)
-		const grace = 2 * time.Second
-		index := codexhome.NewHomeIndex(0, 0, grace)
-		n.codices.index = index
-		primeCodexHome(index, home, true, false, time.Minute)
-		index.Invalidate(home)
-		entered, release := blockCodexGlobsFor(t, n, home, &rolloutRefreshGlob)
-		first := encodeRow(list())
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("rollout refresh did not reach the glob hook")
-		}
-		refresh := rolloutCacheFor(home).refresh.Load()
-		synctest.Sleep(750 * time.Millisecond)
-
-		if !bytes.Equal(first, want) {
-			t.Fatalf("live herdr pane row changed when rollout refresh started\nbefore: %s\nfirst:  %s", want, first)
-		}
-		if during := encodeRow(list()); !bytes.Equal(during, want) {
-			t.Fatalf("live herdr pane row changed during grace-period rollout refresh\nbefore: %s\nduring: %s", want, during)
-		}
-
-		// Once the refresh outlives grace, the unavailable fallback must still retain Persona provenance and pane placement
-		// so manager hidden_in_agents decoration does not flip.
-		synctest.Sleep(grace - time.Since(refresh.started) + time.Millisecond)
-		stalled := requireCodexSession(t, list(), id)
-		if !stalled.StartedByPersona || stalled.CreationID() != todoID ||
-			stalled.PaneID != "w7:p3" || stalled.Host != baseline.Host || stalled.SpaceKind != baseline.SpaceKind ||
-			stalled.SpaceID != baseline.SpaceID || stalled.SlotID != baseline.SlotID {
-			t.Fatalf("stalled unavailable fallback lost provenance or placement: %+v", stalled)
-		}
-		if stalled.SourceKind != "codex_app_server" || stalled.SourceInstanceID != "discovered-live" {
-			t.Fatalf("stalled unavailable fallback did not fall back to app-server owner: %+v", stalled)
-		}
-
-		release()
-		if recovered := encodeRow(list()); !bytes.Equal(recovered, want) {
-			t.Fatalf("live herdr pane row did not recover identically after rollout refresh\nbefore:    %s\nrecovered: %s", want, recovered)
-		}
+	// A real app-server connection needs the network poller.
+	n := boundedTestNode(t)
+	n.hosts = host.NewRegistry(&fakeTakeoverLauncherHost{kind: host.Herdr})
+	n.takeovers.lockHeld = func(codexdaemon.Source) bool { return false }
+	home := canonicalCodexHome(n.codexHome(), n.home)
+	const (
+		id     = "bef00000-0000-4000-8000-000000000010"
+		todoID = "todo_eaac6170309dfb5a"
+	)
+	now := time.Now()
+	path := writeCodexTestRollout(t, home, id, n.home, "codex-tui", "cli", now)
+	n.codexPool.RegisterCanonical(home, id, path)
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", TodoCreationID: todoID})
+	owner := fixtureLoaded(t, n, home, "discovered-live", id, map[string]any{"model": "gpt-5.4", "reasoningEffort": "high"})
+	if err := owner.Join(t.Context(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	seedLiveAgent(n, id, host.Agent{
+		Agent: "codex", PaneID: "w7:p3", TabID: "w7:t3", WorkspaceID: "w7",
+		Cwd: n.home, ForegroundCwd: n.home, AgentStatus: proto.StatusDone,
+		Tokens: map[string]string{"persona_todo_ref": todoID + "@m1/" + id},
 	})
+
+	list := func() []proto.Session { return n.sessionList(context.Background(), false) }
+	encodeRow := func(rows []proto.Session) []byte {
+		t.Helper()
+		data, err := json.Marshal(requireCodexSession(t, rows, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	// The first list asynchronously discovers the native queue. Compare rows at the same revision.
+	waitFor(t, "initial queue projection", func() bool {
+		row := requireCodexSession(t, list(), id)
+		return row.Capabilities != nil && !row.Capabilities.QueueUnverified
+	})
+	baselineRows := list()
+	baseline := requireCodexSession(t, baselineRows, id)
+	if !baseline.StartedByPersona || baseline.CreationID() != todoID ||
+		baseline.PaneID != "w7:p3" || baseline.Host != "herdr" || baseline.SpaceKind != "herdr" || baseline.SpaceID != "w7" ||
+		baseline.SourceKind != "" || baseline.CodexRoute != codexdaemon.RouteAppServer ||
+		baseline.Capabilities == nil || !baseline.Capabilities.Terminal {
+		t.Fatalf("unexpected baseline live pane row: %+v (caps=%+v)", baseline, baseline.Capabilities)
+	}
+	want := encodeRow(baselineRows)
+
+	expireRollouts(home, true)
+	const grace = 2 * time.Second
+	index := codexhome.NewHomeIndex(0, 0, grace)
+	fixtureIndex(n, index)
+	primeCodexHome(index, home, true, false, time.Minute)
+	index.Invalidate(home)
+	entered, release := holdCodexGlobs(t, home, nil, &rolloutRefreshGlob)
+	first := encodeRow(list())
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rollout refresh did not reach the glob hook")
+	}
+	refresh := rolloutCacheFor(home).refresh.Load()
+	if time.Since(refresh.started) >= grace {
+		t.Fatal("the first observation missed the grace window")
+	}
+
+	if !bytes.Equal(first, want) {
+		t.Fatalf("live herdr pane row changed when rollout refresh started\nbefore: %s\nfirst:  %s", want, first)
+	}
+	if during := encodeRow(list()); !bytes.Equal(during, want) {
+		t.Fatalf("live herdr pane row changed during grace-period rollout refresh\nbefore: %s\nduring: %s", want, during)
+	}
+
+	// Once the refresh outlives grace, the unavailable fallback must still retain Persona provenance and pane placement
+	// so manager hidden_in_agents decoration does not flip.
+	<-time.After(time.Until(refresh.started.Add(grace)))
+	stalled := requireCodexSession(t, list(), id)
+	if !stalled.StartedByPersona || stalled.CreationID() != todoID ||
+		stalled.PaneID != "w7:p3" || stalled.Host != baseline.Host || stalled.SpaceKind != baseline.SpaceKind ||
+		stalled.SpaceID != baseline.SpaceID || stalled.SlotID != baseline.SlotID {
+		t.Fatalf("stalled unavailable fallback lost provenance or placement: %+v", stalled)
+	}
+	if stalled.SourceKind != "codex_app_server" || stalled.SourceInstanceID != "discovered-live" {
+		t.Fatalf("stalled unavailable fallback did not fall back to app-server owner: %+v", stalled)
+	}
+
+	release()
+	waitFor(t, "rollout publication", func() bool { return rolloutCacheFor(home).refresh.Load() == nil })
+	if recovered := encodeRow(list()); !bytes.Equal(recovered, want) {
+		t.Fatalf("live herdr pane row did not recover identically after rollout refresh\nbefore:    %s\nrecovered: %s", want, recovered)
+	}
+
 }

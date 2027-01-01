@@ -309,7 +309,6 @@
   "prompt_worker_slim": true,
   "question_timeout_minutes": 7,
   "readable_work_rows": true,
-  "readonly_mode": "x",
   "recent_task_chats": true,
   "recording_audio_days": 7,
   "recording_days": 7,

@@ -174,7 +174,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	if !personal {
 		return memrecall.ReportStanding(ctx, "", true)
 	}
-	turn, ctx := s.live.standing.Open(machine, session, "").Begin(), memrecall.EnsureStandingTracker(ctx)
+	turn, ctx := s.live.standing.Open(machine, session, "").Begin(), memrecall.EnsureStandingTracker(assistantwire.WithStandingMemoryRead(ctx))
 	b := s.turnExtensionMemoryBatch(ctx).standingOnly()
 	selected, snap := turn.Select(b.Entries)
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)

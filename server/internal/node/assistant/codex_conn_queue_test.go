@@ -8,8 +8,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
@@ -76,7 +77,7 @@ func TestQueueRenewalChecksConnection(t *testing.T) {
 				case "exited":
 					p.Ended()
 				case "expired":
-					time.Sleep(codexqueue.ListTimeout + time.Second) // sleep-ok: advance synctest past the wire deadline
+					time.Sleep(codexcache.ListTimeout + time.Second) // sleep-ok: advance synctest past the wire deadline
 				}
 				c.Receive(agentexec.CodexMessage{ID: req.ID, Result: agentexec.CodexPayload(`{"data":[{"id":"a","input":[{"type":"text","text":"late"}]}]}`)})
 				synctest.Wait()

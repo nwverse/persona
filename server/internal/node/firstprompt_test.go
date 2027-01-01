@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/echomatch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,7 +94,7 @@ func TestStartTypesADroppedFirstMessageAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.firstWait.Wait()
-	if _, ok := n.lostFirst.get(startedID(f)); ok {
+	if _, ok := n.lostFirst.Get(startedID(f)); ok {
 		t.Error("marked as lost")
 	}
 	prompt := call("agent.prompt", map[string]any{"target": "w1:p2", "text": "fix the build"})
@@ -133,7 +135,7 @@ func TestStartEntersAFirstMessageLeftInTheBox(t *testing.T) {
 		call("agent.prompt", map[string]any{"target": "w1:p2", "text": "fix the flaky test"}),
 		sendKeys("w1:p2", "enter"),
 	})
-	if _, ok := n.lostFirst.get(startedID(f)); ok {
+	if _, ok := n.lostFirst.Get(startedID(f)); ok {
 		t.Error("marked as lost")
 	}
 }
@@ -157,7 +159,7 @@ func TestStartSubmitsImageAndLongPaste(t *testing.T) {
 		{name: "another paste before first read", prompt: long, draft: "[Pasted text #3 +26 lines]", why: lostOther},
 		{name: "placeholder with unrelated suffix", prompt: long, draft: "[Image #1][Pasted text #2 +26 lines] unrelated user draft", why: lostOther},
 		{name: "user replaces long paste during grace", prompt: long, draft: "[Image #1][Pasted text #2 +26 lines]", replaceAfter: 1, why: lostOther},
-		{name: "Enter clears box but receipt is late", prompt: long, draft: "[Image #1][Pasted text #2 +26 lines]", clearOnEnter: true, why: lostTimeout},
+		{name: "Enter clears box but receipt is late", prompt: long, draft: "[Image #1][Pasted text #2 +26 lines]", clearOnEnter: true, why: termflow.LostTimeout},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			useSignedInClaudeProbe(t)
@@ -230,9 +232,9 @@ func TestStartSubmitsImageAndLongPaste(t *testing.T) {
 					t.Fatal("first prompt did not preserve the image path lines")
 				}
 			}
-			lost, _ := n.lostFirst.get(startedID(f))
-			if lost.why != c.why {
-				t.Fatalf("lost reason %q, want %q", lost.why, c.why)
+			lost, _ := n.lostFirst.Get(startedID(f))
+			if lost.Reason() != c.why {
+				t.Fatalf("lost reason %q, want %q", lost.Reason(), c.why)
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -241,7 +243,7 @@ func TestStartSubmitsImageAndLongPaste(t *testing.T) {
 				if enters != c.takeEnter {
 					t.Fatalf("Enter count %d, want %d", enters, c.takeEnter)
 				}
-				data, err := os.ReadFile(n.transcriptPath(startedID(f)))
+				data, err := os.ReadFile(n.TranscriptPath(startedID(f)))
 				if err != nil || strings.Count(string(data), `"type":"user"`) != 1 {
 					t.Fatalf("expected exactly one recorded first prompt: %v", err)
 				}
@@ -265,7 +267,7 @@ func TestFirstWatchAttachesLateWithoutCountingOldImagePrompt(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	text := "fix the flaky test"
 	watch := &promptWatch{want: echomatch.Words(text), after: time.Now()}
-	if n.firstWatchTaken(startID, watch) {
+	if (&claudeAttempt{cli: claudeCLI{plainCLI{n}}, id: startID, promptWatch: watch}).Taken() {
 		t.Fatal("a nonexistent transcript confirmed delivery")
 	}
 	var old map[string]any
@@ -275,11 +277,11 @@ func TestFirstWatchAttachesLateWithoutCountingOldImagePrompt(t *testing.T) {
 	old["timestamp"] = watch.after.Add(-time.Hour).UTC().Format(time.RFC3339Nano)
 	line, _ := json.Marshal(old)
 	appendTranscript(t, home, cwd, startID, string(line))
-	if n.firstWatchTaken(startID, watch) {
+	if (&claudeAttempt{cli: claudeCLI{plainCLI{n}}, id: startID, promptWatch: watch}).Taken() {
 		t.Fatal("an older matching image prompt confirmed this send")
 	}
 	appendTranscript(t, home, cwd, startID, promptLine(cwd, text, 2<<20))
-	if !n.firstWatchTaken(startID, watch) {
+	if !(&claudeAttempt{cli: claudeCLI{plainCLI{n}}, id: startID, promptWatch: watch}).Taken() {
 		t.Fatal("a full image-bearing prompt was missed on late attach")
 	}
 }
@@ -418,7 +420,7 @@ func TestStartDecodesImageAttachments(t *testing.T) {
 	}
 }
 
-// A first message that never reaches the transcript is typed firstPromptTries times; then the session is listed as
+// A first message that never reaches the transcript is typed termflow.FirstPromptTries times; then the session is listed as
 // needing the user, saying why, until a message from the phone goes in.
 func TestStartMarksANeverDeliveredFirstMessage(t *testing.T) {
 	useSignedInClaudeProbe(t)
@@ -435,7 +437,7 @@ func TestStartMarksANeverDeliveredFirstMessage(t *testing.T) {
 	// Answered at once, as before; the check goes on in the background.
 	id := decodeSessions(t, []any{res["session"]})[0].SessionID
 	n.firstWait.Wait()
-	if got := f.trace("agent.prompt"); len(got) != firstPromptTries {
+	if got := f.trace("agent.prompt"); len(got) != termflow.FirstPromptTries {
 		t.Errorf("typed %d times: %v", len(got), got)
 	}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(id, proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
@@ -456,16 +458,16 @@ func TestStartMarksANeverDeliveredFirstMessage(t *testing.T) {
 func TestALostFirstMessageClearsOnceTheTranscriptHasOne(t *testing.T) {
 	n, _, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
-	n.lostFirst.set(startID, lostDialog, time.Now())
-	if why := n.lostFirstPrompt(startID, proto.StatusIdle); why != lostDialog {
+	n.lostFirst.Set(startID, termflow.LostDialog, time.Now())
+	if why := n.opening().Reason(startID, proto.StatusIdle); why != termflow.LostDialog {
 		t.Fatalf("why %q", why)
 	}
 	writeUserLine(t, home, cwd, startID, "typed at the computer")
-	if why := n.lostFirstPrompt(startID, proto.StatusIdle); why != "" {
+	if why := n.opening().Reason(startID, proto.StatusIdle); why != "" {
 		t.Errorf("still lost: %q", why)
 	}
-	n.lostFirst.set(startID, lostDialog, time.Now().Add(time.Minute))
-	if why := n.lostFirstPrompt(startID, proto.StatusWorking); why != "" {
+	n.lostFirst.Set(startID, termflow.LostDialog, time.Now().Add(time.Minute))
+	if why := n.opening().Reason(startID, proto.StatusWorking); why != "" {
 		t.Errorf("a working agent still lost: %q", why)
 	}
 }
@@ -488,7 +490,7 @@ func TestStartDoesNotRetypeForAWorkingClaude(t *testing.T) {
 	if got := f.trace("agent.prompt"); len(got) != 1 {
 		t.Errorf("typed %v", got)
 	}
-	if _, ok := n.lostFirst.get(startedID(f)); ok {
+	if _, ok := n.lostFirst.Get(startedID(f)); ok {
 		t.Error("marked as lost")
 	}
 }
@@ -528,7 +530,7 @@ func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			defer close(done)
-			if err := n.send(ctx, s.SessionID, text, nil, sendOpts{}); err != nil {
+			if err := n.sender().Send(ctx, s.SessionID, text, nil, inputwire.SendOptions{}); err != nil {
 				t.Errorf("%s: %v", text, err)
 			}
 		}()

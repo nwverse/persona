@@ -2,6 +2,7 @@
 import Foundation
 import Observation
 import OSLog
+import PersonaWire
 
 /// Realtime voice in the meeting (#3862 phase 4, docs/assistant/meeting-minutes.md「Phase 4: realtime voice in the
 /// meeting」; the phone's side docs/apple/recording.md「Realtime voice (phase 4)」): the meeting call and Talk.

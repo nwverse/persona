@@ -345,7 +345,7 @@ func workspacePreferenceOf(cfg Settings) string {
 
 func (s *Service) taskWorkspaceResolve(ctx context.Context, machine, path string) (proto.Workspace, error) {
 	key := taskDirCacheKey(machine, path)
-	return s.tasks.dirMeta.workspace.getOrFetch(
+	return s.tasks.dirMeta.workspace.GetOrFetch(
 		ctx,
 		s.taskMetaNow,
 		key,

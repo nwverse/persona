@@ -429,10 +429,17 @@ func (s *Store) ProjectSummary(slug string, limit int) string {
 			break
 		}
 	}
-	if _, _, err := r.ReadRune(); errors.Is(err, io.EOF) {
-		return strings.TrimSpace(b.String())
-	} else if err != nil {
-		return ""
+	for {
+		ch, _, err := r.ReadRune()
+		if errors.Is(err, io.EOF) {
+			return strings.TrimSpace(b.String())
+		}
+		if err != nil {
+			return ""
+		}
+		if !unicode.IsSpace(ch) {
+			break
+		}
 	}
 	if limit == 1 {
 		return "…"

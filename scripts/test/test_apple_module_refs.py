@@ -259,6 +259,54 @@ class AppleModuleRefsTests(unittest.TestCase):
             if 'Packages' not in path.parts and (uses.search(code) or ('TodoStore' in code and todo_reads.search(code))):
                 self.assertRegex(code, r'(?m)^import PersonaAppCore\s*$', path)
 
+    def test_wire_identity_is_in_the_leaf_product(self):
+        package = ROOT / 'apple/Packages/PersonaWire'
+        manifest = (package / 'Package.swift').read_text()
+        self.assertNotRegex(blank(manifest), r'\.\s*package\s*\(')
+        targets = parse_manifest(str(package), 'Package.swift', manifest)
+        self.assertEqual({t.name: t.deps for t in targets}, {
+            'PersonaWire': [], 'PersonaExtensionWire': ['PersonaWire'],
+            'PersonaWireTests': ['PersonaWire', 'PersonaExtensionWire'],
+        })
+        source = package / 'Sources/PersonaWire/SessionIdentity.swift'
+        self.assertIn(source.relative_to(ROOT), set(swift_files()))
+        code = blank(source.read_text())
+        self.assertNotRegex(code, r'\b(?:import|AppModel|ChatCache|MainActor)\b')
+        for name in ('MachineRef', 'SessionKey'):
+            self.assertRegex(code, rf'public nonisolated struct {name}\b')
+
+    def test_identity_consumers_import_wire_in_scope(self):
+        # Include hosted tests. An iOS-only import does not cover a shared visionOS declaration.
+        uses = re.compile(r'\b(?:MachineRef|SessionKey)\b|\bmachineRef\.path\b')
+        owner = ROOT / 'apple/Packages/PersonaWire/Sources/PersonaWire/SessionIdentity.swift'
+        for filename in apple_comments.sources():
+            if not filename.endswith('.swift'):
+                continue
+            path = Path(filename)
+            text = path.read_text()
+            if not uses.search(text) and '@_exported' not in text:
+                continue
+            code = blank(text)
+            self.assertNotRegex(code, r'@_exported\s+import\s+PersonaWire\b', path)
+            if path == owner:
+                continue
+            self.assertNotRegex(code, r'\b(?:struct|class|actor|enum|protocol|typealias)\s+(?:MachineRef|SessionKey)\b', path)
+            if owner.parent in path.parents:
+                continue  # Other files in the same Swift module need no import.
+            visible = [False]
+            for number, line in enumerate(code.splitlines(), 1):
+                line = line.strip()
+                if line.startswith('#if'):
+                    visible.append(visible[-1])
+                elif line.startswith('#else'):
+                    visible[-1] = visible[-2]
+                elif line.startswith('#endif'):
+                    visible.pop()
+                elif line == 'import PersonaWire':
+                    visible[-1] = True
+                elif uses.search(line):
+                    self.assertTrue(visible[-1], f'{path}:{number} needs import PersonaWire')
+
     def test_settings_depends_only_on_the_extension_wire_product(self):
         package = ROOT / 'apple/Packages/PersonaSettings'
         manifest = apple_comments.strip((package / 'Package.swift').read_text())

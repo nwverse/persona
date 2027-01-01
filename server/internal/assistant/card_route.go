@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -379,7 +378,7 @@ func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
 	if shown, ok := s.fleet.cards.UnroutePrivate(ix); ok {
-		s.show(shown)
+		s.ShowCard(shown)
 	}
 	return true
 }
@@ -538,14 +537,12 @@ func (s *Service) chainDeclines(ctx context.Context, ix proto.Interaction, self 
 		t.Supervision.StateOf(t) != todobook.ReviewAccepted && t.Supervision.StateOf(t) != todobook.ReviewCancelled
 }
 
-// custodyReleaseTools are the tools that stop or close an agent: within the caller's own custody they are the
-// caller's to use (section 3.3.4), not an irreversible step the owner must allow.
-var custodyReleaseTools = []string{"agent_archive", "agent_interrupt"}
-
 // releaseWithinCustody says whether permission ix stops or closes an agent the asking agent answers for (it started
-// it, directly or through agents it started).
+// it, directly or through agents it started). The custody domain recognizes the operation; the chain check below is
+// unchanged and never bypassed by a tool or client declaration.
 func (s *Service) releaseWithinCustody(ctx context.Context, ix proto.Interaction) bool {
-	if ix.Kind != proto.IxPermission || !slices.Contains(custodyReleaseTools, compat.MCPToolIdentity(ix.ToolName)) {
+	release := custodyadapt.ReleaseForTool(compat.MCPToolIdentity(ix.ToolName))
+	if ix.Kind != proto.IxPermission || !release.Valid() {
 		return false
 	}
 	var target struct {
@@ -595,7 +592,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 	if routed != cardbook.RouteAttached {
 		return true // a stale announcement never falls through to the owner
 	}
-	s.show(shown)
+	s.ShowCard(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_chain", map[string]any{
 		"to": ladder[0], "kind": ix.Kind, "id": ix.ID, "chain": strings.Join(ladder, " > "),
 	})
@@ -770,6 +767,9 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 
 // reportHasSupervisor says whether the to-do of the agent that raised ix has a supervisor its report reaches.
 func (s *Service) reportHasSupervisor(ctx context.Context, ix proto.Interaction) bool {
+	if _, ok := s.manualReviewer(ctx, ix.MachineID, ix.SessionID); ok {
+		return true
+	}
 	todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID)
 	return ok && todo.Supervision != nil && todo.Supervision.Supervisor != ""
 }

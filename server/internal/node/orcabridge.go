@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -137,7 +137,8 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 		cancel()
 	}()
 	instance := newUUID()
-	local := orcaBridgeLocal{orca.OpenBook(orcaBookPath()), rh}
+	book := orca.OpenBook(orcaBookPath())
+	deps := orcahost.NewBridgeDeps(orcaChatBook{book}, orcaBridgeLocal{book, rh}, filelocal.PreviewSessionImage)
 	defer rh.setOrcaBotHomes(nil) // the bridge's connection ended: nothing folds until it reads the bots again
 	defer rh.setOrcaChats(nil)    // and no worker folds under a chat until it lists them again
 	rh.orca().mu.Lock()
@@ -150,44 +151,35 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 		}
 		rh.orca().mu.Unlock()
 	}()
-	bridge := orcahost.NewBridge(c, bridgeEnd, local, rh.logger.Printf)
+	bridge := orcahost.NewBridge(c, bridgeEnd, deps, rh.logger.Printf)
 	defer rh.orca().bots.Runs(bridge)()
 	return bridge.Run(ctx, rh.version, instance, orcaBridgePoll, rh.orca().tabsPollInterval(), orcaBotsPoll)
 }
 
+type orcaChatBook struct{ *orca.Book }
+
+func (b orcaChatBook) NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry {
+	return b.Book.Note(entry, now)
+}
+
+func (b orcaChatBook) NameChat(orcaID, name string) { b.Book.Name(orcaID, name) }
+func (b orcaChatBook) Flush()                       { b.Book.Flush(time.Now(), true) }
+func (b orcaChatBook) ForgetChat(orcaID string)     { b.Book.Forget(orcaID) }
+
 type orcaBridgeLocal struct {
-	*orca.Book
+	book    *orca.Book
 	runtime *RuntimeHost
 }
 
-func (local orcaBridgeLocal) NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry {
-	return local.Book.Note(entry, now)
+func (r orcaBridgeLocal) PublishChats(chats map[string]string) { r.runtime.setOrcaChats(chats) }
+func (r orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { r.runtime.setOrcaBotHomes(h) }
+func (r orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef) {
+	r.book.OfBots(c, r.runtime.tellOrcaBots)
 }
-
-func (local orcaBridgeLocal) NameChat(orcaID, name string) { local.Book.Name(orcaID, name) }
-
-func (local orcaBridgeLocal) Flush()                               { local.Book.Flush(time.Now(), true) }
-func (local orcaBridgeLocal) ForgetChat(orcaID string)             { local.Book.Forget(orcaID) }
-func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runtime.setOrcaChats(chats) }
-func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
-func (l orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef)    { l.OfBots(c, l.runtime.tellOrcaBots) }
-func (local orcaBridgeLocal) Watched(id string) bool {
-	_, ok := local.runtime.reg.watches.Load().Watched(id)
+func (r orcaBridgeLocal) Watched(id string) bool {
+	_, ok := r.runtime.reg.Book().Watched(id)
 	return ok
 }
-func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }
-func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
-func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return orca.Pictures(paths) }
-func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
-	return toolSummary(name, input)
-}
-func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return readonlyStartUnsupported() }
-func (orcaBridgeLocal) PicturePreview(img *proto.Image, size int) (*proto.Image, error) {
-	return filelocal.PreviewSessionImage(img, size)
-}
-func (orcaBridgeLocal) RealPath(path string) string { return realPath(path) }
-func (orcaBridgeLocal) LauncherModelLimit() int     { return maxLauncherModels }
-func (orcaBridgeLocal) StartPrefix() string         { return orca.StartPrefix }
 func (orcaBridgeLocal) StartID(requested string) string {
 	return orca.StartID(requested, func() string { return strings.ReplaceAll(newUUID(), "-", "") })
 }
@@ -196,14 +188,14 @@ func (orcaBridgeLocal) StartID(requested string) string {
 func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
 	dirs := n.claudeDirsOwner()
 	if !strings.HasPrefix(method, "agentbot.") {
-		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
+		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
 	}
 	bots := new(orcahost.NodeBots)
 	if n.runtimeHost != nil {
 		bots = &n.runtimeHost.orca().bots
 	}
 	answer, err := bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
-		orcahost.BlocksChats(n.sessionBlocked, n.sessionCwd, dirs.BlocksAgents))
+		orcahost.BlocksChats(n.Blocked, n.sessionCwd, dirs.BlocksAgents))
 	return answer, err, true
 }
 

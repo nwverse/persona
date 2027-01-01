@@ -21,8 +21,8 @@ nonisolated enum SecretRun {
 }
 
 /// Permission-card decision rule shared by Apple Watch (`WatchInteractionView`, `WatchModel.resolve`) and unit tests:
-/// cards requiring in-app input or full-card review (`requires_review: true` or interactive outbound approval) never
-/// allow one-tap approval on the wrist, while Deny stays available.
+/// cards requiring in-app input or full-card review (`requires_review: true`, interactive outbound approval, or any
+/// outward message card) never allow one-tap approval on the wrist, while Deny stays available.
 nonisolated enum WatchPermissionPolicy {
     enum Action: Equatable, Sendable {
         case allow
@@ -34,7 +34,9 @@ nonisolated enum WatchPermissionPolicy {
         let needsInput = interaction.requiresInput || latest?.requiresInput == true
         guard needsInput else { return .allow }
         let reviewOnPhone = interaction.requiresInteractiveApproval || interaction.requiresFullCardReview
+            || interaction.isOutwardCard
             || latest?.requiresInteractiveApproval == true || latest?.requiresFullCardReview == true
+            || latest?.isOutwardCard == true
         return reviewOnPhone ? .reviewOnPhone : .fillOnPhoneOrComputer
     }
 

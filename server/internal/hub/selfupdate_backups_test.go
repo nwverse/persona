@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -80,7 +80,7 @@ func TestDevelopmentBackupBrowseRoutesRequireCredentialsAndAvailableConfig(t *te
 	h.cfg.Token = "fixture-full-token"
 	u.Target = func() (string, error) { return filepath.Join(h.cfg.dir, "personad"), nil }
 	mux := updateTestMux(u)
-	handler := h.auth(mux)
+	handler := h.requestAuth().Wrap(mux)
 	for _, path := range []string{"/api/v1/hub/update/backup-scope", "/api/v1/hub/update/backups/" + browseBackupID + "/entries"} {
 		for _, p := range []principal{{Role: roleAnswer}, {Role: roleLink}} {
 			if httpauth.Allowed(p.Role, http.MethodGet, path) {

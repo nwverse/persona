@@ -36,7 +36,7 @@ func TestInboxUndoBeforeOtherSave(t *testing.T) {
 			return len(res.Failed) == 1 && len(res.Changed) == 0
 		}},
 		{"parent", func(h *inboxHub) bool {
-			_, _, err := h.Service.setInboxParent(context.Background(), "b", &record.InboxParent{Kind: ledger.ParentInbox, ID: "a"})
+			_, _, err := h.Service.inbox.organizer.SetParent(context.Background(), "b", &record.InboxParent{Kind: ledger.ParentInbox, ID: "a"})
 			return err == ledger.ErrNotPersisted
 		}},
 	} {

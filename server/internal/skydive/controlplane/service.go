@@ -57,7 +57,7 @@ func (s *Service) resolveMachine(machine string) (string, error) {
 		return "", &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
 	}
 	canonical, ok := s.host.ResolveMachine(machine)
-	if !ok || canonical == "" {
+	if !ok || canonical == "" || !validCanonicalMachine(canonical) {
 		return "", &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
 	}
 	return canonical, nil
@@ -106,11 +106,8 @@ func (s *Service) SetMode(machine string, mode skydivecore.Mode, leaseEpoch, app
 		return c.EmergencyStop(reason), nil
 	}
 	if mode == skydivecore.ModeAutopilot && leaseEpoch > 0 && approvalRevision > 0 {
-		st := c.Snapshot()
-		if st.LeaseEpoch != leaseEpoch || st.ApprovalRevision != approvalRevision || st.Revoked {
-			if err := c.GrantLease(leaseEpoch, approvalRevision); err != nil {
-				return skydivecore.Report{State: c.Snapshot()}, err
-			}
+		if err := c.BindLease(leaseEpoch, approvalRevision); err != nil {
+			return skydivecore.Report{State: c.Snapshot()}, err
 		}
 	}
 	return c.SetMode(mode)
@@ -132,6 +129,21 @@ func (s *Service) HumanPreempted(machine string, humanEpoch int64) (skydivecore.
 		return skydivecore.Report{State: defaultState()}, err
 	}
 	return s.controller(canonical).HumanPreempted(humanEpoch), nil
+}
+
+// ObserveComputerStatus propagates a native HID arbiter human-epoch advance from a fresh computer.status snapshot to
+// the machine controller, so Autopilot downgrades even when no batch is in flight.
+func (s *Service) ObserveComputerStatus(machine string, old, cur *proto.Computer) {
+	if cur == nil || cur.PersonaControl == nil {
+		return
+	}
+	var oldEpoch int64
+	if old != nil && old.PersonaControl != nil {
+		oldEpoch = old.PersonaControl.HumanEpoch
+	}
+	if cur.PersonaControl.HumanEpoch > oldEpoch {
+		_, _ = s.HumanPreempted(machine, cur.PersonaControl.HumanEpoch)
+	}
 }
 
 // Reset leaves a paused or stopped state on an explicit owner action.

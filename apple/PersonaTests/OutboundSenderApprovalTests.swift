@@ -466,7 +466,7 @@ struct OutboundSenderApprovalTests {
             machineID: "m1",
             sessionID: "s1",
             kind: .permission,
-            toolName: "message_send",
+            toolName: "persona_settings",
             lintReport: VoiceLintReport(
                 lang: .zh,
                 softHints: [VoiceLintSoftHint(code: .EMOJI, msg: "Contains emoji")]
@@ -487,7 +487,7 @@ struct OutboundSenderApprovalTests {
             machineID: "m1",
             sessionID: "s1",
             kind: .permission,
-            toolName: "message_send",
+            toolName: "persona_settings",
             draftSHA256: "abcdef01"
         )
         #expect(hashOnlyQuickIX.hasDraftSHA256)
@@ -745,13 +745,13 @@ struct OutboundSenderApprovalTests {
             Issue.record("failed to decode next occurrence fixture")
         }
 
-        // Card with draft_sha256 only (no editable_text) falls back to draft_sha256 on plain allow.
+        // A non-outward card with draft_sha256 only (no editable_text) falls back to draft_sha256 on plain allow.
         let hashOnlyIX = Interaction(
             id: "ix_hash_only",
             machineID: "m1",
             sessionID: "s1",
             kind: .permission,
-            toolName: "message_send",
+            toolName: "persona_settings",
             lintReport: VoiceLintReport(lang: .en, softHints: [VoiceLintSoftHint(code: .ENDASH, msg: "Avoid em-dash")]),
             draftSHA256: "fedcba98"
         )

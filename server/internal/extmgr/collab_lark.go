@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
-
 	"github.com/nwverse/persona/server/internal/collabport"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
@@ -564,7 +563,7 @@ func (h *Manager) collabLarkInterject(ctx context.Context, eng collabport.Engine
 			}
 		}
 		if _, err := eng.PostDirectedMessage(ctx, binding.RunID, collabwire.PostMessageRequest{GroupID: group, SenderID: collabOwnerID,
-			Text: cutUTF8(extra, 8000), ClientID: wireids.ClientMsgID("lark:" + messageID)}); err != nil {
+			Text: botguard.CutUTF8(extra, 8000), ClientID: wireids.ClientMsgID("lark:" + messageID)}); err != nil {
 			h.logf("collab: the owner's words from Feishu: %v", err)
 			note(i18n.T(lang, "hub-collab.unavailable"))
 			return
@@ -611,9 +610,9 @@ func (h *Manager) collabLarkGroup(ctx context.Context, eng collabport.Engine, te
 	if collabport.LarkRoster(seats) != req.Roster {
 		return "", false, errCollabLarkTemplate
 	}
-	name := cutUTF8("Feishu · "+req.Topic, 120)
+	name := botguard.CutUTF8("Feishu · "+req.Topic, 120)
 	if collabwire.CheckGroupFields(name, req.Topic) != nil {
-		name = cutUTF8(tpl.Name, 120)
+		name = botguard.CutUTF8(tpl.Name, 120)
 	}
 	tpl.DefaultPolicy.ParticipantOrder = req.Order
 	tpl.DefaultPolicy.ChairID = req.Chair

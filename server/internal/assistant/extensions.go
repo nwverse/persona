@@ -211,7 +211,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	}
 	s.transcriptionReady.Reset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
-	s.approvalDurable().SetExtensions(e)
+	s.Durable().SetExtensions(e)
 }
 
 // AskCard is askHub for the extensions in this process: a card of theirs (a mail send, Cua's apps, persona_settings),
@@ -226,7 +226,7 @@ func (s *Service) AskPreparedCard(ctx context.Context, ix proto.Interaction, op 
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	outboundvoice.ScrubIngress(&ix)
 	exttools.PrepareCard(s.ext, &ix, &op, outboundVoiceGateMode(s, ctx), s.lang(ctx))
-	return s.waitPreparedCard(ctx, ix, op)
+	return preparedFor(s).Wait(ctx, ix, op)
 }
 
 func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r proto.Resolution) (string, error) {
@@ -274,7 +274,7 @@ func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, repla
 			b.discardPreparedHub(ctx, ix.ID, status)
 		},
 	}
-	return b.svc.waitPreparedCard(ctx, ix, op)
+	return preparedFor(b.svc).Wait(ctx, ix, op)
 }
 
 // mainMachine is where the assistant's conversations run (the extensions give only it the skills' gated commands).

@@ -74,6 +74,13 @@ func (s Seat) Keep(p *Process) {
 	id, _ := ExitSnapshot(p)
 	s.at.mu.Lock()
 	defer s.at.mu.Unlock()
+	if !p.Attributable() {
+		if s.at.kept.Has(id, p) {
+			s.at.leavesLocked(id, p, &s.at.launches)
+			s.at.recoveries.DropOf(id, p)
+		}
+		return
+	}
 	s.at.kept.Set(id, p)
 }
 
@@ -109,7 +116,7 @@ func (s Seat) Forget(p *Process, replaced bool) {
 }
 
 // leavesLocked: p is not conversation id's to go on with. launches keeps what it was started with, for its replacement.
-func (r *Resident) leavesLocked(id string, p *Process, launches W122BoundaryLaunchKeeper) {
+func (r *Resident) leavesLocked(id string, p *Process, launches BoundaryLaunchKeeper) {
 	if p.StoppingTasks() {
 		r.stopLocked(id, p)
 	}
@@ -195,9 +202,9 @@ func (p *Process) outlivesConnection() bool {
 }
 
 // KeepLaunch has launches keep what p was started with, for the process that takes its place (nil p: nothing).
-func (p *Process) KeepLaunch(launches W122BoundaryLaunchKeeper) {
+func (p *Process) KeepLaunch(launches BoundaryLaunchKeeper) {
 	if p != nil {
-		W122BoundaryKeepLaunch(launches, p.ID(), p.start.Agent, p.start.WritePolicy)
+		KeepLaunchBoundary(launches, p.ID(), p.start.Agent, p.start.WritePolicy)
 	}
 }
 
@@ -220,7 +227,7 @@ func (c Carried) Resume() (p *Process, chain *Recovery, text string, kinds []str
 // TakeOver has this connection go on with every process that still runs. The one before has ended, or nobody was
 // connected. The Node's mutex is held, so whoever finds the first of them here finds them all. An exit meanwhile waits for
 // the lock, and looks for its process on this connection.
-func (s Seat) TakeOver() (taken []*Process, failed []Carried) {
+func (s Seat) TakeOver() (taken []*Process) {
 	r := s.at
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -233,6 +240,7 @@ func (s Seat) TakeOver() (taken []*Process, failed []Carried) {
 	r.holds = Holds{}
 	s.owner.passLast(r.last)
 	r.last = nil
+	var failed []Carried
 	for id, p := range r.kept.Clone() {
 		p.OnConnection(s.on, r.router)
 		p.TakenOver()
@@ -247,7 +255,10 @@ func (s Seat) TakeOver() (taken []*Process, failed []Carried) {
 		}
 	}
 	s.policy.Adopt(&r.launches) // what a process of this node was started with goes over what the record says
-	return taken, failed
+	s.owner.mu.Lock()
+	s.owner.carried = failed
+	s.owner.mu.Unlock()
+	return taken
 }
 
 // Park keeps a failure of p that came after this connection handed its conversations over. here is false when the next

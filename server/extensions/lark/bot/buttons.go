@@ -34,8 +34,16 @@ type cardActionEvent struct {
 // renderCard builds Card JSON 2.0 with the host's actions in the same order. The card only carries the
 // token and action id; the plugin decides nothing about the approval.
 func renderCard(text string, ask *wire.ChannelAsk) (string, error) {
-	elements := []any{
-		map[string]any{"tag": "markdown", "content": text},
+	return cardWithImages(text, ask, nil)
+}
+
+func cardWithImages(text string, ask *wire.ChannelAsk, images []string) (string, error) {
+	var elements []any
+	if text != "" {
+		elements = append(elements, map[string]any{"tag": "markdown", "content": text})
+	}
+	for _, key := range images {
+		elements = append(elements, map[string]any{"tag": "img", "img_key": key, "alt": map[string]string{"tag": "plain_text", "content": "Image"}})
 	}
 	if ask != nil && len(ask.Actions) > 0 {
 		columns := make([]any, 0, len(ask.Actions))

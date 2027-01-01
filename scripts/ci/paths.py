@@ -67,14 +67,20 @@ class WebFile:
 
     def __init__(self, path, text):
         self.path = path
+        self._text = text
         self.test = bool(_WEB_TEST.search(path))
         refs = [match.group(0) for match in _RELATIVE.finditer(text)
-                if match.start() and text[match.start() - 1] in "\"'`"]
-        refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(text)]
+                if match.start() and text[match.start() - 1] in "\"'`"] if "./" in text else []
+        if '".."' in text or "'..'" in text:
+            refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(text)]
         self.fs = "readFileSync" in text or (any(end in text for end in _FS_ENDINGS) and bool(_FS_IMPORT.search(text)))
         self.vite = "import.meta.glob" in text or any("?" in ref for ref in refs)
         self.build = any(f"{quote}{name}{quote}" in text for name in _VITE_API for quote in "\"'")
-        base = posixpath.dirname(path)
+        self._base = posixpath.dirname(path)
+        self.named = self._resolve_refs(refs)
+
+    def _resolve_refs(self, refs):
+        base = self._base
         named = set()
         for ref in refs:
             ref = ref.split("?")[0]  # a Vite query (?raw) is not part of the file
@@ -82,23 +88,20 @@ class WebFile:
             if target in (".", "..") or target.startswith("../"):
                 continue  # the repository root, or outside the repository
             named.add(target + "/" if ref.endswith("/") else target)
-        self.named = sorted(named)
+        return sorted(named)
+
+    @cached_property
+    def value_named(self):
         # Value-only references (excluding erased TypeScript `import type` / `export type` statements), used by _setup_reach.
-        if _TYPE_ONLY_IMPORT.search(text):
-            value_text = _TYPE_ONLY_IMPORT.sub("", text)
-            value_refs = [match.group(0) for match in _RELATIVE.finditer(value_text)
-                          if match.start() and value_text[match.start() - 1] in "\"'`"]
+        text = self._text
+        if "type" not in text or not _TYPE_ONLY_IMPORT.search(text):
+            return self.named
+        value_text = _TYPE_ONLY_IMPORT.sub("", text)
+        value_refs = [match.group(0) for match in _RELATIVE.finditer(value_text)
+                      if match.start() and value_text[match.start() - 1] in "\"'`"] if "./" in value_text else []
+        if '".."' in value_text or "'..'" in value_text:
             value_refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(value_text)]
-            value_named = set()
-            for ref in value_refs:
-                ref = ref.split("?")[0]
-                target = posixpath.normpath(posixpath.join(base, ref))
-                if target in (".", "..") or target.startswith("../"):
-                    continue
-                value_named.add(target + "/" if ref.endswith("/") else target)
-            self.value_named = sorted(value_named)
-        else:
-            self.value_named = self.named
+        return self._resolve_refs(value_refs)
 
 
 def _web_files(root):

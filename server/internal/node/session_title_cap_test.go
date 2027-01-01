@@ -95,7 +95,7 @@ func TestSessionsHistoryRowsCarryBoundedTitles(t *testing.T) {
 	host.answer = historyRuntime([]map[string]any{{"session_id": "long", "status": "offline", "title": longTitle,
 		"last_text": longReply, "updated_at": now.Format(time.RFC3339Nano)}})
 	host.mu.Unlock()
-	waitFor(t, "runtime ready", func() bool { return len(n.runtimes.ready()) == 1 })
+	waitFor(t, "runtime ready", func() bool { return len(n.runtimes.Ready()) == 1 })
 	ans := historyCall(t, n, map[string]any{"since": now.Add(-time.Hour).Format(time.RFC3339Nano), "source": historywire.SourceRuntime})
 	if len(ans.Rows) != 1 {
 		t.Fatalf("%d rows, want the one", len(ans.Rows))

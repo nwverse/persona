@@ -445,7 +445,7 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 			other := newMachine(h, MachineConfig{ID: "other", Name: "Other", Kind: "ssh"})
 			other.online, other.listedOnce, other.owner, other.info = true, true, "m-other", box.info
 			other.info.MachineUID = "other"
-			h.machines, h.byID["other"] = append(h.machines, other), other
+			h.reg().AddRosterMachine("other", other)
 			answers := func(m *Machine, up func() bool, busy *atomic.Bool) {
 				m.peer, _ = testRPCPair(t, nil, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 					var req map[string]string
@@ -797,12 +797,12 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 		} else {
 			m.info = proto.NodeInfo{OS: c.os, Arch: c.arch}
 		}
-		h.machines, h.byID[c.id] = append(h.machines, m), m
+		h.reg().AddRosterMachine(c.id, m)
 	}
 	for mid, owner := range map[string]string{"mac": "remote", "remote-only": "remote"} {
-		_ = h.devices.owners.Transfer(context.Background(), nil, mid, owner, "")
+		h.restoreOwner(mid, owner)
 	}
-	if h.entryOwner("mac") != "remote" || !h.upd.DevelopmentAvailable() {
+	if h.reg().EntryOwner("mac") != "remote" || !h.upd.DevelopmentAvailable() {
 		t.Fatal("a remote assistant owning a computer should allow built-in quiesce")
 	}
 	h.bus.current = map[string]*busConn{

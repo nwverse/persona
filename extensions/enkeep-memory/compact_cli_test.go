@@ -403,6 +403,7 @@ func TestCompactStateStreamingAllDomainsAndIdempotent(t *testing.T) {
 	st.S.Rejections = []store.Rejection{
 		{Key: "d-recent", Day: "2026-11-26", Claim: "recent rej"},
 		{Key: "d-old", Day: "2026-10-01", Claim: "old rej"},
+		{Key: "wd-old", Code: store.RejectionWrongLineageBlock, Day: "2026-10-01", Source: "chats/team-a"},
 	}
 	st.S.Digs = []entry.Dig{
 		{Day: "2026-08-01", Ref: "chats/team-a", Decision: "dig"},
@@ -438,6 +439,13 @@ func TestCompactStateStreamingAllDomainsAndIdempotent(t *testing.T) {
 	if !re.HasDoneIndex() || !re.HasItemsSidecar() || !re.HasQuoteSidecar() || len(re.S.Done) != 0 || len(re.S.Items) != 0 {
 		t.Fatalf("sidecar state mismatch: doneIdx=%v itemsSide=%v quoteSide=%v done=%d items=%d",
 			re.HasDoneIndex(), re.HasItemsSidecar(), re.HasQuoteSidecar(), len(re.S.Done), len(re.S.Items))
+	}
+	wrongDropKept := false
+	for _, r := range re.S.Rejections {
+		wrongDropKept = wrongDropKept || r.Key == "wd-old"
+	}
+	if !wrongDropKept {
+		t.Fatal("offline compaction archived a wrong-lineage drop")
 	}
 	if re.S.Entries["e-live"] == nil || re.S.Entries["e-ref-retired"] == nil || re.S.Entries["e-recent-4d"] != nil || re.S.Entries["e-cold-10d"] != nil {
 		t.Fatalf("entry tiering mismatch: live=%v ref=%v recent=%v cold=%v",

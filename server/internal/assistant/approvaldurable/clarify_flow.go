@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,18 +38,17 @@ type ClarifyPort interface {
 	PauseBudget() time.Duration
 	DispatchConversationScheduled(ctx context.Context, machine, session string) bool
 
-	StartApprovalJournal(ctx context.Context, ix proto.Interaction, waitingUntil time.Time) error
-	UpdateInteractionDeadline(ctx context.Context, id string, createdAt time.Time, deadline time.Time) error
-	UpdatePreparedExpiry(ctx context.Context, card *cardbook.Card, deadline time.Time) error
-	JournalAborted(ctx context.Context, ix proto.Interaction)
+	// Journal gives the state steps and their delivery port; the flow drives
+	// journal transitions through the steps rather than reaching the root.
+	Journal() (JournalSteps, JournalPort)
+	// Durable is the component that owns prepared-approval execution state.
+	Durable() *Component
 
-	JournalStarted(ctx context.Context, ix proto.Interaction) error
+	UpdateInteractionDeadline(ctx context.Context, id string, createdAt, deadline time.Time) error
 	PrepareClarifySend(ctx context.Context, ix proto.Interaction, text, clientMsgID, cardID string, origin *ClarificationOrigin) (ClarifySend, error)
 	UserSpoke(ctx context.Context, machine, session string)
 	JustMeSent(machine, session string)
 	SameMachine(a, b string) bool
-	RandomHex(n int) string
-	RelayInDoubt(err error) bool
 
 	ShowCard(ix proto.Interaction)
 	ArmPendingReminder(ix proto.Interaction)
@@ -88,13 +88,14 @@ func (f ClarifyFlow) KeepForOwner(p ClarifyPort, card *cardbook.Card, gen uint64
 	if ix.Resumable && (ix.Detachable || d.Durable()) {
 		waitingUntil = deadline
 	}
-	err := p.StartApprovalJournal(ctx, ix, waitingUntil)
+	steps, jp := p.Journal()
+	err := steps.Start(jp, ctx, ix, waitingUntil)
 	if err == nil {
 		if err = p.UpdateInteractionDeadline(ctx, ix.ID, ix.CreatedAt, deadline); err == nil && d.Durable() {
-			err = p.UpdatePreparedExpiry(ctx, card, deadline)
+			err = UpdateExpiry(p, ctx, card, deadline)
 		}
 		if err != nil {
-			p.JournalAborted(ctx, ix) // a start that failed left no entry; one that did not is balanced here
+			steps.Aborted(jp, ctx, ix) // a start that failed left no entry; one that did not is balanced here
 		}
 	}
 	if err != nil {
@@ -109,7 +110,8 @@ func (f ClarifyFlow) KeepForOwner(p ClarifyPort, card *cardbook.Card, gen uint64
 	shown, release, kept, ended := cards.Detached(d, deadline, p.Windows())
 	if !kept {
 		// The card is still held, so an answer cannot have the journal say it applies while this entry is taken back.
-		p.JournalAborted(ctx, ix)
+		steps, jp := p.Journal()
+		steps.Aborted(jp, ctx, ix)
 		cards.KeepWaiting(d)
 		return ended // ended or superseded meanwhile: nothing more to do; its caller gone: it expires as before
 	}
@@ -156,7 +158,7 @@ func (f ClarifyFlow) ClarifyAt(p ResolvePort, ctx context.Context, id, text, cli
 		return err
 	}
 	if clientMsgID == "" {
-		clientMsgID = "approval-question-" + id + "-" + p.RandomHex(6)
+		clientMsgID = "approval-question-" + id + "-" + randomHex(6)
 	}
 	res, err := p.Cards().Ask(ctx, id, cardbook.NewQuestion(clientMsgID, text, ClarificationOriginKey(origin)), expected)
 	if err != nil || res.Sent() {
@@ -169,7 +171,8 @@ func (f ClarifyFlow) ClarifyAt(p ResolvePort, ctx context.Context, id, text, cli
 	asking := res.Asking()
 	ix, keptUntil := asking.Interaction(), asking.KeptUntil()
 	if asking.First() {
-		if err := p.JournalStarted(ctx, ix); err != nil {
+		steps, jp := p.Journal()
+		if err := steps.Started(jp, ctx, ix); err != nil {
 			return f.asked(p, asking, nil, err)
 		}
 	}
@@ -182,7 +185,8 @@ func (f ClarifyFlow) ClarifyAt(p ResolvePort, ctx context.Context, id, text, cli
 	// A question needs process-local turn and pause state. Clear the wait marker before sending it, and restore it
 	// after a definite rejection.
 	if !keptUntil.IsZero() {
-		if err := p.JournalStarted(ctx, ix); err != nil {
+		steps, jp := p.Journal()
+		if err := steps.Started(jp, ctx, ix); err != nil {
 			return f.asked(p, asking, nil, err)
 		}
 	}
@@ -191,9 +195,10 @@ func (f ClarifyFlow) ClarifyAt(p ResolvePort, ctx context.Context, id, text, cli
 		p.JustMeSent(ix.MachineID, ix.SessionID) // the answer's turn is Just me too, though the first one may be over
 	}
 	p.Cards().Sending(asking)
-	if err = send.Send(ctx); err != nil && !p.RelayInDoubt(err) {
+	if err = send.Send(ctx); err != nil && !supervisequeue.RelayInDoubt(err) {
 		if !keptUntil.IsZero() {
-			err = errors.Join(err, p.StartApprovalJournal(context.Background(), ix, keptUntil))
+			steps, jp := p.Journal()
+			err = errors.Join(err, steps.Start(jp, context.Background(), ix, keptUntil))
 		}
 		return f.asked(p, asking, nil, err)
 	}
@@ -217,7 +222,8 @@ func (f ClarifyFlow) asked(p ClarifyPort, asking cardbook.Asking, send ClarifySe
 	}
 	if out.Err != nil {
 		if asking.First() {
-			p.JournalAborted(context.Background(), out.Ix)
+			steps, jp := p.Journal()
+			steps.Aborted(jp, context.Background(), out.Ix)
 		}
 		return out.Err
 	}

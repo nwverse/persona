@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -92,12 +93,12 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	req := agentexec.ModelInvokeRequest{Params: p, Timeout: timedOut}
 	// A live dynamic descriptor and invoker dispatch through driver.invoke; otherwise only the existing verified Agy paths remain.
 	if rt != nil && !managed {
-		driver, desc, _, found := agentexec.LookupDynamicModelInvoker(n.driverRegistry, rt.id(), agent)
-		if found && n.runtimes.drives(rt, driver) {
+		driver, desc, _, found := agentexec.LookupDynamicModelInvoker(n.driverRegistry, rt.ID(), agent)
+		if found && n.runtimes.Drives(rt, driver) {
 			return agentexec.InvokeDynamicModel(ctx, driver, desc, req)
 		}
-		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.localAgyRuntime() {
-			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.label())
+		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.LocalAgyRuntime() {
+			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.Label())
 		}
 		req.VerifiedRuntime = true
 	}
@@ -116,11 +117,6 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 // drives: rt is still its runtime's connection and driver, looked up before this, is rt's own. A runtime that
 // reconnects becomes the current connection first and replaces the driver after (RuntimeHost.request), so a driver that
 // passes is never another connection's.
-func (b *runtimeRegistry) drives(rt *runtimeConn, driver agentexec.ModelInvoker) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.byRuntime(rt.id()) == rt && driver == agentexec.ModelInvoker(rt.driverHello.Driver())
-}
 
 func (n *Node) modelInvoker(agent string) (agentexec.ModelInvoker, error) {
 	family, err := agentexec.ParseFamily(agent)
@@ -141,19 +137,16 @@ func WithDriverRegistry(registry *agentexec.Registry) NodeOption {
 	return func(n *Node) { n.driverRegistry = registry }
 }
 
-func (n *Node) isBuiltinAgyRuntime(h *runtimeConn) bool {
+func (n *Node) isBuiltinAgyRuntime(h *runtimeowner.Conn) bool {
 	if h == nil {
 		return false
 	}
-	h.mu.Lock()
-	builtin := h.ready && h.builtinCompanionLocked()
-	inst := h.hello.Instance
-	h.mu.Unlock()
-	if !builtin {
+	at := h.Facts()
+	if !at.Ready() || !at.BuiltinCompanion() {
 		return false
 	}
 	if n.runtimeHost != nil {
-		if cur := n.runtimeHost.builtinAgyInstance(); cur != "" && cur != inst {
+		if cur := n.runtimeHost.builtinAgyInstance(); cur != "" && cur != at.Hello().Instance {
 			return false
 		}
 	}
@@ -162,14 +155,6 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeConn) bool {
 
 // localAgyRuntime: h is a ready external agy companion verified to be the node's own local agy sign-in when it said
 // hello (RuntimeHost.localAgyAccount).
-func (h *runtimeConn) localAgyRuntime() bool {
-	if h == nil {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.ready && h.localAgy
-}
 
 func (n *Node) builtinAgyExecutable() string {
 	if n.runtimeHost != nil {

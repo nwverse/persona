@@ -244,7 +244,7 @@ func TestBriefNotStartedFallbackDeduplicatesRetryAndRestart(t *testing.T) {
 	s.todos.todos["todo-stopped"] = &Todo{ID: "todo-stopped", Origin: "main", Title: "Stopped on quota",
 		Agents: []TodoAgent{{MachineID: "server", SessionID: "old-agent", LinkedAt: stoppedAt.Add(-time.Hour), ReleasedAt: &stoppedAt}}}
 	s.todos.mu.Unlock()
-	s.runRetry = 50 * time.Millisecond
+	s.schedule().SchedState().RunRetry = 50 * time.Millisecond
 	due := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
 	task := schedule.Task{ID: "morning-not-started", Title: "Morning briefing", Prompt: "Give me the briefing", Repeat: schedule.RepeatInterval,
 		EveryMinutes: 30, At: time.Now().Add(time.Hour), Enabled: true, MachineID: "server", CreatedBy: "assistant", Facts: true}
@@ -378,7 +378,7 @@ func briefRetryRun(t *testing.T, succeedRetry bool) (*Service, *fakeHub, *briefF
 	capture := briefFallbackCapture(f)
 	s := newServiceOn(t, f, &memStore{})
 	initBriefFallbackState(s)
-	s.runRetry = 100 * time.Millisecond
+	s.schedule().SchedState().RunRetry = 100 * time.Millisecond
 	s.schedule().SetTurnPoll(20 * time.Millisecond)
 	setTasks(s, schedule.Task{ID: "morning", Title: "Morning briefing", Prompt: "Give me the briefing", Repeat: schedule.RepeatInterval,
 		EveryMinutes: 30, At: time.Now().Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant", Facts: true})

@@ -63,7 +63,13 @@ describe("startup and stale-chunk recovery", () => {
     const err = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/App-abc.js");
     // the server out of reach while the browser reports itself online, the file there, a server error: the reload goes
     // ahead and finds the service worker's cached shell, which stays
-    for (const answer of [() => Promise.reject(new TypeError("Failed to fetch")), async () => new Response(null), async () => new Response(null, { status: 502 })]) {
+    for (const answer of [
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      async () => new Response(null),
+      async () => new Response(null, { status: 502 }),
+      async () => new Response(null, { status: 302 }),
+      async () => new Response(null, { status: 401 }),
+    ]) {
       sessionStorage.clear();
       const fetcher = vi.fn<typeof fetch>(answer);
       vi.stubGlobal("fetch", fetcher);
@@ -71,7 +77,7 @@ describe("startup and stale-chunk recovery", () => {
       expect(reloadForStaleChunk(err, reload)).toBe(true);
       await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
       expect(fetcher.mock.calls[0]?.[0]).toEqual(new URL("https://hub.example.com/assets/App-abc.js"));
-      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ method: "HEAD", cache: "no-store", credentials: "same-origin" });
+      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ method: "HEAD", cache: "no-store", credentials: "same-origin", redirect: "manual" });
     }
     expect(deleted).toEqual([]);
     // a new build (the file is gone): drops the cached shell, then reloads, as before
@@ -81,6 +87,24 @@ describe("startup and stale-chunk recovery", () => {
     expect(reloadForStaleChunk(err, reload)).toBe(true);
     await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
     expect(deleted).toEqual([SHELL_CACHE]);
+  });
+
+  it.each([404, 410])("keeps the offline shell when a sign-in redirect ends in %i", async (status) => {
+    const err = new TypeError("Failed to fetch dynamically imported module: /assets/App-old.js");
+    const remove = vi.fn();
+    vi.stubGlobal("caches", { delete: remove });
+    vi.stubGlobal("fetch", async () => Object.defineProperty(new Response(null, { status }), "redirected", { value: true }));
+
+    const reload = vi.fn();
+    const skip = vi.fn();
+    expect(reloadIfStaleBuild(err, reload, undefined, skip)).toBe(true);
+    await vi.waitFor(() => expect(skip).toHaveBeenCalledOnce());
+    expect(reload).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("persona.chunkReload")).toBeNull();
+
+    expect(reloadForStaleChunk(err, reload)).toBe(true);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it("still reloads a startup that failed with the server out of reach, keeping the cached shell", async () => {
@@ -185,6 +209,19 @@ describe("startup and stale-chunk recovery", () => {
     const reload = vi.fn();
     expect(reloadForStaleChunk(new TypeError("Importing a module script failed."), reload)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("honors the boot retry marker when session storage is blocked on a fresh navigation", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
+    vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type: "navigate" } as PerformanceNavigationTiming]);
+    history.replaceState(null, "", "/?_boot_r=1");
+    try {
+      const reload = vi.fn();
+      expect(reloadForStaleChunk(new TypeError("Importing a module script failed."), reload)).toBe(false);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      history.replaceState(null, "", "/");
+    }
   });
 
   it("renders a non-empty recovery screen on fatal startup errors without reloading", () => {

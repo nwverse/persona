@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -155,10 +154,7 @@ func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, pr string) bool {
 }
 
 func (s *Service) inboxVisibilityProviders(visCfg *assistantwire.InboxVisibilityConfig) map[string]bool {
-	if visCfg == nil || !visCfg.DirectChats && len(visCfg.Chats) == 0 {
-		return nil
-	}
-	return inboxcontext.ResolveProviders(visCfg, s.inbox.NamedSources(), s.inboxVisibilityProviderAllowed)
+	return s.inboxAccess().Providers(visCfg)
 }
 
 // inboxSight is what visCfg leaves in sight of the items.
@@ -413,7 +409,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 	readable, unknown := map[string]bool{}, map[string]bool{}
 	if fullCfg.Agent.Enabled {
 		for _, id := range s.inboxLinks().Conversations(candidateIDs) {
-			ok, err := s.inboxItemModelAllowed(ctx, id)
+			ok, err := s.inboxAccess().IDAllowed(ctx, id)
 			readable[id], unknown[id] = ok && err == nil, err != nil
 		}
 	}

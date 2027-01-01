@@ -133,8 +133,6 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if !ok || briefBefore.EstimateDueAt.IsZero() {
 			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
 		}
-		logBefore := briefLogLen(s, todo.ID)
-		pendingBefore := *todo.Supervision.PendingSince
 
 		// 1. Reproduce stale-report guard preconditions:
 		// (i) Direct accepted closure is refused while stale P0 finding is undisposed.
@@ -156,95 +154,16 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("refused stale reviews mutated investigation state: %+v", got)
 		}
 
-		// 2. #12648 RED LINE: piggybacking expect_minutes / estimate_due or any other forbidden field is HARD-REFUSED.
-		withExtraField := func(field string, value any) map[string]any {
-			return map[string]any{
-				"todo_id":   todo.ID,
-				"change":    "Add P0 remediation criterion",
-				"why":       "Align done_when",
-				"done_when": []string{"Audit report delivered", p0Finding.Next},
-				field:       value,
-			}
-		}
-		laterDue := time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339)
-		for _, tc := range []struct {
-			name string
-			args map[string]any
-			want string
-		}{
-			{"piggyback_expect_minutes_positive", withExtraField("expect_minutes", 120), "estimate_due"},
-			{"piggyback_expect_minutes_zero", withExtraField("expect_minutes", 0), "estimate_due"},
-			{"piggyback_estimate_due_field", withExtraField("estimate_due", laterDue), "estimate_due"},
-			{"piggyback_case_variant_expect_minutes_zero", withExtraField("Expect_Minutes", 0), "estimate_due"},
-			{"piggyback_case_variant_expect_minutes_null", withExtraField("EXPECT_MINUTES", nil), "estimate_due"},
-			{"piggyback_case_variant_estimate_due_field", withExtraField("Estimate_Due", laterDue), "estimate_due"},
-			{"estimate_only_no_done_when", scopeArgs(todo.ID), "estimate_due"},
-			{"piggyback_work_mode", withExtraField("work_mode", "execute"), "only done_when"},
-			{"piggyback_completion_mode", withExtraField("completion_mode", "ready"), "only done_when"},
-			{
-				name: "no_done_when_prose_only",
-				args: map[string]any{
-					"todo_id": todo.ID,
-					"change":  "Prose update without done_when",
-					"why":     "Try to snooze review",
-				},
-				want: "only done_when",
-			},
-			{
-				name: "unchanged_done_when_noop",
-				args: map[string]any{
-					"todo_id":   todo.ID,
-					"change":    "Repeat existing criterion",
-					"why":       "No actual criteria change",
-					"done_when": []string{"Audit report delivered"},
-				},
-				want: "unchanged",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				res, err := runJSON(t, s, "conv1", "task_scope", tc.args)
-				if err == nil {
-					t.Fatalf("expected hard refusal, got success: %s", res)
-				}
-				if !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("refusal %q missing %q", err.Error(), tc.want)
-				}
-				if got := briefLogLen(s, todo.ID); got != logBefore {
-					t.Fatalf("brief was mutated despite refusal: %d -> %d", logBefore, got)
-				}
-				briefNow, _ := s.tbriefs.OfTodo(s, todo.ID)
-				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
-					t.Fatalf("estimate mutated despite refusal: before=(%d,%v) after=(%d,%v)",
-						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
-				}
-			})
-		}
-
-		// 3. Narrow deadlock break: task_scope updating ONLY done_when succeeds and preserves estimate_due & PendingSince.
-		res, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
+		// Scope edits no longer carry estimate/field or PendingSince restrictions; align criteria and keep findings.
+		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
 			"todo_id":   todo.ID,
 			"change":    "Add P0 secret remediation criterion from investigation finding",
 			"why":       "Align done_when so finding done_evidence can be verified and recorded",
 			"done_when": []string{"Audit report delivered", p0Finding.Next},
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("done_when-only task_scope on stale investigation failed: %v", err)
 		}
-		if !strings.Contains(res, "estimate_due preserved") {
-			t.Fatalf("expected reply to confirm estimate_due preserved, got: %s", res)
-		}
-		briefAfter, _ := s.tbriefs.OfTodo(s, todo.ID)
-		if briefAfter.ExpectNow != briefBefore.ExpectNow ||
-			!briefAfter.EstimateClockAt.Equal(briefBefore.EstimateClockAt) ||
-			!briefAfter.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
-			t.Fatalf("done_when exemption mutated estimate: before=(%d,%v,%v) after=(%d,%v,%v)",
-				briefBefore.ExpectNow, briefBefore.EstimateClockAt, briefBefore.EstimateDueAt,
-				briefAfter.ExpectNow, briefAfter.EstimateClockAt, briefAfter.EstimateDueAt)
-		}
 		curAfterScope := todoNow(s, todo.ID)
-		if curAfterScope.Supervision.PendingSince == nil || !curAfterScope.Supervision.PendingSince.Equal(pendingBefore) {
-			t.Fatalf("PendingSince changed on exemption: before=%v after=%v", pendingBefore, curAfterScope.Supervision.PendingSince)
-		}
 		if !curAfterScope.Supervision.Investigation.Stale {
 			t.Fatal("task_scope must never clear stale investigation findings")
 		}
@@ -355,30 +274,6 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			"checks":          []ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
 		}); err != nil {
 			t.Fatalf("dispose finding: %v", err)
-		}
-		// Now all findings are current and disposed: #12648 guard MUST re-engage even for done_when-only task_scope!
-		if res, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Try another scope edit after findings resolved",
-			"why":       "Should be blocked by #12648",
-			"done_when": []string{"Audit report delivered", p0Finding.Next, "Extra unrelated criterion"},
-		}); err == nil || !strings.Contains(err.Error(), "no card to answer") {
-			t.Fatalf("expected #12648 guard to re-engage once findings resolved, got res=%q err=%v", res, err)
-		}
-	})
-
-	t.Run("ordinary_non_investigation_task_still_refused_done_when_only", func(t *testing.T) {
-		s, f, todo := newSupervisedService(t)
-		waitsForReview(t, s, f, todo.ID, "Done.")
-		agePendingReview(t, s, todo.ID)
-		res, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Change criteria without review",
-			"why":       "Ordinary task must not bypass #12648",
-			"done_when": []string{"Different criterion"},
-		})
-		if err == nil || !strings.Contains(err.Error(), "no card to answer") {
-			t.Fatalf("non-investigation task bypassed #12648 with done_when-only: res=%q err=%v", res, err)
 		}
 	})
 
@@ -542,81 +437,6 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			"note":    "Both findings explicitly disposed.",
 		}); err != nil {
 			t.Fatalf("closure after full multi-finding disposition failed: %v", err)
-		}
-	})
-
-	t.Run("legacy_nil_pending_since_cannot_bypass_12648_in_two_steps", func(t *testing.T) {
-		s, _, todo, _ := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
-		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
-		if !ok || briefBefore.EstimateDueAt.IsZero() {
-			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
-		}
-		// Simulate a legacy pending_review ledger whose PendingSince is nil and whose settle clock
-		// falls back to an aged UpdatedAt past decisionSettle (>10m).
-		aged := time.Now().Add(-(decisionSettle + 2*time.Minute)).UTC().Truncate(time.Second)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.PendingSince = nil
-		s.todos.todos[todo.ID].Supervision.UpdatedAt = aged
-		s.todos.mu.Unlock()
-
-		// Step 1: done_when-only refresh via findingsExempt succeeds and anchors PendingSince to aged UpdatedAt.
-		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Add P0 secret remediation criterion",
-			"why":       "Break stale investigation deadlock",
-			"done_when": []string{"Audit report delivered", p0Finding.Next},
-		}); err != nil {
-			t.Fatalf("step 1 done_when refresh on legacy nil PendingSince failed: %v", err)
-		}
-		afterStep1 := todoNow(s, todo.ID).Supervision
-		if afterStep1.PendingSince == nil || !afterStep1.PendingSince.Equal(aged) {
-			t.Fatalf("PendingSince was not anchored to prior aged UpdatedAt: got=%v want=%v", afterStep1.PendingSince, aged)
-		}
-		briefAfterStep1, _ := s.tbriefs.OfTodo(s, todo.ID)
-		if briefAfterStep1.ExpectNow != briefBefore.ExpectNow || !briefAfterStep1.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
-			t.Fatalf("step 1 mutated estimate: before=(%d,%v) after=(%d,%v)",
-				briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefAfterStep1.ExpectNow, briefAfterStep1.EstimateDueAt)
-		}
-		logAfterStep1 := briefLogLen(s, todo.ID)
-
-		// Step 2 (immediate): pushing expect_minutes=600 MUST still be hard-refused by #12648.
-		for _, tc := range []struct {
-			name string
-			args map[string]any
-		}{
-			{
-				name: "estimate_only_push",
-				args: map[string]any{
-					"todo_id":        todo.ID,
-					"change":         "Extend estimate right after done_when refresh",
-					"why":            "Attempt two-step #12648 bypass",
-					"expect_minutes": 600,
-				},
-			},
-			{
-				name: "done_when_plus_estimate_push",
-				args: map[string]any{
-					"todo_id":        todo.ID,
-					"change":         "Modify done_when and extend estimate",
-					"why":            "Attempt two-step #12648 bypass",
-					"done_when":      []string{"Audit report delivered", p0Finding.Next, "Extra check"},
-					"expect_minutes": 600,
-				},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				if res, err := runJSON(t, s, "conv1", "task_scope", tc.args); err == nil || !strings.Contains(err.Error(), "estimate_due") {
-					t.Fatalf("step 2 bypassed #12648: res=%q err=%v", res, err)
-				}
-				if got := briefLogLen(s, todo.ID); got != logAfterStep1 {
-					t.Fatalf("step 2 mutated brief despite refusal: %d -> %d", logAfterStep1, got)
-				}
-				briefNow, _ := s.tbriefs.OfTodo(s, todo.ID)
-				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
-					t.Fatalf("step 2 mutated estimate despite refusal: before=(%d,%v) after=(%d,%v)",
-						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
-				}
-			})
 		}
 	})
 

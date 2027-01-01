@@ -6,10 +6,9 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"sort"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,62 +20,20 @@ import (
 // nothing in it says whose it was (#4521). The runtime names those transcripts
 // with unlisted_transcripts; the retention rules live in runtimereg.
 
-// setUnlisted replaces the transcripts h's runtime names as its own though it
-// does not list them, and says whether they changed.
-func (b *runtimeRegistry) setUnlisted(h *runtimeConn, m map[string]bool) (changed bool) {
-	id := h.id()
-	if id == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	old := b.unlisted[id].Set
-	changed = runtimereg.SetChanged(old, m)
-	if b.unlisted == nil {
-		b.unlisted = map[string]runtimereg.Unlisted{}
-	}
-	b.unlisted[id] = runtimereg.Unlisted{Set: m}
-	return changed
-}
+// setUnlistedLocked replaces the transcripts runtime id names as its own though it
+// does not list them, and says whether they changed. Callers hold b.mu.
 
 // leftUnlisted notes that runtime id has no connection any more: what it named stands for runtimereg.UnlistedKeep.
 // Callers hold b.mu.
-func (b *runtimeRegistry) leftUnlisted(id string) {
-	u, ok := b.unlisted[id]
-	if !ok || id == "" {
-		return
-	}
-	for _, h := range b.conns {
-		if h.id() == id {
-			return // another connection of the same runtime (it reconnected before the old one was gone)
-		}
-	}
-	if len(u.Set) == 0 {
-		delete(b.unlisted, id)
-		return
-	}
-	u.Gone = time.Now()
-	b.unlisted[id] = u
-}
+
+// another connection of the same runtime (it reconnected before the old one was gone)
 
 // namesUnlisted: runtime rt names transcript id as a session of its own that it does not list.
 // Callers hold b.mu.
-func (b *runtimeRegistry) namesUnlisted(rt, id string) bool {
-	u, ok := b.unlisted[rt]
-	return ok && runtimereg.Retained(u, id, time.Now())
-}
 
 // unlistedTranscripts is every transcript a runtime names as a session of its
 // own that it does not list: the connected ones, and for runtimereg.UnlistedKeep those
 // that left; nil when none does.
-func (b *runtimeRegistry) unlistedTranscripts() map[string]bool {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return runtimereg.AllTranscripts(b.unlisted, time.Now())
-}
 
 // Runtime worker pools (#23413). A runtime that runs its sessions in a bounded pool of workers (the Antigravity
 // companion's shared worker pool, capped by PERSONA_AGY_SHARED_MAX) pushes runtime.pools whenever the pool's limit or
@@ -89,48 +46,9 @@ func (b *runtimeRegistry) unlistedTranscripts() map[string]bool {
 // The validate-and-bound rule lives in node/agentexec/runtimereg/pools.go.
 
 // setPools replaces h's pools with its latest report.
-func (h *runtimeConn) setPools(pools []runtimereg.PoolReport) {
-	h.mu.Lock()
-	h.pools = pools
-	h.mu.Unlock()
-}
 
 // runtimePools is every connected runtime's last pool report, newest connection first per runtime, with the
 // launchers whose starts take a slot from each pool.
-func (b *runtimeRegistry) runtimePools() []proto.RuntimePool {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	conns := make([]*runtimeConn, 0, len(b.conns))
-	for _, h := range b.conns {
-		if !h.superseded {
-			conns = append(conns, h)
-		}
-	}
-	b.mu.Unlock()
-	sort.Slice(conns, func(i, j int) bool { return conns[i].serial > conns[j].serial })
-	var out []proto.RuntimePool
-	seen := map[string]bool{}
-	for _, h := range conns {
-		h.mu.Lock()
-		pools, runtime, live := h.pools, h.hello.Runtime, h.ready && !h.updateOnly && h.daemon == ""
-		h.mu.Unlock()
-		if !live || len(pools) == 0 || runtime == "" || seen[runtime] {
-			continue
-		}
-		seen[runtime] = true
-		var launchers []string
-		for _, l := range h.launcherList() {
-			launchers = append(launchers, l.Name)
-		}
-		for _, p := range pools {
-			out = append(out, proto.RuntimePool{Runtime: runtime, Name: p.Name, Launchers: launchers,
-				Limit: p.Limit, Busy: p.Busy, Waiting: p.Waiting})
-		}
-	}
-	return out
-}
 
 type runtimeNavigation struct {
 	node     *Node
@@ -166,13 +84,13 @@ func (r runtimeNavigation) ItemsWindow(ctx context.Context, p proto.ItemsWindowR
 	return r.nav().ItemsWindow(ctx, p)
 }
 
-func (n *Node) enterRuntimeForeground(h *runtimeConn) func() {
+func (n *Node) enterRuntimeForeground(h *runtimeowner.Conn) func() {
 	var releaseGlobal, releaseLocal func()
 	if n != nil {
 		releaseGlobal = n.runtimeBackfillGate.EnterForeground()
 	}
 	if h != nil {
-		releaseLocal = h.readSched.EnterForeground()
+		releaseLocal = h.EnterForeground()
 	}
 	return func() {
 		if releaseLocal != nil {
@@ -184,7 +102,7 @@ func (n *Node) enterRuntimeForeground(h *runtimeConn) func() {
 	}
 }
 
-func (n *Node) acquireRuntimeBackfill(ctx context.Context, h *runtimeConn) (func(), error) {
+func (n *Node) acquireRuntimeBackfill(ctx context.Context, h *runtimeowner.Conn) (func(), error) {
 	if h == nil {
 		if n == nil {
 			return func() {}, nil
@@ -195,7 +113,7 @@ func (n *Node) acquireRuntimeBackfill(ctx context.Context, h *runtimeConn) (func
 	if n != nil {
 		global = &n.runtimeBackfillGate
 	}
-	return runtimereg.AcquireBackfillPaired(ctx, &h.readSched, runtimereg.RuntimeBackfillLimit, global, runtimereg.NodeBackfillLimit)
+	return h.AcquireBackfill(ctx, global)
 }
 
 // A runtime's session listed under an id of its own whose conversation is a
@@ -206,7 +124,7 @@ func (n *Node) acquireRuntimeBackfill(ctx context.Context, h *runtimeConn) (func
 func (n *Node) aliasesOf(id, t string, earlier []string, listed func(string) bool) []string {
 	var line []string
 	if p := n.ownTranscriptPath(t); p != "" && n.runtimes != nil {
-		line = n.runtimes.forkLineCache().Line(p, n.ownTranscriptPath, validID)
+		line = n.runtimes.ForkLineCache().Line(p, n.ownTranscriptPath, validID)
 	}
 	return runtimereg.AliasesOf(id, t, earlier, listed, line)
 }

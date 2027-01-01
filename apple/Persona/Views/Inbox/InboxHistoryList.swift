@@ -1,5 +1,6 @@
 #if os(iOS)
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The Inbox's History tab (#22964; the Notifications page before): what Persona told you, from

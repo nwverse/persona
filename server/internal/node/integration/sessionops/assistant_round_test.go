@@ -301,7 +301,7 @@ func TestAssistantSendSuperviseRoundResumesAtTheFirstTurn(t *testing.T) {
 	roundRead(t, input, 1) // before the round stops its process
 	before := idleRound(n)
 	out := sendRound(t, n, "once-1")
-	if out["context"] != nodeassistant.W123RoundFresh || out["why"] != nil || out["session_id"] != roundConversation {
+	if out["context"] != nodeassistant.RoundFresh || out["why"] != nil || out["session_id"] != roundConversation {
 		t.Fatalf("answer %v", out)
 	}
 	if size, _ := out["transcript_bytes"].(float64); size <= 0 {
@@ -318,7 +318,7 @@ func TestAssistantSendSuperviseRoundResumesAtTheFirstTurn(t *testing.T) {
 	if argAfter(plain, "--resume") != roundConversation || hasArg(plain, "--resume-session-at") || argAfter(plain, "--tools") != nodekit.ClaudeShellBuiltins(runtime.GOOS, assistantBuiltinTools) || hasArg(plain, "--strict-mcp-config") {
 		t.Fatalf("the owner's message started as %q", plain)
 	}
-	if argAfter(round, "--resume") != roundConversation || argAfter(round, "--resume-session-at") != "a0" || argAfter(round, "--tools") != nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools) || !hasArg(round, "--strict-mcp-config") {
+	if argAfter(round, "--resume") != roundConversation || argAfter(round, "--resume-session-at") != "a0" || argAfter(round, "--tools") != nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.RoundBuiltinTools) || !hasArg(round, "--strict-mcp-config") {
 		t.Fatalf("the round started as %q", round)
 	}
 	var mcp struct {
@@ -332,7 +332,7 @@ func TestAssistantSendSuperviseRoundResumesAtTheFirstTurn(t *testing.T) {
 		t.Fatalf("the round's MCP servers: %v %s", err, argAfter(round, "--mcp-config"))
 	}
 	for name, s := range mcp.Servers { // Persona's own, under its old name too for an old hub (compat), and no other
-		if s.Command != roundBinary() || strings.Join(s.Args, " ") != "mcp" || s.Env["PERSONA_TOOL_SET"] != nodeassistant.W123RoundToolSet || s.Env["PERSONA_SESSION_ID"] != roundConversation {
+		if s.Command != roundBinary() || strings.Join(s.Args, " ") != "mcp" || s.Env["PERSONA_TOOL_SET"] != nodeassistant.RoundToolSet || s.Env["PERSONA_SESSION_ID"] != roundConversation {
 			t.Fatalf("server %s: %+v", name, s)
 		}
 	}
@@ -370,12 +370,12 @@ func TestAssistantSendSuperviseRoundWhileBusyKeepsContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := sendRound(t, n, "once-busy") // the first message's turn has not ended: busy
-	if out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+	if out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 		t.Fatalf("busy: %v", out)
 	}
 	p := idleRound(n)
 	feedAssistant(n, p, oneTaskLine)
-	if out := sendRound(t, n, "once-tasks"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+	if out := sendRound(t, n, "once-tasks"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 		t.Fatalf("with a background task: %v", out)
 	}
 	if got := len(roundStarts(t, argv)); got != 1 {
@@ -397,7 +397,7 @@ func TestAssistantSendSuperviseRoundWithoutAnchorResumesAsBefore(t *testing.T) {
 		user("r2", "cb", "📋 round 2").reply("r2a", "r2", "end_turn")
 	n, argv, _ := roundTestNode(t, compacted, false)
 	out := sendRound(t, n, "once-1")
-	if out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyNoAnchor {
+	if out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyNoAnchor {
 		t.Fatalf("answer %v", out)
 	}
 	if size, _ := out["transcript_bytes"].(float64); size <= 0 {
@@ -418,7 +418,7 @@ func TestAssistantSendSuperviseRoundWithoutAnchorResumesAsBefore(t *testing.T) {
 func TestAssistantSendSuperviseRoundStartFailureRetriesPlain(t *testing.T) {
 	n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), true)
 	out := sendRound(t, n, "once-1")
-	if out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyStartFailed {
+	if out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyStartFailed {
 		t.Fatalf("answer %v", out)
 	}
 

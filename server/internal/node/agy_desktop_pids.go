@@ -38,7 +38,7 @@ func readAgyDesktopHubPIDs(home string) []int {
 func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *listRound) []proto.Session {
 	kept := n.listPolicy.KeepSnapshot()
 	return agy.BoundQuietAssistants(rows, now, agyAgent, offlineWindow, maxAssistantOffline, func(s *proto.Session) bool {
-		return !kept[s.SessionID] && n.runtimes.activeCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
+		return !kept[s.SessionID] && n.runtimes.ActiveCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
 	}, n.agySwarmWorks)
 }
 

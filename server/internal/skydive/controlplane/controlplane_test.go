@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type fakeHost struct {
 	canonical map[string]string
 	capable   bool
 	calls     int
+	resolved  int
 	last      string
 	outcome   BatchOutcome
 	err       error
@@ -49,6 +51,7 @@ type fakeHost struct {
 func (f *fakeHost) ResolveMachine(machine string) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.resolved++
 	if id, ok := f.canonical[machine]; ok {
 		return id, true
 	}
@@ -220,15 +223,46 @@ func TestStateReadDoesNotGrowControllersAndRejectsBadMachine(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	RegisterRoutes(mux, svc)
+	host.mu.Lock()
+	host.resolved = 0
+	host.mu.Unlock()
 	for _, tc := range []struct {
 		method, path string
 		body         any
 	}{
-		{http.MethodGet, "/api/v1/skydive/state?machine=bad%2Fname", nil},
+		{http.MethodGet, "/api/v1/skydive/state", nil},
 		{http.MethodGet, "/api/v1/skydive/state?machine=" + strings.Repeat("a", 129), nil},
+		{http.MethodGet, "/api/v1/skydive/state?machine=" + url.QueryEscape("mac\x01studio"), nil},
+		{http.MethodPost, "/api/v1/skydive/mode", map[string]any{"machine": "mac\tstudio", "mode": "copilot"}},
+		{http.MethodPost, "/api/v1/skydive/emergency-stop", map[string]any{"machine": strings.Repeat("\u673a", 129)}},
+		{http.MethodPost, "/api/v1/skydive/reset", map[string]any{"machine": ""}},
+		{http.MethodPost, "/api/v1/machines/mac%01studio/skydive/batch", map[string]any{"batch": validBatch(1, 1)}},
+	} {
+		var buf bytes.Buffer
+		if tc.body != nil {
+			if err := json.NewEncoder(&buf).Encode(tc.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(tc.method, tc.path, &buf)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"bad_machine"`) {
+			t.Fatalf("%s %s = %d %s, want 400 bad_machine", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if len(svc.controllers) != 0 || host.resolved != 0 {
+		t.Fatalf("rejected requests created %d controller entries or called host %d times", len(svc.controllers), host.resolved)
+	}
+	// Any other raw name is resolved first; unknown names are machine_not_found (404) without an allocation.
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodGet, "/api/v1/skydive/state?machine=unknown-machine", nil},
+		{http.MethodGet, "/api/v1/skydive/state?machine=bad%2Fname", nil},
 		{http.MethodPost, "/api/v1/skydive/mode", map[string]any{"machine": "bad machine", "mode": "copilot"}},
 		{http.MethodPost, "/api/v1/skydive/emergency-stop", map[string]any{"machine": "../escape"}},
-		{http.MethodPost, "/api/v1/skydive/reset", map[string]any{"machine": ""}},
 		{http.MethodPost, "/api/v1/machines/bad%2Fname/skydive/batch", map[string]any{"batch": validBatch(1, 1)}},
 	} {
 		var buf bytes.Buffer
@@ -240,19 +274,12 @@ func TestStateReadDoesNotGrowControllersAndRejectsBadMachine(t *testing.T) {
 		req := httptest.NewRequest(tc.method, tc.path, &buf)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("%s %s = %d %s, want 400", tc.method, tc.path, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"code":"machine_not_found"`) {
+			t.Fatalf("%s %s = %d %s, want 404 machine_not_found", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
 	}
 	if len(svc.controllers) != 0 {
-		t.Fatalf("rejected requests created %d controller entries", len(svc.controllers))
-	}
-	// A valid-format unknown machine is machine_not_found (404), not a 200 safe default.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/skydive/state?machine=unknown-machine", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"code":"machine_not_found"`) {
-		t.Fatalf("unknown state = %d %s, want 404 machine_not_found", rec.Code, rec.Body.String())
+		t.Fatalf("unknown machines created %d controller entries", len(svc.controllers))
 	}
 }
 
@@ -452,6 +479,121 @@ func TestUnknownMachineIDsNeverAllocateControllers(t *testing.T) {
 	}
 }
 
+func TestHTTPResolvesDisplayNamesAcrossRoutes(t *testing.T) {
+	host := &fakeHost{
+		capable:   true,
+		known:     map[string]bool{"mac-1": true},
+		canonical: map[string]string{"Mac Studio": "mac-1", "MacBook M5 Pro": "mac-1"},
+		outcome:   BatchOutcome{Receipt: proto.ControlBatchReceipt{OK: true, Executed: 1}},
+	}
+	svc := NewService(host)
+	mux := http.NewServeMux()
+	RegisterRoutes(mux, svc)
+	do := func(method, path string, body any) (int, map[string]any) {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	statePath := "/api/v1/skydive/state?" + url.Values{"machine": {"Mac Studio"}}.Encode()
+	if code, out := do(http.MethodGet, statePath, nil); code != http.StatusOK || out["available"] != true {
+		t.Fatalf("state Mac Studio = %d %v", code, out)
+	}
+	if code, out := do(http.MethodPost, "/api/v1/skydive/mode", map[string]any{"machine": "Mac Studio", "mode": "autopilot", "lease_epoch": 5, "approval_revision": 2}); code != http.StatusOK {
+		t.Fatalf("mode Mac Studio = %d %v", code, out)
+	}
+	if code, out := do(http.MethodPost, "/api/v1/machines/Mac%20Studio/skydive/batch", map[string]any{
+		"session": "s", "conversation": "c", "batch": validBatch(5, 2),
+	}); code != http.StatusOK {
+		t.Fatalf("batch Mac Studio = %d %v", code, out)
+	}
+	if code, out := do(http.MethodPost, "/api/v1/skydive/emergency-stop", map[string]any{"machine": "MacBook M5 Pro", "reason": "owner"}); code != http.StatusOK {
+		t.Fatalf("stop MacBook M5 Pro = %d %v", code, out)
+	}
+	if code, out := do(http.MethodPost, "/api/v1/skydive/reset", map[string]any{"machine": "Mac Studio"}); code != http.StatusOK {
+		t.Fatalf("reset Mac Studio = %d %v", code, out)
+	}
+	if code, out := do(http.MethodPost, "/api/v1/skydive/mode", map[string]any{"machine": "MacBook M5 Pro", "mode": "autopilot", "lease_epoch": 6, "approval_revision": 2}); code != http.StatusOK {
+		t.Fatalf("mode MacBook M5 Pro = %d %v", code, out)
+	}
+	if code, out := do(http.MethodPost, "/api/v1/machines/MacBook%20M5%20Pro/skydive/batch", map[string]any{
+		"session": "s", "conversation": "c", "batch": validBatch(6, 2),
+	}); code != http.StatusOK {
+		t.Fatalf("batch MacBook M5 Pro = %d %v", code, out)
+	}
+	svc.mu.Lock()
+	_, canonical := svc.controllers["mac-1"]
+	n := len(svc.controllers)
+	svc.mu.Unlock()
+	if !canonical || n != 1 {
+		t.Fatalf("display names allocated canonical=%v entries=%d", canonical, n)
+	}
+}
+
+func TestResolveMachineRejectsInvalidCanonicalIDWithoutAllocation(t *testing.T) {
+	host := &fakeHost{capable: true, canonical: map[string]string{"Bad Display": "../escape", "Control": "mac\x01"}}
+	svc := NewService(host)
+	checks := []struct {
+		name string
+		call func() error
+	}{
+		{"State", func() error { _, _, err := svc.State("Bad Display"); return err }},
+		{"SetMode", func() error { _, err := svc.SetMode("Control", skydivecore.ModeCopilot, 0, 0, ""); return err }},
+		{"EmergencyStop", func() error { _, err := svc.EmergencyStop("Bad Display", "owner"); return err }},
+		{"HumanPreempted", func() error { _, err := svc.HumanPreempted("Bad Display", 3); return err }},
+		{"Reset", func() error { _, err := svc.Reset("Bad Display"); return err }},
+		{"RegisterInFlight", func() error { _, err := svc.RegisterInFlight("Control", func() {}); return err }},
+		{"AuthorizeBatch", func() error { return svc.AuthorizeBatch("Bad Display", validBatch(1, 1)) }},
+		{"RunBatch", func() error {
+			_, err := svc.RunBatch(context.Background(), "Control", "s", "c", "", validBatch(1, 1))
+			return err
+		}},
+	}
+	for _, tc := range checks {
+		if err := tc.call(); !isMachineNotFound(err) {
+			t.Fatalf("%s invalid canonical = %v, want machine_not_found", tc.name, err)
+		}
+	}
+	svc.mu.Lock()
+	n := len(svc.controllers)
+	svc.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("invalid canonical id allocated %d controller entries", n)
+	}
+}
+
+func TestObserveComputerStatusPreemptsOnNewerHumanEpoch(t *testing.T) {
+	host := &fakeHost{capable: true, known: map[string]bool{"mac-1": true}, canonical: map[string]string{"MacBook": "mac-1"}}
+	svc := NewService(host)
+	if _, err := svc.SetMode("MacBook", skydivecore.ModeAutopilot, 7, 2, ""); err != nil {
+		t.Fatal(err)
+	}
+	svc.ObserveComputerStatus("MacBook", nil, &proto.Computer{PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 9}})
+	st, _, err := svc.State("MacBook")
+	if err != nil || st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 9 {
+		t.Fatalf("state after observed epoch = %+v err=%v", st, err)
+	}
+	eg, ok := svc.controllers["mac-1"]
+	if !ok {
+		t.Fatal("observed machine has no controller")
+	}
+	before := eg.Snapshot()
+	svc.ObserveComputerStatus("MacBook", &proto.Computer{PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 9}}, &proto.Computer{PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 9}})
+	svc.ObserveComputerStatus("Unknown", nil, &proto.Computer{PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 12}})
+	if after := eg.Snapshot(); after != before {
+		t.Fatalf("non-advancing or unknown status changed state: before=%+v after=%+v", before, after)
+	}
+}
+
 func errString(err error) string {
 	if err == nil {
 		return "<nil>"
@@ -462,4 +604,40 @@ func errString(err error) string {
 func isMachineNotFound(err error) bool {
 	var se *skydivecore.Error
 	return errors.As(err, &se) && se.Code == skydivecore.CodeMachineNotFound
+}
+
+func TestSetModeRenewsLeaseBindingWithoutRegression(t *testing.T) {
+	host := &fakeHost{capable: true}
+	svc := NewService(host)
+	if _, err := svc.SetMode("mac-1", skydivecore.ModeAutopilot, 5, 2, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetMode("mac-1", skydivecore.ModeAutopilot, 5, 3, ""); err != nil {
+		t.Fatalf("same-lease approval renewal refused: %v", err)
+	}
+	if st := svc.controllers["mac-1"].Snapshot(); st.Mode != skydivecore.ModeAutopilot || st.LeaseEpoch != 5 || st.ApprovalRevision != 3 {
+		t.Fatalf("state after approval renewal = %+v", st)
+	}
+	if err := svc.AuthorizeBatch("mac-1", validBatch(5, 3)); err != nil {
+		t.Fatalf("renewed approval refused: %v", err)
+	}
+	var se *skydivecore.Error
+	if err := svc.AuthorizeBatch("mac-1", validBatch(5, 2)); !errors.As(err, &se) || se.Code != skydivecore.CodeStaleApproval {
+		t.Fatalf("old approval authorized: %v", err)
+	}
+	if _, err := svc.SetMode("mac-1", skydivecore.ModeAutopilot, 5, 2, ""); !errors.As(err, &se) || se.Code != skydivecore.CodeStaleApproval {
+		t.Fatalf("stale approval renewal = %v, want stale_approval_revision", err)
+	}
+	if st := svc.controllers["mac-1"].Snapshot(); st.LeaseEpoch != 5 || st.ApprovalRevision != 3 {
+		t.Fatalf("stale approval regressed state = %+v", st)
+	}
+	if _, err := svc.SetMode("mac-1", skydivecore.ModeAutopilot, 6, 1, ""); err != nil {
+		t.Fatalf("newer lease refused: %v", err)
+	}
+	if _, err := svc.SetMode("mac-1", skydivecore.ModeAutopilot, 5, 9, ""); !errors.As(err, &se) || se.Code != skydivecore.CodeStaleLease {
+		t.Fatalf("stale lease renewal = %v, want stale_lease_epoch", err)
+	}
+	if st := svc.controllers["mac-1"].Snapshot(); st.LeaseEpoch != 6 || st.ApprovalRevision != 1 {
+		t.Fatalf("stale lease regressed state = %+v", st)
+	}
 }

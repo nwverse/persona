@@ -91,12 +91,105 @@ type UsageHours struct {
 	Pace *devicewire.UsagePace `json:"pace,omitempty"`
 }
 
+// usageDayStart returns the earliest valid instant on or after local calendar date
+// year-month-day in loc. Out-of-range day values (such as d-1 or d+1) are normalized in
+// UTC first so zone transitions cannot shift the target calendar date. Where midnight does
+// not exist (spring-forward DST at 00:00 such as America/Santiago or a skipped date-line
+// day such as Pacific/Apia), ZoneBounds resolves the exact transition instant starting the
+// day; where midnight occurs twice on the same calendar date (East-of-UTC fall-back), it
+// returns the first occurrence.
+func usageDayStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
+	y, m, d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	ty, tm, td := t.Date()
+	if ty != y || tm != m || td != d {
+		target := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		got := time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC)
+		start, end := t.ZoneBounds()
+		if got.Before(target) && !end.IsZero() {
+			return end.In(loc)
+		}
+		if got.After(target) && !start.IsZero() {
+			sy, sm, sd := start.In(loc).Date()
+			if !time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC).Before(target) {
+				return start.In(loc)
+			}
+		}
+		return t
+	}
+	if start, _ := t.ZoneBounds(); !start.IsZero() {
+		sy, sm, sd := start.In(loc).Date()
+		if sy == y && sm == m && sd == d {
+			prev := start.Add(-time.Nanosecond).In(loc)
+			if py, pm, pd := prev.Date(); py == y && pm == m && pd == d {
+				_, prevOff := prev.Zone()
+				_, curOff := t.Zone()
+				if earlier := t.Add(time.Duration(curOff-prevOff) * time.Second); earlier.Year() == y && earlier.Month() == m && earlier.Day() == d {
+					return earlier
+				}
+			}
+		}
+	}
+	return t
+}
+
+// usageDayDates returns the YYYY-MM-DD calendar labels for the last n local days in loc,
+// oldest first (ending on now's local date). Dates are stepped in UTC so skipped date-line
+// days keep distinct calendar labels.
+func usageDayDates(now time.Time, loc *time.Location, n int) []string {
+	if loc == nil {
+		loc = time.UTC
+	}
+	y, m, d := now.In(loc).Date()
+	out := make([]string, n)
+	for i := range out {
+		out[i] = time.Date(y, m, d-n+1+i, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+	}
+	return out
+}
+
+// strictBounds removes adjacent duplicate instants (from zero-length skipped date-line
+// calendar days) so Postgres width_bucket always receives strictly ascending thresholds.
+// When bounds is already strictly ascending it returns (bounds, nil) with no allocation;
+// otherwise spanIndex[u] maps each compacted span u back to its original span index.
+func strictBounds(bounds []time.Time) (unique []time.Time, spanIndex []int) {
+	if len(bounds) < 2 {
+		return bounds, nil
+	}
+	strict := true
+	for i := 1; i < len(bounds); i++ {
+		if !bounds[i].After(bounds[i-1]) {
+			strict = false
+			break
+		}
+	}
+	if strict {
+		return bounds, nil
+	}
+	unique = make([]time.Time, 0, len(bounds))
+	spanIndex = make([]int, 0, len(bounds)-1)
+	unique = append(unique, bounds[0])
+	for i := 0; i+1 < len(bounds); i++ {
+		if bounds[i+1].After(unique[len(unique)-1]) {
+			unique = append(unique, bounds[i+1])
+			spanIndex = append(spanIndex, i)
+		}
+	}
+	return unique, spanIndex
+}
+
 // usageDayBounds are the starts of the last n days in loc and the start of tomorrow (n+1 times).
 func usageDayBounds(now time.Time, loc *time.Location, n int) []time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
 	y, m, d := now.In(loc).Date()
 	out := make([]time.Time, n+1)
 	for i := range out {
-		out[i] = time.Date(y, m, d-n+1+i, 0, 0, 0, 0, loc)
+		out[i] = usageDayStart(y, m, d-n+1+i, loc)
 	}
 	return out
 }
@@ -120,8 +213,22 @@ func usageHourBounds(now time.Time, loc *time.Location, n int) []time.Time {
 // hours) without it. stored: from Postgres.
 func (d *Devices) usageSpans(ctx context.Context, bounds []time.Time, by db.UsageBy) (spans []db.UsageSpan, stored bool, err error) {
 	if st, ok := d.opts.Store.(usageHistoryStore); ok {
-		spans, err = st.UsageSpans(ctx, bounds, by)
-		return spans, true, err
+		qBounds, spanIndex := strictBounds(bounds)
+		if len(qBounds) < 2 {
+			return nil, true, nil
+		}
+		spans, err = st.UsageSpans(ctx, qBounds, by)
+		if err != nil {
+			return nil, true, err
+		}
+		if spanIndex != nil {
+			for i := range spans {
+				if spans[i].Span >= 0 && spans[i].Span < len(spanIndex) {
+					spans[i].Span = spanIndex[spans[i].Span]
+				}
+			}
+		}
+		return spans, true, nil
 	}
 	return d.usage.spans(bounds, by), false, nil
 }
@@ -198,8 +305,9 @@ func (d *Devices) usageDays(ctx context.Context, n int, now time.Time) (UsageDay
 		return UsageDays{}, err
 	}
 	out := UsageDays{Zone: loc.String(), Days: make([]UsageDay, n), Stored: stored}
+	dates := usageDayDates(now, loc, n)
 	for i := range out.Days {
-		out.Days[i].Date = bounds[i].Format(time.DateOnly)
+		out.Days[i].Date = dates[i]
 	}
 	for _, s := range spans {
 		if s.Span >= 0 && s.Span < n {
@@ -284,26 +392,65 @@ func (d *Devices) usagePace(ctx context.Context, now time.Time) (*devicewire.Usa
 	n := usagePaceDays
 	starts := usageDayBounds(now, loc, n+1) // the n days before today, today, tomorrow
 	local := now.In(loc)
-	// Each day before today in two (from its start to this time of day, then to the next day's start), then today
-	// so far: span 2i is day i's morning, 2i+1 the rest of it, 2n today.
+	// Split each prior day into [start, cutoff) and [cutoff, next), then today [starts[n], now),
+	// emitting only strictly ascending bounds so Postgres width_bucket never sees unsorted or
+	// duplicate thresholds (e.g. when 00:30 did not exist on a midnight spring-forward day, when
+	// now is at exact day start, or across a skipped date-line day).
+	const (
+		paceBefore uint8 = iota + 1
+		paceAfter
+		paceToday
+	)
 	bounds := make([]time.Time, 0, 2*n+2)
-	for _, start := range starts[:n] {
-		y, m, day := start.Date()
-		bounds = append(bounds, start, time.Date(y, m, day, local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), loc))
+	kinds := make([]uint8, 0, 2*n+1)
+	addSpan := func(from, to time.Time, kind uint8) {
+		if !to.After(from) {
+			return
+		}
+		if len(bounds) == 0 {
+			bounds = append(bounds, from, to)
+			kinds = append(kinds, kind)
+			return
+		}
+		if from.After(bounds[len(bounds)-1]) {
+			bounds = append(bounds, from)
+			kinds = append(kinds, 0)
+		}
+		bounds = append(bounds, to)
+		kinds = append(kinds, kind)
 	}
-	bounds = append(bounds, starts[n], now)
+	for i, start := range starts[:n] {
+		next := starts[i+1]
+		if !next.After(start) {
+			continue
+		}
+		y, m, day := start.Date()
+		cutoff := time.Date(y, m, day, local.Hour(), local.Minute(), local.Second(), local.Nanosecond(), loc)
+		if cutoff.Before(start) || (local.Hour() < start.Hour() && cutoff.In(loc).Hour() != local.Hour()) {
+			cutoff = start
+		} else if cutoff.After(next) {
+			cutoff = next
+		}
+		addSpan(start, cutoff, paceBefore)
+		addSpan(cutoff, next, paceAfter)
+	}
+	addSpan(starts[n], now, paceToday)
 	spans, _, err := d.usageSpans(ctx, bounds, db.UsageSum)
 	if err != nil {
 		return nil, err
 	}
 	var before, after, today int64
 	for _, s := range spans {
-		switch tok := spanTokens(s).Total(); {
-		case s.Span == 2*n:
+		if s.Span < 0 || s.Span >= len(kinds) {
+			continue
+		}
+		tok := spanTokens(s).Total()
+		switch kinds[s.Span] {
+		case paceToday:
 			today += tok
-		case s.Span >= 0 && s.Span < 2*n && s.Span%2 == 0:
+		case paceBefore:
 			before += tok
-		case s.Span > 0 && s.Span < 2*n:
+		case paceAfter:
 			after += tok
 		}
 	}

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // An Assistant conversation's Compact context and the main chat's New Main Chat (#1762; docs/assistant/assistant.md「Manual compaction」

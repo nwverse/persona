@@ -6,7 +6,6 @@
 package channelroute
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/channel"
@@ -103,7 +102,7 @@ func (r Routing) legacyKeys(m channel.Message) Keys {
 	var topic string
 	perChat := r.mode == channel.ThreadModePerChatAndTopic
 	if (kind != channel.ChatKindDirect || perChat) && chatID != "" && topicID != "" {
-		topic = TopicKey(chatID, topicID)
+		topic = channel.TopicKey(chatID, topicID)
 	}
 	var primary, directChat string
 	switch r.mode {
@@ -204,15 +203,8 @@ func bareDirectKeys(m channel.Message, chatID, legacy string) Keys {
 
 const (
 	routeKeyPrefix  = "v2:"
-	topicKeyPrefix  = routeKeyPrefix + "topic:"
 	directKeyPrefix = routeKeyPrefix + "direct:"
 )
-
-// TopicKey is the route key of the topic topicID in the chat chatID. The length prefix keeps chat and topic identifiers
-// unambiguous even when they contain colons.
-func TopicKey(chatID, topicID string) string {
-	return topicKeyPrefix + strconv.Itoa(len(chatID)) + ":" + chatID + ":" + topicID
-}
 
 // GroupKey is the route key of the group chat chatID.
 func GroupKey(chatID string) string { return routeKeyPrefix + "group:" + chatID }

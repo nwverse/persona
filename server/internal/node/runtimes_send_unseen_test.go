@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +12,10 @@ import (
 	"time"
 
 	hostpkg "github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -21,7 +23,7 @@ import (
 type runtimeUnseenFixture struct {
 	n      *Node
 	rt     *fakeRuntime
-	h      *runtimeConn
+	h      *runtimeowner.Conn
 	id     string
 	path   string
 	params json.RawMessage
@@ -39,7 +41,7 @@ func newRuntimeUnseenFixture(t *testing.T) *runtimeUnseenFixture {
 	n, _ := runtimeNode(t)
 	path := sdkTranscript(t, n, sdkSession, "ready")
 	rt := dialRuntime(t, n, dshHello())
-	ready := n.runtimes.ready()
+	ready := n.runtimes.Ready()
 	if len(ready) != 1 {
 		t.Fatalf("runtime connections = %d, want 1", len(ready))
 	}
@@ -57,8 +59,14 @@ func (f *runtimeUnseenFixture) call(method string) runtimeUnseenAnswer {
 
 func (f *runtimeUnseenFixture) mutateEcho(t *testing.T, change func(*transcriptindex.EchoRecord)) {
 	t.Helper()
-	f.n.echoes.MutateRecordForTest(f.id, "m1", change)
-	t.Fatal("no echo record for m1")
+	found := false
+	f.n.echoes.MutateRecordForTest(f.id, "m1", func(r *transcriptindex.EchoRecord) {
+		found = true
+		change(r)
+	})
+	if !found {
+		t.Fatal("no echo record for m1")
+	}
 }
 
 // ambiguous makes one ordinary runtime send fail in doubt, then gives its echo record transcript evidence that the
@@ -72,7 +80,7 @@ func (f *runtimeUnseenFixture) ambiguous(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	}
-	if answer := f.call("session.send"); !answer.handled || !maybeDelivered(answer.err) {
+	if answer := f.call("session.send"); !answer.handled || !sessionexec.MaybeDelivered(answer.err) {
 		t.Fatalf("ordinary send = %+v, want an ambiguous reply", answer)
 	}
 	base := f.n.echoBase(f.id)
@@ -130,7 +138,7 @@ func TestRuntimeHandleSendUnseen(t *testing.T) {
 					t.Fatalf("guarded retry: %v", answer.err)
 				}
 			case "session.send":
-				if answer.err != nil && !maybeDelivered(answer.err) {
+				if answer.err != nil && !sessionexec.MaybeDelivered(answer.err) {
 					t.Fatalf("concurrent ordinary retry: %v", answer.err)
 				}
 			}
@@ -148,7 +156,7 @@ func TestRuntimeHandleSendUnseen(t *testing.T) {
 	t.Run("unknown evidence refuses without forwarding", func(t *testing.T) {
 		f := newRuntimeUnseenFixture(t)
 		answer := f.call(proto.MethodSessionSendUnseen)
-		if !answer.handled || rpcCode(answer.err) != proto.CodeEchoUnconfirmed {
+		if !answer.handled || runtimeextras.RPCCode(answer.err) != proto.CodeEchoUnconfirmed {
 			t.Fatalf("unknown evidence answer = %+v", answer)
 		}
 		if got := len(f.rt.got(proto.MethodSessionSendUnseen)); got != 0 {
@@ -159,7 +167,7 @@ func TestRuntimeHandleSendUnseen(t *testing.T) {
 	t.Run("changed attempt on recheck refuses without forwarding", func(t *testing.T) {
 		f := newRuntimeUnseenFixture(t)
 		f.ambiguous(t)
-		lock, err := f.n.inputTurn(context.Background(), f.id)
+		lock, err := f.n.execution().InputTurn(context.Background(), f.id, &f.n.starts, f.n.books().Switches())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,13 +182,13 @@ func TestRuntimeHandleSendUnseen(t *testing.T) {
 		f.mutateEcho(t, func(r *transcriptindex.EchoRecord) { r.SentAt = r.SentAt.Add(-time.Second) })
 		unlock()
 		got := <-answer
-		if !got.handled || rpcCode(got.err) != proto.CodeEchoUnconfirmed {
+		if !got.handled || runtimeextras.RPCCode(got.err) != proto.CodeEchoUnconfirmed {
 			t.Fatalf("changed-attempt answer = %+v", got)
 		}
 		if calls := len(f.rt.got(proto.MethodSessionSendUnseen)); calls != 0 {
 			t.Fatalf("forwarded %d times, want 0", calls)
 		}
-		if ordinary := f.call("session.send"); !maybeDelivered(ordinary.err) {
+		if ordinary := f.call("session.send"); !sessionexec.MaybeDelivered(ordinary.err) {
 			t.Fatalf("original ambiguous receipt was not restored: %v", ordinary.err)
 		}
 		if calls := len(f.rt.got("session.send")); calls != 1 {

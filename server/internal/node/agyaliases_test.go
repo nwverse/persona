@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -27,10 +28,9 @@ func TestAgyConversationAliases(t *testing.T) {
 		secondPane = "w1:p2"
 		secondRow  = "agy-w1-p2"
 	)
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	readyAs(runtime, agyAgent, "")
-	n.runtimes.setSessions(runtime, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(runtime, []proto.Session{
 		{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: "Release notes"},
 		{SessionID: otherRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: "Login page"},
 	})
@@ -106,14 +106,14 @@ func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
 	go func() { _ = compPeer.Serve(ctx, compSide) }()
 	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
 
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nodePeer)
-	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	n.runtimes = newRuntimeDir()
+	companion := n.runtimes.Add(nodePeer)
+	hello := runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
 	hello.Caps.Send, hello.Caps.Close = true, true
-	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+	if _, _, err := n.runtimes.RegisterHello(companion, hello, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimes.setSessions(companion, []proto.Session{
+	n.runtimes.SetSessions(companion, []proto.Session{
 		{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Done work"},
 	})
 

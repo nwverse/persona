@@ -39,6 +39,8 @@ export interface Machine {
   session_image_preview?: boolean;
   /** The node's in-app remote URL browser (preview_url_v1). Older hubs omit it. */
   preview_url?: boolean;
+  /** The node's preview WebRTC media path (preview_webrtc_v1). Older hubs omit the field. */
+  preview_webrtc?: boolean;
   /** Clear Context support on this computer. Older hubs omit the field. */
   session_clear?: SessionClearSupport;
   node_mismatch?: boolean;

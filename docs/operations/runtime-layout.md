@@ -54,7 +54,7 @@ older version can still use.
 | `assistant-hooks/` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | Assistant hook plugin used with the saved Assistant configuration. |
 | `mcp.json` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | MCP launch configuration for Assistant tools and the local runtime. |
 | `personas/` | [Hub](../../server/internal/hub/persona.go) | Yes | Yes | Custom Persona appearance packages and assets used by the Hub. |
-| `profiles/` | [Node Assistant launchers](../../server/internal/node/assistant_user_setup.go) | Yes | Yes | Assistant launcher profiles, stored settings, and session data used by Manager-selected launches. |
+| `profiles/` | [Node Assistant launchers](../../server/internal/node/assistant/user_setup.go) | Yes | Yes | Assistant launcher profiles, stored settings, and session data used by Manager-selected launches. |
 | `extensions/` | [Extension Manager](../../server/internal/extension/registry.go) | Yes | Yes | Installed extensions, their data, and market configuration used by the Manager. |
 | `plugins/` | [Extension Manager](../../server/internal/extmgr/extension_compat.go) | Yes | Yes | Former extension location. The Manager may migrate it or keep a compatibility link here. |
 | `skills/` | [Assistant skills](../../server/internal/assistantskills/embed.go) | Yes | Yes | User skills loaded into Assistant workspaces and referenced by their links. |
@@ -76,6 +76,8 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the former extension location. |
 | `plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Transient process directories at the former extension location. |
 | `plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the former extension location. |
+| `assistant/tmp/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Temporary Agent working files and repository clones inside the built-in Assistant workspace; they can be recreated or fetched again. |
+| `assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Temporary Agent working files and repository clones inside another Manager's Assistant workspace; they can be recreated or fetched again. |
 | `health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations survive in place. |
 | `managers/*/health-assets/catalog/` | [Assistant manager](../../server/internal/assistant/main.go) | No | No | Legacy downloaded public exercise demonstrations for a local Manager survive in place. |
 | `managers/*/cache/` | [Manager image and media services](../../server/internal/assistant/main.go) | No | No | Derived images and other rebuildable Manager caches. |
@@ -180,18 +182,18 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |
 | `health-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Another Manager's private health workspace on the Node. |
 | `usage/` | [Node usage](../../server/internal/node/agentexec/usagequota/orchestrator/windows.go) and local collectors | No | No | The Node keeps its usage cache in `usage/windows.json`. Collectors can publish [local usage snapshots](../server/usage-windows.md#local-usage-snapshots) in `usage/sources/`. These files belong to the computer and stay in place during Hub upgrades and rollbacks. |
-| `assistant-bin/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated Node launcher shims for the Assistant. |
-| `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated per-launcher variants of Assistant shims. |
+| `assistant-bin/` | [Node Assistant launcher](../../server/internal/node/secgate/tools/prepare.go) | No | No | Generated Node launcher shims for the Assistant. |
+| `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/secgate/tools/prepare.go) | No | No | Generated per-launcher variants of Assistant shims. |
 | `launcher-settings/` | [Node launchers](../../server/internal/node/machineops/launchers/launcher_settings.go) | No | No | Merged launcher settings are regenerated on launch by the Node. |
 | `model-settings.key` | [Node launchers](../../server/internal/node/machineops/launchers/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
 | `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node: versioned plugin directories built from the built-in skills and the extension skills for Agents kept in `agent-plugin/extension-skills` (a round's files wait in `agent-plugin/extension-skills.incoming` until it finishes), which the manager sends again when the computer connects. |
 | `agent-rules.md` | [Node Agent dispatch](../../server/internal/node/agent_dispatch_guard.go) | No | No | Optional instructions for Agent dispatch are configured on the Node. |
 | `agent-mcp-policy.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/agent_policy.go) | No | No | Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions. It is read on the Node and stays there during Hub upgrades and rollbacks. |
 | `mcp-allow-*.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/claude_exposure.go) | No | No | Generated `0600` configs with only the explicitly allowed third-party MCP definitions. They are content-addressed, may contain copied server environment values, and are rebuilt from the CLI registrations; they are never included in a backup payload. |
-| `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
-| `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
+| `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/secgate/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
+| `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/secgate/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
 | `agent-dirs-blocked.json` | [Node Agent visibility](../../server/internal/node/agentdirs.go) | No | No | Local policy for which Agent directories the Node exposes. |
-| `fold-grants.json` | [Node folded tool grants](../../server/internal/node/nodekit/fold_grants.go) | No | No | Node-local per-session grant cache (`0600`) for non-sensitive folded MCP tool calls; expires after 7 days, never copied across devices, and safe to delete. |
+| `fold-grants.json` | [Node folded tool grants](../../server/internal/node/hooks/fold_grants.go) | No | No | Node-local per-session grant cache (`0600`) for non-sensitive folded MCP tool calls; expires after 7 days, never copied across devices, and safe to delete. |
 | `herdr-sessions-blocked.json` | [Node terminal integration](../../server/internal/node/herdrsessions.go) | No | No | Local policy for which terminal sessions the Node exposes. |
 | `net-expose.json` | [Node tunnels between computers](../../server/internal/node/netdiag/net_expose.go) | No | No | Local policy for which loopback ports the user's other computers may reach through a tunnel. |
 | `claude-code-plugin/` | [Persona Link Claude integration](../../server/internal/node/claudeplugin.go) | No | No | Persona Link's local Claude Code marketplace and installation. |
@@ -259,7 +261,7 @@ The `run/` directory lock serializes selection across processes; `.runner-root.t
 | `extra_roots` | Operator | Per root | When configured | Explicit file scope. A root inside the runtime contributes only that selected tree. The runtime policy still applies if a configured root contains the runtime home. |
 | `database-*.dump` | Hub and local Managers | Yes | Yes | Custom-format dumps of effective Postgres databases, plus configured `extra_databases`. Data in the Postgres volume is captured through the database dump. |
 | `program-*.gz` and `node-*.gz` | Hub updater | Yes | Yes | Installed Hub and Manager programs and matching platform Node packages. The updater saves these separately from the file archive. |
-| `files.tar.gz` | Hub updater | Yes | Yes | Selected runtime and operator-configured files, with a mapping from archive roots to original paths in `manifest.json`. |
+| `files.tar.zst` or `files.tar.gz` | Hub updater | Yes | Yes | Selected runtime and operator-configured files, with a mapping from archive roots to original paths in `manifest.json`. |
 
 A `web/` link into `web.prev/` brings in only the active target subtree. An explicitly configured source within
 `web.prev/` can also be collected. The stored link must point to a file or directory in the same archive root.

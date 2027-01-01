@@ -3471,6 +3471,244 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.c.store.chat("g1")["mute"], "muted")
         self.assertEqual([m["id"] for m in self.c.store.messages("g1", 0, 10)], ["m1"])
 
+    def test_feed_and_settle_metadata_sync_do_not_starve_unpushed_recovery(self):
+        self.sign_in()
+        t0 = 1_700_000_000.0
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0):
+            self.backend.chats["g1"] = {"name": "Alerts Group", "last_position": 100, "mute": "normal"}
+            self.c.on_message(message("m100", "g1", 100, kind="group", text="seed", at=t0 - 10))
+        self.assertEqual(self.c.store.newest_position("g1"), 100)
+        self.backend.chat_info_calls.clear()
+
+        # 25 bot card messages arrive without WebSocket push while history_chats and inbox_settle keep
+        # refreshing chats.checked_at every 60s and advancing chats.last_position to 125.
+        self.backend.chats["g1"]["last_position"] = 125
+        self.backend.older = {
+            pos: message("m%d" % pos, "g1", pos, sender="u_bot", kind="group", msg_type="CARD",
+                         text="card %d" % pos, at=t0 + pos - 100)
+            for pos in range(101, 126)
+        }
+        self.backend.feed_cards = lambda **_: {
+            "chats": [{
+                "id": "g1", "name": "Alerts Group", "kind": "group", "mute": "normal",
+                "unread": 25, "read_position": 100, "last_position": 125, "last_at": t0 + 60,
+            }],
+            "messages": [],
+        }
+        self.backend.chat_read_states = lambda ids: {
+            cid: {
+                "id": cid, "name": "Alerts Group", "kind": "group", "mute": "normal",
+                "unread": 25, "read_position": 100, "last_position": 125, "last_at": t0 + 120,
+                "unreadable": False,
+            }
+            for cid in ids
+        }
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 60):
+            self.c.history_chats({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 120):
+            self.c.inbox_settle({"threads": ["g1"]})
+        row_before = self.c.store.chat("g1")
+        self.assertEqual(row_before["last_position"], 125)
+        self.assertEqual(row_before["checked_at"], t0 + 120)
+        self.assertEqual(self.c.store.newest_position("g1"), 100)
+
+        # Even though now - checked_at == 10s (< MUTE_REFRESH_SECONDS), inbox_collect recovers all 25 messages.
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 130):
+            self.c.inbox_collect({})
+        self.assertEqual(self.c.store.newest_position("g1"), 125)
+        self.assertEqual(len(self.c.store.messages("g1", 0, 50)), 26)
+
+        # A subsequent _chat_last_position upsert via archive_history advancing to 126 is also recovered.
+        self.backend.chats["g1"]["last_position"] = 126
+        self.backend.older[126] = message("m126", "g1", 126, sender="u_bot", kind="group", msg_type="CARD",
+                                          text="card 126", at=t0 + 150)
+        self.backend.chat_read_states = lambda ids: {
+            cid: {
+                "id": cid, "name": "Alerts Group", "kind": "group", "mute": "normal",
+                "unread": 1, "read_position": 125, "last_position": 126, "last_at": t0 + 150,
+                "unreadable": False,
+            }
+            for cid in ids
+        }
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 155):
+            self.c.archive_history({"chat": "g1", "before": "105", "limit": 2})
+            self.c._chat_last_position("g1", allow_cached=False)
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 160):
+            self.c.inbox_collect({})
+        self.assertEqual(self.c.store.newest_position("g1"), 126)
+
+    def test_periodic_unpushed_poll_runs_despite_frequent_feed_checked_at_refreshes(self):
+        self.sign_in()
+        t0 = 1_700_000_000.0
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0):
+            self.backend.chats["g1"] = {"name": "Team Group", "last_position": 10, "mute": "normal"}
+            self.c.on_message(message("m10", "g1", 10, kind="group", text="hello", at=t0))
+        # Seed a 0-message feed group whose mute state is freshly known from feed_cards.
+        self.c.store.upsert_feed_chats([{
+            "id": "g_empty", "name": "Zero Cached Group", "kind": "group", "mute": "normal",
+            "last_position": 50, "last_at": t0,
+        }], t0)
+        self.c.store.note_unpushed_checked([("g1", t0, 10)])
+
+        batch_calls = []
+
+        def fake_chat_infos(ids):
+            batch_calls.append(list(ids))
+            return {cid: dict(self.backend.chats[cid]) for cid in ids if cid in self.backend.chats}
+
+        self.backend.chat_infos = fake_chat_infos
+        # Two unpushed messages exist remotely while feed metadata keeps reporting last_position=10 every 60s.
+        self.backend.chats["g1"]["last_position"] = 12
+        self.backend.older = {
+            11: message("m11", "g1", 11, sender="u_bot", kind="group", msg_type="CARD", text="c11", at=t0 + 20),
+            12: message("m12", "g1", 12, sender="u_bot", kind="group", msg_type="CARD", text="c12", at=t0 + 30),
+        }
+
+        for offset in (60, 120, 180, 240):
+            ts = t0 + offset
+            self.c.store.upsert_feed_chats([
+                {"id": "g1", "name": "Team Group", "kind": "group", "mute": "normal", "last_position": 10, "last_at": ts},
+                {"id": "g_empty", "name": "Zero Cached Group", "kind": "group", "mute": "normal", "last_position": 50, "last_at": ts},
+            ], ts)
+            with mock.patch("larkx_persona.connector.time.time", return_value=ts + 10):
+                self.c.inbox_collect({})
+        # Before MUTE_REFRESH_SECONDS has elapsed since unpushed_checked_at, neither group is polled.
+        self.assertEqual(batch_calls, [])
+
+        # Refresh checked_at again right before 300s; g1 is still polled at t0 + 301 because unpushed_checked_at
+        # was never overwritten by upsert_feed_chats, while g_empty (0 cached messages) is not polled.
+        self.c.store.upsert_feed_chats([
+            {"id": "g1", "name": "Team Group", "kind": "group", "mute": "normal", "last_position": 10, "last_at": t0 + 295},
+            {"id": "g_empty", "name": "Zero Cached Group", "kind": "group", "mute": "normal", "last_position": 50, "last_at": t0 + 295},
+        ], t0 + 295)
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + connector_mod.MUTE_REFRESH_SECONDS + 1):
+            self.c.inbox_collect({})
+        self.assertEqual(batch_calls, [["g1"]])
+        self.assertEqual([m["id"] for m in self.c.store.messages("g1", 0, 10)], ["m10", "m11", "m12"])
+
+    def test_unpushed_recovery_avoids_repolling_deleted_tail_and_backs_off_on_errors(self):
+        self.sign_in()
+        t0 = 1_700_000_000.0
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0):
+            self.backend.chats["g1"] = {"name": "Ops Group", "last_position": 14, "mute": "normal"}
+            self.c.on_message(message("m14", "g1", 14, kind="group", text="seed", at=t0))
+        self.c.store.note_unpushed_checked([("g1", t0, 14)])
+        self.backend.chat_info_calls.clear()
+
+        # Position 15 was deleted remotely: history returns [] cleanly.
+        self.backend.chats["g1"]["last_position"] = 15
+        self.c.store.upsert_feed_chat(
+            {"id": "g1", "name": "Ops Group", "kind": "group", "mute": "normal", "last_position": 15, "last_at": t0 + 10},
+            t0 + 10,
+        )
+        history_calls = []
+        orig_history = self.backend.history
+
+        def spy_history(chat, positions):
+            history_calls.append((chat, list(positions)))
+            return orig_history(chat, positions)
+
+        self.backend.history = spy_history
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 20):
+            self.c.inbox_collect({})
+        self.assertEqual(history_calls, [("g1", [15])])
+        self.assertEqual(self.c.store.chat("g1")["unpushed_checked_pos"], 15)
+
+        # Repeated polls within MUTE_REFRESH_SECONDS do not re-fetch the deleted position 15.
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 50):
+            self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 80):
+            self.c.inbox_collect({})
+        self.assertEqual(len(history_calls), 1)
+        self.assertEqual(len(self.backend.chat_info_calls), 1)
+
+        # Once a real newer position 16 arrives, lag_due triggers immediately.
+        self.backend.chats["g1"]["last_position"] = 16
+        self.backend.older[16] = message("m16", "g1", 16, kind="group", text="live 16", at=t0 + 90)
+        self.c.store.upsert_feed_chat(
+            {"id": "g1", "name": "Ops Group", "kind": "group", "mute": "normal", "last_position": 16, "last_at": t0 + 90},
+            t0 + 90,
+        )
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0 + 95):
+            self.c.inbox_collect({})
+        self.assertEqual(self.c.store.newest_position("g1"), 16)
+
+        # Transient RateLimitedError backs off for MUTE_REFRESH_SECONDS even if last_position keeps climbing.
+        self.backend.chats["g1"]["last_position"] = 17
+        self.backend.older[17] = message("m17", "g1", 17, kind="group", text="msg 17", at=t0 + 110)
+        self.c.store.upsert_feed_chat(
+            {"id": "g1", "name": "Ops Group", "kind": "group", "mute": "normal", "last_position": 17, "last_at": t0 + 110},
+            t0 + 110,
+        )
+        fail_at = t0 + 115
+        with mock.patch("larkx_persona.connector.time.time", return_value=fail_at), \
+                mock.patch.object(self.backend, "history", side_effect=RateLimitedError("rate limited", 5000)) as fail_hist:
+            self.c.inbox_collect({})
+            self.assertEqual(fail_hist.call_count, 1)
+
+        # Even if feed sync advances last_position to 18 during the backoff window, no retry occurs early.
+        self.backend.chats["g1"]["last_position"] = 18
+        self.backend.older[18] = message("m18", "g1", 18, kind="group", text="msg 18", at=t0 + 130)
+        self.c.store.upsert_feed_chat(
+            {"id": "g1", "name": "Ops Group", "kind": "group", "mute": "normal", "last_position": 18, "last_at": t0 + 130},
+            t0 + 130,
+        )
+        calls_before_cooldown_end = len(history_calls)
+        with mock.patch("larkx_persona.connector.time.time", return_value=fail_at + 60):
+            self.c.inbox_collect({})
+        self.assertEqual(len(history_calls), calls_before_cooldown_end)
+        self.assertEqual(self.c.store.newest_position("g1"), 16)
+
+        # After MUTE_REFRESH_SECONDS elapses, both 17 and 18 are recovered cleanly.
+        with mock.patch("larkx_persona.connector.time.time", return_value=fail_at + connector_mod.MUTE_REFRESH_SECONDS + 1):
+            self.c.inbox_collect({})
+        self.assertEqual(self.c.store.newest_position("g1"), 18)
+        self.assertEqual([m["id"] for m in self.c.store.messages("g1", 0, 10)], ["m14", "m16", "m17", "m18"])
+
+    def test_unpushed_recovery_skips_excluded_groups_and_prioritizes_known_lag_under_cap(self):
+        self.sign_in()
+        t0 = 1_700_000_000.0
+        with mock.patch("larkx_persona.connector.time.time", return_value=t0):
+            for cid, mute, last_pos in (
+                ("g_excl", "normal", 1),
+                ("g_unknown", "normal", 1),
+                ("g_lag", "normal", 1),
+                ("g_stale1", "normal", 1),
+                ("g_stale2", "normal", 1),
+            ):
+                self.backend.chats[cid] = {"name": cid, "last_position": last_pos, "mute": mute}
+                self.c.on_message(message("m_%s_1" % cid, cid, 1, kind="group", text="seed", at=t0))
+
+        self.c.inbox_exclude_chats = frozenset(["g_excl"])
+        self.c.store.mute_chat("g_unknown", "unknown", t0 - 400)
+        self.c.store.mute_chat("g_stale1", "normal", t0 - 1000)
+        self.c.store.mute_chat("g_stale2", "normal", t0 - 900)
+        self.c.store.note_unpushed_checked([("g_lag", t0, 1), ("g_excl", t0, 1)])
+        # Both g_excl and g_lag have known gaps; g_excl must be ignored completely.
+        self.c.store.upsert_feed_chats([
+            {"id": "g_excl", "name": "g_excl", "kind": "group", "mute": "normal", "last_position": 3, "last_at": t0 + 10},
+            {"id": "g_lag", "name": "g_lag", "kind": "group", "mute": "normal", "last_position": 2, "last_at": t0 + 10},
+        ], t0 + 10)
+        self.backend.chats["g_excl"]["last_position"] = 3
+        self.backend.chats["g_lag"]["last_position"] = 2
+        self.backend.older = {2: message("m_lag_2", "g_lag", 2, kind="group", text="recovered", at=t0 + 10)}
+
+        batch_calls = []
+        self.backend.chat_infos = lambda ids: (batch_calls.append(list(ids)) or {
+            cid: dict(self.backend.chats[cid]) for cid in ids
+        })
+
+        with mock.patch("larkx_persona.connector.MUTE_REFRESH_MOST", 2), \
+                mock.patch("larkx_persona.connector.time.time", return_value=t0 + 20):
+            self.c.inbox_collect({})
+
+        # Unknown mute state first, then known lag ahead of stale routine groups; excluded group never queried.
+        self.assertEqual(batch_calls, [["g_unknown", "g_lag"]])
+        self.assertEqual(self.c.store.newest_position("g_lag"), 2)
+        self.assertEqual(self.c.store.newest_position("g_excl"), 1)
+
     def test_reconnects_do_not_overlap_catch_up_and_close_waits_for_history(self):
         self.sign_in()
         self.c.on_message(message("m1", "c1", 1))
@@ -3959,6 +4197,154 @@ class CalendarTest(unittest.TestCase):
             with self.subTest(error=type(error).__name__), self.assertRaises(RpcError) as ctx:
                 self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
             self.assertEqual(ctx.exception.code, code)
+
+    def doc_hits(self, *kinds):
+        hits = [{"token": "document%03d" % i, "title": "Title", "update_at": self.NOW,
+                 "url": "https://team.feishu.cn/%s/document%03d" % (kind, i)}
+                for i, kind in enumerate(kinds)]
+        self.backend.search_docs = mock.Mock(return_value={"hits": hits})
+        return hits
+
+    @staticmethod
+    def raw_doc(text, partial=False):
+        return {"root_id": "root", "title": "Title", "partial": partial, "blocks": {
+            "root": {"data": {"type": "page", "children": ["p"]}},
+            "p": {"data": {"type": "text", "_runs": [{"kind": "text", "text": text}]}}}}
+
+    def test_doc_body_isolates_failures_and_unsupported_links(self):
+        from larkx_persona.docs import DocError
+        hits = self.doc_hits("sheets", "file", "base", "docx", "wiki", "wiki", "docx", "wiki", "docx", "wiki")
+        hits[5]["doc_type"] = "sheet"
+        hits[3]["url"] = hits[3]["url"].replace("team.feishu.cn", "example.org")
+        hits[4]["url"] = hits[4]["url"] + "x"
+        self.backend.read_document = mock.Mock(side_effect=[
+            DocError(403, "denied", ""), DocError(404, "deleted", ""), TimeoutError(), self.raw_doc("**body**")])
+        items = self.c.items_list({})["items"]
+        self.assertEqual(self.backend.read_document.call_args_list, [mock.call(h["url"]) for h in hits[6:]])
+        self.assertTrue(all("content" not in item for item in items[:-1]))
+        self.assertEqual(items[-1]["content"], "**body**")
+        self.assertEqual(items[-1]["body_state"], "complete")
+
+    def test_doc_body_versions_are_account_scoped(self):
+        hit, = self.doc_hits("docx")
+        self.backend.read_document = mock.Mock(side_effect=[self.raw_doc(s) for s in ("one", "two", "three")])
+        first = self.c.items_list({})["items"][0]
+        self.assertEqual(first["content"], "one")
+        hit["last_open_at"] = self.NOW + 10
+        self.assertNotIn("content", self.c.items_list({})["items"][0])
+        hit["update_at"] -= 1
+        self.assertNotIn("content", self.c.items_list({})["items"][0])
+        hit["update_at"] += 2
+        second = self.c.items_list({})["items"][0]
+        self.assertNotEqual(first["body_hash"], second["body_hash"])
+        self.c._account_id = "another"
+        self.assertEqual(self.c.items_list({})["items"][0]["content"], "three")
+        self.assertEqual(self.backend.read_document.call_count, 3)
+
+    def test_doc_body_bounds_and_empty(self):
+        self.doc_hits("docx", "wiki", "docs", "docx")
+        self.backend.read_document = mock.Mock(side_effect=[
+            self.raw_doc("文" * 110000), self.raw_doc("part", True), self.raw_doc(""),
+            dict(self.raw_doc("private"), authority={"copy": False})])
+        big, part, empty, denied = self.c.items_list({})["items"]
+        self.assertEqual((big["body_bytes"], big["content"]), (300000, "文" * 100000))
+        self.assertEqual(big["body_state"], "truncated")
+        self.assertEqual(part["body_state"], "truncated")
+        self.assertNotIn("content", empty)
+        self.assertNotIn("content", denied)
+
+    def test_doc_body_real_timeout_and_permission_revocation(self):
+        from types import SimpleNamespace
+        from larkx_persona import docs
+        from larkx_persona.real import RealBackend
+
+        self.doc_hits("docx", "docx", "docx")
+        backend = RealBackend.__new__(RealBackend)
+        backend._auth = mock.Mock(cookies={}, csrf_token="")
+        self.backend.read_document = backend.read_document
+        page = mock.Mock(status_code=200)
+        page.json.return_value = {"code": 0, "data": {"block_map": {
+            "document001": {"data": {"type": "page", "children": ["p"]}},
+            "p": {"data": {"type": "text", "_runs": [{"kind": "text", "text": "secret"}]}}}}}
+        get = mock.Mock(side_effect=[TimeoutError(), page, mock.Mock(status_code=429)])
+        post = mock.Mock(return_value=mock.Mock(status_code=403))
+        fake_requests = SimpleNamespace(get=get, post=post, Timeout=TimeoutError, RequestException=OSError)
+        with mock.patch.dict(sys.modules, {"requests": fake_requests}):
+            items = self.c.items_list({})["items"]
+        self.assertEqual((get.call_count, post.call_count), (3, 1))
+        self.assertTrue(all(0 < call.kwargs["timeout"] <= 4 for call in get.call_args_list))
+        self.assertTrue(all("content" not in entry for entry in items))
+        self.assertIsNone(docs.collection_guard.get())
+
+    def test_doc_body_rotation_survives_restarts(self):
+        hits = self.doc_hits(*(["docx"] * 9))
+
+        def read(url):
+            if url != hits[-1]["url"]:
+                raise TimeoutError
+            return self.raw_doc("reachable")
+
+        self.backend.read_document = read
+        for expected in (False, False, True):
+            self.c.close()
+            self.c = Connector(self.backend, Store(os.path.join(self.dir.name, "x.db")), self.hub)
+            self.addCleanup(self.c.close)
+            self.c._signed_in = True
+            self.c._account_id = ME
+            items = self.c.items_list({})["items"]
+            self.assertEqual(items[8].get("content"), "reachable" if expected else None)
+
+    def test_doc_body_rotation_and_rate_limit(self):
+        from larkx_persona.docs import DocError
+        self.doc_hits(*(["docx"] * 6))
+        self.backend.read_document = mock.Mock(side_effect=[DocError(403, "denied", "")] * 4 + [
+            self.raw_doc("five"), DocError(429, "limited", "")])
+        self.assertEqual(len(self.c.items_list({})["items"]), 6)
+        self.assertEqual(self.backend.read_document.call_count, 4)
+        self.assertEqual(self.c.items_list({})["items"][4]["content"], "five")
+        self.c.items_list({})
+        self.assertEqual(self.backend.read_document.call_count, 6)
+
+    def test_doc_body_discarded_batch_retries_unchanged_versions(self):
+        hits = self.doc_hits("docx", "docx")
+        self.backend.read_document = mock.Mock(return_value=self.raw_doc("body"))
+
+        def forget():
+            self.c.store.mark_deleted("withdrawn")
+            return []
+
+        def read(url):
+            if url == hits[1]["url"]:
+                forget()
+            return self.raw_doc("discarded")
+
+        for stage in ("calendar", "second read"):
+            with self.subTest(stage=stage):
+                for hit in hits:
+                    hit["update_at"] += 1
+                if stage == "calendar":
+                    with mock.patch.object(self.c, "_calendar_items", side_effect=forget):
+                        self.assertEqual(self.c.items_list({})["items"], [])
+                else:
+                    with mock.patch.object(self.backend, "read_document", side_effect=read):
+                        self.assertEqual(self.c.items_list({})["items"], [])
+                items = self.c.items_list({})["items"]
+                self.assertEqual([item.get("content") for item in items], ["body", "body"])
+                self.backend.read_document.reset_mock()
+                self.c.items_list({})
+                self.backend.read_document.assert_not_called()
+
+    def test_doc_body_discards_inflight_forget_or_account_change(self):
+        self.doc_hits("docx")
+        for attr in ("forgotten", "generation"):
+            def change(url):
+                if attr == "forgotten":
+                    self.c.store.set_meta("forgotten", "1")
+                else:
+                    self.c._account_gen += 1
+                return self.raw_doc("stale")
+            self.backend.read_document = change
+            self.assertEqual(self.c.items_list({})["items"], [])
 
     def test_items_list_adds_events_and_meetings_after_docs(self):
         now = self.NOW

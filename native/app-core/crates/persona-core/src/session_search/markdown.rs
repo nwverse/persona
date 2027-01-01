@@ -1,8 +1,9 @@
 //! Visible words for `textfmt.SearchMarkdown`. HTML blocks, unlike Markdown inline tags, separate
 //! adjacent text nodes. A script/style outside code stays hidden across Markdown node boundaries.
 
-mod card;
 mod html;
+
+use crate::search_card::Card;
 
 use comrak::nodes::NodeValue;
 use comrak::{Arena, Options, parse_document};
@@ -43,9 +44,10 @@ impl Visible {
                 NodeValue::Code(code) => self.plain.push_str(&code.literal),
                 NodeValue::SoftBreak | NodeValue::LineBreak => self.plain.push(' '),
                 NodeValue::CodeBlock(block) => {
-                    if expand_cards && let Some(label) = card::label(block) {
+                    if expand_cards && let Some(card) = Card::from_info(&block.info) {
                         // A card's visible fallback is itself Markdown. Do not evaluate nested cards.
-                        self.markdown(&label, options, false);
+                        let label = card.label(&block.literal);
+                        self.markdown(label.as_deref().unwrap_or(Card::UNREADABLE), options, false);
                     } else {
                         self.plain.push_str(&block.literal);
                     }

@@ -112,7 +112,9 @@ func TestTheComputerSaysWhoseChatsOldSessionsAre(t *testing.T) {
 		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
 		all := []string{"archived", "plain", "second", "gone", "archived"}
 		var archive any = "first"
-		learn := func() { d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return all, nil }) }
+		learn := func() {
+			d.LearnBotChats("mac", archive, func() ([]string, map[string]string, map[string]time.Time) { return all, nil, nil })
+		}
 		want := func(what string, times, tellings int, last ...wireids.SessionID) {
 			t.Helper()
 			synctest.Wait()
@@ -256,7 +258,7 @@ func TestNewsWhileTheComputerAnswers(t *testing.T) {
 		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
 		later(time.Second)
 		block(t, m, "/bots/helper")
-		d.LearnBotChats("mac", "archive", func() ([]string, map[string]string) { return []string{"old"}, nil })
+		d.LearnBotChats("mac", "archive", func() ([]string, map[string]string, map[string]time.Time) { return []string{"old"}, nil, nil })
 		later(time.Minute)
 		if got := unknownThere(d, "mac", "/bots/helper", "old"); len(got) != 0 || asked.Load() != 2 {
 			t.Errorf("unknown %q, asked %d times", got, asked.Load())
@@ -292,7 +294,7 @@ func olderComputer(t *testing.T, most int32, answer error) {
 		later(time.Second)
 		block(t, m, "/bots/helper")
 		for range 10 {
-			d.LearnBotChats("mac", "archive", func() ([]string, map[string]string) { return []string{"gone"}, nil })
+			d.LearnBotChats("mac", "archive", func() ([]string, map[string]string, map[string]time.Time) { return []string{"gone"}, nil, nil })
 			later(botChatsAgain)
 		}
 		if got := unknownThere(d, "mac", "/bots/helper", "gone"); len(got) != 1 || asked.Load() == 0 || asked.Load() > most {
@@ -372,10 +374,10 @@ func TestTheComputerSaysThatAnArchivedChatIsOrcas(t *testing.T) {
 				return fmt.Sprintf("%q", ids)
 			}, told
 		}
-		unnamed := func() ([]string, map[string]string) { // as the archive gives them (fleetinventory.ArchivedBots)
+		unnamed := func() ([]string, map[string]string, map[string]time.Time) { // as the archive gives them (fleetinventory.ArchivedBots)
 			records := maps.Clone(folders)
 			maps.DeleteFunc(records, func(session, _ string) bool { return proto.NamesItsApp(kinds[session]) || session == "never archived" })
-			return nil, records
+			return nil, records, nil
 		}
 		var mu sync.Mutex
 		var asked [][]wireids.SessionID
@@ -879,7 +881,7 @@ func TestTheComputerIsAskedAboutWhatItGoesOnListing(t *testing.T) {
 		later(time.Second)
 		d.SetKeep(map[string][]string{"mac": {"side", "kept"}, "win": {"another"}})
 		var archive any = "first"
-		d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return nil, nil })
+		d.LearnBotChats("mac", archive, func() ([]string, map[string]string, map[string]time.Time) { return nil, nil, nil })
 		later(time.Minute)
 		if len(asked) != 0 {
 			t.Errorf("asked while no folder is blocked: %v", asked)
@@ -888,9 +890,9 @@ func TestTheComputerIsAskedAboutWhatItGoesOnListing(t *testing.T) {
 		if got := blockedNow(d, "mac"); got != "[]" {
 			t.Errorf("before the computer says where the bot lives: %s", got)
 		}
-		d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return nil, nil })
+		d.LearnBotChats("mac", archive, func() ([]string, map[string]string, map[string]time.Time) { return nil, nil, nil })
 		later(time.Minute)
-		d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return nil, nil })
+		d.LearnBotChats("mac", archive, func() ([]string, map[string]string, map[string]time.Time) { return nil, nil, nil })
 		later(time.Minute)
 		if len(asked) != 1 || !slices.Equal(asked[0], []wireids.SessionID{"kept", "side"}) {
 			t.Errorf("asked %v", asked)

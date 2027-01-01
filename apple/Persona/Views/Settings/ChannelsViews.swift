@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 // Settings › Channels (docs/extensions/channels.md「UI」): the list and one channel's page; the Channels row on Settings; the line on a

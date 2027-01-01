@@ -19,8 +19,8 @@ func TestCodexRewindPreservesNativePaneOperations(t *testing.T) {
 			var n *Node
 			if route == codexdaemon.RouteAppServer {
 				n, _, _, _ = daemonPane(t)
-				n.joinCodexPanes(context.Background())
-				waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+				n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+				waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 			} else {
 				n = remoteTestNode(t)
 				// A terminal pane is bound to its raw thread only with the thread's rollout found (#13827,

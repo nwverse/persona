@@ -7,6 +7,7 @@ import type { Element, Root } from "hast";
 import type { Pluggable, PluggableList } from "unified";
 import { rehypeChunkPathLinks, samePathLinks, type ChunkPathLinks } from "./chunk-path-links";
 import { rehypePersonPills } from "../markdown-rehype";
+import { extractMarkdownPersonCandidates } from "../../lib/person-refs";
 import { FadeListItem, FadeSpan } from "./FadeSpan";
 import { chunkState, rehypeStreamWordFade, type WordFadeState } from "./wordFade";
 
@@ -21,6 +22,8 @@ type StreamChunkProps = {
   links: ChunkPathLinks | null;
   /** Resolved person queries across the reply (empty when none matched). Only chunks containing a resolved query reparse. */
   people?: readonly string[];
+  /** Active provider-declared shorthand prefixes from `/api/v1/people-lookup/state` for `<prefix>:<id>` inline code. */
+  peoplePrefixes?: readonly string[];
   components: Components;
   urlTransform: UrlTransform;
   fade: WordFadeState | null;
@@ -54,11 +57,19 @@ function rehypePendingAssistantCard(language: string) {
   };
 }
 
-function chunkPeopleSignature(people: readonly string[] | undefined, content: string): string {
+function chunkPeopleSignature(
+  people: readonly string[] | undefined,
+  peoplePrefixes: readonly string[] | undefined,
+  content: string,
+): string {
   if (!people?.length) return "";
+  const resolved = new Set(people);
+  // Extract canonical candidates from this chunk so normalized forms (e.g. `GH:@alice` -> `gh:alice`
+  // or `PERSONA://PERSON/GitHub/octocat` -> `persona://person/github/octocat`) trigger reparsing too.
+  const candidates = extractMarkdownPersonCandidates(content, peoplePrefixes);
   let sig = "";
-  for (const q of people) {
-    if (content.includes(q)) sig += q + "\0";
+  for (const cand of candidates) {
+    if (resolved.has(cand)) sig += cand + "\0";
   }
   return sig;
 }
@@ -72,7 +83,7 @@ function sameStreamChunk(previous: StreamChunkProps, next: StreamChunkProps): bo
     && previous.remarkPlugins === next.remarkPlugins
     && previous.rehypePlugins === next.rehypePlugins
     && samePathLinks(previous.links, next.links, next.start, next.content)
-    && chunkPeopleSignature(previous.people, previous.content) === chunkPeopleSignature(next.people, next.content)
+    && chunkPeopleSignature(previous.people, previous.peoplePrefixes, previous.content) === chunkPeopleSignature(next.people, next.peoplePrefixes, next.content)
     && previous.components === next.components
     && previous.urlTransform === next.urlTransform
     && previous.plain === next.plain
@@ -88,6 +99,7 @@ export const StreamChunk = memo(function StreamChunk({
   rehypePlugins,
   links,
   people,
+  peoplePrefixes,
   components,
   urlTransform,
   fade,
@@ -101,13 +113,13 @@ export const StreamChunk = memo(function StreamChunk({
     if (links) chunkPlugins.push(rehypeChunkPathLinks(links, start, content));
     if (people?.length) {
       const matched = new Set(people);
-      chunkPlugins.push(rehypePersonPills((q) => matched.has(q)));
+      chunkPlugins.push(rehypePersonPills((q) => matched.has(q), peoplePrefixes));
     }
     const all = rehypePlugins(chunkPlugins);
     if (pendingCard) all.push([rehypePendingAssistantCard, pendingCard]);
     if (state) all.push([rehypeStreamWordFade, state, plain]);
     return all;
-  }, [rehypePlugins, links, people, start, content, state, plain, pendingCard]);
+  }, [rehypePlugins, links, people, peoplePrefixes, start, content, state, plain, pendingCard]);
   const fadeComponents = useMemo<Components>(
     () =>
       state

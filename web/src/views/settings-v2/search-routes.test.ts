@@ -50,7 +50,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "main-compact-window", "idle-auto-compact", "idle-release",
   ]],
   ["persona", { category: "safety" }, [
-    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "assistant-write-boundary", "readonly-mode", "approval-mirror-main", "approval-inline-preview", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
+    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "assistant-write-boundary", "approval-mirror-main", "approval-inline-preview", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
   ]],
   ["persona", { category: "memory" }, [
     "knows", "memory-dreaming", "memory-turn-display", "memory-quality",
@@ -64,7 +64,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
   ["hub", { category: "hub" }, [
-    "hub-recovery", "hub-version", "hub-channel", "hub-check-interval", "hub-update", "hub-auto-update", "hub-computer-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site",
+    "hub-recovery", "hub-version", "hub-channel", "hub-check-interval", "hub-update", "hub-auto-update", "hub-computer-auto-update", "hub-hide-update-notice", "changelog-auto-popup", "hub-dev-backup", "hub-sharing-site",
   ]],
   ["models", { category: "models" }, [
     "settings-providers", "settings-model-config", "settings-voice-model", "settings-runtimes", "settings-model-groups", "model-profiles",

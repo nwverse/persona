@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+
 	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the screen-share module, as the node runs it
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
@@ -263,7 +265,7 @@ func TestPortDialWithLinkCarriesTheSession(t *testing.T) {
 		t.Fatalf("permission ask for K = %v", r.media.asked)
 	}
 
-	if _, _, err := r.dial("p2", map[string]any{"port": termhost.ScreenSharingPort, "pair": "other", "link": true, "attach": true}); rpcCode(err) != "session_gone" {
+	if _, _, err := r.dial("p2", map[string]any{"port": termhost.ScreenSharingPort, "pair": "other", "link": true, "attach": true}); runtimeextras.RPCCode(err) != "session_gone" {
 		t.Fatal("a relay rejoined a session that isn't there")
 	}
 	again, res, err := r.dial("p3", map[string]any{"port": termhost.ScreenSharingPort, "pair": "K", "link": true, "attach": true})
@@ -319,8 +321,8 @@ func TestScreenDialSwitchedOffEndsSessionsAndAnswersUnavailable(t *testing.T) {
 		t.Fatal("disabled session reattached")
 	}
 	body, _ := json.Marshal(map[string]any{"id": "v", "pair": "K", "link": true})
-	if _, err := r.n.screenMethod(context.Background(), "screen.dial", body); rpcCode(err) != "video_unavailable" {
-		t.Fatalf("screen.dial switched off = %q, want video_unavailable", rpcCode(err))
+	if _, err := r.n.screenMethod(context.Background(), "screen.dial", body); runtimeextras.RPCCode(err) != "video_unavailable" {
+		t.Fatalf("screen.dial switched off = %q, want video_unavailable", runtimeextras.RPCCode(err))
 	}
 }
 
@@ -330,11 +332,11 @@ func TestScreenDispatchWithoutMediaPort(t *testing.T) {
 	n := &Node{}
 	body := []byte(`{"id":"v","pair":"K"}`)
 	err := func() error { _, e := n.screenMethod(context.Background(), "screen.dial", body); return e }()
-	if code, msg := rpcCode(err), err.Error(); code != "video_unavailable" || !strings.Contains(msg, "no live-screen video helper") {
+	if code, msg := runtimeextras.RPCCode(err), err.Error(); code != "video_unavailable" || !strings.Contains(msg, "no live-screen video helper") {
 		t.Fatalf("screen.dial without media: code=%q err=%v", code, err)
 	}
 	err = func() error { _, e := n.screenMethod(context.Background(), "screen.phone", body); return e }()
-	if code, msg := rpcCode(err), err.Error(); code != "unavailable" || !strings.Contains(msg, "phone screen needs a Mac") {
+	if code, msg := runtimeextras.RPCCode(err), err.Error(); code != "unavailable" || !strings.Contains(msg, "phone screen needs a Mac") {
 		t.Fatalf("screen.phone without media: code=%q err=%v", code, err)
 	}
 }

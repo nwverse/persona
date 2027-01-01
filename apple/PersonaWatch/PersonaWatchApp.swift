@@ -1390,7 +1390,7 @@ struct WatchInboxItemView: View {
     var item: InboxItem
     @State private var draft: String?
     @State private var drafting = false
-    @State private var sending = false
+    @State private var sendPhase: WatchReplySendPhase = .review
 
     var body: some View {
         ScrollView {
@@ -1407,28 +1407,63 @@ struct WatchInboxItemView: View {
                         Text("Suggested by \(publisher)")
                             .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(draft)
-                        .font(.footnote)
-                        .padding(Theme.Watch.bubblePadding)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.accent.opacity(0.25), in: .rect(cornerRadius: Theme.Radius.control))
+                    if sendPhase == .confirming || sendPhase == .sending {
+                        Text("Review the full reply before sending")
+                            .font(.footnote.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(draft)
+                            .font(.footnote)
+                            .padding(Theme.Watch.bubblePadding)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accent.opacity(0.25), in: .rect(cornerRadius: Theme.Radius.control))
+                            .accessibilityIdentifier("watch.inbox.draft.fullText")
+                    } else {
+                        Text(draft)
+                            .font(.footnote)
+                            .padding(Theme.Watch.bubblePadding)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accent.opacity(0.25), in: .rect(cornerRadius: Theme.Radius.control))
+                            .accessibilityIdentifier("watch.inbox.draft.preview")
+                    }
                     Button {
-                        sending = true
-                        Task {
-                            if await model.reply(item, draft) { dismiss() }
-                            sending = false
+                        guard WatchInboxText.canSend(draft, phase: sendPhase) else { return }
+                        if sendPhase == .confirming {
+                            sendPhase = WatchInboxText.sendTapped(from: sendPhase)
+                            guard sendPhase == .sending else { return }
+                            Task {
+                                if await model.reply(item, draft) { dismiss() }
+                                sendPhase = .review
+                            }
+                        } else if sendPhase == .review {
+                            sendPhase = WatchInboxText.sendTapped(from: sendPhase)
                         }
                     } label: {
-                        if sending { ProgressView() } else { Text("Send").lineLimit(1) }
+                        if sendPhase == .sending {
+                            ProgressView()
+                        } else {
+                            Text(sendPhase == .confirming ? "Send Reply" : "Send").lineLimit(1)
+                        }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(sending)
+                    .disabled(!draftCanSend)
+                    .accessibilityIdentifier(sendPhase == .confirming || sendPhase == .sending
+                        ? "watch.inbox.draft.confirmSend" : "watch.inbox.draft.send")
+                    if sendPhase == .confirming || sendPhase == .sending {
+                        Button {
+                            close()
+                        } label: {
+                            Text("Cancel").lineLimit(1)
+                        }
+                        .disabled(sendPhase == .sending)
+                        .accessibilityIdentifier("watch.inbox.draft.cancel")
+                    }
                 } else {
                     Button {
                         drafting = true
                         Task {
                             draft = try? await model.api?.inboxDraft(item.id)
                             drafting = false
+                            sendPhase = .review
                             if draft == nil { WKInterfaceDevice.current().play(.failure) }
                         }
                     } label: {
@@ -1446,7 +1481,24 @@ struct WatchInboxItemView: View {
             }
         }
         .navigationTitle(item.title)
-        .onAppear { if draft == nil { draft = item.agentDraft } } // the AI twin's, ready to send
+        .onAppear {
+            if draft == nil { draft = item.agentDraft } // the AI twin's, ready for review and confirmation
+            sendPhase = .review
+        }
+        .onChange(of: item.key) { _, _ in sendPhase = .review }
+        .onChange(of: draft) { _, _ in sendPhase = .review }
+    }
+
+    private var draftCanSend: Bool {
+        guard let draft else { return false }
+        return sendPhase != .sending
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && WatchInboxText.canSend(draft, phase: sendPhase)
+    }
+
+    private func close() {
+        guard sendPhase == .confirming else { return }
+        sendPhase = .review
     }
 }
 

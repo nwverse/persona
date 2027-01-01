@@ -1,4 +1,5 @@
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 // The Agents list's menus depend on nothing that changes with each push from the hub: the list is drawn again on

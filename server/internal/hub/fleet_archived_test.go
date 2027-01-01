@@ -32,7 +32,7 @@ func newArchivedHub(t *testing.T) *archivedHub {
 	t.Helper()
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	a := &archivedHub{h: h, m: m}
 	for i := range 5 {
 		c := &client{out: make(chan []byte, 16), subs: map[[2]string]bool{}, role: roleFull}

@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -350,7 +352,7 @@ func (w *Withdrawals) ObserveSnapshot(
 				continue
 			}
 			key := withdrawKey{sessionID: sessionID, clientMsgID: cid}
-			if _, consumed := w.consumed[key]; consumed || (maxTrackAge > 0 && !withinWindow(item.seenAt, now, maxTrackAge)) {
+			if _, consumed := w.consumed[key]; consumed || (maxTrackAge > 0 && !codexcache.WithinWindow(item.seenAt, now, maxTrackAge)) {
 				delete(bySession, cid)
 				delete(w.pending, key)
 				continue
@@ -529,7 +531,7 @@ func (w *Withdrawals) MergeWithdrawn(
 	}
 	merged := make(map[string]time.Time, len(echoWithdrawn))
 	for cid, at := range echoWithdrawn {
-		if !withinWindow(at, now, WithdrawnKeep) {
+		if !codexcache.WithinWindow(at, now, WithdrawnKeep) {
 			continue
 		}
 		if hasMatchedLine != nil && hasMatchedLine(sessionID, cid) {
@@ -595,7 +597,7 @@ func (w *Withdrawals) MergeWithdrawn(
 
 func pruneWithdrawnMap(m map[string]time.Time, now time.Time) {
 	for cid, at := range m {
-		if !withinWindow(at, now, WithdrawnKeep) {
+		if !codexcache.WithinWindow(at, now, WithdrawnKeep) {
 			delete(m, cid)
 		}
 	}

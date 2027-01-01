@@ -176,6 +176,9 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	if !caller.Allowed() && !taintedLowRisk && !(caller.CanAudit() && (runtimePatch || len(prepared) == 0 && displayChange(ix))) {
 		return denyGate(caller.Reason())
 	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
+	}
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
 	}
@@ -286,6 +289,9 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	taintedLowRisk := caller.AllowedForInternalLowRisk() && !caller.Allowed() && isLowRiskInternalInteraction(ix)
 	if !caller.Allowed() && !taintedLowRisk && !(caller.CanAudit() && displayChange(ix)) {
 		return denyGate(caller.Reason())
+	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
 	}
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
@@ -558,6 +564,9 @@ func EvaluateAgentCard(
 	if !caller.Allowed() && !taintedLowRisk {
 		return denyGate(caller.Reason())
 	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
+	}
 	if ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan {
 		return denyGate("not_agent_permission_or_plan")
 	}
@@ -653,6 +662,9 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 	step := strings.ToLower(strings.TrimSpace(ownerStep))
 	if !caller.Allowed() && !(caller.CanAudit() && step == "") {
 		return denyGate(caller.Reason())
+	}
+	if denied, ok := caller.untrustedToolDenial(proto.Interaction{Kind: proto.IxPermission, ToolName: "task_plan"}); ok {
+		return denied
 	}
 	if confirmsOutbound {
 		return denyGate("privacy_outbound_confirmation_required")

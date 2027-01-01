@@ -75,12 +75,8 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 		event("task_started"),
 	)
 	rollout := rolloutPath(home, remoteRaw)
-	publicID := n.registerCodex(home, remoteRaw, rollout)
-	c := &codexRemote{n: n, ready: true, threads: map[string]remoteThread{
-		remoteRaw: {id: remoteRaw, publicID: publicID, files: map[string][]string{}},
-	}}
-	t.Cleanup(c.refreshWG.Wait)
-
+	publicID := n.codexPool.Register(home, remoteRaw, rollout)
+	_, c := connectRemoteFixture(t, n, home, "live", remoteRaw)
 	send := func(method string, params map[string]any) {
 		t.Helper()
 		params["threadId"] = remoteRaw
@@ -88,7 +84,7 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.message(agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(raw)})
+		fixtureNotice(c, agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(raw)})
 	}
 
 	const commentary = "Checking the logs and running the test suite."
@@ -97,9 +93,6 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 	send("item/agentMessage/delta", map[string]any{"turnId": "turn-1", "itemId": "m1", "delta": "Checking the logs"})
 
 	// Pre-completion assertions: liveStreaming is active, item_id is m1, and watchFor replays with item_id.
-	if th := threadOf(c, remoteRaw); !th.liveStreaming || th.partial != "Checking the logs" || th.liveItemID != "m1" {
-		t.Fatalf("pre-completion state = %+v", th)
-	}
 	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != "Checking the logs" || itemID != "m1" {
 		t.Fatalf("pre-completion DeltaWithItem = (%q, %q), want (%q, %q)", text, itemID, "Checking the logs", "m1")
 	}
@@ -112,9 +105,6 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{
 		"id": "m1", "type": "agentMessage", "phase": "commentary", "text": commentary,
 	}})
-	if th := threadOf(c, remoteRaw); th.liveStreaming || th.partial != commentary || th.liveItemID != "m1" {
-		t.Fatalf("post-completion state = %+v", th)
-	}
 	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != commentary || itemID != "m1" {
 		t.Fatalf("post-completion DeltaWithItem = (%q, %q), want (%q, %q)", text, itemID, commentary, "m1")
 	}
@@ -126,9 +116,6 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 	beforeTool := deltaCount()
 	// Tool #1 starts: completed commentary must be cleared from t.partial, Output.RememberDelta, and hub subscribers.
 	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}})
-	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" || th.buffer != nil || th.liveStreaming {
-		t.Fatalf("stale commentary survived commandExecution item/started: %+v", th)
-	}
 	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != "" || itemID != "" {
 		t.Fatalf("DeltaWithItem still populated after tool start: (%q, %q)", text, itemID)
 	}
@@ -193,109 +180,10 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 
 	beforeDone := deltaCount()
 	send("turn/completed", map[string]any{"turn": map[string]any{"id": "turn-1", "status": "completed"}})
-	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" || th.liveStreaming {
-		t.Fatalf("state after turn/completed = %+v", th)
-	}
 	waitFor(t, "turn/completed clears final live delta", func() bool {
 		d := lastDelta()
 		return deltaCount() > beforeDone && d.Text == "" && d.ItemID == ""
 	})
-}
-
-func TestCodexRemoteLiveClearAndInterleavedTurnItemValidation(t *testing.T) {
-	n := remoteTestNode(t)
-	_, _, lastDelta := captureNodeDeltas(t, n)
-	c := &codexRemote{n: n, ready: true, threads: map[string]remoteThread{
-		remoteRaw: {id: remoteRaw, publicID: remoteRaw, turn: "turn-2", ended: "turn-1", files: map[string][]string{}},
-	}}
-	t.Cleanup(c.refreshWG.Wait)
-
-	send := func(method string, params map[string]any) {
-		t.Helper()
-		params["threadId"] = remoteRaw
-		raw, err := json.Marshal(params)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c.message(agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(raw)})
-	}
-
-	// 1. Reasoning started after a completed commentary clears the stale commentary.
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{
-		"id": "m1", "type": "agentMessage", "phase": "commentary", "text": "Step one.",
-	}})
-	waitFor(t, "commentary emitted", func() bool { d := lastDelta(); return d.Text == "Step one." && d.ItemID == "m1" })
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "r1", "type": "reasoning"}})
-	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" {
-		t.Fatalf("reasoning item/started left stale partial: %+v", th)
-	}
-	waitFor(t, "reasoning item/started emitted clear", func() bool { return lastDelta().Text == "" })
-
-	// 2. Actively streaming agentMessage (m2) must NOT be clobbered by interleaved non-message
-	// item/started, item/completed, subAgentActivity, stale itemId, or stale turnId events.
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "m2", "type": "agentMessage"}})
-	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m2", "delta": "Actively streaming"})
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-interleaved", "type": "commandExecution"}})
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "sub-1", "type": "subAgentActivity"}})
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "bg-1", "type": "commandExecution"}})
-	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m1", "delta": "STALE_DELTA"})
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "m1", "type": "agentMessage", "text": "STALE_COMPLETED"}})
-	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "m-old", "type": "agentMessage"}})
-	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "m-old", "type": "agentMessage", "text": "OLD_TURN"}})
-	if th := threadOf(c, remoteRaw); !th.liveStreaming || th.partial != "Actively streaming" || th.liveItemID != "m2" || th.buffer == nil {
-		t.Fatalf("active stream clobbered by interleaved/stale events: %+v", th)
-	}
-
-	// 3. After m2 completes, a stale-turn tool start must not clear it, while an active-turn tool
-	// item/completed (with missed item/started) safely clears it.
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{
-		"id": "m2", "type": "agentMessage", "phase": "commentary", "text": "Actively streaming done.",
-	}})
-	waitFor(t, "completed commentary emitted", func() bool { d := lastDelta(); return d.Text == "Actively streaming done." && d.ItemID == "m2" })
-
-	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "cmd-old-turn", "type": "commandExecution"}})
-	if th := threadOf(c, remoteRaw); th.partial != "Actively streaming done." || th.liveItemID != "m2" {
-		t.Fatalf("stale-turn tool start cleared active-turn commentary: %+v", th)
-	}
-
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-missed", "type": "commandExecution"}})
-	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" {
-		t.Fatalf("missed-start tool completion left stale partial: %+v", th)
-	}
-	if text, itemID := n.execution().Output().DeltaWithItem(remoteRaw); text != "" || itemID != "" {
-		t.Fatalf("missed-start tool completion left stale DeltaWithItem: (%q, %q)", text, itemID)
-	}
-	waitFor(t, "missed-start tool completion emitted clear", func() bool { return lastDelta().Text == "" })
-
-	// 4. Late delta for already-completed & cleared m2 must NOT resurrect m2.
-	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m2", "delta": "RESURRECT"})
-	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" {
-		t.Fatalf("late delta resurrected completed item m2: %+v", th)
-	}
-
-	// 5. Same-turn late tool completion for a tool started BEFORE a completed final_answer (or commentary)
-	// must NOT clear that completed message.
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-before-final", "type": "commandExecution"}})
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{
-		"id": "m-final", "type": "agentMessage", "phase": "final_answer", "text": "Done.",
-	}})
-	waitFor(t, "final_answer emitted", func() bool { d := lastDelta(); return d.Text == "Done." && d.ItemID == "m-final" })
-	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-before-final", "type": "commandExecution"}})
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-after-final", "type": "commandExecution"}})
-	if th := threadOf(c, remoteRaw); th.partial != "Done." || th.liveItemID != "m-final" || th.livePhase != "final_answer" {
-		t.Fatalf("same-turn tool event cleared final_answer: %+v", th)
-	}
-	if text, itemID := n.execution().Output().DeltaWithItem(remoteRaw); text != "Done." || itemID != "m-final" {
-		t.Fatalf("DeltaWithItem lost final_answer after late tool event: (%q, %q)", text, itemID)
-	}
-
-	// 6. Interleaved agentMessage delta must NOT corrupt an actively streaming plan.
-	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "plan-1", "type": "plan"}})
-	send("item/plan/delta", map[string]any{"turnId": "turn-2", "itemId": "plan-1", "delta": "Plan step"})
-	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m-interleaved", "delta": "WRONG"})
-	if th := threadOf(c, remoteRaw); th.partial != "Plan step" || th.liveItemID != "" || th.liveKind != "plan" {
-		t.Fatalf("agentMessage delta corrupted active plan stream: %+v", th)
-	}
 }
 
 func TestCodexAssistantCommentaryClearedOnToolStartSnapshotAndInterleavedEvents(t *testing.T) {

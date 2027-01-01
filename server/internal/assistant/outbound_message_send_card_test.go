@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
@@ -294,8 +296,8 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if !strings.HasPrefix(cleaned, "Stop now ") || !strings.HasSuffix(cleaned, "…") {
 			t.Fatalf("sanitizeOwnerDenyNote unexpected shape: %q", cleaned[:min(len(cleaned), 40)])
 		}
-		if got := utf8.RuneCountInString(cleaned); got > clarifyQuestionRunes {
-			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, clarifyQuestionRunes)
+		if got := utf8.RuneCountInString(cleaned); got > cardpolicy.ClarifyQuestionRunes {
+			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, cardpolicy.ClarifyQuestionRunes)
 		}
 		if got := sanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t"); got != "" {
 			t.Fatalf("control-only note = %q, want empty", got)
@@ -730,7 +732,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 
 		// Owner clicks "Have a question".
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil, nil); err != nil {
 			t.Fatalf("clarify failed: %v", err)
 		}
 		select {
@@ -780,7 +782,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -822,7 +824,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := clarifyFlow.ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -872,7 +874,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		// Let approvalInitialWait elapse so clarifyFlow.DetachPreparedGen releases the turn.
+		// Let approvalInitialWait elapse so (approvaldurable.ClarifyFlow{}).DetachPreparedGen releases the turn.
 		select {
 		case res := <-done:
 			if res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {

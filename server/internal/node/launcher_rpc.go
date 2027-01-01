@@ -7,6 +7,9 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
@@ -82,7 +85,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 			if withDesktop, added := n.withDesktopLauncher(ls); added {
 				ls = withDesktop
 			}
-			if withApp, added := n.withCodexAppLauncher(ls); added {
+			if withApp, added := codexdesktop.OfferLauncher(ls, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 				ls = withApp
 			}
 			return agentexec.LauncherListReply{Launchers: typedLaunchers(ls, n.driverRegistry), Host: p.Host, HostRuntime: true}, nil
@@ -96,20 +99,20 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 	shellListMissing := ls == nil
 	ls = n.withAgyProfileLaunchers(ls)
 	overlay := slices.ContainsFunc(ls, func(l proto.Launcher) bool { return l.Source == agyProfileSource })
-	if bl := n.runtimes.launchers(); len(bl) > 0 {
-		ls, overlay = n.withRuntimeQuotaScopes(n.runtimes.withShell(bl, ls)), true
+	if bl := n.runtimes.Launchers(); len(bl) > 0 {
+		ls, overlay = n.withRuntimeQuotaScopes(n.runtimes.WithShell(bl, ls)), true
 	}
 	if !cacheOnly { // Desktop executable discovery can run through the login shell.
 		if withDesktop, added := n.withDesktopLauncher(ls); added {
 			ls, overlay = withDesktop, true
 		}
-		if withApp, added := n.withCodexAppLauncher(ls); added {
+		if withApp, added := codexdesktop.OfferLauncher(ls, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 			ls, overlay = withApp, true
 		}
 	}
 	partial, err := agentexec.ResolveLauncherListOutcome(err, shellListMissing, forced, overlay)
 	shell, rcFile := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
-	launchers := typedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.withManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
+	launchers := typedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.reportLaunch().WithManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
 	return agentexec.LauncherListReply{Launchers: launchers, Shell: shell, RCFile: rcFile, Host: p.Host, Partial: partial}, err
 }
 
@@ -343,4 +346,18 @@ func init() {
 	nodeRequest("launchers.probe", (*Node).launchersProbe)
 	nodeRequest("launchers.models", (*Node).launchersModels)
 	nodeRequest("launchers.http", (*Node).launchersHttp)
+}
+
+func (n *Node) EnsureLaunchersLoaded(ctx context.Context) {
+	if !mprobe.DefaultDiscovery.Loaded() {
+		_, _ = n.launchers(ctx)
+	}
+}
+
+func (n *Node) AgyLaunchCommand(ctx context.Context, launcher string) string {
+	n.EnsureLaunchersLoaded(ctx)
+	return n.launcherConfig().AgyPaneCommand(launcher, localShellQuote)
+}
+func (n *Node) reportLaunch() readonlyreport.Launch {
+	return readonlyreport.NewLaunch(&n.managed, n.home, n.bin, n)
 }

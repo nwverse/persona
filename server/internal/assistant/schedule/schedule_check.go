@@ -68,14 +68,14 @@ func (c *Component) ApproveRoutineCheck(ctx context.Context, machine, self strin
 	} else if risk == "low" {
 		return true, nil
 	}
-	return c.routineChecks.Wait(ctx, machine, self, string(input), c.host.SettingCardWait(), func(ctx context.Context) (bool, error) {
+	return c.routineChecks.Wait(ctx, machine, self, string(input), DefaultSettingCardWait, func(ctx context.Context) (bool, error) {
 		now := time.Now().UTC()
 		reply, err := c.host.Ask(ctx, proto.Interaction{
 			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
 			ToolName: "schedule_routine", ToolInput: input, SessionTitle: "Persona",
 			DecisionClass: proto.DecisionDirection,
 			Summary:       i18n.T(c.host.Lang(ctx), "assistant-schedule.run_if_approval"),
-			CreatedAt:     now, ExpiresAt: now.Add(c.host.SettingCardWait()),
+			CreatedAt:     now, ExpiresAt: now.Add(DefaultSettingCardWait),
 		})
 		return reply.UserAllowed() || autonomy.IsAutonomousRoutineCheckAllowed(reply), err
 	})
@@ -97,11 +97,7 @@ func (c *Component) checkRoutine(ctx context.Context, t Task) (string, bool) {
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.RunIf.Timeout+3)*time.Second)
 	defer cancel()
 	result := proto.RoutineCheckResult{ExitCode: -1}
-	call := c.host.Call
-	if c.host.NodeLayer() {
-		call = c.host.NodeCall
-	}
-	err := call(cctx, machine, proto.MethodRoutineCheck, t.RunIf.RoutineCheckParams, &result)
+	err := c.host.NodeCall(cctx, machine, proto.MethodRoutineCheck, t.RunIf.RoutineCheckParams, &result)
 	if err == nil {
 		switch result.ExitCode {
 		case 0:
@@ -140,11 +136,7 @@ func (c *Component) CheckExternalWatch(ctx context.Context, watch w.ExternalWatc
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(timeout+3)*time.Second)
 	defer cancel()
 	result := proto.RoutineCheckResult{ExitCode: -1}
-	call := c.host.Call
-	if c.host.NodeLayer() {
-		call = c.host.NodeCall
-	}
-	err := call(cctx, machine, proto.MethodRoutineCheck, proto.RoutineCheckParams{
+	err := c.host.NodeCall(cctx, machine, proto.MethodRoutineCheck, proto.RoutineCheckParams{
 		Command: watch.RunIf.Command,
 		Timeout: timeout,
 	}, &result)

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // MARK: - Per-Mac preferences (kept on this device, as VNCMode / VNCDisplayChoice are)

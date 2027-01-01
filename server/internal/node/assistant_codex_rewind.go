@@ -17,7 +17,7 @@ func (c codexCLI) rewindsRow(s *proto.Session, st record.View, pass *listRound) 
 func (c codexCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
 	n := c.n
 	defer n.assistantExec().Life().Take(id)()
-	p, err := n.recoveries().ForRewind(&n.processes, id)
+	p, err := n.processes.Recoveries().ForRewind(&n.processes, id)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func (n *Node) ResumeCodexForRewind(ctx context.Context, id, launcher string, st
 		return nil, err
 	}
 	execution := modelExecution{Execution: requested}
-	execution.IsMain = execution.IsMain || n.policy.HasLaunch(id)
+	execution.IsMain = execution.IsMain || n.commands.Policy().HasLaunch(id)
 	if execution.PersistedModel && execution.Model != "" {
 		n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain() || st.FollowsSetting(), "")
 	}
@@ -61,8 +61,8 @@ func (n *Node) TrackRevertedRollout(id, newPath string) {
 
 func (n *Node) RefreshRevertedThread(id string) string {
 	if n.codexAppHistoryDir() != "" {
-		if source, ok := n.codexSource(id); ok {
-			invalidateCodexPaginated(source.home)
+		if source, ok := n.codexPool.Source(id); ok {
+			invalidateCodexPaginated(source.Home())
 			_ = n.refreshCodexAppHistory(id)
 		}
 	}

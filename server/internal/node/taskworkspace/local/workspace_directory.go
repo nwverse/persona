@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,12 +26,20 @@ func OpenWorkspaceDirectory(path string) string {
 	return workspaceDirectoryFromHandle(path)
 }
 
-// WorkspacePathHost supplies the node's path policy for directory resolution and project creation.
-type WorkspacePathHost interface {
-	ResolvePath(string) string
-	SessionScopeAllows(string) bool
-	FolderKey(string) string
-	VisiblePath(string) string
+func (s *Service) resolveWorkspacePath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	path = proto.ExpandHome(path, s.home)
+	if path == "" || !filepath.IsAbs(path) {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+func (s *Service) folderKey(path string) string {
+	path = filepath.Clean(localpath.StripWinExtendedPath(path))
+	return localpath.FolderKey(localpath.ResolveExisting(path, filepath.EvalSymlinks))
 }
 
 // ResolveWorkspace validates a directory binding on the machine that owns it.
@@ -41,8 +50,8 @@ type WorkspacePathHost interface {
 // names the same folder there. For a terminal it also makes the git links of the linked worktree the directory is in
 // portable (PortableWorktreeLinks: files only, no git run), as a checkout made before, or by git on the host, still
 // names the real path.
-func (s *Service) ResolveWorkspace(paths WorkspacePathHost, asked string, terminal bool) (proto.Workspace, error) {
-	path := paths.ResolvePath(asked)
+func (s *Service) ResolveWorkspace(asked string, terminal bool) (proto.Workspace, error) {
+	path := s.resolveWorkspacePath(asked)
 	if path == "" {
 		return proto.Workspace{}, fmt.Errorf("workspace path must be an absolute directory or ~/ path")
 	}
@@ -68,7 +77,7 @@ func (s *Service) ResolveWorkspace(paths WorkspacePathHost, asked string, termin
 	}
 	cwd := real
 	if terminal {
-		cwd = paths.VisiblePath(real)
+		cwd = localpath.VisiblePath(real, s.home)
 		if top := WorktreeTop(real); top != "" {
 			s.PortableWorktreeLinks(top)
 		}
@@ -80,7 +89,7 @@ func (s *Service) ResolveWorkspace(paths WorkspacePathHost, asked string, termin
 // CreateWorkspaceProject is an explicit directory/project operation. It starts no
 // conversation and never replaces an existing file. Retrying an interrupted request
 // reuses the directory. Native project writes require a verified sidebar adapter.
-func (s *Service) CreateWorkspaceProject(ctx context.Context, paths WorkspacePathHost, path, name, app, key string, createDirectory bool, boundDirectories []string) (proto.Workspace, error) {
+func (s *Service) CreateWorkspaceProject(ctx context.Context, paths ManagedPathHost, path, name, app, key string, createDirectory bool, boundDirectories []string) (proto.Workspace, error) {
 	var empty proto.Workspace
 	if err := ctx.Err(); err != nil {
 		return empty, err
@@ -98,7 +107,7 @@ func (s *Service) CreateWorkspaceProject(ctx context.Context, paths WorkspacePat
 	if app == "codex_app" && (key == "" || len(key) > 200 || strings.ContainsFunc(key, unicode.IsControl)) {
 		return empty, errors.New("Codex project creation requires an idempotency key")
 	}
-	path = paths.ResolvePath(path)
+	path = s.resolveWorkspacePath(path)
 	if path == "" || identity.InICloud(path) {
 		return empty, errors.New("project path must be a local absolute directory")
 	}
@@ -107,9 +116,9 @@ func (s *Service) CreateWorkspaceProject(ctx context.Context, paths WorkspacePat
 	}
 	// Resolve aliases and existing ancestors before creating a directory or calling a desktop API. A renamed request
 	// for an already bound folder has no effects.
-	canonical := paths.FolderKey(path)
+	canonical := s.folderKey(path)
 	for _, bound := range boundDirectories {
-		if p := paths.ResolvePath(bound); p != "" && paths.FolderKey(p) == canonical {
+		if p := s.resolveWorkspacePath(bound); p != "" && s.folderKey(p) == canonical {
 			return empty, errors.New("project directory is already bound")
 		}
 	}
@@ -123,7 +132,7 @@ func (s *Service) CreateWorkspaceProject(ctx context.Context, paths WorkspacePat
 	}
 	if createDirectory {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			parent, err := s.ResolveWorkspace(paths, filepath.Dir(path), false)
+			parent, err := s.ResolveWorkspace(filepath.Dir(path), false)
 			if err != nil {
 				return empty, fmt.Errorf("project parent: %w", err)
 			}
@@ -135,7 +144,7 @@ func (s *Service) CreateWorkspaceProject(ctx context.Context, paths WorkspacePat
 			return empty, err
 		}
 	}
-	w, err := s.ResolveWorkspace(paths, path, false)
+	w, err := s.ResolveWorkspace(path, false)
 	if err != nil {
 		return empty, err
 	}

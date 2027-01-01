@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -75,8 +76,8 @@ func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, prof
 			return s.directionMachineNow(ctx, id)
 		}
 		return s.directionMachine(ctx, s.effective(ctx, profile.Value()), id)
-	}, validSessionID, s.conversationAvailable, s.physicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
-		_, deleted := lookupRuntimeListID(rows, alias, id)
+	}, validSessionID, s.conversationAvailable, s.PhysicalAliases, func(rows map[string]deletedConversation, alias, id string) bool {
+		_, deleted := archiveread.LookupRuntimeListID(rows, alias, id)
 		return deleted
 	}, s.conversationDeletedError)
 }

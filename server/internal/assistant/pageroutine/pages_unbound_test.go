@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -55,15 +56,22 @@ func (unbindPageRoutines) BusyRun(context.Context, string, error) (proto.Session
 func (host unbindViewsHost) Lang(context.Context) i18n.Lang          { return i18n.En }
 func (host unbindViewsHost) Location(context.Context) *time.Location { return time.UTC }
 func (host unbindViewsHost) WebBase(context.Context) string          { return "" }
-func (host unbindViewsHost) DashboardsSetting(context.Context) bool  { return true }
-func (host unbindViewsHost) Event(context.Context, map[string]any)   {}
-func (host unbindViewsHost) PageRoutines() views.PageRoutines        { return unbindPageRoutines{} }
+func (host unbindViewsHost) ViewSettings(context.Context) views.SettingsView {
+	return views.NewSettingsView(true, false, "UTC")
+}
+func (host unbindViewsHost) Event(context.Context, map[string]any) {}
+func (host unbindViewsHost) PageRoutines() views.PageRoutines      { return unbindPageRoutines{} }
+func (host unbindViewsHost) Schedule() views.ScheduleRefresh       { return host }
 func (host unbindViewsHost) RunTaskNow(ctx context.Context, id string, at time.Time) (proto.Session, error) {
 	host.started <- id
 	<-ctx.Done()
 	host.stopped <- id
 	return proto.Session{}, ctx.Err()
 }
+func (host unbindViewsHost) WaitTurnEndTracked(context.Context, string, string, func(), bool, ...scheduledrun.Baseline) (bool, bool) {
+	return false, false
+}
+func (host unbindViewsHost) LastTurnAPIError(context.Context, string, string) string { return "" }
 
 func TestPageRoutineUnboundWhileChecking(t *testing.T) {
 	checkPageRoutineUnbound(t, "second")

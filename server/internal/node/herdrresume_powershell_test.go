@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 func TestHerdrRestoreOutsideWindowsIgnoresDefaultShell(t *testing.T) {
@@ -24,7 +26,7 @@ func TestHerdrRestoreOutsideWindowsIgnoresDefaultShell(t *testing.T) {
 	t.Setenv("HERDR_CONFIG_PATH", path)
 	n, home := testNode(t)
 	n.dir = filepath.Join(home, ".persona")
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, startID)
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, startID)
 	want := inAgentEnv(n.dir, "HERDR_AGENT=claude claude --resume "+startID+" --mcp-config "+filepath.Join(n.dir, "mcp.json")+
 		" --allowedTools "+ownToolsRule, dquote)
 	if !ok || !reflect.DeepEqual(argv, []string{"eval", want}) {

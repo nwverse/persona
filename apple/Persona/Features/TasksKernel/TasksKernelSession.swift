@@ -76,6 +76,27 @@ final class TasksKernelSession {
     @ObservationIgnored private var timelineGeneration = 0
     @ObservationIgnored private var calendarGeneration = 0
     @ObservationIgnored private var workspaceHydrateGeneration = 0
+    /// Whether the hosting `DuoMasterDetail` is currently rendering master and detail side-by-side (`true`) rather
+    /// than collapsing to single-stack `.navigationDestination` push navigation (`false`). Read only in lifecycle
+    /// teardown checks so width transitions never trigger extra SwiftUI redraws (P5).
+    @ObservationIgnored var isSideBySideSplit = false
+    /// Active stack pushes originating inside a detail view (blocker task, delegated task, or linked agent chat)
+    /// that cover `TasksKernelPlacePage` even when `DuoMasterDetail` is side-by-side.
+    @ObservationIgnored private var nestedStackPushes: Set<String> = []
+
+    var hasNestedStackPush: Bool { !nestedStackPushes.isEmpty }
+
+    func setNestedStackPush(_ key: String, active: Bool) {
+        if active {
+            nestedStackPushes.insert(key)
+        } else {
+            nestedStackPushes.remove(key)
+        }
+    }
+
+    func clearNestedStackPushes() {
+        nestedStackPushes.removeAll()
+    }
 
     /// The longest a page waits for the phone's own copy before it says that the assistant cannot be asked.
     @ObservationIgnored private let waitsForDisk: Duration
@@ -323,9 +344,13 @@ final class TasksKernelSession {
 
     /// Releases all retained store data when leaving the page (P9, P11). What the page opens with next time is the one
     /// bounded copy in `PersonalTodosKept`, not these stores.
+    ///
+    /// Detaches store references and resets session flags synchronously before awaiting `.reset` on the detached
+    /// stores so a fast return / concurrent `activate` can never observe stale `discoveryLoaded == true` or be
+    /// overwritten when `teardown` resumes after suspension.
     func teardown() async {
         activationGeneration &+= 1
-        await teardownStoresOnly()
+        let detached = detachStores()
         scopeKey = nil
         opened = nil
         asked = nil
@@ -339,28 +364,58 @@ final class TasksKernelSession {
         workspaceAccess = .unannounced
         state = .capabilityUnknown
         discoveryLoaded = false
+        nestedStackPushes.removeAll()
+        await resetDetachedStores(detached)
+    }
+
+    private struct DetachedStores {
+        var personal: PersonalTodosStore?
+        var core: CoreTasksStore?
+        var workspace: TaskWorkspaceStore?
+    }
+
+    private func detachStores() -> DetachedStores {
+        let detached = DetachedStores(
+            personal: personalStore,
+            core: coreStore,
+            workspace: workspaceStore
+        )
+        personalStore = nil
+        personalClient = nil
+        coreStore = nil
+        workspaceStore = nil
+        workspaceTaskSummaries = [:]
+        coreTimeline = .idle
+        personalCalendar = .idle
+        calendarGeneration &+= 1
+        timelineGeneration &+= 1
+        workspaceHydrateGeneration &+= 1
+        return detached
+    }
+
+    private func resetDetachedStores(_ detached: DetachedStores) async {
+        await detached.personal?.send(.reset)
+        await detached.core?.send(.reset)
+        await detached.workspace?.send(.reset)
     }
 
     private func teardownStoresOnly() async {
-        let personal = personalStore
-        personalStore = nil
-        personalClient = nil
-        calendarGeneration &+= 1
-        personalCalendar = .idle
-        await personal?.send(.reset)
-        await teardownCoreOnly()
+        let detached = detachStores()
+        await resetDetachedStores(detached)
     }
 
     /// The Core Tasks side and its board.
     private func teardownCoreOnly() async {
         timelineGeneration &+= 1
         workspaceHydrateGeneration &+= 1
-        await coreStore?.send(.reset)
-        await workspaceStore?.send(.reset)
+        let core = coreStore
+        let workspace = workspaceStore
         coreStore = nil
         workspaceStore = nil
         workspaceTaskSummaries = [:]
         coreTimeline = .idle
+        await core?.send(.reset)
+        await workspace?.send(.reset)
     }
 
     private func ensureTransport(for scopeKey: TasksKernelScopeKey) -> TaskTransport? {

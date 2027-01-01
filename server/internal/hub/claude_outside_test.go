@@ -24,7 +24,7 @@ func TestClaudeOutsideSendIsGuarded(t *testing.T) {
 			sends.Add(1)
 			return &rpc.Error{Code: "peer_unconfirmed", Message: "节点原话", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 		})
-		m := h.byID["box"]
+		m := h.reg().MachineByID("box")
 		m.mu.Lock()
 		m.sessions = []proto.Session{{SessionID: "s1", Agent: "claude", SourceKind: source, Capabilities: &proto.SessionCapabilities{Read: true, Send: true}}}
 		m.mu.Unlock()

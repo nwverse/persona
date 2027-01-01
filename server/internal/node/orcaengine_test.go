@@ -98,16 +98,16 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 	events := hubEvents(t, n, proto.EventEnginesChanged)
 	ctx := context.Background()
 
-	n.checkOrcaEngine(ctx) // before node.info: the hub has no engines to update
+	n.engRep.Check(ctx, n.peer, currentOrca) // before node.info: the hub has no engines to update
 	herdrRow := proto.Engine{ID: proto.EngineHerdr, Name: "herdr", Available: true, Version: "0.9.5"}
-	n.engRep.said([]proto.Engine{herdrRow, orcaEngine(ctx, orcaClient())})
-	n.checkOrcaEngine(ctx) // Orca as node.info said it
+	n.engRep.Said([]proto.Engine{herdrRow, orcaEngine(ctx, orcaClient())})
+	n.engRep.Check(ctx, n.peer, currentOrca) // Orca as node.info said it
 	if got := events(); len(got) != 0 {
 		t.Fatalf("told with nothing changed: %s", got)
 	}
 
 	o.Stop() // Orca quit
-	n.checkOrcaEngine(ctx)
+	n.engRep.Check(ctx, n.peer, currentOrca)
 	got := events()
 	if len(got) != 1 {
 		t.Fatalf("Orca quit: told %d times", len(got))
@@ -120,7 +120,7 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 	if len(p.Engines) != 2 || p.Engines[0] != herdrRow {
 		t.Errorf("the other rows are not node.info's: %+v", p.Engines)
 	}
-	n.checkOrcaEngine(ctx)
+	n.engRep.Check(ctx, n.peer, currentOrca)
 	if got := events(); len(got) != 1 {
 		t.Errorf("told again with nothing changed: %d", len(got))
 	}
@@ -131,7 +131,7 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
-		n.watchEngineReports(wctx)
+		n.engRep.Watch(wctx, n.peer, currentOrca, extraProbes)
 	}()
 	t.Cleanup(func() {
 		stop()

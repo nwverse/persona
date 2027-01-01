@@ -577,7 +577,7 @@ func (t *Turn) TryAgain(now time.Time, most time.Duration) bool {
 }
 
 // agentMessageExts are what a run keeps of its turn's agent message: the next turn gets its own.
-var agentMessageExts = []string{progressNoteKey, "card", "cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off", "cot_answer"}
+var agentMessageExts = []string{progressNoteKey, "card", "card_rebuilt", "cot", "cot_msg", "cot_para", "cot_calls", "cot_done", "cot_off", "cot_answer"}
 
 // Answered ends the run at now, or, for a held result, keeps it for the turn its background work starts. It runs
 // inside HoldProgress and reports whether the channel still waits for other answers.

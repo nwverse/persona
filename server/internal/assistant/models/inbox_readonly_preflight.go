@@ -30,7 +30,7 @@ func (c *Component) PreflightInboxAgent(ctx context.Context, machine, tier, mode
 	var target assistantwire.Device
 	var hasTarget bool
 	if targetName := cmp.Or(strings.TrimSpace(machine), c.host.Settings(ctx).machineID); targetName != "" {
-		target, hasTarget = c.host.MachineByName(ctx, targetName)
+		target, hasTarget = c.machineByName(ctx, targetName)
 	}
 	roleReadonly := false
 	if tier != "" {

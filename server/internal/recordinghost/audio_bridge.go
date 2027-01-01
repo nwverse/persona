@@ -32,8 +32,8 @@ import (
 // This is a controlled single-domain wiring, not a generic capability.
 
 // Bridge environment variables, kept as literals matching
-// server/extensions/recording/audioport (production core must not import the
-// extension module).
+// extensions/recording/internal/recording/audioport (production core must not
+// import the extension module).
 const (
 	audioBridgeSocketEnv = "PERSONA_AUDIO_BRIDGE_SOCKET"
 	audioBridgeTokenEnv  = "PERSONA_AUDIO_BRIDGE_TOKEN"
