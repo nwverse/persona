@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -273,10 +274,15 @@ func TestStreamDialRetryableClassification(t *testing.T) {
 		{"http 404", nil, &httpError{status: http.StatusNotFound}, false},
 		{"pin", errPin, nil, false},
 		{"certificate", &tls.CertificateVerificationError{}, nil, false},
+		{"url-wrapped proxy rejection", &url.Error{Op: "Get", URL: "https://proxy.example", Err: &proxyError{status: http.StatusProxyAuthRequired, key: "proxy"}}, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := streamDialRetryable(tc.err, tc.he); got != tc.want {
+			got, retryAfter := streamDialRetryable(tc.err, tc.he)
+			if got != tc.want {
 				t.Fatalf("streamDialRetryable(%v, %+v) = %v, want %v", tc.err, tc.he, got, tc.want)
+			}
+			if tc.he != nil && tc.he.status == http.StatusTooManyRequests && retryAfter != 0 {
+				t.Fatalf("Retry-After = %s, want the HTTP retry hint", retryAfter)
 			}
 		})
 	}

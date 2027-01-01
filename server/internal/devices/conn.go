@@ -289,8 +289,18 @@ func (m *Machine) establishVia(ctx context.Context, p *nodePath, via string) (*n
 		}
 		if rem := time.Until(deadline); rem <= 0 {
 			return nil, context.DeadlineExceeded
-		} else if !sleepCtx(ctx, min(100*time.Millisecond, rem)) {
-			return nil, ctx.Err()
+		} else {
+			wait := 100 * time.Millisecond
+			var streamErr *linkStreamOpenError
+			if errors.As(err, &streamErr) && streamErr.retryAfter > wait {
+				wait = streamErr.retryAfter
+			}
+			if wait > rem {
+				wait = rem
+			}
+			if !sleepCtx(ctx, wait) {
+				return nil, ctx.Err()
+			}
 		}
 	}
 }

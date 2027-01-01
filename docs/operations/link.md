@@ -191,7 +191,7 @@ persona-link ── WSS /api/v1/link ──▶ hub TLS port (public.tls_listen)
                                                Sent on connect and again when hub addresses, linked group, heartbeat, pending status or this computer's name changes
   ← open {id}                                  hub wants to connect to node
       persona-link connects ~/.persona/node-attach.sock first, then opens WSS /api/v1/link/stream?id=<id>, forwarding bytes unchanged both ways
-  → open_failed {id, error, retryable?} Can't open (resident node not running, etc.); `retryable` marks a transient stream-handshake failure the manager may retry immediately
+  → open_failed {id, error, retryable?, retry_after_ms?} Can't open (resident node not running, etc.); `retryable` marks a transient stream-handshake failure the manager may retry; `retry_after_ms` carries the server's requested delay
   ← node {online, error}                       Whether hub connected to node, reported by `persona-link status`: sent when the
                                                node's connection changes or is resumed, and on connect when it is already up (#11262)
   → rename {id, machine_name}                  Asks the hub to call this computer machine_name ("": its id again); see "The computer's name"

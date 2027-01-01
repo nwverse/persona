@@ -328,7 +328,14 @@ func (l *link) serve(ctx context.Context, c *Config, o Options, rep *reporter, m
 					o.Logf("link: stream %s: %s", id, ErrorText(i18n.En, err))
 					var streamErr *streamOpenError
 					retryable := errors.As(err, &streamErr)
-					_ = l.send(ctx, Message{Type: "open_failed", ID: id, Error: err.Error(), Retryable: retryable})
+					var retryAfterMS int64
+					if retryable {
+						retryAfterMS = streamErr.retry.Milliseconds()
+					}
+					_ = l.send(ctx, Message{
+						Type: "open_failed", ID: id, Error: err.Error(),
+						Retryable: retryable, RetryAfterMS: retryAfterMS,
+					})
 					rep.streamFailure(ctx, l.gen, err.Error())
 				}
 			}(m.ID)
@@ -895,29 +902,42 @@ func (l *link) localGone(memory *routeMemory) bool {
 }
 
 // streamOpenError marks a failure after the local node socket was reached while dialing the Hub stream.
-type streamOpenError struct{ err error }
+type streamOpenError struct {
+	err   error
+	retry time.Duration
+}
 
 func (e *streamOpenError) Error() string { return e.err.Error() }
 func (e *streamOpenError) Unwrap() error { return e.err }
 
 // streamDialRetryable distinguishes lossy new connections from deterministic HTTP, credential and TLS failures.
-func streamDialRetryable(err error, he *httpError) bool {
+func streamDialRetryable(err error, he *httpError) (bool, time.Duration) {
 	if he != nil {
-		return he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests
+		if he.status >= http.StatusInternalServerError || he.status == http.StatusTooManyRequests {
+			return true, he.retry
+		}
+		return false, 0
 	}
 	if errors.Is(err, errPin) || errors.Is(err, errCredentialRefused) {
-		return false
+		return false, 0
 	}
 	var certErr *tls.CertificateVerificationError
 	if errors.As(err, &certErr) {
-		return false
+		return false, 0
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
-		return true
+		return true, 0
 	}
-	return errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true, 0
+	}
+	return false, 0
 }
 
 // forward opens only the resident node socket and bridges it to the hub's stream.
@@ -938,8 +958,9 @@ func (l *link) forward(ctx context.Context, id, target string) error {
 		handshakeErr := handshakeError(resp, err)
 		he, _ := handshakeErr.(*httpError)
 		textErr := NewTextError("link-errors.stream_open_failed", handshakeErr)
-		if streamDialRetryable(err, he) {
-			return &streamOpenError{err: textErr}
+		retryable, retryAfter := streamDialRetryable(err, he)
+		if retryable {
+			return &streamOpenError{err: textErr, retry: retryAfter}
 		}
 		return textErr
 	}

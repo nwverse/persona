@@ -39,7 +39,10 @@ const linkOpenTimeout = 15 * time.Second
 var errLinkStreamOpen = errors.New("Persona Link stream did not open")
 
 // linkStreamOpenError keeps the node-facing error text while exposing the retry classification.
-type linkStreamOpenError struct{ err error }
+type linkStreamOpenError struct {
+	err        error
+	retryAfter time.Duration
+}
 
 func (e *linkStreamOpenError) Error() string { return e.err.Error() }
 func (e *linkStreamOpenError) Is(target error) bool {
@@ -94,9 +97,10 @@ type mgrLink struct {
 
 // linkStream is a stream Persona Link opened, or why it could not. done closes when the manager is through with it.
 type linkStream struct {
-	conn *websocket.Conn
-	done chan struct{}
-	err  error
+	conn      *websocket.Conn
+	done      chan struct{}
+	err       error
+	retryWait time.Duration
 }
 
 // linkSet is every live link.
@@ -215,10 +219,11 @@ func (d *Devices) acceptLink(conn *websocket.Conn, a devicewire.Accept) {
 		switch msg.Type {
 		case "open_failed":
 			err := fmt.Errorf("Persona Link: %s", textfmt.Clip(msg.Error, 300))
+			retryWait := time.Duration(msg.RetryAfterMS) * time.Millisecond
 			if msg.Retryable || transientLinkStreamError(msg.Error) {
-				err = &linkStreamOpenError{err: err}
+				err = &linkStreamOpenError{err: err, retryAfter: retryWait}
 			}
-			l.deliver(msg.ID, linkStream{err: err})
+			l.deliver(msg.ID, linkStream{err: err, retryWait: retryWait})
 		case "rename":
 			go d.linkRename(l, msg)
 		case "presence":

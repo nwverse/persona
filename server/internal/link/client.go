@@ -216,6 +216,10 @@ func plannedOutageStillRelevant(end error) bool {
 			return false
 		}
 	}
+	var urlErr *url.Error
+	if errors.As(end, &urlErr) {
+		end = urlErr.Err
+	}
 	if errors.Is(end, context.DeadlineExceeded) || errors.Is(end, io.EOF) || errors.Is(end, io.ErrUnexpectedEOF) {
 		return true
 	}

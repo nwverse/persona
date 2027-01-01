@@ -176,7 +176,10 @@ func TestLinkStreamOpenFailureRetriesWithinHandshake(t *testing.T) {
 			if attempt == 1 {
 				firstFailureAt.Store(time.Now().UnixNano())
 			}
-			c.send(t, link.Message{Type: "open_failed", ID: id, Error: "dial tcp: i/o timeout"})
+			c.send(t, link.Message{
+				Type: "open_failed", ID: id, Error: "dial tcp: i/o timeout",
+				Retryable: true, RetryAfterMS: 200,
+			})
 			return
 		}
 		successAt.Store(time.Now().UnixNano())
@@ -187,8 +190,8 @@ func TestLinkStreamOpenFailureRetriesWithinHandshake(t *testing.T) {
 	eventually(t, 5*time.Second, "the node comes online over the retried stream", func() bool {
 		return m.snapshot().Online
 	})
-	if elapsed := time.Duration(successAt.Load() - firstFailureAt.Load()); elapsed > 2*time.Second {
-		t.Fatalf("two transient stream failures delayed success by %s, want a fast sequential retry", elapsed)
+	if elapsed := time.Duration(successAt.Load() - firstFailureAt.Load()); elapsed < 300*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("two transient stream failures took %s, want Retry-After-aware retries in [300ms, 2s]", elapsed)
 	}
 }
 
