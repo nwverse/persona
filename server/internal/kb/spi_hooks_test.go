@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -1349,5 +1350,170 @@ func TestStoreSPIRound4TopicMuProjectCommitChatFactsReconcileEvidenceAndAgentBac
 	bgOpt, _, err := SearchAgentBackgroundWithOptions(context.Background(), dir, KindProject, "fresh sealed refresh", WithBlobCodec(codec, nil))
 	if err != nil || len(bgOpt) != 1 || bgOpt[0].Path != "projects/commit-proj/summary.md" {
 		t.Fatalf("SearchAgentBackgroundWithOptions = (%+v, %v)", bgOpt, err)
+	}
+}
+
+func TestStoreSPIRound5FullItemBodyTagPreviewSummaryPreserveTrimAndReactionPrune(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{}
+
+	st, err := NewStoreWithOptions(t.TempDir(), nil, WithBlobCodec(codec, nil), WithContextBackend(backend))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{
+		Store:             st,
+		RecordingDaysFunc: func() int { return 7 },
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. GetDocuments (with body=true) and tagBodyPreview decode sealed item JSON.
+	if err := st.PutItem(&Item{
+		Kind:    KindDoc,
+		ID:      "doc-body-sealed",
+		Title:   "Sealed Body Doc",
+		Content: "SEALED_FULL_BODY_PREVIEW_TEXT for tagging and batch fetch",
+		Seen:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	batchRes, err := st.GetDocuments(
+		context.Background(),
+		assistantwire.KBGetParams{
+			Kind:        KindDoc,
+			IDs:         []assistantwire.KBDocID{"doc-body-sealed"},
+			IncludeBody: true,
+		},
+		func(bool, string) bool { return false },
+		nil,
+	)
+	if err != nil || len(batchRes.Documents) != 1 || string(batchRes.Documents[0].Status) != "ok" ||
+		!strings.Contains(batchRes.Documents[0].Body, "SEALED_FULL_BODY_PREVIEW_TEXT") {
+		t.Fatalf("GetDocuments(IncludeBody=true) on sealed doc = (%+v, %v)", batchRes, err)
+	}
+	if prev := st.tagBodyPreview(KindDoc, "doc-body-sealed"); !strings.Contains(prev, "SEALED_FULL_BODY_PREVIEW_TEXT") {
+		t.Fatalf("tagBodyPreview on sealed doc = %q", prev)
+	}
+
+	// 2. Metadata-only updates on topics and recordings preserve existing summary.md in ContextBackend.PutEntity.
+	topic := &Topic{Slug: "keep-sum-topic", Name: "Keep Sum Topic", Created: now, Updated: now}
+	if err := st.putEntity(KindTopic, topic.Slug, topic, &topic.Tagging, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.saveTopicSummary(topic, []TopicPoint{{ID: "tp1", Kind: "fact", Text: "TOPIC_SUMMARY_MUST_STAY"}}); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	topicMetaIdx := len(backend.puts)
+	backend.mu.Unlock()
+	topic.Tags = []string{"meta-only-tag"}
+	if err := st.putEntity(KindTopic, topic.Slug, topic, &topic.Tagging, true); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	topicPuts := append([]EntityEnvelope(nil), backend.puts[topicMetaIdx:]...)
+	backend.mu.Unlock()
+	if len(topicPuts) == 0 || !strings.Contains(topicPuts[len(topicPuts)-1].Summary, "TOPIC_SUMMARY_MUST_STAY") {
+		t.Fatalf("topic metadata-only update lost summary in PutEntity: %+v", topicPuts)
+	}
+
+	recID := "44444444-4444-4444-8444-444444444444"
+	rec := &Recording{
+		ID:        recordingwire.ID(recID),
+		Kind:      RecordingMeeting,
+		Name:      "Keep Sum Recording",
+		StartedAt: now.AddDate(0, 0, -20),
+		Revision:  1,
+		Complete:  true,
+	}
+	if err := st.saveRecording(rec, []RecordingSegment{{Start: 0, End: 2, Text: "meeting line"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindRecording, recID, "RECORDING_SUMMARY_MUST_STAY"); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	recMetaIdx := len(backend.puts)
+	backend.mu.Unlock()
+	recLoaded, ok := st.Recording(recID)
+	if !ok {
+		t.Fatal("Recording missing")
+	}
+	recLoaded.Tags = []string{"rec-meta-tag"}
+	if err := st.putEntity(KindRecording, recID, recLoaded, &recLoaded.Tagging, true); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	recPuts := append([]EntityEnvelope(nil), backend.puts[recMetaIdx:]...)
+	backend.mu.Unlock()
+	if len(recPuts) == 0 || !strings.Contains(recPuts[len(recPuts)-1].Summary, "RECORDING_SUMMARY_MUST_STAY") {
+		t.Fatalf("recording metadata-only update lost summary in PutEntity: %+v", recPuts)
+	}
+
+	// 3. Retention trim publishes updated recording metadata with empty summary after recMu release.
+	if err := st.putExtensionMinutes(recID, &Minutes{Title: "Trimmed Minutes", Markdown: "kept minutes"}); err != nil {
+		t.Fatal(err)
+	}
+	var trimmedPutSeen atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindRecording && string(env.ID) == recID {
+			st.recMu.Lock()
+			st.recMu.Unlock()
+			if env.Summary == "" && bytes.Contains(env.MetaJSON, []byte(`"trimmed_at"`)) {
+				trimmedPutSeen.Store(true)
+			}
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+	if n := eng.PruneRecordings(now); n != 0 {
+		t.Fatalf("PruneRecordings(with minutes) deleted %d recordings, want 0 (trimmed)", n)
+	}
+	if !trimmedPutSeen.Load() {
+		t.Fatalf("expected recording retention trim to emit ContextBackend.PutEntity with trimmed_at and empty summary")
+	}
+
+	// 4. Reaction-reference pruning via PruneBySource publishes updated chat metadata after locks are released.
+	backend.mu.Lock()
+	backend.onPut = nil
+	backend.mu.Unlock()
+	oldAt := now.AddDate(0, 0, -40)
+	chatID := "chat-react-prune"
+	if err := st.PutChat(&Chat{
+		ID:       chatID,
+		Source:   "mail",
+		SourceID: "rp1",
+		Kind:     "dm",
+		Name:     "Reaction Prune Chat",
+		Created:  oldAt,
+		ReactionRefs: []ReactionRef{{
+			MessageID: "m-old",
+			At:        oldAt,
+			Sender:    "Alice",
+			Snippet:   "stale message",
+			Reactions: []string{"THUMBSUP"},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reactPrunePutSeen atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindChat && string(env.ID) == chatID {
+			st.chatMu.Lock()
+			st.metaMu.Lock()
+			st.metaMu.Unlock()
+			st.chatMu.Unlock()
+			if !bytes.Contains(env.MetaJSON, []byte(`"reaction_refs"`)) {
+				reactPrunePutSeen.Store(true)
+			}
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+	_ = st.PruneBySource(now, 7, func(string) int { return 7 })
+	if !reactPrunePutSeen.Load() {
+		t.Fatalf("expected PruneBySource reaction_refs pruning to emit ContextBackend.PutEntity after locks release")
 	}
 }

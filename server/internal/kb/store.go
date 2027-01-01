@@ -1294,6 +1294,8 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 			s.syncIndexIfExists()
 		}
 	}()
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	s.lockArchive()
@@ -1327,6 +1329,7 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		_ = s.pruneReceipts(id, textCut, zone)
 		if s.pruneChatReactionRefsLocked(id, zone) {
 			refsPruned = true
+			s.notifyContextPut(KindChat, id, nil, "", false)
 		}
 		_ = s.compactLedgerDelta(id, true)
 		entries, _ := os.ReadDir(s.path(KindChat, id, "attachments"))

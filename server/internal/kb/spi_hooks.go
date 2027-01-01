@@ -515,7 +515,7 @@ func (s *Store) buildEntityEnvelope(kind, id string, metaJSON []byte, summary st
 	}
 	if hasSummary {
 		env.Summary = summary
-	} else if kind == KindChat || kind == KindPerson || kind == KindProject {
+	} else if kind == KindChat || kind == KindPerson || kind == KindProject || kind == KindTopic || kind == KindRecording {
 		if raw, ok, err := s.readSummaryBytes(kind, id); err == nil && ok {
 			env.Summary = string(raw)
 		}

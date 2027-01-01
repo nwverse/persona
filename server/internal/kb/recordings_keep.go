@@ -210,6 +210,7 @@ func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 		st.notify(KindRecording, string(r.ID), "metadata")
 		st.notify(KindRecording, string(r.ID), "messages")
 		st.notify(KindRecording, string(r.ID), "summary")
+		st.notifyContextPut(KindRecording, string(r.ID), nil, "", true)
 		e.index(KindRecording, string(r.ID), r.Name, r.Tagging, r.OneLine, r.StartedAt)
 	}
 	if photos {
