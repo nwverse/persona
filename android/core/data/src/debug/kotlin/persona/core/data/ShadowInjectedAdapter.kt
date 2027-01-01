@@ -24,7 +24,12 @@ internal class ShadowInjectedAdapter(
             }) return@submit ProjectionRule.Unsupported
         projectSnapshot(buildJsonObject { put("text", text) }, project, strict = true) { reply ->
             if (reply !== JsonNull) validate(reply.jsonObject)
-            val expected = local?.let { JsonCodec.encodeToJsonElement(Injected.serializer(), it) } ?: JsonNull
+            // An empty wake reason is legal. The shared wire format omits an empty title, while
+            // Kotlin preserves the empty capture. Whitespace and nonempty reasons must still compare.
+            val expected = local?.let {
+                val notice = if (it.kind == "followup" && it.state == "wake" && it.title == "") it.copy(title = null) else it
+                JsonCodec.encodeToJsonElement(Injected.serializer(), notice)
+            } ?: JsonNull
             when {
                 reply == expected -> ProjectionRule.Match
                 reply === JsonNull || expected === JsonNull -> ProjectionRule.NoticeRecognition

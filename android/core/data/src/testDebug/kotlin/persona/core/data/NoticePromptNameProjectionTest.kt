@@ -68,6 +68,26 @@ class NoticePromptNameProjectionTest {
         }
     }
 
+    @Test fun onlyAnEmptyWakeTitleIsAbsentOnTheSharedWire() {
+        val empty = "⏰（Persona 叫醒你，第 1 次）你上一轮停下时说在等「」"
+        val space = empty.replace("「」", "「 」")
+        val parsed = checkNotNull(injectedOf(Item("wake", role = "user", kind = "text", text = empty)))
+        val spaced = checkNotNull(injectedOf(Item("wake", role = "user", kind = "text", text = space)))
+        val reports = mutableListOf<ProjectionDiagnostic>()
+        ShadowProjectionWorker { reports.add(it) }.use { worker ->
+            val notices = ShadowInjectedAdapter(worker)
+            notices.observe(empty, parsed)
+            notices.observe(space, spaced)
+            notices.observe(empty, spaced)
+            notices.observe(space, parsed)
+            worker.awaitIdle()
+            assertEquals(listOf(ProjectionRule.Match, ProjectionRule.Match, ProjectionRule.NoticeFields, ProjectionRule.NoticeFields),
+                reports.map { it.rule })
+            assertEquals("", parsed.title)
+            assertEquals(" ", spaced.title)
+        }
+    }
+
     @Test fun promptReplaysTheOriginalStateEventAndInstantEvenAtTheCooldownBoundary() {
         val reports = mutableListOf<ProjectionDiagnostic>()
         ShadowProjectionWorker { reports.add(it) }.use { worker ->
