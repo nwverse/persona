@@ -150,7 +150,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"),
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"),
 		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).

@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -159,7 +161,7 @@ func TestHerdrResumeBringsBackAStoppedCodex(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	var mu sync.Mutex
-	var file codexStartFile
+	var file codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
 			return

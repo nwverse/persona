@@ -41,7 +41,7 @@ type runtimeEndpoint interface {
 	ensureAgyDesktopMCPForRuntime()
 	releaseClaimedCodex()
 	cursorDefaultPermissionMode() string
-	cursorBridgeHost() cursor.AssistantBridgeHost
+	cursorBridgeBindings() *cursor.AssistantBridgeBindings
 	runtimeAsk(context.Context, *runtimeowner.Conn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, runtimeToolCall) (any, error)

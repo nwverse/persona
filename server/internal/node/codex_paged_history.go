@@ -75,13 +75,5 @@ func codexPaginatedThreadOf(src codexdaemon.Source) (appdb.Thread, bool) {
 
 func invalidateCodexPaginated(home string) {
 	appdb.PagedRows.Invalidate(home)
-	rolloutCaches.Lock()
-	c, ok := rolloutCaches.byHome[home]
-	rolloutCaches.Unlock()
-	if ok {
-		c.lock("invalidateCodexPaginated")
-		c.at = time.Time{}
-		c.scanner.ExpireOlder()
-		c.unlock()
-	}
+	codexhistory.Expire(home, true)
 }

@@ -50,13 +50,15 @@ type thread struct {
 
 // NewestFirst sorts paths by modification time, newest first (the historical
 // nil-pass behavior used by lineage resolution).
-func NewestFirst(paths []string) []string {
+func NewestFirst(paths []string) []string { return newestBy(paths, os.Stat) }
+
+func newestBy(paths []string, stat func(string) (os.FileInfo, error)) []string {
 	if len(paths) < 2 {
 		return paths
 	}
 	mod := map[string]time.Time{}
 	for _, p := range paths {
-		if st, err := os.Stat(p); err == nil {
+		if st, err := stat(p); err == nil {
 			mod[p] = st.ModTime()
 		}
 	}

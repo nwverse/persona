@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/creack/pty"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
@@ -140,7 +142,7 @@ func TestCodexTerminalLive(t *testing.T) {
 		}
 		return rollout != ""
 	})
-	if v := codexRolloutVersion(rollout); !versionAtLeast(v, codexModelArgsMinVersion) {
+	if v := codexterminal.RolloutVersion(rollout); !versionAtLeast(v, codexterminal.ModelArgsMinVersion) {
 		t.Skipf("codex %q has no /model arguments", v)
 	}
 	tui.write(t, "\x1b")
@@ -150,26 +152,26 @@ func TestCodexTerminalLive(t *testing.T) {
 	})
 
 	for _, c := range []struct{ model, effort string }{{"", "high"}, {first, "xhigh"}, {second, "low"}} {
-		cmd, err := codexModelArgsCommand(c.model, c.effort)
+		cmd, err := codexterminal.ModelArgsCommand(c.model, c.effort)
 		if err != nil {
 			t.Fatal(err)
 		}
 		from := rolloutSize(rollout)
 		tui.typeLine(t, cmd)
 		tui.until(t, 15*time.Second, "the rollout to record "+cmd, func() bool {
-			return codexSettingsRecorded(rollout, from, codexTerminalSettings{model: c.model, effort: c.effort})
+			return codexterminal.SettingsRecorded(rollout, from, codexterminal.TerminalSettings{Model: c.model, Effort: c.effort})
 		})
 		t.Logf("LIVE %s: recorded", cmd)
 	}
 
-	cmd, _ := codexModelArgsCommand("no-such-model", "")
+	cmd, _ := codexterminal.ModelArgsCommand("no-such-model", "")
 	from, shown := rolloutSize(rollout), len(tui.text())
 	tui.typeLine(t, cmd)
 	tui.until(t, 15*time.Second, "Codex's refusal", func() bool {
 		out := tui.text()[shown:]
 		return strings.Contains(out, "'no-such-model' is unavailable") || strings.Contains(out, "include `no-such-model`")
 	})
-	if codexSettingsRecorded(rollout, from, codexTerminalSettings{model: "no-such-model"}) {
+	if codexterminal.SettingsRecorded(rollout, from, codexterminal.TerminalSettings{Model: "no-such-model"}) {
 		t.Error("a refused model was recorded")
 	}
 	t.Logf("LIVE %s: refused", cmd)
