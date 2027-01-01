@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -14,7 +16,7 @@ import (
 func TestTraexPaginatedMigrationReplacesCachedRollout(t *testing.T) {
 	n := remoteTestNode(t)
 	writeMetaRollout(t, n.traexHome(), threadMain, `{"id":"`+threadMain+`","cwd":"/work/app","source":"cli"}`, time.Now())
-	legacy := rolloutPath(n.traexHome(), threadMain)
+	legacy := codexhistory.RolloutPath(n.traexHome(), threadMain)
 	f, err := os.OpenFile(legacy, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)

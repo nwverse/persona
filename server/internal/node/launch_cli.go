@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -110,7 +112,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if catalog != "" && !sameFile(exe, checkedProgram) && !codexmodel.ReadsCatalog(codexVersionAt(context.Background(), exe)) {
 		catalog = ""
 	}
-	exe, argv, env, err := command.Native(ctx, name, nodeDir, args, exe, catalog, guardCodexWritableSymlinks)
+	exe, argv, env, err := command.Native(ctx, name, nodeDir, args, exe, catalog, codexterminal.GuardWritable)
 	if err != nil {
 		return err
 	}

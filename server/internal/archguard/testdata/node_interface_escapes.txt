@@ -13,6 +13,3 @@ computerport.CuaBridge.NoLock lock-method
 computerport.CuaHostBridge.Clipboard any-result
 computerport.CuaHostBridge.LockScreen lock-method
 computerport.CuaHostBridge.SetNoLock lock-method
-screenport.HelperInstaller.InstallHelper any-result
-screenport.Media.Dial any-result
-screenport.Media.Phone any-result

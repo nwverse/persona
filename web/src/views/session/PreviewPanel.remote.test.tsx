@@ -18,32 +18,55 @@ interface MockSocket {
 }
 
 const sockets = vi.hoisted(() => ({ list: [] as MockSocket[] }));
+const capability = vi.hoisted(() => ({ remoteBrowserCookies: true as boolean | undefined }));
+const placementState = vi.hoisted(() => ({
+  previewSignins: "hidden" as "hidden" | "pinned" | "more",
+  previewPort: "pinned" as "pinned" | "more" | "hidden",
+}));
 let phoneScope = false;
 
-// Default production placements: the optional link-routing picker entry is hidden, with no override in either scope.
+// Default production placements: the optional link-routing picker and preview sign-ins entries are hidden.
+// Only an explicit user override turns the preview sign-ins shortcut on.
 vi.mock("../../lib/ui-placements-client", async (original) => {
   const real = await original<typeof import("../../lib/ui-placements-client")>();
-  const placements = {
-    layout: {
-      owner: { kind: "hub_public", hub_scope: "hub-1", manager_id: "default" },
-      revision: "rev-1",
-      baseline: [{
-        scope: "global",
-        region_id: "core/link-routing",
-        entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
-      }],
-      overrides: [],
+  const baseline = [
+    {
+      scope: "global",
+      region_id: "core/link-routing",
+      entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
     },
-    recommendation: {
-      digest: "digest-1",
-      baseline: [{
-        scope: "global",
-        region_id: "core/link-routing",
-        entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
-      }],
+    {
+      scope: "global",
+      region_id: "core/files.preview-toolbar",
+      entries: [
+        { id: "core/files.preview-port", visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: "core/files.preview-signins", visibility: "hidden", binding: { hosts: ["web"] } },
+      ],
     },
+  ];
+  const makePlacements = () => {
+    const entries = [
+      ...(placementState.previewSignins === "hidden" ? [] : [{ id: "core/files.preview-signins", visibility: placementState.previewSignins, binding: { hosts: ["web"] } }]),
+      ...(placementState.previewPort === "pinned" ? [] : [{ id: "core/files.preview-port", visibility: placementState.previewPort, binding: { hosts: ["web"] } }]),
+    ];
+    return {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "hub-1", manager_id: "default" },
+        revision: "rev-1",
+        baseline,
+        overrides: entries.length === 0 ? [] : [{
+          scope: "web:regular",
+          region_id: "core/files.preview-toolbar",
+          entries,
+        }],
+      },
+      recommendation: {
+        digest: "digest-1",
+        baseline,
+      },
+    };
   };
-  return { ...real, usePublicUIPlacements: () => placements };
+  return { ...real, usePublicUIPlacements: () => makePlacements() };
 });
 
 vi.mock("../../lib/api", async (original) => {
@@ -66,7 +89,9 @@ vi.mock("../../lib/store", async (original) => {
   const state = {
     ...real.getState(),
     sessions: {},
-    machines: [{ id: "m1", name: "MacBook", online: true, preview_url: true }],
+    get machines() {
+      return [{ id: "m1", name: "MacBook", online: true, preview_url: true, remote_browser_cookies: capability.remoteBrowserCookies }];
+    },
   };
   return { ...real, useStore: <T,>(select: (s: typeof state) => T): T => select(state) };
 });
@@ -96,6 +121,10 @@ class RemoteSocket implements MockSocket {
 beforeEach(() => {
   sockets.list = [];
   phoneScope = false;
+  capability.remoteBrowserCookies = true;
+  placementState.previewSignins = "hidden";
+  placementState.previewPort = "pinned";
+  window.history.replaceState(null, "", "/");
   sessionStorage.clear();
   localStorage.clear();
   vi.stubGlobal("matchMedia", (query: string) => ({
@@ -324,6 +353,128 @@ describe("PreviewPanel remote URL mode", () => {
     expect(host.textContent).not.toContain(t("preview.open_failed"));
     const sentTypes = second.sent.map((raw) => (JSON.parse(raw) as { t?: string }).t);
     expect(sentTypes).toContain("features");
+  });
+
+  it("hides the browser sign-ins entry under default production placements", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "hidden";
+    act(() => root.render(<PreviewPanel key="signins-default-hidden" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-signins"]')).toBeNull();
+  });
+
+  it("hides the browser sign-ins entry in the header and overflow menu when the machine does not advertise remote browser cookies", async () => {
+    capability.remoteBrowserCookies = false;
+    placementState.previewSignins = "pinned";
+    act(() => root.render(<PreviewPanel key="signins-missing" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-signins"]')).toBeNull();
+    placementState.previewSignins = "more";
+    act(() => root.render(<PreviewPanel key="signins-missing-more" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-signins"]')).toBeNull();
+    expect(host.querySelector(`button[aria-label="${t("preview.more")}"]`)).toBeNull();
+  });
+
+  it("hides the browser sign-ins entry outside remote URL mode", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "pinned";
+    act(() => root.render(<PreviewPanel key="signins-port" mid="m1" sid="s1" cwd="" port={5173} path="/app" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+  });
+
+  it("opens the machine's browser sign-ins preselected to the strict remote profile when enabled by a user override", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "pinned";
+    let closed = 0;
+    act(() => root.render(<PreviewPanel key="signins-strict" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => { closed++; }} />));
+    await flush();
+    const entry = host.querySelector<HTMLButtonElement>('[data-testid="preview-browser-signins"]');
+    expect(entry).toBeTruthy();
+    expect(entry?.closest('[data-ui-placement="core/files.preview-signins"]')).not.toBeNull();
+    expect(entry?.getAttribute("aria-label")).toBe(t("machines-browserlogins.title"));
+    act(() => entry!.click());
+    await flush();
+    expect(closed).toBe(1);
+    expect(location.pathname).toBe("/machines/m1/management");
+    expect(location.hash).toBe("#browser-signins=remote_strict");
+  });
+
+  it("opens the machine's browser sign-ins preselected to the private-network profile when enabled by a user override", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "pinned";
+    act(() => root.render(<PreviewPanel key="signins-private" mid="m1" sid="s1" cwd="" url="http://127.0.0.1:8080/app" allowPrivateNetwork onClose={() => {}} />));
+    await flush();
+    const entry = host.querySelector<HTMLButtonElement>('[data-testid="preview-browser-signins"]');
+    expect(entry).toBeTruthy();
+    expect(entry?.closest('[data-ui-placement="core/files.preview-signins"]')).not.toBeNull();
+    act(() => entry!.click());
+    await flush();
+    expect(location.pathname).toBe("/machines/m1/management");
+    expect(location.hash).toBe("#browser-signins=remote_private_allowed");
+  });
+
+  it("renders the browser sign-ins entry in the overflow menu when placed in more and navigates from its row", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "more";
+    let closed = 0;
+    act(() => root.render(<PreviewPanel key="signins-more" mid="m1" sid="s1" cwd="" url="http://127.0.0.1:8080/app" allowPrivateNetwork onClose={() => { closed++; }} />));
+    await flush();
+    expect(host.querySelector('[data-testid="preview-browser-signins"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-signins"]')).not.toBeNull();
+    const trigger = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("preview.more")}"]`);
+    expect(trigger).not.toBeNull();
+    expect(host.textContent).not.toContain(t("machines-browserlogins.title"));
+    act(() => trigger!.click());
+    await flush();
+    const item = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((el) => el.textContent?.includes(t("machines-browserlogins.title")));
+    expect(item).toBeTruthy();
+    act(() => item!.click());
+    await flush();
+    expect(closed).toBe(1);
+    expect(location.pathname).toBe("/machines/m1/management");
+    expect(location.hash).toBe("#browser-signins=remote_private_allowed");
+  });
+
+  it("shows the overflow trigger when either previewPort or previewSignins is placed in more", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "hidden";
+    placementState.previewPort = "more";
+    act(() => root.render(<PreviewPanel key="more-port" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-port"]')).not.toBeNull();
+    expect(host.querySelector(`button[aria-label="${t("preview.servers")}"]`)).not.toBeNull();
+
+    placementState.previewPort = "hidden";
+    placementState.previewSignins = "more";
+    act(() => root.render(<PreviewPanel key="more-signins" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-port"]')).toBeNull();
+    expect(host.querySelector(`button[aria-label="${t("preview.more")}"]`)).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/files.preview-signins"]')).not.toBeNull();
+  });
+
+  it("shows one overflow trigger and only the sign-ins row when previewPort and previewSignins are both more in remote mode", async () => {
+    capability.remoteBrowserCookies = true;
+    placementState.previewSignins = "more";
+    placementState.previewPort = "more";
+    act(() => root.render(<PreviewPanel key="both-more" mid="m1" sid="s1" cwd="" url="https://example.com/a" onClose={() => {}} />));
+    await flush();
+    const triggers = [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => {
+      const label = b.getAttribute("aria-label");
+      return label === t("preview.servers") || label === t("preview.more");
+    });
+    expect(triggers).toHaveLength(1);
+    act(() => triggers[0]!.click());
+    await flush();
+    const rows = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(rows.map((r) => r.textContent?.trim())).toEqual([t("machines-browserlogins.title")]);
+    expect(document.body.textContent).not.toContain(t("preview.other_port"));
   });
 
   it("keeps the port/path preview mode alongside URL mode", async () => {

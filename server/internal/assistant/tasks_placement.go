@@ -271,7 +271,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		p.Candidates = prev.cloneCandidates()
 	}
 	p.TaskID = t.TodoID
-	ctx = context.WithValue(ctx, placementKey{}, p)
+	ctx = withPlacement(ctx, p)
 	defer func() { s.finishPlanPlacement(ctx, p, t, mid, sid, err) }()
 	t.startedAgent = ""
 	t.deferredStart, t.dispatchTarget = nil, nil

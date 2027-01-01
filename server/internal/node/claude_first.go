@@ -29,7 +29,7 @@ var firstAfterDialogWait, firstAfterDialogPoll = 30 * time.Minute, time.Second
 func (n *Node) BoxFreeAfterDialog(ctx context.Context, pane string) (ready, gone bool) {
 	a, err := n.paneIO().PaneAgent(ctx, pane)
 	if errors.Is(err, host.ErrNoAgent) || err == nil && a.Agent != "" && a.Agent != "claude" {
-		return false, claude.ReadyShellInFront(ctx, pane, readyPort{n})
+		return false, claude.ReadyShellInFront(ctx, pane, readyPanePort{n})
 	}
 	if err != nil || a.AgentStatus == proto.StatusBlocked || a.AgentStatus == proto.StatusWorking {
 		return false, false

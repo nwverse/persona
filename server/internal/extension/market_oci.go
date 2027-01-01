@@ -96,7 +96,21 @@ func (s *registrySession) credentialAllowed() bool {
 		return sameOrigin(s.base, m.Spec.URL)
 	case "github":
 		// This binding is derived from the registered market, never a catalog hint.
-		return s.base == "https://ghcr.io" && strings.HasPrefix(s.ref.repository, strings.ToLower(m.Spec.Owner+"/"+m.Spec.Repo)+"/")
+		// A rollback-safe legacy official row (nwverse/persona-extensions) also authorizes the canonical
+		// official monorepo OCI namespace when both share the same GitHub owner.
+		if s.base != "https://ghcr.io" {
+			return false
+		}
+		if strings.HasPrefix(s.ref.repository, strings.ToLower(m.Spec.Owner+"/"+m.Spec.Repo)+"/") {
+			return true
+		}
+		if Official.IsLegacy(m.Spec.String()) {
+			if canonical, err := ParseMarket(Official.Spec); err == nil && canonical.isGitHub() &&
+				strings.EqualFold(canonical.Owner, m.Spec.Owner) {
+				return strings.HasPrefix(s.ref.repository, strings.ToLower(canonical.Owner+"/"+canonical.Repo)+"/")
+			}
+		}
+		return false
 	}
 	return false // A git clone token is never a registry credential.
 }

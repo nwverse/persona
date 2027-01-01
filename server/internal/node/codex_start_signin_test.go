@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +37,7 @@ func TestCodexStartOnSignInScreenFailsAtOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			n, f := stalledCodexNode(t)
-			codexStartWait = time.Minute
+			codexterminal.StartWait = time.Minute
 			tallPane(f, 51) // drawn from the top of a tall pane, as Codex draws its first screens
 			f.setScreen("w1:p2", tc.screen)
 			began := time.Now()
@@ -53,7 +55,7 @@ func TestCodexStartOnSignInScreenFailsAtOnce(t *testing.T) {
 			if closed := f.trace("tab.close", "pane.close"); len(closed) == 0 {
 				t.Error("left the failed start's tab open")
 			}
-			if len(n.codexAbandoned) != 0 {
+			if n.failedStarts.Pending("") != 0 {
 				t.Error("a closed tab remains pending")
 			}
 		})
@@ -64,14 +66,14 @@ func TestCodexStartOnSignInScreenFailsAtOnce(t *testing.T) {
 // follow, and the next start must close the tab first, as after any failed cleanup.
 func TestCodexSignInCleanupFailureKeepsItsCode(t *testing.T) {
 	n, f := stalledCodexNode(t)
-	codexStartWait = time.Minute
+	codexterminal.StartWait = time.Minute
 	f.setScreen("w1:p2", codexSignIn)
 	f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 	_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "do the task"})
 	if code, _ := refusalOf(t, err); code != proto.CodeCodexNotLoggedIn || !strings.Contains(err.Error(), "terminal unavailable") {
 		t.Fatalf("refusal %q: %v", code, err)
 	}
-	if len(n.codexAbandoned) != 1 {
-		t.Fatalf("pending cleanups %d, want 1", len(n.codexAbandoned))
+	if n.failedStarts.Pending("") != 1 {
+		t.Fatalf("pending cleanups %d, want 1", n.failedStarts.Pending(""))
 	}
 }

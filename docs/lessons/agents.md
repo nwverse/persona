@@ -551,7 +551,7 @@ the new snapshot decides whether the record still belongs to the pane's Agent.
 
 - Codex 0.169 and later take `/model <model> --reasoning=<level>` for this session only. `/model <model>` alone does not keep the effort: Codex
   puts the new model on that model's default level. To keep the user's effort, type it with the model when the new model takes it
-  (`setCodexTerminalSettings` in `server/internal/node/codex_terminal_modes_shim.go`).
+  (`Modes.SetTerminalSettings` in `server/internal/node/agentexec/codex/codexstart/codexterminal/modes.go`).
 - Confirm the change from the rollout, not the screen: Codex writes `thread_settings_applied` with the thread's `model` and `reasoning_effort` as
   soon as it applies them, between turns and mid-turn. The screen's `Model changed to …` line can scroll away or be a line from earlier; read the
   screen only for Codex's refusal, and only lines that are new since the typing (a repeated refusal is printed again below the first).
@@ -1137,7 +1137,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   written spelling then gives one place two spellings over time: the node fixed Codex's `LegacyHome` before `~/.codex` existed, resolved `Homes` once it did, and under a linked
   ancestor every session of the default home got a `c0de-…` ID. `realPath` resolves the longest existing ancestor. A test builds the home through an explicit link so Linux CI catches it.
 - When typing a command into a herdr pane to start Codex, don't type expanded alias words: aliases may contain keys, exposing them on screen and in shell history. Write launcher words and the first message together to a 0600 file;
-  type only `personad codex-start <file>` in the pane (`codex_start.go`).
+  type only `personad codex-start <file>` in the pane (`node/agentexec/codex/codexstart/codexterminal/runner.go`).
 - **Claude sessions open in Claude desktop (or another terminal)** (2026-11-01, Mac without herdr): Claude desktop runs a real `claude` process and writes
   `~/.claude/projects` transcripts and `sessions/<pid>.json` (`entrypoint: "claude-desktop"`). Without a terminal host, Persona couldn't see it running, listed it from transcripts as
   "Not running", and phone sends attempted `claude --resume` in herdr. With herdr installed, this starts a second process writing the same session; without it, the error was
@@ -2437,7 +2437,7 @@ Cover unwatch before completion, a pending batch, and a later watcher in the SDK
 - To tell the two modes apart, look in Codex's log database (`<CODEX_HOME>/logs_2.sqlite`, table `logs`). The span
   for `account/read` says `rpc.transport="in-process"` (its own app-server) or `unix_socket` (the daemon). The TUI
   also shows a warning that it runs without the shared background server.
-- An effort the Codex already runs at is now left out (`node/codex_start_effort.go`). A different effort still needs
+- An effort the Codex already runs at is now left out (`node/agentexec/codex/codexstart/codexterminal/commands.go`). A different effort still needs
   `-c`, and that start still runs with the pane's environment.
 - Bare `codex` may instead be a shell function preserved by #4876. Its profile or `-c` can change the effective
   effort without appearing in the node's words. Keep the tier's flag when that function exists or its resolution

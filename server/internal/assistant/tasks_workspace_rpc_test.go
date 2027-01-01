@@ -402,7 +402,7 @@ func TestResolveTaskWorkspaceAndRepoDeduplication(t *testing.T) {
 			return directoryStats(statRequestPath(t, raw), statKind), nil
 		}
 		pl1 := newPlacement("box", "enforce")
-		if s.taskDirectoryExists(context.WithValue(ctx, placementKey{}, pl1), "box", "/code/missing") {
+		if s.taskDirectoryExists(withPlacement(ctx, pl1), "box", "/code/missing") {
 			t.Fatal("missing directory reported as existing")
 		}
 		if len(pl1.Candidates) != 1 || len(pl1.Candidates[0].Hits) != 1 || pl1.Candidates[0].Hits[0].Key != "directory_missing" {
@@ -410,7 +410,7 @@ func TestResolveTaskWorkspaceAndRepoDeduplication(t *testing.T) {
 		}
 		statErr = errors.New("node offline")
 		pl2 := newPlacement("box", "enforce")
-		if s.taskDirectoryExists(context.WithValue(ctx, placementKey{}, pl2), "box", "/code/missing") {
+		if s.taskDirectoryExists(withPlacement(ctx, pl2), "box", "/code/missing") {
 			t.Fatal("failed fs.stat reported as existing")
 		}
 		if len(pl2.Candidates) != 1 || len(pl2.Candidates[0].Hits) != 1 || pl2.Candidates[0].Hits[0].Key != "directory_unknown" {
@@ -418,7 +418,7 @@ func TestResolveTaskWorkspaceAndRepoDeduplication(t *testing.T) {
 		}
 		statErr, statKind = nil, "dir"
 		pl3 := newPlacement("box", "enforce")
-		pctx3 := context.WithValue(ctx, placementKey{}, pl3)
+		pctx3 := withPlacement(ctx, pl3)
 		if !s.taskDirectoryExists(pctx3, "box", "/code/missing") {
 			t.Fatal("recovered directory was still rejected")
 		}
@@ -515,7 +515,7 @@ func TestResolveTaskWorkspaceAndRepoDeduplication(t *testing.T) {
 		}
 
 		pl := newPlacement("box", "enforce")
-		pctx := context.WithValue(ctx, placementKey{}, pl)
+		pctx := withPlacement(ctx, pl)
 		resolveOnce := func() {
 			t.Helper()
 			if !s.taskDirectoryExists(pctx, "box", "/code/app") {

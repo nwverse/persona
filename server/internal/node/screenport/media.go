@@ -59,13 +59,61 @@ type Host interface {
 	Session(pair string) Session
 }
 
+// DialResult is the wire reply of screen.dial: {"link":1} when the video joined a screen session, or {} otherwise.
+type DialResult struct {
+	link int
+}
+
+// NewDialResult constructs a DialResult for linked ({"link":1}) or unlinked ({}).
+func NewDialResult(linked bool) *DialResult {
+	if linked {
+		return &DialResult{link: 1}
+	}
+	return &DialResult{}
+}
+
+// Link reports the wire link field (1 when the video joined a screen session, 0 otherwise).
+func (r DialResult) Link() int { return r.link }
+
+// MarshalJSON encodes r with the exact screen.dial wire shape ({"link":1} or {}).
+func (r DialResult) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Link int `json:"link,omitempty"`
+	}{Link: r.link})
+}
+
+// HelperInstallResult is the wire reply of screen.helper_install: the installed helper's version and SHA-256.
+type HelperInstallResult struct {
+	version string
+	sha256  string
+}
+
+// NewHelperInstallResult constructs a HelperInstallResult for the installed helper's version and SHA-256.
+func NewHelperInstallResult(version, sha256 string) *HelperInstallResult {
+	return &HelperInstallResult{version: version, sha256: sha256}
+}
+
+// Version reports the installed helper version.
+func (r HelperInstallResult) Version() string { return r.version }
+
+// SHA256 reports the installed helper binary SHA-256.
+func (r HelperInstallResult) SHA256() string { return r.sha256 }
+
+// MarshalJSON encodes r with the exact screen.helper_install wire shape ({"version":...,"sha256":...}).
+func (r HelperInstallResult) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Version string `json:"version"`
+		SHA256  string `json:"sha256"`
+	}{Version: r.version, SHA256: r.sha256})
+}
+
 // Media is the screen-share module's per-node service behind screen.dial, screen.phone, the 5900 login observer and
 // the permission ask.
 type Media interface {
 	// Dial answers screen.dial: start the live-screen video helper for a signed-in pair.
-	Dial(ctx context.Context, params json.RawMessage) (any, error)
+	Dial(ctx context.Context, params json.RawMessage) (*DialResult, error)
 	// Phone answers screen.phone: the virtual display and its window requests.
-	Phone(ctx context.Context, params json.RawMessage) (any, error)
+	Phone(ctx context.Context, params json.RawMessage) (json.RawMessage, error)
 	// Observe wraps a 5900 relay connection to follow its RFB login for pair.
 	Observe(pair string, c net.Conn) net.Conn
 	// SignedIn reports whether the pair's observed RFB stream is open and Screen Sharing accepted its login.
@@ -82,7 +130,7 @@ type Media interface {
 // computer (screen.helper_install). Kept separate from Media so a build or test double that only serves the
 // live screen does not have to provide it.
 type HelperInstaller interface {
-	InstallHelper(ctx context.Context, params json.RawMessage) (any, error)
+	InstallHelper(ctx context.Context, params json.RawMessage) (*HelperInstallResult, error)
 }
 
 // Status is the machine-wide screen status the computer/browser statuses read, without a Node receiver.
