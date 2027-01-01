@@ -67,6 +67,11 @@ class SidebarNavigationRepository(
     private val restored = scope.async {
         val cached = snapshots.restore<CachedSidebarNavigation>(SNAPSHOT_KEY) ?: return@async
         pendingUpload = cached.pendingUpload
+        if (ProjectionAdapters.enabled) {
+            ProjectionAdapters.restoredSidebarKeys(cached.sidebarEnabled)
+            ProjectionAdapters.restoredSidebarKeys(cached.sidebarOmitted)
+            ProjectionAdapters.restoredSidebarKeys(cached.locallyHidden)
+        }
         mutableState.update {
             it.copy(
                 prefs = if (editSeq.get() == 0L) cached.prefs else it.prefs,
@@ -220,6 +225,7 @@ class SidebarNavigationRepository(
     override suspend fun setOmitted(page: String, omitted: Boolean): Boolean = lock.withLock {
         restored.await()
         val key = canonicalSidebarPageKey(page)
+        if (ProjectionAdapters.enabled) ProjectionAdapters.sidebarAlias(page, key)
         if (api == null || !canOmitSidebarPage(key) || !state.value.canEditVisibility ||
             connection?.currentHello?.value?.hello?.canEditSidebarVisibility() != true) return@withLock false
         val result = try {
@@ -249,6 +255,7 @@ class SidebarNavigationRepository(
     override suspend fun setEnabled(page: String, enabled: Boolean): Boolean = lock.withLock {
         restored.await()
         val key = canonicalSidebarPageKey(page)
+        if (ProjectionAdapters.enabled) ProjectionAdapters.sidebarAlias(page, key)
         if (!canOmitSidebarPage(key)) return@withLock false
         val remoteApi = api
         val currentState = state.value

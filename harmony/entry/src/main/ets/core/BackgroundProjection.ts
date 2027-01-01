@@ -34,20 +34,22 @@ export class BackgroundProjection {
   }
 
   // When the client and native counting rules differ, admit only an exact rendering of the cold result.
-  read(input: string, expected?: string): string {
+  // A reader can depend on more than the native request (e.g. local MIME overrides). Keep that
+  // complete key here, not in the single string passed to the native worker.
+  read(input: string, expected?: string, key: string = input): string {
     const worker = this.worker;
-    if (!worker || !input || input.length > 65536) return '';
-    const hit = this.cached(input);
+    if (!worker || !input || input.length > 65536 || !key || key.length > 65536) return '';
+    const hit = this.cached(key);
     if (hit) return hit;
     // Do not queue lists behind a slow worker. A newer read can retry when this call finishes.
     if (!this.busy) {
       this.busy = true;
-      void this.run(worker, input, this.generation, expected);
+      void this.run(worker, input, key, this.generation, expected);
     }
     return '';
   }
 
-  private async run(worker: ProjectionWorker, input: string, generation: number, expected?: string): Promise<void> {
+  private async run(worker: ProjectionWorker, input: string, key: string, generation: number, expected?: string): Promise<void> {
     try {
       const output = await worker(input);
       if (generation !== this.generation || typeof output !== 'string' || !output || output.length > 65536 ||
@@ -56,7 +58,7 @@ export class BackgroundProjection {
         const oldest = this.answers.keys().next();
         if (!oldest.done) this.answers.delete(oldest.value);
       }
-      this.answers.set(input, output);
+      this.answers.set(key, output);
     } catch (_) {
       // A refused task or absent symbol is not an empty projection. Leave the previous entry intact.
       return;
