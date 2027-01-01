@@ -5,8 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,6 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -495,7 +496,7 @@ func TestAgyHoldResumeEnsuresAgyHooks(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	f.reply("pane.report_agent", map[string]any{})
 	file := n.agyHooksFile()
-	n.holdResume(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), "w1:p2", "agy-w1-p2", claudeLaunch{Agent: agyAgent, Launcher: agyAgent})
+	n.holdResume(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), "w1:p2", "agy-w1-p2", termherdr.Launch{Agent: agyAgent, Launcher: agyAgent})
 	if st, _ := agyHooksState(file, mustWanted(t, n)); st != "installed" {
 		t.Fatalf("agy-hooks state after holdResume = %q, want installed", st)
 	}

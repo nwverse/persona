@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 // agentTerminalGraceEnv accepts a Go duration. "off" and "0" keep finished terminals.
@@ -32,7 +34,7 @@ func (k *keptTabs) Kept(pane string) bool {
 // reclaimer assembles the connection's terminal state and the existing
 // session reservations. Only automatic operations need a retention policy.
 func (n *Node) reclaimer() reclaim.Flow {
-	view := reclaim.NewLocal(&n.mu, &n.terminals, &n.panes, n.state, &n.terms, switchSessions{n}, &n.keptStarts, &n.settings, panePrefix)
+	view := reclaim.NewLocal(&n.mu, &n.terminals, &n.panes, n.state, &n.terms, switchSessions{n}, &n.keptStarts, &n.settings, scan.PanePrefix)
 	return reclaim.New(view, n.hosts, n.execution(), n.switching(), n.paneGrants(), n, n, switchConnection{n}, n.peer, n.dir, n.boot.node)
 }
 
@@ -43,7 +45,7 @@ func (n *Node) TerminalConversation(pids []int) (int, string) {
 		if pid <= 0 || !processAlive(pid, "") {
 			continue
 		}
-		if s := readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)); s != "" {
+		if s := nodeclient.ReadClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)); s != "" {
 			return pid, s
 		}
 	}

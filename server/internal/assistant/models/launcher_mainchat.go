@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -453,7 +454,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		if switching, segment := c.conversationMoving(machine, sid); switching {
 			return "", nil
 		} else if segment != "" { // it switched while the message waited
-			return "", c.host.LogicalRefusal(ctx, "segment_clear_epoch_changed")
+			return "", conversationhistory.LogicalRefusal(ctx, "segment_clear_epoch_changed")
 		}
 	}
 	if r.Fit == MainChatFits {

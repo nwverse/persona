@@ -91,7 +91,7 @@ func (c *Component) deliveredBaseFor(l StoredLauncher, machine string) delivered
 		return deliveredBase{}
 	}
 	for m, base := range l.MachineBaseURLs {
-		if base != "" && (m == machine || c.host.SameMachine(m, machine)) {
+		if base != "" && (m == machine || c.samePhysicalMachine(m, machine)) {
 			return deliveredBase{URL: launchBase(l, base), Override: true}
 		}
 	}
@@ -156,7 +156,7 @@ func (c *Component) hubMachine(ctx context.Context) string {
 			}
 		}
 		// Older inventories omit the kind. Only then use the configured ID as a fallback.
-		if d.Kind == "" && hub != "" && (d.ID == hub || c.host.SameMachine(d.ID, hub)) {
+		if d.Kind == "" && hub != "" && (d.ID == hub || c.samePhysicalMachine(d.ID, hub)) {
 			legacy = d.ID
 		}
 	}

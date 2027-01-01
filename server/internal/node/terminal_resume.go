@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -419,7 +420,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 			if _, ok := launch.(*termherdr.CoreHost); ok {
 				taken = n.tabLabels(ctx, launch, created.SpaceID) // CreateSpace can reuse an app space by its folder.
 			}
-			_ = renameSlot(ctx, launch, created.SlotID, tabLabel(tabName, taken))
+			_ = renameSlot(ctx, launch, created.SlotID, scan.TabLabel(tabName, taken))
 		}
 		// Orca opens the tab in the worktree that holds cwd: one Orca just made for this Agent (worktree.add) has a first
 		// shell that is Persona's, gone now as after a start into the workspace by id (#17050).
@@ -427,7 +428,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 			n.reclaimer().CloseWorktreeShells(ctx, launch, created.SpaceID, created.Pane.String())
 		}
 	} else {
-		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, tabLabel(tabName, n.tabLabels(ctx, launch, ws)))
+		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, scan.TabLabel(tabName, n.tabLabels(ctx, launch, ws)))
 		var missing *herdr.Error
 		if h, ok := launch.(*herdrHost); ok && ctx.Value(reopenWorktreeWorkspaceKey{}) == true &&
 			errors.As(err, &missing) && missing.Code == "workspace_not_found" {
@@ -441,9 +442,9 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 		}
 	}
 	if err != nil {
-		return nil, hostFailure(ctx, "terminal_open_failed", err)
+		return nil, scan.HostFailure(ctx, "terminal_open_failed", err)
 	}
-	n.forgetPane(created.Pane.String()) // a new tab: whatever ran in a pane of its id before, nothing runs in it yet
+	n.bindings().Forget(created.Pane.String()) // a new tab: whatever ran in a pane of its id before, nothing runs in it yet
 	ts.opened(created.SpaceID)
 	n.reclaimer().MarkTab(ctx, launch, created.Pane, id)
 	markTaskTerminal(ctx, launch, created.Pane)

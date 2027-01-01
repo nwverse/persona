@@ -65,6 +65,8 @@ export interface HubUpdateStatus {
     /** The hub pauses its own writers instead of running hub.json hooks. */
     builtin_quiesce?: boolean;
   };
+  /** This update has already made its snapshot and is waiting for idle again. */
+  waiting_after_backup?: boolean;
   backup?: { id: string; retained: number; pruned: string[] | null };
   version: string;
   build: number;

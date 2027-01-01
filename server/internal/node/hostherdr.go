@@ -1,13 +1,17 @@
 package node
 
 import (
+	"context"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Node shim for the CLASSIC Herdr cluster, driven by node/agentexec/termhost/herdr/classic.
@@ -118,4 +122,38 @@ func (n *Node) herdrPaneIn(pane, session string) string {
 		own = h.OwnSession()
 	}
 	return herdr.PaneOf(pane, session, own)
+}
+
+// herdr host wiring for the extracted execution-domain cores in
+// node/agentexec/termhost/herdr. The Herdr package must not import internal/node, so
+// the node supplies its PATH/shell/quoting resolvers through package hooks and
+// the small launcher Deps port. This file is the single adapter seam.
+
+func init() {
+	termherdr.Find = herdrBinary
+	// Extra PATH tool directories (hub extra_path + version-manager shims).
+	termherdr.ToolDirsFn = func(home string) []string { return workspace.NodePath.ToolDirs(home) }
+	// Quote a program for the clean login shell (osproc.ShellQuote).
+	termherdr.ShellQuoteFn = shellQuote
+	// Windows PowerShell 7 verification before writing a restore script.
+	termherdr.PowerShellStartShell = interactiveShell
+}
+
+// herdrBinaryDeps adapts the node's login-shell/path resolution to the binary
+// resolver port. It needs no Node state: the helpers are package functions.
+type herdrBinaryDeps struct{}
+
+func (herdrBinaryDeps) LoginShellCommand(ctx context.Context, script string) osproc.OneShot {
+	return oneShot(loginShell(ctx, script))
+}
+
+func (herdrBinaryDeps) LocalCommandPath(command string) string {
+	return localCommandPath(command)
+}
+
+var _ termherdr.BinaryDeps = herdrBinaryDeps{}
+
+// herdrBinary resolves the herdr command: PATH hit, else the login shell's.
+func herdrBinary(ctx context.Context, bin string) string {
+	return termherdr.Binary(ctx, bin, herdrBinaryDeps{})
 }
