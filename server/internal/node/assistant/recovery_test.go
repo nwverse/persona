@@ -463,13 +463,13 @@ type sessionRecord struct {
 	answers func() // while the configured model is asked
 }
 
-func (r *sessionRecord) session() W122ModelSession {
+func (r *sessionRecord) session() ModelSession {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return W122NewModelSession(true, true, false, "claude", false, r.mark)
+	return NewModelSession(true, true, false, "claude", false, r.mark)
 }
 
-func (r *sessionRecord) ModelSession(string) W122ModelSession {
+func (r *sessionRecord) ModelSession(string) ModelSession {
 	st := r.session()
 	r.mu.Lock()
 	reads := r.reads
@@ -481,8 +481,8 @@ func (r *sessionRecord) ModelSession(string) W122ModelSession {
 	return st
 }
 
-func (r *sessionRecord) ModelSessions() map[string]W122ModelSession {
-	return map[string]W122ModelSession{"conv": r.session()}
+func (r *sessionRecord) ModelSessions() map[string]ModelSession {
+	return map[string]ModelSession{"conv": r.session()}
 }
 
 func (r *sessionRecord) KeepMark(_ string, mark *proto.ModelRecovery) {

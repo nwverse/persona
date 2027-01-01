@@ -174,7 +174,7 @@ Core code that only calls a port in `larkhost` is not listed. It works the same 
 | Step | State domain | Files | Responsibility and handoff |
 | --- | --- | --- | --- |
 | A-L02 | Command classification | node/larkgate/*.go, node/larkgateport/*.go | Parse and classify commands and word their cards. The module supplies the rules through the port. |
-| CORE | Core policy and contracts | node/larkgate*.go, node/larkcli_runtime.go, nodeclient/larkcli.go | Ask for approval, keep credentials out of the assistant's process and run the approved command. The general command gate keeps working with the module absent. |
+| CORE | Core policy and contracts | node/larkgate/approval/*.go, node/larkcli_runtime.go, nodeclient/larkcli.go | Ask for approval, keep credentials out of the assistant's process and run the approved command. The general command gate keeps working with the module absent. |
 
 ### Database and contracts
 
@@ -272,7 +272,7 @@ The server resolves the classifier through the local replacement in `server/go.m
 1.25 workspace in `server/extensions/lark/go.work` so it can be tested independently. The server workspace guard
 allows only the server and SDK as workspace members.
 
-The **node** in `server/internal/node/larkgate.go` derives session identity, mode, Inbox origin and space, remote
+The **node** in `server/internal/node/larkgate/approval/review.go` derives session identity, mode, Inbox origin and space, remote
 and guest restrictions. Only the host calls `AccessFor` in `server/internal/node/larkgateport/access.go` to decide
 `LocalNonInbox`, `InboxReadOnly`, `Bypass`, `FullAccess`, `Mixed` and `BypassConfirmation`.
 Keep generic shell and HTTP parsing, owner verification, approval, grant issuance and enforcement there.
@@ -321,7 +321,7 @@ the node's confirmation path for suspected outbound writes.
 | A-L04 | extensions/lark/larkauth/app.go | Client.TenantToken, Client.BotInfo, Client.Endpoint | Ask for the app's own token, bot identity and event address with its secret. |
 | A-L04 | extensions/lark/larktest/larktest.go | Start, Program.Refresh | Used by tests only. |
 | A-L04 | extensions/lark/tokens.go | tokenSource.UserToken, tokenSource.Refused | Hand the sync an account's access token, and drop one the platform refused. |
-| A-L04 | extensions/lark/larkauth/error.go | FormatErrorDetail, PreserveReauthError | Format redacted OAuth diagnostics preserving numeric platform error codes without raw provider text, and keep prior reauth diagnostics on context cancellation. |
+| A-L04 | extensions/lark/larkauth/error.go | FormatErrorDetail, PreserveReauthError, PermanentTenantTokenCode, RetryableTenantTokenFailure | Format redacted OAuth diagnostics preserving numeric platform error codes without raw provider text, keep prior reauth diagnostics on context cancellation, and classify permanent vs retryable tenant-token failures. |
 | A-L04 | extensions/lark/larkauth/persist.go | RefreshToken, PersistToken, SealTokenPair | Detach in-flight rotated refresh-token exchange and persistence from parent cancellation with bounded timeouts and retries, and seal rotated token pairs. |
 | A-L04 | extensions/lark/larkauth/cli.go | CLIBrand, DecodeCLI | Select the profile cloud and interpret CLI login and refresh expiry. |
 | A-L04 | larkauth/larkauth.go | NewUserAuth, UserAuth.AuthorizeURL, Challenge | Build an authorization request with a proof challenge. |
@@ -464,10 +464,10 @@ the node's confirmation path for suspected outbound writes.
 | A-L06 | extensions/lark/botcodec/internal/wire/types.go | PayloadType.Valid | Identify known payload types without discarding future values. |
 | A-L06 | extensions/lark/botcodec/frame.go | Frame.Header, Frame.HeaderInt, Frame.Marshal, UnmarshalFrame | Preserve the frame bytes and header order, including unknown payload types. |
 | A-L06 | extensions/lark/botcodec/botcard.go | CardEntityContent | Encode a card entity reference as interactive message content. |
-| A-L06 | extensions/lark/botcodec/cardkit.go | CardCreate, CardUpdate, CardStream, CardSettings, CardKitShouldDisableGlobally, CardKitTransientCode, CardKitSequenceCode, CardUpdateUneditableCode, NextCardKitSeq | Format card writes with escaped element paths, stable sequence keys, monotonic sequence generation, and CardKit error classification. |
+| A-L06 | extensions/lark/botcodec/cardkit.go | CardCreate, CardUpdate, CardStream, CardSettings, CardKitShouldDisableGlobally, CardKitTransientCode, CardKitSequenceCode, CardKitCallWithSeqRetry, CardUpdateUneditableCode, NextCardKitSeq | Format card writes with escaped element paths, stable sequence keys, monotonic sequence generation, single-shot sequence conflict retries, and CardKit error classification. |
 | A-L06 | extensions/lark/botcodec/image.go | ImageUpload | Format the filename and multipart body with the detected extension. |
 | A-L06 | extensions/lark/botcodec/quota_pause.go | QuotaPausedError.Code, QuotaPausedError.ResumeAt, QuotaPausedError.Error, NewQuotaPause, QuotaPause.Allow, QuotaPause.RecordSuccess, QuotaPause.RecordRefusal, QuotaPause.Remaining, NewWritePacer, WritePacer.WithWait, WritePacer.Wait, IsWriteMethod | Pause outbound calls on monthly quota exhaustion with exponential backoff and pace write calls with a token bucket. |
-| A-L06 | extensions/lark/botcodec/retry_wait.go | RetryWait, RetryAfterDelay, RetryAfterDelayAt, WSEndpointAuthRejected, ClampWSReconnectPolicy, WSReconnectDelay, SafeTopLevelKeys, FlexInt64.UnmarshalJSON, FlexInt64.Int64, FlexString.UnmarshalJSON, FlexString.String, FlexID.UnmarshalJSON, FlexID.String | Compute retry waits and WebSocket reconnect delays from rate-limit, auth-rejection and ClientConfig signals, sanitize diagnostic keys, and decode flexible wire fields. |
+| A-L06 | extensions/lark/botcodec/retry_wait.go | RetryWait, RetryAfterDelay, RetryAfterDelayAt, SanitizeEmojiType, InvalidEmojiTypeMessage, TruncateUTF8Bytes, WSEndpointAuthRejected, ClampWSReconnectPolicy, WSReconnectDelay, SafeTopLevelKeys, FlexInt64.UnmarshalJSON, FlexInt64.Int64, FlexString.UnmarshalJSON, FlexString.String, FlexID.UnmarshalJSON, FlexID.String | Compute retry waits and WebSocket reconnect delays from rate-limit, auth-rejection and ClientConfig signals, sanitize reaction emoji types and UTF-8 byte diagnostics, sanitize diagnostic keys, and decode flexible wire fields. |
 | B-L06 | feishubot/image.go | Client.UploadImage | Upload once through the current bot. |
 | B-L12b | feishubot/cardkit.go | Client.CardCreate, Client.CardUpdate, Client.CardStream, Client.CardSettings | Use one increasing sequence and stable UUID per entity write. |
 | B-L12b | feishubot/cot.go | Client.CotCreate, Client.CotAppend, Client.CotComplete | Append and complete the same native agent message. |

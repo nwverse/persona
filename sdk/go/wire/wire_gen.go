@@ -10316,10 +10316,12 @@ type KBUpdateParams struct {
 	// Confirmed facts automatic writes cannot replace; an empty string clears them.
 	Pinned *string `json:"pinned,omitempty"`
 	// Whether an importance / relevance given here is kept from automatic tagging (default true).
-	Lock           *bool    `json:"lock,omitempty"`
-	RemovePeople   []string `json:"remove_people,omitempty"`
-	RemoveChats    []string `json:"remove_chats,omitempty"`
-	RemoveAliases  []string `json:"remove_aliases,omitempty"`
+	Lock          *bool    `json:"lock,omitempty"`
+	RemovePeople  []string `json:"remove_people,omitempty"`
+	RemoveChats   []string `json:"remove_chats,omitempty"`
+	RemoveAliases []string `json:"remove_aliases,omitempty"`
+	// A project's code directories to take off, as in dirs.
+	RemoveDirs     []string `json:"remove_dirs,omitempty"`
 	RemoveProjects []string `json:"remove_projects,omitempty"`
 	Name           string   `json:"name,omitempty"`
 	// A project's: short or long.

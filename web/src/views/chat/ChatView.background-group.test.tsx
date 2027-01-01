@@ -739,10 +739,11 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(expandedBody).not.toBeNull();
     expect(expandedBody!.querySelectorAll("[data-background-fold-item]")).toHaveLength(3);
     expect(expandedBody!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(2);
-    expect(host.textContent).toContain("[Persona PR Event");
-    expect(host.textContent).toContain("rework round 1/10");
-    expect(host.textContent!.indexOf("[Persona PR Event")).toBeLessThan(host.textContent!.indexOf("rework round 1/10"));
-    expect(host.textContent!.indexOf("rework round 1/10")).toBeLessThan(host.textContent!.indexOf("Patrol check 1 ok"));
+    const routedItems = [...expandedBody!.querySelectorAll('[data-activity-feed="routed"]')];
+    expect(routedItems[0]!.textContent).toContain("PR event");
+    expect(routedItems[1]!.textContent).toContain("Acceptance failed · Rework 1/10");
+    expect(host.textContent!.indexOf("PR event")).toBeLessThan(host.textContent!.indexOf("Acceptance failed · Rework 1/10"));
+    expect(host.textContent!.indexOf("Acceptance failed · Rework 1/10")).toBeLessThan(host.textContent!.indexOf("Patrol check 1 ok"));
   });
 
   it("keeps user-authored routed, answer relay, interrupted, still_running, and failed/fallback inbox forwards outside while folding automated supervision routed receipts", async () => {

@@ -87,10 +87,16 @@ vi.mock("../assistant/Tasks", () => ({
 }));
 
 // the wait for an ultracode change to go through (#3428): the test says when
-const ultra = vi.hoisted(() => ({ release: undefined as ((through: boolean) => void) | undefined }));
+const ultra = vi.hoisted(() => ({
+  release: undefined as ((through: boolean) => void) | undefined,
+  reject: undefined as ((err: unknown) => void) | undefined,
+}));
 vi.mock("../../lib/ultracode-reads", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/ultracode-reads")>(),
-  ultracodeQueueDone: () => new Promise<boolean>((resolve) => (ultra.release = resolve)),
+  ultracodeQueueDone: () => new Promise<boolean>((resolve, reject) => {
+    ultra.release = resolve;
+    ultra.reject = reject;
+  }),
 }));
 
 // The kept message's status line, Retry and Delete are a chunk of their own (#10357): held back until a test lets it in,
@@ -127,7 +133,7 @@ const { sendToSession } = await import("../../lib/outbox-ask");
 const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
 const { chooseManager } = await import("../../lib/manager-choice");
-const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
+const { configureMessageFeedback, markMessageQueued, observeMessageItems, receiveMessageSend, resetMessageFeedback, settleMessageWithdrawn } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
 const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
 // ChatView's own React.lazy notice must be ready before the missing-chat assertions, not only lazyPage's registry.
@@ -1378,6 +1384,177 @@ describe("a message the node held back for an ultracode change (#3428)", () => {
     expect(localStorage.getItem("draft:hub/c1")).toBeNull();
     expect(host.querySelector('[data-user-bubble][data-send-state="failed"]')?.textContent).toContain("再看看测试");
     expect(host.querySelector("[data-outbox] [role=alert]")?.textContent).toContain("ultracode 等这一轮结束后生效");
+  });
+
+  it.each([
+    ["safeguards_refusal", { turn_error_code: "safeguards_refusal" }],
+    ["account_hold", { turn_error_code: "account_hold" }],
+    ["turn_error_after_work", { turn_error_after_work: true }],
+    ["updates_paused", { updates_paused: true }],
+  ])("stops the delayed ultracode callback without a new client ID when the session stops (%s) (#52403)", async (_label, stopPatch) => {
+    const previous = captured.session;
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", ultracode_pending: true } as Session;
+    try {
+      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await flush();
+      reply = () => json(HELD, 409);
+      await act(async () => void (await captured.onSend!({ text: "Wait for mode switch", images: [] })));
+      await flush();
+      const originalId = bodies[0].client_msg_id;
+
+      captured.session = { ...captured.session!, status: "idle", state: "idle", ultracode_pending: false, ...stopPatch };
+      reply = () => json({});
+      await act(async () => ultra.release!(true));
+      await flush();
+
+      expect(bodies).toHaveLength(1);
+      expect(getState().outbox["hub/c1"]).toMatchObject([{
+        id: originalId,
+        text: "Wait for mode switch",
+        state: "failed",
+        code: "ultracode_pending",
+        autoRetryBlocked: true,
+      }]);
+    } finally {
+      captured.session = previous;
+    }
+  });
+
+  it("stops the delayed ultracode callback after a manager switch and switch-back while waiting (#52403)", async () => {
+    const previous = captured.session;
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", ultracode_pending: true } as Session;
+    try {
+      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await flush();
+      reply = () => json(HELD, 409);
+      await act(async () => void (await captured.onSend!({ text: "Wait across manager switch", images: [] })));
+      await flush();
+      const originalId = bodies[0].client_msg_id;
+
+      act(() => {
+        chooseManager("other-manager");
+        chooseManager(null);
+      });
+      captured.session = { ...captured.session!, status: "idle", state: "idle", ultracode: true, ultracode_pending: false };
+      reply = () => json({});
+      await act(async () => ultra.release!(true));
+      await flush();
+
+      expect(bodies).toHaveLength(1);
+      expect(getState().outbox["hub/c1"]).toMatchObject([{
+        id: originalId,
+        text: "Wait across manager switch",
+        state: "failed",
+        autoRetryBlocked: true,
+      }]);
+    } finally {
+      act(() => chooseManager(null));
+      captured.session = previous;
+    }
+  });
+
+  it.each([
+    ["retryable: false", { ...HELD, retryable: false }, false],
+    ["nested refusal", { ...HELD, error: { message: "held", stop_reason: "refusal" } }, false],
+    ["nested account hold", { ...HELD, details: [{ reason: "account_hold" }] }, false],
+    ["nested session stop", { ...HELD, session: { turn_error_code: "safeguards_refusal" } }, false],
+    ["uncertain delivery verdict", { ...HELD, delivered: "unknown" }, true],
+  ])("does not schedule delayed ultracode resubmission on mixed 409 carrying %s (#52403)", async (_label, body, inDoubt) => {
+    const previous = captured.session;
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", ultracode_pending: true } as Session;
+    try {
+      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await flush();
+      reply = () => json(body, 409);
+      await act(async () => void (await captured.onSend!({ text: "Mixed 409 input", images: [] })));
+      await flush();
+
+      expect(ultra.release).toBeUndefined();
+      expect(bodies).toHaveLength(1);
+      const originalId = bodies[0].client_msg_id;
+      expect(getState().outbox["hub/c1"]).toMatchObject([{
+        id: originalId,
+        text: "Mixed 409 input",
+        state: "failed",
+        inDoubt,
+        newId: !inDoubt,
+      }]);
+    } finally {
+      captured.session = previous;
+    }
+  });
+
+  it("stops the delayed ultracode callback on tied echo, withdrawal, queued acceptance, or hub receipt while keeping ordinary completed switches working (#52403)", async () => {
+    const previous = captured.session;
+    try {
+      for (const kind of ["tied_echo", "withdrawal", "queued", "receipt"] as const) {
+        bodies.length = 0;
+        ultra.release = undefined;
+        setOutbox("hub/c1", []);
+        captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", ultracode_pending: true } as Session;
+        act(() => root.render(<ChatView mid="hub" sid="c1" />));
+        await flush();
+        reply = () => json(HELD, 409);
+        await act(async () => void (await captured.onSend!({ text: `Pending ${kind}`, images: [] })));
+        await flush();
+        const originalId = bodies[0].client_msg_id;
+        captured.session = { ...captured.session!, status: "idle", state: "idle", ultracode: true, ultracode_pending: false };
+
+        if (kind === "tied_echo") {
+          act(() => observeMessageItems("hub", "c1", [{ id: "u-echo", seq: 1, role: "user", kind: "text", client_msg_id: originalId, text: `Pending ${kind}` }]));
+        } else if (kind === "withdrawal") {
+          act(() => settleMessageWithdrawn("hub", "c1", [originalId]));
+        } else if (kind === "queued") {
+          act(() => markMessageQueued("hub", "c1", originalId));
+        } else {
+          act(() => receiveMessageSend({ machine_id: "hub", session_id: "c1", client_msg_id: originalId, state: "processing", at: "2026-11-12T10:00:00.000000001Z" }));
+        }
+        reply = () => json({});
+        await act(async () => ultra.release!(true));
+        await flush();
+        expect(bodies).toHaveLength(1);
+        if (kind === "receipt") {
+          expect(getState().outbox["hub/c1"]).toMatchObject([{ id: originalId, state: "failed", inDoubt: true, newId: false, autoRetryBlocked: true }]);
+        }
+      }
+
+      // Control: ordinary completed mode switch (including work.phase="done" for the previous turn) still resends cleanly.
+      bodies.length = 0;
+      ultra.release = undefined;
+      setOutbox("hub/c1", []);
+      captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", ultracode_pending: true } as Session;
+      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await flush();
+      reply = () => json(HELD, 409);
+      await act(async () => void (await captured.onSend!({ text: "Normal mode switch", images: [] })));
+      await flush();
+      captured.session = { ...captured.session!, status: "idle", state: "idle", ultracode: true, ultracode_pending: false, work: { phase: "done" } };
+      reply = () => json({});
+      await act(async () => ultra.release!(true));
+      await flush();
+      expect(bodies.map((b) => b.text)).toEqual(["Normal mode switch", "Normal mode switch"]);
+      expect(bodies[1].client_msg_id).not.toBe(bodies[0].client_msg_id);
+
+      // If the wait or delayed-write guard chunk rejects, the held bubble clears and fails cleanly with no second POST.
+      bodies.length = 0;
+      ultra.release = undefined;
+      ultra.reject = undefined;
+      setOutbox("hub/c1", []);
+      captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", ultracode_pending: true } as Session;
+      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await flush();
+      reply = () => json(HELD, 409);
+      await act(async () => void (await captured.onSend!({ text: "Chunk fails while held", images: [] })));
+      await flush();
+      const heldId = bodies[0].client_msg_id;
+      await act(async () => ultra.reject!(new Error("chunk unavailable")));
+      await flush();
+      expect(bodies).toHaveLength(1);
+      expect(getState().outbox["hub/c1"]).toMatchObject([{ id: heldId, text: "Chunk fails while held", state: "failed", code: "ultracode_pending" }]);
+      expect(host.querySelector('[data-user-bubble][data-send-state="sending"]')).toBeNull();
+    } finally {
+      captured.session = previous;
+    }
   });
 });
 

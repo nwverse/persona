@@ -32,14 +32,15 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -68,7 +69,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
-	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
@@ -320,33 +320,32 @@ type Node struct {
 	// session id -> last manager-attested categories (categories_env.go)
 
 	searchBook          transcriptindex.SearchBook[*searchSlot] // one sessions.search scan per node at a time
-	gateClosedSince     time.Time                               // when sessionListingPending was armed on this connection
-	gateDropLogAt       time.Time                               // last rate-limited closed-gate drop log
-	gateDropCount       int                                     // suppressed publishes since last closed-gate log
-	gateLoggedDrop      bool                                    // whether a closed-gate drop was logged on this connection
-	sent                listpush.SentList                       // the last sessions.changed as written, not written twice (resident/listpush)
-	inventory           listpush.Inventory                      // published key, probe inventory and revisions (resident/listpush)
-	orcaHeads           orcaWorkerHeads                         // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
-	panePIDs            map[string]panePID                      // pane -> its claude pid (machines without herdr's claude integration)
-	processSessions     map[string]string                       // pane -> session its claude process last named (panes_bind.go)
-	codexPanePIDs       map[string]codexPanePID                 // pane -> its running codex pid (codex_terminal_modes.go)
-	codexPanes          codexhome.PaneTracker                   // codex pane appearances, restarts, and guessed rows
-	paneSeen            map[string]time.Time                    // claude pane without a host session id -> first seen (zero: there when node started)
-	settings            modelpool.Settings                      // the one mode/effort/model/confirmation ledger (modes.go)
-	ultracodeBook       ultracode.Book                          // Claude Code's ultracode switch in each session (agentexec/claude/ultracode)
-	heldSends           claude.HeldSends                        // messages outside Claudes held, by session
-	terms               termhost.Streams                        // the terminals streaming to the hub, and the local sockets reading along (terminal.go)
-	fulls               fullclient.Views                        // the web's full herdr views, and their focus sync (terminal.go)
+	listingDrops        hooks.ListingDrops
+	sent                listpush.SentList       // the last sessions.changed as written, not written twice (resident/listpush)
+	inventory           listpush.Inventory      // published key, probe inventory and revisions (resident/listpush)
+	orcaHeads           orcaWorkerHeads         // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
+	panePIDs            map[string]panePID      // pane -> its claude pid (machines without herdr's claude integration)
+	processSessions     map[string]string       // pane -> session its claude process last named (panes_bind.go)
+	codexPanePIDs       map[string]codexPanePID // pane -> its running codex pid (codex_terminal_modes.go)
+	codexPanes          codexhome.PaneTracker   // codex pane appearances, restarts, and guessed rows
+	paneSeen            map[string]time.Time    // claude pane without a host session id -> first seen (zero: there when node started)
+	settings            modelpool.Settings      // the one mode/effort/model/confirmation ledger (modes.go)
+	ultracodeBook       ultracode.Book          // Claude Code's ultracode switch in each session (agentexec/claude/ultracode)
+	heldSends           claude.HeldSends        // messages outside Claudes held, by session
+	terms               termhost.Streams        // the terminals streaming to the hub, and the local sockets reading along (terminal.go)
+	fulls               fullclient.Views        // the web's full herdr views, and their focus sync (terminal.go)
 	listPolicy          sessionlist.Book
 	localTranscripts    transcriptindex.LocalCache
 	transcriptMetaCache transcriptindex.MetaCache[quickMeta, *bgScan]
 	watchBook           transcriptindex.WatchBook[*watch]
 	deltaOrder          transcriptindex.DeltaOrder
-	boxDrafts           inputbox.DraftMemory       // pane -> the draft the box probe last found there (boxprobe.go)
-	checkpoints         checkpointrewind.Tracker   // per-turn working-tree snapshots (checkpoint.go)
-	blockedAt           map[string]time.Time       // session id -> when host status first became blocked without clearing
-	dialogs             paneDialogs                // pane -> the dialog its last screen read showed (dialogstatus.go)
-	pluginAsks          pluginAsks                 // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
+	boxDrafts           inputbox.DraftMemory     // pane -> the draft the box probe last found there (boxprobe.go)
+	checkpoints         checkpointrewind.Tracker // per-turn working-tree snapshots (checkpoint.go)
+	blockedAt           map[string]time.Time     // session id -> when host status first became blocked without clearing
+	dialogs             paneDialogs              // pane -> the dialog its last screen read showed (dialogstatus.go)
+	pluginKeeper        claude.PluginAskKeeper
+	pluginConfigDir     func(int) (string, bool)
+	pluginAsks          ccplugin.PaneAsks          // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
 	allowed             allowWatches               // session -> its pane, followed after an allow (allowwatch.go)
 	firstWait           sync.WaitGroup             // first messages being checked (sessionexec/terminal/first.go)
 	engLists            sync.WaitGroup             // new engines' session lists being built in the background (useEngine)
@@ -394,8 +393,12 @@ type Node struct {
 	cx              codexCards              // Codex questions and approvals listed to the hub (codexask.go)
 	forked          map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
 
-	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
-	ccPlugins ccPluginRegistry
+	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it.
+	ccPlugins           peer.PluginRegistry
+	pluginDelivery      ccplugin.Delivery
+	pluginApprovals     *resident.PermLedger
+	pluginServeOverride func(claudeProc) bool
+	pluginInstalled     func(string) bool
 	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out
 	// (stop_provenance.go).
 	uncertainResumes sessionexec.RecentStarts
@@ -519,19 +522,8 @@ type Node struct {
 
 	// fileUse: when each parsed transcript in files was last asked for (a counter), to drop the least recently used.
 
-	// Execution authority is published as one snapshot. Transport changes only invalidate it.
-	policy               execpolicy.PolicyStore
-	actionBatches        actionbatchgate.Book
-	larkCfgTransport     uint64
-	larkCfgTransportLive bool
-	larkCfgTransportSeen bool
-	gateAlways           larkgate.Always // what "Always allow in this session" covers
-	// gateProxies has the proxy that adds the gates' credentials when no process-long share owns one (gateOwner, #1317).
-	gateProxies larkgate.Gates
-	// sharedGates is the resident process's gate proxy from residentShare, shared by every connection generation;
-	// nil for a standalone/test Node, which uses gateProxies.
-	sharedGates *larkgate.Gates
-	larkKnown   larkgate.CLI // what this connection learned about lark-cli (larkCLI)
+	// The policy, transport, proxy and remembered command approvals live together.
+	commands larkgate.Connection
 
 	preparations toolgate.Preparations
 
@@ -864,9 +856,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
 	n.quotaWindows().AwaitConfig()
-	n.mu.Lock()
-	n.gateClosedSince, n.gateDropLogAt, n.gateDropCount, n.gateLoggedDrop = time.Now(), time.Time{}, 0, false
-	n.mu.Unlock()
+	n.listingDrops.Begin(time.Now())
 	n.peer = rpc.New("n", w)
 	n.joinReviews()
 	n.books().Switches().Join(switchConnection{n})
@@ -940,7 +930,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.reload.peer(n.peer, nil)
 	// Existing runners can call their gate before the first new session starts.
 	// Bind once here so an old callback cannot switch a resident proxy back.
-	defer n.gates().Serve(gateHost{n})()
+	gateLink := n.commandLink()
+	defer gateLink.Proxy().Serve(gateLink)()
 	n.filesService().WatchStart(ctx, func(c any) { _ = n.peer.Notify(methodFsChanged, c) })
 	defer n.filesService().WatchClose()
 	if local != nil {
@@ -1294,13 +1285,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
-			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
+			return nodeassistant.SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeowner.SessionID), ctx, method, params, n.checkLiveAssistantDir)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
 	}
 	if method == "assistant.send" || method == "session.send" || method == proto.MethodSessionSendUnseen || method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceSessionSendOnce {
-		if err := nodeassistant.W122SegmentSendRefusal(ctx, n.state, params); err != nil {
+		if err := nodeassistant.SegmentSendRefusal(ctx, n.state, params); err != nil {
 			return nil, err
 		}
 	}
@@ -1535,7 +1526,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		ctx = termflow.WithRelay(ctx, p.A2AWakeOnSend, a2aOpt)
-		if err := nodeassistant.W122SegmentSendRefusal(ctx, n.state, params); err != nil {
+		if err := nodeassistant.SegmentSendRefusal(ctx, n.state, params); err != nil {
 			return nil, err
 		}
 		ctx = promptLanguageContext(ctx, params)
@@ -2402,8 +2393,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ctx, waits := claude.WithComputerWait(ctx) // claudebg.go: an outside Claude took it behind a dialog
 		ctx, compacted := withCompactNote(ctx)     // compact_before_send.go: compacted first, or held for it (#11137)
 		var owner *ownerDelivery
-		if opts.OwnerInput && ownerInputExact(params) {
-			ctx, owner = withOwnerDelivery(ctx) // ccplugin.go: which way the owner's message went in
+		if opts.OwnerInput && peer.OwnerInputExact(params) {
+			ctx, owner = withOwnerDelivery(ctx) // which way the owner's message went in
 		}
 		if p.ContentTaint.Active() {
 			n.applySessionContentTaint(p.SessionID, p.ContentTaint, false)
@@ -2485,7 +2476,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		})
 		telemetry.NodeSendOf(ctx).End(err) // message.node unless input_written ended it: a refusal, a send already had
 		if err != nil {
-			return ok(withOwnerRoute(err, owner)) // ccplugin.go: an unconfirmed relay still says why it was relayed
+			return ok(withOwnerRoute(err, owner)) // an unconfirmed relay still says why it was relayed
 		}
 		res := map[string]any{"ok": true}
 		if termflow.ReportQueued(runtimeextras.NewQueueReports(n.peer), p.SessionID, opts, receipt) {
@@ -2622,7 +2613,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return ok(n.codexAnswerAtDelivery(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle, a.AllowNative))
 	case "assistant.permissions.reset":
-		restart, exited, err := n.processes.ResetPermissions(ctx, p.SessionID, p.SessionID != "" && n.isAssistantSession(p.SessionID), &n.mu, &n.gateAlways, n.runtimeAssistant)
+		restart, exited, err := n.processes.ResetPermissions(ctx, p.SessionID, p.SessionID != "" && n.isAssistantSession(p.SessionID), &n.mu, n.commands.Routes(), n.runtimeAssistant)
 		if exited {
 			n.clearTasks(p.SessionID)
 		}
@@ -2899,7 +2890,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		fold := func(page []proto.Item) []proto.Item {
 			page = annotate(page, false, p.BeforeSeq == 0)
 			activeIDs := func() []string {
-				return resident.BackgroundPendingToolUseIDs(n.ccPlugins.permLedger(), n.activeAskTable(), p.SessionID)
+				return resident.BackgroundPendingToolUseIDs(n.approvalLedger(), n.activeAskTable(), p.SessionID)
 			}
 			return transcript.FoldNodePage(f, page, params, p.FoldWork, p.BeforeSeq, activeIDs)
 		}
@@ -3072,6 +3063,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			CLIs map[string]string `json:"clis"`
 			// PluginSkills are the hub's plugins' skills (nil from a hub without plugins: those kept stay).
 			PluginSkills []assistantskills.PluginSkill `json:"plugin_skills"`
+			nodeproto.WorkspaceInstructions
 			// DenyDirs are the directories (relative to HOME, as Dir) of the tracks the assistant's other
 			// conversations' Read and Edit are denied, each with its track's slug (nodeproto.DenyDirs, healthdeny.go);
 			// nil from a manager that does not send them: the list kept stays.
@@ -3114,15 +3106,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if err := nodeassistant.SyncExtensionGuideFiles(dir, idx.Guides); err != nil {
 					n.logger.Printf("assistant: extension guides fallback to inline: %v", err)
 				} else {
-					if idx.ClaudeMD != "" {
-						a.ClaudeMD = idx.ClaudeMD
-					}
-					if idx.WorkGuideMD != "" {
-						a.WorkGuideMD = idx.WorkGuideMD
-					}
-					if idx.ViewsGuideMD != "" {
-						a.ViewsGuideMD = idx.ViewsGuideMD
-					}
+					a.ClaudeMD = cmp.Or(idx.ClaudeMD, a.ClaudeMD)
+					a.WorkGuideMD = cmp.Or(idx.WorkGuideMD, a.WorkGuideMD)
+					a.ViewsGuideMD = cmp.Or(idx.ViewsGuideMD, a.ViewsGuideMD)
 					if idx.NonClaude.Full != "" {
 						a.NonClaude = idx.NonClaude
 						nonClaudeMD = a.NonClaude.Full
@@ -3143,10 +3129,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if a.PluginSkills != nil {
 			var err error
 			if need, err = assistantskills.ApplyPlugins(assistantskills.PluginDir(), a.PluginSkills); err != nil {
+				a.WorkspaceRules = nil
 				n.logger.Printf("assistant: plugin skills: %v", err)
 			}
 		}
 		if err := n.preparations.Sync(dir, n.dir, n.home, n.bin, n.logger); err != nil {
+			a.WorkspaceRules = nil
 			n.logger.Printf("assistant: skills: %v", err)
 		} else {
 			workReady := a.WorkGuideMD != "" && assistantskills.WorkGuideReady(dir)
@@ -3162,13 +3150,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
-		if section, _ := assistantskills.PinnedSection(a.PinnedSkills, n.preparations.Selection(dir)); section != "" {
-			for _, instructions := range []*string{&a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD} {
-				if *instructions != "" {
-					*instructions += section
-				}
-			}
-		}
+		shared := assistantskills.AppendWorkspaceSections(dir, a.WorkspaceInstructions, a.PluginSkills,
+			a.PinnedSkills, n.preparations.Selection(dir), &a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD)
+		n.preparations.SetWorkspace(dir, a.WorkspaceBaseline, shared)
 		if a.Space != nil {
 			spaceMD, err := nodeassistant.PrepareSpaceDir(dir, *a.Space)
 			if err != nil {
@@ -3529,8 +3513,8 @@ func (n *Node) sessionContentTaint(id string) *proto.ContentTaint {
 	return n.state.ContentTaint(n.canonicalAssistantSession(id))
 }
 func (n *Node) hasSessionContentTaint(id string) bool { return n.sessionContentTaint(id).Active() }
-func (n *Node) taintEnforcesSession(id string) bool {
-	return n.hasSessionContentTaint(id) && n.policy.TaintPivot().Mode() == proto.TaintExecPolicyEnforce
+func (n *Node) TaintConfirms(id string) bool {
+	return n.hasSessionContentTaint(id) && n.commands.Policy().TaintPivot().Mode() == proto.TaintExecPolicyEnforce
 }
 func (n *Node) applySessionContentTaint(id string, ct *proto.ContentTaint, clear bool) {
 	if n == nil || n.state == nil {
@@ -3544,18 +3528,10 @@ func (n *Node) applySessionContentTaint(id string, ct *proto.ContentTaint, clear
 		panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.SetContentTaint(id, ct, false) })
 	} else if clear { // ends only what is under the id it names
 		n.state.SetContentTaint(sid, ct, true)
-		if ev, ok := n.policy.TaintPivot().ClearSession(sid); ok && n.peer != nil {
+		if ev, ok := n.commands.Policy().TaintPivot().ClearSession(sid); ok && n.peer != nil {
 			_ = n.peer.Notify(proto.EventTaintPivot, ev)
 		}
 	}
-}
-func (n *Node) taintPivotOutcome(ctx context.Context, sid, cwd, command, permMode string, ix proto.Interaction) (larkCheckOutcome, bool, error) {
-	var notify func(proto.TaintPivotEvent)
-	if n.peer != nil {
-		notify = func(ev proto.TaintPivotEvent) { _ = n.peer.Notify(proto.EventTaintPivot, ev) }
-	}
-	dec, reason, card, pending, note, handled, err := actionbatchgate.EvaluateTaintPivot(ctx, n.policy.TaintPivot(), n.sessionContentTaint(sid), n.canonicalAssistantSession(sid), cwd, command, permMode, n.state != nil && n.isAssistantSession(sid), n.peer != nil, ix, func() string { return "ix_" + randHex(6) }, notify, n.ask)
-	return larkCheckOutcome{decision: dec, reason: reason, card: card, pending: pending, userNote: note}, handled, err
 }
 
 func (n *Node) lookupStopLossSession(sid string) (wf, dir, launcher, model string) {
@@ -3574,7 +3550,7 @@ func (n *Node) stopLossTarget(sid, launcher, model string) stoploss.Target {
 	return stoploss.NewTarget().WithSession(sid).WithWorkflow(wf).WithDirection(dir).WithLauncher(cmp.Or(launcher, stL)).WithModel(cmp.Or(model, stM))
 }
 func (n *Node) stopLossProtected(id string) bool {
-	return n.activeAskTable().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) || n.ccPlugins.hasActivePermission(id)
+	return n.activeAskTable().Active(id) || n.hasPendingInteraction(id) || n.WaitsForInput(id) || n.approvalLedger().HasActive(id)
 }
 func (n *Node) interruptStopLossMatches() []string {
 	active, pinned := nodeassistant.StopLossGroups(n.processes.ProvisionalIdentities())
@@ -3892,8 +3868,9 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 	if c.HerdrAutoinstall != nil {
 		n.hinstall.SetAuto(*c.HerdrAutoinstall)
 	}
-	if c.ClaudeGlobalHooks != nil {
-		n.applyGlobalHooks(*c.ClaudeGlobalHooks)
+	if c.ClaudeGlobalHooks != nil && n.sessionScope == nil {
+		def := n.claudeDirsOwner().DefaultDir()
+		ccplugin.ApplyGlobalHooks(*c.ClaudeGlobalHooks, claudePluginDirs(n.home, n.dir, def), def, n.bin, n.logf)
 	}
 	if c.UsageWindows != nil && !*c.UsageWindows { // stop collection before changing provider opt-outs
 		n.quotaWindows().SetEnabled(false)
@@ -3996,4 +3973,37 @@ func (n *Node) bindCodex() {
 	r.Execution(appServerWire{}, n.codexApp, (*codexRound)(nil), n)
 	r.Connect(n.peer, n.state, n.execution())
 	r.ObserveExternalHomes(func(homes []string) { n.runtimes.NoteCodexHomes(homes...) })
+}
+
+const originInbox = "inbox"
+
+// assistantOrigin is the manager-recorded origin for a model call. Session state covers Claude from before process
+// start and every resumed conversation; the process record covers Codex while its proc-* key is becoming a thread id.
+func (n *Node) assistantOrigin(id string) string {
+	origin, _ := n.assistantOriginCwd(id)
+	return origin
+}
+
+// assistantOriginCwd also returns the trusted directory the assistant process started in. A hook's current cwd may
+// have changed since then and must not inherit directory-local assumptions made for the original assistant directory.
+func (n *Node) assistantOriginCwd(id string) (string, string) {
+	if n.state != nil {
+		if st, ok := n.state.Get(id); ok && st.Origin() != "" {
+			return st.Origin(), st.Cwd()
+		}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if idn, ok := n.processes.Local(id); ok {
+		return idn.Origin, idn.Cwd
+	}
+	// The session and provisional lookups above miss a Codex process whose own
+	// id or connection key names this conversation under another entry.
+	for _, provisional := range n.processes.ProvisionalIdentities() {
+		idn := provisional.Identity()
+		if string(idn.ID) == id || idn.Key == id {
+			return idn.Origin, idn.Cwd
+		}
+	}
+	return "", ""
 }

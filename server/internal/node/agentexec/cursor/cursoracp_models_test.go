@@ -1,6 +1,7 @@
 package cursor
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -412,5 +413,137 @@ func TestCursorACPTwoSessionsUseSeparateSubprocesses(t *testing.T) {
 		row2 := h.findRow(res2.Session.SessionID)
 		return row1 != nil && row1.Model == "gemini-4-neon-low" && row1.Effort == "low" &&
 			row2 != nil && row2.Model == "gpt-5.5-extra-high" && row2.Effort == "xhigh"
+	})
+}
+
+func TestDefaultCursorACPCommandStripsOneMillionSuffix(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "cursor-agent")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PERSONA_CURSOR_BIN", bin)
+
+	cases := []struct {
+		model    string
+		wantArgs []string
+	}{
+		{"gemini-4-neon-high[1m]", []string{bin, "--model", "gemini-4-neon-high", "acp"}},
+		{"gemini-4-neon-high[1M]", []string{bin, "--model", "gemini-4-neon-high", "acp"}},
+		{"gemini-4-neon[1m]", []string{bin, "--model", "gemini-4-neon", "acp"}},
+		{"[1m]", []string{bin, "acp"}},
+		{"gemini-4-neon-high", []string{bin, "--model", "gemini-4-neon-high", "acp"}},
+		{"", []string{bin, "acp"}},
+	}
+	for _, tc := range cases {
+		cmd, err := defaultCursorACPCommand(context.Background(), tc.model)
+		if err != nil {
+			t.Fatalf("defaultCursorACPCommand(%q): %v", tc.model, err)
+		}
+		if !slices.Equal(cmd.Args, tc.wantArgs) {
+			t.Fatalf("defaultCursorACPCommand(%q) args = %v, want %v", tc.model, cmd.Args, tc.wantArgs)
+		}
+	}
+}
+
+func TestCursorACPStartAndRespawnPreserveOneMillionContext(t *testing.T) {
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	uuid := "42345678-1234-4321-8123-1234567890ab"
+	srv := newFakeACPServer(t, cursorHome, "parameterized", uuid)
+
+	h := startACPBridgeHarness(t, home, nil, nil)
+	workDir := t.TempDir()
+
+	// 1. Cold start with a [1m] model must strip [1m] from CLI --model, set ACP context=1m,
+	// and immediately report ContextWindow=1000000.
+	raw, err := h.call("session.start", map[string]any{
+		"cwd":             workDir,
+		"model":           "gemini-4-neon-high[1m]",
+		"permission_mode": proto.ModeDefault,
+		"prompt":          "hello 1m cold start",
+	})
+	if err != nil {
+		t.Fatalf("session.start [1m]: %v", err)
+	}
+	var startRes struct {
+		Session proto.Session `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &startRes); err != nil {
+		t.Fatalf("unmarshal start [1m]: %v", err)
+	}
+	sid := startRes.Session.SessionID
+	if startRes.Session.Model != "gemini-4-neon-high[1m]" || startRes.Session.Effort != "high" {
+		t.Fatalf("start [1m] session = (%q, %q), want (gemini-4-neon-high[1m], high)", startRes.Session.Model, startRes.Session.Effort)
+	}
+	if startRes.Session.ContextWindow != 1_000_000 {
+		t.Fatalf("start [1m] ContextWindow = %d, want 1000000", startRes.Session.ContextWindow)
+	}
+	srv.waitEvent(t, "session/prompt", 1)
+
+	spawns := srv.findEvents("spawn")
+	if len(spawns) != 1 || spawns[0]["model_flag"] != "gemini-4-neon-high" {
+		t.Fatalf("cold start spawn model_flag = %v, want gemini-4-neon-high (without [1m])", spawns)
+	}
+	persisted := readTestACPStateFile(t, cursorHome, uuid)
+	if persisted.Model != "gemini-4-neon-high[1m]" || persisted.Effort != "high" {
+		t.Fatalf("persisted state = (%q, %q), want (gemini-4-neon-high[1m], high)", persisted.Model, persisted.Effort)
+	}
+
+	// 2. Close and respawn via session.send: CLI --model must still strip [1m], while
+	// ensureLoaded re-applies context=1m and preserves Model and ContextWindow=1000000.
+	if _, err := h.call("session.close", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("session.close: %v", err)
+	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row == nil || row.Status == proto.StatusOffline
+	})
+
+	if _, err := h.call("session.send", map[string]any{"session_id": sid, "text": "turn 2 after respawn"}); err != nil {
+		t.Fatalf("session.send after close: %v", err)
+	}
+	srv.waitEvent(t, "session/prompt", 2)
+
+	spawns = srv.findEvents("spawn")
+	if len(spawns) < 2 || spawns[1]["model_flag"] != "gemini-4-neon-high" {
+		t.Fatalf("respawn model_flag = %v, want gemini-4-neon-high (without [1m])", spawns)
+	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row != nil && row.Model == "gemini-4-neon-high[1m]" && row.Effort == "high" && row.ContextWindow == 1_000_000
+	})
+
+	// 3. Switch context down to 300k and back up to 1m: ContextWindow updates both ways,
+	// even if a stale PreCompact recordedWindow was present before switching.
+	if _, err := h.call("session.modes", map[string]any{
+		"session_id": sid,
+		"model":      "gemini-4-neon-high",
+	}); err != nil {
+		t.Fatalf("session.modes 300k: %v", err)
+	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row != nil && row.Model == "gemini-4-neon-high" && row.ContextWindow == 300_000
+	})
+
+	s, err := h.bridge.getOrDiscoverSession(sid)
+	if err != nil {
+		t.Fatalf("getOrDiscoverSession: %v", err)
+	}
+	s.mu.Lock()
+	s.recordedWindow = 300_000
+	s.mu.Unlock()
+
+	if _, err := h.call("session.modes", map[string]any{
+		"session_id": sid,
+		"model":      "gemini-4-neon-high[1m]",
+	}); err != nil {
+		t.Fatalf("session.modes back to 1m: %v", err)
+	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row != nil && row.Model == "gemini-4-neon-high[1m]" && row.ContextWindow == 1_000_000
 	})
 }

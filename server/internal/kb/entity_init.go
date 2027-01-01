@@ -70,7 +70,7 @@ func validateProjectCreate(u UserUpdate) error {
 		return errors.New("kb_update: project create=true cannot be combined with log, summary, refresh, or timeline operations")
 	}
 	if u.Chats != nil || u.People != nil || u.Projects != nil ||
-		u.RemoveChats != nil || u.RemovePeople != nil || u.RemoveProjects != nil || u.RemoveAliases != nil ||
+		u.RemoveChats != nil || u.RemovePeople != nil || u.RemoveProjects != nil || u.RemoveAliases != nil || u.RemoveDirs != nil ||
 		u.AllowChats != nil || u.AllowPeople != nil || u.AllowProjects != nil || u.LockLists != nil {
 		return errors.New("kb_update: project create=true cannot be combined with cross-entity links or removals")
 	}

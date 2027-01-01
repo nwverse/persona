@@ -16,9 +16,9 @@ import (
 
 // The OS-agnostic preview WebRTC video track. The track owns the Pion H.264 TrackLocalStaticSample, a bounded
 // drop-oldest frame queue and the fallback signalling; platform files select and start the encoder behind
-// rtcVideoEncoder (Linux probes VAAPI, NVENC and libx264 in rtc_linux.go; another platform such as macOS can plug a
-// VideoToolbox implementation into the same seam). When the encoder fails or exits unexpectedly the track reports
-// the failure once so the peer degrades one-way to the CDP stream.
+// rtcVideoEncoder (Linux probes VAAPI, NVENC and libx264 in rtc_linux.go; macOS probes VideoToolbox and libx264 in
+// rtc_darwin.go; other platforms keep the CDP fallback). When the encoder fails or exits unexpectedly the track
+// reports the failure once so the peer degrades one-way to the CDP stream.
 
 const (
 	rtcVideoMaxWidth       = 1280
@@ -93,10 +93,11 @@ func (c rtcVideoConfig) normalized() rtcVideoConfig {
 // Preview video encoder kinds selected by the platform probe. CDP keeps the existing stream fallback when no
 // hardware or software encoder passes the host probe.
 const (
-	rtcVideoEncoderVAAPI   = "vaapi"
-	rtcVideoEncoderNVENC   = "nvenc"
-	rtcVideoEncoderLibX264 = "libx264"
-	rtcVideoEncoderCDP     = "cdp"
+	rtcVideoEncoderVAAPI        = "vaapi"
+	rtcVideoEncoderNVENC        = "nvenc"
+	rtcVideoEncoderVideoToolbox = "videotoolbox"
+	rtcVideoEncoderLibX264      = "libx264"
+	rtcVideoEncoderCDP          = "cdp"
 )
 
 // rtcVideoEncoderStart starts one encoder for the selected host encoder.
@@ -118,7 +119,7 @@ type rtcVideoSample struct {
 }
 
 // rtcVideoEncoder is one running H.264 encoder for the preview video track. Platform implementations supply it:
-// Linux wraps FFmpeg, and a future macOS VideoToolbox bridge plugs into the same interface.
+// Linux and macOS wrap FFmpeg (with the macOS probe preferring hardware VideoToolbox over software libx264).
 type rtcVideoEncoder interface {
 	// WriteFrame writes one JPEG frame to the encoder input, blocking under encoder backpressure. It returns an
 	// error once the encoder has stopped or rejected the frame.

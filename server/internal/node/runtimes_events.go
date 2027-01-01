@@ -18,10 +18,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -330,13 +332,14 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 		if ix.Kind == proto.IxQuestion {
 			return proto.Resolution{Dismiss: true}, nil
 		}
-		if res, handled := runtimeextras.InboxPermissionDecision(ix, sessionCwd, execCwd, inboxMemoryWriteRefusal, n.resolveInboxBaseDir, n.inboxRuntimePermissionMemoryDenied, func(rawCwd, sessionCwd string) bool {
-			return n.inboxSecretPathDeniedWithMode(rawCwd, sessionCwd, false)
+		policy := n.inboxPolicyEngine()
+		if res, handled := runtimeextras.InboxPermissionDecision(ix, sessionCwd, execCwd, hooks.InboxMemoryWriteRefusal, policy.ResolveBaseDir, policy.RuntimePermissionMemoryDenied, func(rawCwd, sessionCwd string) bool {
+			return policy.SecretPathDeniedFor(inboxpolicy.OwnSteps{}, rawCwd, sessionCwd, false)
 		}, func(bases []string) bool {
 			// Its own spilled tool outputs are the one thing an Antigravity conversation reads in the policy folder (#24923).
-			ownSteps := inboxOwnStepsFor(h.ID(), ix.SessionID, ix.ToolName)
+			ownSteps := inboxpolicy.BuildOwnSteps(h.ID() == agyRuntimeID, ix.ToolName, func() (string, bool) { return agyConversationID(ix.SessionID) })
 			for _, base := range bases {
-				if n.inboxRuntimePermissionSecretDeniedFor(ownSteps, ix.ToolName, ix.ToolInput, base) {
+				if policy.RuntimePermissionSecretDeniedFor(ownSteps, ix.ToolName, ix.ToolInput, base) {
 					return true
 				}
 			}
@@ -360,7 +363,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 	// file tools, inspected non-inbox Bash, or tool:<name>); non-assistant cards that already carry a native always_label keep their
 	// native rule without widening. Other keep_always runtimes (e.g. DSH) keep always_label-gated runtime:<rt>:tool:<tool> keys.
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
-		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.gateOwner().Existing().SpaceSession(assistantSid)
+		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.commands.Proxies().Existing().SpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
 	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(timeoutSeconds, nodeclient.HookTimeout, ix.TerminalOnly))
 	// Task boundary constraints deny before the read-only allowlist can early-allow a tool the task forbids.
@@ -383,10 +386,10 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 	}
 	if kind := writeboundary.ToolKind(ix.ToolName); h.AssistantEnvironment() && isAsstSession && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(kind == "file" || (kind == "shell" && !strings.EqualFold(ix.ToolName, "Bash"))) {
-		decision := n.fileBoundaryDecision(ctx, assistantSid, execCwd, ix.ToolName, ix.ToolInput, nil)
+		decision := n.FileBoundaryDecision(ctx, assistantSid, execCwd, ix.ToolName, ix.ToolInput, nil)
 		if decision.Action() == writeboundary.Confirm && ix.Kind == proto.IxPlan {
 			ix.AlwaysKeys, ix.AlwaysLabel = nil, "" // the plan confirmation covers its artifact write
-		} else if res, handled, err := n.resolveWriteBoundary(ctx, ix, decision); handled {
+		} else if res, handled, err := n.ResolveWriteBoundary(ctx, ix, decision); handled {
 			res, _, err = recheckRO(res, err)
 			return res, err
 		}
@@ -562,25 +565,25 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 		// A reported command that could not be verified never receives an
 		// ordinary fallback approval while the main boundary is active.
 		gateIx := runtimeextras.GateSessionInteraction(ix, session)
-		decision := n.fileBoundaryDecision(ctx, session, execCwd, "Bash", nil, nil)
+		decision := n.FileBoundaryDecision(ctx, session, execCwd, "Bash", nil, nil)
 		if decision.Action() != writeboundary.Pass {
-			res, _, err := n.resolveWriteBoundary(ctx, gateIx, decision.AsDenied())
+			res, _, err := n.ResolveWriteBoundary(ctx, gateIx, decision.AsDenied())
 			return res, true, err
 		}
 		return nil, false, nil
 	}
 	if runtimeextras.GateInSpace(sessionCwd, hasRow, s) {
-		n.gates().MarkSpace(session)
+		n.commandLink().Proxy().MarkSpace(session)
 	}
 	gateCwd := runtimeextras.GateCommandCwd(execCwd, n.home)
 	gateIx := runtimeextras.BashGateInteraction(ix, session)
 	if gateIx.SessionTitle == "" {
 		gateIx.SessionTitle = n.assistantTitle(session, gateCwd)
 	}
-	cfg := n.assistantLark(ctx)
-	call, _, original, editable := n.editableLarkCall(cfg, command, gateCwd)
+	cfg := n.commandLink().Config(ctx)
+	call, _, original, editable := n.commandGate().EditableCall(cfg, command, gateCwd)
 	gateIx.EditableText = runtimeextras.GateEditableText(editable, original)
-	out, err := n.larkCheckOutcome(ctx, session, gateCwd, command, gateIx)
+	out, err := n.commandGate().Evaluate(ctx, session, gateCwd, command, gateIx)
 	if errors.Is(err, errNodeGone) {
 		return nil, true, &rpc.Error{Message: "node going away", Code: "node_gone"}
 	}
@@ -593,12 +596,12 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	rowMode := runtimeextras.RowPermissionMode(hasRow, s)
 	isInbox := n.assistantOrigin(session) == originInbox
 	res, handled := runtimeextras.CommandGateOutcomeResolution(
-		out.decision, string(ix.ContinueApprovalID), out.approvalID, out.reason, out.card, gateIx.ID,
-		out.pending, out.dismiss, out.userDenied, out.reasonCode, out.userNote,
-		out.editedText, original, nonGuest, editable, nodeassistant.WriteBoundaryReason,
+		out.Decision(), string(ix.ContinueApprovalID), out.ApprovalID(), out.Reason(), out.Card(), gateIx.ID,
+		out.Pending(), out.Dismiss(), out.UserDenied(), out.ReasonCode(), out.UserNote(),
+		out.EditedText(), original, nonGuest, editable, nodeassistant.WriteBoundaryReason,
 		mode, rowMode, isInbox, requestMode,
 		func(card proto.LarkLetThrough, edited string) error {
-			return n.applyLarkProxyEdit(ctx, cfg, session, card, call, edited)
+			return n.commandGate().ApplyProxyEdit(ctx, cfg, session, card, call, edited)
 		},
 	)
 	if handled {
@@ -618,7 +621,7 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeowner.Conn, rt string, ix *proto.Inte
 	return runtimeextras.RuntimeAlwaysKeys(ix, rt, cursor.ECursorACPRuntimeID, assistantSid, origin, n.home, inSpace, isAsstSession, keepAlways, remoteCap, h.RemoteAgent(), h.AssistantEnvironment(), origin == originInbox, func(id, cwd string) bool {
 		isGuest, _, _, _, _ := n.guests(nil).Resolve(id, cwd)
 		return isGuest
-	}, n.isRemoteRuntimeSession, runtimeextras.IsTruncatedCommandNote, func(input json.RawMessage) string {
+	}, n.RemoteSession, runtimeextras.IsTruncatedCommandNote, func(input json.RawMessage) string {
 		return runtimeextras.FileRuleScope(input, n.home, runtimeextras.IsTruncatedCommandNote, realPath)
 	}, func(toolName string, input json.RawMessage, cwd, home, origin string) []string {
 		return cursor.ECursorACPAlwaysKeys(toolName, input, cwd, home, origin)

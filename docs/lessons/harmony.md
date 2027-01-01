@@ -1,5 +1,12 @@
 # HarmonyOS client lessons
 
+## Check the cold fold before reusing native line counts (#52366)
+
+For two changed lines separated by an unchanged line, the local edit estimate can count three replacements
+while the shared diff counts two. Validate the entire result against the first synchronous read before
+admitting a fold to the cache. On a repeat read, check both the returned file records and whether the old
+aggregation actually ran. Use `work_fold` for the raw reader and `fold` for inspection steps.
+
 ## Reuse a permutation, not the rows (#52150)
 
 Two searches in different accounts can have the same timestamp sequence. A cached order must index the current

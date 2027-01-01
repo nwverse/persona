@@ -12,10 +12,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 
-internal enum class ProjectionKind { NeedsYou, SessionSearch, InboxList, InboxBar }
+internal enum class ProjectionKind { NeedsYou, SessionSearch, InboxList, InboxBar, Entries, Triage, TriageGroups, Related, DeepLinks }
 internal enum class ProjectionRule {
     Match, Unsupported, Rejected, Failure, Rows, BadgeRows, Badge, SearchMembership, SearchOrder, Groups, Counts, Bar,
+    NeedsYou, Running, Review, Parked, Verify, Shelved, Finished, Fresh, Activity, Tray,
+    Section, Decision, LastActivity, RelatedKeys, Page, Refusal,
 }
+
+internal const val MAX_PROJECTION_RECORDS = 4096
+internal const val MAX_PROJECTION_BYTES = 4 * 1024 * 1024
 
 /** No free-form strings, throwable, native payload or row keys can reach the diagnostic sink. */
 internal data class ProjectionDiagnostic(
@@ -51,7 +56,7 @@ internal class ShadowProjectionWorker(
         try {
             executor.execute {
                 val rule = try {
-                    if (records > 4096) ProjectionRule.Unsupported else compare()
+                    if (records !in 0..MAX_PROJECTION_RECORDS) ProjectionRule.Unsupported else compare()
                 } catch (_: Throwable) {
                     ProjectionRule.Failure
                 }
@@ -83,7 +88,9 @@ internal class ShadowProjectionWorker(
 
 internal fun projectSnapshot(input: JsonObject, project: (String) -> String, check: (JsonElement) -> ProjectionRule): ProjectionRule {
     val raw = input.toString()
-    if (raw.length > 4 * 1024 * 1024) return ProjectionRule.Unsupported
+    // String.length counts UTF-16 units. Up to a third of the byte budget is always safe, even for CJK.
+    if (raw.length > MAX_PROJECTION_BYTES ||
+        (raw.length > MAX_PROJECTION_BYTES / 3 && raw.encodeToByteArray().size > MAX_PROJECTION_BYTES)) return ProjectionRule.Unsupported
     val result = project(raw)
     if (result.isEmpty()) return ProjectionRule.Rejected
     return check(Json.parseToJsonElement(result))
