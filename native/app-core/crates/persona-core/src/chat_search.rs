@@ -16,6 +16,7 @@ macro_rules! pattern {
 }
 
 mod assistant;
+mod injected;
 mod plain;
 mod tool;
 mod user;
@@ -57,6 +58,7 @@ struct Injected {
 
 #[derive(Deserialize)]
 struct Source {
+    #[serde(default)]
     kind: String,
 }
 
@@ -121,9 +123,7 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
     if item.id.trim().is_empty() || item.kind.trim().is_empty() || item.role.trim().is_empty() {
         return Err("invalid chat item");
     }
-    if item.injected.as_ref().is_some_and(|i| i.kind.trim().is_empty())
-        || item.source.as_ref().is_some_and(|s| s.kind.trim().is_empty())
-    {
+    if item.injected.as_ref().is_some_and(|i| i.kind.trim().is_empty()) {
         return Err("invalid message provenance");
     }
     let mut out = Projection::default();

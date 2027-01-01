@@ -2033,6 +2033,16 @@ static void check_chat_search(const char *fixtures, const char *manifest_path) {
     jfree(tool);
     jfree(output);
     jfree(want);
+    const char prompt[] = "{\"id\":\"m\",\"seq\":2,\"kind\":\"text\",\"role\":\"user\","
+        "\"text\":\"<persona-answer-again />\\nask again\"}";
+    const char no_words[] = "{\"fields\":[],\"index\":null}";
+    JValue *old = json_parse(prompt, sizeof(prompt) - 1);
+    output = project_case(persona_core_project_chat_search, old);
+    want = json_parse(no_words, sizeof(no_words) - 1);
+    if (!output || !want || !jequal(output, want)) fail(domain, "injected", "unmarked model prompt leaked");
+    jfree(old);
+    jfree(output);
+    jfree(want);
     expect_empty(persona_core_project_chat_search, domain, "invalid_utf8", "\xff");
     expect_empty(persona_core_project_chat_search, domain, "invalid_json", "not JSON");
     expect_empty(persona_core_project_chat_search, domain, "missing_fields", "{}");

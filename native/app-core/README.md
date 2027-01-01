@@ -234,8 +234,11 @@ array and a null index. Only user words and assistant replies enter the index. T
 contexts, file names, thinking, tool names, string values in tool input order, tool output and events. As in
 [the shared contract](../../spec/fixtures/chat-search/README.md), the hub supplies `injected.line` and any detail;
 this projection does not translate legacy prompts, cut snippets, search history or persist an index.
-A missing line on an older injection never makes its model prompt searchable. An explicit source or a complete
-leading relay with matching conversation IDs prevents indexing; an owner mark protects a pasted relay.
+Without a display line, a recognized legacy model prompt (including a nonempty answer-again request) adds
+neither fields nor an index. Delivered notices remain searchable in the chat, but not as the owner's words.
+The index checks explicit sources, leading source records, complete relays, wait-wake IDs and legacy automated
+notice prefixes. An ordinary app ID protects a pasted notice; a manager-derived ID alone proves nothing. A
+leading owner mark or malformed source metadata prevents guessing a sender from an inner quote or ID.
 Withdrawn items have no in-chat fields on Android, but still participate in the hub's history index. Escaped
 literal context tags are restored for the bubble only. On older messages without a source, the Web client's
 hidden side-conversation marker is removed before either output so it cannot enter a snippet.

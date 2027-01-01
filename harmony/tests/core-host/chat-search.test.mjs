@@ -59,6 +59,12 @@ test('NativeCore: optional chat search replays 20/20 and distinguishes refusal f
   for (const c of cases) compare(c, JSON.parse(hook(JSON.stringify(c.item))));
   assert.deepEqual(JSON.parse(hook(JSON.stringify(tool))), ordered);
   assert.deepEqual(JSON.parse(hook(JSON.stringify(empty))), { fields: [], index: null });
+  const prompt = { ...empty, kind: 'text', text: '<persona-answer-again />\nask again' };
+  assert.deepEqual(JSON.parse(hook(JSON.stringify(prompt))), { fields: [], index: null });
+  const notice = { ...empty, kind: 'text', text: '<persona-untrusted-inbox-event>\nnotice' };
+  assert.deepEqual(JSON.parse(hook(JSON.stringify(notice))), { fields: [['text', notice.text]], index: null });
+  assert.deepEqual(JSON.parse(hook(JSON.stringify({ ...notice, client_msg_id: 'app' }))),
+    { fields: [['text', notice.text]], index: notice.text });
   assert.equal(hook('{}'), '');
   native.coreProjectChatSearch = () => { throw new Error('unavailable'); };
   assert.equal(hook(JSON.stringify(empty)), '');

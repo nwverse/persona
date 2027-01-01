@@ -38,6 +38,15 @@ class ChatSearchBindingFixtureTest {
         println("JNI chat-search: ${cases.size}/20 ordered fields and nullable index")
     }
 
+    @Test fun oldPromptsAndManagerNoticesAreNotOwnerWords() {
+        val prompt = """{"id":"m","seq":1,"kind":"text","role":"user","text":"<persona-answer-again />\nask again"}"""
+        assertEquals(Json.parseToJsonElement("""{"fields":[],"index":null}"""),
+            Json.parseToJsonElement(NativeBridge.projectChatSearch(prompt)))
+        val wake = """{"id":"m","seq":2,"kind":"text","role":"user","text":"resume","client_msg_id":"wait-until:check"}"""
+        assertEquals(Json.parseToJsonElement("""{"fields":[["text","resume"]],"index":null}"""),
+            Json.parseToJsonElement(NativeBridge.projectChatSearch(wake)))
+    }
+
     @Test fun wireOrderAndRefusalsAreDistinctFromAnEmptyProjection() {
         val ordered = """{"id":"m","seq":1,"kind":"tool_use","role":"assistant","tool_input":{"z":"first","a":[false,"last"]}}"""
         assertEquals(Json.parseToJsonElement("""{"fields":[["tool_input","first\nlast"]],"index":null}"""),

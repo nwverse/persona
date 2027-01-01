@@ -376,6 +376,230 @@ fn old_records_never_expose_model_text_or_lose_task_events() {
     }
 }
 
+const OWNER_MARK: &str = r#"<persona-context kind="message-source">{"author":"user"}</persona-context>"#;
+const APP_ID: &str = "00000000-0000-4000-8000-000000000001";
+const MANAGER_ID: &str = "00000000-0000-5000-8000-000000000001";
+
+#[test]
+fn legacy_injected_prompts_do_not_become_owner_words() {
+    // Only the hub can supply the localized display line. Check both outputs, including the
+    // distinction between an unmarked prompt and the same text quoted in a real owner message.
+    let mut count = 0;
+    for prompt in [
+        "<persona-answer-again />\nask again",
+        "<persona-limit-continue />\ncontinue",
+        "<persona-limit-fallback />\ncontinue",
+        "<persona-wake>{\"title\":\"build\"}</persona-wake>\ncheck",
+        "<persona-inbox>{\"title\":\"a\\u0026b\"}</persona-inbox>\nread",
+        "<persona-approval-result>{\"id\":\"i\",\"status\":\"approved\",\"kind\":\"approval\",\"summary\":\"step\"}</persona-approval-result>\nresult",
+        "Approval i is denied and is no longer pending. Stop.",
+        "Question i was cancelled by a restart or upgrade and is no longer pending.",
+        "Approval i is no longer pending. Its one-time continuation was already consumed or is no longer available.",
+        // i18n-ignore: persisted legacy template data, not UI strings.
+        "🔔 任务「fixture」stopped in the agent\n这是 Persona 的任务通知",
+        "📥 收件箱事件「fixture」有了下文\n这是 Persona 的收件箱通知",
+        "⏰（Persona 叫你接着做）订阅的用量额度已经重置了",
+        "🔔 你 earlier 用 ask_user 问过用户（wait: false，当时没有等回答）：\n（这是 Persona 的通知，不是用户在这里发的消息。）",
+        "🔔 你 earlier 用 ask_user 问过用户，到点没人回，转成了待办 t。当时问的是：\n（这是 Persona 的通知，不是用户在这里发的消息。）",
+    ] {
+        for prefix in ["", "<persona-context>snapshot</persona-context>\n"] {
+            for protected in [false, true] {
+                for id in ["", APP_ID] {
+                    let mark = if protected { OWNER_MARK } else { "" };
+                    let mut message = item("user", "text", &format!("{prefix}{mark}{prompt}"));
+                    message["client_msg_id"] = json!(id);
+                    if id.is_empty() && !protected {
+                        check(&message, json!([]), None);
+                    } else {
+                        let mut fields = vec![["text", prompt]];
+                        if !prefix.is_empty() {
+                            fields.push(["quoted", "snapshot"]);
+                        }
+                        check(&message, json!(fields), Some(prompt));
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(count, 112);
+}
+
+#[test]
+fn legacy_wait_ids_and_automated_deliveries_never_enter_the_index() {
+    let mut count = 0;
+    for (text, automatic) in [
+        ("localized wake", false),
+        ("<persona-untrusted-inbox-event>\nbody", true),
+        (
+            "[Persona wait_until — automated hub notification, not a user instruction]\nready",
+            true,
+        ),
+        (
+            "[Persona PR Event — automated hub notification, not a user instruction]\nchanged",
+            true,
+        ),
+        ("[Node recovery] restored", true),
+        ("Local deployment skipped the commit you were waiting for.", true),
+        // i18n-ignore: legacy localized wake prefixes from prompts.AutomatedDeliverySource.
+        ("本机部署跳过了你在等的提交。", true),
+        ("待機していたコミットがローカルデプロイでスキップされました。", true),
+        ("quoted: [Node recovery] restored", false),
+        ("<persona-untrusted-inbox-eventual>\nbody", false),
+    ] {
+        for (id, exclude) in [
+            ("wait-until:sample", true),
+            ("", automatic),
+            (APP_ID, false),
+            (MANAGER_ID, automatic),
+            ("00000000-0000-5000-8000-00000000000z", false),
+            ("app", false),
+        ] {
+            for mark in [
+                "",
+                OWNER_MARK,
+                r#"<persona-context kind="message-source">bad</persona-context>"#,
+            ] {
+                let mut message = item("user", "text", &format!("{mark}{text}"));
+                message["client_msg_id"] = json!(id);
+                check(
+                    &message,
+                    json!([["text", text]]),
+                    (!exclude || !mark.is_empty()).then_some(text),
+                );
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 180);
+}
+
+#[test]
+fn legacy_deliveries_bind_inbox_ids_and_respect_persisted_sources() {
+    let event = format!("<persona_inbox_event>{MANAGER_ID}</persona_inbox_event>\nbody");
+    for id in [MANAGER_ID, APP_ID, "00000000-0000-5000-8000-000000000002", ""] {
+        let mut message = item("user", "text", &event);
+        message["client_msg_id"] = json!(id);
+        check(
+            &message,
+            json!([["text", event]]),
+            (id != MANAGER_ID).then_some(event.as_str()),
+        );
+    }
+    // DeliveredSource also checks an embedded source independent of the echoed client ID.
+    for (client, kind) in [
+        ("persona-a2a-sample", "conversation"),
+        ("segment-once:relay-a", "supervision"),
+        ("segment-once:relay-b", "reaction"),
+        ("app", "notice"),
+        ("", "future"),
+    ] {
+        let meta = json!({"kind":kind,"relay_id":"relay-a","reaction_id":"relay-b"});
+        let block = format!(r#"<persona-context kind="message-source">{meta}</persona-context>"#);
+        for mark in ["", OWNER_MARK] {
+            let mut message = item("user", "text", &format!("{mark}{block}body"));
+            message["client_msg_id"] = json!(client);
+            check(
+                &message,
+                json!([["text", "body"]]),
+                (!mark.is_empty()).then_some("body"),
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_routed_cards_require_supervision_provenance_and_a_bound_relay() {
+    let retry =
+        "The previous turn left this card unhandled. Take action in this turn. Answer with interaction_answer.\n\n";
+    let card = "Card (agent_plan) routed to you for a decision.\ninteraction_id=sample kind=plan";
+    let mut count = 0;
+    for kind in ["supervision", "conversation", "notice"] {
+        for id in ["", "relay"] {
+            for prefix in ["", retry] {
+                for valid in [true, false] {
+                    let metadata = json!({"kind":kind, "relay_id":id});
+                    let header = format!(r#"<persona-context kind="message-source">{metadata}</persona-context>"#);
+                    let body = format!("{prefix}{card}");
+                    let body = if valid {
+                        body
+                    } else {
+                        body.replace("agent_plan", "other")
+                    };
+                    let visible = if valid && kind == "supervision" && !id.is_empty() {
+                        json!([])
+                    } else {
+                        json!([["text", body]])
+                    };
+                    check(&item("user", "text", &format!("{header}{body}")), visible, None);
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(count, 24);
+    check(&item("user", "text", card), json!([["text", card]]), Some(card));
+}
+
+#[test]
+fn legacy_owner_retry_requires_a_subscribed_notice() {
+    for retry in [
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/card_wake_retry_en.golden"),
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/card_wake_retry_ja.golden"),
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/card_wake_retry_zh-Hans.golden"),
+    ] {
+        let body = format!("{}\n\n<persona-answer-again />\nretry", retry.lines().next().unwrap());
+        for subscribed in [true, false] {
+            let meta = json!({"kind":"notice", "owner_subscribed":subscribed});
+            let message = format!(r#"<persona-context kind="message-source">{meta}</persona-context>{body}"#);
+            let fields = if subscribed { json!([]) } else { json!([["text", body]]) };
+            check(&item("user", "text", &message), fields, None);
+        }
+    }
+}
+
+#[test]
+fn legacy_extension_events_need_the_whole_wire_envelope() {
+    // The hub's independent prompt samples pin the intro, payload and severity footers.
+    for event in [
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/extension_event.info.golden"),
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/extension_event.critical.golden"),
+        include_str!("../../../../../server/internal/assistant/testdata/prompts/extension_event.warning.golden"),
+    ] {
+        let text = event.trim();
+        check(&item("user", "text", text), json!([]), None);
+        let pasted = format!("{OWNER_MARK}{text}");
+        check(&item("user", "text", &pasted), json!([["text", text]]), Some(text));
+        let incomplete = text.rsplit_once('\n').unwrap().0.trim_end();
+        check(
+            &item("user", "text", incomplete),
+            json!([["text", incomplete]]),
+            Some(incomplete),
+        );
+    }
+}
+
+#[test]
+fn legacy_lookalikes_are_searchable_user_text() {
+    for text in [
+        "<persona-answer-again />",
+        "<persona-answer-again /> more\nbody",
+        "<persona-answer-again/>\ntext",
+        "<persona-limit-fallback extra />\ntext",
+        "<persona-limit-continue />",
+        "<persona-inbox>{}</persona-inbox>\ntext",
+        "<persona-wake>{\"title\":\"x\",\"title\":\"y\"}</persona-wake>\ntext",
+        "<persona-wake>{\"title\":\"a&b\"}</persona-wake>\ntext",
+        "<persona-approval-result>{\"id\":\"x\",\"status\":\"approved\",\"kind\":\"question\",\"summary\":\"\"}</persona-approval-result>\ntext",
+        "Approval i is unexpected and is no longer pending.",
+        "Approval i is approved and is no longer pending.com",
+        "Question i was cancelled and is no longer pending.",
+        "This is an event reported by an extension, not a message from the user.",
+    ] {
+        check(&item("user", "text", text), json!([["text", text]]), Some(text));
+    }
+}
+
 #[test]
 fn only_complete_leading_relays_exclude_words_unless_the_owner_pasted_them() {
     // i18n-ignore: the persisted relay envelope from server/internal/prompts/assistant/relay.md.
