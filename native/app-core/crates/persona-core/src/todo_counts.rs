@@ -131,20 +131,41 @@ struct TodoFiled {
 }
 
 impl TodoFiled {
-    fn needs_attention(&self) -> bool {
+    // Outside decisions associate with other work but never contribute an alert to it.
+    fn step_parent(&self) -> Option<&TodoID> {
+        let parent = self.part_of.as_ref()?;
+        (parent != &self.id && !self.id.as_str().starts_with("todo_od_")).then_some(parent)
+    }
+
+    fn needs_attention(&self, step_alert: bool) -> bool {
         if self.quiet || self.section != Section::NeedsYou {
             return false;
         }
         // Missing is not an explicit release. Only the row's own held decision is suppressed.
         let held = self.reason == Reason::CanWait && self.for_briefing != Some(false);
-        !held || !(self.ask_present || self.supervision_needs_user) || self.delivery_owner || self.independent_ask
+        step_alert
+            || !held
+            || !(self.ask_present || self.supervision_needs_user)
+            || self.delivery_owner
+            || self.independent_ask
     }
+}
+
+/// The hub considers an immediate step independently. Apple's fallback only tests the carrier's own facts.
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Reader {
+    #[default]
+    Hub,
+    AppleFallback,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {
     rows: Vec<Record<TodoFiled>>,
+    #[serde(default, deserialize_with = "word")]
+    reader: Reader,
     #[serde(default)]
     projects: Titles,
     manager: Option<ManagerId>,
@@ -284,22 +305,28 @@ impl Serialize for Projection<'_> {
 /// parent can carry a step even though neither contributes to the open count.
 fn add_list<'a>(list: &'a List, out: &mut Projection<'a>) -> Result<(), &'static str> {
     let mut closed = BTreeMap::new();
+    let mut alerted_parents = BTreeSet::new();
     for row in &list.rows {
         if row.id.as_str().trim().is_empty() || closed.insert(&row.id, row.closed).is_some() {
             return Err("todo_counts: missing or duplicate row id");
         }
+        // RowAttention tests direct, open steps independently of the carrier's own hold.
+        // A set keeps this independent of list order and coalesces multiple sibling alerts.
+        if list.reader == Reader::Hub
+            && !row.closed
+            && let Some(parent) = row.step_parent()
+            && row.needs_attention(false)
+        {
+            alerted_parents.insert(parent);
+        }
     }
     let mut projects = BTreeMap::new();
     for row in &list.rows {
-        if !row.id.as_str().starts_with("todo_od_")
-            && let Some(parent) = &row.part_of
-            && parent != &row.id
-            && closed.get(parent) == Some(&false)
-        {
+        if row.step_parent().is_some_and(|id| closed.get(id) == Some(&false)) {
             continue;
         }
         out.sections[row.section as usize] += 1;
-        let needs = usize::from(row.needs_attention());
+        let needs = usize::from(row.needs_attention(!row.closed && alerted_parents.contains(&row.id)));
         out.alerts += needs;
         if !row.closed && row.section != Section::Someday {
             out.open += 1;

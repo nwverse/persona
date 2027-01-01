@@ -61,6 +61,14 @@ async function replay(count, scope, ext, probe) {
     assert.equal(read.choiceCount('in_progress'), expected.counts.in_progress, name);
   }
   const step = { id: 's', part_of: 'p', project: 'same', section: 'needs_you', closed: false, quiet: false };
+  const held = { ...step, id: 'p', part_of: undefined, reason: 'can_wait', ask_present: true, for_briefing: true };
+  const rows = [{ ...step, project: 'child' }, held];
+  const carrier = await count({ rows });
+  assert.equal(carrier.counts.needs_you, 1);
+  assert.equal(carrier.counts.sections.needs_you, 1);
+  assert.deepEqual(carrier.places.map(p => [p.id, p.needs_you]),
+    [['all', 1], ['today', 0], ['upcoming', 0], ['project:same', 1]]);
+  assert.equal((await count({ rows, reader: 'apple_fallback' })).counts.needs_you, 0);
   const merged = await count({ managers: [
     { manager: 'z', rows: [{ ...step, id: 'p', quiet: true }, step, { ...step, id: 'todo_od_a' }] },
     { manager: 'a', rows: [step] },

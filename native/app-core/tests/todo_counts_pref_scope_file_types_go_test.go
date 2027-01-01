@@ -63,7 +63,7 @@ type filedList struct {
 	Projects map[string]string `json:"projects"`
 }
 
-func (l filedList) project(t *testing.T) assistantwire.TodoPlaces {
+func (l filedList) project(t *testing.T, fileDecisions bool) assistantwire.TodoPlaces {
 	t.Helper()
 	facts := make([]Facts, len(l.Rows))
 	views := make([]assistantwire.TodoSummary, len(l.Rows))
@@ -96,6 +96,16 @@ func (l filedList) project(t *testing.T) assistantwire.TodoPlaces {
 			}
 		}
 		facts[i], views[i] = f, v
+	}
+	if fileDecisions {
+		// Use real placement and step metadata, not synthetic view flags. The parent
+		// retains its own held reason even when a current sibling decision alerts it.
+		views = Views(facts, now)
+		for i, view := range views {
+			if view.Section != l.Rows[i].Section || view.Reason != l.Rows[i].Reason {
+				t.Fatalf("decision %s filed as %s/%s", facts[i].ID, view.Section, view.Reason)
+			}
+		}
 	}
 	return Places(facts, views, l.Projects)
 }
@@ -142,6 +152,7 @@ func TestNativeCountsScopeTypes(t *testing.T) {
 	}
 	var input struct {
 		Lists       []filedList
+		Held        []filedList
 		Preferences []replayPreference
 		Probes      [][]byte
 		Extensions  []string
@@ -164,7 +175,11 @@ func TestNativeCountsScopeTypes(t *testing.T) {
 		}
 	}
 	for _, l := range input.Lists {
-		singles = append(singles, l.project(t))
+		singles = append(singles, l.project(t, false))
+	}
+	var held []assistantwire.TodoPlaces
+	for _, l := range input.Held {
+		held = append(held, l.project(t, true))
 	}
 	var preferences []any
 	for _, p := range input.Preferences {
@@ -178,7 +193,7 @@ func TestNativeCountsScopeTypes(t *testing.T) {
 	for _, ext := range input.Extensions {
 		extensions = append(extensions, proto.ScriptOrStreamExt(ext))
 	}
-	out, err := json.Marshal(map[string]any{"lists": singles, "merged": merged, "preferences": preferences, "probes": probes, "extensions": extensions})
+	out, err := json.Marshal(map[string]any{"lists": singles, "held": held, "merged": merged, "preferences": preferences, "probes": probes, "extensions": extensions})
 	if err != nil {
 		t.Fatal(err)
 	}

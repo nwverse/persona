@@ -173,6 +173,73 @@ fn rollup_matrix(mut visit: impl FnMut(Value, bool)) {
     }
 }
 
+// A deferred decision and its steps can all be filed in Needs you. The same step can
+// supply the carrier's only alert in the hub but not in the legacy Apple fallback.
+fn held_parent_matrix(mut visit: impl FnMut(Value, bool, bool)) {
+    for flags in 0..64 {
+        let bit = |mask| flags & mask != 0;
+        let parent = json!({"id":"p", "section":"needs_you", "closed":false, "quiet":bit(1),
+            "reason":"can_wait", "for_briefing":true, "ask_present":true, "project":"parent"});
+        let outside = bit(8);
+        let step = json!({"id":if outside {"todo_od_c"} else {"c"}, "part_of":"p", "project":"child",
+            "section":"needs_you", "closed":false, "quiet":bit(2), "ask_present":true,
+            "reason":if bit(4) {"can_wait"} else {"owner_decides"}, "for_briefing":bit(4)});
+        let mut rows = vec![parent, step];
+        if bit(16) {
+            rows.push(
+                json!({"id":"sibling", "part_of":"p", "project":"child", "section":"needs_you",
+                "closed":false, "quiet":false, "ask_present":true, "reason":"owner_decides", "for_briefing":false}),
+            );
+        }
+        if bit(32) {
+            rows.reverse();
+        }
+        let live = !bit(2) && !bit(4);
+        visit(
+            json!({"rows":rows}),
+            !bit(1) && (bit(16) || (!outside && live)),
+            outside && live,
+        );
+    }
+}
+
+#[test]
+fn immediate_steps_alert_the_carrier_and_its_project_only_once() {
+    let mut lifted = 0;
+    held_parent_matrix(|mut input, parent_alert, outside_alert| {
+        let hub = places(&input);
+        let count = usize::from(parent_alert) + usize::from(outside_alert);
+        assert_eq!(hub["counts"]["needs_you"], count, "{input}");
+        assert_eq!(hub["places"][0]["needs_you"], count);
+        let projects = &hub["places"].as_array().unwrap()[3..];
+        assert_eq!(projects.last().unwrap()["project"], "parent");
+        assert_eq!(projects.last().unwrap()["needs_you"], usize::from(parent_alert));
+        assert_eq!(hub["counts"]["open"], projects.len());
+        assert_eq!(hub["counts"]["sections"]["needs_you"], projects.len());
+        if parent_alert {
+            lifted += 1;
+        }
+        input["reader"] = json!("apple_fallback");
+        let apple = places(&input);
+        assert_eq!(apple["counts"]["needs_you"], usize::from(outside_alert));
+        assert_eq!(apple["counts"]["sections"], hub["counts"]["sections"]);
+    });
+    assert_eq!(lifted, 18);
+
+    let held = json!({"id":"p", "section":"needs_you", "closed":false, "quiet":false,
+        "reason":"can_wait", "supervision_needs_user":true, "project":"a"});
+    let step = json!({"id":"s", "part_of":"p", "section":"needs_you", "closed":false, "quiet":false});
+    let mut list = json!({"rows":[held, step], "reader":"hub"});
+    let merged = places(&managers(&list, &json!({"rows":[held]})));
+    assert_eq!(merged["counts"]["needs_you"], 1);
+    assert_eq!(merged["places"][3]["needs_you"], 1);
+    assert_eq!(merged["places"][4]["needs_you"], 0);
+    list["rows"][1]["closed"] = json!(true);
+    assert_eq!(places(&list)["counts"]["needs_you"], 0);
+    list["reader"] = json!("unknown");
+    assert!(todo_counts::project_json(&list.to_string()).is_err());
+}
+
 #[test]
 fn bounded_attention_and_rollup_keep_independent_counts() {
     let mut n = 0;
@@ -517,6 +584,9 @@ fn differential_against_go_swift_and_harmony() {
     let mut lists = vec![ordered_projects()];
     attention_matrix(|list, _| lists.push(list));
     rollup_matrix(|list, _| lists.push(list));
+    let mut held = Vec::new();
+    held_parent_matrix(|list, _, _| held.push(list));
+    assert_eq!(held.len(), 64);
     let mut preferences = list_probes();
     let mut push = |input: Value| {
         let enabled = input["enabled"].as_bool().unwrap();
@@ -535,6 +605,7 @@ fn differential_against_go_swift_and_harmony() {
     struct Batch<'a> {
         filed: &'a [Value],
         lists: &'a [Value],
+        held: &'a [Value],
         preferences: &'a [Value],
         probes: &'a [Vec<u8>],
         extensions: &'a [&'a str],
@@ -552,6 +623,7 @@ fn differential_against_go_swift_and_harmony() {
         &Batch {
             filed: &filed,
             lists: &lists,
+            held: &held,
             preferences: &preferences,
             probes: &probes,
             extensions: &EXTS,
@@ -569,6 +641,33 @@ fn differential_against_go_swift_and_harmony() {
     for (i, list) in filed.iter().chain(&lists).enumerate() {
         assert_eq!(places(list), go["lists"][i], "list {i}: {list}");
     }
+    assert_eq!(go["held"].as_array().unwrap().len(), held.len());
+    assert_eq!(go["apple"].as_array().unwrap().len(), held.len());
+    let mut divergences = 0;
+    for (i, mut list) in held.iter().cloned().enumerate() {
+        let hub = places(&list);
+        assert_eq!(hub, go["held"][i], "Go carrier {i}: {list}");
+        list["reader"] = json!("apple_fallback");
+        let fallback = places(&list);
+        assert_eq!(
+            fallback["counts"], go["apple"][i]["counts"],
+            "Swift carrier {i}: {list}"
+        );
+        let mut alerts = json!({});
+        for p in &fallback["places"].as_array().unwrap()[3..] {
+            if p["needs_you"] != 0 {
+                alerts[p["project"].as_str().unwrap()] = p["needs_you"].clone();
+            }
+        }
+        assert_eq!(alerts, go["apple"][i]["projects"], "Swift projects {i}: {list}");
+        divergences += usize::from(hub != fallback);
+    }
+    assert_eq!(divergences, 18);
+    let total = total + held.len();
+    println!(
+        "Held parents: {} real Go and Swift comparisons, {divergences} different reference answers",
+        held.len()
+    );
     assert_eq!(go["merged"].as_array().unwrap().len(), filed.len().pow(2));
     for (i, a) in filed.iter().enumerate() {
         for (j, b) in filed.iter().enumerate() {

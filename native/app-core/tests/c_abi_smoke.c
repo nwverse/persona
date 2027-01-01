@@ -2585,6 +2585,24 @@ static void check_filed_merge(void) {
     jfree(request);
     jfree(expected);
     jfree(actual);
+
+    /* A held parent counts once for its immediate step, in the parent's project only. */
+    const char *held = "{\"rows\":[{\"id\":\"c\",\"part_of\":\"p\",\"section\":\"needs_you\",\"closed\":false,\"quiet\":false,\"project\":\"child\"},"
+        "{\"id\":\"p\",\"section\":\"needs_you\",\"closed\":false,\"quiet\":false,\"project\":\"parent\","
+        "\"reason\":\"can_wait\",\"ask_present\":true,\"for_briefing\":true}]}";
+    request = json_parse(held, strlen(held));
+    for (int fallback = 0; fallback <= 1; ++fallback) {
+        if (fallback) jset(request, "reader", jstring("apple_fallback"));
+        actual = project_case(persona_core_project_todo_counts, request);
+        const JValue *places = jget(actual, "places"), *project = jat(places, 3);
+        long total, all, part;
+        if (jcount(places) != 4 || !text_is(jget(project, "project"), "parent") ||
+            !jint(jget(jget(actual, "counts"), "needs_you"), &total) || !jint(jget(jat(places, 0), "needs_you"), &all) ||
+            !jint(jget(project, "needs_you"), &part) || total != 1 - fallback || all != total || part != total)
+            fail("todo-counts", "held parent", "step alert or project differs");
+        jfree(actual);
+    }
+    jfree(request);
 }
 
 static int check_preference(const JValue *example) {

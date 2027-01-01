@@ -885,7 +885,7 @@ cargo test --locked -p persona-core --test sidebar_usage_projection differential
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
 They do not change live counts, settings, file previews or any production reader.
 
-- `todo_counts` takes `{rows, projects?}`. Each row requires `id`, `section`, `closed`, `quiet`. The other inputs
+- `todo_counts` takes `{rows, projects?, reader?}`. Each row requires `id`, `section`, `closed`, `quiet`. The other inputs
   are `part_of`, `project`, `reason`, `for_briefing`, `ask_present`, `supervision_needs_user`, `delivery_owner`
   and `independent_ask`. The result is `TodoPlaces`: `counts` (including all eight `sections` keys) and `places`.
   As in `TodoCountsFallbackTests`, hosts use `expected.order` only to file each ID. A stored `done_at` means
@@ -893,7 +893,11 @@ They do not change live counts, settings, file previews or any production reader
   recheck or time policy is inferred from these rows. Quiet and held decisions remain listed. Only an explicit
   false releases the briefing flag; an independent request or owner delivery also alerts. A non-closed parent
   carries its steps, not outside decisions. `someday` does not contribute to open or to project places.
-  For `{managers: [{manager, rows, projects?}, ...]}` pass participating lists in hub order, default first.
+  For the default `hub` reader an open, alerting step lifts a non-quiet `needs_you` parent out of a
+  briefing hold for counting. Count the parent and its project once even if several steps alert. The
+  `apple_fallback` reader instead uses only the carrier's own alert, as `TodoCountsFallback` does.
+  This replay assumes ordinary carried steps, not a canonical parent's separately displayed decisions.
+  For `{managers: [{manager, rows, projects?, reader?}, ...]}` pass participating lists in hub order, default first.
   The projection adds counts, keeps one set of fixed places and stamps each manager's byte-sorted projects.
   IDs must be unique within a list. Shared slugs and IDs in different managers stay independent.
 - `pref_scope` accepts the fixture input `{enabled?, preference}` (`operation: "resolve"` by default). For
@@ -916,6 +920,8 @@ The optional [differential](tests/todo_counts_pref_scope_file_types_differential
 filing on all 11 cases, compares every pair through the Go hub join, compiles Apple's `TodoFiled` and
 `TodoCountsFallback` with the wire types, and checks HarmonyOS's `TodoHubCounts` reader. For synthetic rows with
 a stale `can_wait` reason and an explicit release, Go's `View` supplies the updated reason before counting.
+For 64 held-parent lists, Go files the entire list via `Views`. The two readers differ on 18 lists;
+the test compares the hub result to Go and the fallback counts and per-project alerts to Swift separately.
 Go also resolves the preference matrices and inspects the original probe bytes. From `native/app-core` with
 Node.js 24, the Go version in `server/go.mod` and Swift 6.2+ (`swiftc` on PATH or `SWIFTC_BIN`):
 

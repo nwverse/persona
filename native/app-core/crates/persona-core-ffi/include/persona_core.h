@@ -143,7 +143,8 @@ PersonaCoreBytes persona_core_project_usage_windows(const uint8_t *input, size_t
 // {kind,label?,display_name?} or {kinds}, with optional reader. JSON null is an unattributed usage row.
 PersonaCoreBytes persona_core_project_agent_names(const uint8_t *input, size_t length);
 // Off-thread host/debug replays, all excluded from Android Release.
-// One {rows, projects?} or {managers: [{manager, rows, projects?}, ...]} -> TodoPlaces {counts, places}.
+// One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
+// The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);
 // {enabled?, preference} -> resolution. For operation resolve_all or drift, use preferences -> {items}.
 PersonaCoreBytes persona_core_project_pref_scope(const uint8_t *input, size_t length);

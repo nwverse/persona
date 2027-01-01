@@ -96,6 +96,21 @@ class TodoCountsPrefScopeFileTypesBindingFixtureTest {
         println("JNI todo-counts: ${cases.size}/11 complete counts and ordered places")
     }
 
+    @Test fun anImmediateStepAlertsItsHeldParentAndParentProjectOnce() {
+        val rows = """[
+            {"id":"s","part_of":"p","section":"needs_you","closed":false,"quiet":false,"project":"child"},
+            {"id":"p","section":"needs_you","closed":false,"quiet":false,"reason":"can_wait","ask_present":true,"project":"book"},
+            {"id":"t","part_of":"p","section":"needs_you","closed":false,"quiet":false,"project":"child"}
+        ]"""
+        val hub = Json.decodeFromString<TodoPlaces>(NativeBridge.projectTodoCounts("""{"rows":$rows}"""))
+        assertEquals(1, hub.counts.needsYou)
+        assertEquals(1, hub.counts.sections.needsYou)
+        assertEquals(listOf("all", "today", "upcoming", "project:book"), hub.places.map { it.id })
+        assertEquals(listOf(1, 0, 0, 1), hub.places.map { it.needsYou })
+        val fallback = NativeBridge.projectTodoCounts("""{"reader":"apple_fallback","rows":$rows}""")
+        assertEquals(0, Json.decodeFromString<TodoPlaces>(fallback).counts.needsYou)
+    }
+
     @Test fun mergingScopesCarriedStepsAndKeepsBothProjects() {
         val text = NativeBridge.projectTodoCounts(
             """{"managers":[

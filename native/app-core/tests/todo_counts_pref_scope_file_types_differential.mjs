@@ -8,7 +8,7 @@ import { join } from 'node:path';
 const root = realpathSync(new URL('../../../', import.meta.url));
 const tests = join(root, 'native/app-core/tests');
 const raw = readFileSync(0);
-const { filed, lists } = JSON.parse(raw);
+const { filed, lists, held } = JSON.parse(raw);
 const options = { cwd: root, timeout: 600000, maxBuffer: 32 * 1024 * 1024 };
 const dir = mkdtempSync(join(realpathSync(tmpdir()), 'counts-scope-types-'));
 try {
@@ -38,8 +38,12 @@ try {
   const program = join(dir, 'counts');
   execFileSync(swiftc, ['-parse-as-library', '-I', dir, object, join(dir, 'TodoFiled.swift'),
     join(apple, 'TodoCountsFallback.swift'), join(tests, 'TodoCountsReplay.swift'), '-o', program], options);
-  const swift = JSON.parse(execFileSync(program, [], { ...options, input: JSON.stringify([...filed, ...lists]) }));
-  assert.equal(swift.length, go.lists.length);
+  const swift = JSON.parse(execFileSync(program, [], { ...options, input: JSON.stringify([...filed, ...lists, ...held]) }));
+  assert.equal(swift.length, go.lists.length + go.held.length);
+  assert.equal(go.held.length, held.length);
+  // Apple does not lift a step's separate decision onto a held carrier. Keep both
+  // independent answers for those cases; Rust compares each with its matching reader.
+  go.apple = swift.slice(go.lists.length);
   for (const [i, { counts, places }] of go.lists.entries()) {
     assert.deepEqual(swift[i].counts, counts, `Swift vs Go counts ${i}`);
     const parts = places.filter(p => p.kind === 'project' && p.needs_you > 0).map(p => [p.project, p.needs_you]);
@@ -48,7 +52,7 @@ try {
   // Load the ArkTS hooks only for the reader, after the batch and toolchain subprocesses.
   await import('../../../harmony/tests/core-host/native-core-loader.mjs');
   const { TodoHubCounts } = await import('../../../harmony/entry/src/main/ets/models/TodoHubView.ets');
-  for (const [i, answer] of [...go.lists, ...go.merged].entries()) {
+  for (const [i, answer] of [...go.lists, ...go.held, ...go.merged].entries()) {
     const read = TodoHubCounts.read(answer);
     assert.ok(read, `HarmonyOS rejected counts ${i}`);
     assert.deepEqual({ open: read.open, needs_you: read.choiceCount('needs_you'), in_progress: read.choiceCount('in_progress'),
