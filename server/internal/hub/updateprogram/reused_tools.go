@@ -1,7 +1,6 @@
 package updateprogram
 
 import (
-	"context"
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/extension"
@@ -24,25 +23,13 @@ func RuntimeHome(cfgDir, updateDir string) string {
 }
 
 // PrepareRuntimeReusedToolsForBackup migrates any deferred legacy tools/<slot>/machine-<name>[-<hash>]
-// links in Hub-owned extension roots into machine-tools/ once built-in writers are stopped, before
-// webdev.py archives tools/. Independent managers under managers/<other>/ are untouched so managers
+// links in Hub-owned extension roots into machine-tools/ once writers are stopped, before webdev.py
+// lists tools/. Independent managers under managers/<other>/ are untouched so managers
 // pinned to an older build via keep_own_build keep their readable layout.
-func PrepareRuntimeReusedToolsForBackup(cfgDir string, builtin bool) {
-	if builtin && cfgDir != "" {
+func PrepareRuntimeReusedToolsForBackup(cfgDir string) {
+	if cfgDir != "" {
 		extension.MigrateHubReusedTools(cfgDir)
 	}
-}
-
-// BackupContext attaches an external-quiesce hook for non-builtin backups so deferred legacy
-// reused-tool links in Hub-owned roots migrate right after the operator's quiesce command stops
-// writers and before webdev.py archives extensions/tools/.
-func BackupContext(ctx context.Context, cfgDir string, builtin bool) context.Context {
-	if builtin || cfgDir == "" {
-		return ctx
-	}
-	return update.WithDevelopmentQuiescedHook(ctx, func() {
-		extension.MigrateHubReusedTools(cfgDir)
-	})
 }
 
 // RevertRuntimeReusedToolsForRollback restores machine-tools/ links in Hub-owned extension roots back

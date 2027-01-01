@@ -20,6 +20,7 @@
   "backup_reason_database": "请检查数据库连接设置。",
   "backup_reason_missing": "缺少必要的文件、文件夹或备份工具。",
   "backup_reason_permission": "Persona 服务器无权访问所需的文件或文件夹。",
+  "backup_reason_space": "备份文件夹需要 {need} GB 可用空间，目前只剩 {free} GB。",
   "backup_reason_storage": "Persona 服务器无法读写备份数据。",
   "backup_reason_command": "备份命令已退出，退出码为 {code}。",
   "backup_reason_dump": "数据库导出不完整。",

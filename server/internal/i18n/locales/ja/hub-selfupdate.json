@@ -20,6 +20,7 @@
   "backup_reason_database": "データベースの接続設定を確認してください。",
   "backup_reason_missing": "必要なファイル、フォルダ、またはバックアップツールが見つかりません。",
   "backup_reason_permission": "Persona サーバーには必要なファイルまたはフォルダにアクセスする権限がありません。",
+  "backup_reason_space": "バックアップフォルダには {need} GB の空き容量が必要ですが、残りは {free} GB です。",
   "backup_reason_storage": "Persona サーバーがバックアップデータを読み書きできませんでした。",
   "backup_reason_command": "バックアップコマンドが終了コード {code} で停止しました。",
   "backup_reason_dump": "データベースのダンプが不完全でした。",

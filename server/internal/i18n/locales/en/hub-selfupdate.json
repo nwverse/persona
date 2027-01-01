@@ -20,6 +20,7 @@
   "backup_reason_database": "Check the database connection settings.",
   "backup_reason_missing": "A required file, folder or backup tool is missing.",
   "backup_reason_permission": "The Persona server lacks permission to access a required file or folder.",
+  "backup_reason_space": "The backup folder needs {need} GB free, but only {free} GB is available.",
   "backup_reason_storage": "The Persona server could not read or write backup data.",
   "backup_reason_command": "A backup command exited with code {code}.",
   "backup_reason_dump": "The database dump was incomplete.",

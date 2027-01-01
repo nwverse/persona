@@ -1,9 +1,12 @@
 package db
 
 import (
+	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -87,5 +90,47 @@ func TestALaterHealthTableIsGuardedLikeTheOthers(t *testing.T) {
 		if _, err := d.pool.Exec(ctx, `TRUNCATE `+pgx.Identifier{table}.Sanitize()); err == nil || !strings.Contains(err.Error(), "health legacy TRUNCATE is closed") {
 			t.Errorf("TRUNCATE on %s was not blocked by its guard: %v", table, err)
 		}
+	}
+}
+
+// A snapshot's pg_dump can hold ACCESS SHARE on every table for minutes, and the manager starts again during it. A
+// statement that wants ACCESS EXCLUSIVE waits for all of that even when it changes nothing (DROP TRIGGER IF EXISTS,
+// ALTER TABLE ... IF NOT EXISTS), and every reader queues behind it.
+func TestManagerStartsWhileADumpHoldsItsTables(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	lease := enableHealthAuthorityForTest(t, d)
+	dump, err := d.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dump.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck
+	if _, err := dump.Exec(ctx, `DO $$ DECLARE target text; BEGIN
+		FOR target IN SELECT format('%I.%I', schemaname, tablename) FROM pg_tables WHERE schemaname = current_schema() LOOP
+			EXECUTE 'LOCK TABLE ' || target || ' IN ACCESS SHARE MODE';
+		END LOOP; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	// The migration connection drops the pool's own lock_timeout, so bound the whole start as well.
+	start, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	again, err := Open(start, os.Getenv("PERSONA_TEST_DATABASE_URL"), AllSets,
+		WithSessionTimeouts(time.Minute, 300*time.Millisecond))
+	if err != nil {
+		t.Fatalf("open waited for the dump: %v", err)
+	}
+	defer again.Close()
+	again.SetWriterLease(lease)
+	if err := again.EnableHealthAuthority(start); err != nil {
+		t.Fatalf("the Health guards waited for the dump: %v", err)
+	}
+	if err := again.CheckHealthAuthorityStartup(start); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.PutSetting(start, "fixture.during_dump", "written"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if ok, err := again.Setting(start, "fixture.during_dump", &got); err != nil || !ok || got != "written" {
+		t.Fatalf("setting = %q, %t, %v", got, ok, err)
 	}
 }

@@ -1,7 +1,6 @@
 package updateprogram
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -74,22 +73,10 @@ func TestPrepareRuntimeReusedToolsForBackup(t *testing.T) {
 	_, legacyBin, _ := seedRuntimeReusedTool(t, home, false)
 	r := extension.NewRegistry(filepath.Join(home, "extensions"), nil, nil, 0)
 
-	// External quiesce does not mutate before its quiesce hook runs.
-	PrepareRuntimeReusedToolsForBackup(home, false)
-	if got := r.Tools("demo-ext", "1.0.0"); len(got) != 1 || got[0].Bin != legacyBin {
-		t.Fatalf("builtin=false should leave legacy bin untouched, got %+v", got)
-	}
-	if BackupContext(context.Background(), home, true) != context.Background() {
-		t.Fatal("builtin=true should not wrap context with external quiesce hook")
-	}
-	if BackupContext(context.Background(), home, false) == context.Background() {
-		t.Fatal("builtin=false should attach external quiesce hook to context")
-	}
-
-	// Built-in pause migrates deferred legacy links into machine-tools/ before archiving.
-	PrepareRuntimeReusedToolsForBackup(home, true)
+	// Deferred legacy links move into machine-tools/ once writers are stopped.
+	PrepareRuntimeReusedToolsForBackup(home)
 	if got := r.Tools("demo-ext", "1.0.0"); len(got) != 1 || got[0].Bin == legacyBin {
-		t.Fatalf("builtin=true should migrate legacy bin, got %+v", got)
+		t.Fatalf("the legacy bin was not migrated, got %+v", got)
 	}
 	if _, err := os.Stat(filepath.Dir(legacyBin)); !os.IsNotExist(err) {
 		t.Fatalf("legacy dir still exists after backup prep: %v", err)

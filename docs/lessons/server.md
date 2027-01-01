@@ -4492,3 +4492,11 @@ rejects as a reused id — escaped earlier unit tests because the node side and 
 fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
 store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
 not drop the timestamp before the runtime hears its answer.
+
+## A dump that outlives its writer pause shares the database with a starting manager (#52587)
+
+`pg_dump` holds `ACCESS SHARE` on every table until it finishes. Once the development backup exported after writers
+resumed, the assistant started during the dump and crash-looped: `InstallHealthAuthorityGuards` ran `DROP TRIGGER IF EXISTS`
+on every start, which needs `ACCESS EXCLUSIVE` even with nothing to drop. Use `CREATE OR REPLACE TRIGGER`, and look up a
+name before dropping it. `TestManagerStartsWhileADumpHoldsItsTables` runs the startup with every table held. The reverse also
+bites: a queued exclusive lock blocks the dump behind it, so bound the dump's lock wait.
