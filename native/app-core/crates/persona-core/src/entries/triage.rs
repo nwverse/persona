@@ -7,18 +7,10 @@ use super::agents::Work;
 use super::input::{Binding, HOUR, ReviewState, Time, Todo, View};
 use super::{Place, Slot, Status};
 use crate::ids_wire::TodoID;
+use crate::todo::{normalized_pr as pr, related_keys};
 
 fn present(s: &Option<String>) -> bool {
     s.as_ref().is_some_and(|s| !s.is_empty())
-}
-
-fn pr(url: &str) -> String {
-    url.trim()
-        .split(['#', '?'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('/')
-        .to_lowercase()
 }
 
 impl Todo {
@@ -283,42 +275,9 @@ impl Slot<'_> {
     }
 }
 
-/// Work identity crosses plans. Plan membership alone connects only closed siblings, never an unrelated
-/// active sibling. Follow transitive matches in both graphs without repeatedly scanning all tasks.
 fn identity(t: &Todo, closed: bool) -> Vec<String> {
-    let mut keys = Vec::new();
-    if let Some(url) = t.pr_url.as_deref().map(pr).filter(|s| !s.is_empty()) {
-        keys.push(format!("pr:{url}"));
-    }
-    if let Some(issue) = t.title.split('#').skip(1).find_map(|part| {
-        let n = part.bytes().take_while(u8::is_ascii_digit).count();
-        ((2..=7).contains(&n)
-            && !part
-                .as_bytes()
-                .get(n)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
-        .then_some(&part[..n])
-    }) {
-        keys.push(format!("issue:{issue}"));
-    }
-    let title: String = t
-        .title
-        .to_lowercase()
-        .chars()
-        .filter(|&c| {
-            !c.is_whitespace()
-                && !unicode_general_category::get_general_category(c)
-                    .abbreviation()
-                    .starts_with(['P', 'S'])
-        })
-        .collect();
-    if title.chars().count() >= 6 {
-        keys.push(format!("title:{title}"));
-    }
-    if closed && let Some(plan) = t.plan_id.as_deref().filter(|p| !p.is_empty()) {
-        keys.push(format!("plan:{plan}"));
-    }
-    keys
+    let plan = if closed { t.plan_id.as_deref() } else { None };
+    related_keys(&t.title, t.pr_url.as_deref(), plan)
 }
 
 pub(super) fn superseded(input: &super::Input) -> HashSet<&TodoID> {

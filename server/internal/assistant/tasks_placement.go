@@ -559,7 +559,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := permconfirm.ValidateTaskPermissionStart(confirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permconfirm.PermissionWorkspace(t.WorkspaceResolved, t.Machine, t.Cwd, t.Workspace), t.backendHost(), resolved, fit); err != nil {
 		return "", "", err
 	}
-	sourceCwd, sourceRunDir, launched := t.Cwd, taskRunDir(*t), false
+	sourceCwd, sourceRunDir, launched, launchTried := t.Cwd, taskRunDir(*t), false, false
+	preResolved, preWorktree, preRepo := t.WorkspaceResolved, t.confirmedWorktree, t.Repo
+	hadCreatedWorktree := preResolved != nil && preResolved.Created
 	if err = s.admitTaskWorkspace(ctx, t); err != nil {
 		return "", "", err
 	}
@@ -570,16 +572,32 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 			if t.usesPreparedWorkspace() {
 				s.releaseUnusedBackendStart(ctx, t)
-			} else if t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
-				var hold *standingLaunchHoldError
-				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				remErr := s.call(rctx, t.Machine, "worktree.remove", map[string]any{"path": t.WorkspaceResolved.Path}, nil)
-				rcancel()
-				if remErr == nil && errors.As(err, &hold) {
-					hold.releasedWorktree = true
-				} else if remErr != nil {
-					s.logf("task %s: release unused worktree %s: %v", t.TodoID, t.WorkspaceResolved.Path, remErr)
+				return
+			}
+			// Release only a checkout this admission created before launching; a tried or preexisting one stays for retry.
+			if launchTried || hadCreatedWorktree || t.WorkspaceResolved == nil || t.WorkspaceResolved.Path == "" {
+				return
+			}
+			path, hold := t.WorkspaceResolved.Path, new(standingLaunchHoldError)
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			remErr := s.call(rctx, t.Machine, "worktree.remove", map[string]any{"path": path}, nil)
+			rcancel()
+			if remErr != nil {
+				s.logf("task %s: release unused worktree %s: %v", t.TodoID, path, remErr)
+				return
+			}
+			hold.releasedWorktree = errors.As(err, &hold)
+			t.WorkspaceResolved, t.Cwd, t.confirmedWorktree, t.Repo = preResolved, sourceCwd, preWorktree, preRepo
+			if t.planID != "" {
+				pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+				if perr := s.patchPlanTask(pctx, t.planID, t.planIndex, func(pt *PlanTask) {
+					if sameStartSettlement(*pt, *t) {
+						pt.Cwd, pt.Repo, pt.WorkspaceResolved, pt.confirmedWorktree = t.Cwd, t.Repo, t.WorkspaceResolved, t.confirmedWorktree
+					}
+				}); perr != nil {
+					s.logf("task %s: restore plan workspace after worktree removal: %v", t.TodoID, perr)
 				}
+				pcancel()
 			}
 		}()
 	}
@@ -963,6 +981,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				return &gatewayQueueStateError{cause: err}
 			}
 		}
+		launchTried = true
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
 				bindCtx = context.WithValue(bindCtx, launchAttemptedKey{}, t.launchAttempted)
@@ -1268,32 +1287,12 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 }
 
 // startWithCodexRoute runs start, calling asksInTerminal once when Codex falls back to a terminal its approvals and
-// questions wait in: a note for the task, never a conversation row. plan and bypassPermissions starts never ask
-// (enforce_readonly under another mode can); worker-spawned subagents (an empty todoID) are their parent's business.
-// A typed pre-launch refusal is safe to retry; never replay an uncertain start.
+// questions wait in (taskapp.StartWithCodexRoute).
 func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]any, start func() error, asksInTerminal func()) error {
-	effort, _ := params["effort"].(string)
-	if agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
-		return start()
-	}
-	mode, _ := params["permission_mode"].(string)
-	mode = strings.TrimSpace(mode)
-	if mode == proto.ModeBypass {
-		params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
-		return start()
-	}
-	// Without the parameter the node picks the same route and falls back in one call.
-	if todoID == "" || mode == proto.ModePlan {
-		return start()
-	}
-	params["codex_effort_fallback"] = proto.CodexFallbackNotify
-	err := start()
-	if task, ok := s.todoNow(todoID); !refusedWith(err, proto.CodeCodexEffortTerminal) || !ok || task.DoneAt != nil {
-		return err
-	}
-	params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
-	asksInTerminal()
-	return start()
+	return taskapp.StartWithCodexRoute(todoID, agent, params, start, asksInTerminal, func() bool {
+		task, ok := s.todoNow(todoID)
+		return ok && task.DoneAt == nil
+	}, func(err error) bool { return refusedWith(err, proto.CodeCodexEffortTerminal) })
 }
 
 // saveTaskWhy sets t's reason line, on its stored card too: a settlement may never come, or see no change to save.

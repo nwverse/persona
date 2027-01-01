@@ -9,6 +9,7 @@ mod markdown_syntax;
 mod projection_input;
 #[cfg(any(feature = "chat-search", feature = "session-search"))]
 mod search_card;
+mod todo;
 
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
@@ -37,6 +38,7 @@ pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
 pub mod transport;
+pub mod triage;
 pub mod turns;
 pub mod viewed_images;
 pub mod wire_envelope;

@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// `ExtensionViewModel.opens(_:item:owner:)` belongs to the `Persona` target (`MainActor` default isolation).
 @MainActor

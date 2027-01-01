@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Where an agent works: the repository and the working tree in it. The host may name the repository (`repo_root`,
 /// #2840: Paseo keeps its worktrees under its own folder): a working directory inside it is its main checkout, any other

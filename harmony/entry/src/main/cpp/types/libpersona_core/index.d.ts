@@ -18,6 +18,7 @@ export interface PersonaCoreNative {
   coreProjectAgentViews(input: string): string;
   coreProjectNeedsYou(input: string): string;
   coreProjectEntries(input: string): string;
+  coreProjectTriage(input: string): string;
   coreProjectSessionSearch(input: string): string;
   coreProjectChatSearch(input: string): string;
   coreProjectInbox(input: string): string;

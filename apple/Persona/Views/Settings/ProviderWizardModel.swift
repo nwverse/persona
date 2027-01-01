@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// A managed launcher's name as the hub takes it.
 enum LauncherName {

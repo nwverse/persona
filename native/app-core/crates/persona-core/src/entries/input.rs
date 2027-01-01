@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::ids_wire::{ConversationID, InteractionID, MachineID, SessionID, TodoID};
+use crate::ids_wire::{ConversationID, InteractionID, TodoID};
+pub(super) use crate::todo::{ReviewState, SessionKey as Key};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,20 +59,6 @@ impl Time {
         let delta = i128::from(hours) * HOUR + i128::from(minutes) * (HOUR / 60);
         let utc = crate::state::utc_timestamp(&format!("{local}Z"))?;
         Some(Self(if sign == b'+' { utc - delta } else { utc + delta }))
-    }
-}
-
-#[derive(Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(super) struct Key {
-    pub machine_id: MachineID,
-    pub session_id: SessionID,
-}
-
-impl Key {
-    fn valid(&self) -> bool {
-        !self.machine_id.as_str().trim().is_empty()
-            && !self.machine_id.as_str().contains('/')
-            && !self.session_id.as_str().trim().is_empty()
     }
 }
 
@@ -234,20 +221,6 @@ pub(super) struct Supervision {
     pub updated_at: Option<Time>,
     #[serde(default)]
     pub reviews: Vec<Review>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ReviewState {
-    PendingReview,
-    NeedsUser,
-    Accepted,
-    Cancelled,
-    Parked,
-    UserCheck,
-    #[default]
-    #[serde(other)]
-    Unknown,
 }
 
 #[derive(Debug, Deserialize)]

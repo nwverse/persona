@@ -1445,8 +1445,9 @@ already holds that lock outside its timeout.
   profiles and generates and inspects the full project when `xcodegen` is installed; the ordinary project still
   embeds all four targets.
 - **A lean build says when it skipped what the branch changed.** The watch app compiles `apple/Shared/`, `PersonaWire`
-  and `PersonaClientInfo` for watchOS 10. The share extension builds them as an app extension. A lean build alone
-  cannot catch an unavailable watch API or an extension-unsafe call. When the branch, against its merge base with
+  and `PersonaClientInfo` for watchOS 10. The share extension builds them as an app extension. Even a change to shared
+  values like `MachineRef` or `SessionKey` needs the whole build: a lean build cannot catch an unavailable watch API
+  or an extension-unsafe call. When the branch, against its merge base with
   `origin/main` and with uncommitted and new files counted, changes `apple/Shared/`, `apple/Packages/PersonaWire/`,
   `apple/Packages/PersonaClientInfo/`, `apple/PersonaWatch/`, `apple/PersonaWatchWidgets/` or `apple/PersonaShare/`,
   `sim.sh` prints one line naming the check (`scripts/app/lean-build-note.sh`):
@@ -1641,6 +1642,14 @@ widgets and extensions included. Its tests run with `xcrun swift test --package-
 -warnings-as-errors`, as the `packages` lane of `scripts/ci/apple.sh` runs them (#12734). The flag on the command line also
 applies to a package's dependencies, so PersonaWire must build without warnings for any package that depends on it to pass
 the same flag; a file inside the package never imports `PersonaWire` itself.
+
+For identity (#50641), run `swift test --package-path apple/Packages/PersonaWire -c debug -Xswiftc -warnings-as-errors
+-Xswiftc -strict-concurrency=complete` and repeat with `-c release`. `SessionIdentityTests` use the public API to read
+old paths and draft keys, compare sorted JSON bytes and check that identical IDs in different groups stay distinct.
+Keep `MultiHubTests`, `AgentsTabNavigationTests`, `PhoneChatsTests`, `RecentChatsTests` and `SyncCacheIsolationTests`
+in `PersonaTests`: only the host can test an unqualified link against live groups or restore a chat from disk.
+Build the full offline test graph before selecting suites, then check the whole project, core-only, Vision and lean
+separately. See [the package gates](../apple/package-slices.md#gate-for-every-slice) for the cross-worktree cache comparison.
 
 **PersonaAppCore** (`apple/Packages/PersonaAppCore`, #49263): the iOS and Vision apps share refresh scheduling. The lean
 build includes it; the watch and extensions do not. Run `swift test --package-path apple/Packages/PersonaAppCore -Xswiftc

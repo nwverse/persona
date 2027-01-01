@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 @MainActor struct PersonalAgentEntryTests {
     private let sessions = #"{"sessions":[{"id":"bridge:a","source":"bridge","sessionKey":"a","provider":"muse","title":"Example conversation","canSend":true,"unreadCount":0,"rankTimeMs":1800000000000}]}"#

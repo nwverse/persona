@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Switching an SSH computer to Persona Link (#10662, docs/operations/link.md "Switching from SSH").
 ///
