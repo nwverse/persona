@@ -2,12 +2,12 @@ package hub
 
 import (
 	"context"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/updatelayers"
-	"time"
 )
 
 func upgradeRequestedBy(ctx context.Context) updateprogram.Requester {
@@ -79,22 +79,14 @@ func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	return f
 }
 
-func (m *Machine) activityLocked(deploying bool, list, archived []proto.Session) updateprogram.MachineActivity {
-	localSlot := false
-	if m.hub != nil {
-		localSlot = m.hub.slot != nil
-	}
-	return updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
-		LocalSlot: localSlot, Deploying: deploying,
-		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived}
-}
-
 func (m *Machine) activity() updateprogram.MachineActivity {
 	deploying := m.snapshot().Deploying
 	list, archived := m.keptWhole()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.activityLocked(deploying, list, archived)
+	return updateprogram.NewMachineActivity(updateprogram.MachineActivityInput{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+		LocalSlot: m.hub != nil && m.hub.slot != nil, Deploying: deploying,
+		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived})
 }
 
 func (h *Hub) updateBusy() []busyItem { return updateprogram.ActivityBusy(h.busyFleet()) }
@@ -121,10 +113,13 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	return updateprogram.ActivityRefusalBusy(err, shown, name, sessions, lang)
 }
 
+// verifyIdleOf checks the live fleet; only the final check (reserve) reserves admission. A non-zero deadline is the
+// ordinary update switch (hosted nodes exempt), zero is the controlled-migration roster (all must prove idle).
 func (h *Hub) verifyIdleOf(reserve bool, until time.Time, asked func(owner string) bool) error {
 	return updateprogram.VerifyIdleOf(until, h.idleFleet(!until.IsZero()), asked, reserve)
 }
 
+// idleFleet supplies the roster facts; Source runs under m.mu and only assembles the IdleSource; RPCs happen after unlock.
 func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
 	return updateprogram.IdleFleet[*Machine]{
 		Machines:     h.reg().MachinesNow,
@@ -137,11 +132,12 @@ func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
 			cards := updateprogram.UnwaitedCards(pendingCards)
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			activity := m.activityLocked(false, m.sessions, nil)
+			activity := updateprogram.NewMachineActivity(updateprogram.MachineActivityInput{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+				LocalSlot: m.hub != nil && m.hub.slot != nil,
+				Offline:   !m.online && !m.warmLocked(time.Now()), Sessions: m.sessions})
 			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.owner, activity, cards,
 				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), hubSwitch)
 		},
-		Activity: (*Machine).activity, Fleet: h.busyFleet,
-		BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
+		Activity: (*Machine).activity, Fleet: h.busyFleet, BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
 	}
 }

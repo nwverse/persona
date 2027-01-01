@@ -184,8 +184,9 @@ func TestVerifyIdleMissingEntryKeepsEmptyID(t *testing.T) {
 		},
 		Fleet: func() BusyFleet { return BusyFleet{} },
 	}
-	_, reason, ok := IdleRefusalParts(VerifyIdleOf(time.Time{}, fleet, func(string) bool { return true }, true))
-	if !ok || reason != "missing_from_device_roster" {
-		t.Fatalf("refusal ok=%v reason=%q", ok, reason)
+	device, reason, ok := IdleRefusalParts(VerifyIdleOf(time.Time{}, fleet, func(string) bool { return true }, true))
+	if !ok || device != "" || reason != "missing_from_device_roster" {
+		t.Fatalf("refusal=%v ok=%v device=%q reason=%q, want empty device and %q",
+			device, ok, device, reason, "missing_from_device_roster")
 	}
 }

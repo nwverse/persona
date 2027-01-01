@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/hubedge"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/update"
 	"os"
 	"runtime"
 	"slices"
@@ -15,6 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // The edge switches only after the updated binary is ready.
@@ -108,6 +109,7 @@ func TestUpdateConfirmYieldsToAClaimedRollback(t *testing.T) {
 	requireThat(t, !h.upd.Confirmed.Load() && h.upd.View().State != "updated", "confirmed a claimed update: %+v", h.upd.View())
 	requireNoError(t, update.ReturnClaim(marker)) // the claim is still the supervisor's
 }
+
 func TestEdgeOffAllowsDockerAndKeepsWindowsAndEnvOptOut(t *testing.T) {
 	t.Setenv("PERSONA_HOME", shortTempDir(t))
 	t.Setenv(EnvEdge, "")
@@ -197,15 +199,18 @@ func TestUpdateHandoverBusyRespectsLimitsAndUpdateNow(t *testing.T) {
 		requireNoError(t, resultError(h.upd.Check(ctx)))
 		go h.upd.Install(ctx, true)
 		waitForUpdate(t, h.upd, "waiting_idle", func() bool { return h.upd.View().State == "waiting_idle" })
+
 		off := false
 		h.upd.Mu.Lock()
 		h.upd.Settings.Auto = &off
 		h.upd.Mu.Unlock()
+
 		waitForUpdate(t, h.upd, "failed after auto off", func() bool { return h.upd.View().State == "failed" })
 		if b, _ := os.ReadFile(target); string(b) != "#!/bin/sh\necho old\n" {
 			t.Fatal("old binary was not restored")
 		}
 	})
+
 	t.Run("grace period ceiling", func(t *testing.T) {
 		p := newPublisher(t, "v2-202611021700", 202611021700)
 		h, _, target, _ := updatingHub(t, p, "release")
@@ -220,14 +225,17 @@ func TestUpdateHandoverBusyRespectsLimitsAndUpdateNow(t *testing.T) {
 			close(done)
 			return nil
 		}
+
 		ctx := context.Background()
 		requireNoError(t, resultError(h.upd.Check(ctx)))
 		requireNoError(t, h.upd.Begin(ctx, false))
+
 		receiveWithin(t, done, 5*time.Second, "retry after activity deadline")
 		if b, _ := os.ReadFile(target); string(b) != string(p.script) || h.upd.ForceRequested() {
 			t.Fatal("failed to switch normally at the deadline")
 		}
 	})
+
 	t.Run("update now", func(t *testing.T) {
 		p := newPublisher(t, "v2-202611021700", 202611021700)
 		h, m, _, _ := updatingHub(t, p, "release")

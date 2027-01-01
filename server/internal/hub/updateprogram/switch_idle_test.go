@@ -433,6 +433,38 @@ func TestNativeProofCannotOutliveRemainingGrace(t *testing.T) {
 	}
 }
 
+type deadlineActivity struct {
+	Activity
+	items []BusyItem
+}
+
+func (a deadlineActivity) Busy() []BusyItem { return a.items }
+
+// The ordinary update switch names the non-resident computer while its shared deadline is still ahead, and stops
+// waiting once that deadline is over.
+func TestHandoverDeadlineNamesBusyComputerThenReleases(t *testing.T) {
+	items := []BusyItem{{MachineID: "studio", Machine: "Studio", Code: BusyConversationTurn}}
+	u := &coordinator{FrontWait: NewFrontWait(nil, nil)}
+	u.hub = HubPorts{Activity: deadlineActivity{items: items}}
+	within := func(until time.Time) error {
+		var blocked error
+		_, _ = u.FrontWait.Handover(until, func() error {
+			blocked = u.CanHandoverIdle(false)
+			return nil
+		})
+		return blocked
+	}
+
+	err := within(time.Now().Add(time.Minute))
+	device, reason, ok := IdleRefusalParts(err)
+	if !ok || device != "studio" || reason != BusyConversationTurn {
+		t.Fatalf("before the deadline blocked=%v (%q,%q,%v), want studio/%s", err, device, reason, ok, BusyConversationTurn)
+	}
+	if err := within(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("after the deadline the switch was released: %v", err)
+	}
+}
+
 func TestUncertainSessionsShareOneComputerReason(t *testing.T) {
 	m := MachineActivity{ID: "box", Sessions: []proto.Session{
 		{SessionID: "working", Status: proto.StatusWorking},

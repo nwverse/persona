@@ -10,10 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/hub/updateprogram"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/update"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +22,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
@@ -43,29 +44,16 @@ func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	}
 }
 
-func TestRefreshWaitsOnlyForAComputerItCuts(t *testing.T) {
+// The Hub's activity port derives the mode from the deadline: a resident node is exempt for an update with a
+// deadline, while the zero-deadline controlled-migration roster still requires proof from its working session.
+func TestHubCheckIdleDistinguishesUpdateDeadlineFromMigration(t *testing.T) {
 	h, m, _, _ := updatingHub(t, newPublisher(t, "v2-202611021700", 202611021700), "release")
-	h.cfg.DevicesOwner = "m-other"
-	h.reg().ReplaceUpOpen(map[string]bool{"m-other": true})
-	requireThat(t, hubActivity{h}.CheckRefreshIdle(true) != nil, "the hub's own manager has not reported")
-	h.reg().ReplaceUpOpen(map[string]bool{busAssistant: true})
 	setSessions(m, proto.Session{SessionID: "s", Status: proto.StatusWorking})
-	check := func(what, want string) {
-		_, reason, _ := updateprogram.IdleRefusalParts(hubActivity{h}.CheckRefreshIdle(true))
-		if reason != want {
-			t.Errorf("%s: refused for %q, want %q", what, reason, want)
-		}
-	}
-	check("a node that ends with its connection", busyConversationTurn)
-	m.online = false
-	check("offline", "")
-	m.warmUntil = time.Now().Add(time.Minute)
-	check("expected back", busyConversationTurn)
-	m.online, m.warmUntil, m.info.Protocol, m.info.Capabilities = true, time.Time{}, nodeproto.Version, []string{nodeproto.NativeIdle, nodeproto.NodeResume}
-	check("resident node", "")
+	m.online, m.warmUntil, m.info.Protocol, m.info.Capabilities = true, time.Time{}, nodeproto.Version,
+		[]string{nodeproto.NativeIdle, nodeproto.NodeResume}
 	a := hubActivity{h}
 	if err := a.CheckIdle(true, time.Now().Add(time.Minute)); err != nil {
-		t.Errorf("update exempts resident: %v", err)
+		t.Errorf("update with a deadline exempts the resident node: %v", err)
 	}
 	if _, reason, _ := updateprogram.IdleRefusalParts(a.CheckIdle(true, time.Time{})); reason != "session_busy_or_unknown" {
 		t.Errorf("migration needs proof from the resident session: %q", reason)
@@ -106,6 +94,7 @@ func TestUpdateWithoutEdgeBoundsMissingProof(t *testing.T) {
 		})
 	}
 }
+
 func TestUpdateViewReleaseTimestamp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

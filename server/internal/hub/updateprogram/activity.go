@@ -28,6 +28,26 @@ type machineActivity struct {
 	Archived  []proto.Session
 }
 
+// MachineActivityInput is the machine facts read under the machine lock for a restart check.
+type MachineActivityInput struct {
+	ID, Name  string
+	Info      proto.NodeInfo
+	Local     bool
+	LocalSlot bool // this hub owns the front-process slot (hubedge)
+	Deploying bool
+	Offline   bool // not connected, and not expected back from a restart of the hub or its manager
+	Sessions  []proto.Session
+	Archived  []proto.Session
+}
+
+// NewMachineActivity assembles the restart-relevant state from facts captured under the machine lock.
+func NewMachineActivity(in MachineActivityInput) MachineActivity {
+	return machineActivity{
+		ID: in.ID, Name: in.Name, Info: in.Info, Local: in.Local, LocalSlot: in.LocalSlot,
+		Deploying: in.Deploying, Offline: in.Offline, Sessions: in.Sessions, Archived: in.Archived,
+	}
+}
+
 // restartCuts: replacing the front process, which restarts the hub and nothing on the computer, can cut work there. A
 // resident node (nodeproto.NodeResume, which only it announces) keeps its sessions for the next connection. Any other
 // node ends with its connection, so an offline computer has none, unless one is being installed there over that

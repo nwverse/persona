@@ -2,17 +2,19 @@ package hub
 
 import (
 	"context"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/update"
-	"time"
 )
 
 // The hub's update source (docs/operations/hub-update.md "Update source", #4522): where it reads latest.json and
 // downloads releases from, and through which proxy. The build says where (-X main.updateURL); hub.json's update.url
 // says otherwise without a new build, and update.proxy sends these requests alone through a proxy: the rest of what
 // the hub talks to never goes through it.
+
 // Where the update source came from (updateView.UpdateFrom).
 const (
 	updateFromConfig = updateprogram.UpdateFromConfig
