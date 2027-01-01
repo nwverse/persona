@@ -25,6 +25,8 @@
     "i18n-catalogs.ts",
     "page-tokens.ts",
     "source-offsets.ts",
+    "test-first-reads.ts",
+    "test-pool.ts",
     "test-scheduling.ts",
     "third-party-licenses.ts",
     "scripts/browser-extension-zip.ts"

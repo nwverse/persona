@@ -5,7 +5,7 @@
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { seedAgentsDisplay } from "../lib/agents-display";
 
 vi.hoisted(() => {
@@ -16,6 +16,7 @@ import { t } from "../i18n";
 import { connect, refresh, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -74,6 +75,8 @@ const tabs = () => [...block().querySelectorAll<HTMLButtonElement>("[data-machin
 /** The Agents shown under the controls, the Pinned group aside. */
 const listed = () => [...block().querySelectorAll<HTMLElement>("a, [role=link], button")].map((e) => e.textContent ?? "").filter((x) => sessions.some((s) => x.includes(s.title!)));
 const headings = () => machines.map((m) => m.name).filter((name) => [...block().querySelectorAll("button[aria-expanded]")].some((b) => b.textContent?.includes(name)));
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   localStorage.clear();

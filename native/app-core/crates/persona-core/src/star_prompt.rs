@@ -92,7 +92,12 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
         return Err(INVALID);
     }
     let input: Record<Input> = serde_json::from_str(json).map_err(|_| INVALID)?;
-    serde_json::to_string(&input.state.step(input.event, input.now)?).map_err(|_| "star_prompt: invalid result")
+    let step = input.state.step(input.event, input.now)?;
+    // Even a fresh step is larger than serde_json's initial 128-byte buffer.
+    // Leave room for two i32s, an i64 and all six flags without a reallocation.
+    let mut bytes = Vec::with_capacity(180);
+    serde_json::to_writer(&mut bytes, &step).map_err(|_| "star_prompt: invalid result")?;
+    String::from_utf8(bytes).map_err(|_| "star_prompt: invalid result")
 }
 
 #[cfg(test)]
