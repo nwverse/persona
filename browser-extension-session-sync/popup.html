@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__MSG_extName__</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup">
+    <header class="header">
+      <h1 id="popup-title"></h1>
+      <button id="sign-out-btn" type="button" hidden></button>
+    </header>
+
+    <section id="pairing-view" class="panel" hidden>
+      <h2 id="pairing-heading"></h2>
+      <p id="pairing-hint" class="hint"></p>
+      <form id="connect-form" novalidate>
+        <label id="hub-url-label" for="hub-url-input"></label>
+        <input id="hub-url-input" name="hubUrl" type="url" autocomplete="off" spellcheck="false">
+        <button id="start-signin-btn" type="submit"></button>
+      </form>
+      <div id="pairing-progress" hidden>
+        <p id="pairing-status" role="status"></p>
+        <button id="open-web-auth-btn" type="button"></button>
+        <form id="confirm-form" hidden>
+          <label id="confirm-label" for="confirm-number"></label>
+          <p id="pairing-confirm-hint" class="hint"></p>
+          <input id="confirm-number" name="number" type="text" inputmode="numeric" pattern="[0-9]{2}" maxlength="2" autocomplete="one-time-code">
+          <button id="confirm-btn" type="submit"></button>
+        </form>
+      </div>
+      <p id="pairing-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="main-view" class="panel" hidden>
+      <p id="connection-label" class="hint"></p>
+
+      <h2 id="current-site-heading"></h2>
+      <dl class="facts">
+        <dt id="site-label"></dt>
+        <dd id="site-value"></dd>
+        <dt id="origin-label"></dt>
+        <dd id="origin-value"></dd>
+      </dl>
+      <p id="site-error" class="error" role="alert" hidden></p>
+
+      <h2 id="target-heading"></h2>
+      <label id="machine-label" for="machine-select"></label>
+      <select id="machine-select"></select>
+      <label id="profile-label" for="profile-select"></label>
+      <select id="profile-select"></select>
+
+      <div class="actions">
+        <button id="review-btn" type="button" disabled></button>
+        <button id="revoke-btn" type="button" disabled></button>
+      </div>
+
+      <section id="confirm-sheet" class="sheet" hidden>
+        <h2 id="confirm-heading"></h2>
+        <p id="summary-site"></p>
+        <p id="summary-origin"></p>
+        <p id="summary-target"></p>
+        <p id="summary-cookies"></p>
+        <p id="summary-localstorage"></p>
+        <p id="summary-skipped" hidden></p>
+        <p id="summary-no-values" class="hint"></p>
+        <div class="actions">
+          <button id="push-btn" type="button" disabled></button>
+          <button id="discard-btn" type="button"></button>
+        </div>
+      </section>
+
+      <p id="action-status" role="status"></p>
+      <p id="action-error" class="error" role="alert" hidden></p>
+    </section>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

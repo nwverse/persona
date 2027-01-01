@@ -4,8 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 )
 
 func WriteAppRollout(t *testing.T, home, id, cwd string, written time.Time) string {
@@ -23,4 +27,40 @@ func WriteAppRollout(t *testing.T, home, id, cwd string, written time.Time) stri
 		t.Fatal(err)
 	}
 	return p
+}
+
+// AgeDirs dates every directory under root an hour back, as directories last changed long before a look.
+func AgeDirs(t testing.TB, root string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		return os.Chtimes(p, old, old)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// CountRolloutGlobs counts, until the test ends, rolloutPath's globs under home: perID for one thread's id
+// (rollout-*-<id>*.jsonl*, across history), listings for one directory a new rollout appears in (rollout-*.jsonl*;
+// the trailing * takes in a rollout Codex compressed to .jsonl.zst, #17768).
+func CountRolloutGlobs(t *testing.T, home string) (perID, listings *atomic.Int64) {
+	t.Helper()
+	perID, listings = new(atomic.Int64), new(atomic.Int64)
+	glob := codexhistory.RolloutGlob
+	codexhistory.RolloutGlob = func(pattern string) ([]string, error) {
+		if strings.HasPrefix(pattern, home+string(filepath.Separator)) {
+			if filepath.Base(pattern) == "rollout-*.jsonl*" {
+				listings.Add(1)
+			} else {
+				perID.Add(1)
+			}
+		}
+		return glob(pattern)
+	}
+	t.Cleanup(func() { codexhistory.RolloutGlob = glob })
+	return perID, listings
 }

@@ -227,7 +227,7 @@ func (b *syncBuf) close() {
 // Dial is screen.dial: start the live-screen video helper for a signed-in pair and join its socket to the stream `id`.
 // `x264`: x264 is on for this Mac (#8859), so the helper gets the user's ffmpeg when there is one. Errors: video_unavailable (no helper or no Screen Recording grant), not_signed_in (the paired RFB
 // stream has not passed Screen Sharing's SecurityResult), busy (two video streams already open).
-func (s *Service) Dial(ctx context.Context, params json.RawMessage) (any, error) {
+func (s *Service) Dial(ctx context.Context, params json.RawMessage) (*screenport.DialResult, error) {
 	var p struct {
 		ID        string `json:"id"`
 		Pair      string `json:"pair"`
@@ -260,17 +260,14 @@ func (s *Service) Dial(ctx context.Context, params json.RawMessage) (any, error)
 		s.screens.leave()
 		return nil, err
 	}
-	if linked {
-		return map[string]any{"link": 1}, nil
-	}
-	return map[string]any{}, nil
+	return screenport.NewDialResult(linked), nil
 }
 
 // Reattach rejoins a hub relay to the pair's live screen session (#6398): its RFB channel or, with video, its current
 // video channel. Nothing is dialed or started; the relay must send the session's token first. session_gone when there
 // is no such session (or no live video in it): the phone starts over. This is the module-side counterpart of the
 // node core's port.dial reattach; both drive the same screenport.Session through the same stream host.
-func (s *Service) Reattach(id, pair string, video bool) (any, error) {
+func (s *Service) Reattach(id, pair string, video bool) (*screenport.DialResult, error) {
 	var sess screenport.Session
 	if s.session != nil {
 		sess = s.session(pair)
@@ -288,5 +285,5 @@ func (s *Service) Reattach(id, pair string, video bool) (any, error) {
 		return nil, &rpc.Error{Code: "session_gone", Message: "the screen session ended"}
 	}
 	st.Start(id, relay)
-	return map[string]any{"link": 1}, nil
+	return screenport.NewDialResult(true), nil
 }

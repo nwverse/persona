@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -42,7 +44,7 @@ import (
 // parseAgyConversation validates a runtime session row naming an Antigravity CLI conversation UUID, normalizing the
 // UUID to lowercase. A row whose own session id is already agy-<conversation> is ignored so it cannot suppress itself.
 func parseAgyConversation(id, conv string) (string, bool) {
-	if !runtimeowner.ValidID(id) || !rolloutUUID(conv) {
+	if !runtimeowner.ValidID(id) || !codexrewrite.IsUUID(conv) {
 		return "", false
 	}
 	norm := strings.ToLower(conv)

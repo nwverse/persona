@@ -708,7 +708,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 				map[string]int64{TasksKey: sc.tasksRev, modelKey: -1},
 				map[string]any{TasksKey: curTasks, modelKey: *record})
 			if err != nil {
-				c.host.ObserveStoreWriteErr(err)
+				c.observeStoreWriteErr(err)
 				return err
 			}
 			if saved {
@@ -733,7 +733,7 @@ func (c *Component) saveTaskConfiguredLocked(ctx context.Context, sc *Schedule, 
 		return errors.New("atomic task configuration storage is unavailable")
 	}
 	if err := batch.PutSettings(ctx, map[string]any{TasksKey: tasks, models.ModelRecordKey("task." + id): *record}); err != nil {
-		c.host.ObserveStoreWriteErr(err)
+		c.observeStoreWriteErr(err)
 		return err
 	}
 	sc.acceptTasks(tasks)

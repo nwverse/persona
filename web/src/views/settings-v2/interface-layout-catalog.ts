@@ -2409,6 +2409,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/files.preview-port", titleKey: "settings-ui-layout.item_file_preview_port", descKey: "settings-ui-layout.item_file_preview_port_desc", icon: "web", defaultVisibility: "pinned" },
       { id: "core/files.archive-entry-download", titleKey: "settings-ui-layout.item_file_archive_download", descKey: "settings-ui-layout.item_file_archive_download_desc", icon: "download", defaultVisibility: "pinned" },
       { id: "core/files.archive-filter", titleKey: "settings-ui-layout.item_file_archive_filter", descKey: "settings-ui-layout.item_file_archive_filter_desc", icon: "filter", defaultVisibility: "pinned" },
+      { id: "core/files.preview-signins", titleKey: "machines-browserlogins.layout_item_preview_signins", descKey: "machines-browserlogins.layout_item_preview_signins_desc", icon: "lock", defaultVisibility: "hidden" },
     ],
   },
   {
