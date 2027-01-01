@@ -60,6 +60,7 @@ import java.util.Locale
 import persona.core.contracts.*
 import persona.core.contracts.api.AssistantInboxDraft
 import persona.core.contracts.api.hubCodedFailure
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
@@ -432,7 +433,12 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val visibleFeed = remember(feed, later) { feed.filterNot { it.id in later } }
     val ownEntries = remember(host.conversation, main, todos, host.sessions, requests, plans, visibleFeed, nowMs, restoredMap, hierarchy) {
         val clock = maxOf(nowMs, System.currentTimeMillis())
-        assistantEntries(host.conversation, main, todos, host.sessions, requests, plans.values, visibleFeed, clock, restoredMap, hierarchy)
+        val local = assistantEntries(host.conversation, main, todos, host.sessions, requests, plans.values, visibleFeed, clock, restoredMap, hierarchy)
+        if (ProjectionAdapters.enabled) {
+            ProjectionAdapters.entries(host.conversation, main, todos, host.sessions, requests, plans, visibleFeed, clock, restoredMap, hierarchy, local)
+            ProjectionAdapters.triageGroups(todos, host.sessions, requests, clock, restoredMap)
+        }
+        local
     }
     val trayApplied = remember(ownEntries, hubTray, todos) {
         withTrayRunning(ownEntries, hubTray, todos)
@@ -2294,8 +2300,11 @@ private fun FinishedRow(entry: FinishedEntry, host: AssistantTaskHost, feed: Lis
         openTask(host, todo)
         if (entry.fresh && host.tasks.features?.value?.contains("todo_seen") == true) scope.launch {
             try {
-                val placed = todo.triage({ sessions[it] }, System.currentTimeMillis())
-                if (todo.showsJustFinished(placed, System.currentTimeMillis())) host.tasks.setTodoSeen(todo.id, true, after = placed.last)
+                val clock = System.currentTimeMillis()
+                val placed = todo.triage({ sessions[it] }, clock)
+                val fresh = todo.showsJustFinished(placed, System.currentTimeMillis())
+                if (ProjectionAdapters.enabled) ProjectionAdapters.triage(todo, sessions, clock, placed)
+                if (fresh) host.tasks.setTodoSeen(todo.id, true, after = placed.last)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {

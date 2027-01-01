@@ -103,7 +103,7 @@ func knowsRisks(t *testing.T, n *Node, risks map[string]string) {
 	bin, _ := fakeLarkCLI(t, helps, 0)
 	for key, want := range risks {
 		profile, words, _ := strings.Cut(key, "\x00")
-		if got := n.larkCLI().Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin, Profile: profile}})(strings.Fields(words)); got != want {
+		if got := n.commands.Lookup(larkShellOutput).Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin, Profile: profile}})(strings.Fields(words)); got != want {
 			t.Fatalf("lark-cli says %q is %q, want %q", words, got, want)
 		}
 	}
@@ -126,7 +126,7 @@ func TestLarkCLIRiskMissing(t *testing.T) {
 	helps := map[string]string{"im messages get": larkHelp(t, "im-messages-get")}
 	n := codexTestNode(t)
 	bin, calls := fakeLarkCLI(t, helps, 0)
-	risk := n.larkCLI().Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin}})
+	risk := n.commands.Lookup(larkShellOutput).Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin}})
 	for range 2 {
 		if r := risk([]string{"im", "messages", "get"}); r != larkgate.LarkCLIMissing {
 			t.Fatalf("im messages get: %q", r)
@@ -138,7 +138,7 @@ func TestLarkCLIRiskMissing(t *testing.T) {
 
 	n = codexTestNode(t)
 	bin, calls = fakeLarkCLI(t, helps, 1)
-	risk = n.larkCLI().Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin}})
+	risk = n.commands.Lookup(larkShellOutput).Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: bin}})
 	for range 2 {
 		if r := risk([]string{"im", "messages", "get"}); r != "" {
 			t.Fatalf("a failed help run: %q", r)
@@ -150,7 +150,7 @@ func TestLarkCLIRiskMissing(t *testing.T) {
 
 	n = codexTestNode(t)
 	dir := t.TempDir()
-	risk = n.larkCLI().Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: filepath.Join(dir, "lark-cli")}})
+	risk = n.commands.Lookup(larkShellOutput).Risk(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: filepath.Join(dir, "lark-cli")}})
 	if r := risk([]string{"im", "messages", "get"}); r != "" {
 		t.Fatalf("no lark-cli: %q", r)
 	}
@@ -206,7 +206,7 @@ func TestLarkCLIMissingCommandHasNoCard(t *testing.T) {
 					want = "deny" // the fake owner says no
 				}
 				for i := 1; i <= 2; i++ {
-					decision, reason, err := n.larkCheck(context.Background(), testThread, t.TempDir(), tc.command,
+					decision, reason, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), tc.command,
 						proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 					if cards := fh.interactions(); err != nil || decision != want || len(cards) != i*tc.cards {
 						t.Fatalf("check %d: decision=%q reason=%q err=%v cards=%d, want %s/%d", i, decision, reason, err, len(cards), want, i*tc.cards)

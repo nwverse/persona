@@ -989,8 +989,8 @@ func (rh *RuntimeHost) event(h *runtimeowner.Conn, event string, params json.Raw
 			})
 			if p.WriteSandboxed != nil || p.WriteProfiles != nil {
 				var snapshot execpolicy.Snapshot
-				if node, ok := n.(*Node); ok {
-					snapshot = node.policy.Snapshot()
+				if node, ok := n.(*Node); ok && node != nil {
+					snapshot = node.commands.Policy().Snapshot()
 				}
 				rh.reg.SyncWriteProfile(h, snapshot, p.PIDs, p.WriteSandboxed, p.WriteProfiles)
 			}

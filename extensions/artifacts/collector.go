@@ -70,8 +70,18 @@ type hubSessionItem struct {
 // numbers mean something else.
 type itemsPage struct {
 	Items     []hubSessionItem `json:"items"`
+	ToSeq     int              `json:"to_seq"`
 	MoreAfter bool             `json:"more_after"`
 	History   string           `json:"history"`
+}
+
+// last is the highest sequence number covered by the page, including filtered spans reported only via to_seq.
+func (p itemsPage) last() int {
+	last := p.ToSeq
+	for _, it := range p.Items {
+		last = max(last, it.Seq)
+	}
+	return last
 }
 
 type sessionInfo struct {
@@ -166,10 +176,7 @@ func (s *realHubSource) SessionItems(ctx context.Context, machineID, sessionID s
 func (s *realHubSource) SessionEnd(ctx context.Context, machineID, sessionID string) (last int, err error) {
 	var page itemsPage
 	err = s.getJSON(ctx, fmt.Sprintf("/api/v1/sessions/%s/%s/items?limit=1&lazy_images=1", url.PathEscape(machineID), url.PathEscape(sessionID)), &page)
-	for _, it := range page.Items {
-		last = max(last, it.Seq)
-	}
-	return last, err
+	return page.last(), err
 }
 
 func (s *realHubSource) MayRead(ctx context.Context, convID string, after int) error {
@@ -590,6 +597,7 @@ func (c *Collector) read(focus Focus, cv *conversation, anew bool) {
 // conversation, and nothing of it is shown before a page of lines that belongs to the same history.
 func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, saved *savedConversation, show func(found *conversation)) error {
 	persona, last := focus.MachineID == "", 0
+	cv.blind = false
 	first := cv.after == 0
 	if cv.host == "" && saved != nil {
 		cv.host = saved.Host
@@ -668,10 +676,7 @@ func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, s
 			read = ahead
 		}
 		got, err := read()
-		out := page[itemsPage]{body: got, more: got.MoreAfter, upto: after}
-		for _, it := range got.Items {
-			out.upto = max(out.upto, it.Seq)
-		}
+		out := page[itemsPage]{body: got, more: got.MoreAfter, upto: max(after, got.last())}
 		return out, err
 	}, func(got itemsPage, left int) {
 		if !cv.whole && last > 0 && (cv.history == "" || got.History == cv.history) {
@@ -695,16 +700,26 @@ func (c *Collector) readOn(ctx context.Context, focus Focus, cv *conversation, s
 // findSession finds the session behind a Persona conversation, and its last line. The hub does not say which computer
 // it is on, so the computers are asked, the hub's own first; blind when none has it for this extension.
 func (c *Collector) findSession(ctx context.Context, id string, cv *conversation) (last int, err error) {
+	cv.blind = false
 	machines, err := c.source.Machines(ctx)
 	if err != nil {
 		return 0, err
 	}
 	slices.SortStableFunc(machines, func(a, b hubMachine) int { return cmp.Compare(c.remote(a), c.remote(b)) })
+	var lookupErr error
 	for _, m := range machines {
-		if last, err := c.source.SessionEnd(ctx, m.ID, id); err == nil {
+		last, err := c.source.SessionEnd(ctx, m.ID, id)
+		if err == nil {
 			cv.host = m.ID
+			cv.blind = false
 			return last, nil
 		}
+		if !errors.Is(err, errGone) && lookupErr == nil {
+			lookupErr = err
+		}
+	}
+	if lookupErr != nil {
+		return 0, lookupErr
 	}
 	cv.blind = true
 	return 0, nil
@@ -716,6 +731,7 @@ func (c *Collector) addItems(ctx context.Context, id string, cv *conversation, p
 		cv.history = page.History
 	}
 	start := cv.after
+	cv.after = max(cv.after, page.ToSeq)
 	for _, it := range page.Items {
 		if it.Seq <= start { // a computer that does not page this way answers everything
 			continue

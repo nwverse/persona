@@ -102,7 +102,7 @@ func SuccessorAgent(lastAgent string, resolved assistantwire.ResolvedLaunchWire,
 }
 
 // ApplySuccessorPermissionParams sets boundary constraints and permission_mode on the successor start params.
-func ApplySuccessorPermissionParams(params map[string]any, resolved *assistantwire.ResolvedLaunchWire, bc *proto.BoundaryConstraints, lastMode string, picked, readonlyTier, confirmed bool, fit dispatchcap.TaskLauncher, allowAll func()) {
+func ApplySuccessorPermissionParams(params map[string]any, resolved *assistantwire.ResolvedLaunchWire, bc *proto.BoundaryConstraints, lastMode string, picked, readonlyTier, confirmed bool, fit rolepipeline.StartLauncher, allowAll func()) {
 	if bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
