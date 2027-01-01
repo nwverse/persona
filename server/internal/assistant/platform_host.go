@@ -460,9 +460,7 @@ func (s *Service) models() *models.Component {
 		return c
 	}
 	s.modelsComponent.CompareAndSwap(nil, assembly.NewModels(s, s, s, s, assembly.ModelsPorts{
-		AdmissionLauncherGroups:  s.admissionLauncherGroups,
-		AssistantDefaultLauncher: s.assistantDefaultLauncher,
-		AssistantID:              func() string { return s.id },
+		AdmissionLauncherGroups: s.admissionLauncherGroups,
 		ModelPurposeAllowed: func(ctx context.Context, purpose string) bool {
 			v, _ := s.settingsLastGood(ctx)
 			return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
@@ -471,9 +469,9 @@ func (s *Service) models() *models.Component {
 		RootMachine:             func(sid, machine string) string { return s.rootMachine(machine, sid) },
 		SameConversationMachine: s.logicalHistory().SameConversationMachine,
 		DeviceLayer:             func() models.DeviceLayer { return s.devs },
-		ExternalScope:           s.externalScope,
-		ExternalStartScope:      s.externalStartScope,
-		GatewayPool:             s.gatewayPool,
+		ExternalScope: func(ctx context.Context, machine, sid string, pick models.ModelPick) (allowed, starting bool) {
+			return s.externalScope(ctx, machine, sid), s.externalStartScope(ctx, machine, sid, pick)
+		},
 		LogicalAdapterPick:      s.logicalHistory().LogicalAdapterPick,
 		LogicalExecutionMachine: s.logicalExecutionMachine,
 		LogicalIndex: func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
@@ -486,30 +484,20 @@ func (s *Service) models() *models.Component {
 		NameDesktopStart:        func(machine string, started StartedSession) { s.agentNaming().NameDesktopStart(machine, started) },
 		NewLinkedTodo:           s.newLinkedTodo,
 		NodeSessionsWhere:       s.nodeSessionsWhere,
-		// Read s.orcaChats on each call so tests setting it after New see the updated value.
-		OrcaChatStarts: func(ctx context.Context, machine string) bool {
-			return s.orcaChats != nil && s.orcaChats.OrcaChatStarts(ctx, machine)
-		},
-		PhysicalDeviceLayer: func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
-		PlacementCandidate:  s.placementCandidate,
-		PlacementHit:        s.placementHit, PlacementReason: s.placementReason,
-		ProfileChanged:   s.ProfileChanged,
-		ModelPickChanged: func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		PhysicalDeviceLayer:     func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
+		ProfileChanged:          s.ProfileChanged,
+		ModelPickChanged:        func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		ReportedModelsChanged: func(context.Context, string) {
 			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
 			}
 		},
-		SavedLauncher: s.savedLauncher,
-		SecretRefs:    func() models.LauncherSecrets { return secrets.ForModels(s.refs) },
-		Settings:      s.modelSettings,
+		Settings: s.modelSettings,
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		Standalone:        s.standalone,
 		StartEventWrite:   s.startEventWrite,
 		StartResolvedFrom: s.startResolvedFrom,
-		StoreInstalled:    s.storeInstalled,
 		TaskModelOn: func(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
 			return s.schedule().TaskModelOn(ctx, machine, inherited)
 		},
@@ -524,12 +512,22 @@ func (s *Service) models() *models.Component {
 		DirectionLeads:  func(ctx context.Context) []string { return directionLeads(s, ctx) },
 		IsDirectionLead: s.isLeader, DirectionPinPick: s.leadPinPick,
 		FollowAcrossAgents:       s.followHandoffOn,
-		HistoryTimeout:           func() time.Duration { return historyTimeout },
-		TaskStartTimeout:         func() time.Duration { return taskStartTimeout },
-		AgentStartListTimeout:    func() time.Duration { return agentStartListTimeout },
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },
 		OnWorkflowBudgetResumed:  func(ctx context.Context, wf assistantwire.WorkflowID) { wakeBudgetPausedTasks(s, ctx, wf) },
-	}))
+	},
+		models.WithRuntimeConfig(
+			func() string { return s.id }, s.standalone, &s.storeFn,
+			func() (time.Duration, time.Duration, time.Duration) {
+				return historyTimeout, taskStartTimeout, agentStartListTimeout
+			},
+			func() models.LauncherSecrets { return secrets.ForModels(s.refs) },
+			// Read s.orcaChats on each call so tests setting it after New see the updated value.
+			func(ctx context.Context, machine string) bool {
+				return s.orcaChats != nil && s.orcaChats.OrcaChatStarts(ctx, machine)
+			},
+			s.savedLauncher, s.assistantDefaultLauncher,
+		),
+	))
 	return s.modelsComponent.Load()
 }
 
