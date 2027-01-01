@@ -257,6 +257,25 @@ func TestInstallWaitsForComputersBeforeSnapshot(t *testing.T) {
 	}
 }
 
+func TestInstallWaitStatusTracksOnlyThisSnapshot(t *testing.T) {
+	h := newConfirmingHub(t, update.Build{Channel: update.Release})
+	u := &h.u
+	u.Settings.Source = "web-dev"
+	u.Settings.DevelopmentBackup = &update.DevelopmentBackup{ID: "snapshot-previous"}
+	waiting := u.InstallDeps().Waiting
+	for _, completed := range []bool{false, true} {
+		waiting(completed)
+		view := u.View()
+		if view.State != "waiting_idle" || view.WaitingAfterBackup != completed || PublicUpdateView(view, i18n.En).WaitingAfterBackup != completed {
+			t.Fatalf("wait after backup %t: %+v", completed, view)
+		}
+	}
+	u.Set("idle", "", "")
+	if u.View().WaitingAfterBackup {
+		t.Fatal("the completed backup carried over to the next update")
+	}
+}
+
 // Any number of refusals on either side of the snapshot must leave exactly one snapshot for the switch.
 func TestRapidInstallSnapshotAcrossRefusals(t *testing.T) {
 	s := newInstalling(t, "development")

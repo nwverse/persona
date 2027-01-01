@@ -606,9 +606,6 @@ func TestDevelopmentCannotBeCancelledAfterGoingBackToWaiting(t *testing.T) {
 	u.Mu.Unlock()
 	go func() { defer close(done); updateprogram.Install(context.Background(), u.InstallDeps(), r, false, nil) }()
 	waitForUpdate(t, u, "the wait after a busy switch", func() bool { return switches.Load() == 1 && u.View().State == "waiting_idle" })
-	view := u.View()
-	requireThat(t, view.WaitingAfterBackup && updateprogram.PublicUpdateView(view, "").WaitingAfterBackup,
-		"the status or broadcast lost the completed backup while waiting")
 	requireThat(t, !u.View().CanCancel && u.RequestCancel() != nil, "the retried switch can be cancelled")
 	program, _ := os.ReadFile(target)
 	requireThat(t, strings.Contains(string(program), "echo old") && !u.AdoptionUnresolved() && !update.HasPendingRecovery(u.Dir),
