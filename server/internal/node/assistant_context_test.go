@@ -136,7 +136,7 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 		{Kind: proto.SourceExtension, Origin: proto.MessageOriginChannelHuman, Title: "Feishu"},
 	}
 	for i := range sources {
-		n.assistantContextForCwd(sessionassistant.WithSource(ctx, &sources[i]), "", spaceDir, "hello codex", "")
+		n.assistantContextForCwd(sessionassistant.WithSource(ctx, &sources[i]), "", spaceDir, "<persona-context kind=\"context\">"+strings.Repeat("x", 4096)+"</persona-context>\nalpha-gateway", "")
 	}
 
 	// Real admitAssistant supplies cwd on assistant.context during a send even when session state has none.
@@ -155,7 +155,7 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 		if i > 0 && i <= len(sources) {
 			kind = sources[i-1].Kind
 		}
-		if call["cwd"] != spaceDir || call["message_source_kind"] != kind || i > 0 && call["query"] == nil {
+		if call["cwd"] != spaceDir || call["message_source_kind"] != kind || i > 0 && call["query"] == nil || i >= 1 && i <= len(sources) && call["query"] != "alpha-gateway" {
 			t.Fatalf("context %d: want cwd %q and kind %v, got %v", i, spaceDir, kind, call)
 		}
 	}

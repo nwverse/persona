@@ -6,5 +6,7 @@
 </persona-context>
 看下这个日志
 
+<persona-context kind="attachments">
 附件（已存到这台电脑上）：
 /tmp/persona-uploads/build.log
+</persona-context>

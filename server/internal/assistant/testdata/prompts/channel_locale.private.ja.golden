@@ -10,4 +10,6 @@ Cliente: la entrega será mañana.
 </persona-context>
 返事はスペイン語で #42
 
+<persona-context kind="channel-meta">
 （Example Chat から次の項目も届きましたが、ボットは転送できません：証拠 #42、ファイル「資料.pdf」）
+</persona-context>

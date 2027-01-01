@@ -173,7 +173,7 @@ func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clie
 	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd())); dir != "" {
 		params["cwd"] = dir
 	}
-	if q := strings.TrimSpace(query); q != "" {
+	if q := nodeassistant.CleanContextQuery(query); q != "" {
 		params["query"], _ = clipBytes(q, 4096)
 	}
 	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {

@@ -45,7 +45,7 @@ func TestGoldenChannelPromptDeliveries(t *testing.T) {
 				}
 				golden(t, "channel_locale.private."+name, text)
 				if !strings.Contains(channelpace.ClipContext(text), msg.Text) || strings.Contains(channelpace.ClipContext(text), "Cliente") ||
-					strings.Count(text, "</persona-context>") != 3 || !strings.Contains(text, "資料.pdf") {
+					strings.Count(text, "</persona-context>") != 4 || !strings.Contains(text, "資料.pdf") {
 					t.Fatalf("source boundary changed: %q", text)
 				}
 				runs := s.channels().Runs("examplechat")
