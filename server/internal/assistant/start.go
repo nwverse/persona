@@ -1482,7 +1482,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if err := larkxdm.EndorseSendParams(params, s.visitorOfNonGuest(ctx, p.MachineID, p.SessionID)); err != nil {
 		return nil, false, err
 	}
-	origin, originKnown := s.managerOriginDecision(ctx, p.MachineID, p.SessionID, "", false)
+	origin, originKnown := s.inboxAccess().ManagerOriginDecision(ctx, p.MachineID, p.SessionID, "", false)
 	if originKnown {
 		params["origin_known"] = true // an empty origin is an explicit ordinary decision, including on assistant.model
 	}

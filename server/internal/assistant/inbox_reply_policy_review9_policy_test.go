@@ -93,14 +93,14 @@ func TestInboxReplyPolicyConcurrentClassificationCannotOverwriteDenialLegacySche
 	h.in.model = modelAt(t, srv.URL)
 
 	firstDone := make(chan error, 1)
-	go func() { firstDone <- h.Service.classifyInboxReplyPolicyItem(t.Context(), cfg, it.ID) }()
+	go func() { firstDone <- h.Service.inbox.replyPolicy.ClassifyItem(t.Context(), cfg, it.ID) }()
 	select {
 	case <-firstStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first classification did not reach its model call")
 	}
 	secondDone := make(chan error, 1)
-	go func() { secondDone <- h.Service.classifyInboxReplyPolicyItem(t.Context(), cfg, it.ID) }()
+	go func() { secondDone <- h.Service.inbox.replyPolicy.ClassifyItem(t.Context(), cfg, it.ID) }()
 	secondEarly := false
 	select {
 	case err := <-secondDone:
@@ -177,7 +177,7 @@ func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvancesLegac
 	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
-	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 
 	if !strings.Contains(survivor.Context, memberMarker) || survivor.ReplyCategory != "approval_permission" || survivor.ReplyMode != record.ReplyRouteOwnerOnly {
 		t.Fatalf("same-round survivor advancement dropped member authorization evidence: context=%q category=%q mode=%q", survivor.Context, survivor.ReplyCategory, survivor.ReplyMode)
@@ -207,7 +207,7 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidenceLegacySchema
 	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
-	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 
 	if !strings.Contains(survivor.Context, memberMarker) || survivor.ReplyCategory != "approval_permission" || survivor.ReplyMode != record.ReplyRouteOwnerOnly {
 		t.Fatalf("survivor refresh erased retained member authorization evidence: context=%q category=%q mode=%q", survivor.Context, survivor.ReplyCategory, survivor.ReplyMode)
@@ -253,7 +253,7 @@ func replyPolicyReview9PolicyCheckMergedReplacementLegacy(t *testing.T, h *inbox
 	t.Helper()
 	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"ordinary_coordination"}`, `{"category":"approval_permission"}`)
 	cfg := legacyReplyPolicyTestConfig()
-	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 	if it.ReplyCategory != "ordinary_coordination" || it.ReplyMode != record.ReplyRouteOwnerDraft {
 		t.Fatalf("test did not classify the merged item as an ordinary owner draft: %+v", it)
 	}
@@ -343,7 +343,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosedLegacySchema(t *testing.T) {
 				t.Fatalf("snippet fixture unexpectedly has a current full body: body_of=%q last=%q", it.BodyOf, it.Last)
 			}
 
-			h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+			h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 			if it.ReplyCategory != "unknown" || it.ReplyMode != record.ReplyRouteOwnerOnly || !record.ReplyPolicyClassificationCurrent(it, cfg) || len(calls()) != 0 {
 				t.Fatalf("incomplete mail authorized classification from a partial input: body_of=%q last=%q category=%q mode=%q truncated=%v model_calls=%d",
 					it.BodyOf, it.Last, it.ReplyCategory, it.ReplyMode, it.ReplyContextTruncated, len(calls()))
@@ -564,7 +564,7 @@ func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosedLegacySchema(t *testi
 			it.Agent = &record.InboxAgent{State: record.AgentQueued}
 			h.Service.inbox.look().Items()[it.ID] = it
 			h.in.model = fakeModel(t, tc.payload)
-			h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+			h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 			before := len(conversationStarts(h.f))
 			h.Service.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
 			starts := len(conversationStarts(h.f)) - before
@@ -676,7 +676,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosed(t *testing.T) {
 				t.Fatalf("snippet fixture unexpectedly has a current full body: body_of=%q last=%q", it.BodyOf, it.Last)
 			}
 
-			h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
+			h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
 			if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != record.ReplyRouteOwnerOnly || replyPolicyTestContentVersion(it) != record.ReplyPolicyContentVersion(it) || len(calls()) != 0 {
 				t.Fatalf("incomplete mail authorized classification from a partial input: body_of=%q last=%q category=%q mode=%q truncated=%v model_calls=%d",
 					it.BodyOf, it.Last, replyPolicyTestCategory(it), replyPolicyTestRoute(it), it.ReplyContextTruncated, len(calls()))
@@ -929,7 +929,7 @@ func TestInboxReplyPolicyAmbiguousClassifierJSONFailsClosed(t *testing.T) {
 			it.Agent = &record.InboxAgent{State: record.AgentQueued}
 			h.Service.inbox.look().Items()[it.ID] = it
 			h.in.model = fakeModel(t, tc.payload)
-			h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
+			h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
 			before := len(conversationStarts(h.f))
 			h.Service.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
 			starts := len(conversationStarts(h.f)) - before

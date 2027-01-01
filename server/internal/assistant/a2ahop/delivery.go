@@ -12,12 +12,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -124,6 +125,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 		t.Fail("The collaboration turn is no longer authorized.", false)
 		return s.A2ASave(ctx, st, t)
 	}
+	pending := t.Launch != nil && t.Launch.Pending && !relaypriority.A2ATerminal(t.State)
 	if t.SourceSession != "" && !s.A2ATaskEndpointAllowed(ctx, cfg, t.Source(), t) {
 		if !relaypriority.A2ATerminal(t.State) && s.A2AEndpointClosed(ctx, cfg, t.Source()) {
 			t.Fail("The sending session was closed.", false)
@@ -132,7 +134,10 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 		if relaypriority.A2ATerminal(t.State) {
 			return s.A2AExpireUnreachableReceipts(ctx, st, t)
 		}
-		return nil
+		// An admitted launch can outlive a temporary loss of contact with its sender.
+		if !pending {
+			return nil
+		}
 	}
 	if !s.A2ATaskEndpointAllowed(ctx, cfg, t.Target(), t) {
 		if !t.TargetClosed && s.A2AEndpointClosed(ctx, cfg, t.Target()) {
@@ -152,7 +157,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 	// If A2A subagent launches were disabled while a launch was still queued (never sent to a node),
 	// fail it explicitly even before the target computer comes back online. Already-attempted launches
 	// keep reconciling normally, and ordinary peer messages or dispatches are unaffected.
-	if t.Launch != nil && t.Launch.Pending && !t.Launch.Dispatch && !relaypriority.A2ATerminal(t.State) &&
+	if pending && !t.Launch.Dispatch &&
 		len(t.Events) > 0 && t.Events[0].Delivery == a2aQueued && !cfg.LaunchAllowed() {
 		t.Fail("Starting new A2A subagent sessions is disabled by configuration.", true)
 		s.forgetA2ASubagent(t.ID)
@@ -172,7 +177,7 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 			return err
 		}
 	}
-	if !offline && t.Launch != nil && t.Launch.Pending && !relaypriority.A2ATerminal(t.State) {
+	if !offline && pending {
 		return s.A2ALaunch(ctx, st, t)
 	}
 	for i, e := range t.Events {
@@ -950,7 +955,6 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		return err
 	}
 	taskID, mid, sid := t.ID, t.TargetMachine, t.TargetSession
-	permMode := cmp.Or(t.Launch.PermissionMode, "plan")
 	taskSnap := a2aTask{A2ARow: db.A2ARow{ID: t.ID, State: t.State}}
 	first := *e
 	from := t.Source()
@@ -968,7 +972,6 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		ctx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)
 		defer cancel()
 		var resolved assistantwire.ResolvedLaunchWire
-		var fit models.StartAgent
 		var err error
 		if launchCopy.Resolved != nil {
 			resolved = *launchCopy.Resolved
@@ -976,26 +979,12 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 				err = errors.New(block.QuotaNote)
 			}
 		} else {
-			ceiling, ceilingSource := launchCopy.CallerCeiling, launchCopy.CallerCeilingSource
-			if ceiling == "" {
-				ceiling, ceilingSource = s.callerCapabilityCeiling(ctx, from.Machine, from.Session)
-			}
-			resolved, _, err = s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
-				Draft: assistantwire.LaunchDraftInput{
-					Machine: mid, Workdir: launchCopy.CWD, Branch: launchCopy.Branch, Preset: launchCopy.Tier,
-					Runtime: launchCopy.Runtime, Channel: launchCopy.Channel, Launcher: launchCopy.Launcher, Model: launchCopy.Model,
-					Effort: launchCopy.Effort, Speed: launchCopy.Speed, Capability: launchCopy.Capability, LegacyPermissionMode: permMode,
-				},
-				DraftFn: launchadapt.DraftFromA2ASend, EntryPoint: "a2a_send", Target: &dev,
-				OutAgent:               &fit,
-				IgnorePresetPermission: true, AllowUnlistedExplicitLauncher: true, AllowManagedAgyReadonly: true, FailClosedReadonly: true,
-				Caller: assistantwire.LaunchCallerInput{Ceiling: ceiling, CeilingSource: ceilingSource, ParentMachine: from.Machine, ParentSession: from.Session, Outbound: "allowed"},
-			})
+			err = errors.New("missing the original admitted launch. Nothing was started. Send a new request with a new message ID")
 		}
 		var started proto.Session
 		definite := err != nil
 		if err == nil {
-			s.models().ApplyResolvedToParams(ctx, resolved, request, fit)
+			s.models().ApplyResolvedToParams(ctx, resolved, request)
 			request["prompt"] = Prompt(&taskSnap, &first, from, lang, s.A2ALaunchExecutable(ctx, dev, request))
 			started, err = s.startResolved(assistantwire.WithPlacementTask(ctx, taskID), resolved, request, launchCustodyMeta{
 				ParentMachine: from.Machine, ParentSession: from.Session, Origin: proto.SubagentOriginA2A, A2ATaskID: taskID,
@@ -1037,6 +1026,16 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 func (s *Engine) A2ALaunched(ctx context.Context, st a2aStore, t *a2aTask, session proto.Session, failed bool, why string) error {
 	previous := t.TargetSession
 	t.Launch.Pending = false
+	if r := t.Launch.Resolved; r != nil {
+		// A lost start reply can leave reconciliation as our first observation.
+		if !failed && !permconfirm.MatchesWorkerMode(r.LegacyMode, r.Capability, session.PermissionMode, false) {
+			failed, why = true, permconfirm.ErrExecutionPermissionChanged.Error()
+			if err := s.call(ctx, t.TargetMachine, "session.interrupt", map[string]any{"session_id": session.SessionID}, nil); err != nil {
+				why += " (" + err.Error() + ")"
+			}
+		}
+		r.Notices = append(r.Notices, assistantwire.LaunchNoticeWire{Kind: assistantwire.LaunchNoticeNote, Text: dispatchcap.LaunchReceipt(*r, session.PermissionMode)})
+	}
 	if failed {
 		if len(t.Events) > 0 {
 			t.Events[0].Delivery = a2aDiscarded

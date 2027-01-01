@@ -199,7 +199,7 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 
 	// The failed quarantine write restores the old session and pending notes. Keep the store failing so the delivery
 	// pass reaches its own authorization check rather than being saved by a later successful quarantine.
-	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
+	h.Service.inboxAccess().Quarantine(t.Context(), visibilityTestConfig())
 	if it.VisibilityExcluded || it.Agent.SessionID == "" || len(it.Agent.Pending) == 0 {
 		t.Fatalf("test setup did not exercise rollback: excluded=%v agent=%+v", it.VisibilityExcluded, it.Agent)
 	}
@@ -350,7 +350,7 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	if failed := h.Service.inbox.Save(t.Context(), h.Service.inbox.inboxRefs([]*record.InboxItem{sent, unsent})); len(failed) != 0 {
 		t.Fatalf("test setup could not save retained rows: %+v", failed)
 	}
-	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())
+	h.Service.inboxAccess().Quarantine(t.Context(), visibilityTestConfig())
 
 	next := newInboxHub(t)
 	st := h.st

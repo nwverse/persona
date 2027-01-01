@@ -38,7 +38,7 @@ func (s *Service) workbenchInbox(ctx context.Context, lang i18n.Lang, projectLim
 		return out
 	}
 	visCfg := fullCfg.Visibility
-	providerAllowed := s.inboxVisibilityProviders(visCfg)
+	providerAllowed := s.inboxAccess().Providers(visCfg)
 	var ids []string
 	var hints inboxview.Hints
 	for i := range limit {
