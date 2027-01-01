@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -142,6 +143,10 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		capability = p.Plan.Capability
 	}
 	s.setPlanThen(ctx, p.MachineID, params, capability)
+	// The hub refuses a read-only start whose plan continues above workspace level, whatever the owner's default is.
+	if then, _ := params["plan_then"].(string); then != "" && strings.EqualFold(strings.TrimSpace(capability), "readonly") {
+		params["plan_then"] = dispatchcap.WorkspacePlanThen(then)
+	}
 	// A session in Claude's desktop app has no tab: its manager names it from its first message with the model once the
 	// start has ended, off the start's path (agentnaming/desktop_start_naming.go).
 	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" && !inDesktopApp {

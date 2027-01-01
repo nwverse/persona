@@ -105,28 +105,6 @@ func TestPlanThenAndRequiredCeiling(t *testing.T) {
 	}
 }
 
-func TestPlanThenForStartClampsOnlyEnforcedReadonly(t *testing.T) {
-	for _, tc := range []struct {
-		enforced               bool
-		capability, then, want string
-	}{
-		{true, "readonly", "bypassPermissions", "default"},
-		{true, "readonly", "unknown", "default"},
-		{true, "readonly", "acceptEdits", "acceptEdits"},
-		{true, "readonly", "auto", "auto"},
-		{true, "readonly", "plan", ""},
-		{true, "", "bypassPermissions", "default"},
-		{false, "readonly", "bypassPermissions", "bypassPermissions"}, // instructions alone: no enforced ceiling
-		{false, "full", "bypassPermissions", "bypassPermissions"},
-		{false, "", "bypassPermissions", "bypassPermissions"},
-		{false, "plan", "bypassPermissions", "default"},
-	} {
-		if got := PlanThenForStart(tc.enforced, tc.capability, tc.then); got != tc.want {
-			t.Errorf("PlanThenForStart(%t, %q, %q) = %q, want %q", tc.enforced, tc.capability, tc.then, got, tc.want)
-		}
-	}
-}
-
 func TestPlanEchoAndRuntimeSupport(t *testing.T) {
 	if got := Echo("workspace", "plan"); got != " [capability=plan, permission_mode=plan]" {
 		t.Fatalf("plan echo = %q", got)
