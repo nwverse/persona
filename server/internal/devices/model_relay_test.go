@@ -545,13 +545,19 @@ func TestModelRelayServeLoopClosesCleanlyWithoutLeak(t *testing.T) {
 	// Unbind closes idle pooled connections on the node proxy so the underlying model-* stream closes cleanly;
 	// verify all manager-side Serve goroutines and active sessions drain to 0 (no listener/server goroutine leak).
 	rig.proxy.Unbind(rig.conn)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
 		if rig.devs.modelRelay.serveCount.Load() == 0 && rig.devs.modelRelay.activeCount.Load() == 0 {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-timeout.C:
+			t.Fatalf("relay Serve loop leaked after stream close: serveCount=%d activeCount=%d",
+				rig.devs.modelRelay.serveCount.Load(), rig.devs.modelRelay.activeCount.Load())
+		case <-tick.C:
+		}
 	}
-	t.Fatalf("relay Serve loop leaked after stream close: serveCount=%d activeCount=%d",
-		rig.devs.modelRelay.serveCount.Load(), rig.devs.modelRelay.activeCount.Load())
 }
