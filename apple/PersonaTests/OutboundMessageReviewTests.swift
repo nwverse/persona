@@ -716,6 +716,123 @@ struct OutboundMessageReviewTests {
         #expect(owner.requiresInput)
         #expect(!owner.allowsQuickApproval)
     }
+
+    // MARK: - R2 same-occurrence snapshot merge refresh
+
+    private func replacementInteraction(
+        id: String,
+        createdAt: String = "2027-01-15T08:00:05Z",
+        fields: String = ""
+    ) throws -> Interaction {
+        let json = #"{"id":"\#(id)","machine_id":"m","session_id":"s1","kind":"permission","created_at":"\#(createdAt)","tool_name":"custom_connector","summary":"Create an item on the board"\#(fields)"# + "}"
+        return try JSON.decoder.decode(Interaction.self, from: Data(json.utf8))
+    }
+
+    private func outboundReviewModel() -> AppModel {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "outbound-review-replace-" + UUID().uuidString)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        return model
+    }
+
+    @Test func sameOccurrenceMergeRefreshesRestoredCardToExternalOperationComplete() throws {
+        let model = outboundReviewModel()
+        let restored = try replacementInteraction(id: "ix_r2_complete", fields: #","outward_write":true"#)
+        #expect(restored.outboundReviewState == nil)
+        #expect(restored.outboundMessageReview?.isBlocked == true)
+        #expect(!restored.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_800_000_005)
+        model.replaceInteractions("", [restored], askedAt: t0)
+        let before = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(before.outboundReviewState == nil)
+        #expect(before.outboundMessageReview?.isBlocked == true)
+        #expect(!before.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let fresh = try replacementInteraction(
+            id: "ix_r2_complete",
+            fields: #","outward_write":true,"outbound_review_state":"external_operation_complete""#
+        )
+        model.replaceInteractions("", [fresh], askedAt: t1)
+        let after = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(after.outboundReviewState == .externalOperationComplete)
+        #expect(after.outboundMessageReview == nil)
+        #expect(after.outboundApprovalAllowed(Resolution(allow: true)))
+        #expect(after.requiresInput)
+        #expect(!after.allowsQuickApproval)
+        #expect(!NotificationActions.answerable(after.id, action: NotificationActions.allow, among: [after]))
+        #expect(ApproveFirstIntent.resolution(for: after) == nil)
+    }
+
+    @Test func sameOccurrenceMergeRefreshesRestoredCardToStrictStatesAndBlocks() throws {
+        let model = outboundReviewModel()
+        let states = [
+            ("ix_r2_opaque", "opaque_agent_proxy", OutboundReviewState.opaqueAgentProxy),
+            ("ix_r2_unknown", "unknown", OutboundReviewState.unknown),
+            ("ix_r2_incomplete", "external_operation_incomplete", OutboundReviewState.externalOperationIncomplete),
+        ]
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_800_000_005)
+        let restored = try states.map { (id, _, _) in
+            let ix = try replacementInteraction(id: id)
+            #expect(ix.outboundReviewState == nil)
+            #expect(!ix.isOutwardCard)
+            #expect(ix.outboundMessageReview == nil)
+            #expect(ix.allowsQuickApproval)
+            return ix
+        }
+        model.replaceInteractions("", restored, askedAt: t0)
+
+        let fresh = try states.map { (id, raw, _) in
+            try replacementInteraction(id: id, fields: #","outbound_review_state":"\#(raw)""#)
+        }
+        model.replaceInteractions("", fresh, askedAt: t1)
+        for (id, raw, expected) in states {
+            let card = try #require(model.pendingInteractions.first { $0.id == id })
+            #expect(card.outboundReviewState == expected, "\(raw) must merge into the restored card")
+            #expect(card.outboundMessageReview?.isBlocked == true, "\(raw) must block the missing body")
+            #expect(!card.outboundApprovalAllowed(Resolution(allow: true)), "\(raw) must block Allow")
+            #expect(card.outboundApprovalAllowed(Resolution(allow: false)), "\(raw) keeps Deny")
+            #expect(card.requiresInput, "\(raw) must require opening the card")
+            #expect(!card.allowsQuickApproval, "\(raw) must block quick approval")
+            #expect(!NotificationActions.answerable(card.id, action: NotificationActions.allow, among: [card]))
+            #expect(ApproveFirstIntent.resolution(for: card) == nil)
+        }
+    }
+
+    @Test func staleSnapshotDoesNotRegressRefreshedOutboundReviewState() throws {
+        let model = outboundReviewModel()
+        let restored = try replacementInteraction(id: "ix_r2_stale", fields: #","outward_write":true"#)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = Date(timeIntervalSince1970: 1_800_000_005)
+        model.replaceInteractions("", [restored], askedAt: t0)
+
+        let fresh = try replacementInteraction(
+            id: "ix_r2_stale",
+            fields: #","outward_write":true,"outbound_review_state":"external_operation_complete""#
+        )
+        model.replaceInteractions("", [fresh], askedAt: t1)
+        #expect(model.pendingInteractions.first { $0.id == restored.id }?.outboundReviewState == .externalOperationComplete)
+
+        // An older snapshot arriving late must not move the refreshed state back to absent or to another declaration.
+        model.replaceInteractions("", [restored], askedAt: t0)
+        let afterStaleNil = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(afterStaleNil.outboundReviewState == .externalOperationComplete)
+        #expect(afterStaleNil.outboundMessageReview == nil)
+        #expect(afterStaleNil.outboundApprovalAllowed(Resolution(allow: true)))
+
+        let staleStrict = try replacementInteraction(
+            id: "ix_r2_stale",
+            fields: #","outward_write":true,"outbound_review_state":"opaque_agent_proxy""#
+        )
+        model.replaceInteractions("", [staleStrict], askedAt: t0)
+        let afterStaleStrict = try #require(model.pendingInteractions.first { $0.id == restored.id })
+        #expect(afterStaleStrict.outboundReviewState == .externalOperationComplete)
+        #expect(afterStaleStrict.outboundMessageReview == nil)
+        #expect(afterStaleStrict.outboundApprovalAllowed(Resolution(allow: true)))
+    }
 }
 
 /// Rendering in both form variants and both visual styles, plus direct-button submission on the plain style, where
