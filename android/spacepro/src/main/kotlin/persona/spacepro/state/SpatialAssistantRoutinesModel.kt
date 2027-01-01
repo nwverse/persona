@@ -16,7 +16,6 @@ import persona.core.contracts.api.ScheduleSkipConflictException
 import persona.core.contracts.api.ScheduleSkipUnsupportedException
 import persona.core.contracts.api.ScheduleTags
 import persona.core.contracts.api.ScheduledTask
-import persona.core.contracts.api.StartGrant
 import persona.core.contracts.api.TaskStateNote
 import persona.core.hub.HubFailure
 
@@ -42,7 +41,6 @@ enum class SpatialAssistantRoutinesNoticeKind {
     TaskFreshArmed,
     TaskSkipNextSet,
     TaskSkipNextCleared,
-    TaskStartGrantRevoked,
     WatchPaused,
     WatchResumed,
     WatchDeleted,
@@ -437,7 +435,6 @@ object SpatialAssistantRoutinesModel {
                 lastRun = "2026-12-20T08:30:00Z",
                 lastPhase = "succeeded",
                 canSkipNext = true,
-                startGrant = StartGrant(kinds = listOf("run")),
             ),
             ScheduledTask(
                 id = "demo-task-triage",

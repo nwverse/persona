@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -102,10 +103,10 @@ func TestScheduledRoundWithoutTrustedCleanRoundWaits(t *testing.T) {
 	})
 }
 
-// A granted round that may have read untrusted outside content keeps the card: a tool that reads mail, the web, the
-// Inbox, a shell or an agent's transcript, anything in its conversation before its own prompt, and a schedule whose
-// prompt carries outside content (briefing facts, the report, a saved state note) or that runs into the conversation
-// it came from. Such a schedule's cards do not offer the grant either.
+// A scheduled round that may have read untrusted outside content keeps the card: a tool that reads mail, the web,
+// the Inbox, chat or an agent's transcript, a non-text user item in the run conversation, content from before its own
+// prompt, a schedule whose prompt carries outside content (briefing facts, the report, a saved state note) or that runs
+// into the conversation it came from. Reading local files or running local commands does not taint the round (#51797).
 func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 	relay := proto.Item{Role: "user", Kind: proto.KindText, TS: time.Now().Add(-time.Hour),
 		Text: prompts.MessageSourceText("forward this", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "c2"})}
@@ -119,18 +120,12 @@ func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 		earlier []proto.Item
 		extra   []proto.Item
 	}{
-		"web page":  {task: depsTask(), extra: []proto.Item{toolUse("WebFetch"), toolResult()}},
-		"mail":      {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__mail_search"), toolResult()}},
-		"inbox":     {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__inbox_list"), toolResult()}},
-		"todo list": {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__todo_list"), toolResult()}},
-		"todo create": {task: depsTask(), extra: []proto.Item{
-			toolUse("mcp__persona__todo_create"), toolResult(),
-		}},
-		"shell":      {task: depsTask(), extra: []proto.Item{toolUse("Bash"), toolResult()}},
-		"agent read": {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__agent_read"), toolResult()}},
-		"a picture":  {task: depsTask(), extra: []proto.Item{{Role: "user", Kind: proto.KindImage}}},
-		"an earlier task_plan": {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__task_plan"),
-			{Role: "user", Kind: proto.KindToolResult, Text: "Possible duplicates: a task from a mail…"}}},
+		"web page":                {task: depsTask(), extra: []proto.Item{toolUse("WebFetch"), toolResult()}},
+		"mail":                    {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__mail_search"), toolResult()}},
+		"inbox":                   {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__inbox_list"), toolResult()}},
+		"chat":                    {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__conversation_read"), toolResult()}},
+		"agent read":              {task: depsTask(), extra: []proto.Item{toolUse("mcp__persona__agent_read"), toolResult()}},
+		"a picture":               {task: depsTask(), extra: []proto.Item{{Role: "user", Kind: proto.KindImage}}},
 		"relay before its prompt": {task: depsTask(), earlier: []proto.Item{relay}},
 		"another schedule's prompt before it": {task: depsTask(), earlier: []proto.Item{{Role: "user", Kind: proto.KindText,
 			TS: time.Now().Add(-time.Hour), Text: prompts.MessageSourceText("Morning briefing: 3 Inbox matters…",
@@ -148,6 +143,64 @@ func TestScheduledRoundThatReadOutsideContentWaits(t *testing.T) {
 			_, out := g.plan(machine, session, "/wt/app/x")
 			if !waitsForStart(out) {
 				t.Fatalf("a round that may have read outside content started a writable task: %s", out)
+			}
+		})
+	}
+}
+
+// Local file reads, local shell commands and Persona's own task/todo reads are not external content: a verified
+// owner schedule round that did nothing but local work still starts its writable task.
+func TestScheduledRoundLocalWorkStaysTrusted(t *testing.T) {
+	for _, name := range []string{
+		"Read", "Bash", "Glob", "Grep", "LS", "Edit",
+		"mcp__persona__todo_list", "mcp__persona__task_get", "mcp__persona__task_plan",
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGrantFixture(t)
+			machine, session := g.round("deps", nil, toolUse(name), toolResult())
+			if _, out := g.plan(machine, session, "/wt/app/x"); !strings.Contains(out, "without asking") {
+				t.Fatalf("local/internal work should not taint the round: %s", out)
+			}
+		})
+	}
+}
+
+// Even a trusted owner schedule round must wait for the owner's Start on a plan that declares an irreversible,
+// outward (speaking as the owner) or spending (money) owner_step. The earlier grant-memory behavior is gone: the Start
+// request records no schedule kind grant (#51797 rework, successor to the deleted
+// TestInventoryCleanupApprovalCannotBeRemembered).
+func TestInventoryCleanupApprovalStillWaitsForOwnerStart(t *testing.T) {
+	for _, step := range []string{"irreversible", "outward", "money"} {
+		t.Run(step, func(t *testing.T) {
+			g := newGrantFixture(t)
+			machine, session := g.round("deps", nil)
+			id, out := g.plan(machine, session, "/wt/app/deps-1", map[string]any{
+				"owner_step": step,
+				"title":      "Do the sensitive cleanup",
+				"prompt":     "Remove cache-a and cache-b and publish the result.",
+			})
+			if !waitsForStart(out) || id == "" {
+				t.Fatalf("the %s step did not wait for Start: %s", step, out)
+			}
+			if startCount(g.f) != 0 {
+				t.Fatalf("a %s step started before the owner's Start", step)
+			}
+			task, _ := taskByID(g.s, "deps")
+			if task.OwnerConfigTrust == nil || task.OwnerConfigTrust.Fingerprint == "" {
+				t.Fatal("the owner fingerprint was lost from the schedule")
+			}
+
+			// The owner starts this one plan; the fingerprint is not rewritten and no kind grant is stored.
+			w := httptest.NewRecorder()
+			g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+id+"/start",
+				strings.NewReader(`{"remember":true}`)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("Start failed: %d %s", w.Code, w.Body.String())
+			}
+			waitFor(t, "the approved step's agent", func() bool { return startCount(g.f) == 1 })
+			again, _ := taskByID(g.s, "deps")
+			if again.OwnerConfigTrust == nil || again.OwnerConfigTrust.Fingerprint != task.OwnerConfigTrust.Fingerprint {
+				t.Fatalf("the Start changed the owner fingerprint: before=%+v after=%+v", task.OwnerConfigTrust, again.OwnerConfigTrust)
 			}
 		})
 	}

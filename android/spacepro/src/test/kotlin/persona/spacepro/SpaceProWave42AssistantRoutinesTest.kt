@@ -39,7 +39,6 @@ import persona.core.contracts.api.ScheduleSkipUnsupportedException
 import persona.core.contracts.api.ScheduledRunPhase
 import persona.core.contracts.api.ScheduledTask
 import persona.core.contracts.api.ScheduledTaskPatch
-import persona.core.contracts.api.StartGrant
 import persona.core.contracts.api.TaskStateNote
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
@@ -263,7 +262,6 @@ class SpaceProWave42AssistantRoutinesTest {
                 enabled = true,
                 nextRun = "2026-12-21T08:30:00Z",
                 canSkipNext = true,
-                startGrant = StartGrant(kinds = listOf("run")),
             ),
         )
         var runsList = mutableListOf(
@@ -392,15 +390,6 @@ class SpaceProWave42AssistantRoutinesTest {
                 nextError?.let { nextError = null; throw it }
                 val idx = tasksList.indexOfFirst { it.id == id }
                 val updated = tasksList[idx].copy(skipNextAt = null, skipNextToken = null)
-                tasksList[idx] = updated
-                return updated
-            }
-
-            override suspend fun revokeTaskStartGrant(id: String, kind: String?): ScheduledTask {
-                routedCalls += manager to "revokeGrant:$id"
-                nextError?.let { nextError = null; throw it }
-                val idx = tasksList.indexOfFirst { it.id == id }
-                val updated = tasksList[idx].copy(startGrant = null)
                 tasksList[idx] = updated
                 return updated
             }
@@ -535,7 +524,7 @@ class SpaceProWave42AssistantRoutinesTest {
         assertEquals(listOf(SessionKey("m1", "s-run")), openedSessions)
         assertEquals(ScheduledRunPhase.Running, state.value.assistantRoutines.runs.first().resolvedPhase)
 
-        // Skip next + Clear skip + Fresh next + Revoke start grant
+        // Skip next + Clear skip + Fresh next
         coordinator.skipNextRun("t-daily", "2026-12-21T08:30:00Z", expectedHubGen = 2L)
         advanceUntilIdle()
         assertEquals("tok-1", state.value.assistantRoutines.tasks.first { it.id == "t-daily" }.skipNextToken)
@@ -553,10 +542,6 @@ class SpaceProWave42AssistantRoutinesTest {
         coordinator.armFreshNextRun("t-daily", expectedHubGen = 2L)
         advanceUntilIdle()
         assertEquals(SpatialAssistantRoutinesNoticeKind.TaskFreshArmed, state.value.assistantRoutines.feedbackKind)
-
-        coordinator.revokeTaskStartGrant("t-daily", null, expectedHubGen = 2L)
-        advanceUntilIdle()
-        assertNull(state.value.assistantRoutines.tasks.first { it.id == "t-daily" }.startGrant)
 
         // Watches: pause active, resume paused, reject pausing completed, delete watch
         coordinator.pauseWatch("w-active", expectedHubGen = 2L)

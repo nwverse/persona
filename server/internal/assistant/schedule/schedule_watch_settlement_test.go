@@ -454,7 +454,6 @@ func TestExtendedSettlementLeavesNewerRoundLive(t *testing.T) {
 		newer.ID, newer.At, newer.Of = "run-new", time.Now(), time.Now()
 		c.RecordRun(newer)
 		c.noteRunRound(machine.ID, row.SessionID, task.ID, "", newer.ID, newer.At)
-		c.NoteCleanRound(row.SessionID, task.ID)
 		newTask := task
 		newTask.promptRunID = newer.ID
 		host.setItems(settlementPrompt(newTask, "new-key", newer.At))
@@ -465,8 +464,8 @@ func TestExtendedSettlementLeavesNewerRoundLive(t *testing.T) {
 		default:
 			t.Fatal("old watcher did not settle after its prompt was superseded")
 		}
-		if live, ok := c.LiveRound(machine.ID, row.SessionID, time.Now()); !ok || live.runID != newer.ID || !c.CleanRoundSession(row.SessionID) {
-			t.Fatalf("the newer round or its clean mark was lost: %+v", live)
+		if live, ok := c.LiveRound(machine.ID, row.SessionID, time.Now()); !ok || live.runID != newer.ID {
+			t.Fatalf("the newer round was lost: %+v", live)
 		}
 		c.sched.Mu.Lock()
 		ended := c.sched.EndedRounds[RoundKey(machine.ID, row.SessionID)]

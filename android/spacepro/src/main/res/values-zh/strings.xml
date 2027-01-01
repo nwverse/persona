@@ -1826,8 +1826,6 @@
     <string name="spacepro_routines_skip_next">跳过下次</string>
     <string name="spacepro_routines_undo_skip">取消跳过</string>
     <string name="spacepro_routines_fresh_next">下次新对话</string>
-    <string name="spacepro_routines_revoke_grant">撤销授权</string>
-    <string name="spacepro_routines_start_grant_badge">已预授权</string>
     <string name="spacepro_routines_open_run_chat">查看对话</string>
     <string name="spacepro_routines_next_run_fmt">下次：%1$s</string>
     <string name="spacepro_routines_skip_pending_fmt">已设跳过：%1$s</string>
@@ -1857,8 +1855,6 @@
     <string name="spacepro_routines_fresh_each_off">每次新对话：关</string>
     <string name="spacepro_routines_delete_confirm">确定永久删除该定时任务？</string>
     <string name="spacepro_routines_delete_confirm_cta">确认删除</string>
-    <string name="spacepro_routines_revoke_grant_confirm">确定撤销该任务的预授权自动启动权限？</string>
-    <string name="spacepro_routines_revoke_grant_confirm_cta">确认撤销</string>
     <string name="spacepro_routines_watch_filter_all">全部 (%1$d)</string>
     <string name="spacepro_routines_watch_filter_active">监听中 (%1$d)</string>
     <string name="spacepro_routines_watch_filter_paused">已暂停 (%1$d)</string>
@@ -1888,7 +1884,6 @@
     <string name="spacepro_routines_notice_fresh_armed">已设置下次运行开启新对话。</string>
     <string name="spacepro_routines_notice_skip_set">已设置跳过下一次计划执行。</string>
     <string name="spacepro_routines_notice_skip_cleared">已取消跳过设置。</string>
-    <string name="spacepro_routines_notice_grant_revoked">已撤销任务预授权。</string>
     <string name="spacepro_routines_notice_watch_paused">监听规则已暂停。</string>
     <string name="spacepro_routines_notice_watch_resumed">监听规则已恢复。</string>
     <string name="spacepro_routines_notice_watch_deleted">监听规则已删除。</string>

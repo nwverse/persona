@@ -148,3 +148,98 @@ func permissionRerunNotices(n *fakeHub) []Notification {
 	}
 	return out
 }
+
+func blockPermissionCard(t *testing.T, n *fakeHub, h *Service, machine, session, id string) {
+	t.Helper()
+	ix := proto.Interaction{ID: id, MachineID: machine, SessionID: session, Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: time.Now()}
+	pendCard(h, cardbooktest.Card{Ix: ix})
+	n.setSessions(machine, proto.Session{
+		SessionID: session, Status: proto.StatusBlocked, State: proto.StateNeedsYou,
+		PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute),
+	})
+}
+
+// The one allowed switch is bounded: when the switched conversation also waits on a permission card and both cards
+// are unanswered, the next occurrence is recorded as skipped without opening a third conversation or repeating the
+// reminder.
+func TestPermissionCardSwitchBoundSkipsThirdChat(t *testing.T) {
+	n := newFakeHub().withMachine()
+	h := newStorelessService(t, n)
+	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	blockPermissionCard(t, n, h, "server", old, "ix_old")
+
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == "" || second.SessionID == old {
+		t.Fatalf("first card rerun should open a new conversation: %+v err=%v", second, err)
+	}
+	switched := second.SessionID
+
+	// The switched conversation stops on its own unanswered card; the old one is still pending.
+	blockPermissionCard(t, n, h, "server", switched, "ix_new")
+
+	third, err := runNow(t, h, "p")
+	if err == nil || third.SessionID != "" {
+		t.Fatalf("the bounded occurrence should be a busy skip, got session=%q err=%v", third.SessionID, err)
+	}
+	task, _ := taskByID(h, "p")
+	if task.RunSessionID != switched {
+		t.Fatalf("the task stays on the switched conversation: %q want %q", task.RunSessionID, switched)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("no second switch reminder: %d", len(got))
+	}
+	for _, p := range n.pushed() {
+		if strings.Contains(p.Title, "这次没跑") {
+			t.Fatalf("the bounded skip must not send the waiting notice: %+v", p)
+		}
+	}
+	run := newestRun(t, h, "p", switched)
+	if run.Status != schedule.RunSkipped || run.ConversationReason != "permission_wait_second_card" {
+		t.Fatalf("the bounded occurrence should be recorded skipped: %+v", run)
+	}
+}
+
+// The switch bound is persisted with the task and survives a manager restart.
+func TestPermissionCardSwitchBoundSurvivesRestart(t *testing.T) {
+	n := newFakeHub().withMachine()
+	st := &memStore{}
+	h := newServiceOn(t, n, st)
+	sc := setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "巡检", Repeat: schedule.RepeatInterval, EveryMinutes: 30, Enabled: true})
+	if err := h.schedule().SaveLocked(sc, sc.Tasks); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := runNow(t, h, "p")
+	if err != nil || first.SessionID == "" {
+		t.Fatalf("first run: %+v err=%v", first, err)
+	}
+	old := first.SessionID
+	blockPermissionCard(t, n, h, "server", old, "ix_old")
+	second, err := runNow(t, h, "p")
+	if err != nil || second.SessionID == old {
+		t.Fatalf("first rerun: %+v err=%v", second, err)
+	}
+	switched := second.SessionID
+	blockPermissionCard(t, n, h, "server", switched, "ix_new")
+
+	h.Close()
+	h2 := newServiceOn(t, n, st)
+	pendCard(h2, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_old", MachineID: "server", SessionID: old, Kind: proto.IxPermission, CreatedAt: time.Now()}})
+	pendCard(h2, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_new", MachineID: "server", SessionID: switched, Kind: proto.IxPermission, CreatedAt: time.Now()}})
+	n.setSessions("server", proto.Session{SessionID: old, Status: proto.StatusBlocked, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
+	n.setSessions("server", proto.Session{SessionID: switched, Status: proto.StatusBlocked, State: proto.StateNeedsYou, PendingInteractions: 1, StateSince: time.Now().Add(-time.Minute)})
+
+	third, err := runNow(t, h2, "p")
+	if err == nil || third.SessionID != "" {
+		t.Fatalf("restart bounded skip expected, got session=%q err=%v", third.SessionID, err)
+	}
+	if got := permissionRerunNotices(n); len(got) != 1 {
+		t.Fatalf("the switch notice is not repeated after restart: %d", len(got))
+	}
+}

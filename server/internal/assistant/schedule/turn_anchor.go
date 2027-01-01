@@ -54,7 +54,7 @@ func (c *Component) latestTurn(ctx context.Context, machine, session string) lat
 	if kept, ok := ctx.Value(latestTurnCtxKey{}).(keptLatestTurn); ok && kept.machine == machine && kept.session == session {
 		return kept.turn
 	}
-	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
+	if c.roundUnderWay(machine, session) {
 		return latestTurn{prov: TurnScheduled}
 	}
 	res, ok := c.readTurnOriginPage(ctx, machine, session)

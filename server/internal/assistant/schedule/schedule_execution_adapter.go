@@ -258,9 +258,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// Told it may end as nothing to report only where that can hold: not a briefing or a dashboard routine, and not in
 	// the main conversation (nor one that may be it). Its own or a new conversation never is; the tool checks again.
 	t.QuietOK = t.mayEndQuiet() && (t.SessionID == "" || !c.MayBeMain(ctx, t.SessionID))
-	// The start-grant clean-round chat was removed with the grant: owner rounds continue their own conversation like
-	// any other scheduled run. The trusted-source check inspects the current turn for outside content instead.
-	clean := false
+	permissionSwitchOld := ""
+	permissionSwitchMachine := ""
 	if fallback != nil && !workout.UsesOngoingChat() {
 		t.SessionID = ""
 	}
@@ -356,7 +355,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 		if resolved != binding {
 			// A substitute is temporary and must not use the legacy compatibility of the usual route.
-			clean, legacyExecution = false, false
+			legacyExecution = false
 		}
 		binding = resolved
 	}
@@ -368,7 +367,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 		if resolved.Provider != binding.Provider {
 			// A substitute is temporary and must not use the legacy compatibility of the usual route.
-			clean, legacyExecution = false, false
+			legacyExecution = false
 		}
 		binding = resolved
 	}
@@ -395,9 +394,6 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	}
 	run.Execution = &ex
 	canNameSession := c.host.Models().LauncherAgent(ctx, here, launcher) == "claude"
-	if clean && !canNameSession {
-		clean = false // only Claude Code starts a conversation under the id the hub picks: another keeps its own
-	}
 	if t.RunSessionID != "" {
 		m, ok := c.host.Device(ctx, t.RunMachineID)
 		switch {
@@ -412,15 +408,27 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			c.host.Logf("task %s: the assistant moved off %s, its conversation %s stays there; starting a new one", t.ID, t.RunMachineID, textfmt.Short(t.RunSessionID))
 		case t.Repeat != RepeatOnce && c.SessionBusy(ctx, m.ID, t.RunSessionID):
 			if !manual && c.permissionCardHolds(ctx, m.ID, t.RunSessionID) {
+				if c.permissionRerunExhausted(ctx, t, m.ID, t.RunSessionID) {
+					// One conversation switch was already used and both cards are still unanswered: do not open a
+					// third chat. Record this occurrence as skipped without another reminder (#51797).
+					run.ConversationReason = "permission_wait_second_card"
+					sess, err := c.skipOwnSessionBusy(ctx, t, run, m, manual, true)
+					return taskAttemptResult{sess: sess, err: err, handled: true}
+				}
 				// The previous round's permission card stays unanswered in this conversation. Never answer or approve
 				// it here: tell once per wait and run this occurrence in a fresh conversation below.
+				permissionSwitchOld = t.RunSessionID
+				permissionSwitchMachine = m.ID
 				c.TellPermissionCardRerun(ctx, t, m, run.ID)
 				run.ConversationReason = "permission_wait_new_chat"
 				break
 			}
-			sess, err := c.skipOwnSessionBusy(ctx, t, run, m, manual)
+			// The card was answered and the turn is working, or the session is busy for another reason: the bounded
+			// switch chain is over.
+			c.clearPermissionRerunForCurrent(t.ID, t.RunSessionID)
+			sess, err := c.skipOwnSessionBusy(ctx, t, run, m, manual, false)
 			return taskAttemptResult{sess: sess, err: err, handled: true}
-		case fresh || clean:
+		case fresh:
 			// Keep the prior session for busy detection, then start a new one below.
 		case c.replaceStalledConversation(ctx, t, run):
 			run.ToolRecovery.Replaced = true
@@ -476,7 +484,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if err := dispatch.check(ctx); err != nil {
 		return taskAttemptResult{err: err, handled: true}
 	}
-	sess, unknown, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, clean, canNameSession, dispatch)
+	sess, unknown, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, canNameSession, dispatch)
 	if err != nil {
 		c.host.Logf("task %s: %v", t.ID, err)
 		return taskAttemptResult{task: t, run: run, err: err, unknown: unknown}
@@ -486,6 +494,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	c.host.Logf("task %s ran %s after its time (new conversation %s, kept for the next runs)", t.ID, lateness(due, time.Now()), textfmt.Short(sess.SessionID))
 	if fallback == nil {
 		c.AdoptConversation(t.ID, t.Visitor, sess.MachineID, sess.SessionID, sess.Launcher, ex)
+		if permissionSwitchOld != "" {
+			c.notePermissionRerun(t.ID, permissionSwitchMachine, permissionSwitchOld, sess.SessionID)
+		}
 	}
 	workout.Keep(assistantwire.SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}, run.ConversationReason == "source_unavailable")
 	c.host.TitleFixed(sess.MachineID, sess.SessionID, time.Now(), t.Label()) // "MMDD | scheduled | task name", the same for every run in it

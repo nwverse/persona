@@ -527,7 +527,6 @@ internal data class ProactiveState(
     fun skipping(id: String) = "skip:$id" in busy
     fun busy(id: String) = "task:$id" in busy || running(id) || skipping(id)
     fun freshening(id: String) = "fresh:$id" in busy
-    fun revokingGrant(id: String, kind: String) = "grant:$id:$kind" in busy
     /** True once something has been read, so the page can tell "nothing scheduled" from "not loaded yet". */
     val loaded: Boolean get() = tasks.value != null
 

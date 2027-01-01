@@ -59,9 +59,8 @@ class GroupRoutingTest {
         assertFalse(primary.owns("macbook~g0a1b2c3d"))
     }
 
-    @Test fun cronPreviewStartGrantAndStartServiceTierRouteThroughGroupTranslation() = runBlocking {
+    @Test fun cronPreviewAndStartServiceTierRouteThroughGroupTranslation() = runBlocking {
         var capturedCron = ""
-        var capturedGrant: Pair<String, String?>? = null
         val source = object : AssistantManagement {
             override suspend fun warm() {}
             override suspend fun endConversation(session: SessionKey) {}
@@ -73,10 +72,6 @@ class GroupRoutingTest {
             override suspend fun previewCron(expression: String): CronPreview {
                 capturedCron = expression
                 return CronPreview(cron = expression, text = "Every day", timezone = "UTC")
-            }
-            override suspend fun revokeTaskStartGrant(id: String, kind: String?): ScheduledTask {
-                capturedGrant = id to kind
-                return ScheduledTask(id = id, machineId = "mac", runMachineId = "mac")
             }
             override suspend fun runs(): List<Run> = listOf(
                 Run(
@@ -100,10 +95,6 @@ class GroupRoutingTest {
         val preview = grouped.previewCron("0 9 * * *")
         assertEquals("0 9 * * *", capturedCron)
         assertEquals("Every day", preview.text)
-        val revoked = grouped.revokeTaskStartGrant("t1", "mac|/repo|edit")
-        assertEquals("t1" to "mac|/repo|edit", capturedGrant)
-        assertEquals("mac~g0a1b2c3d", revoked.machineId)
-        assertEquals("mac~g0a1b2c3d", revoked.runMachineId)
         val translatedRun = grouped.runs().single()
         assertNull(translatedRun.machineId)
         assertEquals("mac~g0a1b2c3d", translatedRun.originMachineId)

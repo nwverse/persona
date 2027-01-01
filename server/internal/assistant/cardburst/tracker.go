@@ -13,12 +13,12 @@ import (
 const (
 	// DefaultWindow is the sliding window over which repeated similar cards are counted.
 	DefaultWindow = 5 * time.Minute
-	// DefaultCooldown is how long an open pattern circuit breaker stays tripped before resetting.
+	// DefaultCooldown is how long a burst pattern stays in its noticed/cooldown cycle before resetting.
 	DefaultCooldown = 3 * time.Minute
 	// DefaultCoalesceAt is the hit count within the window at which redundant notifications and
 	// supervisor wakes are coalesced while keeping the card visible in apps.
 	DefaultCoalesceAt = 3
-	// DefaultNoticeAt is the hit count within the window at which the fail-closed circuit breaker opens.
+	// DefaultNoticeAt is the hit count within the window at which the supervisor is notified once per cycle.
 	DefaultNoticeAt = 6
 	// DefaultMaxBuckets bounds in-memory burst state across long-running hub processes.
 	DefaultMaxBuckets = 512
@@ -96,7 +96,7 @@ func (v Verdict) Sample() string { return v.sample }
 // Count is the total number of matching requests seen in the current burst or open breaker cycle.
 func (v Verdict) Count() int { return v.count }
 
-// Suppressed is how many matching requests have been coalesced or breaker-denied in this cycle.
+// Suppressed is how many matching requests have been coalesced (duplicate pushes/relays folded) in this cycle.
 func (v Verdict) Suppressed() int { return v.suppressed }
 
 // CoalesceNote returns a concise suffix describing the coalesced burst for display on the card.
@@ -131,8 +131,8 @@ type trackedID struct {
 	seenAt  time.Time
 }
 
-// Tracker maintains bounded in-memory sliding-window burst counts and short-window fail-closed
-// circuit breakers per (scope, normalized pattern). It is safe for concurrent use.
+// Tracker maintains bounded in-memory sliding-window burst counts and short-window coalescing/notice
+// cooldowns per (scope, normalized pattern). It never denies a card. It is safe for concurrent use.
 type Tracker struct {
 	mu            sync.Mutex
 	window        time.Duration
@@ -303,7 +303,7 @@ func (t *Tracker) ShouldSuppressNotification(ixID string) (Verdict, bool) {
 }
 
 // ShouldSuppressNonOwnerRelay reports whether a non-owner internal reviewer relay should be
-// suppressed for ixID. A tripped circuit breaker always suppresses duplicate wakes. A coalesced
+// suppressed for ixID. The noticed/cooldown cycle suppresses duplicate wakes. A coalesced
 // verdict suppresses wakes only when the internal route can still fall back before expiry; routes
 // held through expiry (such as unattended Inbox or scheduled permissions with standaloneUntil ==
 // ExpiresAt) have no owner-fallback release path, so skipping their reviewer relay would deadlock
@@ -325,7 +325,7 @@ func (t *Tracker) ShouldSuppressNonOwnerRelay(ixID string, heldThroughExpiry boo
 }
 
 // OnResolved updates burst state when ix resolves with resolution r and status.
-// Positive resolutions (approved/answered) cleanly reset the pattern's burst window and breaker.
+// Positive resolutions (approved/answered) cleanly reset the pattern's burst window and cooldown.
 // Denials, dismissals, cancellations, and expirations clear only the interaction-ID mapping while
 // preserving burst history so repeated retries of denied commands still coalesce and trip.
 func (t *Tracker) OnResolved(scope string, ix proto.Interaction, r proto.Resolution, status string) bool {
@@ -389,7 +389,7 @@ func (t *Tracker) ResetPattern(scope string, ix proto.Interaction) {
 	t.deleteBucketIDsLocked(key)
 }
 
-// ResetScope clears all burst buckets and open breakers for a scope (for example when a task closes).
+// ResetScope clears all burst buckets and cooldown cycles for a scope (for example when a task closes).
 func (t *Tracker) ResetScope(scope string) {
 	if t == nil || strings.TrimSpace(scope) == "" {
 		return
@@ -521,7 +521,7 @@ func (t *Tracker) evictOldestIDLocked() {
 	}
 }
 
-// BreakerSnapshots returns read-only snapshots of active card-burst circuit breakers.
+// BreakerSnapshots returns read-only snapshots of active card-burst cooldown cycles (the breakerreg display).
 func (t *Tracker) BreakerSnapshots(now time.Time) []breakerreg.Snapshot {
 	if t == nil {
 		return breakerreg.SummarizeClosed("assistant.card_burst", nil, breakerreg.DefaultMaxActive)

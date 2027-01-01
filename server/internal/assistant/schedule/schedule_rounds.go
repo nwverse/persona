@@ -13,21 +13,19 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // A scheduled task's own rounds start work by trusted source (#51797). The task is one the owner subscribed to
-// (OwnerSubscribed), its run conversation is the task's own, and the current turn is clean: it has read nothing
-// outside (turnClean). Such a round may start its writable tasks without an owner card. A round that read outside
-// content, runs into a source conversation or carries injected facts/report/state still waits on the owner's Start.
+// (OwnerSubscribed), its run conversation is the task's own, the owner fingerprint matches and the whole conversation
+// is free of external content (conversationClean). Such a round may start its writable tasks without an owner card.
+// A round that read outside content, runs into a source conversation or carries injected facts/report/state still
+// waits on the owner's Start.
 
 // ConfigBasis names what a schedule's configuration identity is: prompt, where its runs go, space and what the hub
-// adds to the prompt. Notice grants bind to it; the start-grant basis that invalidated auto-start after edits was
-// removed (#51797).
+// adds to the prompt. Notice grants bind to it.
 func (t Task) ConfigBasis(binding ...assistantwire.ModelBinding) string {
 	parts := []string{strings.TrimSpace(t.Prompt), t.MachineID, t.SessionID, t.Space,
 		strconv.FormatBool(t.Facts), strconv.FormatBool(t.Report)}
@@ -82,9 +80,9 @@ func (t Task) NoticeBasis() string {
 	return hex.EncodeToString(digest[:])
 }
 
-// cleanRoundEligible reports whether the hub adds no outside content to t's prompt and the round runs in a
+// ownerRoundEligible reports whether the hub adds no outside content to t's prompt and the round runs in a
 // conversation of its own outside a space.
-func (t Task) cleanRoundEligible() bool {
+func (t Task) ownerRoundEligible() bool {
 	return !t.PromptSelections && !t.Facts && !t.Report && t.SessionID == "" && t.Space == "" &&
 		(t.StateNote == nil || strings.TrimSpace(t.StateNote.Text) == "")
 }
@@ -112,7 +110,7 @@ func (r schedRound) matchesRun(run ScheduleRun) bool {
 	return r.at.Equal(run.At)
 }
 
-// RoundTTL bounds how long after it was sent a round's turn may still hand out work under its schedule's grant.
+// RoundTTL bounds how long after it was sent a round's turn may still hand out work under its schedule's provenance.
 const RoundTTL = 2 * time.Hour
 
 func RoundKey(machine, session string) string { return machine + "\x00" + session }
@@ -157,7 +155,7 @@ func (c *Component) ScheduledBriefingTurn(ctx context.Context, machine, session 
 	return RoundTurn(turn, round.at, round.label)
 }
 
-// EndRound forgets the round and its clean mark. A watcher supplies its run so cleanup cannot end its replacement.
+// EndRound forgets the round. A watcher supplies its run so cleanup cannot end its replacement.
 func (c *Component) EndRound(machine, session, task string, watched ...ScheduleRun) {
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
@@ -165,9 +163,6 @@ func (c *Component) EndRound(machine, session, task string, watched ...ScheduleR
 	rounds := c.sched.rounds[k]
 	if len(watched) > 0 && !slices.ContainsFunc(rounds, func(r schedRound) bool { return r.matchesRun(watched[0]) }) {
 		return
-	}
-	if c.sched.Clean[session] == task {
-		delete(c.sched.Clean, session)
 	}
 	if c.sched.EndedRounds == nil {
 		c.sched.EndedRounds = map[string]time.Time{}
@@ -179,28 +174,6 @@ func (c *Component) EndRound(machine, session, task string, watched ...ScheduleR
 		return
 	}
 	c.sched.rounds[k] = list
-}
-
-// NoteCleanRound marks session, a conversation the hub is about to start under that id for a round of task, as a
-// clean round's: its context leaves out the live snapshot (Context) and its plans may use task's grant.
-func (c *Component) NoteCleanRound(session, task string) {
-	c.sched.Mu.Lock()
-	defer c.sched.Mu.Unlock()
-	if c.sched.Clean == nil {
-		c.sched.Clean = map[string]string{}
-	}
-	c.sched.Clean[session] = task
-}
-
-// CleanRoundSession: session is a clean round's conversation while its round is under way (noteCleanRound).
-func (c *Component) CleanRoundSession(session string) bool {
-	if session == "" {
-		return false
-	}
-	c.sched.Mu.Lock()
-	defer c.sched.Mu.Unlock()
-	_, ok := c.sched.Clean[session]
-	return ok
 }
 
 // roundUnderWay: the hub has a live (within RoundTTL) scheduled round under way in session on machine.
@@ -224,7 +197,7 @@ func (c *Component) roundUnderWay(machine, session string) bool {
 }
 
 // LiveRound is the one round the hub has under way in session, false when there is none or more than one (two tasks'
-// rounds into one conversation: which turn is whose cannot be told, so neither's grant applies).
+// rounds into one conversation: which turn is whose cannot be told, so neither's trust applies).
 func (c *Component) LiveRound(machine, session string, now time.Time) (schedRound, bool) {
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
@@ -317,41 +290,6 @@ func scheduledPrompt(it proto.Item, label string) bool {
 
 // ---- outside content ----
 
-// grantSafeBuiltins are the agent's own tools that read nothing: Claude Code's to-do list and its loading of a
-// deferred tool's schema (it loads task_plan's).
-var grantSafeBuiltins = map[string]bool{"TodoWrite": true, "ToolSearch": true}
-
-func grantSafeTool(name string) bool {
-	if grantSafeBuiltins[name] {
-		return true
-	}
-	name = compat.CanonicalMCPToolName(name)
-	rest, ok := strings.CutPrefix(name, "mcp__")
-	i := strings.LastIndex(rest, "__")
-	if !ok || i <= 0 || !compat.IsMCPServer(strings.TrimPrefix(rest[:i], "plugin_")) {
-		return false
-	}
-	return toolfold.GrantSafeTools[compat.Tool(rest[i+2:])]
-}
-
-// grantSafeAfterPrompt: an item of a clean round after its prompt carries nothing from outside: the agent's own text,
-// its safe tools and their results, the transcript's own notices.
-func grantSafeAfterPrompt(it proto.Item) bool {
-	switch it.Role {
-	case "assistant":
-		switch it.Kind {
-		case proto.KindText, proto.KindThinking:
-			return true
-		case proto.KindToolUse:
-			return grantSafeTool(it.ToolName)
-		}
-		return false
-	case "user":
-		return it.Kind == proto.KindToolResult // the result of a tool use checked above
-	}
-	return it.Kind == proto.KindNotice
-}
-
 // TrustedOwnerScheduleRound verifies that session is a live round of an owner-subscribed schedule in its own run
 // conversation and that the current turn reads no outside content. onMachine accepts the run machine.
 func (c *Component) TrustedOwnerScheduleRound(ctx context.Context, machine, session string, onMachine func(string) bool) (Task, bool) {
@@ -363,105 +301,14 @@ func (c *Component) TrustedOwnerScheduleRound(ctx context.Context, machine, sess
 	if err != nil || !owner {
 		return Task{}, false
 	}
-	if !c.turnClean(ctx, round, machine, session) {
+	// The owner must have attested this exact prompt and run location, the task must add no hub content to its
+	// prompt (facts/report/state note), and the whole conversation must be free of external content. A changed
+	// prompt/location or an old task without a usable fingerprint waits for Start.
+	if !round.ownerRoundEligible() || !ownerConfigTrusted(round) ||
+		!c.conversationClean(ctx, machine, session, round.Label()) {
 		return Task{}, false
 	}
 	return round, true
-}
-
-// turnClean reports whether the current round turn carries no outside content: after the scheduled prompt the items
-// are the agent's own text, thinking and grant-safe tools (or tool results), and earlier turns hold no relayed,
-// inbox/channel or other-schedule user content.
-func (c *Component) turnClean(ctx context.Context, t Task, machine, session string) bool {
-	if !t.cleanRoundEligible() {
-		return false
-	}
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 4}, &res); err != nil || len(res.Items) == 0 {
-		return false
-	}
-	earlier, turn := splitLastTurn(res.Items)
-	if len(turn) == 0 || !scheduledPrompt(turn[0], t.Label()) || turn[0].Queued {
-		return false
-	}
-	for _, it := range earlier {
-		if it.Role != "user" || it.Kind == proto.KindToolResult || it.Kind == proto.KindNotice {
-			continue
-		}
-		if scheduledPrompt(it, t.Label()) {
-			continue
-		}
-		if prompts.ItemSource(it) != nil {
-			return false
-		}
-	}
-	for i, it := range turn {
-		if i == 0 {
-			continue
-		}
-		if i == len(turn)-1 && planCall(it) {
-			continue
-		}
-		if !grantSafeAfterPrompt(it) {
-			return false
-		}
-	}
-	return true
-}
-
-// CleanRound reports whether the whole conversation is the hub-started clean round it is expected to be.
-func (c *Component) CleanRound(ctx context.Context, t Task, machine, session string) bool {
-	if !t.cleanRoundEligible() || !c.CleanRoundSession(session) {
-		return false
-	}
-	c.sched.Mu.Lock()
-	mine := c.sched.Clean[session] == t.ID
-	c.sched.Mu.Unlock()
-	if !mine {
-		return false
-	}
-	var res struct {
-		Items   []proto.Item `json:"items"`
-		HasMore *bool        `json:"has_more"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 10}, &res); err != nil {
-		return false
-	}
-	if res.HasMore == nil || *res.HasMore || len(res.Items) == 0 {
-		return false // more than the page: not one round's alone, or a node that does not say
-	}
-	first := slices.IndexFunc(res.Items, func(it proto.Item) bool { return it.Role == "user" })
-	if first < 0 || !scheduledPrompt(res.Items[first], t.Label()) || res.Items[first].Queued {
-		return false
-	}
-	// The read reaches this very call: its last item is the task_plan call being answered, the round's only one (an
-	// earlier one's answer names other work, which may come from outside: its duplicates).
-	last := len(res.Items) - 1
-	if last <= first || !planCall(res.Items[last]) {
-		return false
-	}
-	for i, it := range res.Items {
-		if i != first && i != last && (i < first && it.Kind != proto.KindNotice || i > first && !grantSafeAfterPrompt(it)) {
-			return false
-		}
-	}
-	return true
-}
-
-// planCall: it is the agent's call of Persona's task_plan.
-func planCall(it proto.Item) bool {
-	if it.Role != "assistant" || it.Kind != proto.KindToolUse {
-		return false
-	}
-	rest, ok := strings.CutPrefix(compat.CanonicalMCPToolName(it.ToolName), "mcp__")
-	i := strings.LastIndex(rest, "__")
-	return ok && i > 0 && compat.IsMCPServer(strings.TrimPrefix(rest[:i], "plugin_")) && compat.Tool(rest[i+2:]) == "task_plan"
 }
 
 // scheduledTurn: the latest turn in items began with a scheduled/automated prompt (no owner's message started it).
@@ -599,9 +446,8 @@ func (c *Component) InScheduledTurn(ctx context.Context, machine, session string
 	return c.TurnProvenance(ctx, machine, session) == TurnScheduled
 }
 
-// ClaudeConversation: session on machine is not known to run another agent than Claude Code, the only one whose
-// rounds can be clean (it starts under the id the hub picks): another's card does not offer a grant it could never
-// use. Only the offer: a round that is not clean never uses a grant (cleanRound).
+// ClaudeConversation: session on machine is not known to run another agent than Claude Code, the only one that may
+// get the hub-picked conversation id for a round.
 func (s *Component) ClaudeConversation(ctx context.Context, machine, session string) bool {
 	c, ok := s.host.Session(ctx, machine, session)
 	return !ok || c.Agent == "" || c.Agent == "claude"

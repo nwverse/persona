@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Without run_key the tool binds the call to the latest scheduled prompt in the conversation and stages into that
+// Without run_key the tool binds the call to the scheduled prompt that opened the current turn and stages into that
 // run's draft.
 func TestScheduleStateSetOmitsRunKeyAndBindsCurrentRun(t *testing.T) {
 	node := newFakeHubL4().withMachine()
@@ -26,6 +26,74 @@ func TestScheduleStateSetOmitsRunKeyAndBindsCurrentRun(t *testing.T) {
 	}
 	if got := scheduledDraftText(t, s, key); got != "bound without a key" {
 		t.Fatalf("state staged under the bound key %q, got %q", key, got)
+	}
+}
+
+// Timing (#51797 rework): the old round is still running when the next scheduled prompt is queued. A call without
+// run_key belongs to the old round and must bind the opening prompt of its turn, not the queued newer prompt.
+func TestScheduleStateSetOmitsKeyBindsOpeningPromptIgnoringQueued(t *testing.T) {
+	node := newFakeHubL4().withMachine()
+	s := newStorelessL4(t, node)
+	oldKey := s.OpenTaskStateDraft()
+	newKey := strings.Repeat("c", 32)
+	node.setItems(
+		proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(oldKey, "")},
+		proto.Item{Role: "assistant", Kind: proto.KindText, Text: "working on it"},
+		// The next occurrence's prompt is queued behind the running turn; it has not started a round.
+		proto.Item{Role: "user", Kind: proto.KindText, Queued: true, Text: hubRunPrompt(newKey, "")},
+	)
+
+	res, err := s.ToolScheduleStateSet(context.Background(), "server", "scheduled",
+		[]byte(`{"text":"old round state"}`))
+	if err != nil {
+		t.Fatalf("omitted run_key should bind the opening (old) run while a newer prompt is queued: %v", err)
+	}
+	if !strings.Contains(res, "not yet saved") {
+		t.Fatalf("unexpected result: %q", res)
+	}
+	if got := scheduledDraftText(t, s, oldKey); got != "old round state" {
+		t.Fatalf("state staged under the opening key %q, got %q", oldKey, got)
+	}
+	if _, exists := s.sched.StateDrafts[newKey]; exists {
+		t.Fatal("the queued newer prompt opened a draft")
+	}
+
+	// A supplied key keeps the #8913/#9043 check against the latest scheduled prompt, queued or not. The rework
+	// moves only the omitted-key binding to the opening prompt.
+	_, err = s.ToolScheduleStateSet(context.Background(), "server", "scheduled",
+		stateSetArgs(oldKey, "old round explicit"))
+	if err == nil || !strings.Contains(err.Error(), "latest scheduled prompt") {
+		t.Fatalf("an explicit old key must still be checked against the latest prompt: %v", err)
+	}
+}
+
+// Once the newer prompt is delivered (no longer queued), the old key is rejected as superseded and the newer run binds.
+func TestScheduleStateSetQueuedPromptBecomesCurrentAfterDelivery(t *testing.T) {
+	node := newFakeHubL4().withMachine()
+	s := newStorelessL4(t, node)
+	oldKey := s.OpenTaskStateDraft()
+	newKey := s.OpenTaskStateDraft()
+	node.setItems(
+		proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(oldKey, "")},
+		proto.Item{Role: "assistant", Kind: proto.KindText, Text: "old turn"},
+		proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(newKey, "")},
+	)
+
+	_, err := s.ToolScheduleStateSet(context.Background(), "server", "scheduled", stateSetArgs(oldKey, "late"))
+	if err == nil || !strings.Contains(err.Error(), "latest scheduled prompt") {
+		t.Fatalf("delivered newer prompt must supersede the old key: %v", err)
+	}
+
+	res, err := s.ToolScheduleStateSet(context.Background(), "server", "scheduled",
+		[]byte(`{"text":"new round"}`))
+	if err != nil {
+		t.Fatalf("omitted key should bind the delivered opening prompt: %v", err)
+	}
+	if !strings.Contains(res, "not yet saved") {
+		t.Fatalf("unexpected result: %q", res)
+	}
+	if got := scheduledDraftText(t, s, newKey); got != "new round" {
+		t.Fatalf("state staged under the new key %q, got %q", newKey, got)
 	}
 }
 
@@ -68,15 +136,24 @@ func TestScheduleStateSetSuppliedKeyStillChecked(t *testing.T) {
 	}
 }
 
-// Omitting run_key with no scheduled prompt in the conversation cannot bind a run.
+// Omitting run_key when the turn's opening prompt is not a scheduled prompt cannot identify a run: the call is
+// refused with an explanation (never bound to an older scheduled prompt).
 func TestScheduleStateSetOmitsKeyWithoutScheduledPrompt(t *testing.T) {
 	node := newFakeHubL4().withMachine()
 	s := newStorelessL4(t, node)
-	node.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "ordinary chat"})
+	key := s.OpenTaskStateDraft()
+	node.setItems(
+		proto.Item{Role: "user", Kind: proto.KindText, Text: hubRunPrompt(key, "")},
+		proto.Item{Role: "assistant", Kind: proto.KindText, Text: "earlier round"},
+		proto.Item{Role: "user", Kind: proto.KindText, Text: "ordinary owner message"},
+	)
 
 	_, err := s.ToolScheduleStateSet(context.Background(), "server", "scheduled",
 		[]byte(`{"text":"orphan"}`))
-	if err == nil || !strings.Contains(err.Error(), "could not find the current scheduled run") {
-		t.Fatalf("expected a bind failure, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "could not identify the scheduled run that opened this turn") {
+		t.Fatalf("expected an opening-turn bind failure, got %v", err)
+	}
+	if got := scheduledDraftText(t, s, key); got != "" {
+		t.Fatalf("an indistinguishable call wrote the older draft: %q", got)
 	}
 }

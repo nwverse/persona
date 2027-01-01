@@ -367,7 +367,7 @@ var movedClusters = []struct {
 	// availability and health files that stay too are named in scripts/assistant_extract/schedule.map.
 	{"assistant", "assistant/schedule", []string{"schedule.go", "schedule_briefing_preflight", "schedule_cas",
 		"schedule_check", "schedule_consent", "schedule_cron", "schedule_delivery", "schedule_dispatch", "schedule_execution",
-		"schedule_failure_notices", "schedule_grant", "schedule_input", "schedule_limit_retry", "schedule_model",
+		"schedule_failure_notices", "schedule_rounds", "schedule_input", "schedule_limit_retry", "schedule_model",
 		"schedule_push", "schedule_quiet", "schedule_skip_next", "schedule_space", "schedule_state", "schedule_streak",
 		"schedule_tier", "schedule_todo.go", "schedule_wake_on", "delayed_waits"}, nil},
 	// The availability component (#24055): the owner's wait for a reply, what the rounds are spent on, the queue

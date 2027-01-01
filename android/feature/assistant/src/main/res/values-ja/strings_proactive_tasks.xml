@@ -95,11 +95,6 @@
     <string name="assistant_proactive_cron_checking">確認中…</string>
     <string name="assistant_proactive_cron_next">次回以降の実行（%1$s）</string>
     <string name="assistant_proactive_cron_note_named">アシスタント設定の %1$s タイムゾーンで計算します。日と曜日の両方を指定すると、どちらかに当てはまる日に実行します。</string>
-    <string name="assistant_proactive_start_grant_title">確認なしで開始</string>
-    <string name="assistant_proactive_start_grant_readonly">読み取り専用</string>
-    <string name="assistant_proactive_start_grant_edit">ファイル編集可</string>
-    <string name="assistant_proactive_start_grant_remove">削除</string>
-    <string name="assistant_proactive_start_grant_note">この定期タスクが出すこれらの種類のタスクは確認なしで開始します。ただし、その回でメール・受信箱・Web ページを読んだ場合は除きます。指示や実行場所を変更するとこの一覧はクリアされます。</string>
     <string name="assistant_proactive_execution_title">実行設定</string>
     <string name="assistant_proactive_execution_options">詳細オプション</string>
     <string name="assistant_proactive_execution_inheritance">未指定の項目はメインチャットを引き継ぎます。別のランチャーを選ぶと、そのモデルと思考強度の既定値を使います。このタスクだけに適用されます。</string>

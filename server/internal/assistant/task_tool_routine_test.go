@@ -55,9 +55,6 @@ func TestSavedRoutinesKeepLegacyTodoTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !restarted.schedule().CleanRoundSession(session.SessionID) {
-				t.Fatalf("an owner routine's own round should start clean: %s", session.SessionID)
-			}
 			query, err := json.Marshal(map[string]any{"assistant": true, "session_id": session.SessionID})
 			if err != nil {
 				t.Fatal(err)

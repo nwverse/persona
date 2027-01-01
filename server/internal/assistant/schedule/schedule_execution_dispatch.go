@@ -116,7 +116,7 @@ func TaskResumeParamsFor(t Task, text string, ex TaskExecution, compactIfFull bo
 	return params
 }
 
-func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, clean, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
 	ctx = c.withDefaultLauncher(ctx, task)
 	briefing := snapshot.ScheduledBriefingAllowed()
 	if briefing && !canNameSession {
@@ -124,11 +124,8 @@ func (c *Component) startScheduledConversation(ctx context.Context, task, snapsh
 	}
 	startedAt := time.Now()
 	var newID string
-	if clean || briefing {
+	if briefing {
 		newID = c.host.NewGuestSessionID()
-		if clean {
-			c.NoteCleanRound(newID, task.ID)
-		}
 		c.noteRunRound(ex.MachineID, newID, task.ID, "", task.promptRunID, startedAt, snapshot)
 	}
 	sess, err := c.host.StartTaskConversation(ctx, task, text, ex, newID)

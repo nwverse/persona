@@ -140,7 +140,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		project = p.Projects[0]
 	}
 	outward := isOutwardReader(ctx) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), s.settings(ctx).MachineID, session)
-	bg := s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session) || s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)
+	bg := s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session) || s.runsScheduledTask(ctx, session)
 	f.Scene = memoryapp.NewScene(sp, p.Domain, p.Projects, p.Assembly).WithQuery(f.Query).WithCallerScene(memoryapp.ResolveAssemblyCallerScene(f.Role, role, sp, spKnown, p.Domain, outward, bg)).WithRecallTopic(f.Role, f.TopicKnown, f.Topic)
 	if taskContext && f.Role == memoryapp.RoleStanding {
 		f.Scene = f.Scene.ForTask()

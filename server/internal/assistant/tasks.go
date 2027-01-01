@@ -1023,7 +1023,7 @@ func (s *Service) pureReadOnlyRolePipeline(ctx context.Context, t PlanTask) bool
 }
 
 // planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A verified
-// owner schedule round is trusted only while its turn is clean (schedule_grant.go).
+// owner schedule round is trusted only when its fingerprint matches and the whole conversation is external-content-free (schedule_rounds.go).
 func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, scheduleCover func() func(PlanTask) bool) []string {
 	trusted := s.trustCover(ctx)
 	requested := s.startRequestedTasks(ctx)

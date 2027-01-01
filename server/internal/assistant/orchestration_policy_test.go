@@ -526,7 +526,6 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 		s, f := newQuietService(t)
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		s.schedule().NoteRound("server", "sched-chat", "sched_1", "Nightly check", time.Now())
-		s.schedule().NoteCleanRound("sched-chat", "sched_1")
 		raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title":          "Scheduled check action",
 			"prompt":         "Modify production config",
@@ -797,24 +796,23 @@ func TestOrchestrationPolicyC2ScheduledWorkQueueInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Register both a cleanRound session and a RunSessionID scheduled task.
-	s.schedule().NoteCleanRound("clean-sched", "sched_clean")
+	// Register a RunSessionID scheduled task.
 	s.schedule().SchedState().Mu.Lock()
 	s.schedule().SchedState().Loaded = true
 	s.schedule().SchedState().Tasks = []schedule.Task{{ID: "sched_run", Title: "Nightly check", RunSessionID: "iso-sched"}}
 	s.schedule().SchedState().Mu.Unlock()
 
-	// Guided: neither cleanRound nor isolated RunSessionID gets <persona-work-queue>.
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	// Guided: the isolated RunSessionID gets no <persona-work-queue>.
+	for _, sid := range []string{"iso-sched"} {
 		res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid})
 		if strings.Contains(res.Text, "<persona-work-queue>") {
 			t.Fatalf("guided injected work queue into %s:\n%s", sid, res.Text)
 		}
 	}
 
-	// Model-led: BOTH cleanRound and isolated RunSessionID receive bounded <persona-work-queue>.
+	// Model-led: the isolated RunSessionID receives a bounded <persona-work-queue>.
 	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	for _, sid := range []string{"iso-sched"} {
 		res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid})
 		if !strings.Contains(res.Text, "<persona-work-queue>") || !strings.Contains(res.Text, "</persona-work-queue>") {
 			t.Fatalf("model_led missing <persona-work-queue> for %s:\n%s", sid, res.Text)
@@ -1144,21 +1142,20 @@ func TestWorkQueuePatrolLinesReachScheduledRounds(t *testing.T) {
 	ctx, now := context.Background(), time.Now().UTC()
 	s, _ := patrolFixture(t, now)
 	s.autopull.RecordGlobalSweep(now.Add(-2*time.Hour), append([]string{}, patrolLeads...), assistantwire.SelfCheckAutopullLeaderBusy)
-	s.schedule().NoteCleanRound("clean-sched", "sched_clean")
 	s.schedule().SchedState().Mu.Lock()
 	s.schedule().SchedState().Loaded = true
 	s.schedule().SchedState().Tasks = []schedule.Task{{ID: "sched_run", Title: "Hourly patrol", RunSessionID: "iso-sched"}}
 	s.schedule().SchedState().Mu.Unlock()
 
 	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Guided(v.Permissions) })
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	for _, sid := range []string{"iso-sched"} {
 		if res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid}); strings.Contains(res.Text, "<persona-work-queue>") || strings.Contains(res.Text, "Ownerless to-dos") {
 			t.Fatalf("guided gave %s a work queue:\n%s", sid, res.Text)
 		}
 	}
 	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 	const openTag, closeTag = "<persona-work-queue>", "</persona-work-queue>"
-	for _, sid := range []string{"clean-sched", "iso-sched"} {
+	for _, sid := range []string{"iso-sched"} {
 		res := s.Context(ctx, ContextParams{MachineID: "server", SessionID: sid})
 		start, end := strings.Index(res.Text, openTag), strings.Index(res.Text, closeTag)
 		if start < 0 || end < start {

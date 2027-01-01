@@ -32,7 +32,6 @@ type scheduleHandoverRound struct {
 type scheduleHandoverV1 struct {
 	Held        map[string]time.Time                `json:"held,omitempty"`
 	DeletedBy   map[string]scheduleHandoverDeletion `json:"deleted_by,omitempty"`
-	Clean       map[string]string                   `json:"clean,omitempty"`
 	Rounds      map[string][]scheduleHandoverRound  `json:"rounds,omitempty"`
 	WaitTold    map[string]string                   `json:"wait_told,omitempty"`
 	EndedRounds map[string]time.Time                `json:"ended_rounds,omitempty"`
@@ -73,17 +72,6 @@ func (c *Component) HandoverSnapshot(_ context.Context) (int, []byte, error) {
 			d := c.sched.deletedBy[k]
 			if d.session != "" && !d.at.Before(cutoff) {
 				snap.DeletedBy[k] = scheduleHandoverDeletion{Session: d.session, At: d.at.UTC()}
-			}
-		}
-	}
-	if len(c.sched.Clean) > 0 {
-		snap.Clean = make(map[string]string)
-		for _, k := range slices.Sorted(maps.Keys(c.sched.Clean)) {
-			if len(snap.Clean) >= scheduleHandoverMaxKeys {
-				break
-			}
-			if v := c.sched.Clean[k]; v != "" {
-				snap.Clean[k] = v
 			}
 		}
 	}
@@ -170,16 +158,6 @@ func (c *Component) HandoverRestore(_ context.Context, version int, payload []by
 		for k, d := range snap.DeletedBy {
 			if d.Session != "" && !d.At.Before(cutoff) {
 				c.sched.deletedBy[k] = taskDeletion{session: d.Session, at: d.At.UTC()}
-			}
-		}
-	}
-	if len(snap.Clean) > 0 {
-		if c.sched.Clean == nil {
-			c.sched.Clean = make(map[string]string, len(snap.Clean))
-		}
-		for k, v := range snap.Clean {
-			if v != "" {
-				c.sched.Clean[k] = v
 			}
 		}
 	}

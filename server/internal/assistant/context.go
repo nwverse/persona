@@ -85,11 +85,10 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	snapshot := ""
 	var revision int64
 	var injectedMemories []proto.TurnMemoryInjection
-	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
 	dedup := memrecall.NewTurnDedup()
 	if firstAfterClear {
 		snapshot = s.directionClearSnapshotWith(ctx, p.MachineID, p.SessionID, dedup)
-	} else if !cleanRound { // an owner schedule's clean round reads nothing from outside (schedule_grant.go)
+	} else {
 		track, suppressMain, mainKnown := s.contextSpace(ctx, p, background)
 		ctx = memoryapp.WithTurnKnown(ctx, track, track != "" || mainKnown, p.Query)
 		if track != "" || suppressMain {
@@ -118,9 +117,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	s.beginRecallTurn(ctx, p, dedup)
 	contextbudget.Step(ctx, "directions")
 	modelLed := s.autonomousOrchestration(ctx)
-	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).Prompt.WorkGuide(), ModelLed: modelLed, Autonomous: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
+	c := prompts.AssistantContext{ModelLed: modelLed, Autonomous: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
-	c.Ordinary = !c.Main && !c.Leader && !background && !cleanRound && p.SessionID != "" && !s.isInboxSession(ctx, p.SessionID) && !s.isInboxAgent(p.SessionID) && !s.hasPlanSupervisionRole(ctx, p.MachineID, p.SessionID) && !s.runsScheduledTask(ctx, p.SessionID)
+	c.Ordinary = !c.Main && !c.Leader && !background && p.SessionID != "" && !s.isInboxSession(ctx, p.SessionID) && !s.isInboxAgent(p.SessionID) && !s.hasPlanSupervisionRole(ctx, p.MachineID, p.SessionID) && !s.runsScheduledTask(ctx, p.SessionID)
 	_, toneOwner, _, toneOwnerCleared := s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
 	switch {
 	case c.Main:
@@ -138,21 +137,21 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}, now)
 		c.SpaceSupervisors = s.supervisorSummaries(ctx, now, true)
 		livesnapshot.Directions(&c, dirIDs, names, cfg.Main, hidden)
-		if !cleanRound && !background && s.autoSupervisionOn(ctx) {
+		if !background && s.autoSupervisionOn(ctx) {
 			c.Snapshot = appendSnapshotSection(c.Snapshot, livesnapshot.AddRadar(s.live.cache.Read().Snapshot(), &c, cfg.Main, hidden, time.Now()))
 		}
 	case c.Leader:
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)
 	}
-	if (c.Main || c.Leader) && !background && !cleanRound {
+	if (c.Main || c.Leader) && !background {
 		c.Snapshot = appendSnapshotSection(c.Snapshot, s.rulebooks().Correction(ctx, p.MachineID, p.SessionID, time.Now()))
 	}
 	_, hasDirection, directionsLoaded := s.directions().Snapshot(ctx, p.SessionID)
-	livesnapshot.ApplyLiveOverrides(&c, background, cleanRound, toneOwner, toneOwnerCleared, directionsLoaded, hasDirection, s.hasActiveConversationNotes(ctx, p.SessionID), s.directionPrompt(ctx, p.SessionID))
+	livesnapshot.ApplyLiveOverrides(&c, background, toneOwner, toneOwnerCleared, directionsLoaded, hasDirection, s.hasActiveConversationNotes(ctx, p.SessionID), s.directionPrompt(ctx, p.SessionID))
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
-	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) && s.visitor(ctx, p.MachineID, p.SessionID) == "" { // not the owner's queue
+	if modelLed && s.runsScheduledTask(ctx, p.SessionID) && s.visitor(ctx, p.MachineID, p.SessionID) == "" { // not the owner's queue
 		if q := s.scheduledWorkQueueBlock(ctx, p.SessionID); q != "" {
 			text = strings.TrimRight(text, "\n") + "\n\n" + q
 		}
@@ -160,7 +159,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if firstAfterClear {
 		return ContextResult{Text: text, CompactProfile: compaction.Delivery(), CompactInstructions: assistantsettings.CompactInstructions(ctx, s.store())}
 	}
-	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
+	res := s.contextResult(ctx, p, text, c.BackgroundStarted, false)
 	res.Revision = revision
 	if assistantsettings.BoolOn(s.settings(ctx).MemoryTurnDisplay) {
 		res.MemoryInjections = memoryapp.ProjectTurnMemoryInjections(injectedMemories)
@@ -201,9 +200,9 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 // contextResult is Context's answer with text as its <persona-context> text: with the view errors to report, the
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
-func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
+func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, skipRecovery bool) ContextResult {
 	contextbudget.Step(ctx, "receipts and recovery")
-	if !cleanRound && p.MachineID != "" && p.SessionID != "" {
+	if !skipRecovery && p.MachineID != "" && p.SessionID != "" {
 		text = appendSnapshotSection(text, s.approvalDurable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.physicalAliases))
 		text = appendSnapshotSection(text, askround.FormatOwnPendingAskUsers(ctx, s, &s.askLaters, p.MachineID, p.SessionID))
 	}
@@ -213,7 +212,7 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 	}
 	profile := s.compactionProfile(ctx, p)
 	out := ContextResult{CompactProfile: profile, Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.CompactInstructions(ctx, s.store())}
-	if !cleanRound {
+	if !skipRecovery {
 		if p.PrepareRecovery && p.RecoveryID == "" {
 			s.prepareCompactRecovery(ctx, p)
 		}

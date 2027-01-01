@@ -207,7 +207,6 @@ func TestWorkGuideLoadingScopeAndScheduledGrant(t *testing.T) {
 	}
 	ctx := t.Context()
 	tools := []proto.Tool{{Name: "todo_get"}, {Name: "task_plan"}, {Name: "todo_extension"}, {Name: "ask_user"}}
-	s.schedule().NoteCleanRound("scheduled", "task-1")
 	for _, tc := range []struct {
 		name                  string
 		ctx                   context.Context
@@ -217,7 +216,6 @@ func TestWorkGuideLoadingScopeAndScheduledGrant(t *testing.T) {
 		{"assistant with guide unset", ctx, "ordinary", true, true, true},
 		{"agent or guest", ctx, "ordinary", false, false, false},
 		{"background supervision", withToolSet(ctx, json.RawMessage(`{"tool_set":"supervise"}`)), "ordinary", true, false, false},
-		{"scheduled first plan", ctx, "scheduled", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := s.withToolLoading(tc.ctx, tc.self, tools, tc.assistant)
@@ -243,26 +241,5 @@ func TestWorkGuideLoadingScopeAndScheduledGrant(t *testing.T) {
 	off, _ := json.Marshal(s.withToolLoading(ctx, "ordinary", tools, true))
 	if string(b) != string(off) || tools[0].WorkGuideTool {
 		t.Fatal("rollback or copy", string(off), string(b))
-	}
-}
-
-func TestWorkGuideScheduledPreflightKeepsOriginalTools(t *testing.T) {
-	s := newFleetTest(t).s
-	ctx := t.Context()
-	s.schedule().NoteCleanRound("grant", "task")
-	tools := []proto.Tool{{Name: "task_plan"}}
-	for name := range toolfold.GrantSafeTools {
-		tools = append(tools, proto.Tool{Name: name})
-	}
-	on := s.withToolLoading(ctx, "grant", tools, true)
-	setSettings(t, s, func(v *Settings) { v.Prompt.Turn(promptprofile.WorkGuideKey, false) })
-	off := s.withToolLoading(ctx, "grant", tools, true)
-	onJSON, _ := json.Marshal(on)
-	offJSON, _ := json.Marshal(off)
-	if string(onJSON) != string(offJSON) {
-		t.Fatalf("grant preflight differs between default and opt-out: %s vs %s", onJSON, offJSON)
-	}
-	if toolfold.GrantSafeTools["work_tools_search"] {
-		t.Fatal("discovery should not authorize a scheduled dispatch")
 	}
 }

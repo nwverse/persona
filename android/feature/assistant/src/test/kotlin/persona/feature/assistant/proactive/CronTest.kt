@@ -44,7 +44,6 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.CronPreview
 import persona.core.contracts.api.Run
 import persona.core.contracts.api.ScheduledTask
-import persona.core.contracts.api.StartGrant
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalHubFeatures
 import persona.core.designsystem.PersonaTheme
@@ -53,10 +52,10 @@ import persona.core.hub.HubFailure
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "en-w400dp-h1200dp")
-class CronAndStartGrantTest {
+class CronTest {
     @get:Rule val rule = createComposeRule()
 
-    private class FakeCronGrantApi(
+    private class FakeCronApi(
         initial: List<ScheduledTask>,
         var timezone: String? = "Asia/Shanghai",
         var previewHandler: (String) -> CronPreview = { expr ->
@@ -73,7 +72,6 @@ class CronAndStartGrantTest {
     ) : ProactiveApi {
         var table = initial
         val previews = mutableListOf<String>()
-        val revoked = mutableListOf<Pair<String, String?>>()
 
         override suspend fun tasks(): List<ScheduledTask> = table
         override suspend fun saveTask(task: ScheduledTask): ScheduledTask = task
@@ -87,21 +85,12 @@ class CronAndStartGrantTest {
             previews += expression
             return previewHandler(expression)
         }
-        override suspend fun revokeTaskStartGrant(id: String, kind: String?): ScheduledTask {
-            revoked += id to kind
-            val current = table.first { it.id == id }
-            val remaining = if (kind.isNullOrBlank()) emptyList()
-            else current.startGrant?.kinds.orEmpty().filterNot { it == kind }
-            val updated = current.copy(startGrant = remaining.takeIf { it.isNotEmpty() }?.let { StartGrant(kinds = it) })
-            table = table.map { if (it.id == id) updated else it }
-            return updated
-        }
     }
 
     @Test fun liveHubCronPreviewShowsNextRunsBlocksOn400AndDegradesOn404() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         try {
-            val api = FakeCronGrantApi(emptyList())
+            val api = FakeCronApi(emptyList())
             val say = ProactiveText(ApplicationProvider.getApplicationContext())
             val store = ProactiveStore(api, scope, say)
             runBlocking { store.refresh() }
@@ -172,3 +161,4 @@ class CronAndStartGrantTest {
             scope.cancel()
         }
     }
+}

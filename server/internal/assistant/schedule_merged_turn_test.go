@@ -136,7 +136,7 @@ func TestScheduledMergedTurnPureRun(t *testing.T) {
 
 // Test 2: Scheduled run turn merged with automated non-user messages (conversation_send, supervision,
 // or scheduled prompt queued into an automated turn) still stages/commits state and ends quietly,
-// while human user input still blocks quiet and roundTurn stays strict for StartGrant.
+// while human user input still blocks quiet and roundTurn stays strict for scheduled provenance.
 func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 	relayed := func(id, text string, queued bool, ts time.Time) proto.Item {
 		return proto.Item{
@@ -203,9 +203,9 @@ func TestScheduledMergedTurnWithAutomatedMessages(t *testing.T) {
 					TS: now,
 				}
 				items := tc.build(pItem, now)
-				// Strict roundTurn (StartGrant) must still refuse every merged-message turn.
+				// Strict roundTurn must still refuse every merged-message turn.
 				if schedule.RoundTurn(items, now, task.Label()) {
-					t.Fatal("roundTurn (StartGrant) must reject turns with merged messages")
+					t.Fatal("roundTurn must reject turns with merged messages")
 				}
 				node.setItems(items...)
 				node.setSessions("server", proto.Session{

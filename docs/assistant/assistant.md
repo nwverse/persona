@@ -2239,11 +2239,17 @@ Push says whether a run reaches the phone; `inbox` says whether it leaves a row 
 `null`, non-string, unknown values return 400. `schedule_routine` / `schedule_followup` accept optional `push` (`every` / `asked`) and `POST /api/v1/assistant/tasks` accepts optional `push` (`""` / `"asked"`); omission defaults new recurring tasks (`daily`, `interval`, `cron`) to `"asked"`, defaults new one-shot follow-ups to every run (`""`), and preserves existing values (including stored tasks with no `push` field, which keep every-run push). `schedule_routine` with `id` / `push` can change only this field on any task. Web, iOS / Mac, Android editors include the switch (#2570, #2676: shown with hub `task_push` or an already-asked task; "Only when it notifies" hides "Continue original chat", list marks "Push only on notification"; tasks without prior `push` omit it on save for old hubs).
 
 `schedule_routine` with `push: "every"` also lets the routine's own briefing through low-distraction mode (its notice grant,
-`ScheduledBriefingAllowed` in `assistant/schedule/schedule_grant.go`;
+`ScheduledBriefingAllowed` in `assistant/schedule/schedule_rounds.go`;
 When the owner asked for that change in this turn (`user_requested: true` on a verified owner turn via `VerifiedOwnerTurn`),
 the grant is recorded with no card. Otherwise (the model's own idea, a scheduled run, an unverified turn) a phone card
 asks first, and a denial changes nothing. Recurring schedule creates, edits, and promotions themselves require no
 recurring-task approval card (pre-run `run_if` shell commands still require `ApproveRoutineCheck`).
+
+After upgrading, schedules created or edited before the owner-trust fingerprint existed keep waiting for the owner's
+Start on writable plans until the owner next changes the prompt or run location in the app/web (or a verified clean
+owner turn changes them). The old per-kind StartGrant list is no longer read; its stored JSON is ignored. This is
+intentional: the new fingerprint attests the prompt and run location, while the whole-conversation external-content
+check still decides whether a round is clean.
 
 Each task can separately set **launcher (model), permission mode, effort** (empty = assistant default, unchanged), editable only in the App, not assistant tools
 (no self-escalation). `bypassPermissions` requires startup `--permission-mode` (control requests can't switch): node doesn't use a spare on new startup,

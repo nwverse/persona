@@ -204,6 +204,13 @@ type Task struct {
 	Delivery *TaskDelivery `json:"delivery,omitempty"`
 	// CreatedBy is "assistant" for tasks Persona set up from a conversation.
 	CreatedBy string `json:"created_by,omitempty"`
+	// OwnerConfigTrust is the owner-attested prompt/run-location fingerprint, stored under the legacy "start_grant"
+	// key (#51797). Old kind-based grants decode with an empty fingerprint and no longer authorize anything. The hub
+	// writes it only from owner App/web saves or verified owner turns; clients never see it (TasksView strips it).
+	OwnerConfigTrust *OwnerConfigTrust `json:"start_grant,omitempty"`
+	// PermissionRerun records the one conversation switch allowed while an unanswered permission card blocks the
+	// run conversation (#51797). It is cleared once the cards are handled or the task runs elsewhere.
+	PermissionRerun *PermissionRerun `json:"permission_rerun,omitempty"`
 	// Internal marks tasks created by non-owner internal conversations (Inbox AI twin or background
 	// supervisor), so they do not qualify as owner-subscribed reminders under the default push gate.
 	Internal  bool      `json:"internal,omitempty"`
@@ -644,12 +651,10 @@ type Schedule struct {
 	// news again; a skip that finds the conversation no longer waiting, a run going in, or the task deleted clears it.
 	// In memory only: a hub restart pushes a wait once more.
 	WaitTold map[string]string `json:"-"`
-	// rounds: by machine NUL conversation, the rounds the hub is sending there (schedule_grant.go noteRound); in memory only.
+	// rounds: by machine NUL conversation, the rounds the hub is sending there (schedule_rounds.go noteRound); in memory only.
 	rounds map[string][]schedRound
 	// EndedRounds: when the last scheduled round ended per machine NUL conversation (in memory only).
 	EndedRounds map[string]time.Time `json:"-"`
-	// Clean: by conversation, the scheduled task whose clean round it is (schedule_grant.go noteCleanRound).
-	Clean map[string]string `json:"-"`
 	// deletedBy: by deleted task, the conversation whose cancel_followup / delete_routine deleted it, and when
 	// (deleteTaskFrom). That conversation's run asking for the task again is its own call, not the run bringing back
 	// what the user or another conversation deleted (scheduleOwn, #9090). Kept for the watch cap, in memory only:
@@ -1309,6 +1314,10 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 				return "", err
 			}
 		}
+	}
+	// Tool-created follow-up: attest only from a server-verified owner turn without external content (#51797).
+	if c.ownerTurnCleanForWrite(ctx, machine, sessionID) {
+		t.OwnerConfigTrust = &OwnerConfigTrust{Fingerprint: ownerConfigFingerprint(t)}
 	}
 	var saveErr error
 	if nonEmpty(tier) {
@@ -2116,6 +2125,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
 		runOriginVerified = s.VerifiedRunTaskFor(ctx, machine, self, a.ID)
 	}
+	// Verify owner provenance and external-content cleanliness before taking the schedule lock: the check reads
+	// the transcript and takes the component lock itself (#51797).
+	ownerTurnClean := s.ownerTurnCleanForWrite(ctx, machine, self)
 	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return "", err
@@ -2269,12 +2281,22 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", applyErr
 			}
 		}
+		// Tool writes attest the prompt/location only when this turn is a server-verified owner turn that read no
+		// outside content; a model-supplied user_requested is not evidence. Other writes keep the old fingerprint
+		// (or leave a new task untrusted); runtime comparison fails closed (#51797). Stamp before copying t into the
+		// tasks slice, which stores task values.
+		if (i < 0 || ownerConfigChanged(prev, t)) && ownerTurnClean {
+			t.OwnerConfigTrust = &OwnerConfigTrust{Fingerprint: ownerConfigFingerprint(t)}
+		}
 		tasks := slices.Clone(sc.Tasks)
 		if i < 0 {
 			tasks = append(tasks, t)
 		} else {
 			tasks[i] = t
 		}
+		// Tool writes attest the prompt/location only when this turn is a server-verified owner turn that read no
+		// outside content; a model-supplied user_requested is not evidence. Other writes keep the old fingerprint (or
+		// leave a new task untrusted) and runtime comparison fails closed (#51797).
 		var saveErr error
 		if a.ExecutionMachineID != nil || nonEmpty(tier) {
 			sc.Mu.Unlock()
@@ -4598,6 +4620,9 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 		t.Tags = append([]string{}, t.Tags...)
 		// Creator provenance is internal authority data, not part of the client task wire.
 		t.OriginMachineID, t.OriginSessionID = "", ""
+		// The owner trust fingerprint and permission-switch marker are hub-only authority state; clients never receive them.
+		t.OwnerConfigTrust = nil
+		t.PermissionRerun = nil
 		t.NextRun = t.Next(now, loc)
 		t.NextRun = schedulebackoff.ClampNext(t.Enabled, t.NextRun, t.FailureBackoffUntil, now)
 		t.NextRun = c.nextAfterEmptyHoldOf(ctx, t, t.NextRun, now)
@@ -4868,6 +4893,9 @@ func (c *Component) ScheduleRoutes() {
 		if (t.EveryRunNotice || t.Facts) && c.host.OwnerFindingDropRequest(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
+		// The owner created this task in the app/web: attest its prompt and run location. The hub, never the
+		// request body, writes the fingerprint (#51797).
+		stampOwnerConfigTrust(nil, &t)
 		if err := c.commitTaskExecutionEdit(r.Context(), nil, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
 			return
@@ -5033,6 +5061,9 @@ func (c *Component) ScheduleRoutes() {
 		if (t.EveryRunNotice || t.Facts) && (has || old.ScheduledBriefingAllowed() || raw["facts"] != nil) && c.host.OwnerFindingDropRequest(r) {
 			t.NoticeGrant = t.NoticeBasis()
 		}
+		// Owner app/web save: re-attest only when the prompt or run location changed; time/title/enabled edits keep
+		// the prior fingerprint, and a legacy task without one stays untrusted until such a change (#51797).
+		stampOwnerConfigTrust(&old, &t)
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
 			return
@@ -5158,6 +5189,8 @@ func (c *Component) ScheduleRoutes() {
 			} else {
 				Rearm(Task{}, &t, now)
 			}
+			// The legacy app list is owner-authenticated too: maintain the same prompt/location attestation.
+			stampOwnerConfigTrust(&prev, &t)
 			// Only the task endpoint can change the run settings of a task
 			// whose saved prompt has selections, including replacing that prompt.
 			if prev.PromptSelections && taskInputEditNeedsValidation(prev, t) {

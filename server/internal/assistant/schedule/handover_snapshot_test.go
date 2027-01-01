@@ -18,7 +18,6 @@ func TestScheduleHandoverSnapshotRoundTripAndPruning(t *testing.T) {
 		"recent-del": {session: "conv-1", at: now.Add(-time.Hour)},
 		"stale-del":  {session: "conv-old", at: now.Add(-48 * time.Hour)},
 	}
-	src.sched.Clean = map[string]string{"conv-1": "task-1"}
 	src.sched.WaitTold = map[string]string{"task-2": "wait-key-2"}
 	src.sched.EndedRounds = map[string]time.Time{
 		RoundKey("m1", "s1"): now.Add(-5 * time.Minute),
@@ -51,8 +50,8 @@ func TestScheduleHandoverSnapshotRoundTripAndPruning(t *testing.T) {
 	if dst.sched.deletedBy["recent-del"].session != "conv-1" || dst.sched.deletedBy["stale-del"].session != "" {
 		t.Fatalf("deletedBy mismatch: %+v", dst.sched.deletedBy)
 	}
-	if dst.sched.Clean["conv-1"] != "task-1" || dst.sched.WaitTold["task-2"] != "wait-key-2" {
-		t.Fatalf("Clean/WaitTold mismatch: %+v %+v", dst.sched.Clean, dst.sched.WaitTold)
+	if dst.sched.WaitTold["task-2"] != "wait-key-2" {
+		t.Fatalf("WaitTold mismatch: %+v", dst.sched.WaitTold)
 	}
 	if len(dst.sched.EndedRounds) != 1 || !dst.sched.EndedRounds[RoundKey("m1", "s1")].Equal(now.Add(-5*time.Minute)) {
 		t.Fatalf("EndedRounds mismatch: %+v", dst.sched.EndedRounds)

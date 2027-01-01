@@ -95,11 +95,6 @@
     <string name="assistant_proactive_cron_checking">正在检查…</string>
     <string name="assistant_proactive_cron_next">接下来的运行时间（%1$s）</string>
     <string name="assistant_proactive_cron_note_named">按助手设置中的 %1$s 时区计算。同时指定每月日期和星期时，满足任一条件即会运行。</string>
-    <string name="assistant_proactive_start_grant_title">无需确认即可开始</string>
-    <string name="assistant_proactive_start_grant_readonly">只读</string>
-    <string name="assistant_proactive_start_grant_edit">可编辑文件</string>
-    <string name="assistant_proactive_start_grant_remove">移除</string>
-    <string name="assistant_proactive_start_grant_note">该定时任务派发的这些类型任务无需你再次确认即可开始，但当次运行若读过邮件、收件箱或网页则除外。修改任务说明或运行位置会清空该列表。</string>
     <string name="assistant_proactive_execution_title">执行配置</string>
     <string name="assistant_proactive_execution_options">高级选项</string>
     <string name="assistant_proactive_execution_inheritance">未指定的选项默认继承主对话设置。切换其他启动器后，模型与思考深度将使用该启动器的默认值。以上设置仅对当前任务生效。</string>

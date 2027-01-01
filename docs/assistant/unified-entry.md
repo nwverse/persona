@@ -39,7 +39,7 @@ The prototype is the UI and interaction standard; compare screen by screen durin
 - Tasks you explicitly request in the chat (a direct instruction, "have an Agent do it," "go ahead and start," #2559) also start directly. Persona sets `user_requested: true` for that `task_plan` item, and the card shows progress only. A direction's lead's own plan starts at once also after a hand-over of your quoted words was sent to it (decision rights; "Across a relay": **Start in a lead after a hand-over**).
   Inferred tasks you did not request still wait for Start. If any item in a plan needs to wait, the whole plan waits. "Start tasks I request in chat directly" under Settings › Assistant (`assistant.start_requested_tasks`, on by default) can disable this.
 - The plan card offers "Start These Directly," remembered per "computer × repository (or directory) × read-only / file changes." Similar tasks no longer ask. Stored in settings `tasks.trust`; entries can be viewed and deleted in Settings.
-  Current hubs compute the open plan's optional `start` presentation wherever the plan is read: its `reason` says why Start is still required, and `remember` lists only the zero-based writable task indexes not already covered by `tasks.trust`. iOS and web draw the checkbox only for `start_authorization` with at least one such index. A hard owner/request/continuation/outbound gate, an unknown future reason, or a plan whose work is already covered offers no ineffective checkbox; withdrawing an offer also stops a previously ticked local choice from being submitted. This filtering does not withdraw the separate scheduled-task grant. Start itself and its authorization checks are unchanged. A hub without `start`, or a legacy plan whose gate is ambiguous without the hub-owned `confirm_outbound` decision and cannot be classified without another model call, keeps the legacy offer.
+  Current hubs compute the open plan's optional `start` presentation wherever the plan is read: its `reason` says why Start is still required, and `remember` lists only the zero-based writable task indexes not already covered by `tasks.trust`. iOS and web draw the checkbox only for `start_authorization` with at least one such index. A hard owner/request/continuation/outbound gate, an unknown future reason, or a plan whose work is already covered offers no ineffective checkbox; withdrawing an offer also stops a previously ticked local choice from being submitted. This filtering does not change the schedule owner-trust fingerprint. Start itself and its authorization checks are unchanged. A hub without `start`, or a legacy plan whose gate is ambiguous without the hub-owned `confirm_outbound` decision and cannot be classified without another model call, keeps the legacy offer.
   An entry covers its directory and every directory under it (#8095, `assistant/task_trust_scope.go`). Directories are compared as the computer
   names them: `~` is its home, extra and trailing slashes and `.` / `..` are cleaned, and the home as its links resolve (`home_real` in
   `node.info`) is the home as the node names it, so `/home/me/x` and `/data/home/me/x` are one directory when `/home/me` links there. An entry
@@ -2037,7 +2037,7 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
   Start. The dispatch instructs the Agent to check the approved scope before acting and report differences to its supervisor.
 - `POST /api/v1/task-plans/{id}/start`: may include user-edited fields. Create a to-do per task (`origin`, `plan_id`), then start its Agent (`startSession` with `todo_id`). An owner API client can set `close_tab_on_accept: true` on a new task in `tasks` (see `docs/assistant/todos.md` "Close a task's tab after acceptance").
   With `remember: true`, record this kind (`machine|<repository or folder>|read-or-edit`, "Start These Directly" above) in `tasks.trust`.
-  `remember` is ignored for a plan with an irreversible step; the removed `schedule_grant` option is ignored on every request. `POST …/dismiss` closes an unstarted plan.
+  `remember` is ignored for a plan with an irreversible step. `POST …/dismiss` closes an unstarted plan.
 - The proposing conversation can use `task_plan_withdraw` with a one-sentence reason (#6739). An open plan becomes
   `dismissed`. Both withdrawal and owner dismissal on a partially started plan skip only the remaining
   `permission_deferred` tasks. The plan stays `started` and keeps its existing assignments. The withdrawal event
@@ -2056,21 +2056,34 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
 ### A scheduled task's own trusted round
 
 A round the hub starts for an owner-subscribed scheduled task (a routine or follow-up whose own run conversation is
-the task's, with no source conversation, wake-on, inbox source or space) starts its writable tasks without an extra
-authorization (#51797): the schedule itself is the owner's standing request. The hub verifies the live round and that
-the turn began with that task's own scheduled prompt. The plan no longer carries a grant basis, and editing the task's
-prompt, model or target does not revoke the trust.
+the task's, with no wake-on, inbox source or space) starts its writable tasks without an extra authorization
+(#51797): the schedule itself is the owner's standing request. Two server checks decide this:
 
-The trust is scoped to a clean turn: the turn after the scheduled prompt contains only the agent's own text, thinking
-and Persona tools that read nothing from outside, and the conversation history before the turn carries no relayed
-message, inbox/channel item or another schedule's prompt. Mail, Inbox, web pages, shell commands, files (the knowledge
-base included), agent transcripts, pictures, injected briefing facts, the north-star report or a saved state note, a
-source-conversation task, a visitor/internal/page/todo task, an ended or superseded round, or anything the hub cannot
-read or tell keeps the Start card. An automatic retry of a failed round stays the schedule's own turn and is judged
-by the same content check.
+- **Owner-attested configuration fingerprint.** The hub writes a fingerprint of the prompt and run location (run
+  computer, working directory, conversation and space; not the model or effort) when the owner creates the task in
+  the app/web or saves a prompt/location change, or when a tool create/edit happens in a turn the hub verifies as
+  owner-initiated and free of external content (`verifiedOwnerTurn` plus the current-turn content check; the
+  model-supplied `user_requested` field is not evidence). Runtime compares the stored fingerprint with the current
+  configuration. The fingerprint is stored under the legacy `start_grant` JSON key, is hub-only (never accepted from
+  a client body and never projected to clients), and replaces the old kind-based grant list. Tasks without a
+  fingerprint (including every pre-change task and old kind grants) wait for the owner's Start; the next owner
+  prompt/location save attests them. A prompt or run-location change made by a turn that read external content does
+  not update the fingerprint, so the changed task waits.
+- **Whole-conversation content check.** The hub reads the whole conversation (failing closed when coverage is
+  incomplete) and rejects any turn that read web, mail, Inbox, chat/agent-transcript or other external content,
+  carries a relayed/injected source, or contains a non-text item in the run conversation. Reading local files or
+  running local shell commands is not external content. An automatic retry of a failed round stays the schedule's own
+  turn and is judged by the same check.
 
 `user_requested` still counts for nothing in a scheduled round: the source, not the field, authorizes the start.
-Other tasks' rounds and every turn the hub did not start for that schedule keep the card.
+Other tasks' rounds and every turn the hub did not start for that schedule keep the card. Even a trusted round still
+waits for the owner's Start on `owner_step` irreversible, outward or spending tasks.
+
+An unanswered permission card does not answer itself: the next occurrence may move to a fresh conversation once,
+keeping the old card and notifying once per wait. If that switched conversation also stops on a permission card and
+both cards remain unanswered, later occurrences are recorded as skipped without opening a third conversation and
+without another reminder; after either card is handled, normal behavior resumes. The bound is persisted with the
+task and survives restart.
 
 ### Chat activity
 

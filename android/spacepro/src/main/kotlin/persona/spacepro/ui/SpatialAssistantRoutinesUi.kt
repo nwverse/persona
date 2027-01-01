@@ -74,7 +74,6 @@ data class AssistantRoutinesActions(
     val onFreshNextRun: (taskId: String, expectedHubGen: Long) -> Unit = { _, _ -> },
     val onSkipNextRun: (taskId: String, at: String, expectedHubGen: Long) -> Unit = { _, _, _ -> },
     val onClearSkipNextRun: (taskId: String, at: String, token: String, expectedHubGen: Long) -> Unit = { _, _, _, _ -> },
-    val onRevokeStartGrant: (taskId: String, kind: String?, expectedHubGen: Long) -> Unit = { _, _, _ -> },
     val onOpenRunSession: (sessionKey: SessionKey, expectedHubGen: Long) -> Unit = { _, _ -> },
     val onPauseWatch: (watchId: String, expectedHubGen: Long) -> Unit = { _, _ -> },
     val onResumeWatch: (watchId: String, expectedHubGen: Long) -> Unit = { _, _ -> },
@@ -297,7 +296,6 @@ internal fun SpatialAssistantRoutinesSection(
     var createExpanded by remember(hubGen) { mutableStateOf(false) }
     var createDraft by remember(hubGen) { mutableStateOf(SpatialRoutineDraft()) }
     var confirmingDeleteTaskId by remember(hubGen) { mutableStateOf<String?>(null) }
-    var confirmingRevokeGrantTaskId by remember(hubGen) { mutableStateOf<String?>(null) }
     val activeManager = SpatialAssistantRoutinesModel.normalizeManager(state.activeAssistantSession?.manager)
 
     val hasDirtyRoutineDraft = editingTaskId != null ||
@@ -308,7 +306,6 @@ internal fun SpatialAssistantRoutinesSection(
         if (routinesState.loadedManager != draftManager && !hasDirtyRoutineDraft) {
             draftManager = routinesState.loadedManager
             confirmingDeleteTaskId = null
-            confirmingRevokeGrantTaskId = null
         }
     }
 
@@ -332,7 +329,6 @@ internal fun SpatialAssistantRoutinesSection(
             val ids = routinesState.tasks.mapTo(HashSet()) { it.id }
             if (editingTaskId != null && editingTaskId !in ids) editingTaskId = null
             if (confirmingDeleteTaskId != null && confirmingDeleteTaskId !in ids) confirmingDeleteTaskId = null
-            if (confirmingRevokeGrantTaskId != null && confirmingRevokeGrantTaskId !in ids) confirmingRevokeGrantTaskId = null
         }
     }
 
@@ -441,14 +437,12 @@ internal fun SpatialAssistantRoutinesSection(
                     createExpanded = createExpanded,
                     createDraft = createDraft,
                     confirmingDeleteTaskId = confirmingDeleteTaskId,
-                    confirmingRevokeGrantTaskId = confirmingRevokeGrantTaskId,
                     onDiscardManagerDraft = {
                         draftManager = routinesState.loadedManager
                         editingTaskId = null
                         createExpanded = false
                         createDraft = SpatialRoutineDraft()
                         confirmingDeleteTaskId = null
-                        confirmingRevokeGrantTaskId = null
                         actions.onClearCronPreview(hubGen)
                     },
                     onEditingTaskIdChange = { editingTaskId = it },
@@ -456,7 +450,6 @@ internal fun SpatialAssistantRoutinesSection(
                     onCreateExpandedChange = { createExpanded = it },
                     onCreateDraftChange = { createDraft = it },
                     onConfirmingDeleteTaskIdChange = { confirmingDeleteTaskId = it },
-                    onConfirmingRevokeGrantTaskIdChange = { confirmingRevokeGrantTaskId = it },
                     actions = actions,
                 )
                 SpatialAssistantRoutinesTab.Runs -> RunsTabBody(
@@ -513,7 +506,6 @@ private fun RoutinesFeedbackBanner(
             SpatialAssistantRoutinesNoticeKind.TaskFreshArmed -> stringResource(R.string.spacepro_routines_notice_fresh_armed)
             SpatialAssistantRoutinesNoticeKind.TaskSkipNextSet -> stringResource(R.string.spacepro_routines_notice_skip_set)
             SpatialAssistantRoutinesNoticeKind.TaskSkipNextCleared -> stringResource(R.string.spacepro_routines_notice_skip_cleared)
-            SpatialAssistantRoutinesNoticeKind.TaskStartGrantRevoked -> stringResource(R.string.spacepro_routines_notice_grant_revoked)
             SpatialAssistantRoutinesNoticeKind.WatchPaused -> stringResource(R.string.spacepro_routines_notice_watch_paused)
             SpatialAssistantRoutinesNoticeKind.WatchResumed -> stringResource(R.string.spacepro_routines_notice_watch_resumed)
             SpatialAssistantRoutinesNoticeKind.WatchDeleted -> stringResource(R.string.spacepro_routines_notice_watch_deleted)
@@ -574,14 +566,12 @@ private fun RoutinesTabBody(
     createExpanded: Boolean,
     createDraft: SpatialRoutineDraft,
     confirmingDeleteTaskId: String?,
-    confirmingRevokeGrantTaskId: String?,
     onDiscardManagerDraft: () -> Unit,
     onEditingTaskIdChange: (String?) -> Unit,
     onEditDraftChange: (SpatialRoutineDraft) -> Unit,
     onCreateExpandedChange: (Boolean) -> Unit,
     onCreateDraftChange: (SpatialRoutineDraft) -> Unit,
     onConfirmingDeleteTaskIdChange: (String?) -> Unit,
-    onConfirmingRevokeGrantTaskIdChange: (String?) -> Unit,
     actions: AssistantRoutinesActions,
 ) {
     val palette = LocalSpatialPalette.current
@@ -665,7 +655,6 @@ private fun RoutinesTabBody(
             visibleTasks.forEach { task ->
                 val isEditing = editingTaskId == task.id
                 val isConfirmingDelete = confirmingDeleteTaskId == task.id
-                val isConfirmingRevokeGrant = confirmingRevokeGrantTaskId == task.id
                 val lockedByOtherEdit = editingTaskId != null && editingTaskId != task.id
                 RoutineCardRow(
                     task = task,
@@ -674,7 +663,6 @@ private fun RoutinesTabBody(
                     cronEnabled = cronEnabled,
                     cronPreview = routinesState.cronPreview,
                     isConfirmingDelete = isConfirmingDelete,
-                    isConfirmingRevokeGrant = isConfirmingRevokeGrant,
                     controlsBusy = controlsBusy || managerMismatched,
                     editSwitchLocked = lockedByOtherEdit,
                     onRunNow = { actions.onRunTaskNow(task.id, hubGen) },
@@ -693,7 +681,6 @@ private fun RoutinesTabBody(
                     },
                     onStartEdit = {
                         onConfirmingDeleteTaskIdChange(null)
-                        onConfirmingRevokeGrantTaskIdChange(null)
                         onEditingTaskIdChange(task.id)
                         onEditDraftChange(
                             SpatialRoutineDraft(
@@ -719,19 +706,8 @@ private fun RoutinesTabBody(
                         onEditingTaskIdChange(null)
                         actions.onClearCronPreview(hubGen)
                     },
-                    onRequestRevokeGrant = {
-                        onEditingTaskIdChange(null)
-                        onConfirmingDeleteTaskIdChange(null)
-                        onConfirmingRevokeGrantTaskIdChange(task.id)
-                    },
-                    onConfirmRevokeGrant = {
-                        onConfirmingRevokeGrantTaskIdChange(null)
-                        actions.onRevokeStartGrant(task.id, null, hubGen)
-                    },
-                    onCancelRevokeGrant = { onConfirmingRevokeGrantTaskIdChange(null) },
                     onRequestDelete = {
                         onEditingTaskIdChange(null)
-                        onConfirmingRevokeGrantTaskIdChange(null)
                         onConfirmingDeleteTaskIdChange(task.id)
                     },
                     onConfirmDelete = {
@@ -805,7 +781,6 @@ private fun RoutineCardRow(
     cronEnabled: Boolean,
     cronPreview: SpatialCronPreviewState,
     isConfirmingDelete: Boolean,
-    isConfirmingRevokeGrant: Boolean,
     controlsBusy: Boolean,
     editSwitchLocked: Boolean,
     onRunNow: () -> Unit,
@@ -818,9 +793,6 @@ private fun RoutineCardRow(
     onPreviewCron: (String) -> Unit,
     onSaveEdit: () -> Unit,
     onCancelEdit: () -> Unit,
-    onRequestRevokeGrant: () -> Unit,
-    onConfirmRevokeGrant: () -> Unit,
-    onCancelRevokeGrant: () -> Unit,
     onRequestDelete: () -> Unit,
     onConfirmDelete: () -> Unit,
     onCancelDelete: () -> Unit,
@@ -923,7 +895,7 @@ private fun RoutineCardRow(
             )
         }
 
-        if (task.normalizedTags.isNotEmpty() || task.startGrant?.kinds?.isNotEmpty() == true) {
+        if (task.normalizedTags.isNotEmpty()) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -933,13 +905,6 @@ private fun RoutineCardRow(
                         text = "#$tag",
                         containerColor = palette.readingInset,
                         contentColor = palette.secondaryInk,
-                    )
-                }
-                if (task.startGrant?.kinds?.isNotEmpty() == true) {
-                    RoutinesBadgePill(
-                        text = stringResource(R.string.spacepro_routines_start_grant_badge),
-                        containerColor = palette.selectedSurface,
-                        contentColor = palette.strongAccentInk,
                     )
                 }
             }
@@ -952,14 +917,6 @@ private fun RoutineCardRow(
                 busy = controlsBusy,
                 onConfirm = onConfirmDelete,
                 onCancel = onCancelDelete,
-            )
-        } else if (isConfirmingRevokeGrant) {
-            RoutinesDestructiveConfirmRow(
-                prompt = stringResource(R.string.spacepro_routines_revoke_grant_confirm),
-                confirmLabel = stringResource(R.string.spacepro_routines_revoke_grant_confirm_cta),
-                busy = controlsBusy,
-                onConfirm = onConfirmRevokeGrant,
-                onCancel = onCancelRevokeGrant,
             )
         } else {
             FlowRow(
@@ -1013,15 +970,6 @@ private fun RoutineCardRow(
                     tone = RoutinePillTone.Neutral,
                     compact = true,
                 )
-                if (task.startGrant?.kinds?.isNotEmpty() == true) {
-                    RoutinesActionPill(
-                        label = stringResource(R.string.spacepro_routines_revoke_grant),
-                        onClick = onRequestRevokeGrant,
-                        enabled = !controlsBusy && !editSwitchLocked,
-                        tone = RoutinePillTone.DangerSubtle,
-                        compact = true,
-                    )
-                }
                 Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap - 8.dp))
                 RoutinesActionPill(
                     label = stringResource(R.string.spacepro_memory_delete),
