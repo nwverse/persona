@@ -192,13 +192,13 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 	}
 	type key struct{ machine, session string }
 	seen := map[key]bool{}
-	pairSeg := map[key]string{}
+	pairSeg := map[[2]string]string{}
 	var rows []db.AssistantShareReceipt
 	add := func(m, sid, segID string) {
 		if m == "" || sid == "" {
 			return
 		}
-		k := key{m, sid}
+		k := [2]string{m, sid}
 		// The first segment and the logical root carry no "segment:" prefix; keep their scope "". A later segment
 		// contributes its id only when no first-segment/root scope was recorded for the same pair.
 		if segID != "" {
@@ -206,10 +206,11 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 				pairSeg[k] = segID
 			}
 		}
-		if seen[k] {
+		sk := key{m, sid}
+		if seen[sk] {
 			return
 		}
-		seen[k] = true
+		seen[sk] = true
 		got, err := rs.AssistantShareReceipts(ctx, m, sid)
 		if err != nil {
 			return
