@@ -139,7 +139,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',
-                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types'):
+                               'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types',
+                               'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
+                               'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')
                     result = run()
                     self.assertEqual(result.returncode, 1, (lib.parent.name, symbol, result.stderr))

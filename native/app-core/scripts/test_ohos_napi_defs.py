@@ -77,6 +77,8 @@ RECORDS = [
     "function coreProjectTaskIndex(input: string): string",
     "function coreProjectTurns(input: string): string",
     "function coreProjectMarkdown(input: string): string",
+    "function coreProjectAgentBots(input: string): string",
+    "function coreProjectAttention(input: string): string",
 ]
 
 

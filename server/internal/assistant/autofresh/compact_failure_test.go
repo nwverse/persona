@@ -114,21 +114,6 @@ func (m recoveryModels) LogicalPickConversation(context.Context, string, string)
 	return m.store.conversation, nil
 }
 
-func (h *fakeHost) Convswitch() *convswitch.Component                         { return h.switches }
-func (h *fakeHost) Models() *models.Component                                 { return h.models }
-func (h *fakeHost) SegmentsEnabled(context.Context) bool                      { return !h.disabled }
-func (h *fakeHost) IsStopping() bool                                          { return h.stopping }
-func (h *fakeHost) IsGuest(context.Context, string, string) bool              { return h.guest }
-func (h *fakeHost) MeetingTurnNow(string, string) bool                        { return h.meeting }
-func (h *fakeHost) HasPendingMainInteraction(string, string) bool             { return h.question }
-func (h *fakeHost) ConversationSwitchBusy(string, string, proto.Session) bool { return h.busy }
-func (h *fakeHost) IsZeroTurnPreparedSegment(context.Context, *db.LogicalConversation, logwire.Segment) bool {
-	return h.prepared
-}
-func (h *fakeHost) ExecutionNow(machine string, row proto.Session, _ *db.LogicalConversation) models.ConversationExecution {
-	return models.ConversationExecution{Machine: machine, Launcher: row.Launcher, Model: row.Model}
-}
-
 // Exercise the real switch book through settlement. The node refuses at the last step.
 type unusedSwitchPorts struct{ convswitch.Host }
 type refusalHost struct {
@@ -137,8 +122,8 @@ type refusalHost struct {
 	h *fakeHost
 }
 
-func (s refusalHost) AutoFresh() convswitch.RotationPolicy { return New(s.h) }
-func (s refusalHost) Models() convswitch.SwitchModels      { return s.h.Models() }
+func (s refusalHost) AutoFresh() convswitch.RotationPolicy { return s.h.component() }
+func (s refusalHost) Models() convswitch.SwitchModels      { return s.h.models }
 func (s refusalHost) ConversationSwitch() convswitch.ConversationSwitch {
 	return refusedSwitch{h: s.h}
 }
@@ -153,7 +138,7 @@ func (s refusedSwitch) Inspect(_ context.Context, k convswitch.OperationKey, row
 	if s.h.beforeDispatch != nil {
 		s.h.beforeDispatch()
 	}
-	return convswitch.NewSnapshot(k.Conversation(), row, s.h.store.conversation, s.h.ExecutionNow(machine, row, s.h.store.conversation), time.Time{})
+	return convswitch.NewSnapshot(k.Conversation(), row, s.h.store.conversation, models.ExecutionNow(machine, row, s.h.store.conversation), time.Time{})
 }
 func (refusedSwitch) Observe(context.Context, convswitch.OperationKey) (convswitch.Receipt, error) {
 	return convswitch.Receipt{}, nil
@@ -171,7 +156,9 @@ func recoveryFixture(t *testing.T) *fakeHost {
 	store := &recoveryStore{MemStore: base.MemStore()}
 	base.SetStore(store)
 	h := &fakeHost{FakeBase: base, store: store, models: models.New(recoveryModels{store: store})}
-	h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, New(h).Settle)
+	h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, func(ctx context.Context, state *convswitch.ConversationSwitchState, now time.Time) bool {
+		return h.component().Settle(ctx, state, now)
+	})
 	return h
 }
 
@@ -182,11 +169,11 @@ func TestCompactionRecoverySingleShot(t *testing.T) {
 		row := failedSession(now, "context_length_exceeded")
 		send := func(row proto.Session) {
 			h.SetSessions("box", row)
-			New(h).ObserveCompactions("box", []proto.Session{row})
+			h.component().ObserveCompactions("box", []proto.Session{row})
 		}
 		h.SetSessions("box", row)
 		for range 20 {
-			go New(h).ObserveCompactions("box", []proto.Session{row})
+			go h.component().ObserveCompactions("box", []proto.Session{row})
 		}
 		synctest.Wait()
 		if len(h.attempts) != 1 || !h.attempts[0].AutoFreshSegment || h.attempts[0].Launcher != row.Launcher || h.attempts[0].Model != row.Model {
@@ -210,7 +197,7 @@ func TestCompactionRecoverySingleShot(t *testing.T) {
 		if len(h.attempts) != 1 {
 			t.Fatal("cooldown or delayed snapshot repeated the handoff")
 		}
-		h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, New(h).Settle)
+		h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, h.component().Settle)
 		h.switches.Rotations().SetNow(func() time.Time { return later })
 		send(row)
 		synctest.Wait()
@@ -249,7 +236,7 @@ func TestCompactionRecoveryGuards(t *testing.T) {
 		"transient":           func(r *proto.Session) { r.Compaction.Error = "rate limited" },
 		"cancelled":           func(r *proto.Session) { r.Compaction.Error = "context canceled" },
 		"generic":             func(r *proto.Session) { r.Compaction.Error = "compaction failed" },
-		"no launcher":         func(r *proto.Session) { r.Launcher = "" },
+		"no launcher":         func(r *proto.Session) { r.Launcher = ""; r.SourceKind = proto.SourceRuntime },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -257,7 +244,7 @@ func TestCompactionRecoveryGuards(t *testing.T) {
 				row := failedSession(time.Now(), invalidArgument)
 				change(&row)
 				h.SetSessions("box", row)
-				New(h).ObserveCompactions("box", []proto.Session{row})
+				h.component().ObserveCompactions("box", []proto.Session{row})
 				synctest.Wait()
 				if len(h.attempts) != 0 {
 					t.Fatalf("unexpected switch: %+v", h.attempts)
@@ -269,10 +256,14 @@ func TestCompactionRecoveryGuards(t *testing.T) {
 
 func TestCompactionRecoveryRechecksCurrentState(t *testing.T) {
 	active := segment(2, "active")
-	active.MachineID, active.SessionID = "box", "second"
+	active.MachineID, active.SessionID, active.Launcher, active.Model = "box", "second", "claude", "current"
 	for name, block := range map[string]func(*fakeHost){
-		"segments disabled": func(h *fakeHost) { h.disabled = true },
-		"stopping":          func(h *fakeHost) { h.stopping = true },
+		"segments disabled": func(h *fakeHost) {
+			if err := h.store.PutSetting(h.RunCtx(), convswitch.SegmentsKey, map[string]bool{"enabled": false}); err != nil {
+				t.Errorf("disable segments: %v", err)
+			}
+		},
+		"stopping": func(h *fakeHost) { h.stopping.Store(true) },
 		"standby": func(h *fakeHost) {
 			h.SetHello(assistantwire.Hello{Assistant: assistantwire.Placement{Standby: true}})
 		},
@@ -319,7 +310,7 @@ func TestCompactionRecoveryRechecksCurrentState(t *testing.T) {
 				h.store.conversation = &db.LogicalConversation{MachineID: "box", SessionID: "chat", Epoch: 2,
 					Segments: []logwire.Segment{active}}
 				h.beforeDispatch = func() { h.beforeDispatch = nil; block(h) }
-				New(h).recoverCompaction(segmentrotate.NewRef("box", "chat"), row.Compaction.StartedAt)
+				h.component().recoverCompaction(segmentrotate.NewRef("box", "chat"), row.Compaction.StartedAt)
 				if h.beforeDispatch != nil || len(h.attempts) != 0 {
 					t.Fatalf("unexpected switch: %+v", h.attempts)
 				}
@@ -335,7 +326,7 @@ func TestRecoveryFailureDoesNotFallThroughToIdleRotation(t *testing.T) {
 		h.SetSessions("box", row)
 		ref := segmentrotate.NewRef("box", row.SessionID)
 		h.store.FailPuts(errors.New("batch write failed"))
-		New(h).ObserveCompactions("box", []proto.Session{row})
+		h.component().ObserveCompactions("box", []proto.Session{row})
 		synctest.Wait()
 		if len(h.attempts) != 0 || !h.switches.Rotations().CoolingDown(ref, time.Now()) {
 			t.Fatal("a failed batch write must stop before dispatch and arm cooldown")
@@ -343,11 +334,11 @@ func TestRecoveryFailureDoesNotFallThroughToIdleRotation(t *testing.T) {
 		h.store.FailPuts(nil)
 		later := time.Now().Add(2 * time.Hour)
 		h.switches.Rotations().SetNow(func() time.Time { return later })
-		New(h).ObserveCompactions("box", []proto.Session{row})
+		h.component().ObserveCompactions("box", []proto.Session{row})
 		synctest.Wait()
 		h.policy = segmentrotate.NewPolicy(true, 1, 0, 0, 1, 1, true, true).WithTaskBoundary(0, 10)
 		h.roles, h.machines = NewRoles("chat", "box", nil), map[string]string{"chat": "box"}
-		sweep := func() int { return h.switches.Rotations().Sweep(t.Context(), New(h), later) }
+		sweep := func() int { return h.switches.Rotations().Sweep(t.Context(), h.component(), later) }
 		row.ContextTokens = 100
 		h.SetSessions("box", row)
 		if len(h.attempts) != 0 || sweep() != 0 {
@@ -386,11 +377,11 @@ func TestRefusedRotationAdmitsNoSecondSweep(t *testing.T) {
 			row.Compaction, row.ContextTokens = nil, 100
 			h.SetSessions("box", row)
 			h.switches.Rotations().SetNow(func() time.Time { return now })
-			sweep := func() int { return h.switches.Rotations().Sweep(t.Context(), New(h), now) }
+			sweep := func() int { return h.switches.Rotations().Sweep(t.Context(), h.component(), now) }
 			admitted := 0
 			switch step {
 			case "before admission":
-				ref, c := segmentrotate.NewRef("box", "chat"), New(h)
+				ref, c := segmentrotate.NewRef("box", "chat"), h.component()
 				seg, ok := c.Eligible(t.Context(), ref, now, h.policy)
 				if !ok {
 					t.Fatal("fixture not eligible")
@@ -405,7 +396,7 @@ func TestRefusedRotationAdmitsNoSecondSweep(t *testing.T) {
 			default:
 				admitted += sweep()
 				if step == "after a restart" {
-					h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, New(h).Settle)
+					h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, h.component().Settle)
 					h.switches.Rotations().SetNow(func() time.Time { return now })
 				}
 				admitted += sweep()
@@ -436,7 +427,7 @@ func TestIdleIntentRechecksTheProbedSegment(t *testing.T) {
 			row := failedSession(now.Add(-time.Hour), invalidArgument)
 			row.Compaction = nil
 			h.SetSessions("box", row)
-			ref, c := segmentrotate.NewRef("box", "chat"), New(h)
+			ref, c := segmentrotate.NewRef("box", "chat"), h.component()
 			seg, ok := c.Eligible(t.Context(), ref, now, h.policy)
 			if !ok {
 				t.Fatal("fixture not eligible")

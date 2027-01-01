@@ -101,6 +101,10 @@ SHADOW_SYMBOLS = {
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",
     "persona_core_sync": "sync C entry point",
+    "Java_persona_core_rustcore_NativeBridge_projectAgentBots": "agent bots replay",
+    "persona_core_project_agent_bots": "agent bots C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectAttention": "attention replay",
+    "persona_core_project_attention": "attention C replay",
 }
 
 

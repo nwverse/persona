@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 mod document;
-mod markdown;
 mod model;
 
 use std::cmp::Reverse;

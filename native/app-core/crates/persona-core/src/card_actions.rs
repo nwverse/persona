@@ -9,7 +9,7 @@ use crate::card_actions_wire::{
     PendingCard, PendingCardAction as Action, PendingCardActionKey as Key, PendingCardClass as Class,
 };
 use crate::ids_wire::ConversationID;
-use crate::projection_input::{Record, Time, optional_word, word};
+use crate::projection_input::{CardKind as Kind, Record, Time, optional_word};
 use crate::todo::ReviewState;
 
 #[derive(Debug, Deserialize)]
@@ -176,7 +176,6 @@ impl Facts {
 
 #[derive(Debug, Deserialize)]
 struct Interaction {
-    #[serde(deserialize_with = "word")]
     kind: Kind,
     #[serde(default, deserialize_with = "optional_word")]
     tool_name: Option<Tool>,
@@ -193,18 +192,6 @@ struct Interaction {
     can_cancel: bool,
     #[serde(default)]
     no_hand_back: bool,
-}
-
-#[derive(Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Kind {
-    Question,
-    Elicitation,
-    Plan,
-    Permission,
-    Screen,
-    #[serde(other)]
-    Unknown,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -250,7 +237,7 @@ impl Interaction {
             Kind::Permission => Class::Approve,
             Kind::Screen if self.dialog.as_ref().is_some_and(|d| d.is_command()) => Class::Approve,
             Kind::Screen => Class::Answer,
-            Kind::Unknown => return PendingCard::default(),
+            Kind::Unknown(_) => return PendingCard::default(),
         };
         let mut card = PendingCard {
             card_class: Some(class),
