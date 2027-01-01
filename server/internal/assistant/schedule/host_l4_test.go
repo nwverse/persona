@@ -506,6 +506,8 @@ func routesL4(t *testing.T, f *hubL4, st platform.Store) (*Component, func(metho
 	c.ScheduleRoutes()
 	return c, func(method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set(assistantwire.RoleHeader, "full") // the owner's own signed-in device, as the hub relays it
+		r.Header.Set(assistantwire.PersonHeader, "1")
 		pattern := method + " " + path
 		if id, ok := strings.CutPrefix(path, "/api/v1/assistant/tasks/"); ok {
 			r.SetPathValue("id", id)

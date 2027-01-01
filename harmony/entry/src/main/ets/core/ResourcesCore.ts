@@ -7,6 +7,8 @@
  */
 
 import { quotaAccountLabel, quotaAccountTitle } from './SubscriptionQuota';
+import { projectedUsageWindows } from './UsageWindowsProjection.ts';
+import type { UsageRow } from './UsageWindowsProjection.ts';
 import {
   buildResourcesTodayCurve,
   evaluateResourcesTodaySummary,
@@ -496,6 +498,24 @@ function computeResetBreakdown(
   return { kind: 'hours', primary: hours, secondary: 0, clockText: '' };
 }
 
+function localUsageWindows(accounts: readonly ResourcesQuotaAccountInput[], nowMs: number): UsageRow[] {
+  const rows: UsageRow[] = [];
+  for (let i = 0; i < accounts.length; i++) {
+    const a = accounts[i];
+    const tooOld = a.sampledAtMs !== null && a.sampledAtMs > 946684800000 && nowMs - a.sampledAtMs > USAGE_WINDOW_SAMPLE_MAX_AGE_MS;
+    const stale = a.stale || (a.staleAtMs !== null && nowMs >= a.staleAtMs);
+    const windows: number[] = [];
+    if (!tooOld && !(stale && a.hideStaleWindows)) {
+      for (let j = 0; j < a.windows.length; j++) {
+        const reset = a.windows[j].resetsAtMs;
+        if (reset === null || reset > nowMs) windows.push(j);
+      }
+    }
+    rows.push({ id: String(i), stale, windows });
+  }
+  return rows;
+}
+
 /**
  * Selects the single tightest live subscription quota across accounts (`ResourcesQuotaTile.tightest` in iOS).
  */
@@ -510,18 +530,15 @@ export function selectTightestQuotaSummary(
     order: number;
   }
   const liveCandidates: Candidate[] = [];
-  for (let i = 0; i < accounts.length; i++) {
+  const rows = projectedUsageWindows(accounts, nowMs, (): UsageRow[] => localUsageWindows(accounts, nowMs));
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row.windows.length) continue;
     const a = accounts[i];
-    if (a.sampledAtMs !== null && a.sampledAtMs > 946684800000 && nowMs - a.sampledAtMs > USAGE_WINDOW_SAMPLE_MAX_AGE_MS) {
-      continue;
-    }
-    const isStale = a.stale || (a.staleAtMs !== null && nowMs >= a.staleAtMs);
-    if (isStale && a.hideStaleWindows) continue;
-    const activeWindows = a.windows.filter((w: ResourcesQuotaWindowInput) => w.resetsAtMs === null || w.resetsAtMs > nowMs);
-    if (!activeWindows.length) continue;
+    const activeWindows = row.windows.map((index: number) => a.windows[index]);
     const tightest = pickTightestWindowForAccount(activeWindows);
     if (!tightest) continue;
-    liveCandidates.push({ account: a, stale: isStale, tightness: tightest, order: i });
+    liveCandidates.push({ account: a, stale: row.stale, tightness: tightest, order: i });
   }
   if (!liveCandidates.length) return null;
 

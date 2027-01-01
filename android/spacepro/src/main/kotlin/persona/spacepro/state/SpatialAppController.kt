@@ -2906,12 +2906,6 @@ class SpatialAppController(
         expectedHubGen: Long? = null,
     ) = assistantRoutinesCoordinator.clearSkipNextRun(taskId, at, token, expectedHubGen)
 
-    fun revokeAssistantRoutineStartGrant(
-        taskId: String,
-        kind: String? = null,
-        expectedHubGen: Long? = null,
-    ) = assistantRoutinesCoordinator.revokeTaskStartGrant(taskId, kind, expectedHubGen)
-
     fun pauseAssistantWatch(watchId: String, expectedHubGen: Long? = null) =
         assistantRoutinesCoordinator.pauseWatch(watchId, expectedHubGen)
 

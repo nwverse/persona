@@ -8,6 +8,9 @@ import { t } from "../../i18n";
 import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
+import { getState, patchAssistant } from "../../lib/store";
+import type { AssistantInfo } from "../../lib/types";
+import type { PermissionMigrationView, PermissionPolicyProjection } from "../../lib/permission-policy";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { textareaClass } from "../assistant/parts";
 import { PageBoundary } from "../PageBoundary";
@@ -17,6 +20,7 @@ import { SafetyApprovalsSettings } from "../settings/SafetyApprovalsSettings";
 import { Group, Pill, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
 import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
 import { AgentApprovalRouting, type AgentRoutingProfile } from "./AgentApprovalRouting";
+import { PermissionsPolicyHome } from "./PermissionsPolicyHome";
 import { plainErrorText } from "./plain-error-text";
 
 /** A profile read may apply only while mounted, not aborted, and no /assistant mutation landed after it started. */
@@ -41,6 +45,14 @@ interface PermissionsProfile extends AgentRoutingProfile {
   owner_reply_approval?: boolean;
   persistent_owner_action_cards?: boolean;
   owner_reply_approval_phrases?: string[];
+  permission_policy?: PermissionPolicyProjection;
+  permission_migration?: PermissionMigrationView;
+  permission_tier?: string;
+  permission_tier_explicit?: boolean;
+  default_permission_mode?: string;
+  orchestration_policy?: string;
+  auto_approve_reversible_settings?: boolean;
+  permission_tier_migration_hint?: string;
 }
 
 export interface PermissionsPageProps {
@@ -296,13 +308,54 @@ function PermissionsPageInner({ manager, owner }: { manager: string; owner: stri
     }
   };
 
+  const applyPermissionPolicySaved = useCallback((response: Record<string, unknown>) => {
+    if (!isCurrent()) return;
+    bumpProfileMutation();
+    setInfo((cur) => (cur ? { ...cur, ...(response as Partial<PermissionsProfile>) } : cur));
+    const assistant = getState().assistant;
+    if (!assistant) return;
+    const responseManager = typeof response.manager === "string" ? response.manager : manager;
+    if (assistant.manager !== undefined && assistant.manager !== responseManager) return;
+    const keys = [
+      "permission_policy",
+      "permission_migration",
+      "permission_tier",
+      "permission_tier_explicit",
+      "default_permission_mode",
+      "orchestration_policy",
+      "auto_approve_reversible_settings",
+      "permission_tier_migration_hint",
+    ] as const;
+    const patch: Record<string, unknown> = {};
+    for (const key of keys) {
+      if (response[key] !== undefined) patch[key] = response[key];
+    }
+    if (Object.keys(patch).length > 0) patchAssistant(patch as Partial<Omit<AssistantInfo, "conversations">>);
+  }, [bumpProfileMutation, isCurrent, manager]);
+
   const readOnly = !info || info.manager !== manager;
+  const canonicalPolicy = Boolean(info?.permission_policy && typeof info.permission_policy === "object");
 
   return (
     <>
-      {/* 1. Default permissions, plain-language explanations & per-purpose overrides */}
+      {/* 1. Unified 3 + 1 permission home, presets, migration and hard boundaries (#51621) */}
       <div id="default-permissions">
-        <SafetyApprovalsSettings manager={manager} approvalRouting={info && (
+        {canonicalPolicy && info?.permission_policy && (
+          <PermissionsPolicyHome
+            manager={manager}
+            profile={{
+              manager: info.manager,
+              permission_policy: info.permission_policy,
+              permission_migration: info.permission_migration,
+              permission_tier_migration_hint: info.permission_tier_migration_hint,
+            }}
+            readOnly={readOnly}
+            isCurrent={isCurrent}
+            scopedApi={scopedApi}
+            onSaved={applyPermissionPolicySaved}
+          />
+        )}
+        <SafetyApprovalsSettings manager={manager} hideGlobalTier={canonicalPolicy} approvalRouting={info && (
           <AgentApprovalRouting
             info={info}
             manager={manager}

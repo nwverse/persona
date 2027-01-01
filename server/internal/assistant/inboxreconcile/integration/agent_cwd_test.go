@@ -333,9 +333,9 @@ func seedOpenInboxItemForCwdTest(t *testing.T, st *failingReconcileStore, itemID
 			{
 				"id":   "c1",
 				"at":   now.Add(-time.Minute),
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"text": "Started a sub-session: Build helper",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "ag-linked"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "ag-linked"},
 			},
 		},
 	}
@@ -465,7 +465,7 @@ func TestServiceInboxSuggestAndConfirmAgentCwdGuard(t *testing.T) {
 					"suggest_seq": 1,
 					"suggestion": map[string]any{
 						"version": 1,
-						"kind":    assistant.SuggestAgent,
+						"kind":    record.SuggestAgent,
 						"text":    "Inspect build logs from legacy card",
 						"cwd":     legacyCwd,
 						"at":      time.Now().UTC(),
@@ -496,7 +496,7 @@ func TestServiceInboxSuggestAndConfirmAgentCwdGuard(t *testing.T) {
 			"suggest_seq": 1,
 			"suggestion": map[string]any{
 				"version": 1,
-				"kind":    assistant.SuggestAgent,
+				"kind":    record.SuggestAgent,
 				"text":    "Inspect logs inside health space",
 				"cwd":     "/home/tester/.persona/health",
 				"at":      time.Now().UTC(),
@@ -515,7 +515,7 @@ func TestServiceInboxSuggestAndConfirmAgentCwdGuard(t *testing.T) {
 			t.Fatalf("blocked space path must not start a session: %+v", starts)
 		}
 		stored := readStoredInboxItem(t, st, itemID)
-		if stored.Handling == nil || stored.Handling.State != assistant.HandlingFailed {
+		if stored.Handling == nil || stored.Handling.State != record.HandlingFailed {
 			t.Fatalf("expected HandlingFailed, got %+v", stored.Handling)
 		}
 		wantDetail := i18n.T(i18n.En, "rpc-errors.agent_assistant_workspace")
@@ -523,7 +523,7 @@ func TestServiceInboxSuggestAndConfirmAgentCwdGuard(t *testing.T) {
 			t.Fatalf("Handling.Error lost concrete refusal reason: got %q, want substring %q", stored.Handling.Error, wantDetail)
 		}
 		last := stored.Chain[len(stored.Chain)-1]
-		if last.Kind != assistant.ChainFailed || !strings.Contains(last.Detail, wantDetail) {
+		if last.Kind != record.ChainFailed || !strings.Contains(last.Detail, wantDetail) {
 			t.Fatalf("ChainFailed.Detail lost concrete refusal reason: %+v", last)
 		}
 
@@ -557,7 +557,7 @@ func TestServiceInboxSuggestAndConfirmAgentCwdGuard(t *testing.T) {
 			"suggest_seq": 1,
 			"suggestion": map[string]any{
 				"version": 1,
-				"kind":    assistant.SuggestAgent,
+				"kind":    record.SuggestAgent,
 				"text":    "Run analysis",
 				"cwd":     "/work/acme-repo",
 				"at":      time.Now().UTC(),

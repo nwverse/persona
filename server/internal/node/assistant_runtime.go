@@ -29,6 +29,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 	"github.com/nwverse/persona/server/internal/node/localext"
@@ -771,6 +772,9 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	if remote {
 		n.commandLink().Proxy().MarkRemote(id)
 	}
+	if !noOwnerData && h.Assistant() && !h.IsAgyDesktopRuntime() {
+		n.commandLink().Proxy().MarkGateTools(id)
+	}
 	// Defer persisting st.Origin and mode changes across an origin-policy transition until session.send succeeds (or
 	// session.attest_origin atomically persists Origin=inbox), so a failed send neither weakens an existing Inbox
 	// session nor elevates its permission mode nor hides originChanged on retry.
@@ -1412,7 +1416,7 @@ func (d gateExecDeps) PrepareCommand(cmd *exec.Cmd) {
 }
 func (d gateExecDeps) StateCwd(session string) string {
 	st, _ := d.n.state.Get(session)
-	return st.Cwd()
+	return cmp.Or(st.Cwd(), d.n.processes.NativeCodexCwd(session))
 }
 func (d gateExecDeps) LarkEnv(cwd, session string) ([]string, func()) {
 	return d.n.commandLaunch().Process(cwd, session)
@@ -1421,6 +1425,9 @@ func (d gateExecDeps) RuntimeTitle(session string) (string, bool) {
 	if row, _, ok := d.n.runtimes.RowOf(session); ok {
 		return row.Title, true
 	}
+	if cwd := d.n.processes.NativeCodexCwd(session); cwd != "" {
+		return d.n.assistantTitle(session, cwd), true
+	}
 	return "", false
 }
 func (d gateExecDeps) EditableCall(cfg proto.AssistantLark, command, cwd string) (larkgate.LarkCall, string, bool) {
@@ -1428,6 +1435,12 @@ func (d gateExecDeps) EditableCall(cfg proto.AssistantLark, command, cwd string)
 	return call, original, editable
 }
 func (d gateExecDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
+	if cx := d.n.processes.Session(session).NativeCodex(); cx != nil {
+		ctx = context.WithValue(ctx, codexApprovalOwner{}, cx)
+		if !cx.Process().StartedWith().WritePolicy.IsZero() {
+			ctx = hooks.WithWriteBoundaryVouched(ctx)
+		}
+	}
 	out, err := d.n.commandGate().Evaluate(ctx, session, cwd, command, ix)
 	if err != nil {
 		return nodeassistant.LarkGateOutcome{}, err
