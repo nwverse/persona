@@ -992,6 +992,20 @@ func (c *Component) recordSessionSuccessHealth(ctx context.Context, machine stri
 	if model == "" {
 		model = strings.TrimSpace(sess.Model)
 	}
+	view := r
+	if target := c.ResolveHealthTarget(ctx, machine, sess.Launcher); target.multiProto && target.protocol != "" {
+		epView, ok := projectEndpointHealth(r, target)
+		if !ok {
+			return
+		}
+		view = epView
+	}
+	if view.Kind == ErrKindModelRoute {
+		routeModel := strings.TrimSpace(view.RouteModel)
+		if routeModel == "" || model == "" || !c.routeModelMatches(ctx, view, machine, sess.Launcher, model) {
+			return
+		}
+	}
 	obs := r
 	c.RecordHealth(ctx, machine, sess.Launcher, HealthResult{
 		Ok: true, Agent: sess.Agent, Model: model, Scope: sess.QuotaScope(),

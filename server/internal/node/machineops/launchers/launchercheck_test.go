@@ -286,3 +286,75 @@ func TestRunAuthOnlyFamiliesAndNativeAuthState(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAuthOnlyDeclaredAgentAndProfileRecovery(t *testing.T) {
+	home := t.TempDir()
+	cfg := testConfig(home, t.TempDir())
+
+	// Fake model executables must never be spawned by auth-only checks.
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "model-process")
+	for _, name := range []string{"claude", "codex", "agy"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("HOME", home)
+	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_CLI_CONFIG_DIR"} {
+		t.Setenv(k, "")
+	}
+
+	// Default agy token for a custom launcher whose declared agent is agy.
+	defaultDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultDir, "antigravity-oauth-token"), []byte(`{"token":{"access_token":"at-1","refresh_token":"rt-1"},"id_token_email":"user@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customAgy := cfg.RunAuthOnly(t.Context(), "custom-agy", "agy", nil, nil)
+	if !customAgy.OK || customAgy.NotLoggedIn || customAgy.Agent != "agy" {
+		t.Fatalf("custom explicit-agent agy = %+v, want OK", customAgy)
+	}
+	customClaude := cfg.RunAuthOnly(t.Context(), "custom-claude", "claude", func(context.Context, string) (proto.ClaudeAuthStatus, error) {
+		return proto.ClaudeAuthStatus{State: proto.ClaudeLoggedIn}, nil
+	}, nil)
+	if !customClaude.OK || customClaude.Agent != "claude" {
+		t.Fatalf("custom explicit-agent claude = %+v, want OK", customClaude)
+	}
+	customCodex := cfg.RunAuthOnly(t.Context(), "custom-codex", "codex", nil, func(context.Context) (proto.OwnServiceState, bool, bool) {
+		return proto.OwnServiceState{Agent: "codex", Own: true, Known: true}, false, true
+	})
+	if !customCodex.OK || customCodex.Agent != "codex" {
+		t.Fatalf("custom explicit-agent codex = %+v, want OK", customCodex)
+	}
+
+	// agy@profile reads the profile's own sign-in state.
+	profileRoot := filepath.Join(home, ".persona", "agy-profiles")
+	profileData := filepath.Join(profileRoot, "work", "home", ".gemini", "antigravity-cli")
+	for _, dir := range []string{profileRoot, filepath.Join(profileRoot, "work"), filepath.Join(profileRoot, "work", "home"), filepath.Join(profileRoot, "work", "home", ".gemini"), profileData} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registry := `[{"id":"work","display_name":"Work","enabled":true,"priority":10,"created_at":"2026-12-18T00:00:00Z"}]`
+	if err := os.WriteFile(filepath.Join(profileRoot, "profiles.json"), []byte(registry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileSignedOut := cfg.RunAuthOnly(t.Context(), "agy@work", "agy", nil, nil)
+	if profileSignedOut.OK || !profileSignedOut.NotLoggedIn || profileSignedOut.Agent != "agy" {
+		t.Fatalf("agy@work signed out = %+v, want NotLoggedIn", profileSignedOut)
+	}
+	if err := os.WriteFile(filepath.Join(profileData, "antigravity-oauth-token"), []byte(`{"token":{"access_token":"at-2","refresh_token":"rt-2"},"id_token_email":"profile@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileSignedIn := cfg.RunAuthOnly(t.Context(), "agy@work", "agy", nil, nil)
+	if !profileSignedIn.OK || profileSignedIn.NotLoggedIn || profileSignedIn.Agent != "agy" {
+		t.Fatalf("agy@work signed in = %+v, want OK", profileSignedIn)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("auth-only checks spawned a model inference process: %v", err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	agyprofile "github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -282,10 +283,15 @@ func (n Config) RunAuthOnly(ctx context.Context, name, agent string,
 	start := time.Now()
 	res := proto.LauncherCheck{Agent: agent}
 	if res.Agent == "" {
-		res.Agent = string(agentexec.Family(name))
+		res.Agent = string(agentexec.FamilyForName(name))
+	}
+	family := agentexec.Family(res.Agent)
+	if family == "" {
+		family = agentexec.FamilyForName(name)
+		res.Agent = string(family)
 	}
 	signedIn, known := false, false
-	switch agentexec.Family(name) {
+	switch family {
 	case agentexec.FamilyClaude:
 		if claudeStatus != nil {
 			if st, err := claudeStatus(ctx, name); err == nil {
@@ -306,9 +312,15 @@ func (n Config) RunAuthOnly(ctx context.Context, name, agent string,
 		}
 	case agentexec.FamilyAgy:
 		if n.managed != nil {
-			if _, managed := n.managed.Catalog("agy"); managed {
+			if _, managed := n.managed.Catalog(name); managed {
 				break
 			}
+		}
+		if id, isProfile := strings.CutPrefix(name, agyprofile.Prefix); isProfile {
+			if _, profileSignedIn, err := agyprofile.ReadSignIn(n.home, id); err == nil {
+				signedIn, known = profileSignedIn, true
+			}
+			break
 		}
 		signedIn, known = n.AgyNativeAuthState(runtime.GOOS)
 	case agentexec.FamilyCursor:

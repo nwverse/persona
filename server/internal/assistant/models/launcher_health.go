@@ -477,6 +477,10 @@ func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLa
 	r.Kind = string(ep.Kind)
 	r.Error = string(ep.Error)
 	r.Model = ep.Model
+	r.RouteModel, r.RouteWide = "", false
+	if ep.Kind == assistantwire.LauncherErrorKind(ErrKindModelRoute) {
+		r.RouteModel = strings.TrimSpace(failedRouteModel(ep.Model, string(ep.Error)))
+	}
 	r.Millis = ep.Millis
 	if !ep.CheckedAt.IsZero() {
 		r.CheckedAt = ep.CheckedAt

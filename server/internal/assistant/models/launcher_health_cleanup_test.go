@@ -1080,7 +1080,7 @@ func TestMultiProtocolHealthStateAndRepairIsolation(t *testing.T) {
 			return nil, assistantwire.ErrNoDevice
 		})
 
-		c.FollowRepairs(ctx, HealthConfig{})
+		c.FollowRepairs(ctx, HealthConfig{on: true})
 
 		claudeView, ok := c.LauncherHealth(ctx, "box", "relay-claude")
 		if !ok || claudeView.State != HealthOK {
@@ -1126,7 +1126,7 @@ func TestMultiProtocolHealthStateAndRepairIsolation(t *testing.T) {
 		}
 		c.health.Mu.Unlock()
 
-		c.FollowRepairs(ctx, HealthConfig{})
+		c.FollowRepairs(ctx, HealthConfig{on: true})
 		codexView, ok = c.LauncherHealth(ctx, "box", "relay-codex")
 		if !ok || codexView.State != HealthBlocked || codexView.BlockedReason != "still failing after the repair agent: 401 codex still broken" {
 			t.Fatalf("relay-codex blocked alongside failing relay-claude = (%+v, %v), want codex error in BlockedReason", codexView, ok)

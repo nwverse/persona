@@ -717,3 +717,57 @@ func TestRunAuthOnlyAndNativeAuthState(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairFollowUpProbeAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		healthOn  bool
+		launcher  string
+		native    bool
+		wantProbe int32
+	}{
+		{"health off blocks work", false, "work", false, 0},
+		{"health on admits work", true, "work", false, 1},
+		{"health on blocks unreferenced native", true, "codex", true, 0},
+		{"health off blocks unreferenced native", false, "codex", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := launcherHealthHub(t)
+			f.hello.Agents.LauncherHealth.Enabled = new(tc.healthOn)
+			if tc.native {
+				f.launcherList = append(f.launcherList, proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"})
+			}
+			var probes atomic.Int32
+			f.answerNode(assistantwire.DeviceLaunchersCheck, func(_ string, _ json.RawMessage) (any, error) {
+				probes.Add(1)
+				return proto.LauncherCheck{OK: true, Agent: "claude", Model: "m"}, nil
+			})
+			ctx := t.Context()
+			s.RecordHealth(ctx, "l4", tc.launcher, HealthResult{Agent: "claude", Kind: ErrKindAuth, Err: "API Error: 401 invalid api key", Source: HealthSourceCheck})
+			s.SetHealthState(ctx, "l4", tc.launcher, HealthRepairing, "", nil)
+			s.health.Mu.Lock()
+			s.health.Repairs["l4"] = &machineRepair{
+				Machine: "l4", Launchers: []string{tc.launcher}, AgentMachine: "l4", SessionID: "repair-follow",
+				StartedAt: time.Now().UTC().Add(-10 * time.Minute),
+			}
+			s.health.Mu.Unlock()
+			s.FollowRepairs(ctx, s.HealthConfig(ctx))
+			if got := probes.Load(); got != tc.wantProbe {
+				t.Fatalf("follow-up probes = %d, want %d", got, tc.wantProbe)
+			}
+			r := healthState(s, "l4", tc.launcher)
+			if tc.wantProbe == 0 && r.State == HealthRepairing {
+				t.Fatalf("blocked follow-up left repairing state: %+v", r)
+			}
+			if tc.wantProbe == 1 && r.State != HealthOK {
+				t.Fatalf("allowed follow-up did not recover: %+v", r)
+			}
+			s.health.Mu.Lock()
+			_, still := s.health.Repairs["l4"]
+			s.health.Mu.Unlock()
+			if still {
+				t.Fatal("follow-up left pending repair state")
+			}
+		})
+	}
+}

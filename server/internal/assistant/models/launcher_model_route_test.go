@@ -551,3 +551,107 @@ func TestPassiveSuccessMonotonicRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestModelRouteSessionSuccessRequiresMatchingModel(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	ctx := t.Context()
+	now := time.Now()
+	rec := s.RecordHealth(ctx, "l4", "work", HealthResult{
+		Agent: "claude", Model: "model-a", Kind: ErrKindModelRoute,
+		Err: "API Error: 400 Model route not found for caller", Source: HealthSourceCheck, At: now.Add(-time.Minute),
+	})
+	if rec.Kind != ErrKindModelRoute || rec.RouteModel != "model-a" {
+		t.Fatalf("setup route record: %+v", rec)
+	}
+	// A sibling model's clean session must not clear the failed route model.
+	s.recordSessionSuccessHealth(ctx, "l4", proto.Session{
+		Launcher: "work", Agent: "claude", Model: "model-b", UpdatedAt: now.Add(time.Second),
+	})
+	if got := healthState(s, "l4", "work"); got.Kind != ErrKindModelRoute || got.RouteModel != "model-a" {
+		t.Fatalf("sibling session success cleared model_route: %+v", got)
+	}
+	// Matching model evidence clears it.
+	s.recordSessionSuccessHealth(ctx, "l4", proto.Session{
+		Launcher: "work", Agent: "claude", Model: "model-a", UpdatedAt: now.Add(2 * time.Second),
+	})
+	if got := healthState(s, "l4", "work"); got.State != HealthOK || got.Kind != "" {
+		t.Fatalf("matching session success did not clear model_route: %+v", got)
+	}
+	// An unattributed route failure has no model to match and is not cleared by session success.
+	s.RecordHealth(ctx, "l4", "work", HealthResult{
+		Agent: "claude", Kind: ErrKindModelRoute, Err: "model route failed", Source: HealthSourceCheck, At: now.Add(3 * time.Second),
+	})
+	s.recordSessionSuccessHealth(ctx, "l4", proto.Session{
+		Launcher: "work", Agent: "claude", Model: "model-a", UpdatedAt: now.Add(4 * time.Second),
+	})
+	if got := healthState(s, "l4", "work"); got.Kind != ErrKindModelRoute {
+		t.Fatalf("unattributed route failure was cleared by session success: %+v", got)
+	}
+
+	// Multi-protocol: only the matching endpoint's route failure may clear.
+	const channel = "relay-mp"
+	if err := s.PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{
+		{ManagedLauncher: proto.ManagedLauncher{Name: "relay-claude", Agent: "claude", Channel: channel, BaseURL: "https://gw.example", Model: "model-a"}, Share: "all"},
+		{ManagedLauncher: proto.ManagedLauncher{Name: "relay-codex", Agent: "codex", Channel: channel, BaseURL: "https://gw.example/v1", Model: "model-b"}, Share: "all"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.launcherList = append(f.launcherList,
+		proto.Launcher{Name: "relay-claude", Source: "persona", Agent: "claude"},
+		proto.Launcher{Name: "relay-codex", Source: "persona", Agent: "codex"},
+	)
+	mpNow := time.Now()
+	s.RecordHealth(ctx, "l4", "relay-claude", HealthResult{
+		Agent: "claude", Model: "model-a", Kind: ErrKindModelRoute,
+		Err: "API Error: 400 Model route not found for caller", Source: HealthSourceCheck, At: mpNow.Add(-time.Minute),
+	})
+	s.recordSessionSuccessHealth(ctx, "l4", proto.Session{
+		Launcher: "relay-claude", Agent: "claude", Model: "model-b", UpdatedAt: mpNow.Add(time.Second),
+	})
+	if got, _ := s.LauncherHealth(ctx, "l4", "relay-claude"); got.Kind != ErrKindModelRoute {
+		t.Fatalf("sibling model on same endpoint cleared route failure: %+v", got)
+	}
+	s.recordSessionSuccessHealth(ctx, "l4", proto.Session{
+		Launcher: "relay-claude", Agent: "claude", Model: "model-a", UpdatedAt: mpNow.Add(2 * time.Second),
+	})
+	if got, _ := s.LauncherHealth(ctx, "l4", "relay-claude"); got.Kind != "" || got.State == HealthFailing {
+		t.Fatalf("matching endpoint session success did not clear route failure: %+v", got)
+	}
+}
+
+func TestWithEndpointProjectsRouteModelPerEndpoint(t *testing.T) {
+	now := time.Now()
+	rec := LauncherHealth{
+		Machine: "box", Launcher: "relay", Channel: "relay", ChannelKind: proto.ChannelManaged,
+		State: HealthFailing, Kind: ErrKindModelRoute, Model: "model-a", RouteModel: "model-a",
+		Endpoints: []assistantwire.EndpointHealth{
+			{Protocol: proto.ProtocolAnthropicMessages, Launcher: "relay-claude", State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindModelRoute), Model: "model-a", CheckedAt: now},
+			{Protocol: proto.ProtocolOpenAIResponses, Launcher: "relay-codex", State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindModelRoute), Model: "model-b", CheckedAt: now},
+		},
+	}
+	if got := rec.withEndpoint(rec.Endpoints[0], ""); got.RouteModel != "model-a" {
+		t.Fatalf("endpoint A route model = %q, want model-a", got.RouteModel)
+	}
+	if got := rec.withEndpoint(rec.Endpoints[1], ""); got.RouteModel != "model-b" {
+		t.Fatalf("endpoint B route model = %q, want model-b", got.RouteModel)
+	}
+
+	// A non-route endpoint winning aggregation must not erase a route-failed sibling's attribution.
+	rec2 := LauncherHealth{
+		Machine: "box", Launcher: "relay", Channel: "relay", ChannelKind: proto.ChannelManaged,
+		Endpoints: []assistantwire.EndpointHealth{
+			{Protocol: proto.ProtocolAnthropicMessages, Launcher: "relay-claude", State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindAuth), Error: "401 invalid api key", CheckedAt: now},
+			{Protocol: proto.ProtocolOpenAIResponses, Launcher: "relay-codex", State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindModelRoute), Error: "Unknown model ID: model-c", CheckedAt: now},
+		},
+	}
+	aggregateEndpoints(&rec2, "relay")
+	if rec2.Kind != ErrKindAuth || rec2.RouteModel != "" {
+		t.Fatalf("non-route winner aggregate = kind %q route %q, want auth and empty", rec2.Kind, rec2.RouteModel)
+	}
+	if got := rec2.withEndpoint(rec2.Endpoints[0], ""); got.RouteModel != "" {
+		t.Fatalf("non-route endpoint retained route model %q", got.RouteModel)
+	}
+	if got := rec2.withEndpoint(rec2.Endpoints[1], ""); got.RouteModel != "model-c" {
+		t.Fatalf("route sibling endpoint lost route model: %q", got.RouteModel)
+	}
+}
