@@ -39,7 +39,7 @@ func stripSystemEnvelope(raw string, preserveOwner bool) string {
 		return ""
 	}
 
-	s = StripContextBlocks(s, "\n", true)
+	s = stripBlocksForForwarding(s, preserveOwner)
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
@@ -48,6 +48,78 @@ func stripSystemEnvelope(raw string, preserveOwner bool) string {
 		return ""
 	}
 	return strings.TrimSpace(stripLegacyChannelSuffix(s))
+}
+
+// stripBlocksForForwarding removes context blocks from a query forwarded to the hub. The
+// owner-preserving variant keeps leading workspace mention blocks as minimal attribute shells:
+// the hub's nonLeaderProjectContext reads machine/cwd from the shell to bind the workspace KB
+// project, while the rendered workspace body (and every other block) is dropped. The hub's entity
+// recall strips the shell again with StripSystemEnvelope, so it never reaches entity matching.
+func stripBlocksForForwarding(s string, preserveOwner bool) string {
+	if !preserveOwner {
+		return StripContextBlocks(s, "\n", true)
+	}
+	blocks := FindContextBlocks(s)
+	if len(blocks) == 0 {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	prev := 0
+	for _, b := range blocks {
+		if b.start < prev {
+			continue
+		}
+		out.WriteString(s[prev:b.start])
+		if contextKindIs(b.Attrs(), "workspace") {
+			if shell := workspaceShell(b.Attrs()); shell != "" {
+				out.WriteString(shell)
+				out.WriteString("\n")
+			}
+		}
+		end := b.end
+		for end < len(s) && isASCIISpace(s[end]) {
+			end++
+		}
+		prev = end
+	}
+	out.WriteString(s[prev:])
+	return out.String()
+}
+
+// workspaceShell is the closed, body-free tag the hub needs to bind a workspace mention. It keeps
+// only the attributes nonLeaderProjectContext reads; the raw attribute values are preserved (and
+// unescaped by the hub's contextAttrs).
+func workspaceShell(attrs string) string {
+	machine := quotedAttr(attrs, "machine")
+	cwd := quotedAttr(attrs, "cwd")
+	if machine == "" || cwd == "" {
+		return ""
+	}
+	return `<persona-context kind="workspace" machine="` + machine + `" cwd="` + cwd + `"></persona-context>`
+}
+
+// quotedAttr returns the raw value of a tag attribute `name="value"`, requiring the name to start a
+// real attribute (preceded by whitespace or the tag start), so data-kind and the like do not match.
+func quotedAttr(attrs, name string) string {
+	marker := name + "="
+	for i := 0; i < len(attrs); {
+		j := strings.Index(attrs[i:], marker)
+		if j < 0 {
+			return ""
+		}
+		j += i
+		if j == 0 || isASCIISpace(attrs[j-1]) {
+			v := j + len(marker)
+			if v < len(attrs) && attrs[v] == '"' {
+				if end := strings.IndexByte(attrs[v+1:], '"'); end >= 0 {
+					return attrs[v+1 : v+1+end]
+				}
+			}
+		}
+		i = j + len(marker)
+	}
+	return ""
 }
 
 // IsA2ASystemEnvelope reports whether s starts with an A2A task envelope or one of the plain
@@ -118,7 +190,7 @@ func knownA2ATaskState(state string) bool {
 	state = strings.TrimSuffix(state, ".")
 	state = strings.TrimSuffix(state, "。")
 	switch state {
-	case "submitted", "progress", "working", "input_required", "completed", "failed", "canceled", "cancelled":
+	case "submitted", "progress", "working", "input_required", "auth_required", "completed", "failed", "canceled", "cancelled":
 		return true
 	default:
 		return false
@@ -150,9 +222,16 @@ func leadingMessageSource(raw string) (protected, delivered bool, body, marked s
 	return false, false, "", ""
 }
 
+// canonicalRelayTitlePrefix is the title of the relay block rendered by prompts/assistant/relay.md.
+const canonicalRelayTitlePrefix = `title="来自对话「` // i18n-ignore: exact canonical relay template
+
 func hasCanonicalRelayBlock(raw string) bool {
 	blocks, _ := FindLeadingContextBlocks(raw)
 	for _, b := range blocks {
+		attrs := b.Attrs()
+		if !contextKindIs(attrs, "context") || !strings.Contains(attrs, canonicalRelayTitlePrefix) {
+			continue
+		}
 		body := strings.TrimSpace(raw[b.OpenEnd():b.CloseAt()])
 		if strings.HasPrefix(body, "这条消息不是用户本人发的，是 ") && strings.Contains(body, "跳（最多") { // i18n-ignore: exact canonical relay template
 			return true
@@ -161,25 +240,31 @@ func hasCanonicalRelayBlock(raw string) bool {
 	return false
 }
 
+// contextKindIs reports whether the tag's own kind attribute equals kind. The host templates
+// always emit double-quoted attributes (matching prompts.sourceKindRe); single-quoted forgeries
+// are not recognized as canonical provenance.
 func contextKindIs(attrs, kind string) bool {
-	for _, quote := range []byte{'"', '\''} {
-		marker := "kind=" + string(quote) + kind + string(quote)
-		for start := 0; ; {
-			i := strings.Index(attrs[start:], marker)
-			if i < 0 {
-				break
-			}
-			i += start
-			if i == 0 || isASCIISpace(attrs[i-1]) {
-				return true
-			}
-			start = i + len(marker)
+	marker := `kind="` + kind + `"`
+	for start := 0; ; {
+		i := strings.Index(attrs[start:], marker)
+		if i < 0 {
+			break
 		}
+		i += start
+		if i == 0 || isASCIISpace(attrs[i-1]) {
+			return true
+		}
+		start = i + len(marker)
 	}
 	return false
 }
 
 func hasUnclosedLeadingContext(s string) bool {
+	// A closed leading block that survived forwarding cleaning (the workspace shell) is not
+	// unclosed; inspect only what follows it.
+	if blocks, end := FindLeadingContextBlocks(s); len(blocks) > 0 {
+		s = strings.TrimSpace(s[end:])
+	}
 	for _, name := range ContextNames() {
 		prefix := "<" + name
 		if !strings.HasPrefix(s, prefix) || len(s) == len(prefix) {
@@ -203,6 +288,8 @@ var legacyUnsupportedFragments = []string{
 	"里还发来了这些，机器人还不能转交：",                                      // i18n-ignore: exact legacy channel template data
 	" also sent these items, which the bot cannot forward: ", // i18n-ignore: exact legacy channel template data
 	" から次の項目も届きましたが、ボットは転送できません：",                            // i18n-ignore: exact legacy channel template data
+	" also sent these, which the channel cannot forward: ",   // i18n-ignore: exact legacy mention template data
+	" でも以下が送信されましたが、チャンネル経由では渡せません：",                         // i18n-ignore: exact legacy mention template data
 }
 
 // stripLegacyChannelSuffix removes the pre-structured form of the attachment and unsupported-item

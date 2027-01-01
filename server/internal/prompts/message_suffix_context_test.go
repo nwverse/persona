@@ -47,4 +47,29 @@ func TestMessageAttachmentAndUnsupportedSuffixesAreStructured(t *testing.T) {
 			t.Fatalf("cleaned channel message = %q, want %q\nrendered:\n%s", got, question, rendered)
 		}
 	})
+
+	t.Run("public mention attachments and unsupported items", func(t *testing.T) {
+		for _, language := range []string{"English", "日本語", ""} {
+			rendered := RenderChannelMessage(ChannelMessage{
+				Public:      true,
+				Language:    language,
+				Name:        "Example Chat",
+				Text:        question,
+				Files:       []string{filePath},
+				Unsupported: []string{"a video"},
+			})
+			for _, marker := range []string{
+				`<persona-context kind="attachments">`,
+				`<persona-context kind="channel-meta">`,
+				"</persona-context>",
+			} {
+				if !strings.Contains(rendered, marker) {
+					t.Fatalf("language %q mention misses %q:\n%s", language, marker, rendered)
+				}
+			}
+			if got := compat.StripSystemEnvelope(rendered); got != question {
+				t.Fatalf("language %q cleaned mention = %q, want %q\nrendered:\n%s", language, got, question, rendered)
+			}
+		}
+	})
 }

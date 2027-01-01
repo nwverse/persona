@@ -34,6 +34,11 @@ func TestTurnEntityQueryUsesSharedSystemEnvelopeCleaning(t *testing.T) {
 			raw:  "<persona-context kind=\"context\">" + strings.Repeat("notify_user ask_user example-node ", 200) + "</persona-context>\n" + question,
 			want: question,
 		},
+		{
+			name: "workspace shell forwarded by the node is removed for entity recall",
+			raw:  `<persona-context kind="workspace" machine="box" cwd="/work/project"></persona-context>` + "\n" + question,
+			want: question,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

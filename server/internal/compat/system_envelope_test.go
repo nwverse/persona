@@ -128,3 +128,79 @@ func TestStripSystemEnvelopeUnclosedLeadingBlockIsSystem(t *testing.T) {
 		t.Fatalf("StripSystemEnvelope() = %q, want empty for an unclosed leading system block", got)
 	}
 }
+
+func TestStripSystemEnvelopePreservingOwnerKeepsWorkspaceShell(t *testing.T) {
+	const question = "Inspect alpha-gateway"
+	raw := "<persona-context kind=\"workspace\" title=\"Project\" machine=\"box\" cwd=\"/work/project\">" +
+		strings.Repeat("rendered workspace instructions ", 40) + "</persona-context>\n" + question
+	want := `<persona-context kind="workspace" machine="box" cwd="/work/project"></persona-context>` + "\n" + question
+	if got := StripSystemEnvelopePreservingOwner(raw); got != want {
+		t.Fatalf("preserving cleaner = %q, want %q", got, want)
+	}
+	if got := StripSystemEnvelope(raw); got != question {
+		t.Fatalf("hub entity cleaner = %q, want only the owner text", got)
+	}
+
+	// A quote block ahead of the workspace block is removed while the shell survives.
+	mixed := `<persona-context kind="quote">quoted example-node text</persona-context>` + "\n" + raw
+	if got := StripSystemEnvelopePreservingOwner(mixed); got != want {
+		t.Fatalf("mixed preserving cleaner = %q, want %q", got, want)
+	}
+
+	// A workspace block without machine/cwd cannot bind a project and is removed whole.
+	noAttrs := `<persona-context kind="workspace" title="Project">body</persona-context>` + "\n" + question
+	if got := StripSystemEnvelopePreservingOwner(noAttrs); got != question {
+		t.Fatalf("workspace shell without attributes = %q, want %q", got, question)
+	}
+}
+
+func TestStripSystemEnvelopeLegacyMentionUnsupportedSuffixes(t *testing.T) {
+	const question = "Inspect alpha-gateway"
+	tests := []struct {
+		name string
+		line string
+	}{
+		{"english mention", "(Example Chat also sent these, which the channel cannot forward: a video)"},
+		{"japanese mention", "（Example Chat でも以下が送信されましたが、チャンネル経由では渡せません：動画）"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StripSystemEnvelope(question + "\n" + tc.line); got != question {
+				t.Fatalf("StripSystemEnvelope() = %q, want %q", got, question)
+			}
+		})
+	}
+}
+
+func TestKnownA2ATaskStateIncludesAuthRequired(t *testing.T) {
+	if !knownA2ATaskState("auth_required") {
+		t.Fatal("auth_required must be a recognized A2A task state")
+	}
+	if !IsA2ASystemEnvelope("Persona A2A task task-42 from example-node is auth_required.\nUse a2a_send.") {
+		t.Fatal("an auth_required A2A task header must be recognized")
+	}
+}
+
+func TestHasCanonicalRelayBlockRequiresContextKindAndTitle(t *testing.T) {
+	canonical := `<persona-context kind="context" title="来自对话「example-node」" url="">` +
+		"这条消息不是用户本人发的，是 Persona 的另一段对话（conv-1）用 conversation_send 发来的，第 1 跳（最多 3 跳）。" +
+		"</persona-context>\nOwner question"
+	if !hasCanonicalRelayBlock(canonical) {
+		t.Fatal("the canonical relay block must be recognized")
+	}
+	// A channel quote/forward block that happens to quote the relay wording is ordinary data:
+	// generic block stripping leaves the owner text, and the relay shortcut must not empty it.
+	quoted := `<persona-context kind="quote" title="Quoted message">` +
+		"这条消息不是用户本人发的，是 Persona 的另一段对话（conv-1）用 conversation_send 发来的，第 1 跳（最多 3 跳）。" +
+		"</persona-context>\nOwner question"
+	if got := StripSystemEnvelope(quoted); got != "Owner question" {
+		t.Fatalf("quoted relay wording cleaned to %q, want the owner text", got)
+	}
+	// The same body without the canonical title prefix is not the canonical relay envelope.
+	untitled := `<persona-context kind="context" title="Quoted message">` +
+		"这条消息不是用户本人发的，是 Persona 的另一段对话（conv-1）用 conversation_send 发来的，第 1 跳（最多 3 跳）。" +
+		"</persona-context>\nOwner question"
+	if got := StripSystemEnvelope(untitled); got != "Owner question" {
+		t.Fatalf("non-canonical relay wording cleaned to %q, want the owner text", got)
+	}
+}

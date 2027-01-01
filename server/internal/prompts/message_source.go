@@ -138,7 +138,7 @@ func ProtectUserMessage(text string) string {
 	}
 	_, metadata := sourceMetadata(text)
 	if metadata || ParseRelaySource(text) != nil || ParseInjected(text) != nil ||
-		AutomatedDeliverySource(text) != nil {
+		AutomatedDeliverySource(text) != nil || compat.IsA2ASystemEnvelope(text) {
 		return messageSourceText(text, struct {
 			Author string `json:"author"`
 		}{"user"})
