@@ -19,7 +19,8 @@ const (
 const frontLaneKeep = 30 * 24 * time.Hour
 
 // FrontLaneClaim is who took one of the owner's messages to a conversation (#52083). Said is kept of a message that the
-// conversation itself did not get, Answer of an answered one.
+// conversation itself did not get, Answer of an answered one. ToldBy is the message that told the conversation of it, or
+// that it got in place of one a lead gave back.
 type FrontLaneClaim struct {
 	Conversation string
 	ClientMsgID  string
@@ -27,14 +28,15 @@ type FrontLaneClaim struct {
 	Said         string
 	Answer       string
 	Lead         string
+	ToldBy       string
 	At           time.Time
 }
 
-const frontLaneColumns = `conversation, client_msg_id, claim, said, answer, lead, at`
+const frontLaneColumns = `conversation, client_msg_id, claim, said, answer, lead, told_by, at`
 
 func scanFrontLane(row pgx.CollectableRow) (FrontLaneClaim, error) {
 	var c FrontLaneClaim
-	err := row.Scan(&c.Conversation, &c.ClientMsgID, &c.Claim, &c.Said, &c.Answer, &c.Lead, &c.At)
+	err := row.Scan(&c.Conversation, &c.ClientMsgID, &c.Claim, &c.Said, &c.Answer, &c.Lead, &c.ToldBy, &c.At)
 	return c, err
 }
 
@@ -65,8 +67,8 @@ func (d *DB) ClaimFrontLane(ctx context.Context, c FrontLaneClaim) (FrontLaneCla
 		return FrontLaneClaim{}, errors.New("front lane claim: a lead's claim, and no other, names its lead")
 	}
 	tag, err := d.pool.Exec(ctx, `INSERT INTO assistant_front_lane_claims (`+frontLaneColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (conversation, client_msg_id, part) DO NOTHING`,
-		c.Conversation, c.ClientMsgID, c.Claim, c.Said, c.Answer, c.Lead, c.At)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (conversation, client_msg_id, part) DO NOTHING`,
+		c.Conversation, c.ClientMsgID, c.Claim, c.Said, c.Answer, c.Lead, c.ToldBy, c.At)
 	if err != nil {
 		return FrontLaneClaim{}, err
 	}

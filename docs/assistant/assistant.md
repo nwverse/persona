@@ -3098,7 +3098,8 @@ the main conversation would have made, and the lead treats it by its own rules.
   first one. The manager takes the first one out of the lead's queue, which works only when it surely did not go in, then
   changes its claim, and then treats the new one as the main conversation's. Otherwise it answers like any message somebody
   else has (`front_lane` in the answer) and nothing changes. The claim notes which message took it back: a second device that
-  asks as well is refused, unless the first one did not go in.
+  asks as well is refused, unless the first one did not go in. A late retry of the original message is not delivered
+  beside it.
 
 ## Availability metrics (#4924)
 
