@@ -370,3 +370,24 @@ func TestAlwaysCoversOneRouteOfOneConversation(t *testing.T) {
 		t.Fatal("taking one conversation's back")
 	}
 }
+
+func TestGateNeedsPhoneIncludesToolHint(t *testing.T) {
+	r := newProxyRig(t)
+	g := r.node.policy.Snapshot().Config().Gates[0]
+	g.Tool = &proto.GateTool{Name: "chat_api", Description: "Run ex."}
+	r.node.publish(g)
+	base, release, err := r.OpenIn("ex", "conv", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	res, err := http.Post(base+"/agent/v1/conversations/feed-1/videos", "application/octet-stream", strings.NewReader("video-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "chat_api") {
+		t.Fatalf("status=%d body=%s, want 403 mentioning chat_api", res.StatusCode, body)
+	}
+}

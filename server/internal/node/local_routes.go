@@ -380,7 +380,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// shortcut: a gate that comes or goes while the hub's tools stay the same shows at their next change.
 				visibility := localext.DiscoveryVisibility(res)
 				visitor := n.sessionFlags().Visitor(session)
-				if res.Tools != nil && rt != nil && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
+				nativeCodexGate := rt == nil && assistant && n.processes.NativeCodexGate(session, true) != nil
+				if res.Tools != nil && (rt != nil || nativeCodexGate) && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 				}
 				if res.Tools != nil && detectedGuest {
@@ -547,9 +548,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = n.saveMailAttachment(ctx, req.Args, sid, assistant, guest)
 				break
 			}
-			// A command gate's tool runs here for one of the runtime's assistant conversations only, as on the runtime
+			// A command gate's tool runs here for a runtime's or native Codex's assistant conversation, as on the runtime
 			// socket (runtimehost.go): through the gate (larkCheck), then the skill's script.
-			if rt != nil && !guest && req.ToolSet == "" && n.assistantCallers().RuntimeAssistantChat(rt, sid) && n.assistantCallers().RuntimeWorkerCaller(c, rt, sid) {
+			runtimeGate := rt != nil && n.assistantCallers().RuntimeAssistantChat(rt, sid) && n.assistantCallers().RuntimeWorkerCaller(c, rt, sid)
+			nativeCodexGate := rt == nil && assistant && n.processes.NativeCodexGate(sid, false) != nil
+			if !guest && !n.sessionFlags().Visitor(sid) && req.ToolSet == "" && (runtimeGate || nativeCodexGate) {
 				if g := n.gateTool(req.Name); g != nil {
 					if !n.catalog().Visible(ctx, sid, req.Name) {
 						resp = toolgate.Denied()

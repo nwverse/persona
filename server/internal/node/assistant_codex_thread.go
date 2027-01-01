@@ -121,6 +121,8 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			if err := c.TrustBoundaryHook(ctx, n.codexBoundaryCommand(link.Key), cwd, config); err != nil {
 				return err
 			}
+		} else if !c.Process().StartedWith().Visitor && !c.Process().StartedWith().Guest && !execution.IsRouter() && c.Process().Origin() != originInbox && n.hasCommandGates(ctx) {
+			c.TrustGateHook(ctx, n.codexBoundaryCommand(link.Key), cwd, config)
 		}
 		if mainCodex {
 			nodekit.DefaultMainToolOutput(ctx, cwd, config, c.Call)

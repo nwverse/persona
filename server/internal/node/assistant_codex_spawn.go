@@ -25,6 +25,8 @@ import (
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
+func (n *Node) hasCommandGates(ctx context.Context) bool { return len(n.assistantLark(ctx).Gates) > 0 }
+
 func (n *Node) codexAssistantArgs(key string, boundary bool) []string {
 	args := []string{"--disable", "memories", "--enable", "mcp_tool_list_changed"}
 	if boundary {
@@ -116,6 +118,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		writePolicy = n.writes().Launch(context.Background(), id, execution.Execution)
 	}
 	args := n.codexAssistantArgs(key, !writePolicy.IsZero())
+	guest, _, _, _, _ := n.guests(nil).Resolve(id, cwd)
+	if writePolicy.IsZero() && !visitor && !guest && !execution.IsRouter() && !n.sessionFlags().Router(id) && procOrigin != originInbox && n.hasCommandGates(context.Background()) {
+		args = append(args, codexhooks.GateArgs(n.codexBoundaryCommand(key))...)
+	}
 	if visitor {
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}

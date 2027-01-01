@@ -212,6 +212,36 @@ func (o *Owner) Provisional(key string) *Process {
 	return o.byKey[key]
 }
 
+// NativeCodexGate returns the live, non-guest, non-visitor, non-router native
+// Codex assistant process for id, or nil. allowProvisional allows startup
+// discovery before thread/start names the session.
+func (o *Owner) NativeCodexGate(id string, allowProvisional bool) *Process {
+	if o == nil || id == "" {
+		return nil
+	}
+	p := o.Session(id)
+	if p == nil && allowProvisional {
+		p = o.Provisional(id)
+	}
+	if p == nil || p.NativeCodex() == nil || p.Stopped() || !p.Attributable() {
+		return nil
+	}
+	started := p.StartedWith()
+	if started.Guest || started.Visitor || p.Profile().IsRouter() {
+		return nil
+	}
+	return p
+}
+
+// NativeCodexCwd returns the launch working directory of a live native Codex
+// assistant eligible for gate tools, or "" if none exists.
+func (o *Owner) NativeCodexCwd(id string) string {
+	if p := o.NativeCodexGate(id, false); p != nil {
+		return p.StartedWith().Cwd
+	}
+	return ""
+}
+
 // Has: conversation id has a process here, running or not.
 func (o *Owner) Has(id string) bool {
 	o.mu.Lock()

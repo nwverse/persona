@@ -23,6 +23,63 @@ func TestBoundaryArgs(t *testing.T) {
 	}
 }
 
+func TestGateArgsAndVerifyListedGateHook(t *testing.T) {
+	const wantCmd = "exec /opt/persona-node codex-boundary --persona-home /tmp/home key-1"
+	args := codexhooks.GateArgs(wantCmd)
+	if len(args) != 2 || args[0] != "-c" ||
+		!strings.Contains(args[1], codexhooks.GateMatcher) ||
+		!strings.Contains(args[1], `onFailure="block"`) {
+		t.Fatalf("unexpected gate -c hook arg: %#v", args)
+	}
+
+	raw, err := json.Marshal(map[string]any{"data": []any{map[string]any{"hooks": []any{
+		map[string]any{
+			"command":     "user-rewriter",
+			"enabled":     true,
+			"eventName":   "preToolUse",
+			"matcher":     "^Bash$",
+			"trustStatus": "trusted",
+		},
+		map[string]any{
+			"key":         "gate-1",
+			"eventName":   "preToolUse",
+			"matcher":     codexhooks.GateMatcher,
+			"handlerType": "command",
+			"command":     wantCmd,
+			"currentHash": "sha256:gatehash",
+			"enabled":     true,
+			"timeoutSec":  nodeclient.CodexBoundaryTimeoutSeconds,
+			"source":      "sessionFlags",
+			"trustStatus": "untrusted",
+		},
+	}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	match, err := codexhooks.VerifyListedGateHook(raw, wantCmd)
+	if err != nil {
+		t.Fatalf("VerifyListedGateHook failed with unrelated user hook present: %v", err)
+	}
+	if match.Key() != "gate-1" || match.CurrentHash() != "sha256:gatehash" {
+		t.Fatalf("unexpected match: %+v", match)
+	}
+
+	wrongMatcher, _ := json.Marshal(map[string]any{"data": []any{map[string]any{"hooks": []any{map[string]any{
+		"key":         "gate-1",
+		"eventName":   "preToolUse",
+		"matcher":     codexhooks.BoundaryMatcher,
+		"handlerType": "command",
+		"command":     wantCmd,
+		"currentHash": "sha256:gatehash",
+		"enabled":     true,
+		"timeoutSec":  nodeclient.CodexBoundaryTimeoutSeconds,
+		"source":      "sessionFlags",
+	}}}}})
+	if _, err := codexhooks.VerifyListedGateHook(wrongMatcher, wantCmd); err == nil {
+		t.Fatal("VerifyListedGateHook accepted BoundaryMatcher instead of GateMatcher")
+	}
+}
+
 // TestVerifyAndAttestBoundaryHook covers the complete native trust attestation
 // matrix migrated from server/internal/node/codex_write_boundary_hook_test.go.
 func TestVerifyAndAttestBoundaryHook(t *testing.T) {

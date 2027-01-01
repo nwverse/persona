@@ -637,7 +637,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf); ok {
 			session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
 		} else if (gk.space || gk.remote || taintEnf || n.RemoteSession(session)) && !LarkGateRead(g, c) {
-			gateNeedsPhone(w, command, c)
+			gateNeedsPhone(w, g, c)
 			return
 		} else if rule, ok := FirstLarkForGate(g, c); ok {
 			through = proto.LarkLetThrough{Kind: proto.LarkThroughRule, Rule: &rule}
@@ -654,7 +654,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, proof, rewrite, ok := p.take(n.Policy(), snapshot, gk, actual, body, isJSON, taintEnf)
 		if !ok {
-			gateNeedsPhone(w, command, c)
+			gateNeedsPhone(w, g, c)
 			return
 		}
 		session, through, rewriteBody = cmp.Or(owner, session), proof, rewrite
@@ -768,9 +768,13 @@ func (p *Proxy) reportSent(n Endpoint, s proto.LarkSent, body []byte, isJSON boo
 }
 
 // gateNeedsPhone refuses a call that goes only after the user confirmed it on the phone, and says how to ask.
-func gateNeedsPhone(w http.ResponseWriter, command string, c LarkCall) {
-	gateRefuse(w, http.StatusForbidden, "这个操作要用户先在手机上确认（"+c.Method+" "+c.Path+"）：单独一条 `"+command+
-		" METHOD PATH [BODY]` 发，不放进脚本、循环或 $(…) 里，确认卡片会发到用户手机上，确认过的才发得出去。")
+func gateNeedsPhone(w http.ResponseWriter, g proto.CommandGate, c LarkCall) {
+	toolHint := ""
+	if g.Tool != nil && g.Tool.Name != "" {
+		toolHint = "也可以直接调用 `" + g.Tool.Name + "` 工具触发手机确认。"
+	}
+	gateRefuse(w, http.StatusForbidden, "这个操作要用户先在手机上确认（"+c.Method+" "+c.Path+"）：单独一条 `"+g.Command+
+		" METHOD PATH [BODY]` 发，不放进脚本、循环或 $(…) 里，确认卡片会发到用户手机上，确认过的才发得出去。"+toolHint)
 }
 
 // gateRefuse answers for the proxy, in JSON as the APIs do: the gated command prints it, so the model reads why.

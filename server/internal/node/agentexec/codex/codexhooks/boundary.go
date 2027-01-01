@@ -15,13 +15,27 @@ import (
 // is installed for.
 const BoundaryMatcher = "^(Bash|apply_patch)$"
 
+// GateMatcher is the built-in tool matcher used when a native assistant installs
+// the session-scoped pre-tool Bash command-gate hook without a write boundary.
+const GateMatcher = "^Bash$"
+
 // BoundaryArgs builds the Codex CLI -c flag that declares the session-scoped
 // pre-tool write-boundary hook. Codex 0.177.4 only lists this as sessionFlags
 // before thread creation with -c.
 func BoundaryArgs(command string) []string {
+	return preToolHookArgs(BoundaryMatcher, command)
+}
+
+// GateArgs builds the -c flag that declares the session-scoped pre-tool Bash
+// command-gate hook when no main write boundary is active.
+func GateArgs(command string) []string {
+	return preToolHookArgs(GateMatcher, command)
+}
+
+func preToolHookArgs(matcher, command string) []string {
 	quoted, _ := json.Marshal(command)
 	return []string{"-c", "hooks.PreToolUse=[{matcher=" +
-		`"` + BoundaryMatcher + `",hooks=[{type="command",command=` + string(quoted) +
+		`"` + matcher + `",hooks=[{type="command",command=` + string(quoted) +
 		`,onFailure="block",timeout=` + strconv.Itoa(nodeclient.CodexBoundaryTimeoutSeconds) + "}]}]"}
 }
 
@@ -69,6 +83,16 @@ type boundaryHookWire struct {
 // metadata and, when forThread is true, no other active synchronous hook can
 // rewrite checked commands or patches.
 func VerifyListedBoundaryHook(raw json.RawMessage, wantCommand string, forThread bool) (BoundaryHookMatch, error) {
+	return verifyListedPreToolHook(raw, wantCommand, BoundaryMatcher, forThread)
+}
+
+// VerifyListedGateHook parses a hooks/list response payload and finds Persona's
+// session-scoped Bash pre-tool command-gate hook without rejecting unrelated user hooks.
+func VerifyListedGateHook(raw json.RawMessage, wantCommand string) (BoundaryHookMatch, error) {
+	return verifyListedPreToolHook(raw, wantCommand, GateMatcher, false)
+}
+
+func verifyListedPreToolHook(raw json.RawMessage, wantCommand, wantMatcher string, forThread bool) (BoundaryHookMatch, error) {
 	var listed struct {
 		Data []struct{ Hooks []boundaryHookWire }
 	}
@@ -85,7 +109,7 @@ func VerifyListedBoundaryHook(raw json.RawMessage, wantCommand string, forThread
 				continue
 			}
 			if match.key != "" || hook.Key == "" || hook.Source != "sessionFlags" || hook.EventName != "preToolUse" ||
-				hook.Matcher != BoundaryMatcher || hook.HandlerType != "command" || hook.Async || !hook.Enabled ||
+				hook.Matcher != wantMatcher || hook.HandlerType != "command" || hook.Async || !hook.Enabled ||
 				hook.TimeoutSec != nodeclient.CodexBoundaryTimeoutSeconds || !strings.HasPrefix(hook.CurrentHash, "sha256:") {
 				return BoundaryHookMatch{}, errors.New("Codex returned unexpected metadata for the main conversation write hook")
 			}
