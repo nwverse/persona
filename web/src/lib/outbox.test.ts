@@ -443,6 +443,60 @@ describe("sending from another page", () => {
     expect(outbox()["m/s"]).toBeUndefined();
   });
 
+  it("stops a direct compaction answer that carries a structured refusal", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ code: "compacting", delivered: "none", stop_reason: " REFUSAL " }, 409))
+      .mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { id, sent } = queueToSession("m", "s", { text: "fixture" });
+    expect(await sent).toBe(false);
+    const [stopped] = outbox()["m/s"];
+    expect(stopped).toMatchObject({ id, state: "failed", code: "compacting", inDoubt: false });
+    expect(waitsForCompaction(stopped)).toBe(false);
+    retryCompactionWaiters("m", "s");
+    await Promise.resolve();
+    const posts = fetcher.mock.calls.filter(([, init]) => init.method === "POST");
+    expect(posts.map(([, init]) => init.headers.get("X-Persona-Op-Id"))).toEqual([id]);
+  });
+
+  it("stops a saved compaction receipt whose saved body carries a structured refusal", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ code: "compacting", delivered: "unknown" }, 409))
+      .mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { id, sent } = queueToSession("m", "s", { text: "fixture" });
+    expect(await sent).toBe(false);
+    const receipt = { id, kind: "message", target: { path: "/api/v1/sessions/m/s/messages" } };
+    const body = btoa(JSON.stringify({ code: "compacting", delivered: "none", stop_details: { type: " REFUSAL " } }));
+    fetcher.mockResolvedValueOnce(response({ ...receipt, state: "failed", result: { status: 409, body } }));
+    expect(await checkOutbox("m", "s", id)).toBe("not_applied");
+    const [stopped] = outbox()["m/s"];
+    expect(stopped).toMatchObject({ id, state: "failed", code: "compacting", inDoubt: false });
+    expect(waitsForCompaction(stopped)).toBe(false);
+    retryCompactionWaiters("m", "s");
+    await Promise.resolve();
+    const posts = fetcher.mock.calls.filter(([, init]) => init.method === "POST");
+    expect(posts.map(([, init]) => init.headers.get("X-Persona-Op-Id"))).toEqual([id]);
+  });
+
+  it("keeps a structured account restriction through a conflicting compaction receipt until model read", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ code: "account_restricted", delivered: "unknown", retryable: false }, 409))
+      .mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { id, sent } = queueToSession("m", "s", { text: "fixture" });
+    expect(await sent).toBe(false);
+    const receipt = { id, kind: "message", target: { path: "/api/v1/sessions/m/s/messages" } };
+    const body = btoa(JSON.stringify({ code: "compacting", delivered: "none" }));
+    fetcher.mockResolvedValueOnce(response({ ...receipt, state: "failed", result: { status: 409, body } }));
+    await checkOutbox("m", "s", id);
+    retryCompactionWaiters("m", "s");
+    await Promise.resolve();
+    const posts = fetcher.mock.calls.filter(([, init]) => init.method === "POST");
+    expect(posts.map(([, init]) => init.headers.get("X-Persona-Op-Id"))).toEqual([id]);
+    expect(outbox()["m/s"]).toMatchObject([{ id, text: "fixture", state: "failed", code: "account_restricted", inDoubt: true }]);
+    fetcher.mockResolvedValueOnce(response({ ...receipt, state: "done", model_input: "read" }));
+    expect(await checkOutbox("m", "s", id)).toBe("applied");
+    expect(outbox()["m/s"]).toBeUndefined();
+  });
+
   it.each([true, undefined])("waits and resends after compaction with retryable=%s (#25317)", async (retryable) => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(response({ code: "compacting", error: "对话仍在压缩中。", delivered: "none", retryable }, 409))

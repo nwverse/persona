@@ -1,4 +1,5 @@
 #if DEBUG && os(iOS)
+import PersonaWire
 import SwiftUI
 import UIKit
 

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Settings › Claude Code Settings › Live Replies (`LiveRepliesModel`, #1309) against a FakeHub: read when shown, the new
 /// value at once on a change, the old one back with why on a failure, the other online computers too, no switch on an

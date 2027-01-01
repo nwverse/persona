@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// New Agent's workspaces (#7259): which catalog rows are offered, how they are grouped and ordered, and that a chosen
 /// Paseo workspace starts there.

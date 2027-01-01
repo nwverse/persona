@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 #if os(iOS)
 import OSLog
 import PersonaTerminalVT

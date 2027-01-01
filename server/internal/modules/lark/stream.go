@@ -213,25 +213,34 @@ func (s core) forgetProgressCard(r *channel.Run, prog *runLive) {
 	prog.sentCard = [32]byte{}
 }
 
-// kitWrite makes one write into the entity; on a sequence conflict (200810/300317) it steps the sequence
-// forward and retries once, and when the card stopped streaming it turns streaming back on and retries once.
-func (f feishuSink) kitWrite(ctx context.Context, k *cardKit, method string, params func(seq int64) map[string]any) error {
-	s := f.s
+// kitCallSeq sends one sequence-bearing CardKit RPC; on a sequence conflict (200810/300317)
+// while ctx is still active, it advances the monotonic sequence and retries once.
+func (s core) kitCallSeq(ctx context.Context, k *cardKit, method string, params func(int64) map[string]any) error {
 	err := s.appCall(ctx, method, params(k.next(s.chansNow())), nil)
-	if err == nil {
-		return nil
-	}
-	code := kitErrCode(err)
-	if botcodec.CardKitSequenceCode(code) {
-		return s.appCall(ctx, method, params(k.next(s.chansNow())), nil)
-	}
-	if code != codeStreamClosed {
-		return err
-	}
-	if err := s.appCall(ctx, assistantwire.FeishuCardSettings, map[string]any{"card_id": k.id, "streaming": true, "sequence": k.next(s.chansNow())}, nil); err != nil {
+	if err == nil || ctx.Err() != nil || !botcodec.CardKitSequenceCode(kitErrCode(err)) {
 		return err
 	}
 	return s.appCall(ctx, method, params(k.next(s.chansNow())), nil)
+}
+
+// kitWrite makes one write into the entity; on a sequence conflict (200810/300317) it steps the sequence
+// forward and retries once, and when the card stopped streaming it turns streaming back on and replays once,
+// retrying a sequence conflict once on both the reopen settings call and the replayed write.
+func (f feishuSink) kitWrite(ctx context.Context, k *cardKit, method string, params func(seq int64) map[string]any) error {
+	s := f.s
+	err := s.kitCallSeq(ctx, k, method, params)
+	if err == nil || ctx.Err() != nil || kitErrCode(err) != codeStreamClosed {
+		return err
+	}
+	if err := s.kitCallSeq(ctx, k, assistantwire.FeishuCardSettings, func(seq int64) map[string]any {
+		return map[string]any{"card_id": k.id, "streaming": true, "sequence": seq}
+	}); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.kitCallSeq(ctx, k, method, params)
 }
 
 // kitFailed handles a CardKit write error: caller cancellation leaves CardKit active without backing off;
@@ -342,7 +351,9 @@ func (s core) kitEnd(ctx context.Context, k *cardKit, ext map[string]string) {
 	case k == nil:
 		k = &cardKit{id: ext["card_id"]}
 	}
-	if err := s.appCall(ctx, assistantwire.FeishuCardSettings, map[string]any{"card_id": k.id, "streaming": false, "sequence": k.next(s.chansNow())}, nil); err != nil {
+	if err := s.kitCallSeq(ctx, k, assistantwire.FeishuCardSettings, func(seq int64) map[string]any {
+		return map[string]any{"card_id": k.id, "streaming": false, "sequence": seq}
+	}); err != nil {
 		s.logf("bots: end the progress card's streaming: %v", err)
 	}
 }

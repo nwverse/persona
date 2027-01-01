@@ -1,5 +1,6 @@
 #if os(iOS)
 import Accelerate
+import PersonaWire
 import SwiftUI
 
 /// Low-rate, read-only RFB picture. It has one current frame and runs only while the preview is attached.

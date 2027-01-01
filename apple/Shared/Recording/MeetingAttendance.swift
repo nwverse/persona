@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Persona's part in a meeting being recorded (#2981; the contract is docs/assistant/meeting-minutes.md「Attending a
 /// meeting」, the phone's side docs/apple/recording.md「Persona in meetings」): off, listening in, or taking part. Chosen

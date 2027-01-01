@@ -48,6 +48,7 @@ struct AssistantTopBar: View {
     @State private var creatingGroupFor: ConversationGroupRequest?
     private let taskChats = AssistantTaskChatsStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
     @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
     #endif
     /// In the shell (docs/apple/ios.md「New shell」) the middle is the Assistant | Agents switch; its Assistant opens this bar's menu.
@@ -334,7 +335,7 @@ struct AssistantTopBar: View {
             }
             .buttonStyle(.plain)
             // Let the capsule's existing padding contribute to the hit area without covering another line.
-            .padding(.vertical, usesCompactFloatingTopBar ? -Theme.Space.xs : Theme.Space.flush)
+            .padding(.vertical, usesCompactFloatingTopBar && duoFoldedCodexEdge == nil ? -Theme.Space.xs : Theme.Space.flush)
             .accessibilityLabel("Back to Main Chat")
             .accessibilityIdentifier("assistant-run-back")
         }
@@ -362,7 +363,7 @@ struct AssistantTopBar: View {
     @inline(never) private func compactFloatingTopBar() -> AnyView {
         let link = model.connection.shown
         let phone = usesPhoneChatHeader
-        let capsule = CompactFloatingTopCapsule {
+        let capsule = CompactFloatingTopChrome(leadingInset: max(Theme.Space.m, statusRow.leading)) {
             runBack
             Button {
                 Haptics.tap()
@@ -385,7 +386,7 @@ struct AssistantTopBar: View {
             .accessibilityLabel(String(localized: "Chat History [Shell Components 60636b]"))
             .accessibilityHint(key == nil ? "" : String(localized: "Touch and hold for conversation actions."))
             .accessibilityIdentifier("assistant-sidebar-button")
-
+        } actions: {
             CompactFloatingOfflineStatus(
                 connection: link,
                 id: "assistant-top-connection"
@@ -405,8 +406,6 @@ struct AssistantTopBar: View {
             .accessibilityIdentifier(phone ? "assistant-chat-more" : "assistant-top-more")
             .connectionDetails($showLink)
         }
-        .padding(.leading, max(Theme.Space.m, statusRow.leading))
-        .padding(.top, Self.topInset)
         .renameSessionAlert($renaming)
         .newConversationGroupAlert($creatingGroupFor)
         .onChange(of: key) {

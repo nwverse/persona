@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// The lists behind a running Claude Code session's model menus (#3754): what New Agent offers for the session's
 /// launcher on its computer (`GET /api/v1/machines/{mid}/launchers/{name}/models`: Default, the agent's models with

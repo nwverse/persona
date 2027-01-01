@@ -92,7 +92,7 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	cwd := cmp.Or(req.Cwd, claude.Cwd)
-	if n.sessionBlocked(sid, cwd) {
+	if n.Blocked(sid, cwd) {
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	wait := peer.ClampPollWait(req.WaitMS)

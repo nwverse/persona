@@ -4,6 +4,8 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
@@ -673,13 +675,13 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 
 	t.Run("rework after a short Codex stage", func(t *testing.T) {
 		n, f, _, req := setupWorkspace(t, "ws_rework", "op_rework", "launch_writer")
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
 		complete := true
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, complete }
-		fixtureCodexIndex(n.codices)
-		n.configureCodex(proto.CodexConfig{})
-		n.codexHanded()
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, complete })
+		fixtureCodexIndex(n)
+		n.codexPool.Configure(proto.CodexConfig{})
+		n.codexPool.Handed()
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		now := time.Now()
 		writeRollout(t, n.home, startThread, req.Plan.RootPath, now, now)
@@ -694,10 +696,10 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 				t.Fatal("released without proof of a stopped writer", r)
 			}
 		}
-		n.takeovers.lockHeld = func(codexSource) bool { return true }
+		n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
 		blocked()
 		n.takeovers.lockHeld = nil
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
 		blocked()
 		n.takeovers.writers = nil
 		complete = false
